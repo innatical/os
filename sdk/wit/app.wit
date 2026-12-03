@@ -1,0 +1,80 @@
+package innatical:os@0.1.0;
+
+/// What every native app provides.
+interface app {
+    use ui.{tree, event};
+
+    record context {
+        /// The app's own route, like "/" or "/notes/42".
+        route: string,
+        /// What the app returned as `state` last time, so it can stay stateless.
+        state: option<string>,
+    }
+
+    record screen {
+        tree: tree,
+        state: option<string>,
+        /// Moves the window to another route.
+        route: option<string>,
+    }
+
+    view: func(context: context) -> result<screen, string>;
+    handle: func(context: context, event: event) -> result<screen, string>;
+
+    /// Called once after install and after each update, with the version the
+    /// app had before, so it can create or migrate its tables.
+    upgrade: func(previous: option<string>) -> result<_, string>;
+}
+
+/// Home screen widgets declared in the manifest.
+interface widgets {
+    use ui.{tree, event};
+
+    enum size {
+        small,
+        medium,
+        large,
+    }
+
+    record widget {
+        tree: tree,
+        /// How long until the OS should ask again.
+        refresh-seconds: option<u32>,
+    }
+
+    render: func(name: string, size: size) -> result<widget, string>;
+    /// A button or row in a widget was pressed. Return a route to open the
+    /// app there, or nothing to stay on the home screen.
+    handle: func(name: string, event: event) -> result<option<string>, string>;
+}
+
+interface search {
+    record found {
+        title: string,
+        detail: option<string>,
+        route: string,
+    }
+
+    find: func(query: string) -> list<found>;
+}
+
+interface events {
+    on-timer: func(name: string);
+    /// The daemon sent the app a message through the OS.
+    on-daemon: func(topic: string, body: list<u8>);
+}
+
+world native-app {
+    import storage;
+    import identity;
+    import settings;
+    import notify;
+    import schedule;
+    import daemon;
+    import log;
+
+    export app;
+    export widgets;
+    export search;
+    export events;
+}

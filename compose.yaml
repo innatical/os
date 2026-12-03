@@ -1,0 +1,24 @@
+name: innos-dev
+
+services:
+  innos:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: innos-dev
+    hostname: innos-dev
+    privileged: true
+    init: true
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+      INNOS_API_URL: ${INNOS_API_URL:-}
+      TINI_SUBREAPER: ""
+    ports:
+      - "127.0.0.1:8080-8099:8080-8099"
+    volumes:
+      - innos:/var/lib/innos
+      - docker:/var/lib/docker
+
+volumes:
+  innos:
+  docker:

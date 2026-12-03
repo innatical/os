@@ -1,0 +1,124 @@
+package innatical:os@0.1.0;
+
+/// Screens and widgets are trees of nodes that the desktop draws with its own
+/// components. WIT has no recursive types, so a tree is a flat list of nodes
+/// where `children` point at other nodes by index and node 0 is the root.
+interface ui {
+    type node-id = u32;
+
+    enum tone {
+        normal,
+        muted,
+        primary,
+        good,
+        warning,
+        danger,
+    }
+
+    enum size {
+        small,
+        medium,
+        large,
+    }
+
+    record stack {
+        horizontal: bool,
+        gap: size,
+        children: list<node-id>,
+    }
+
+    record text {
+        value: string,
+        tone: tone,
+        size: size,
+        strong: bool,
+    }
+
+    record button {
+        label: string,
+        /// Sent back to the app as `event.action` when pressed.
+        action: string,
+        tone: tone,
+        disabled: bool,
+    }
+
+    record row {
+        title: string,
+        detail: option<string>,
+        icon: option<string>,
+        /// Sent back to the app when the row is chosen.
+        action: option<string>,
+        trailing: list<node-id>,
+    }
+
+    record stat {
+        label: string,
+        value: string,
+        /// From 0 to 1, drawn as a meter.
+        fraction: option<f32>,
+    }
+
+    record image {
+        /// A data: URL or a path the app serves from its own files.
+        source: string,
+        alt: string,
+    }
+
+    record empty {
+        title: string,
+        detail: option<string>,
+        action: option<node-id>,
+    }
+
+    variant field-kind {
+        text,
+        multiline,
+        email,
+        url,
+        password,
+        number(tuple<option<s64>, option<s64>>),
+        switch,
+        choice(list<tuple<string, string>>),
+    }
+
+    record field {
+        /// The key the value is sent back under in `event.values`.
+        name: string,
+        label: string,
+        description: option<string>,
+        kind: field-kind,
+        value: string,
+        required: bool,
+    }
+
+    record form {
+        fields: list<node-id>,
+        submit: node-id,
+    }
+
+    variant node {
+        stack(stack),
+        heading(string),
+        text(text),
+        markdown(string),
+        button(button),
+        row(row),
+        stat(stat),
+        image(image),
+        empty(empty),
+        field(field),
+        form(form),
+        divider,
+    }
+
+    record tree {
+        title: option<string>,
+        nodes: list<node>,
+    }
+
+    record event {
+        action: string,
+        /// Field values when the event comes from a form.
+        values: list<tuple<string, string>>,
+    }
+}

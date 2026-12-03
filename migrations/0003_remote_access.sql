@@ -1,0 +1,13 @@
+ALTER TABLE link ADD COLUMN access INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE app_access (
+    name TEXT PRIMARY KEY,
+    port INTEGER,
+    public INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE visits (
+    token_hash BLOB PRIMARY KEY,
+    host TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;

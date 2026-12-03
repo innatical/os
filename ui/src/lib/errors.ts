@@ -1,0 +1,36 @@
+import { ApiError } from "./api";
+
+const MESSAGES: Record<string, string> = {
+  wrong_setup_code: "That setup code isn't right.",
+  already_set_up: "This server is already set up. Reload the page.",
+  invalid_username: "Enter a username, up to 64 characters.",
+  invalid_password: "Use a password of at least 12 characters.",
+  invalid_credentials: "That username and password don't match.",
+  rate_limited: "Too many attempts. Wait 15 minutes, then try again.",
+  unauthenticated: "You've been signed out. Reload the page.",
+  forbidden: "Only an admin can do that.",
+  invalid_name: "Use lowercase letters, numbers and hyphens for the name.",
+  app_exists: "An app with that name is already installed.",
+  app_not_found: "That app isn't installed.",
+  innatical_unreachable: "Couldn't reach innatical. Check this server's internet.",
+  wrong_clock: "This server's clock is wrong. Fix its time, then try again.",
+  already_linked: "This server was already linked. Try again.",
+  address_taken: "That address was just taken. Start again with another one.",
+  remote_unavailable: "Remote access isn't available right now. Try again later.",
+  host_network:
+    "This app uses the server's own network, so it needs to be allowed on your home network.",
+  invalid_port: "That port isn't open on this app. Reload the page.",
+  only_way_in: "Remote access is how you reach this server.",
+  moved: "This server moved. Reload the page.",
+  pairing_ended: "That code has ended. Start again.",
+  no_pairing: "That code has ended. Start again.",
+  docker_unavailable: "Docker isn't reachable. Check that it's running.",
+};
+
+export function errorText(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.code === "compose_failed") return error.detail || "Docker couldn't do that.";
+    return MESSAGES[error.code] ?? "Something went wrong. Try again.";
+  }
+  return "Couldn't reach the server. Check your connection.";
+}

@@ -1,0 +1,51 @@
+use std::{
+    env, fs, io,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    pub docker_socket: PathBuf,
+    pub api_url: String,
+    pub listen_local: SocketAddr,
+    pub lan_ip: Option<Ipv4Addr>,
+    pub relay_connect: Option<String>,
+    pub relay_ca: Option<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: ([0, 0, 0, 0], 8090).into(),
+            data_dir: "/var/lib/innos".into(),
+            docker_socket: "/var/run/docker.sock".into(),
+            api_url: "https://api.innatical.com".into(),
+            listen_local: ([0, 0, 0, 0], 443).into(),
+            lan_ip: None,
+            relay_connect: None,
+            relay_ca: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let mut config = match fs::read(path) {
+            Ok(data) => {
+                serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if let Some(url) = env::var("INNOS_API_URL").ok().filter(|url| !url.is_empty()) {
+            config.api_url = url;
+        }
+        Ok(config)
+    }
+}

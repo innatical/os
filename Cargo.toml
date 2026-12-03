@@ -1,0 +1,42 @@
+[package]
+name = "innos"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+argon2 = "=0.6.0"
+aws-lc-rs = "=1.19.0"
+axum = "=0.8.9"
+base64 = "=0.23.1"
+http-body-util = "=0.1.5"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"] }
+libsqlite3-sys = { version = "=0.40.0", default-features = false }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rust-embed = { version = "=8.14.0", features = ["mime-guess"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "=1.16.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }
+sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk"] }
+tar = { version = "=0.4.46", default-features = false }
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["full"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde"] }
+tokio-util = { version = "=0.7.20", features = ["compat"] }
+tower = { version = "=0.5.3", features = ["util"] }
+tower-http = { version = "=0.7.1", features = ["set-header", "trace"] }
+tracing = "=0.1.44"
+wasmtime = { version = "=51.0.0", default-features = false, features = ["component-model", "async", "cranelift", "runtime", "std", "addr2line", "parallel-compilation"] }
+wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p2"] }
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+webpki-roots = "=1.0.12"
+yamux = "=0.14.1"
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }

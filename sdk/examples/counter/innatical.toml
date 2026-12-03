@@ -1,0 +1,8 @@
+id = "counter"
+name = "Counter"
+version = "0.1.0"
+
+[[widgets]]
+name = "count"
+title = "Count"
+sizes = ["small"]

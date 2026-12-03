@@ -1,0 +1,22 @@
+[package]
+name = "innatical-cli"
+version = "0.1.0"
+description = "Build native apps for innatical OS and install them on your server"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "innatical"
+path = "src/main.rs"
+
+[dependencies]
+aws-lc-rs = "=1.19.0"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+rpassword = "=7.5.5"
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tar = { version = "=0.4.46", default-features = false }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "display", "serde"] }
+webpki-roots = "=1.0.12"

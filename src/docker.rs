@@ -1,0 +1,92 @@
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::{net::UnixStream, time::timeout};
+
+use crate::error::{AppError, Result};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+pub struct Docker {
+    pub socket: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Port {
+    #[serde(rename(deserialize = "PublicPort"))]
+    pub public: Option<u16>,
+    #[serde(rename(deserialize = "PrivatePort"))]
+    pub private: u16,
+    #[serde(rename(deserialize = "Type"))]
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Container {
+    #[serde(rename(deserialize = "Id"))]
+    pub id: String,
+    #[serde(rename(deserialize = "Names"))]
+    pub names: Vec<String>,
+    #[serde(rename(deserialize = "Image"))]
+    pub image: String,
+    #[serde(rename(deserialize = "State"))]
+    pub state: String,
+    #[serde(rename(deserialize = "Status"))]
+    pub status: String,
+    #[serde(rename(deserialize = "Labels"), default, skip_serializing)]
+    pub labels: HashMap<String, String>,
+    #[serde(rename(deserialize = "Ports"), default)]
+    pub ports: Vec<Port>,
+}
+
+impl Docker {
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let failed = |e: &dyn std::fmt::Display| AppError::Docker(e.to_string());
+        let request = async {
+            let stream = UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| failed(&e))?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| failed(&e))?;
+            tokio::spawn(connection);
+            let request = Request::get(path)
+                .header("host", "docker")
+                .body(Empty::<Bytes>::new())
+                .map_err(|e| failed(&e))?;
+            let response = sender.send_request(request).await.map_err(|e| failed(&e))?;
+            let status = response.status();
+            let body = Limited::new(response.into_body(), MAX_BODY)
+                .collect()
+                .await
+                .map_err(|e| failed(&e))?
+                .to_bytes();
+            if !status.is_success() {
+                return Err(failed(&format!("{path}: {status}")));
+            }
+            serde_json::from_slice(&body).map_err(|e| failed(&e))
+        };
+        timeout(TIMEOUT, request).await.map_err(|e| failed(&e))?
+    }
+
+    pub async fn ping(&self) -> Result<()> {
+        self.get::<serde_json::Value>("/version").await.map(drop)
+    }
+
+    pub async fn arch(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Version {
+            #[serde(rename = "Arch")]
+            arch: String,
+        }
+        Ok(self.get::<Version>("/version").await?.arch)
+    }
+
+    pub async fn containers(&self) -> Result<Vec<Container>> {
+        self.get("/containers/json?all=1").await
+    }
+}

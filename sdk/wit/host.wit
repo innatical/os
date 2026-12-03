@@ -1,0 +1,97 @@
+package innatical:os@0.1.0;
+
+/// The app's own database. Each app gets a private SQLite file that is
+/// included in its backups.
+interface storage {
+    variant value {
+        null,
+        integer(s64),
+        real(f64),
+        text(string),
+        blob(list<u8>),
+    }
+
+    type row = list<value>;
+
+    record rows {
+        columns: list<string>,
+        rows: list<row>,
+    }
+
+    query: func(sql: string, params: list<value>) -> result<rows, string>;
+    execute: func(sql: string, params: list<value>) -> result<u64, string>;
+}
+
+/// Who is using the app right now.
+interface identity {
+    record person {
+        id: string,
+        name: string,
+        email: string,
+        admin: bool,
+    }
+
+    current: func() -> option<person>;
+}
+
+/// Values people set for the app, declared in its manifest.
+interface settings {
+    get: func(name: string) -> option<string>;
+}
+
+interface notify {
+    enum urgency {
+        quiet,
+        normal,
+        urgent,
+    }
+
+    send: func(title: string, body: string, urgency: urgency, action: option<string>);
+}
+
+interface schedule {
+    /// Asks the OS to call the app's `on-timer` export after `seconds`, with
+    /// `name` so the app knows which timer fired. Setting a name again moves it.
+    after: func(name: string, seconds: u64);
+    cancel: func(name: string);
+}
+
+/// The app's optional daemon: a container the OS runs next to it for heavy
+/// or long-running work. Requests go over a private channel only this app
+/// can reach.
+interface daemon {
+    record request {
+        method: string,
+        path: string,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
+    record response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
+    enum state {
+        stopped,
+        starting,
+        running,
+        failed,
+    }
+
+    /// Starts the daemon first if it isn't running.
+    call: func(request: request) -> result<response, string>;
+    status: func() -> state;
+}
+
+interface log {
+    enum level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    write: func(level: level, message: string);
+}

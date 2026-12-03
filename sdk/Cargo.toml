@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["cli", "examples/counter"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"

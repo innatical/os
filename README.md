@@ -1,0 +1,117 @@
+# innatical OS
+
+Install and manage Docker Compose apps on your own server from a web page on your network.
+
+No account needed. You can link it to innatical Cloud for remote access, but nothing is sent there until you do.
+
+## Build
+
+Needs stable Rust and Bun.
+
+```sh
+(cd ui && bun install --frozen-lockfile && bun run build)
+cargo build --release --locked
+```
+
+You get a single binary at `target/release/innos` with the UI built in.
+
+## Install
+
+```sh
+curl -fsSL https://innatical.cloud/install | sudo sh
+sudo innos setup-code
+```
+
+To install your own build, run `sudo sh install.sh target/release/innos` instead.
+
+This installs Docker and the Compose plugin if they're missing, and leaves a working Docker alone. Docker can be installed on Debian, Ubuntu, Fedora, RHEL, CentOS Stream, Rocky, AlmaLinux, Oracle Linux, Arch, openSUSE and most distributions based on Debian, Ubuntu or Arch. Anywhere else with systemd, install Docker with the Compose plugin first. Run it again to upgrade.
+
+Open `http://<your server>:8090` from the same network and enter the code. Then either:
+
+- Link innatical Cloud. You get your own address and sign in with your innatical ID. There's no local password, and plain HTTP is turned off.
+- Run it on your own. It switches to HTTPS with a self-signed certificate, which you can check against `sudo innos fingerprint` before creating your account.
+
+If Cloud is ever unreachable, `sudo innos use-local` switches you back to local HTTPS.
+
+### From your computer
+
+If you can reach the server over ssh, you can install and set it up without opening any ports. On macOS or Linux, get `innos` for your computer and point it at the server:
+
+```sh
+curl -fsSL https://innatical.cloud/install | sh -s -- --client
+innos install user@server
+```
+
+On a Mac, `--client` isn't needed. The server can be anything ssh accepts, including a Host from `~/.ssh/config`. If the server can't download releases itself, add `--archive innos-linux-x86_64.tar.gz` to upload one from your computer.
+
+It asks for your sudo password once if it needs it, runs the installer, then opens setup in your browser through an ssh tunnel with the setup code filled in. If you set it up on your own, it checks the server's certificate before opening the HTTPS page.
+
+Later, `innos connect user@server` opens the same tunnel to a server that's already installed. Keep it running while you use the page. The tunnel needs `AllowTcpForwarding` in the server's sshd, which is on by default.
+
+## Configure
+
+Optional, in `/etc/innos/config.json`:
+
+```json
+{
+  "listen": "0.0.0.0:8090",
+  "data_dir": "/var/lib/innos",
+  "docker_socket": "/var/run/docker.sock",
+  "api_url": "https://api.innatical.com",
+  "listen_local": "0.0.0.0:443",
+  "lan_ip": null
+}
+```
+
+## Security
+
+Anyone who can administer innatical OS can run any container, so treat that account like root. Claiming a new server takes the setup code, which only root can read. Until you pick one of the options above, the page is on plain HTTP, but only to private addresses, and it never carries a password.
+
+If you use Cloud:
+
+- The link key stays on the server. Linking needs your approval in Cloud and again on the server.
+- Remote access is one outgoing connection to our relay, which only passes encrypted traffic. The TLS key is made on the server and never leaves it.
+- App ports are closed to your network unless you allow an app on it. Apps using host networking need that.
+- Remote apps are private until you open them up. The dashboard is only for the linked account and asks for a recent sign-in.
+- Over Cloud, the page at your address loads its code from innatical Cloud and calls this server's API as you, so using it means trusting Cloud's code. The page built into this repo is for setup and for your home network.
+- Cloud traffic is speed limited and doesn't carry video. `local.<your address>` goes straight to the server at home over HTTPS without either limit. It's off by default because it puts your server's home network address in public DNS.
+
+## Try it in Docker
+
+```sh
+docker compose up --build --detach
+docker compose exec innos innos setup-code
+```
+
+Works on macOS and Linux. Open http://localhost:8090 and enter the code. It runs its own Docker inside, so test apps don't mix with your containers. Only ports 8080 to 8099 are published, so use those for apps. To wipe everything, run `docker compose down --volumes`.
+
+With [just](https://just.systems), `just up` runs it on the real API and `just up dev` on one running on your machine, port 3900. Each keeps its own data. `just reset real` or `just reset dev` wipes one.
+
+The container is privileged, so don't run a real server this way.
+
+## Develop
+
+```sh
+mkdir -p dev
+echo '{"listen":"127.0.0.1:8090","data_dir":"dev/data"}' > dev/config.json
+cargo run --locked -- --config dev/config.json
+(cd ui && bun run dev)
+```
+
+The tests build the example native app in `sdk/`, which needs `rustup target add wasm32-wasip2`. Native apps are loaded from `native/<id>/` in the data folder. See [`sdk/DESIGN.md`](sdk/DESIGN.md) for how they work.
+
+## Release
+
+Create a release in GitHub with a tag such as `v0.2.0`. GitHub Actions builds both architectures with that version, checks that each installs, adds them to the release, and updates `Cargo.toml` and `Cargo.lock` on `main`. The release stays a pre-release until the builds are ready.
+
+To test something that isn't ready, create a pre-release with a tag such as `v0.2.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with its own link:
+
+```sh
+curl -fsSL https://github.com/innatical/os/releases/download/v0.2.0-beta.1/install.sh | sudo sh
+```
+
+A server that has run a pre-release may not start on an older version, because its database has been migrated.
+
+## License
+
+[AGPL-3.0](LICENSE), except [`sdk/`](sdk), which is [MIT](sdk/LICENSE) so apps built on it can use any license. Copyright Innatical, LLC. The innatical name and logo aren't covered. Allo and Inter are under the SIL Open Font License.

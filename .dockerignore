@@ -1,0 +1,12 @@
+*
+!.cargo
+!Cargo.toml
+!Cargo.lock
+!install.sh
+!migrations
+!src
+!sdk/wit
+!docker/start.sh
+!ui
+ui/node_modules
+ui/dist

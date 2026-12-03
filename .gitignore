@@ -1,0 +1,6 @@
+/target
+/ui/node_modules
+/ui/dist
+/dev
+.DS_Store
+/sdk/target

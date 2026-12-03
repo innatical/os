@@ -1,0 +1,80 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+@plugin "tailwindcss-animate";
+
+@font-face {
+  font-family: "Allo";
+  src: url("./assets/fonts/allo-innatical.woff2") format("woff2");
+  font-weight: 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Allo";
+  src: url("./assets/fonts/allo-innatical-medium.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --ink: #f6f9ff;
+  --raised: #eff5ff;
+  --line: #dae8fe;
+  --mist: #495e80;
+  --background: #ffffff;
+  --foreground: #020a1b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #01040c;
+    --raised: #00245e;
+    --line: #002d72;
+    --mist: #a9b8d2;
+    --background: #020a1b;
+    --foreground: #ffffff;
+  }
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Allo", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+
+  --color-inndigo: #1e6feb;
+  --color-ink: var(--ink);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-mist: var(--mist);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-primary: #1e6feb;
+  --color-primary-foreground: #ffffff;
+  --color-muted-foreground: var(--mist);
+  --color-destructive: hsl(0 84% 60%);
+  --color-border: var(--line);
+  --color-input: var(--line);
+  --color-ring: #1e6feb;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-ink font-sans text-foreground antialiased;
+  }
+  h1,
+  h2 {
+    @apply font-display;
+  }
+}
+
+h1,
+h2,
+.font-display {
+  font-weight: 800;
+  letter-spacing: -0.015em;
+  word-spacing: 0.07em;
+}

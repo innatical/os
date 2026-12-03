@@ -1,0 +1,5 @@
+CREATE TABLE backup_schedule (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL,
+    hour INTEGER NOT NULL CHECK (hour BETWEEN 0 AND 23)
+) STRICT;

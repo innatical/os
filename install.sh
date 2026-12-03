@@ -1,0 +1,271 @@
+#!/bin/sh
+set -eu
+
+RELEASES=https://github.com/innatical/os/releases/latest/download
+DOCKER_REPO=https://download.docker.com/linux
+DOCKER_PACKAGES="docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+DOCKER_SOCKET=/var/run/docker.sock
+
+say() {
+    printf '%s\n' "$*"
+}
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+has() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+fetch() {
+    has curl || die "curl is required"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$2" "$1" || die "couldn't download $1"
+}
+
+check_system() {
+    [ "$(id -u)" = 0 ] || die "run this as root, for example with sudo"
+    [ "$(uname -s)" = Linux ] || die "innatical OS needs Linux"
+    [ -d /run/systemd/system ] || die "innatical OS needs systemd"
+    [ "$(getconf LONG_BIT)" = 64 ] || die "innatical OS needs a 64-bit system"
+    case "$(uname -m)" in
+        x86_64 | aarch64) arch=$(uname -m) ;;
+        *) die "innatical OS doesn't support $(uname -m)" ;;
+    esac
+    [ -r /etc/os-release ] || die "can't tell which distribution this is"
+    . /etc/os-release
+}
+
+get_innos() {
+    case "$1" in
+        "")
+            archive=innos-linux-$arch.tar.gz
+            say "Downloading innatical OS"
+            download "$archive"
+            ;;
+        *.tar.gz)
+            [ -f "$1" ] || die "$1 doesn't exist"
+            cp "$1" "$tmp/innos.tar.gz"
+            archive=innos.tar.gz
+            ;;
+        *)
+            [ -f "$1" ] || die "$1 doesn't exist"
+            unit=$(dirname "$0")/packaging/innos.service
+            [ -f "$unit" ] || die "run install.sh from a checkout to install a local binary"
+            cp "$1" "$tmp/innos"
+            cp "$unit" "$tmp/innos.service"
+            return
+            ;;
+    esac
+    tar -xzf "$tmp/$archive" -C "$tmp" innos innos.service || die "$archive isn't an innatical OS archive"
+}
+
+download() {
+    fetch "$RELEASES/$1" "$tmp/$1"
+    fetch "$RELEASES/$1.sha256" "$tmp/$1.sha256"
+    if has sha256sum; then
+        (cd "$tmp" && sha256sum -c "$1.sha256" >/dev/null)
+    else
+        (cd "$tmp" && shasum -a 256 -c "$1.sha256" >/dev/null)
+    fi || die "the download doesn't match its checksum"
+}
+
+install_client() {
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) archive=innos-macos-aarch64.tar.gz ;;
+        Darwin-x86_64) archive=innos-macos-x86_64.tar.gz ;;
+        Linux-x86_64 | Linux-aarch64) archive=innos-linux-$(uname -m).tar.gz ;;
+        *) die "innatical OS doesn't run on $(uname -s) $(uname -m)" ;;
+    esac
+    say "Downloading innatical OS"
+    download "$archive"
+    tar -xzf "$tmp/$archive" -C "$tmp" innos || die "$archive isn't an innatical OS archive"
+    if [ "$(id -u)" = 0 ] || [ -w /usr/local/bin ]; then
+        dir=/usr/local/bin
+    else
+        dir=$HOME/.local/bin
+    fi
+    mkdir -p "$dir"
+    install -m 0755 "$tmp/innos" "$dir/innos"
+    say ""
+    say "Installed innos to $dir."
+    case ":$PATH:" in
+        *":$dir:"*) ;;
+        *) say "Add $dir to your PATH to use it." ;;
+    esac
+    say "Run 'innos install <server>' to install innatical OS on a server over ssh."
+}
+
+unsupported() {
+    die "can't install Docker on ${PRETTY_NAME:-this system}. Install Docker with the Compose plugin, then run this again."
+}
+
+apt_install() {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$@"
+}
+
+add_apt_repo() {
+    grep -rqs download.docker.com /etc/apt/sources.list /etc/apt/sources.list.d && return
+    if [ -n "${UBUNTU_CODENAME:-}" ]; then
+        base=ubuntu
+        codename=$UBUNTU_CODENAME
+    else
+        base=debian
+        codename=${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}
+    fi
+    curl -fsIL -o /dev/null "$DOCKER_REPO/$base/dists/$codename/Release" || unsupported
+    install -m 0755 -d /etc/apt/keyrings || return
+    fetch "$DOCKER_REPO/$base/gpg" "$tmp/docker.asc"
+    install -m 0644 "$tmp/docker.asc" /etc/apt/keyrings/docker.asc || return
+    cat >/etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: $DOCKER_REPO/$base
+Suites: $codename
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+}
+
+add_dnf_repo() {
+    grep -rqs download.docker.com /etc/yum.repos.d && return
+    case "$ID" in
+        fedora | centos | rhel | rocky) base=$ID ;;
+        almalinux) base=alma ;;
+        ol) base=oracle ;;
+        *) unsupported ;;
+    esac
+    fetch "$DOCKER_REPO/$base/docker-ce.repo" "$tmp/docker-ce.repo"
+    install -m 0644 "$tmp/docker-ce.repo" /etc/yum.repos.d/docker-ce.repo
+}
+
+package_manager() {
+    [ -e /run/ostree-booted ] && unsupported
+    for manager in apt-get dnf pacman zypper; do
+        has "$manager" && return
+    done
+    unsupported
+}
+
+install_docker() {
+    package_manager
+    say "Installing Docker"
+    case "$manager" in
+        apt-get)
+            apt-get update &&
+                apt_install ca-certificates curl &&
+                add_apt_repo &&
+                apt-get update &&
+                apt_install $DOCKER_PACKAGES
+            ;;
+        dnf)
+            add_dnf_repo &&
+                dnf install -y $DOCKER_PACKAGES
+            ;;
+        pacman) pacman -S --needed --noconfirm docker docker-compose ;;
+        zypper) zypper --non-interactive install docker docker-compose ;;
+    esac || die "Docker didn't install. If it conflicts with another package, remove that package and run this again."
+}
+
+install_compose() {
+    package_manager
+    say "Installing Docker Compose"
+    case "$manager" in
+        apt-get)
+            apt-get update || die "couldn't update the package list"
+            if dpkg -s docker-ce >/dev/null 2>&1; then
+                apt_install docker-compose-plugin
+            elif apt-cache show docker-compose-v2 >/dev/null 2>&1; then
+                apt_install docker-compose-v2
+            else
+                apt_install docker-compose
+            fi
+            ;;
+        dnf)
+            if rpm -q docker-ce >/dev/null 2>&1; then
+                dnf install -y docker-compose-plugin
+            else
+                dnf install -y docker-compose
+            fi
+            ;;
+        pacman) pacman -S --needed --noconfirm docker-compose ;;
+        zypper) zypper --non-interactive install docker-compose ;;
+    esac || die "Docker Compose didn't install. Install the Compose plugin, then run this again."
+}
+
+# The service can't see plugins in a home directory.
+compose_works() {
+    HOME=/nonexistent docker compose version >/dev/null 2>&1
+}
+
+docker_works() {
+    docker --host "unix://$DOCKER_SOCKET" info >/dev/null 2>&1
+}
+
+ensure_docker() {
+    if has docker; then
+        case "$(docker --version 2>/dev/null)" in
+            *podman*) die "the docker command here is Podman. Remove podman-docker and run this again." ;;
+        esac
+    else
+        [ ! -e /snap/bin/docker ] || die "the Docker snap isn't supported. Remove it and run this again."
+        install_docker
+    fi
+    compose_works || install_compose
+    compose_works || die "Docker Compose still isn't available. Install the Compose plugin, then run this again."
+    docker_works || systemctl enable --now docker.service || die "Docker didn't start. Check: journalctl -u docker"
+    docker_works || die "Docker isn't reachable at $DOCKER_SOCKET. Check: journalctl -u docker"
+}
+
+install_innos() {
+    say "Installing innatical OS"
+    install -m 0755 "$tmp/innos" /usr/local/bin/innos
+    install -m 0644 "$tmp/innos.service" /etc/systemd/system/innos.service
+    systemctl daemon-reload
+    systemctl enable innos.service
+    systemctl restart innos.service
+    sleep 2
+    systemctl is-active --quiet innos.service || die "innatical OS didn't start. Check: journalctl -u innos"
+}
+
+finish() {
+    [ -z "$connect" ] || return 0
+    say ""
+    say "innatical OS is running."
+    say "If this is a new server, run 'sudo innos setup-code', then open http://<this server>:8090 from the same network."
+    say "Or skip the network: run 'innos connect <this server>' on your computer to set it up over ssh."
+    if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+        say "firewalld is on. If the page doesn't load, run: sudo firewall-cmd --permanent --add-port=8090/tcp && sudo firewall-cmd --reload"
+    elif has ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        say "ufw is on. If the page doesn't load, run: sudo ufw allow 8090/tcp"
+    fi
+}
+
+main() {
+    client=
+    connect=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --client) client=1 ;;
+            --connect) connect=1 ;;
+            *) break ;;
+        esac
+        shift
+    done
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    if [ -n "$client" ] || [ "$(uname -s)" = Darwin ]; then
+        install_client
+        return
+    fi
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    export PATH
+    check_system
+    get_innos "${1:-}"
+    ensure_docker
+    install_innos
+    finish
+}
+
+main "$@"

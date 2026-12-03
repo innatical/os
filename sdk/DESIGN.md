@@ -1,0 +1,133 @@
+# Native apps
+
+How apps built for innatical OS work. This is the plan the SDK is built against; it changes as the first apps find gaps.
+
+## The shape of an app
+
+A native app is a WebAssembly component plus a manifest, and optionally a daemon.
+
+- **The component** holds the app's logic and UI. The OS runs it with wasmtime and calls into it to draw screens and widgets, handle clicks, answer searches and react to timers. It can only reach what the OS hands it.
+- **The manifest** (`innatical.toml`) names the app and declares what it needs.
+- **The daemon** is an optional container for work that doesn't fit a component: heavy processing, long-running servers, existing software, anything that needs the full Linux toolbox.
+
+The interface between the app and the OS is written in WIT (`wit/`), so any language with WebAssembly component tooling can build an app. Rust gets the `innatical-sdk` crate on top of the generated bindings.
+
+Existing software from the store keeps running as plain Docker apps. Native is for apps that want to feel part of the OS.
+
+## Manifest
+
+```toml
+id = "notes"
+name = "Notes"
+version = "1.0.0"
+icon = "icon.svg"
+component = "notes.wasm"
+
+[permissions]
+notifications = true
+http = ["api.github.com"]
+
+[[settings]]
+id = "SORT"
+name = "Sort notes by"
+kind = "choice"
+choices = [["edited", "Last edited"], ["title", "Title"]]
+default = "edited"
+
+[[widgets]]
+name = "recent"
+title = "Recent notes"
+sizes = ["small", "medium"]
+
+[[actions]]
+title = "New note"
+route = "/new"
+
+[daemon]
+image = "ghcr.io/example/notes-indexer:1.0.0"
+run = "on-demand"
+idle_stop_minutes = 10
+memory_mb = 512
+network = []
+```
+
+Actions appear when someone right-clicks or long-presses the app's icon on the home screen, and open the app at that route. An app can have up to six.
+
+Settings use the same kinds as store apps. Permissions are shown when someone installs the app and can't be widened by an update without asking again.
+
+## What the OS gives an app
+
+| Interface | What it does |
+| --- | --- |
+| `storage` | A private SQLite database, included in the app's backups |
+| `identity` | Who is using the app |
+| `settings` | Values from the manifest's settings |
+| `notify` | Notifications, if allowed |
+| `schedule` | Timers that call the app back, even when nobody has it open |
+| `daemon` | Requests to the app's own daemon, starting it when needed |
+| `log` | Lines in the app's log |
+| `wasi:http` outgoing | Web requests to the sites listed under `permissions.http` |
+
+## What an app gives the OS
+
+| Interface | What it does |
+| --- | --- |
+| `app.view`, `app.handle` | Draw a screen for a route, and answer clicks and form submissions with the next screen |
+| `app.upgrade` | Create or migrate tables after install and each update |
+| `widgets` | Draw home screen widgets and answer presses on them |
+| `search` | Results for the desktop search |
+| `events` | Timers firing and messages from the daemon |
+
+## UI
+
+Apps don't ship HTML or JavaScript. They return a tree of nodes (stacks, text, buttons, rows, stats, form fields and so on, see `wit/ui.wit`) and the desktop draws it with the same components as the OS's own apps.
+
+- Every app looks and behaves like the OS, whatever language it's written in.
+- Widgets are the same trees, small, with a refresh interval.
+- No app code runs on the desktop's address. The desktop holds the person's session with their server, so app JavaScript there could act as them.
+
+Screens are stateless calls: the OS sends the route and the state the app returned last time, and the app returns the next tree. Richer pieces, like a text editor, will be OS components apps can place in their tree.
+
+## Daemons
+
+A daemon is a container the OS runs for one native app.
+
+- **Private channel.** The component reaches it with `daemon.call`, over a channel only that app can use. The daemon has no published ports.
+- **Talking back.** The daemon can reach a small OS API on the same channel: send a message to its component (delivered to `events.on-daemon`), ask for a widget to refresh, or send a notification if the app may.
+- **When it runs.** `run = "on-demand"` starts it on the first call and stops it after `idle_stop_minutes` without calls. `run = "always"` keeps it running in the background, which people approve at install.
+- **Limits.** Memory and CPU limits come from the manifest. It has no network access unless `network` lists sites, or `["internet"]` for any.
+- **Data.** Its volumes are backed up with the app.
+- **SDK.** The `innatical-daemon` crate helps a Rust daemon serve the channel and call the OS, but any language that speaks HTTP over a Unix socket works.
+
+## Versions
+
+The WIT package is versioned (`innatical:os@0.1.0`). The OS keeps running apps built against older versions it still supports, and the manifest says which version an app targets.
+
+## Building and installing
+
+The `innatical` command-line tool (`cli/`) sets up Rust, creates apps, builds them and installs them:
+
+```sh
+cargo install --git https://github.com/innatical/os innatical-cli
+innatical setup
+innatical new my-app
+cd my-app
+innatical login https://adam.innatical.cloud
+innatical push
+```
+
+`innatical build` packs an app into an `.inapp` file: a gzipped tar holding `innatical.toml`, `app.wasm` and the icon, with nothing else and no folders. The OS installs one from the desktop (Settings > Developer > Install from file) or from the tool. An install is unpacked into a new folder and only replaces the running version once it loads; if it doesn't, the previous version keeps running. The app's data in `native-data/` stays across updates.
+
+The tool signs in with a developer token made in Settings > Developer. A token can only install and remove native apps, can't act as the owner, and works through the server's Cloud address or its address at home. When the server's certificate isn't from a public authority, the tool shows its fingerprint once and remembers it.
+
+## Distribution
+
+The store catalog gains native entries: the component and manifest by URL with checksums, and the daemon image pinned by digest. Signing comes later.
+
+## First steps
+
+1. The host in the OS: load a component, give it `storage`, `log` and `settings`, and call `app` and `widgets`.
+2. The Rust SDK, with builders for UI trees.
+3. The desktop renderer for trees, app windows and a widget area on the home screen.
+4. Notes, built only with the SDK.
+5. Daemons, `schedule`, `notify` and outgoing HTTP.

@@ -11,7 +11,11 @@ struct Ui;
 
 pub async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    let path = if path.is_empty() { "index.html" } else { path };
+    let path = if path.is_empty() || path == "basic" {
+        "index.html"
+    } else {
+        path
+    };
     match Ui::get(path) {
         Some(file) => respond(path, file),
         None => StatusCode::NOT_FOUND.into_response(),

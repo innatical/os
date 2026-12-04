@@ -14,6 +14,7 @@ use innos::{
     auth::{self, Auth},
     client,
     config::Config,
+    desktop::Desktop,
     docker::Docker,
     files::Files,
     front::{self, Front},
@@ -182,6 +183,8 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let tunnel_store = store.clone();
     let remote = Remote::new(&config.api_url, store.clone(), &data_dir)?;
     tokio::spawn(remote.clone().keep_checking());
+    let desktop = Desktop::new(&config.desktop_url, store.clone(), &data_dir)?;
+    tokio::spawn(desktop.clone().keep_fresh());
     tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(3600));
         loop {
@@ -228,6 +231,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         store: tunnel_store.clone(),
         setup: api::setup_router(server),
         dashboard: app.clone(),
+        desktop,
         tls: front::local_tls(&data_dir)?,
     });
     let gate = Arc::new(Gate {

@@ -1,0 +1,404 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+
+use aws_lc_rs::{
+    digest,
+    signature::{ML_DSA_65, UnparsedPublicKey},
+};
+use axum::{
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::{BodyExt, Limited};
+use hyper::{Uri, body::Bytes};
+use serde::Deserialize;
+use tokio::time::{interval, timeout};
+
+use crate::{
+    error::{AppError, Result},
+    remote::{Http, allowed_url, http_client},
+    store::{Mode, Store},
+};
+
+const CONTEXT: &[u8] = b"innatical desktop\n";
+const PUBLIC_KEY: &str = include_str!("desktop.pub");
+const MAX_MANIFEST: usize = 256 * 1024;
+const MAX_SIGNATURE: usize = 8 * 1024;
+const MAX_FILE: usize = 32 * 1024 * 1024;
+const MAX_TOTAL: usize = 128 * 1024 * 1024;
+const MAX_FILES: usize = 1000;
+const TIMEOUT: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_secs(15 * 60);
+const FRESH: Duration = Duration::from_secs(6 * 3600);
+const ENTRY: &str = "desktop.js";
+const STYLE: &str = "desktop.css";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    built: u64,
+    files: BTreeMap<String, String>,
+}
+
+struct Bundle {
+    built: u64,
+    files: HashMap<String, Bytes>,
+}
+
+pub struct Desktop {
+    url: String,
+    dir: PathBuf,
+    key: Vec<u8>,
+    http: Http,
+    store: Store,
+    bundle: RwLock<Option<Arc<Bundle>>>,
+    checked: Mutex<Option<Instant>>,
+}
+
+impl Desktop {
+    pub fn new(url: &str, store: Store, data_dir: &Path) -> Result<Arc<Self>, String> {
+        let url = url.trim_end_matches('/').to_owned();
+        if !allowed_url(&url) {
+            return Err(format!("desktop_url: {url} must use https"));
+        }
+        let key = STANDARD
+            .decode(PUBLIC_KEY.trim())
+            .map_err(|e| format!("desktop key: {e}"))?;
+        let dir = data_dir.join("desktop");
+        let bundle = match load(&key, &dir) {
+            Ok(bundle) => bundle.map(Arc::new),
+            Err(error) => {
+                tracing::warn!(%error, "ignoring the saved desktop");
+                None
+            }
+        };
+        Ok(Arc::new(Self {
+            url,
+            dir,
+            key,
+            http: http_client()?,
+            store,
+            bundle: RwLock::new(bundle),
+            checked: Mutex::default(),
+        }))
+    }
+
+    fn current(&self) -> Option<Arc<Bundle>> {
+        self.bundle.read().unwrap().clone()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.current().is_some()
+    }
+
+    pub fn shell(&self) -> Option<Response> {
+        self.current().map(|_| page("", "'self'"))
+    }
+
+    pub fn file(&self, path: &str) -> Option<Response> {
+        let bundle = self.current()?;
+        let data = bundle.files.get(path)?.clone();
+        let cache = if path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        let headers = [
+            (header::CONTENT_TYPE, kind(path)),
+            (header::CACHE_CONTROL, cache),
+        ];
+        Some((headers, data).into_response())
+    }
+
+    pub async fn keep_fresh(self: Arc<Self>) {
+        let mut every = interval(TICK);
+        loop {
+            every.tick().await;
+            let due = self.current().is_none()
+                || self
+                    .checked
+                    .lock()
+                    .unwrap()
+                    .is_none_or(|at| at.elapsed() >= FRESH);
+            if !due || !matches!(self.store.mode().await, Ok(Mode::Local)) {
+                continue;
+            }
+            match self.refresh().await {
+                Ok(()) => *self.checked.lock().unwrap() = Some(Instant::now()),
+                Err(error) => tracing::warn!(%error, "fetching the desktop"),
+            }
+        }
+    }
+
+    async fn refresh(&self) -> Result<()> {
+        let raw = self.fetch("manifest.json", MAX_MANIFEST).await?;
+        let signature = self.fetch("manifest.sig", MAX_SIGNATURE).await?;
+        let manifest = open(&self.key, &raw, &signature)?;
+        if self.current().is_some_and(|b| b.built >= manifest.built) {
+            return Ok(());
+        }
+        let mut files = HashMap::new();
+        let mut total = 0;
+        for (name, hash) in &manifest.files {
+            let data = self.fetch(name, MAX_FILE).await?;
+            total += data.len();
+            if total > MAX_TOTAL {
+                return Err(AppError::Innatical("desktop is too large".into()));
+            }
+            check(name, hash, &data)?;
+            files.insert(name.clone(), data);
+        }
+        let dir = self.dir.clone();
+        let (raw_copy, signature_copy, saved) = (raw.clone(), signature.clone(), files.clone());
+        tokio::task::spawn_blocking(move || save(&dir, &raw_copy, &signature_copy, &saved))
+            .await
+            .map_err(AppError::internal)??;
+        let built = manifest.built;
+        *self.bundle.write().unwrap() = Some(Arc::new(Bundle { built, files }));
+        tracing::info!(built, "desktop updated");
+        Ok(())
+    }
+
+    async fn fetch(&self, name: &str, limit: usize) -> Result<Bytes> {
+        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(format!("{name}: {e}"));
+        let uri: Uri = format!("{}/{name}", self.url)
+            .parse()
+            .map_err(|e| failed(&e))?;
+        let fetch = async {
+            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
+            if response.status() != StatusCode::OK {
+                return Err(failed(&response.status()));
+            }
+            Limited::new(response.into_body(), limit)
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .map_err(|e| failed(&e))
+        };
+        timeout(TIMEOUT, fetch).await.map_err(|e| failed(&e))?
+    }
+}
+
+pub fn page(origin: &str, sources: &str) -> Response {
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>innatical</title>
+<link rel="icon" href="{origin}/favicon.ico">
+<link rel="stylesheet" href="{origin}/desktop/{STYLE}" crossorigin>
+<script type="module" src="{origin}/desktop/{ENTRY}"></script>
+</head>
+<body><div id="app"></div></body>
+</html>
+"#
+    );
+    let policy = format!(
+        "default-src 'none'; script-src {sources}; style-src {sources}; font-src {sources}; \
+         img-src {sources} 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; \
+         base-uri 'none'; form-action 'none'; \
+         frame-ancestors 'none'"
+    );
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+        (header::CONTENT_SECURITY_POLICY, policy),
+        (header::CACHE_CONTROL, "no-store".to_owned()),
+        (header::REFERRER_POLICY, "no-referrer".to_owned()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (header::X_FRAME_OPTIONS, "DENY".to_owned()),
+    ];
+    (headers, html).into_response()
+}
+
+fn open(key: &[u8], raw: &[u8], signature: &[u8]) -> Result<Manifest> {
+    let invalid = |why: &str| AppError::Innatical(format!("desktop manifest: {why}"));
+    let mut message = CONTEXT.to_vec();
+    message.extend_from_slice(raw);
+    UnparsedPublicKey::new(&ML_DSA_65, key)
+        .verify(&message, signature)
+        .map_err(|_| invalid("bad signature"))?;
+    let manifest: Manifest = serde_json::from_slice(raw).map_err(|e| invalid(&e.to_string()))?;
+    if manifest.files.len() > MAX_FILES {
+        return Err(invalid("too many files"));
+    }
+    if !manifest.files.contains_key(ENTRY) || !manifest.files.contains_key(STYLE) {
+        return Err(invalid("missing the entry files"));
+    }
+    for (name, hash) in &manifest.files {
+        let hex = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+        if !safe(name) || !hex {
+            return Err(invalid(name));
+        }
+    }
+    Ok(manifest)
+}
+
+fn safe(name: &str) -> bool {
+    name.len() <= 200
+        && name.split('/').count() <= 2
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+fn check(name: &str, hash: &str, data: &[u8]) -> Result<()> {
+    let actual = digest::digest(&digest::SHA256, data);
+    let actual: String = actual.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if actual.eq_ignore_ascii_case(hash) {
+        Ok(())
+    } else {
+        Err(AppError::Innatical(format!("desktop file {name} changed")))
+    }
+}
+
+fn load(key: &[u8], dir: &Path) -> Result<Option<Bundle>> {
+    let raw = match fs::read(dir.join("manifest.json")) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let signature = fs::read(dir.join("manifest.sig"))?;
+    let manifest = open(key, &raw, &signature)?;
+    let mut files = HashMap::new();
+    for (name, hash) in manifest.files {
+        let data = fs::read(dir.join("files").join(&name))?;
+        check(&name, &hash, &data)?;
+        files.insert(name, Bytes::from(data));
+    }
+    Ok(Some(Bundle {
+        built: manifest.built,
+        files,
+    }))
+}
+
+fn save(dir: &Path, raw: &[u8], signature: &[u8], files: &HashMap<String, Bytes>) -> Result<()> {
+    let fresh = dir.with_extension("new");
+    let old = dir.with_extension("old");
+    for path in [&fresh, &old] {
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    for (name, data) in files {
+        let path = fresh.join("files").join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, data)?;
+    }
+    fs::write(fresh.join("manifest.sig"), signature)?;
+    fs::write(fresh.join("manifest.json"), raw)?;
+    match fs::rename(dir, &old) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    fs::rename(&fresh, dir)?;
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
+fn kind(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or_default() {
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "json" => "application/json",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    use super::*;
+
+    fn signed(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32]).unwrap();
+        let mut message = CONTEXT.to_vec();
+        message.extend_from_slice(raw);
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let len = pair.sign(&message, &mut signature).unwrap();
+        signature.truncate(len);
+        (pair.public_key().as_ref().to_vec(), signature)
+    }
+
+    fn hash(data: &[u8]) -> String {
+        let digest = digest::digest(&digest::SHA256, data);
+        digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn manifest(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let files: BTreeMap<_, _> = files.iter().map(|(n, d)| (*n, hash(d))).collect();
+        serde_json::to_vec(&serde_json::json!({ "built": 5, "files": files })).unwrap()
+    }
+
+    #[test]
+    fn the_pinned_key_parses() {
+        let key = STANDARD.decode(PUBLIC_KEY.trim()).unwrap();
+        assert_eq!(key.len(), 1952);
+    }
+
+    #[test]
+    fn opens_only_signed_manifests() {
+        let raw = manifest(&[(ENTRY, b"js"), (STYLE, b"css")]);
+        let (key, signature) = signed(&raw);
+        assert_eq!(open(&key, &raw, &signature).unwrap().built, 5);
+        let mut tampered = raw.clone();
+        tampered[2] ^= 1;
+        assert!(open(&key, &tampered, &signature).is_err());
+        let pinned = STANDARD.decode(PUBLIC_KEY.trim()).unwrap();
+        assert!(open(&pinned, &raw, &signature).is_err());
+    }
+
+    #[test]
+    fn refuses_unsafe_names() {
+        for name in ["../x.js", "/x.js", "a/b/c.js", ".hidden", "a//b", "x y.js"] {
+            let raw = manifest(&[(ENTRY, b"js"), (STYLE, b"css"), (name, b"x")]);
+            let (key, signature) = signed(&raw);
+            assert!(open(&key, &raw, &signature).is_err(), "{name}");
+        }
+        assert!(safe("assets/index-Bx1_9.js"));
+    }
+
+    #[test]
+    fn saves_and_loads_a_bundle() {
+        let dir = std::env::temp_dir().join(format!("innos-desktop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let raw = manifest(&[(ENTRY, b"js"), (STYLE, b"css"), ("assets/a.woff2", b"font")]);
+        let (key, signature) = signed(&raw);
+        let files: HashMap<_, _> = [(ENTRY, "js"), (STYLE, "css"), ("assets/a.woff2", "font")]
+            .into_iter()
+            .map(|(n, d)| (n.to_owned(), Bytes::from(d)))
+            .collect();
+        let target = dir.join("desktop");
+        save(&target, &raw, &signature, &files).unwrap();
+        save(&target, &raw, &signature, &files).unwrap();
+        let bundle = load(&key, &target).unwrap().unwrap();
+        assert_eq!(bundle.files[ENTRY], Bytes::from("js"));
+        fs::write(target.join("files").join(STYLE), "changed").unwrap();
+        assert!(load(&key, &target).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -195,7 +195,12 @@ impl Auth {
     async fn start_session(&self, user_id: &str) -> Result<String> {
         let token = URL_SAFE_NO_PAD.encode(random::<32>()?);
         self.store
-            .create_session(sha256(&token).as_ref(), user_id, SESSION_TTL)
+            .create_session(
+                sha256(&token).as_ref(),
+                sha256(&media_key(&token)).as_ref(),
+                user_id,
+                SESSION_TTL,
+            )
             .await?;
         Ok(token)
     }
@@ -294,9 +299,17 @@ impl Auth {
         self.store.session_user(sha256(token).as_ref()).await
     }
 
+    pub async fn media_user(&self, key: &str) -> Result<Option<User>> {
+        self.store.media_user(sha256(key).as_ref()).await
+    }
+
     pub async fn logout(&self, token: &str) -> Result<()> {
         self.store.delete_session(sha256(token).as_ref()).await
     }
+}
+
+pub fn media_key(token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(sha256(&format!("innos media\n{token}")))
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {

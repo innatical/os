@@ -18,6 +18,7 @@ use innos::{
     api::{self, Server},
     apps::Apps,
     auth::{self, Auth},
+    desktop::Desktop,
     docker::Docker,
     error::AppError,
     files::Files,
@@ -164,10 +165,12 @@ async fn harness_with(api_url: &str) -> Harness {
         updater: innos::update::Updater::new(&dir),
         data_dir: dir.clone(),
     });
+    let desktop = Desktop::new("https://desktop.invalid", store.clone(), &dir).unwrap();
     let front = Front {
         store: front_store,
         setup: api::setup_router(server.clone()),
         dashboard: api::router(server),
+        desktop,
         tls: front::local_tls(&dir).unwrap(),
     };
     Harness {
@@ -1505,6 +1508,74 @@ async fn keeps_each_persons_home_screen() {
     let (status, _) = server.call("PUT", "/api/home", &token, big).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _) = server.get("/api/home", "nope").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn media_keys_only_read_files() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let bearer = format!("Bearer {token}");
+    let (status, _, _) = server
+        .raw(
+            "PUT",
+            "/api/files/content?path=a.txt",
+            &[("authorization", bearer.as_str())],
+            b"hello",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, status_reply) = server.get("/api/status", &token).await;
+    let key = status_reply["media_key"].as_str().unwrap().to_owned();
+    assert_ne!(key, token);
+    let (_, anonymous) = server.get("/api/status", "").await;
+    assert!(anonymous["media_key"].is_null());
+
+    let (status, _, body) = server
+        .raw(
+            "GET",
+            &format!("/api/files/content?path=a.txt&key={key}"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"hello");
+    let (status, _, _) = server
+        .raw(
+            "GET",
+            &format!("/api/files/archive?path=a.txt&key={key}"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = server
+        .raw("GET", "/api/files/content?path=a.txt&key=nope", &[], b"")
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = server.get("/api/files?path=", &key).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = server
+        .raw(
+            "PUT",
+            &format!("/api/files/content?path=b.txt&key={key}"),
+            &[],
+            b"x",
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = server.call("POST", "/api/logout", &token, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = server
+        .raw(
+            "GET",
+            &format!("/api/files/content?path=a.txt&key={key}"),
+            &[],
+            b"",
+        )
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 

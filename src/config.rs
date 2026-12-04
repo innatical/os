@@ -14,6 +14,7 @@ pub struct Config {
     pub files_root: PathBuf,
     pub docker_socket: PathBuf,
     pub api_url: String,
+    pub desktop_url: String,
     pub listen_local: SocketAddr,
     pub lan_ip: Option<Ipv4Addr>,
     pub relay_connect: Option<String>,
@@ -28,6 +29,7 @@ impl Default for Config {
             files_root: "/".into(),
             docker_socket: "/var/run/docker.sock".into(),
             api_url: "https://api.innatical.com".into(),
+            desktop_url: "https://cloud.innatical.com/desktop".into(),
             listen_local: ([0, 0, 0, 0], 443).into(),
             lan_ip: None,
             relay_connect: None,
@@ -47,6 +49,12 @@ impl Config {
         };
         if let Some(url) = env::var("INNOS_API_URL").ok().filter(|url| !url.is_empty()) {
             config.api_url = url;
+        }
+        if let Some(url) = env::var("INNOS_DESKTOP_URL")
+            .ok()
+            .filter(|url| !url.is_empty())
+        {
+            config.desktop_url = url;
         }
         Ok(config)
     }

@@ -43,7 +43,17 @@ const POLL: Duration = Duration::from_secs(3);
 const MAX_BODY: usize = 64 * 1024;
 const MAX_STORE: usize = 16 * 1024 * 1024;
 
-type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub(crate) type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+pub(crate) fn http_client() -> Result<Http, String> {
+    let connector = HttpsConnectorBuilder::new()
+        .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
+        .map_err(|e| e.to_string())?
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
 
 pub struct Remote {
     api_url: String,
@@ -194,7 +204,7 @@ fn origin(url: &str) -> Option<String> {
     Some(format!("{}://{host}{port}", uri.scheme_str()?))
 }
 
-fn allowed_url(url: &str) -> bool {
+pub(crate) fn allowed_url(url: &str) -> bool {
     let Ok(uri) = url.parse::<Uri>() else {
         return false;
     };
@@ -223,15 +233,9 @@ impl Remote {
         if !allowed_url(&api_url) {
             return Err(format!("api_url: {api_url} must use https"));
         }
-        let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(aws_lc_rs::default_provider())
-            .map_err(|e| e.to_string())?
-            .https_or_http()
-            .enable_http1()
-            .build();
         Ok(Arc::new(Self {
             api_url,
-            http: Client::builder(TokioExecutor::new()).build(connector),
+            http: http_client()?,
             store,
             key_path: data_dir.join("device.key"),
             data_dir: data_dir.to_owned(),

@@ -170,12 +170,19 @@ impl Store {
         )
     }
 
-    pub async fn create_session(&self, token_hash: &[u8], user: &str, ttl: Duration) -> Result<()> {
+    pub async fn create_session(
+        &self,
+        token_hash: &[u8],
+        media_hash: &[u8],
+        user: &str,
+        ttl: Duration,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, expires_at)
-             VALUES ($1, $2, unixepoch() + $3)",
+            "INSERT INTO sessions (token_hash, media_hash, user_id, expires_at)
+             VALUES ($1, $2, $3, unixepoch() + $4)",
         )
         .bind(token_hash)
+        .bind(media_hash)
         .bind(user)
         .bind(ttl.as_secs().cast_signed())
         .execute(&self.0)
@@ -189,6 +196,16 @@ impl Store {
              WHERE s.token_hash = $1 AND s.expires_at > unixepoch()",
         )
         .bind(token_hash)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub async fn media_user(&self, media_hash: &[u8]) -> Result<Option<User>> {
+        Ok(sqlx::query_as(
+            "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.media_hash = $1 AND s.expires_at > unixepoch()",
+        )
+        .bind(media_hash)
         .fetch_optional(&self.0)
         .await?)
     }

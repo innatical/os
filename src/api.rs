@@ -243,6 +243,26 @@ impl FromRequestParts<AppState> for SignedIn {
     }
 }
 
+struct Reader;
+
+impl FromRequestParts<AppState> for Reader {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        let key = files::query_values(parts.uri.query().unwrap_or_default(), "key")
+            .and_then(|keys| keys.into_iter().next());
+        let user = match key {
+            Some(key) => state.auth.media_user(&key).await?,
+            None => Some(current_user(parts, state).await?),
+        };
+        match user {
+            Some(user) if user.role == auth::ADMIN => Ok(Self),
+            Some(_) => Err(AppError::Api(StatusCode::FORBIDDEN, "forbidden")),
+            None => Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated")),
+        }
+    }
+}
+
 struct Developer;
 
 impl FromRequestParts<AppState> for Developer {
@@ -283,10 +303,14 @@ async fn status(
     cloud: Option<Extension<Owner>>,
     token: Result<Token>,
 ) -> Result<Json<Value>> {
-    let user = match (&cloud, token) {
-        (Some(Extension(Owner(link))), _) => Some(owner(link)),
-        (None, Ok(Token(token))) => state.auth.user(&token).await?,
-        (None, Err(_)) => None,
+    let (user, media_key) = match (&cloud, token) {
+        (Some(Extension(Owner(link))), _) => (Some(owner(link)), None),
+        (None, Ok(Token(token))) => {
+            let user = state.auth.user(&token).await?;
+            let key = user.as_ref().map(|_| auth::media_key(&token));
+            (user, key)
+        }
+        (None, Err(_)) => (None, None),
     };
     Ok(Json(json!({
         "mode": state.auth.mode().await?,
@@ -294,6 +318,7 @@ async fn status(
         "cloud": cloud.is_some(),
         "cloud_url": cloud.and_then(|_| state.remote.cloud_url()),
         "user": user,
+        "media_key": media_key,
     })))
 }
 
@@ -1021,7 +1046,7 @@ struct Download {
 
 async fn download_file(
     State(state): State<AppState>,
-    _: Admin,
+    _: Reader,
     method: axum::http::Method,
     headers: HeaderMap,
     Query(query): Query<Download>,
@@ -1069,7 +1094,7 @@ async fn upload_file(
 
 async fn archive_files(
     State(state): State<AppState>,
-    _: Admin,
+    _: Reader,
     RawQuery(query): RawQuery,
 ) -> Result<Response> {
     let paths =

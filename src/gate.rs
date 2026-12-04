@@ -220,7 +220,7 @@ impl Gate {
             None if ask.method == Method::GET && ask.uri.path() == "/" => {
                 Ok(self.remote.desktop().map_or_else(
                     || page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"),
-                    |origin| desktop(&origin),
+                    |origin| crate::desktop::page(&origin, &origin),
                 ))
             }
             None => Ok(page(StatusCode::NOT_FOUND, "Not found")),
@@ -362,40 +362,6 @@ fn developer(ask: &Ask) -> bool {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|token| token.starts_with(crate::auth::DEV_TOKEN_PREFIX))
-}
-
-fn desktop(origin: &str) -> Response {
-    let html = format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>innatical Cloud</title>
-<link rel="icon" href="{origin}/favicon.ico">
-<link rel="stylesheet" href="{origin}/desktop/desktop.css" crossorigin>
-<script type="module" src="{origin}/desktop/desktop.js"></script>
-</head>
-<body><div id="app"></div></body>
-</html>
-"#
-    );
-    let policy = format!(
-        "default-src 'none'; script-src {origin}; style-src {origin}; font-src {origin}; \
-         img-src {origin} 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; \
-         base-uri 'none'; form-action 'none'; \
-         frame-ancestors 'none'"
-    );
-    let headers = [
-        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
-        (header::CONTENT_SECURITY_POLICY, policy),
-        (header::CACHE_CONTROL, "no-store".to_owned()),
-        (header::REFERRER_POLICY, "no-referrer".to_owned()),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
-        (header::X_FRAME_OPTIONS, "DENY".to_owned()),
-    ];
-    (headers, html).into_response()
 }
 
 const SHORT_CLIP: u64 = 16 * 1024 * 1024;

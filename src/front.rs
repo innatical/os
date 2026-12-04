@@ -29,6 +29,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 use crate::{
+    desktop::Desktop,
     error::{AppError, Result},
     store::{Mode, Store},
     tls::write_private,
@@ -41,6 +42,7 @@ pub struct Front {
     pub store: Store,
     pub setup: Router,
     pub dashboard: Router,
+    pub desktop: Arc<Desktop>,
     pub tls: Arc<ServerConfig>,
 }
 
@@ -196,7 +198,14 @@ impl Front {
         };
         let router = match (mode, encrypted) {
             (Mode::Setup, false) if private(client.ip()) => &self.setup,
-            (Mode::Local, true) => &self.dashboard,
+            (Mode::Local, true) => {
+                let get = request.method() == axum::http::Method::GET;
+                let path = request.uri().path().to_owned();
+                if let Some(response) = self.desktop(get, &path).await {
+                    return response;
+                }
+                &self.dashboard
+            }
             (Mode::Local, false) => {
                 let host = request
                     .headers()
@@ -221,6 +230,24 @@ impl Front {
             Err(never) => match never {},
         }
     }
+}
+
+impl Front {
+    async fn desktop(&self, get: bool, path: &str) -> Option<Response> {
+        if !get || !self.desktop.ready() {
+            return None;
+        }
+        match path {
+            "/" if self.store.has_users().await.unwrap_or(false) => self.desktop.shell(),
+            path => path
+                .strip_prefix("/desktop/")
+                .map(|file| self.desktop.file(file).unwrap_or_else(not_found)),
+        }
+    }
+}
+
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
 }
 
 #[cfg(test)]

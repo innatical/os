@@ -31,7 +31,7 @@ Open `http://<your server>:8090` from the same network and enter the code. Then 
 - Link innatical Cloud. You get your own address and sign in with your innatical ID. There's no local password, and plain HTTP is turned off.
 - Run it on your own. It switches to HTTPS with a self-signed certificate, which you can check against `sudo innos fingerprint` before creating your account.
 
-If Cloud is ever unreachable, `sudo innos use-local` switches you back to local HTTPS.
+If Cloud is ever unreachable, `sudo innos use-local` switches you back to local HTTPS. `sudo innos use-cloud` switches back to Cloud, or, if the server isn't linked yet, starts setup again so you can link it.
 
 ### From your computer
 

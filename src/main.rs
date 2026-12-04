@@ -33,7 +33,7 @@ use tokio::{
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str =
-    "usage: innos [--config <file>] [setup-code | fingerprint | use-local | connect-info]
+    "usage: innos [--config <file>] [setup-code | fingerprint | use-local | use-cloud | connect-info]
        innos connect <server>
        innos install [--beta | --version <version> | --archive <file>] <server>
        innos update [--beta | --version <version> | --archive <file>] [--force] [<server>]
@@ -82,7 +82,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = args.next().ok_or(USAGE)?.into(),
-            "setup-code" | "fingerprint" | "use-local" | "connect-info" => command = Some(arg),
+            "setup-code" | "fingerprint" | "use-local" | "use-cloud" | "connect-info" => {
+                command = Some(arg)
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -122,6 +124,20 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
                 "Open https://<this server>:{} on your network.",
                 config.listen.port()
             );
+        }
+        "use-cloud" => {
+            if let Some(link) = store.link().await? {
+                store.set_mode(Mode::Cloud).await?;
+                println!("Open https://{}", link.address);
+            } else {
+                let code = auth::new_setup_code(&data_dir)?;
+                store.set_mode(Mode::Setup).await?;
+                println!("Setup code:  {code}");
+                println!(
+                    "Open http://<this server>:{} on your network and choose innatical Cloud.",
+                    config.listen.port()
+                );
+            }
         }
         _ => match auth::setup_code(&data_dir)? {
             Some(code) => println!("{code}"),

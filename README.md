@@ -69,11 +69,16 @@ Optional, in `/etc/innos/config.json`:
   "data_dir": "/var/lib/innos",
   "docker_socket": "/var/run/docker.sock",
   "api_url": "https://api.innatical.com",
+  "desktop_url": "https://cloud.innatical.com/desktop",
   "listen_local": "0.0.0.0:443",
   "lan_ip": null,
   "files_root": "/"
 }
 ```
+
+## Desktop
+
+On its own, without Cloud, the server downloads the innatical desktop from `desktop_url` and serves it once you've made your account. Every download must be signed by innatical's key, which is built into innatical OS, and every file must match the signed list, or the server keeps what it had. The desktop isn't open source and isn't part of this repository. Until one has been downloaded, and always at `/basic`, you get the basic page from this repository.
 
 ## Files
 

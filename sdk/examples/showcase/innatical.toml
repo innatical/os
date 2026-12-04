@@ -1,0 +1,16 @@
+id = "showcase"
+name = "Showcase"
+version = "0.1.0"
+
+[[widgets]]
+name = "status"
+title = "Showcase"
+sizes = ["small", "medium"]
+
+[[actions]]
+title = "Forms"
+route = "/forms"
+
+[[actions]]
+title = "Toolbar"
+route = "/toolbar"

@@ -11,7 +11,7 @@ use exports::innatical::os::{
 use innatical::os::{
     identity,
     storage::{self, Value},
-    ui::{Button, Event, Node, Size as Gap, Stack, Stat, Tone, Tree},
+    ui::{Button, Chrome, Event, Node, Size as Gap, Stack, Stat, Tone, Tree},
 };
 
 struct App;
@@ -47,6 +47,13 @@ fn screen() -> Result<Screen, String> {
     ];
     Ok(Screen {
         tree: Tree { title: None, nodes },
+        chrome: Chrome {
+            title_style: None,
+            tint: None,
+            toolbar_start: vec![],
+            toolbar_end: vec![],
+            sidebar: vec![],
+        },
         state: None,
         route: None,
     })

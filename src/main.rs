@@ -169,7 +169,12 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     private_dir(&config.data_dir)?;
     let data_dir = config.data_dir.canonicalize()?;
     let store = Store::open(&data_dir.join("innos.db")).await?;
-    let auth = Auth::new(store.clone(), &data_dir).await?;
+    let auth = Auth::new(
+        store.clone(),
+        &data_dir,
+        innos::accounts::Accounts::system(),
+    )
+    .await?;
     let docker = Arc::new(Docker {
         socket: config.docker_socket,
     });

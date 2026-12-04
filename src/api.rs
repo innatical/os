@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
 use crate::{
+    accounts::{self, Account},
     apps::{App, Apps, Backup, BackupKind, FromStore, Others},
     auth::{self, Auth},
     dav,
@@ -99,6 +100,7 @@ pub fn router(server: Arc<Server>) -> Router {
         )
         .route("/native/{id}", delete(uninstall_native))
         .route("/home", get(home).put(set_home))
+        .route("/account", get(account).put(set_account))
         .route("/dev/tokens", get(list_dev_tokens).post(create_dev_token))
         .route("/dev/tokens/{id}", delete(delete_dev_token))
         .route("/dev/check", get(dev_check))
@@ -401,25 +403,31 @@ struct Setup {
     password: String,
 }
 
+fn check_new_password(password: &str) -> Result<()> {
+    if (12..=256).contains(&password.chars().count()) {
+        Ok(())
+    } else {
+        Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_password"))
+    }
+}
+
 async fn setup(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     Json(body): Json<Setup>,
 ) -> Result<Json<SignedInResponse>> {
-    let username = body.username.trim();
-    if username.is_empty() || username.chars().count() > 64 {
+    let username = body.username.trim().to_ascii_lowercase();
+    if !accounts::valid_name(&username) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
     }
-    if !(12..=256).contains(&body.password.chars().count()) {
-        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_password"));
-    }
+    check_new_password(&body.password)?;
     if state.auth.mode().await? != Mode::Local {
         return Err(AppError::Api(StatusCode::CONFLICT, "already_set_up"));
     }
     state.limiter.check(format!("setup:{}", address.ip()), 10)?;
     let token = state
         .auth
-        .setup(&body.code, username, body.password)
+        .setup(&body.code, &username, &body.password)
         .await?;
     Ok(Json(SignedInResponse { token }))
 }
@@ -435,7 +443,7 @@ async fn login(
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     Json(body): Json<Login>,
 ) -> Result<Json<SignedInResponse>> {
-    let username = body.username.trim();
+    let username = body.username.trim().to_ascii_lowercase();
     if username.chars().count() > 64 || body.password.chars().count() > 256 {
         return Err(AppError::Api(
             StatusCode::UNAUTHORIZED,
@@ -443,7 +451,7 @@ async fn login(
         ));
     }
     state.limiter.check(format!("login:{}", address.ip()), 20)?;
-    let token = state.auth.login(username, body.password).await?;
+    let token = state.auth.login(&username, body.password).await?;
     Ok(Json(SignedInResponse { token }))
 }
 
@@ -1186,8 +1194,104 @@ async fn files_usage(
     Ok(Json(json!(state.files.usage(at.path).await?)))
 }
 
-async fn file_places(State(state): State<AppState>, _: Admin) -> Result<Json<files::Places>> {
-    Ok(Json(state.files.places().await?))
+async fn linux_account(state: &AppState, user: &User) -> Result<Option<Account>> {
+    let accounts = state.auth.accounts();
+    if let Some(name) = state.auth.linux_user().await? {
+        return Ok(accounts.find(&name));
+    }
+    if state.auth.mode().await? == Mode::Cloud {
+        return Ok(None);
+    }
+    Ok(accounts.find(&user.username))
+}
+
+async fn file_places(
+    State(state): State<AppState>,
+    _: Admin,
+    Person(user): Person,
+) -> Result<Json<files::Places>> {
+    let home = linux_account(&state, &user)
+        .await?
+        .map(|account| account.home);
+    Ok(Json(state.files.places(home).await?))
+}
+
+#[derive(Serialize)]
+struct AccountView {
+    user: Option<String>,
+    accounts: Vec<Account>,
+    suggested: String,
+    has_password: bool,
+}
+
+async fn account(State(state): State<AppState>, Person(user): Person) -> Result<Json<AccountView>> {
+    Ok(Json(AccountView {
+        user: linux_account(&state, &user)
+            .await?
+            .map(|account| account.name),
+        accounts: state.auth.accounts().list(),
+        suggested: accounts::suggest(&user.username),
+        has_password: state.auth.has_password(&user).await?,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ChooseAccount {
+    name: String,
+    #[serde(default)]
+    create: bool,
+    password: Option<String>,
+}
+
+async fn set_account(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    _: Admin,
+    Person(user): Person,
+    Json(body): Json<ChooseAccount>,
+) -> Result<StatusCode> {
+    if linux_account(&state, &user).await?.is_some() {
+        return Err(AppError::Api(StatusCode::CONFLICT, "account_chosen"));
+    }
+    let cloud = state.auth.mode().await? == Mode::Cloud;
+    let name = if cloud {
+        body.name.trim().to_ascii_lowercase()
+    } else {
+        user.username.clone()
+    };
+    if !accounts::valid_name(&name) {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
+    }
+    let list = state.auth.accounts();
+    if cloud {
+        if body.create {
+            list.create(&name, &name, None).await?;
+        } else if list.find(&name).is_none() {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "account_not_found"));
+        }
+        list.allow_admin(&name)?;
+    } else {
+        let password = body.password.unwrap_or_default();
+        if state.auth.has_password(&user).await? {
+            state.limiter.check(format!("login:{}", address.ip()), 20)?;
+            if !state.auth.confirm(&user, &password).await? {
+                return Err(AppError::Api(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_credentials",
+                ));
+            }
+        } else {
+            check_new_password(&password)?;
+        }
+        if list.find(&name).is_none() {
+            list.create(&name, &name, Some(&password)).await?;
+        }
+        if !state.auth.has_password(&user).await? {
+            state.auth.set_password(&user, &password).await?;
+        }
+    }
+    state.auth.set_linux_user(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

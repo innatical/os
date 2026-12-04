@@ -116,6 +116,37 @@ interface ui {
         nodes: list<node>,
     }
 
+    enum title-style {
+        /// A big title that shrinks into the window's header as the screen scrolls.
+        large,
+        /// The small title from the start.
+        collapsed,
+    }
+
+    record sidebar-item {
+        label: string,
+        /// A data: URL or a path the app serves from its own files.
+        icon: option<string>,
+        /// Sent back to the app as `event.action` when chosen.
+        action: string,
+        current: bool,
+    }
+
+    /// How the window around a screen looks. Each screen picks its own, so a
+    /// landing page can have a large title and the pages under it a toolbar.
+    record chrome {
+        /// Defaults to large, or collapsed when the screen has a toolbar.
+        title-style: option<title-style>,
+        /// A colour like "#3b82f6", washed behind the large title.
+        tint: option<string>,
+        /// Nodes from the screen's tree to show in the window's toolbar, at
+        /// its start and its end. They sit beside the title when they fit.
+        toolbar-start: list<node-id>,
+        toolbar-end: list<node-id>,
+        /// Shown down the side of the window, or across the top when it's narrow.
+        sidebar: list<sidebar-item>,
+    }
+
     record event {
         action: string,
         /// Field values when the event comes from a form.

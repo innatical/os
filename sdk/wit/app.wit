@@ -2,7 +2,7 @@ package innatical:os@0.1.0;
 
 /// What every native app provides.
 interface app {
-    use ui.{tree, event};
+    use ui.{tree, event, chrome};
 
     record context {
         /// The app's own route, like "/" or "/notes/42".
@@ -13,6 +13,7 @@ interface app {
 
     record screen {
         tree: tree,
+        chrome: chrome,
         state: option<string>,
         /// Moves the window to another route.
         route: option<string>,

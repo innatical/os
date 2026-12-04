@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["cli", "examples/counter"]
+members = ["cli", "examples/counter", "examples/showcase"]
 
 [workspace.package]
 edition = "2024"

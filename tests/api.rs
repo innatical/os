@@ -15,6 +15,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use innos::{
+    accounts::Accounts,
     api::{self, Server},
     apps::Apps,
     auth::{self, Auth},
@@ -87,6 +88,70 @@ esac
     path
 }
 
+fn stub_accounts(dir: &Path) -> Accounts {
+    let etc = dir.join("etc");
+    let bin = dir.join("bin");
+    let home = dir.join("homes");
+    fs::create_dir_all(&etc).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(etc.join("passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+    fs::write(etc.join("shadow"), "root:*:20000:0:99999:7:::\n").unwrap();
+    let scripts = [
+        (
+            "useradd",
+            format!(
+                r#"#!/bin/sh
+for a; do name="$a"; done
+comment=""; prev=""
+for a; do [ "$prev" = "--comment" ] && comment="$a"; prev="$a"; done
+uid=$((999 + $(wc -l < {etc}/passwd)))
+mkdir -p {home}/"$name"
+echo "$name:x:$uid:$uid:$comment:{home}/$name:/bin/bash" >> {etc}/passwd
+echo "$name:!:20000:0:99999:7:::" >> {etc}/shadow
+echo "useradd $*" >> {calls}
+"#,
+                etc = etc.display(),
+                home = home.display(),
+                calls = dir.join("account-calls").display()
+            ),
+        ),
+        (
+            "chpasswd",
+            format!(
+                r#"#!/bin/sh
+read line
+name="${{line%%:*}}"; hash="${{line#*:}}"
+awk -F: -v OFS=: -v n="$name" -v h="$hash" '$1==n{{$2=h}}1' {etc}/shadow > {etc}/shadow.new
+mv {etc}/shadow.new {etc}/shadow
+echo "chpasswd $*" >> {calls}
+"#,
+                etc = etc.display(),
+                calls = dir.join("account-calls").display()
+            ),
+        ),
+    ];
+    for (name, script) in scripts {
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Accounts::at(etc, bin)
+}
+
+fn add_linux_user(dir: &Path, name: &str, hash: &str) {
+    let home = dir.join("files/home").join(name);
+    fs::create_dir_all(&home).unwrap();
+    let mut passwd = fs::read_to_string(dir.join("etc/passwd")).unwrap();
+    passwd.push_str(&format!(
+        "{name}:x:1500:1500:{name}:{}:/bin/bash\n",
+        home.display()
+    ));
+    fs::write(dir.join("etc/passwd"), passwd).unwrap();
+    let mut shadow = fs::read_to_string(dir.join("etc/shadow")).unwrap();
+    shadow.push_str(&format!("{name}:{hash}:20000:0:99999:7:::\n"));
+    fs::write(dir.join("etc/shadow"), shadow).unwrap();
+}
+
 async fn harness() -> Harness {
     harness_with("http://127.0.0.1:9").await
 }
@@ -155,7 +220,9 @@ async fn harness_with(api_url: &str) -> Harness {
     );
     let native = Arc::new(Native::new(dir.join("native"), dir.join("native-data")).unwrap());
     let server = Arc::new(Server {
-        auth: Auth::new(store.clone(), &dir).await.unwrap(),
+        auth: Auth::new(store.clone(), &dir, stub_accounts(&dir))
+            .await
+            .unwrap(),
         remote: remote.clone(),
         apps: apps.clone(),
         docker,
@@ -1740,7 +1807,7 @@ async fn computers_mount_the_files_with_their_own_password() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(made["username"], "Ada");
+    assert_eq!(made["username"], "ada");
     let secret = made["secret"].as_str().unwrap().to_owned();
     let login = basic("ada", &secret.to_lowercase());
     let auth = [("authorization", login.as_str())];
@@ -1852,7 +1919,7 @@ async fn computers_mount_the_files_with_their_own_password() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     let (_, listed) = server.get("/api/files/passwords", &token).await;
-    assert_eq!(listed["username"], "Ada");
+    assert_eq!(listed["username"], "ada");
     assert!(listed["passwords"][0]["last_used_at"].is_i64());
     let id = listed["passwords"][0]["id"].as_str().unwrap();
     let (status, _) = server
@@ -1895,7 +1962,88 @@ async fn follows_links_and_lists_places() {
     );
     let (status, places) = server.get("/api/files/places", &token).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(places["homes"].is_array() && places["disks"].is_array());
+    assert!(places["home"].is_null() && places["disks"].is_array());
+}
+
+#[tokio::test]
+async fn local_setup_makes_a_linux_account_and_signs_in_with_it() {
+    let server = harness().await;
+    server.set_up().await;
+    let shadow = fs::read_to_string(server.dir.join("etc/shadow")).unwrap();
+    let line = shadow.lines().find(|l| l.starts_with("ada:")).unwrap();
+    assert!(line.starts_with("ada:$6$"), "{line}");
+    let calls = fs::read_to_string(server.dir.join("account-calls")).unwrap();
+    assert!(calls.contains("useradd --create-home") && calls.contains("chpasswd -e"));
+    let body = json!({ "username": "ada", "password": PASSWORD });
+    let (status, reply) = server.call("POST", "/api/login", "", body).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = reply["token"].as_str().unwrap();
+    let (_, view) = server.get("/api/account", token).await;
+    assert_eq!(view["user"], "ada");
+    let (status, reply) = server
+        .call("PUT", "/api/account", token, json!({ "name": "ada" }))
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::CONFLICT, &json!("account_chosen"))
+    );
+    assert_eq!(view["accounts"][0]["name"], "ada");
+}
+
+#[tokio::test]
+async fn a_local_owner_without_a_linux_account_confirms_their_password() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let etc = server.dir.join("etc");
+    let without = |file: &str| {
+        let text = fs::read_to_string(etc.join(file)).unwrap();
+        let kept: String = text
+            .lines()
+            .filter(|l| !l.starts_with("ada:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(etc.join(file), kept).unwrap();
+    };
+    without("passwd");
+    without("shadow");
+    let (_, view) = server.get("/api/account", &token).await;
+    assert!(view["user"].is_null());
+    assert_eq!(view["has_password"], true);
+    let wrong = json!({ "name": "other", "create": true, "password": "not my password" });
+    let (_, reply) = server.call("PUT", "/api/account", &token, wrong).await;
+    assert_eq!(reply["error"], "invalid_credentials");
+    let body = json!({ "name": "other", "create": true, "password": PASSWORD });
+    let (status, reply) = server.call("PUT", "/api/account", &token, body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (_, view) = server.get("/api/account", &token).await;
+    assert_eq!(view["user"], "ada", "named after the sign-in account");
+    let shadow = fs::read_to_string(etc.join("shadow")).unwrap();
+    assert!(shadow.lines().any(|l| l.starts_with("ada:$6$")));
+    let login = json!({ "username": "ada", "password": PASSWORD });
+    let (status, _) = server.call("POST", "/api/login", "", login).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn local_setup_uses_an_existing_linux_account_of_that_name() {
+    let server = harness().await;
+    add_linux_user(&server.dir, "grace", "!");
+    server.go_local().await;
+    let body = json!({ "code": server.code(), "username": "grace", "password": PASSWORD });
+    let (status, reply) = server.call("POST", "/api/setup", "", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(!server.dir.join("account-calls").exists());
+    let shadow = fs::read_to_string(server.dir.join("etc/shadow")).unwrap();
+    assert!(
+        shadow.contains("grace:!:"),
+        "its Linux password is left alone"
+    );
+    let token = reply["token"].as_str().unwrap();
+    let (_, places) = server.get("/api/files/places", token).await;
+    assert_eq!(places["home"], "home/grace");
+    let login = json!({ "username": "Grace", "password": PASSWORD });
+    let (status, _) = server.call("POST", "/api/login", "", login).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

@@ -88,6 +88,13 @@ Apps don't ship HTML or JavaScript. They return a tree of nodes (stacks, text, b
 
 Screens are stateless calls: the OS sends the route and the state the app returned last time, and the app returns the next tree. Richer pieces, like a text editor, will be OS components apps can place in their tree.
 
+Each screen also returns `chrome`, the window around it, chosen per screen so a landing page and the pages under it can differ:
+
+- `title-style`: a large title that shrinks into the header as the screen scrolls, or the small title from the start. Left out, it's large, or small when the screen has a toolbar.
+- `tint`: a colour like `#3b82f6`, washed softly behind the large title.
+- `toolbar-start` and `toolbar-end`: nodes from the screen's tree, usually buttons, shown in the window's toolbar. They sit beside the title when they fit and drop below it when the window is narrow.
+- `sidebar`: items down the side of the window, each with a label, an optional icon, an action sent back like a button press, and whether it's the current one. On narrow windows it becomes a row of tabs.
+
 ## Daemons
 
 A daemon is a container the OS runs for one native app.

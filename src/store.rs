@@ -161,13 +161,52 @@ impl Store {
         .await?)
     }
 
-    pub async fn password(&self, username: &str) -> Result<Option<(String, String)>> {
+    pub async fn password(&self, username: &str) -> Result<Option<(String, Option<String>)>> {
         Ok(
             sqlx::query_as("SELECT id, password_hash FROM users WHERE username = $1")
                 .bind(username)
                 .fetch_optional(&self.0)
                 .await?,
         )
+    }
+
+    pub async fn password_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.0)
+                .await?
+                .flatten(),
+        )
+    }
+
+    pub async fn set_password(&self, id: &str, password_hash: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            .bind(id)
+            .bind(password_hash)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn linux_user(&self) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT linux_user FROM settings")
+            .fetch_optional(&self.0)
+            .await?
+            .flatten())
+    }
+
+    pub async fn set_linux_user(&self, name: &str) -> Result<()> {
+        let mode = self.mode().await?;
+        sqlx::query(
+            "INSERT INTO settings (id, mode, linux_user) VALUES (1, $1, $2)
+             ON CONFLICT (id) DO UPDATE SET linux_user = $2",
+        )
+        .bind(mode)
+        .bind(name)
+        .execute(&self.0)
+        .await?;
+        Ok(())
     }
 
     pub async fn create_session(

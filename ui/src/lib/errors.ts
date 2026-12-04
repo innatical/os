@@ -3,7 +3,7 @@ import { ApiError } from "./api";
 const MESSAGES: Record<string, string> = {
   wrong_setup_code: "That setup code isn't right.",
   already_set_up: "This server is already set up. Reload the page.",
-  invalid_username: "Enter a username, up to 64 characters.",
+  invalid_username: "Use lowercase letters, numbers, - and _ for the username, starting with a letter.",
   invalid_password: "Use a password of at least 12 characters.",
   invalid_credentials: "That username and password don't match.",
   rate_limited: "Too many attempts. Wait 15 minutes, then try again.",

@@ -1,6 +1,16 @@
 #!/bin/sh
 set -eu
 
+saved=/var/lib/innos-accounts
+for file in passwd shadow group gshadow; do
+    [ -s "$saved/$file" ] && cp -p "$saved/$file" "/etc/$file"
+done
+(while sleep 2; do
+    for file in passwd shadow group gshadow; do
+        [ -f "/etc/$file" ] && ! cmp -s "/etc/$file" "$saved/$file" && cp -p "/etc/$file" "$saved/$file"
+    done
+done) &
+
 rm -f /var/run/docker.pid
 dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock --log-level=warn &
 until docker info >/dev/null 2>&1; do

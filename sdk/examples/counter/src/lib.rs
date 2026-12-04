@@ -11,7 +11,7 @@ use exports::innatical::os::{
 use innatical::os::{
     identity,
     storage::{self, Value},
-    ui::{Button, Event, Node, Size as Gap, Stack, Stat, Tone, Tree},
+    ui::{Button, Chrome, Event, Node, Size as Gap, Stack, Stat, Tone, Tree},
 };
 
 struct Counter;
@@ -44,11 +44,24 @@ fn screen() -> Result<Screen, String> {
             tone: Tone::Primary,
             disabled: false,
         }),
+        Node::Button(Button {
+            label: "Reset".into(),
+            action: "reset".into(),
+            tone: Tone::Normal,
+            disabled: false,
+        }),
     ];
     Ok(Screen {
         tree: Tree {
             title: None,
             nodes,
+        },
+        chrome: Chrome {
+            title_style: None,
+            tint: Some("#10b981".into()),
+            toolbar_start: vec![],
+            toolbar_end: vec![4],
+            sidebar: vec![],
         },
         state: None,
         route: None,
@@ -67,6 +80,9 @@ impl app::Guest for Counter {
                  ON CONFLICT (id) DO UPDATE SET value = value + 1",
                 &[],
             )?;
+        }
+        if event.action == "reset" {
+            storage::execute("DELETE FROM counter", &[])?;
         }
         screen()
     }

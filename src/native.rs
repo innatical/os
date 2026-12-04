@@ -486,6 +486,7 @@ impl Native {
         .map_err(failed)?;
         Ok(json!({
             "tree": tree(&screen.tree),
+            "chrome": chrome(&screen.chrome, screen.tree.nodes.len())?,
             "state": screen.state,
             "route": screen.route,
         }))
@@ -619,6 +620,45 @@ fn tree(tree: &ui::Tree) -> Json {
         "title": tree.title,
         "nodes": tree.nodes.iter().map(node).collect::<Vec<_>>(),
     })
+}
+
+const MAX_TOOLBAR: usize = 12;
+const MAX_SIDEBAR: usize = 24;
+
+fn tint(color: &str) -> bool {
+    color.len() == 7 && color.starts_with('#') && color[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn chrome(chrome: &ui::Chrome, nodes: usize) -> Result<Json> {
+    let toolbar = chrome.toolbar_start.iter().chain(&chrome.toolbar_end);
+    if toolbar.clone().count() > MAX_TOOLBAR || toolbar.clone().any(|&id| id as usize >= nodes) {
+        return Err(invalid(format!(
+            "a toolbar can hold up to {MAX_TOOLBAR} nodes from the screen's tree"
+        )));
+    }
+    if chrome.tint.as_deref().is_some_and(|color| !tint(color)) {
+        return Err(invalid("a tint is a colour like #3b82f6"));
+    }
+    let short = |text: &str| !text.trim().is_empty() && text.chars().count() <= 40;
+    if chrome.sidebar.len() > MAX_SIDEBAR
+        || chrome.sidebar.iter().any(|item| !short(&item.label) || item.action.is_empty())
+    {
+        return Err(invalid(format!(
+            "a sidebar can have up to {MAX_SIDEBAR} items, each with a short label and an action"
+        )));
+    }
+    Ok(json!({
+        "title_style": chrome.title_style.map(|style| match style {
+            ui::TitleStyle::Large => "large",
+            ui::TitleStyle::Collapsed => "collapsed",
+        }),
+        "tint": chrome.tint,
+        "toolbar_start": chrome.toolbar_start,
+        "toolbar_end": chrome.toolbar_end,
+        "sidebar": chrome.sidebar.iter().map(|item| json!({
+            "label": item.label, "icon": item.icon, "action": item.action, "current": item.current,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 fn bind<'q>(
@@ -777,5 +817,46 @@ mod tests {
         }
         assert!(!outside.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn plain() -> ui::Chrome {
+        ui::Chrome {
+            title_style: None,
+            tint: None,
+            toolbar_start: vec![],
+            toolbar_end: vec![],
+            sidebar: vec![],
+        }
+    }
+
+    #[test]
+    fn chrome_points_only_at_the_screens_nodes() {
+        assert!(chrome(&ui::Chrome { toolbar_end: vec![1], ..plain() }, 2).is_ok());
+        assert!(chrome(&ui::Chrome { toolbar_end: vec![2], ..plain() }, 2).is_err());
+        assert!(chrome(&ui::Chrome { toolbar_start: vec![0; MAX_TOOLBAR + 1], ..plain() }, 2).is_err());
+    }
+
+    #[test]
+    fn chrome_tints_are_plain_colours() {
+        let with = |tint: &str| chrome(&ui::Chrome { tint: Some(tint.into()), ..plain() }, 1);
+        assert!(with("#3b82f6").is_ok());
+        for bad in ["#3b82f", "blue", "#3b82f6;background:url(x)", "url(#abcdef)"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sidebar_items_need_a_label_and_an_action() {
+        let item = |label: &str, action: &str| ui::SidebarItem {
+            label: label.into(),
+            icon: None,
+            action: action.into(),
+            current: false,
+        };
+        let with = |items| chrome(&ui::Chrome { sidebar: items, ..plain() }, 1);
+        assert!(with(vec![item("Inbox", "inbox")]).is_ok());
+        assert!(with(vec![item(" ", "inbox")]).is_err());
+        assert!(with(vec![item("Inbox", "")]).is_err());
+        assert!(with(vec![item(&"x".repeat(41), "inbox")]).is_err());
     }
 }

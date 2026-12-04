@@ -70,7 +70,8 @@ export function SignIn({ setup }: { setup: boolean }) {
             autoComplete="username"
             autoCapitalize="none"
             spellCheck={false}
-            maxLength={64}
+            maxLength={setup ? 32 : 64}
+            hint={setup ? "Lowercase letters, numbers, - and _." : undefined}
             required
           />
           <Field

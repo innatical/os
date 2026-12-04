@@ -53,6 +53,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp "target/$ARCH-unknown-linux-musl/release/innos" /innos
 
 FROM docker:29.10.0-dind-alpine3.24@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c
+RUN apk add --no-cache bash=5.3.9-r1 shadow=4.20.4-r0
 COPY --from=build /innos /usr/local/bin/innos
 COPY --chmod=755 docker/start.sh /usr/local/bin/start
 ENTRYPOINT ["start"]

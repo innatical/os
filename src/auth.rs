@@ -17,6 +17,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::{sync::Semaphore, task::spawn_blocking};
 
 use crate::{
+    accounts::Accounts,
     error::{AppError, Result},
     store::{DevToken, FilePassword, Mode, Store, User},
 };
@@ -33,6 +34,7 @@ pub const DEV_TOKEN_PREFIX: &str = "innd_";
 pub struct Auth {
     store: Store,
     data_dir: PathBuf,
+    accounts: Accounts,
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -120,10 +122,11 @@ pub fn new_setup_code(data_dir: &Path) -> Result<String> {
 }
 
 impl Auth {
-    pub async fn new(store: Store, data_dir: &Path) -> Result<Self> {
+    pub async fn new(store: Store, data_dir: &Path, accounts: Accounts) -> Result<Self> {
         let auth = Self {
             store,
             data_dir: data_dir.to_owned(),
+            accounts,
         };
         if !auth.setup_required().await? {
             auth.remove_code()?;
@@ -131,6 +134,32 @@ impl Auth {
             new_setup_code(data_dir)?;
         }
         Ok(auth)
+    }
+
+    pub fn accounts(&self) -> &Accounts {
+        &self.accounts
+    }
+
+    pub async fn linux_user(&self) -> Result<Option<String>> {
+        self.store.linux_user().await
+    }
+
+    pub async fn set_linux_user(&self, name: &str) -> Result<()> {
+        self.store.set_linux_user(name).await
+    }
+
+    pub async fn has_password(&self, user: &User) -> Result<bool> {
+        Ok(self.store.password_of(&user.id).await?.is_some())
+    }
+
+    pub async fn confirm(&self, user: &User, password: &str) -> Result<bool> {
+        let saved = self.store.password_of(&user.id).await?;
+        verify(password.to_owned(), saved).await
+    }
+
+    pub async fn set_password(&self, user: &User, password: &str) -> Result<()> {
+        let hash = hash(password.to_owned()).await?;
+        self.store.set_password(&user.id, &hash).await
     }
 
     pub async fn mode(&self) -> Result<Mode> {
@@ -167,21 +196,30 @@ impl Auth {
         self.store.set_mode(Mode::Local).await
     }
 
-    pub async fn setup(&self, code: &str, username: &str, password: String) -> Result<String> {
+    pub async fn setup(&self, code: &str, username: &str, password: &str) -> Result<String> {
         self.check_code(code).await?;
-        let hash = hash(password).await?;
+        if self.store.has_users().await? {
+            return Err(AppError::Api(StatusCode::CONFLICT, "already_set_up"));
+        }
+        if self.accounts.find(username).is_none() {
+            self.accounts
+                .create(username, username, Some(password))
+                .await?;
+        }
+        let hash = hash(password.to_owned()).await?;
         let user = self
             .store
             .create_first_user(username, &hash, ADMIN)
             .await?
             .ok_or(AppError::Api(StatusCode::CONFLICT, "already_set_up"))?;
+        self.store.set_linux_user(username).await?;
         self.remove_code()?;
         self.start_session(&user.id).await
     }
 
     pub async fn login(&self, username: &str, password: String) -> Result<String> {
         let user = self.store.password(username).await?;
-        let (id, hash) = user.map_or((None, None), |(id, hash)| (Some(id), Some(hash)));
+        let (id, hash) = user.map_or((None, None), |(id, hash)| (Some(id), hash));
         let valid = verify(password, hash).await?;
         match id {
             Some(id) if valid => self.start_session(&id).await,

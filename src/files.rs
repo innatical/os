@@ -93,7 +93,7 @@ pub struct Disk {
 
 #[derive(Serialize)]
 pub struct Places {
-    pub homes: Vec<String>,
+    pub home: Option<String>,
     pub disks: Vec<Disk>,
 }
 
@@ -378,6 +378,14 @@ fn trash_id(id: &str) -> Result<&str> {
     if ok { Ok(id) } else { Err(missing()) }
 }
 
+fn drive_place(at: &Path) -> bool {
+    let depth = |base: &str| {
+        at.strip_prefix(base)
+            .map_or(0, |rest| rest.components().count())
+    };
+    depth("/media") >= 1 || depth("/mnt") >= 1 || depth("/run/media") >= 2
+}
+
 impl Files {
     pub fn new(root: PathBuf, trash: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
@@ -398,41 +406,25 @@ impl Files {
             .map_err(AppError::internal)?
     }
 
-    pub async fn places(&self) -> Result<Places> {
-        self.run(|root, _| {
+    pub async fn places(&self, home: Option<PathBuf>) -> Result<Places> {
+        self.run(move |root, trash| {
+            let data = trash.parent().unwrap_or(trash);
             let relative = |path: &Path| -> Option<String> {
                 let rest = path.strip_prefix(root).ok()?.to_str()?.to_owned();
                 parts(&rest).ok()?;
                 Some(rest)
             };
-            let mut homes: Vec<String> = fs::read_dir("/home")
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| fs::metadata(e.path()).is_ok_and(|m| m.is_dir()))
-                .filter_map(|e| relative(&e.path()))
-                .collect();
-            homes.sort();
-            if Path::new("/root").is_dir()
-                && let Some(path) = relative(Path::new("/root"))
-            {
-                homes.push(path);
-            }
-            let skip = [
-                "/boot",
-                "/snap",
-                "/var/lib/docker",
-                "/etc",
-                "/proc",
-                "/sys",
-                "/dev",
-                "/run",
-            ];
+            let home = home
+                .and_then(|path| path.canonicalize().ok())
+                .and_then(|path| relative(&path));
             let mut disks: Vec<Disk> = Disks::new_with_refreshed_list()
                 .iter()
                 .filter(|d| {
                     let at = d.mount_point();
-                    at != root && at.is_dir() && !skip.iter().any(|s| at.starts_with(s))
+                    at != root
+                        && at.is_dir()
+                        && !at.starts_with(data)
+                        && (d.is_removable() || drive_place(at))
                 })
                 .filter_map(|d| {
                     let path = relative(d.mount_point())?;
@@ -446,7 +438,7 @@ impl Files {
                 .collect();
             disks.sort_by(|a, b| a.path.cmp(&b.path));
             disks.dedup_by(|a, b| a.path == b.path);
-            Ok(Places { homes, disks })
+            Ok(Places { home, disks })
         })
         .await
     }
@@ -1160,6 +1152,28 @@ pub fn iso_date(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_drive_locations_count_as_disks() {
+        for at in [
+            "/mnt/usb",
+            "/media/backup",
+            "/media/adam/Photos",
+            "/run/media/adam/Photos",
+        ] {
+            assert!(drive_place(Path::new(at)), "{at}");
+        }
+        for at in [
+            "/home",
+            "/var/lib/innos-accounts",
+            "/mnt",
+            "/media",
+            "/run/media/adam",
+            "/srv",
+        ] {
+            assert!(!drive_place(Path::new(at)), "{at}");
+        }
+    }
 
     #[test]
     fn refuses_paths_that_leave_the_folder() {

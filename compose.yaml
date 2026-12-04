@@ -19,7 +19,11 @@ services:
     volumes:
       - innos:/var/lib/innos
       - docker:/var/lib/docker
+      - home:/home
+      - accounts:/var/lib/innos-accounts
 
 volumes:
   innos:
   docker:
+  home:
+  accounts:

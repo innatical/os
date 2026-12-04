@@ -12,7 +12,8 @@ checksum() {
     fi
 }
 
-if [ "$(uname -s)" = Darwin ]; then
+target=${1:-}
+if [ -z "$target" ] && [ "$(uname -s)" = Darwin ]; then
     [ -f ui/dist/index.html ] || { echo "build the UI into ui/dist first" >&2; exit 1; }
     mkdir -p "$out"
     for arch in aarch64 x86_64; do
@@ -20,17 +21,17 @@ if [ "$(uname -s)" = Darwin ]; then
         tmp=$(mktemp -d)
         cp "target/$arch-apple-darwin/release/innos" LICENSE "$tmp/"
         archive=innos-macos-$arch.tar.gz
-        COPYFILE_DISABLE=1 tar -C "$tmp" -czf "$out/$archive" innos LICENSE
+        COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" innos LICENSE
         rm -rf "$tmp"
         checksum "$archive"
     done
     exit 0
 fi
 
-case "$(uname -m)" in
-    x86_64 | amd64) platform=linux/amd64 arch=x86_64 ;;
-    aarch64 | arm64) platform=linux/arm64 arch=aarch64 ;;
-    *) echo "unsupported architecture" >&2; exit 1 ;;
+case "${target:-linux-$(uname -m)}" in
+    linux-x86_64 | linux-amd64) platform=linux/amd64 arch=x86_64 ;;
+    linux-aarch64 | linux-arm64) platform=linux/arm64 arch=aarch64 ;;
+    *) echo "usage: release.sh [linux-x86_64 | linux-aarch64]" >&2; exit 1 ;;
 esac
 archive=innos-linux-$arch.tar.gz
 image=innos-release-build
@@ -38,11 +39,18 @@ container=
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"; [ -z "$container" ] || docker rm "$container" >/dev/null' EXIT
 
-docker build --platform "$platform" --target build --file docker/Dockerfile --tag "$image" .
-container=$(docker create --platform "$platform" "$image")
+if [ "$(docker info --format '{{.Architecture}}')" = "$arch" ]; then
+    docker build --platform "$platform" --target build --file docker/Dockerfile \
+        --build-arg INNOS_VERSION="${INNOS_VERSION:-}" --tag "$image" .
+    container=$(docker create --platform "$platform" "$image")
+else
+    docker build --target cross --file docker/Dockerfile --build-arg ARCH="$arch" \
+        --build-arg INNOS_VERSION="${INNOS_VERSION:-}" --tag "$image" .
+    container=$(docker create "$image")
+fi
 docker cp "$container:/innos" "$tmp/innos"
 chmod 755 "$tmp/innos"
 cp packaging/innos.service LICENSE "$tmp/"
 mkdir -p "$out"
-COPYFILE_DISABLE=1 tar -C "$tmp" -czf "$out/$archive" innos innos.service LICENSE
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" innos innos.service LICENSE
 checksum "$archive"

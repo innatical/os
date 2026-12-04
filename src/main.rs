@@ -35,14 +35,16 @@ use tracing_subscriber::EnvFilter;
 const USAGE: &str =
     "usage: innos [--config <file>] [setup-code | fingerprint | use-local | connect-info]
        innos connect <server>
-       innos install [--archive <file>] <server>
+       innos install [--beta | --version <version> | --archive <file>] <server>
+       innos update [--beta | --version <version> | --archive <file>] [--force] [<server>]
+       innos versions [--beta]
        innos version";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some(command @ ("connect" | "install")) => {
+        Some(command @ ("connect" | "install" | "update" | "versions")) => {
             let command = command.to_owned();
             return match tokio::task::block_in_place(|| client::run(&command, args)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -53,7 +55,7 @@ async fn main() -> ExitCode {
             };
         }
         Some("version") => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            println!("{}", innos::VERSION);
             return ExitCode::SUCCESS;
         }
         _ => {}

@@ -30,3 +30,13 @@ down:
 # Erase one test server, including its account and apps.
 reset api:
     docker compose -p innos-{{api}} down --volumes
+
+# Build this checkout and install it on a server over ssh.
+deploy server:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arch=$(ssh "{{server}}" uname -m)
+    dirty=$(git diff --quiet HEAD -- || echo .dirty)
+    export INNOS_VERSION="$(cargo pkgid --offline | sed 's/.*[#@]//')-dev.$(git rev-parse --short HEAD)$dirty"
+    packaging/release.sh "linux-$arch"
+    cargo run --locked --quiet -- update --archive "target/dist/innos-linux-$arch.tar.gz" "{{server}}"

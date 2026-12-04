@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{self, Child, Command, ExitStatus, Output, Stdio},
     sync::Arc,
@@ -17,13 +18,21 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::Deserialize;
+use uuid::Uuid;
 
-use crate::front;
+use crate::{
+    front,
+    release::{self, Version},
+};
 
 pub const USAGE: &str = "usage: innos connect <server>
-       innos install [--archive <innos-linux-*.tar.gz>] <server>
+       innos install [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] <server>
+       innos update [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] [--force] [<server>]
+       innos versions [--beta]
 
-<server> is anything ssh accepts, like user@host or a Host from ~/.ssh/config.";
+<server> is anything ssh accepts, like user@host or a Host from ~/.ssh/config.
+Without a server, update changes the machine it runs on, so run it there with sudo.
+update installs the newest release unless you pick one. --beta includes pre-releases.";
 
 const INSTALLER: &str = include_str!("../install.sh");
 const LATEST: &str = "RELEASES=https://github.com/innatical/os/releases/latest/download";
@@ -32,29 +41,201 @@ const PORT: u16 = 8090;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
-pub fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
-    let mut archive = None;
-    let mut server = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--archive" if command == "install" => {
-                archive = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+#[derive(Default)]
+struct Options {
+    archive: Option<PathBuf>,
+    version: Option<String>,
+    beta: bool,
+    force: bool,
+    server: Option<String>,
+}
+
+impl Options {
+    fn parse(command: &str, mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let installs = matches!(command, "install" | "update");
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--beta" if installs || command == "versions" => options.beta = true,
+                "--version" if installs => options.version = Some(args.next().ok_or(USAGE)?),
+                "--archive" if installs => {
+                    options.archive = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+                }
+                "--force" if command == "update" => options.force = true,
+                _ if arg.starts_with('-') || options.server.is_some() || command == "versions" => {
+                    return Err(USAGE.into());
+                }
+                _ => options.server = Some(arg),
             }
-            _ if arg.starts_with('-') || server.is_some() => return Err(USAGE.into()),
-            _ => server = Some(arg),
+        }
+        let picked = [
+            options.archive.is_some(),
+            options.version.is_some(),
+            options.beta,
+        ];
+        if installs && picked.iter().filter(|&&p| p).count() > 1 {
+            return Err("use only one of --beta, --version and --archive".into());
+        }
+        Ok(options)
+    }
+
+    fn archive(&self) -> Result<Option<Vec<u8>>> {
+        self.archive
+            .as_ref()
+            .map(|path| fs::read(path).map_err(|e| format!("{}: {e}", path.display())))
+            .transpose()
+    }
+
+    fn release(&self) -> Result<Option<(String, Version)>> {
+        if self.archive.is_some() {
+            return Ok(None);
+        }
+        let version = block(release::choose(self.version.as_deref(), self.beta))?;
+        let installer = block(release::installer(&version))?;
+        Ok(Some((installer, version)))
+    }
+}
+
+fn block<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Handle::current().block_on(future)
+}
+
+pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
+    let options = Options::parse(command, args)?;
+    match command {
+        "versions" => versions(options.beta),
+        "update" => update(&options),
+        _ => {
+            let server = options.server.clone().ok_or(USAGE)?;
+            let mut install_with = None;
+            if command == "install" {
+                let archive = options.archive()?;
+                let installer = if options.version.is_some() || options.beta {
+                    options.release()?.map(|(installer, _)| installer)
+                } else {
+                    None
+                };
+                let installer = installer.unwrap_or_else(|| installer_for(archive.is_none()));
+                install_with = Some((installer, archive));
+            }
+            let mut ssh = Ssh::open(server)?;
+            let sudo = Sudo::find(&ssh)?;
+            if let Some((installer, archive)) = install_with {
+                install(&ssh, &sudo, &installer, archive.as_deref())?;
+            }
+            connect(&mut ssh, &sudo)
         }
     }
-    let server = server.ok_or(USAGE)?;
-    let archive =
-        archive.map(|path| fs::read(&path).map_err(|e| format!("{}: {e}", path.display())));
-    let archive = archive.transpose()?;
+}
 
-    let mut ssh = Ssh::open(server)?;
-    let sudo = Sudo::find(&ssh)?;
-    if command == "install" {
-        install(&ssh, &sudo, archive.as_deref())?;
+fn versions(beta: bool) -> Result<()> {
+    let versions = block(release::versions(beta))?;
+    if versions.is_empty() {
+        println!("There are no releases yet.");
     }
-    connect(&mut ssh, &sudo)
+    for version in versions {
+        if version.is_beta() {
+            println!("{version}  beta");
+        } else {
+            println!("{version}");
+        }
+    }
+    Ok(())
+}
+
+fn update(options: &Options) -> Result<()> {
+    if options.server.is_none() && !cfg!(target_os = "linux") {
+        return Err("say which server to update, like: innos update user@server".into());
+    }
+    let archive = options.archive()?;
+    let release = options.release()?;
+    let installer = match &release {
+        Some((installer, _)) => installer.clone(),
+        None => INSTALLER.into(),
+    };
+    let target = release.map(|(_, version)| version);
+    let Some(server) = options.server.clone() else {
+        return update_here(options, &installer, target.as_ref());
+    };
+    let ssh = Ssh::open(server)?;
+    let installed = || -> Result<Option<String>> {
+        let output = ssh.run(&format!("{INNOS} version"), b"")?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    };
+    if !should_install(&ssh.server, installed()?, target.as_ref(), options.force)? {
+        return Ok(());
+    }
+    let sudo = Sudo::find(&ssh)?;
+    install(&ssh, &sudo, &installer, archive.as_deref())?;
+    let now = installed()?.unwrap_or_default();
+    println!("{} is running innatical OS {now}.", ssh.server);
+    Ok(())
+}
+
+fn update_here(options: &Options, installer: &str, target: Option<&Version>) -> Result<()> {
+    let installed = || {
+        Command::new(INNOS)
+            .arg("version")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    if !should_install("This server", installed(), target, options.force)? {
+        return Ok(());
+    }
+    let dir = env::temp_dir().join(format!("innos-update-{}", Uuid::new_v4()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("couldn't make a temporary folder: {e}"))?;
+    let script = dir.join("install.sh");
+    let status = fs::write(&script, installer)
+        .map_err(|e| format!("couldn't save the installer: {e}"))
+        .and_then(|()| {
+            Command::new("sh")
+                .arg(&script)
+                .arg("--connect")
+                .args(&options.archive)
+                .status()
+                .map_err(|e| format!("couldn't run the installer: {e}"))
+        });
+    let _ = fs::remove_dir_all(&dir);
+    if !status?.success() {
+        return Err("innatical OS didn't update".into());
+    }
+    println!(
+        "innatical OS {} is running.",
+        installed().unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn should_install(
+    place: &str,
+    installed: Option<String>,
+    target: Option<&Version>,
+    force: bool,
+) -> Result<bool> {
+    let installed = installed.as_deref().and_then(Version::parse);
+    let (Some(installed), Some(target)) = (installed, target) else {
+        return Ok(true);
+    };
+    if force || *target > installed {
+        return Ok(true);
+    }
+    if *target == installed {
+        println!("{place} already has innatical OS {installed}. Add --force to reinstall it.");
+        return Ok(false);
+    }
+    Err(format!(
+        "{place} has innatical OS {installed}, which is newer than {target}. \
+         An older version may not start on a database a newer one has changed. \
+         Add --force to install {target} anyway."
+    ))
 }
 
 struct Ssh {
@@ -242,7 +423,7 @@ fn ask(prompt: &str) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
-fn installer(pinned: bool) -> String {
+fn installer_for(pinned: bool) -> String {
     let release = format!(
         "RELEASES=https://github.com/innatical/os/releases/download/v{}",
         env!("CARGO_PKG_VERSION")
@@ -254,7 +435,7 @@ fn installer(pinned: bool) -> String {
     }
 }
 
-fn install(ssh: &Ssh, sudo: &Sudo, archive: Option<&[u8]>) -> Result<()> {
+fn install(ssh: &Ssh, sudo: &Sudo, installer: &str, archive: Option<&[u8]>) -> Result<()> {
     let made = ssh.run("mktemp -d", b"")?;
     let dir = String::from_utf8_lossy(&made.stdout).trim().to_owned();
     let safe = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
@@ -273,7 +454,7 @@ fn install(ssh: &Ssh, sudo: &Sudo, archive: Option<&[u8]>) -> Result<()> {
         }
     };
     let result = (|| {
-        upload("install.sh", installer(archive.is_none()).as_bytes())?;
+        upload("install.sh", installer.as_bytes())?;
         let mut script = format!("sh {dir}/install.sh --connect");
         if let Some(archive) = archive {
             upload("innos.tar.gz", archive)?;
@@ -321,7 +502,7 @@ fn read_info(ssh: &Ssh, sudo: &Sudo) -> Result<Info> {
                     )
                 } else if error.contains("usage:") {
                     format!(
-                        "innatical OS there is too old. Run: innos install {}",
+                        "innatical OS there is too old. Run: innos update {}",
                         ssh.server
                     )
                 } else {
@@ -569,9 +750,37 @@ mod tests {
     }
 
     #[test]
+    fn refuses_downgrades_without_force() {
+        let v = |text: &str| Version::parse(text).unwrap();
+        let installed = || Some("0.3.0".to_owned());
+        assert_eq!(
+            should_install("s", installed(), Some(&v("0.4.0-beta.1")), false),
+            Ok(true)
+        );
+        assert_eq!(
+            should_install("s", installed(), Some(&v("0.3.0")), false),
+            Ok(false)
+        );
+        assert_eq!(
+            should_install("s", installed(), Some(&v("0.3.0")), true),
+            Ok(true)
+        );
+        assert!(should_install("s", installed(), Some(&v("0.3.0-beta.2")), false).is_err());
+        assert_eq!(
+            should_install("s", installed(), Some(&v("0.2.0")), true),
+            Ok(true)
+        );
+        assert_eq!(
+            should_install("s", None, Some(&v("0.2.0")), false),
+            Ok(true)
+        );
+        assert_eq!(should_install("s", installed(), None, false), Ok(true));
+    }
+
+    #[test]
     fn pins_the_installer_to_this_release() {
         assert!(INSTALLER.contains(LATEST));
-        let pinned = installer(true);
+        let pinned = installer_for(true);
         assert!(!pinned.contains(LATEST));
         assert!(pinned.contains(&format!("/download/v{}", env!("CARGO_PKG_VERSION"))));
     }

@@ -218,15 +218,31 @@ ensure_docker() {
     docker_works || die "Docker isn't reachable at $DOCKER_SOCKET. Check: journalctl -u docker"
 }
 
-install_innos() {
-    say "Installing innatical OS"
-    install -m 0755 "$tmp/innos" /usr/local/bin/innos
-    install -m 0644 "$tmp/innos.service" /etc/systemd/system/innos.service
+start_innos() {
     systemctl daemon-reload
     systemctl enable innos.service
     systemctl restart innos.service
-    sleep 2
-    systemctl is-active --quiet innos.service || die "innatical OS didn't start. Check: journalctl -u innos"
+    sleep 3
+    systemctl is-active --quiet innos.service
+}
+
+install_innos() {
+    say "Installing innatical OS"
+    previous=
+    if [ -f /usr/local/bin/innos ] && [ -f /etc/systemd/system/innos.service ]; then
+        mkdir "$tmp/previous"
+        cp -p /usr/local/bin/innos /etc/systemd/system/innos.service "$tmp/previous/"
+        previous=$tmp/previous
+    fi
+    install -m 0755 "$tmp/innos" /usr/local/bin/innos
+    install -m 0644 "$tmp/innos.service" /etc/systemd/system/innos.service
+    start_innos && return
+    [ -n "$previous" ] || die "innatical OS didn't start. Check: journalctl -u innos"
+    say "The new version didn't start. Going back to the previous one."
+    install -m 0755 "$previous/innos" /usr/local/bin/innos
+    install -m 0644 "$previous/innos.service" /etc/systemd/system/innos.service
+    start_innos || die "the previous version didn't start either. Check: journalctl -u innos"
+    die "the new version didn't start, so the previous one is running again. Check: journalctl -u innos"
 }
 
 finish() {

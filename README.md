@@ -24,7 +24,7 @@ sudo innos setup-code
 
 To install your own build, run `sudo sh install.sh target/release/innos` instead.
 
-This installs Docker and the Compose plugin if they're missing, and leaves a working Docker alone. Docker can be installed on Debian, Ubuntu, Fedora, RHEL, CentOS Stream, Rocky, AlmaLinux, Oracle Linux, Arch, openSUSE and most distributions based on Debian, Ubuntu or Arch. Anywhere else with systemd, install Docker with the Compose plugin first. Run it again to upgrade.
+This installs Docker and the Compose plugin if they're missing, and leaves a working Docker alone. Docker can be installed on Debian, Ubuntu, Fedora, RHEL, CentOS Stream, Rocky, AlmaLinux, Oracle Linux, Arch, openSUSE and most distributions based on Debian, Ubuntu or Arch. Anywhere else with systemd, install Docker with the Compose plugin first.
 
 Open `http://<your server>:8090` from the same network and enter the code. Then either:
 
@@ -47,6 +47,17 @@ On a Mac, `--client` isn't needed. The server can be anything ssh accepts, inclu
 It asks for your sudo password once if it needs it, runs the installer, then opens setup in your browser through an ssh tunnel with the setup code filled in. If you set it up on your own, it checks the server's certificate before opening the HTTPS page.
 
 Later, `innos connect user@server` opens the same tunnel to a server that's already installed. Keep it running while you use the page. The tunnel needs `AllowTcpForwarding` in the server's sshd, which is on by default.
+
+## Update
+
+```sh
+sudo innos update            # on the server
+innos update user@server     # from your computer, over ssh
+```
+
+Either way installs the newest release. Add `--beta` to include pre-releases, or `--version 0.2.0-beta.1` to pick one. `innos versions` lists releases, and `innos versions --beta` includes pre-releases. It won't install a version older than the one running, because an older version may not start on a database a newer one has changed. Add `--force` to do it anyway, or to reinstall the same version.
+
+If the new version doesn't start, the installer puts the previous one back.
 
 ## Configure
 
@@ -111,13 +122,15 @@ cargo run --locked -- --config dev/config.json
 (cd ui && bun run dev)
 ```
 
+To try this checkout on a real server, run `just deploy user@server`. It builds for the server's architecture in Docker, uploads the build over ssh and installs it, so it needs Docker and ssh access with sudo. Builds for the other architecture compile natively with Zig instead of under emulation. `innos version` on the server shows the commit it was built from. `innos update` takes it back to a release.
+
 The tests build the example native app in `sdk/`, which needs `rustup target add wasm32-wasip2`. Native apps are loaded from `native/<id>/` in the data folder. See [`sdk/DESIGN.md`](sdk/DESIGN.md) for how they work.
 
 ## Release
 
 Create a release in GitHub with a tag such as `v0.2.0`. GitHub Actions builds both architectures with that version, checks that each installs, adds them to the release, and updates `Cargo.toml` and `Cargo.lock` on `main`. The release stays a pre-release until the builds are ready.
 
-To test something that isn't ready, create a pre-release with a tag such as `v0.2.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with its own link:
+To test something that isn't ready, create a pre-release with a tag such as `v0.2.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with `innos update --version 0.2.0-beta.1`, or with its own link:
 
 ```sh
 curl -fsSL https://github.com/innatical/os/releases/download/v0.2.0-beta.1/install.sh | sudo sh

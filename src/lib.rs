@@ -15,6 +15,7 @@ pub mod mux;
 pub mod native;
 pub mod pull;
 pub mod ratelimit;
+pub mod release;
 pub mod remote;
 pub mod store;
 pub mod system;
@@ -23,3 +24,8 @@ pub mod tls;
 pub mod tunnel;
 pub mod visits;
 pub mod web;
+
+pub const VERSION: &str = match option_env!("INNOS_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};

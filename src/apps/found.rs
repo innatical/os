@@ -136,7 +136,15 @@ impl Apps {
         compose: &str,
     ) -> Result<()> {
         write_private(&dir.join(COMPOSE_FILE), compose).await?;
-        self.compose(name, &["config", "--quiet"]).await?;
+        if let Some(port) = web_port(&self.config(name).await?) {
+            let access = self.access(name).await?;
+            self.store
+                .set_app_access(&AppAccess {
+                    port: Some(port),
+                    ..access
+                })
+                .await?;
+        }
         self.match_mode(name, dir).await?;
         job.step("stopping");
         let started = async {
@@ -172,6 +180,14 @@ impl Apps {
         command.args(args);
         output(self.run(command)).await
     }
+}
+
+fn web_port(config: &Value) -> Option<u16> {
+    match &config["x-casaos"]["port_map"] {
+        Value::String(port) => port.trim().parse().ok(),
+        port => port.as_u64()?.try_into().ok(),
+    }
+    .filter(|port| *port > 0)
 }
 
 fn suggested(project: &str) -> Option<String> {
@@ -226,6 +242,20 @@ fn on_host(path: &Path, containers: &[Container]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_casaos_web_port() {
+        assert_eq!(
+            web_port(&json!({ "x-casaos": { "port_map": "8581" } })),
+            Some(8581)
+        );
+        assert_eq!(
+            web_port(&json!({ "x-casaos": { "port_map": 81 } })),
+            Some(81)
+        );
+        assert_eq!(web_port(&json!({ "x-casaos": { "port_map": "" } })), None);
+        assert_eq!(web_port(&json!({ "services": {} })), None);
+    }
 
     #[test]
     fn suggests_valid_names() {

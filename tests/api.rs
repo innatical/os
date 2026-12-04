@@ -67,9 +67,11 @@ case "$*" in *"config --format json --no-env-resolution")
     echo '{{"name":"'"$3"'","services":{{"web":{{}}}}}}'
   fi;;
 esac
-case "$*" in *" config") echo 'services:'; echo '  hb: {{image: homebridge}}';; esac
+case "$*" in *" config") echo 'services:'; echo '  hb: {{image: homebridge}}  # casaos';; esac
 case "$*" in *"config --format json")
-  if grep -q hostnet "$7"; then
+  if grep -q casaos "$7"; then
+    echo '{{"x-casaos":{{"port_map":"8581"}},"services":{{"hb":{{"network_mode":"host"}}}}}}'
+  elif grep -q hostnet "$7"; then
     echo '{{"services":{{"a":{{"network_mode":"host"}}}}}}'
   else
     echo '{{"services":{{"web":{{"ports":[{{"target":80,"published":"8080","protocol":"tcp"}}]}},"db":{{}}}}}}'
@@ -1917,6 +1919,24 @@ async fn finds_containers_it_did_not_start_and_brings_them_in() {
         .find(|a| a["name"] == "hb")
         .unwrap();
     assert_eq!(hb["local"], true);
+    assert_eq!(hb["port"], 8581);
+    let access = |port: u16| json!({ "port": port, "public": false, "local": true });
+    let (status, _) = server
+        .call("PUT", "/api/apps/hb/access", &token, access(8582))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, apps) = server.get("/api/apps", &token).await;
+    let hb = apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "hb")
+        .unwrap();
+    assert_eq!(hb["port"], 8582);
+    let (status, reply) = server
+        .call("PUT", "/api/apps/hb/access", &token, access(0))
+        .await;
+    assert_eq!(reply["error"], "invalid_port", "{status}");
     let (status, reply) = server
         .call("POST", "/api/found/hb/import", &token, body)
         .await;

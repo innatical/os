@@ -270,10 +270,18 @@ impl Apps {
         let dir = self.installed(&new.name).await?;
         let apps = self.list().await?;
         let app = apps.iter().find(|app| app.name == new.name);
-        if let Some(port) = new.port
-            && !app.is_some_and(|app| published(&app.containers).contains(&port))
-        {
-            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_port"));
+        if let Some(port) = new.port {
+            let open = app
+                .map(|app| published(&app.containers))
+                .unwrap_or_default();
+            let allowed = if open.is_empty() {
+                port > 0 && self.host_network(&new.name).await?
+            } else {
+                open.contains(&port)
+            };
+            if !allowed {
+                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_port"));
+            }
         }
         let old = self.access(&new.name).await?;
         self.store.set_app_access(&new).await?;
@@ -290,6 +298,22 @@ impl Apps {
             return Err(error);
         }
         Ok(())
+    }
+
+    async fn config(&self, name: &str) -> Result<Value> {
+        let config = self
+            .compose_output(name, &["config", "--format", "json"])
+            .await?;
+        serde_json::from_slice(&config).map_err(AppError::internal)
+    }
+
+    async fn host_network(&self, name: &str) -> Result<bool> {
+        let config = self.config(name).await?;
+        Ok(config["services"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, service)| service["network_mode"] == "host"))
     }
 
     async fn access(&self, name: &str) -> Result<AppAccess> {

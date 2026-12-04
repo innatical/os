@@ -20,6 +20,7 @@ use innos::{
     auth::{self, Auth},
     docker::Docker,
     error::AppError,
+    files::Files,
     front::{self, Front},
     native::Native,
     ratelimit::Limiter,
@@ -124,6 +125,7 @@ async fn harness_with(api_url: &str) -> Harness {
         docker,
         limiter: Limiter::default(),
         native: native.clone(),
+        files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
         data_dir: dir.clone(),
     });
     let front = Front {
@@ -165,6 +167,26 @@ impl Harness {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    async fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(body.to_vec())).unwrap();
+        let address: SocketAddr = ([192, 168, 1, 20], 5000).into();
+        let response = self.front.answer(request, address, true).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes.to_vec())
     }
 
     async fn get(&self, path: &str, token: &str) -> (StatusCode, Value) {
@@ -1432,4 +1454,323 @@ async fn keeps_each_persons_home_screen() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _) = server.get("/api/home", "nope").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn keeps_files_in_folders_with_a_trash() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let bearer = format!("Bearer {token}");
+    let auth = [("authorization", bearer.as_str())];
+    let (status, _) = server
+        .call(
+            "POST",
+            "/api/files/folder",
+            &token,
+            json!({ "path": "Photos" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = server
+        .raw(
+            "PUT",
+            "/api/files/content?path=Photos/a%20b.txt",
+            &auth,
+            b"hello world",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = server
+        .raw(
+            "PUT",
+            "/api/files/content?path=Photos/a%20b.txt",
+            &auth,
+            b"again",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = server
+        .raw("PUT", "/api/files/content?path=Missing/x.txt", &auth, b"x")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, list) = server.get("/api/files?path=Photos", &token).await;
+    assert_eq!(list["entries"][0]["name"], "a b.txt");
+    assert_eq!(list["entries"][0]["size"], 11);
+    assert_eq!(list["entries"][0]["type"], "text/plain");
+    let (_, root) = server.get("/api/files", &token).await;
+    assert_eq!(root["entries"].as_array().unwrap().len(), 1, "{root}");
+
+    let ranged = [auth[0], ("range", "bytes=6-")];
+    let (status, headers, body) = server
+        .raw(
+            "GET",
+            "/api/files/content?path=Photos/a%20b.txt",
+            &ranged,
+            b"",
+        )
+        .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, b"world");
+    assert_eq!(headers["content-range"], "bytes 6-10/11");
+    assert!(
+        headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox")
+    );
+
+    for bad in ["../innos.db", ".innos-trash", "Photos/../../x"] {
+        let (status, _) = server.get(&format!("/api/files?path={bad}"), &token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let copy = json!({ "from": "Photos", "to": "Photos/Inside" });
+    let (_, reply) = server.call("POST", "/api/files/copy", &token, copy).await;
+    assert_eq!(reply["error"], "into_itself");
+    let copy = json!({ "from": "Photos", "to": "Copy" });
+    let (status, _) = server.call("POST", "/api/files/copy", &token, copy).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let moved = json!({ "from": "Copy/a b.txt", "to": "Photos/a b.txt" });
+    let (_, reply) = server.call("POST", "/api/files/move", &token, moved).await;
+    assert_eq!(reply["error"], "file_exists");
+    let moved = json!({ "from": "Copy/a b.txt", "to": "Photos/a b.txt", "replace": true });
+    let (status, _) = server.call("POST", "/api/files/move", &token, moved).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (_, found) = server.get("/api/files/search?q=A%20B", &token).await;
+    assert_eq!(found[0]["path"], "Photos/a b.txt", "{found}");
+
+    let (_, trash) = server.get("/api/files/trash", &token).await;
+    assert_eq!(
+        trash.as_array().unwrap().len(),
+        1,
+        "a replaced file goes to the trash"
+    );
+    let gone = json!({ "paths": ["Photos"] });
+    let (status, _) = server.call("POST", "/api/files/trash", &token, gone).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, trash) = server.get("/api/files/trash", &token).await;
+    let folder = trash
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["path"] == "Photos")
+        .unwrap();
+    assert_eq!(folder["kind"], "folder");
+    assert_eq!(folder["size"], 11);
+    let id = folder["id"].as_str().unwrap();
+    let (status, reply) = server
+        .call(
+            "POST",
+            &format!("/api/files/trash/{id}/restore"),
+            &token,
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, &reply["path"]), (StatusCode::OK, &json!("Photos")));
+    let (status, _) = server
+        .call("DELETE", "/api/files/trash", &token, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, trash) = server.get("/api/files/trash", &token).await;
+    assert_eq!(trash, json!([]));
+
+    let (status, headers, body) = server
+        .raw("GET", "/api/files/archive?path=Photos", &auth, b"")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("Photos.tar")
+    );
+    let mut archive = tar::Archive::new(body.as_slice());
+    let names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().display().to_string())
+        .collect();
+    assert_eq!(names, ["Photos", "Photos/a b.txt"]);
+
+    let (status, _) = server.get("/api/files", "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+fn basic(user: &str, password: &str) -> String {
+    use base64::Engine;
+    let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    format!("Basic {pair}")
+}
+
+#[tokio::test]
+async fn computers_mount_the_files_with_their_own_password() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let (status, made) = server
+        .call(
+            "POST",
+            "/api/files/passwords",
+            &token,
+            json!({ "name": "MacBook" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(made["username"], "Ada");
+    let secret = made["secret"].as_str().unwrap().to_owned();
+    let login = basic("ada", &secret.to_lowercase());
+    let auth = [("authorization", login.as_str())];
+
+    let (status, headers, _) = server.raw("PROPFIND", "/files/", &[], b"").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .starts_with("Basic")
+    );
+    let wrong = basic("ada", "AAAA-AAAA-AAAA-AAAA");
+    let (status, _, _) = server
+        .raw("PROPFIND", "/files/", &[("authorization", &wrong)], b"")
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, headers, _) = server.raw("OPTIONS", "/files/", &[], b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["dav"], "1, 2");
+
+    let (status, _, _) = server.raw("MKCOL", "/files/Docs", &auth, b"").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = server
+        .raw("PUT", "/files/Docs/n%C3%B6te.txt", &auth, b"notes")
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = server
+        .raw("PUT", "/files/Docs/n%C3%B6te.txt", &auth, b"notes!")
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = server
+        .raw("GET", "/files/Docs/n%C3%B6te.txt", &auth, b"")
+        .await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::OK, b"notes!".as_slice())
+    );
+
+    let depth = [auth[0], ("depth", "1")];
+    let ask = br#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getcontentlength/><D:resourcetype/><D:quota-available-bytes/><Z:x xmlns:Z="urn:z"/></D:prop></D:propfind>"#;
+    let (status, headers, body) = server.raw("PROPFIND", "/files/Docs/", &depth, ask).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(headers["content-type"].to_str().unwrap().contains("xml"));
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("<D:href>/files/Docs/</D:href>"), "{text}");
+    assert!(
+        text.contains("<D:href>/files/Docs/n%C3%B6te.txt</D:href>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("<D:getcontentlength>6</D:getcontentlength>"),
+        "{text}"
+    );
+    assert!(text.contains("<D:collection/>"), "{text}");
+    assert!(
+        text.contains("<X:x xmlns:X=\"urn:z\"/>") && text.contains("404 Not Found"),
+        "{text}"
+    );
+
+    let lock = br#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let (status, headers, _) = server.raw("LOCK", "/files/Docs/new.txt", &auth, lock).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        headers["lock-token"]
+            .to_str()
+            .unwrap()
+            .starts_with("<opaquelocktoken:")
+    );
+    let (status, _, _) = server
+        .raw("UNLOCK", "/files/Docs/new.txt", &auth, b"")
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let moving = [
+        auth[0],
+        ("destination", "https://server.local/files/Docs/moved.txt"),
+    ];
+    let (status, _, _) = server
+        .raw("MOVE", "/files/Docs/new.txt", &moving, b"")
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let keep = [
+        auth[0],
+        ("destination", "/files/Docs/moved.txt"),
+        ("overwrite", "F"),
+    ];
+    let (status, _, _) = server
+        .raw("COPY", "/files/Docs/n%C3%B6te.txt", &keep, b"")
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, _, _) = server
+        .raw("DELETE", "/files/Docs/moved.txt", &auth, b"")
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, trash) = server.get("/api/files/trash", &token).await;
+    assert_eq!(trash[0]["path"], "Docs/moved.txt");
+
+    let (status, _, _) = server
+        .raw("PROPFIND", "/files/.innos-trash", &auth, b"")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let other_site = [
+        auth[0],
+        ("origin", "https://evil.example"),
+        ("host", "server.local"),
+    ];
+    let (status, _, _) = server.raw("DELETE", "/files/Docs", &other_site, b"").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (_, listed) = server.get("/api/files/passwords", &token).await;
+    assert_eq!(listed["username"], "Ada");
+    assert!(listed["passwords"][0]["last_used_at"].is_i64());
+    let id = listed["passwords"][0]["id"].as_str().unwrap();
+    let (status, _) = server
+        .call(
+            "DELETE",
+            &format!("/api/files/passwords/{id}"),
+            &token,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = server.raw("PROPFIND", "/files/", &auth, b"").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn follows_links_and_lists_places() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let root = server.dir.join("files");
+    fs::create_dir_all(root.join("usr/bin")).unwrap();
+    fs::write(root.join("usr/bin/tool"), "x").unwrap();
+    std::os::unix::fs::symlink("usr/bin", root.join("bin")).unwrap();
+    let (_, list) = server.get("/api/files", &token).await;
+    let bin = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "bin")
+        .unwrap();
+    assert_eq!(bin["kind"], "folder");
+    let (_, inside) = server.get("/api/files?path=bin", &token).await;
+    assert_eq!(inside["entries"][0]["name"], "tool");
+    let gone = json!({ "paths": ["bin"] });
+    let (status, _) = server.call("POST", "/api/files/trash", &token, gone).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        root.join("usr/bin/tool").exists(),
+        "only the link goes to the trash"
+    );
+    let (status, places) = server.get("/api/files/places", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(places["homes"].is_array() && places["disks"].is_array());
 }

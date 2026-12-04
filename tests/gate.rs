@@ -517,3 +517,27 @@ async fn developer_tokens_reach_only_the_developer_api_and_never_as_the_owner() 
     let reply = world.ask(ADDRESS, "/api/dev/check", &[session]).await;
     assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn webdav_signs_in_on_its_own_and_never_as_the_owner() {
+    let world = world().await;
+    let text = |reply: Response| async {
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    let reply = world
+        .ask(ADDRESS, "/files/notes.txt", &[(":method", "PROPFIND")])
+        .await;
+    assert_eq!(text(reply).await, "nobody");
+    let cookie = world.visit_at(ADDRESS).await;
+    let reply = world
+        .ask(
+            ADDRESS,
+            "/files/",
+            &[(":method", "PUT"), ("cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(text(reply).await, "nobody");
+    let reply = world.ask(ADDRESS, "/filesros", &[]).await;
+    assert_ne!(reply.status(), StatusCode::OK);
+}

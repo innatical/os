@@ -59,9 +59,22 @@ Optional, in `/etc/innos/config.json`:
   "docker_socket": "/var/run/docker.sock",
   "api_url": "https://api.innatical.com",
   "listen_local": "0.0.0.0:443",
-  "lan_ip": null
+  "lan_ip": null,
+  "files_root": "/"
 }
 ```
+
+## Files
+
+The Files app shows the whole server, starting at `files_root`. Deleted items go to a trash in the data folder for 30 days. New files and folders get the owner of the folder they're made in.
+
+To open them from your computer, make a password for it in the Files app, then connect over WebDAV to `https://<your address>/files`:
+
+- Mac: in Finder, choose Go > Connect to Server.
+- Windows: in File Explorer, choose Map network drive.
+- Linux: open `davs://<your address>/files` in your file manager.
+
+The user name is your innatical ID email, or your account name if you run the server on your own. Each password works until you remove it, and can change any file on the server, so treat it like the admin account. Over innatical Cloud, transfers are speed limited and videos over 16 MB don't open; at home, use `local.<your address>` instead.
 
 ## Security
 

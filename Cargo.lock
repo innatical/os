@@ -1042,6 +1042,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -1259,6 +1260,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "libsqlite3-sys",
+ "mime_guess",
  "rcgen",
  "rust-embed",
  "rustls",

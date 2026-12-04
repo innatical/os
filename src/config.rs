@@ -11,6 +11,7 @@ use serde::Deserialize;
 pub struct Config {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
+    pub files_root: PathBuf,
     pub docker_socket: PathBuf,
     pub api_url: String,
     pub listen_local: SocketAddr,
@@ -24,6 +25,7 @@ impl Default for Config {
         Self {
             listen: ([0, 0, 0, 0], 8090).into(),
             data_dir: "/var/lib/innos".into(),
+            files_root: "/".into(),
             docker_socket: "/var/run/docker.sock".into(),
             api_url: "https://api.innatical.com".into(),
             listen_local: ([0, 0, 0, 0], 443).into(),

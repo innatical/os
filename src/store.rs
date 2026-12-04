@@ -52,6 +52,21 @@ pub struct DevToken {
     pub last_used_at: Option<i64>,
 }
 
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct FilePassword {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct FileLogin {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+}
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Install {
     pub name: String,
@@ -382,6 +397,75 @@ impl Store {
             .execute(&self.0)
             .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    pub async fn file_passwords(&self, user_id: &str) -> Result<Vec<FilePassword>> {
+        Ok(sqlx::query_as(
+            "SELECT id, name, created_at, last_used_at FROM file_passwords
+             WHERE user_id = $1 ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.0)
+        .await?)
+    }
+
+    pub async fn add_file_password(
+        &self,
+        user: &User,
+        name: &str,
+        password_hash: &[u8],
+    ) -> Result<FilePassword> {
+        let id = Uuid::new_v4().to_string();
+        Ok(sqlx::query_as(
+            "INSERT INTO file_passwords (id, user_id, username, name, password_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, unixepoch())
+             RETURNING id, name, created_at, last_used_at",
+        )
+        .bind(&id)
+        .bind(&user.id)
+        .bind(&user.username)
+        .bind(name)
+        .bind(password_hash)
+        .fetch_one(&self.0)
+        .await?)
+    }
+
+    pub async fn file_login(&self, password_hash: &[u8]) -> Result<Option<FileLogin>> {
+        Ok(sqlx::query_as(
+            "SELECT id, user_id, username FROM file_passwords WHERE password_hash = $1",
+        )
+        .bind(password_hash)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub async fn used_file_password(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE file_passwords SET last_used_at = unixepoch()
+             WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < unixepoch() - 60)",
+        )
+        .bind(id)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_file_password(&self, user_id: &str, id: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM file_passwords WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.0)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub async fn user(&self, id: &str) -> Result<Option<User>> {
+        Ok(
+            sqlx::query_as("SELECT id, username, role FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.0)
+                .await?,
+        )
     }
 
     pub async fn forget_app(&self, name: &str) -> Result<()> {

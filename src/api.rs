@@ -2,11 +2,14 @@ use std::{collections::BTreeMap, future::Future, net::SocketAddr, path::PathBuf,
 
 use axum::{
     Extension, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State},
+    body::Body,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, RawQuery, Request, State,
+    },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     middleware::map_response,
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,13 +18,15 @@ use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
 use crate::{
     apps::{App, Apps, Backup, BackupKind, FromStore},
     auth::{self, Auth},
+    dav,
     docker::{Container, Docker},
     error::{AppError, Result},
+    files::{self, Files, Replace},
     jobs::Job,
     native::{self, Native},
     ratelimit::Limiter,
     remote::{Remote, View},
-    store::{AppAccess, DevToken, Link, Mode, Schedule, User},
+    store::{AppAccess, DevToken, FilePassword, Link, Mode, Schedule, User},
     system, template, web,
 };
 
@@ -35,6 +40,7 @@ pub struct Server {
     pub limiter: Limiter,
     pub remote: Arc<Remote>,
     pub native: Arc<Native>,
+    pub files: Files,
     pub data_dir: PathBuf,
 }
 
@@ -51,7 +57,7 @@ pub fn setup_router(server: Arc<Server>) -> Router {
         .route("/setup/cloud", get(setup_view).post(setup_pair))
         .route("/setup/cloud/confirm", post(setup_confirm))
         .route("/setup/cloud/cancel", post(setup_cancel));
-    finish(api, server)
+    finish(api, server, false)
 }
 
 pub fn router(server: Arc<Server>) -> Router {
@@ -105,25 +111,67 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/apps/{name}/backups", post(back_up_app))
         .route("/apps/{name}/backups/{id}", delete(delete_backup))
         .route("/apps/{name}/backups/{id}/restore", post(restore_backup))
-        .route("/apps/{name}/{action}", post(app_action));
-    finish(api, server)
+        .route("/apps/{name}/{action}", post(app_action))
+        .route("/files", get(list_files))
+        .route(
+            "/files/content",
+            get(download_file)
+                .put(upload_file)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route("/files/archive", get(archive_files))
+        .route("/files/folder", post(create_folder))
+        .route("/files/move", post(move_files))
+        .route("/files/copy", post(copy_files))
+        .route("/files/search", get(search_files))
+        .route("/files/usage", get(files_usage))
+        .route("/files/places", get(file_places))
+        .route(
+            "/files/trash",
+            get(trashed_files).post(trash_files).delete(empty_trash),
+        )
+        .route("/files/trash/{id}", delete(delete_trashed))
+        .route("/files/trash/{id}/restore", post(restore_trashed))
+        .route(
+            "/files/passwords",
+            get(file_passwords).post(create_file_password),
+        )
+        .route("/files/passwords/{id}", delete(delete_file_password));
+    finish(api, server, true)
 }
 
-fn finish(api: Router<AppState>, server: Arc<Server>) -> Router {
+async fn dav_route(
+    State(state): State<AppState>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    dav::handle(state, client, request).await
+}
+
+fn finish(api: Router<AppState>, server: Arc<Server>, files: bool) -> Router {
     let api = api
         .fallback(async || AppError::Api(StatusCode::NOT_FOUND, "not_found"))
         .layer(map_response(no_store));
     let header = |name: HeaderName, value: &'static str| {
         SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
     };
-    Router::new()
-        .nest("/api", api)
+    let mut router = Router::new().nest("/api", api);
+    if files {
+        router = router
+            .route(dav::PREFIX, any(dav_route))
+            .route(&format!("{}/", dav::PREFIX), any(dav_route))
+            .route(&format!("{}/{{*path}}", dav::PREFIX), any(dav_route));
+    }
+    router
         .fallback_service(get(web::serve))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(header(header::X_FRAME_OPTIONS, "DENY"))
         .layer(header(header::REFERRER_POLICY, "no-referrer"))
-        .layer(header(header::CONTENT_SECURITY_POLICY, CSP))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request| {
                 tracing::info_span!("http", method = %request.method(), path = request.uri().path())
@@ -135,7 +183,8 @@ fn finish(api: Router<AppState>, server: Arc<Server>) -> Router {
 async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
@@ -866,5 +915,275 @@ async fn app_action(
 ) -> Result<StatusCode> {
     let job = state.apps.begin(&name, "action")?;
     to_completion(async move { state.apps.action(job, &name, &action).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct At {
+    #[serde(default)]
+    path: String,
+}
+
+async fn list_files(
+    State(state): State<AppState>,
+    _: Admin,
+    Query(at): Query<At>,
+) -> Result<Json<Value>> {
+    let entries = state.files.list(at.path.clone()).await?;
+    let path = files::parts(&at.path)?.join("/");
+    Ok(Json(json!({ "path": path, "entries": entries })))
+}
+
+#[derive(Deserialize)]
+struct Download {
+    path: String,
+    #[serde(default)]
+    download: bool,
+}
+
+async fn download_file(
+    State(state): State<AppState>,
+    _: Admin,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    Query(query): Query<Download>,
+) -> Result<Response> {
+    let head = method == axum::http::Method::HEAD;
+    state
+        .files
+        .respond_as(query.path, &headers, head, query.download)
+        .await
+}
+
+#[derive(Deserialize)]
+struct Upload {
+    path: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+async fn upload_file(
+    State(state): State<AppState>,
+    _: Admin,
+    headers: HeaderMap,
+    Query(query): Query<Upload>,
+    body: Body,
+) -> Result<StatusCode> {
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let replace = if query.replace {
+        Replace::Delete
+    } else {
+        Replace::Never
+    };
+    let created = state
+        .files
+        .upload(query.path, body, replace, length)
+        .await?;
+    Ok(if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::NO_CONTENT
+    })
+}
+
+async fn archive_files(
+    State(state): State<AppState>,
+    _: Admin,
+    RawQuery(query): RawQuery,
+) -> Result<Response> {
+    let paths =
+        files::query_values(query.as_deref().unwrap_or(""), "path").ok_or_else(files::invalid)?;
+    if paths.len() > 1000 {
+        return Err(files::invalid());
+    }
+    let (name, body) = state.files.archive(paths).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/x-tar".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            files::disposition(false, &name),
+        ),
+    ];
+    Ok((headers, body).into_response())
+}
+
+#[derive(Deserialize)]
+struct NewFolder {
+    path: String,
+}
+
+async fn create_folder(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<NewFolder>,
+) -> Result<StatusCode> {
+    state.files.create_folder(body.path).await?;
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+struct Transfer {
+    from: String,
+    to: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+fn replacing(replace: bool) -> Replace {
+    if replace {
+        Replace::ToTrash
+    } else {
+        Replace::Never
+    }
+}
+
+async fn move_files(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<Transfer>,
+) -> Result<StatusCode> {
+    let replace = replacing(body.replace);
+    state.files.move_to(body.from, body.to, replace).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn copy_files(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<Transfer>,
+) -> Result<StatusCode> {
+    let replace = replacing(body.replace);
+    state.files.copy_to(body.from, body.to, replace).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Search {
+    #[serde(default)]
+    path: String,
+    q: String,
+}
+
+async fn search_files(
+    State(state): State<AppState>,
+    _: Admin,
+    Query(query): Query<Search>,
+) -> Result<Json<Vec<files::Found>>> {
+    Ok(Json(state.files.search(query.path, query.q).await?))
+}
+
+async fn files_usage(
+    State(state): State<AppState>,
+    _: Admin,
+    Query(at): Query<At>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(state.files.usage(at.path).await?)))
+}
+
+async fn file_places(State(state): State<AppState>, _: Admin) -> Result<Json<files::Places>> {
+    Ok(Json(state.files.places().await?))
+}
+
+#[derive(Deserialize)]
+struct ToTrash {
+    paths: Vec<String>,
+}
+
+async fn trash_files(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<ToTrash>,
+) -> Result<StatusCode> {
+    if body.paths.len() > 1000 {
+        return Err(files::invalid());
+    }
+    for path in body.paths {
+        state.files.trash(path).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn trashed_files(
+    State(state): State<AppState>,
+    _: Admin,
+) -> Result<Json<Vec<files::Trashed>>> {
+    Ok(Json(state.files.trashed().await?))
+}
+
+async fn restore_trashed(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let path = state.files.restore(id).await?;
+    Ok(Json(json!({ "path": path })))
+}
+
+async fn delete_trashed(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    state.files.delete_trashed(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn empty_trash(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+    state.files.empty_trash(None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct Passwords {
+    username: String,
+    passwords: Vec<FilePassword>,
+}
+
+async fn file_passwords(
+    State(state): State<AppState>,
+    _: Admin,
+    Person(person): Person,
+) -> Result<Json<Passwords>> {
+    let passwords = state.auth.file_passwords(&person).await?;
+    Ok(Json(Passwords {
+        username: person.username,
+        passwords,
+    }))
+}
+
+#[derive(Deserialize)]
+struct NewPassword {
+    name: String,
+}
+
+async fn create_file_password(
+    State(state): State<AppState>,
+    _: Admin,
+    Person(person): Person,
+    Json(body): Json<NewPassword>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 60 {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+    }
+    let (saved, password) = state.auth.create_file_password(&person, name).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "password": saved, "secret": password, "username": person.username })),
+    ))
+}
+
+async fn delete_file_password(
+    State(state): State<AppState>,
+    _: Admin,
+    Person(person): Person,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    if !state.auth.delete_file_password(&person, &id).await? {
+        return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }

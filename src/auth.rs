@@ -18,7 +18,7 @@ use tokio::{sync::Semaphore, task::spawn_blocking};
 
 use crate::{
     error::{AppError, Result},
-    store::{DevToken, Mode, Store, User},
+    store::{DevToken, FilePassword, Mode, Store, User},
 };
 
 pub const ADMIN: &str = "admin";
@@ -232,6 +232,62 @@ impl Auth {
         self.store
             .use_dev_token(&crate::visits::sha256(token))
             .await
+    }
+
+    pub async fn file_passwords(&self, user: &User) -> Result<Vec<FilePassword>> {
+        self.store.file_passwords(&user.id).await
+    }
+
+    pub async fn create_file_password(
+        &self,
+        user: &User,
+        name: &str,
+    ) -> Result<(FilePassword, String)> {
+        let password = new_code()?;
+        let saved = self
+            .store
+            .add_file_password(user, name, sha256(&normalize(&password)).as_ref())
+            .await?;
+        Ok((saved, password))
+    }
+
+    pub async fn delete_file_password(&self, user: &User, id: &str) -> Result<bool> {
+        self.store.delete_file_password(&user.id, id).await
+    }
+
+    pub async fn file_user(&self, username: &str, password: &str) -> Result<Option<User>> {
+        let code = normalize(password);
+        if code.len() != 16 || username.chars().count() > 320 {
+            return Ok(None);
+        }
+        let Some(login) = self.store.file_login(sha256(&code).as_ref()).await? else {
+            return Ok(None);
+        };
+        if !login.username.trim().eq_ignore_ascii_case(username.trim()) {
+            return Ok(None);
+        }
+        let user = match self.store.mode().await? {
+            Mode::Cloud => self
+                .store
+                .link()
+                .await?
+                .filter(|link| link.account_id == login.user_id)
+                .map(|link| User {
+                    id: link.account_id,
+                    username: link.account_email,
+                    role: ADMIN.into(),
+                }),
+            Mode::Local => self
+                .store
+                .user(&login.user_id)
+                .await?
+                .filter(|user| user.role == ADMIN),
+            Mode::Setup => None,
+        };
+        if user.is_some() {
+            self.store.used_file_password(&login.id).await?;
+        }
+        Ok(user)
     }
 
     pub async fn user(&self, token: &str) -> Result<Option<User>> {

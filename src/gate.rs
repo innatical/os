@@ -18,6 +18,7 @@ use tower::ServiceExt;
 use crate::{
     api::Owner,
     apps::Apps,
+    dav,
     error::{AppError, Result},
     remote::Remote,
     store::{Link, Store},
@@ -185,15 +186,16 @@ impl Gate {
                 Some(target.port)
             }
         };
-        if app.is_none() && developer(&ask) {
+        if app.is_none() && (developer(&ask) || dav::relative(ask.uri.path()).is_some()) {
             let mut request = request;
             request.extensions_mut().insert(ConnectInfo(client));
-            return self
+            let response = self
                 .dashboard
                 .clone()
                 .oneshot(request)
                 .await
-                .map_err(AppError::internal);
+                .map_err(AppError::internal)?;
+            return Ok(no_video(response, via, &link));
         }
         if !self.signed_in(&ask.headers, host).await? {
             return self.sign_in(&ask, &link, app, via);
@@ -211,7 +213,9 @@ impl Gate {
         match port {
             Some(port) => self.proxy(request, port, host, client, via, &link).await,
             None if via == Via::Local || ask.uri.path().starts_with("/api/") => {
-                self.dashboard(request, client, link).await
+                let address = link.clone();
+                let response = self.dashboard(request, client, link).await?;
+                Ok(no_video(response, via, &address))
             }
             None if ask.method == Method::GET && ask.uri.path() == "/" => {
                 Ok(self.remote.desktop().map_or_else(
@@ -247,15 +251,7 @@ impl Gate {
         link: &Link,
     ) -> Result<Response> {
         let response = proxy(request, port, host, client).await?;
-        if via == Via::Relay && is_video(response.headers()) {
-            let text = format!(
-                "Video can't be streamed through innatical Cloud.\n\n\
-                 At home, use https://local.{}, or allow this app on your home network.\n",
-                link.address
-            );
-            return Ok((StatusCode::FORBIDDEN, text).into_response());
-        }
-        Ok(response)
+        Ok(no_video(response, via, link))
     }
 
     async fn dashboard(
@@ -346,6 +342,18 @@ impl Gate {
     }
 }
 
+fn no_video(response: Response, via: Via, link: &Link) -> Response {
+    if via != Via::Relay || !is_video(response.headers()) {
+        return response;
+    }
+    let text = format!(
+        "Video can't be streamed through innatical Cloud.\n\n\
+         At home, use https://local.{}, or allow this app on your home network.\n",
+        link.address
+    );
+    (StatusCode::FORBIDDEN, text).into_response()
+}
+
 fn developer(ask: &Ask) -> bool {
     ask.uri.path().starts_with("/api/dev/")
         && ask
@@ -375,7 +383,8 @@ fn desktop(origin: &str) -> Response {
     );
     let policy = format!(
         "default-src 'none'; script-src {origin}; style-src {origin}; font-src {origin}; \
-         img-src {origin} data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+         img-src {origin} 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; \
+         base-uri 'none'; form-action 'none'; \
          frame-ancestors 'none'"
     );
     let headers = [

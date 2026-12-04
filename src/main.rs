@@ -15,6 +15,7 @@ use innos::{
     client,
     config::Config,
     docker::Docker,
+    files::Files,
     front::{self, Front},
     gate::Gate,
     local::Local,
@@ -191,6 +192,8 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         data_dir.join("native-data"),
     )?);
     native.load_all().await;
+    let files = Files::new(config.files_root.clone(), data_dir.join("trash"))?;
+    tokio::spawn(files.clone().keep_trash_tidy());
     let server = Arc::new(Server {
         auth,
         native,
@@ -198,6 +201,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         docker,
         limiter: Limiter::default(),
         remote: remote.clone(),
+        files,
         data_dir: data_dir.clone(),
     });
     let app = api::router(server.clone());

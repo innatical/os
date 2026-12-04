@@ -116,6 +116,8 @@ Works on macOS and Linux. Open http://localhost:8090 and enter the code. It runs
 
 With [just](https://just.systems), `just up` runs it on the real API and `just up dev` on one running on your machine, port 3900. Each keeps its own data. `just reset real` or `just reset dev` wipes one.
 
+The container loads the desktop from the frontend's dev server (`bun run dev` in the frontend repo), which rebuilds and signs it as you edit; the container picks up changes within a minute.
+
 The container is privileged, so don't run a real server this way.
 
 ## Develop

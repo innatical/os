@@ -68,7 +68,8 @@ pub fn local_certificate(data_dir: &Path) -> Result<(Vec<u8>, String)> {
     let (cert, key) = match load() {
         Ok(pair) => pair,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let key = KeyPair::generate().map_err(AppError::internal)?;
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+                .map_err(AppError::internal)?;
             let host = sysinfo::System::host_name().unwrap_or_default();
             let names = [host.as_str(), "localhost"];
             let names: Vec<_> = names

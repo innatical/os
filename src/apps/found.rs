@@ -3,7 +3,6 @@ use crate::docker::Mount;
 
 const CONFIG_LABEL: &str = "com.docker.compose.project.config_files";
 const WORKING_DIR_LABEL: &str = "com.docker.compose.project.working_dir";
-const CASAOS_DIR: &str = "/var/lib/casaos";
 const CASAOS_APPS: &str = "/var/lib/casaos/apps/";
 
 #[derive(Serialize)]
@@ -17,7 +16,6 @@ pub struct Found {
 
 #[derive(Serialize)]
 pub struct Others {
-    casaos: bool,
     found: Vec<Found>,
 }
 
@@ -82,10 +80,7 @@ impl Apps {
                 containers: vec![container],
             });
         }
-        Ok(Others {
-            casaos: fs::try_exists(CASAOS_DIR).await?,
-            found,
-        })
+        Ok(Others { found })
     }
 
     pub async fn import(&self, job: Running, project: &str, name: &str) -> Result<()> {

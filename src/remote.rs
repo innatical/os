@@ -10,7 +10,7 @@ use std::{
 
 use ::aws_lc_rs::{
     digest, rand,
-    signature::{Ed25519KeyPair, KeyPair},
+    signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair},
 };
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -104,7 +104,7 @@ pub struct View {
     fingerprint: Option<String>,
 }
 
-struct Key(Ed25519KeyPair);
+struct Key(PqdsaKeyPair);
 
 impl Key {
     fn load(path: &Path) -> Result<Option<Self>> {
@@ -116,9 +116,7 @@ impl Key {
         let seed = URL_SAFE_NO_PAD
             .decode(text.trim())
             .map_err(AppError::internal)?;
-        Ed25519KeyPair::from_seed_unchecked(&seed)
-            .map(|pair| Some(Self(pair)))
-            .map_err(AppError::internal)
+        Self::from_seed(&seed).map(Some)
     }
 
     fn load_or_create(path: &Path) -> Result<Self> {
@@ -134,7 +132,11 @@ impl Key {
             .open(path)?;
         file.write_all(URL_SAFE_NO_PAD.encode(seed).as_bytes())?;
         file.sync_all()?;
-        Ed25519KeyPair::from_seed_unchecked(&seed)
+        Self::from_seed(&seed)
+    }
+
+    fn from_seed(seed: &[u8]) -> Result<Self> {
+        PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
             .map(Self)
             .map_err(AppError::internal)
     }
@@ -152,14 +154,18 @@ impl Key {
         groups.join(" ")
     }
 
-    fn proof(&self, action: &str, subject: &str) -> Value {
+    fn proof(&self, action: &str, subject: &str) -> Result<Value> {
         let timestamp = now();
-        let message = format!("innatical-os v1\n{action}\n{subject}\n{timestamp}");
-        let signature = self.0.sign(message.as_bytes());
-        json!({
+        let message = format!("innatical-os v2\n{action}\n{subject}\n{timestamp}");
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let len = self
+            .0
+            .sign(message.as_bytes(), &mut signature)
+            .map_err(AppError::internal)?;
+        Ok(json!({
             "timestamp": timestamp,
-            "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
-        })
+            "signature": URL_SAFE_NO_PAD.encode(&signature[..len]),
+        }))
     }
 }
 
@@ -289,7 +295,7 @@ impl Remote {
     async fn act(&self, kind: &str, id: &str, action: &str) -> Result<Bytes> {
         let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;
         let path = format!("/{kind}/{id}/{action}");
-        self.post(&path, &key.proof(action, id)).await
+        self.post(&path, &key.proof(action, id)?).await
     }
 
     fn current(&self) -> Option<Pairing> {
@@ -329,7 +335,7 @@ impl Remote {
 
         let key = Key::load_or_create(&self.key_path)?;
         let (public, name) = (key.public(), server_name());
-        let mut body = key.proof("pair", &format!("{public}\n{name}"));
+        let mut body = key.proof("pair", &format!("{public}\n{name}"))?;
         body["public_key"] = json!(public);
         body["name"] = json!(name);
 
@@ -508,7 +514,7 @@ impl Remote {
             link.server_id,
             text.as_deref().unwrap_or_default()
         );
-        let mut body = key.proof("local", &subject);
+        let mut body = key.proof("local", &subject)?;
         body["ip"] = json!(text);
         let path = format!("/servers/{}/local", link.server_id);
         self.post(&path, &body).await.map(drop)
@@ -560,7 +566,7 @@ impl Remote {
         let link = self.store.link().await?.ok_or_else(no_pairing)?;
         let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;
         let csr = URL_SAFE_NO_PAD.encode(csr);
-        let mut body = key.proof("certificate", &format!("{}\n{csr}", link.server_id));
+        let mut body = key.proof("certificate", &format!("{}\n{csr}", link.server_id))?;
         body["csr"] = json!(csr);
         let path = format!("/servers/{}/certificate", link.server_id);
         let reply: Value = self.post_for(&path, &body).await?;

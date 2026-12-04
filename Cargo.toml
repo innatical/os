@@ -15,7 +15,6 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
-jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"] }
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 mime_guess = { version = "=2.0.5", default-features = false }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }

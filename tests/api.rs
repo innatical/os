@@ -485,8 +485,24 @@ async fn fake_innatical(state: Innatical) -> String {
 
     async fn start(State(s): Handler, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
         s.0.lock().unwrap().0.push("start".into());
-        assert_eq!(body["public_key"].as_str().unwrap().len(), 43);
-        assert_eq!(body["signature"].as_str().unwrap().len(), 86);
+        use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let decode = |name: &str| {
+            URL_SAFE_NO_PAD
+                .decode(body[name].as_str().unwrap())
+                .unwrap()
+        };
+        let public = decode("public_key");
+        assert_eq!(public.len(), 1952);
+        let message = format!(
+            "innatical-os v2\npair\n{}\n{}\n{}",
+            body["public_key"].as_str().unwrap(),
+            body["name"].as_str().unwrap(),
+            body["timestamp"]
+        );
+        UnparsedPublicKey::new(&ML_DSA_65, &public)
+            .verify(message.as_bytes(), &decode("signature"))
+            .unwrap();
         let reply = json!({
             "id": ID, "code": "ABCD-1234", "expires_at": 4_000_000_000_u64,
             "url": "https://cloud.innatical.com/link?code=ABCD-1234",

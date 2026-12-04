@@ -1,13 +1,14 @@
 use std::{
     collections::HashMap,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use aws_lc_rs::{constant_time, digest, rand};
+use aws_lc_rs::{
+    constant_time, digest, rand,
+    signature::{ML_DSA_65, UnparsedPublicKey},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
@@ -15,7 +16,9 @@ use crate::{
     store::Link,
 };
 
+const ALG: &str = "ML-DSA-65";
 const TYP: &str = "visit+jwt";
+const LEEWAY: i64 = 30;
 const REFRESH: Duration = Duration::from_secs(600);
 
 pub fn random() -> Result<String> {
@@ -34,16 +37,9 @@ pub fn nonce(secret: &str) -> String {
     URL_SAFE_NO_PAD.encode(sha256(secret))
 }
 
-#[derive(Deserialize)]
-struct Claims {
-    sub: String,
-    server: String,
-    nonce: String,
-}
-
 #[derive(Default)]
 pub struct Keys {
-    keys: Mutex<HashMap<String, DecodingKey>>,
+    keys: Mutex<HashMap<String, Vec<u8>>>,
     fetched: Mutex<Option<Instant>>,
 }
 
@@ -62,41 +58,61 @@ impl Keys {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|key| key["kty"] == "AKP" && key["alg"] == ALG)
             .filter_map(|key| {
                 let kid = key["kid"].as_str()?.to_owned();
-                let x = key["x"].as_str()?;
-                Some((kid, DecodingKey::from_ed_components(x).ok()?))
+                let public = URL_SAFE_NO_PAD.decode(key["pub"].as_str()?).ok()?;
+                Some((kid, public))
             })
             .collect();
         *self.keys.lock().unwrap() = keys;
     }
 
     pub fn allows(&self, token: &str, issuer: &str, host: &str, link: &Link, secret: &str) -> bool {
-        let Ok(header) = jsonwebtoken::decode_header(token) else {
-            return false;
-        };
-        if header.typ.as_deref() != Some(TYP) {
-            return false;
-        }
-        let key = header
-            .kid
-            .and_then(|kid| self.keys.lock().unwrap().get(&kid).cloned());
-        let Some(key) = key else {
-            return false;
-        };
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[issuer]);
-        validation.set_audience(&[host]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        validation.leeway = 30;
-        jsonwebtoken::decode::<Claims>(token, &key, &validation).is_ok_and(|data| {
-            data.claims.server == link.server_id
-                && data.claims.sub == link.account_id
-                && constant_time::verify_slices_are_equal(
-                    data.claims.nonce.as_bytes(),
-                    nonce(secret).as_bytes(),
-                )
-                .is_ok()
+        self.claims(token).is_some_and(|claims| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            claims["iss"] == issuer
+                && claims["aud"] == host
+                && claims["exp"]
+                    .as_i64()
+                    .is_some_and(|exp| exp + LEEWAY >= now)
+                && claims["server"] == link.server_id.as_str()
+                && claims["sub"] == link.account_id.as_str()
+                && claims["nonce"].as_str().is_some_and(|value| {
+                    constant_time::verify_slices_are_equal(
+                        value.as_bytes(),
+                        nonce(secret).as_bytes(),
+                    )
+                    .is_ok()
+                })
         })
+    }
+
+    fn claims(&self, token: &str) -> Option<Value> {
+        let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).ok();
+        let mut parts = token.split('.');
+        let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let head: Value = serde_json::from_slice(&decode(header)?).ok()?;
+        if head["alg"] != ALG || head["typ"] != TYP || head.get("crit").is_some() {
+            return None;
+        }
+        let public = self
+            .keys
+            .lock()
+            .unwrap()
+            .get(head["kid"].as_str()?)?
+            .clone();
+        UnparsedPublicKey::new(&ML_DSA_65, &public)
+            .verify(
+                format!("{header}.{payload}").as_bytes(),
+                &decode(signature)?,
+            )
+            .ok()?;
+        serde_json::from_slice(&decode(payload)?).ok()
     }
 }

@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use axum::{
     Extension, Json, Router,
     body::Body,
@@ -24,7 +24,6 @@ use innos::{
     remote::Remote,
     store::{AppAccess, Store},
 };
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -34,6 +33,10 @@ use tokio::{
 const SERVER: &str = "7f1f5d0e-58a4-4d6c-9c67-0d1b7f0f9a11";
 const HOST: &str = "web.adam.innatical.cloud";
 const ADDRESS: &str = "adam.innatical.cloud";
+
+fn signing_key() -> PqdsaKeyPair {
+    PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[9; 32]).unwrap()
+}
 
 struct World {
     via: Via,
@@ -105,9 +108,9 @@ async fn world() -> World {
         "ticket": "t", "relay": "relay", "issuer": issuer,
         "cloud_url": "https://cloud.innatical.com",
     });
-    let pair = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
-    let x = URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
-    let jwks = json!({ "keys": [{ "kid": "k1", "x": x }] });
+    let public = URL_SAFE_NO_PAD.encode(signing_key().public_key().as_ref());
+    let jwks =
+        json!({ "keys": [{ "kty": "AKP", "alg": "ML-DSA-65", "kid": "k1", "pub": public }] });
     let service = Router::new()
         .route("/os/servers/{id}/ticket", post(async move || Json(ticket)))
         .route("/.well-known/jwks.json", get(async move || Json(jwks)));
@@ -157,23 +160,28 @@ impl World {
     }
 
     fn token(&self, secret: &str, changes: &[(&str, Value)]) -> String {
-        let pair = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
         let mut claims = json!({
             "iss": self.issuer, "aud": HOST, "sub": "u1", "server": SERVER,
             "nonce": innos::visits::nonce(secret), "exp": now() + 60,
         });
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("k1".into());
-        header.typ = Some("visit+jwt".into());
+        let mut header = json!({ "alg": "ML-DSA-65", "typ": "visit+jwt", "kid": "k1" });
         for (name, value) in changes {
             if *name == "typ" {
-                header.typ = Some(value.as_str().unwrap().into());
+                header["typ"] = value.clone();
             } else {
                 claims[name] = value.clone();
             }
         }
-        let key = EncodingKey::from_ed_der(pair.to_pkcs8().unwrap().as_ref());
-        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let len = signing_key()
+            .sign(input.as_bytes(), &mut signature)
+            .unwrap();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(&signature[..len]))
     }
 
     async fn login(&self, host: &str) -> (String, String) {

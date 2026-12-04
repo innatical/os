@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
 use crate::{
-    apps::{App, Apps, Backup, BackupKind, FromStore},
+    apps::{App, Apps, Backup, BackupKind, FromStore, Others},
     auth::{self, Auth},
     dav,
     docker::{Container, Docker},
@@ -84,6 +84,8 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/remote/local", put(set_local))
         .route("/remote/cancel", post(cancel_pairing))
         .route("/apps", get(list_apps).post(install_app))
+        .route("/found", get(list_found))
+        .route("/found/{project}/import", post(import_found))
         .route("/jobs", get(jobs))
         .route("/apps/{name}", delete(remove_app))
         .route("/apps/{name}/access", put(set_app_access))
@@ -729,6 +731,27 @@ async fn jobs(State(state): State<AppState>, _: SignedIn) -> Json<Vec<Job>> {
 #[derive(Deserialize)]
 struct Remove {
     delete_volumes: bool,
+}
+
+async fn list_found(State(state): State<AppState>, _: SignedIn) -> Result<Json<Others>> {
+    Ok(Json(state.apps.others().await?))
+}
+
+#[derive(Deserialize)]
+struct Import {
+    name: String,
+}
+
+async fn import_found(
+    State(state): State<AppState>,
+    _: Admin,
+    headers: HeaderMap,
+    Path(project): Path<String>,
+    Json(body): Json<Import>,
+) -> Result<StatusCode> {
+    let job = state.apps.begin(&body.name, "install")?;
+    let work = async move { state.apps.import(job, &project, &body.name).await };
+    respond(&headers, StatusCode::CREATED, work).await
 }
 
 async fn remove_app(

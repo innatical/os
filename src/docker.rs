@@ -25,6 +25,16 @@ pub struct Port {
     pub protocol: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Mount {
+    #[serde(rename = "Type")]
+    pub kind: String,
+    #[serde(rename = "Source", default)]
+    pub source: PathBuf,
+    #[serde(rename = "Destination", default)]
+    pub destination: PathBuf,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Container {
     #[serde(rename(deserialize = "Id"))]
@@ -41,6 +51,8 @@ pub struct Container {
     pub labels: HashMap<String, String>,
     #[serde(rename(deserialize = "Ports"), default)]
     pub ports: Vec<Port>,
+    #[serde(rename(deserialize = "Mounts"), default, skip_serializing)]
+    pub mounts: Vec<Mount>,
 }
 
 impl Docker {

@@ -19,8 +19,10 @@ use tokio::{
 
 mod backups;
 mod contain;
+mod found;
 
 pub use backups::{Backup, Kind as BackupKind};
+pub use found::Others;
 
 use crate::{
     docker::{Container, Docker},
@@ -824,16 +826,7 @@ impl Apps {
     }
 
     async fn compose_output(&self, name: &str, args: &[&str]) -> Result<Vec<u8>> {
-        let mut command = self.compose_command(name, args).await?;
-        let output = timeout(TIMEOUT, command.output())
-            .await
-            .map_err(|_| AppError::Compose("docker compose timed out".into()))??;
-        if output.status.success() {
-            return Ok(output.stdout);
-        }
-        Err(AppError::Compose(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ))
+        output(self.compose_command(name, args).await?).await
     }
 
     async fn compose_command(&self, name: &str, args: &[&str]) -> Result<Command> {
@@ -857,6 +850,18 @@ impl Apps {
     fn run(&self, command: Command) -> Command {
         docker_env(command, &self.docker.socket)
     }
+}
+
+async fn output(mut command: Command) -> Result<Vec<u8>> {
+    let output = timeout(TIMEOUT, command.output())
+        .await
+        .map_err(|_| AppError::Compose("docker compose timed out".into()))??;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(AppError::Compose(
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    ))
 }
 
 fn docker_env(mut command: Command, socket: &Path) -> Command {

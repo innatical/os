@@ -67,6 +67,7 @@ case "$*" in *"config --format json --no-env-resolution")
     echo '{{"name":"'"$3"'","services":{{"web":{{}}}}}}'
   fi;;
 esac
+case "$*" in *" config") echo 'services:'; echo '  hb: {{image: homebridge}}';; esac
 case "$*" in *"config --format json")
   if grep -q hostnet "$7"; then
     echo '{{"services":{{"a":{{"network_mode":"host"}}}}}}'
@@ -99,7 +100,39 @@ async fn harness_with(api_url: &str) -> Harness {
     }, {
         "Id": "c2", "Names": ["/innos-host-a-1"], "Image": "nginx", "State": "running",
         "Status": "Up 2 hours", "Labels": { "com.docker.compose.project": "innos-host" },
+    }, {
+        "Id": "c3", "Names": ["/hb-hb-1"], "Image": "homebridge", "State": "running",
+        "Status": "Up 2 days", "Labels": {
+            "com.docker.compose.project": "hb",
+            "com.docker.compose.project.config_files": dir.join("hb/docker-compose.yml"),
+            "com.docker.compose.project.working_dir": dir.join("hb"),
+        },
+    }, {
+        "Id": "c4", "Names": ["/innos-hb-hb-1"], "Image": "homebridge", "State": "running",
+        "Status": "Up 1 second", "Labels": { "com.docker.compose.project": "innos-hb" },
+    }, {
+        "Id": "c5", "Names": ["/matter-server"], "Image": "matter", "State": "running",
+        "Status": "Up 2 days", "Labels": {
+            "com.docker.compose.project": "matter",
+            "com.docker.compose.project.config_files": "/data/compose/1/docker-compose.yml",
+            "com.docker.compose.project.working_dir": "/data/compose/1",
+        },
+    }, {
+        "Id": "c6", "Names": ["/portainer"], "Image": "portainer", "State": "running",
+        "Status": "Up 2 days", "Labels": { "com.docker.compose.project": "Old_Portainer" },
+        "Mounts": [{ "Type": "bind", "Source": dir.join("portainer"), "Destination": "/data" }],
+    }, {
+        "Id": "c7", "Names": ["/loose"], "Image": "redis", "State": "exited",
+        "Status": "Exited (0) 3 days ago", "Labels": {},
     }]);
+    for file in [
+        "hb/docker-compose.yml",
+        "portainer/compose/1/docker-compose.yml",
+    ] {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "services: {}").unwrap();
+    }
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let fake = Router::new().route("/containers/json", get(async move || Json(containers)));
     tokio::spawn(async move { axum::serve(listener, fake).await });
@@ -1832,4 +1865,77 @@ async fn reports_updates_and_refuses_them_outside_systemd() {
         server.get("/api/system", &token).await.1["version"],
         innos::VERSION
     );
+}
+
+#[tokio::test]
+async fn finds_containers_it_did_not_start_and_brings_them_in() {
+    let server = harness().await;
+    let token = server.set_up().await;
+
+    let (status, reply) = server.get("/api/found", &token).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let found = reply["found"].as_array().unwrap();
+    let get = |project: &str| found.iter().find(|f| f["project"] == project).unwrap();
+    assert!(
+        found
+            .iter()
+            .all(|f| !f["project"].as_str().unwrap().starts_with("innos-"))
+    );
+    assert_eq!(get("hb")["problem"], Value::Null);
+    assert_eq!(get("hb")["name"], "hb");
+    assert_eq!(get("matter")["problem"], Value::Null);
+    assert_eq!(get("Old_Portainer")["problem"], "compose_file_missing");
+    assert_eq!(get("Old_Portainer")["name"], "old-portainer");
+    assert_eq!(get("loose")["problem"], "not_compose");
+    assert!(get("hb")["containers"][0].get("labels").is_none());
+
+    let body = json!({ "name": "hb" });
+    let (status, reply) = server
+        .call("POST", "/api/found/hb/import", &token, body.clone())
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let compose = fs::read_to_string(server.dir.join("apps/hb/compose.yaml")).unwrap();
+    assert!(compose.contains("image: homebridge"));
+    let calls = server.calls();
+    let down = calls
+        .lines()
+        .position(|l| l.contains("--project-name hb ") && l.contains(" down --remove-orphans|"))
+        .unwrap();
+    let up = calls
+        .lines()
+        .position(|l| l.contains("--project-name innos-hb ") && l.contains(" up --detach"))
+        .unwrap();
+    assert!(down < up);
+    assert!(!calls.contains("--volumes"));
+    assert!(!calls.contains(" pull "));
+
+    let (_, apps) = server.get("/api/apps", &token).await;
+    let hb = apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "hb")
+        .unwrap();
+    assert_eq!(hb["local"], true);
+    let (status, reply) = server
+        .call("POST", "/api/found/hb/import", &token, body)
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::CONFLICT, &json!("app_exists"))
+    );
+
+    let (status, _) = server
+        .call(
+            "POST",
+            "/api/found/innos-web/import",
+            &token,
+            json!({ "name": "web2" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = server
+        .call("POST", "/api/found/hb/import", "", json!({ "name": "x" }))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

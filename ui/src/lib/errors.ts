@@ -24,6 +24,10 @@ const MESSAGES: Record<string, string> = {
   moved: "This server moved. Reload the page.",
   pairing_ended: "That code has ended. Start again.",
   no_pairing: "That code has ended. Start again.",
+  update_running: "An update is already running.",
+  invalid_version: "That version can't be installed. Check for updates again.",
+  releases_unavailable: "Couldn't reach GitHub to download the update. Try again later.",
+  update_unsupported: "This server can't update itself. Run the installer again instead.",
   docker_unavailable: "Docker isn't reachable. Check that it's running.",
 };
 

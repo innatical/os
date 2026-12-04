@@ -53,6 +53,7 @@ export type Status = {
 export type Usage = { used: number; total: number };
 
 export type System = {
+  version: string;
   hostname: string | null;
   os: string | null;
   arch: string;
@@ -61,6 +62,17 @@ export type System = {
   cpu_percent: number;
   memory: Usage;
   disk: Usage | null;
+};
+
+export type Update = {
+  version: string;
+  supported: boolean;
+  beta: boolean;
+  available: string | null;
+  unreachable: boolean;
+  state: "idle" | "updating" | "failed";
+  target: string | null;
+  detail: string | null;
 };
 
 export type Container = {
@@ -127,6 +139,12 @@ export const api = {
     localStorage.removeItem(TOKEN);
   },
   system: () => call<System>("GET", "/system"),
+  update: (check = false) =>
+    call<Update>("GET", check ? "/update?check=true" : "/update"),
+  startUpdate: (version: string) => call("POST", "/update", { version }),
+  dismissUpdate: () => call("DELETE", "/update"),
+  setUpdateChannel: (beta: boolean) =>
+    call("PUT", "/update/channel", { beta }),
   remote: () => call<Remote>("GET", "/remote"),
   pair: () => call("POST", "/remote/pair"),
   confirmPairing: (account_id: string) =>

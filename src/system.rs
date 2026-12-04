@@ -11,6 +11,7 @@ pub struct Usage {
 
 #[derive(Serialize)]
 pub struct Info {
+    version: &'static str,
     hostname: Option<String>,
     os: Option<String>,
     arch: &'static str,
@@ -38,6 +39,7 @@ pub fn snapshot(data_dir: &Path) -> Info {
             total: d.total_space(),
         });
     Info {
+        version: crate::VERSION,
         hostname: System::host_name(),
         os: System::long_os_version(),
         arch: std::env::consts::ARCH,

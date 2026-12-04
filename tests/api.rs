@@ -126,6 +126,7 @@ async fn harness_with(api_url: &str) -> Harness {
         limiter: Limiter::default(),
         native: native.clone(),
         files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
+        updater: innos::update::Updater::new(&dir),
         data_dir: dir.clone(),
     });
     let front = Front {
@@ -1773,4 +1774,46 @@ async fn follows_links_and_lists_places() {
     let (status, places) = server.get("/api/files/places", &token).await;
     assert_eq!(status, StatusCode::OK);
     assert!(places["homes"].is_array() && places["disks"].is_array());
+}
+
+#[tokio::test]
+async fn reports_updates_and_refuses_them_outside_systemd() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let (status, view) = server.get("/api/update", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["version"], innos::VERSION);
+    assert_eq!(view["supported"], false);
+    assert_eq!(view["state"], "idle");
+    assert_eq!(view["beta"], false);
+
+    let (status, _) = server
+        .call(
+            "PUT",
+            "/api/update/channel",
+            &token,
+            json!({ "beta": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(server.get("/api/update", &token).await.1["beta"], true);
+
+    let (status, body) = server
+        .call(
+            "POST",
+            "/api/update",
+            &token,
+            json!({ "version": "99.0.0" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "update_unsupported");
+    assert_eq!(
+        server.get("/api/update", "").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server.get("/api/system", &token).await.1["version"],
+        innos::VERSION
+    );
 }

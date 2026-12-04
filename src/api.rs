@@ -27,7 +27,9 @@ use crate::{
     ratelimit::Limiter,
     remote::{Remote, View},
     store::{AppAccess, DevToken, FilePassword, Link, Mode, Schedule, User},
-    system, template, web,
+    system, template,
+    update::{self, Updater},
+    web,
 };
 
 const CSP: &str = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; \
@@ -41,6 +43,7 @@ pub struct Server {
     pub remote: Arc<Remote>,
     pub native: Arc<Native>,
     pub files: Files,
+    pub updater: Updater,
     pub data_dir: PathBuf,
 }
 
@@ -67,6 +70,11 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/system", get(system_info))
+        .route(
+            "/update",
+            get(update_view).post(start_update).delete(dismiss_update),
+        )
+        .route("/update/channel", put(set_update_channel))
         .route("/containers", get(containers))
         .route("/store", get(store))
         .route("/remote", get(remote).delete(unlink))
@@ -421,6 +429,53 @@ async fn system_info(State(state): State<AppState>, _: SignedIn) -> Result<Json<
     tokio::task::spawn_blocking(move || Json(system::snapshot(&state.data_dir)))
         .await
         .map_err(AppError::internal)
+}
+
+#[derive(Deserialize)]
+struct UpdateQuery {
+    #[serde(default)]
+    check: bool,
+}
+
+async fn update_view(
+    State(state): State<AppState>,
+    _: Admin,
+    Query(query): Query<UpdateQuery>,
+) -> Result<Json<update::View>> {
+    Ok(Json(state.updater.view(query.check).await?))
+}
+
+#[derive(Deserialize)]
+struct StartUpdate {
+    version: String,
+}
+
+async fn start_update(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<StartUpdate>,
+) -> Result<StatusCode> {
+    state.updater.start(&body.version).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn dismiss_update(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+    state.updater.dismiss()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Channel {
+    beta: bool,
+}
+
+async fn set_update_channel(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<Channel>,
+) -> Result<StatusCode> {
+    state.updater.set_beta(body.beta)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn containers(State(state): State<AppState>, _: SignedIn) -> Result<Json<Vec<Container>>> {

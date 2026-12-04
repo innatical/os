@@ -204,6 +204,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         limiter: Limiter::default(),
         remote: remote.clone(),
         files,
+        updater: innos::update::Updater::new(&data_dir),
         data_dir: data_dir.clone(),
     });
     let app = api::router(server.clone());

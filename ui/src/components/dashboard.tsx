@@ -4,6 +4,7 @@ import { Apps } from "@/components/apps";
 import { Lines } from "@/components/backdrop";
 import { Cloud } from "@/components/cloud";
 import { Problem } from "@/components/problem";
+import { Update } from "@/components/update";
 import { Button } from "@/components/ui/button";
 import { Wordmark } from "@/components/wordmark";
 import { api, type User } from "@/lib/api";
@@ -125,6 +126,7 @@ export function Dashboard(props: {
         </div>
         <Apps closed={cloud} />
         <Cloud only={cloud} />
+        {user.role === "admin" ? <Update /> : null}
       </main>
     </div>
   );

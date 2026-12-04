@@ -22,6 +22,7 @@ pub mod system;
 pub mod template;
 pub mod tls;
 pub mod tunnel;
+pub mod update;
 pub mod visits;
 pub mod web;
 

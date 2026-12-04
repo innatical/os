@@ -34,7 +34,7 @@ const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_TOTAL: usize = 128 * 1024 * 1024;
 const MAX_FILES: usize = 1000;
 const TIMEOUT: Duration = Duration::from_secs(60);
-const TICK: Duration = Duration::from_secs(15 * 60);
+const TICK: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(6 * 3600);
 const ENTRY: &str = "desktop.js";
 const STYLE: &str = "desktop.css";
@@ -120,18 +120,22 @@ impl Desktop {
         let mut every = interval(TICK);
         loop {
             every.tick().await;
-            let due = self.current().is_none()
-                || self
-                    .checked
-                    .lock()
-                    .unwrap()
-                    .is_none_or(|at| at.elapsed() >= FRESH);
+            let wait = if self.ready() && self.url.starts_with("https://") {
+                FRESH
+            } else {
+                TICK
+            };
+            let due = self
+                .checked
+                .lock()
+                .unwrap()
+                .is_none_or(|at| at.elapsed() + TICK / 2 >= wait);
             if !due || !matches!(self.store.mode().await, Ok(Mode::Local)) {
                 continue;
             }
-            match self.refresh().await {
-                Ok(()) => *self.checked.lock().unwrap() = Some(Instant::now()),
-                Err(error) => tracing::warn!(%error, "fetching the desktop"),
+            *self.checked.lock().unwrap() = Some(Instant::now());
+            if let Err(error) = self.refresh().await {
+                tracing::warn!(%error, "fetching the desktop");
             }
         }
     }

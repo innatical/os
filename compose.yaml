@@ -12,6 +12,7 @@ services:
     environment:
       DOCKER_TLS_CERTDIR: ""
       INNOS_API_URL: ${INNOS_API_URL:-}
+      INNOS_DESKTOP_URL: ${INNOS_DESKTOP_URL:-}
       TINI_SUBREAPER: ""
     ports:
       - "127.0.0.1:8080-8099:8080-8099"

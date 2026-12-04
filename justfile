@@ -1,16 +1,17 @@
 dev_api := "http://host.docker.internal:3900"
+dev_desktop := "http://host.docker.internal:3003/desktop"
 
 # Run the test container on the real API, or a local one with `just up dev`.
 up api="real":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{api}}" in
-        real) other=dev; url= ;;
-        dev) other=real; url={{dev_api}} ;;
+        real) other=dev; url= desktop= ;;
+        dev) other=real; url={{dev_api}} desktop={{dev_desktop}} ;;
         *) echo "use real or dev" >&2; exit 1 ;;
     esac
     docker compose -p "innos-$other" down
-    INNOS_API_URL="$url" docker compose -p "innos-{{api}}" up --build --detach
+    INNOS_API_URL="$url" INNOS_DESKTOP_URL="$desktop" docker compose -p "innos-{{api}}" up --build --detach
     until docker compose -p "innos-{{api}}" exec -T innos docker info >/dev/null 2>&1; do sleep 1; done
     sleep 1
     echo "http://localhost:8090 on the {{api}} API"

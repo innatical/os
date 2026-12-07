@@ -48,6 +48,8 @@ export type Status = {
   cloud: boolean;
   cloud_url: string | null;
   user: User | null;
+  edition?: "home" | "pro" | "enterprise";
+  cluster?: { name: string; home: string | null } | null;
 };
 
 export type Usage = { used: number; total: number };
@@ -93,8 +95,19 @@ export type App = {
   local: boolean;
 };
 
+export type LocalProblem = "port_in_use" | "port_denied" | "port_failed" | "no_home_address" | "publish_failed";
+
+export const LOCAL_PROBLEMS: Record<LocalProblem, string> = {
+  port_in_use: "Something else on the server is using port 443. Stop it, or move it to another port.",
+  port_denied: "innatical OS isn't allowed to use port 443 on the server.",
+  port_failed: "Couldn't open port 443 on the server.",
+  no_home_address: "Couldn't find the server's address on your home network.",
+  publish_failed: "Couldn't reach innatical Cloud to publish the address. It'll try again in a few minutes.",
+};
+
 export type Remote = {
   local: boolean;
+  local_problem?: LocalProblem | null;
   tunnel: "off" | "certificate" | "connecting" | "online";
   link: {
     server_id: string;
@@ -127,6 +140,10 @@ export const api = {
     call("POST", "/setup/cloud/confirm", { account_id }, code),
   setupCancel: (code: string) =>
     call("POST", "/setup/cloud/cancel", undefined, code),
+  setupUnlink: (code: string) =>
+    call("POST", "/setup/cloud/unlink", undefined, code),
+  setupJoinCluster: (code: string, token: string) =>
+    call("POST", "/setup/cluster/join", { token }, code),
   setup: (body: { code: string; username: string; password: string }) =>
     signIn("/setup", body),
   login: (body: { username: string; password: string }) =>

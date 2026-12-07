@@ -40,15 +40,23 @@ fn screen() -> Result<Screen, String> {
         }),
         Node::Button(Button {
             label: "Add one".into(),
+            icon: None,
+            icon_only: false,
             action: "add".into(),
             tone: Tone::Primary,
             disabled: false,
+            shortcut: None,
+            menu: Vec::new(),
         }),
         Node::Button(Button {
             label: "Reset".into(),
+            icon: None,
+            icon_only: false,
             action: "reset".into(),
             tone: Tone::Normal,
             disabled: false,
+            shortcut: None,
+            menu: Vec::new(),
         }),
     ];
     Ok(Screen {
@@ -59,6 +67,7 @@ fn screen() -> Result<Screen, String> {
         chrome: Chrome {
             title_style: None,
             tint: Some("#10b981".into()),
+            accent: None,
             toolbar_start: vec![],
             toolbar_end: vec![4],
             sidebar: vec![],

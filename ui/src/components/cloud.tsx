@@ -12,7 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { api, type Remote } from "@/lib/api";
+import { api, LOCAL_PROBLEMS, type Remote } from "@/lib/api";
 import { errorText } from "@/lib/errors";
 import { useAction } from "@/lib/use-action";
 
@@ -132,7 +132,9 @@ export function Cloud({ only }: { only: boolean }) {
                 {data.link.local
                   ? data.local
                     ? "Direct at home, with no speed limit."
-                    : "Setting it up. This needs port 443 on the server."
+                    : data.local_problem
+                      ? LOCAL_PROBLEMS[data.local_problem]
+                      : "Setting it up. This needs port 443 on the server."
                   : "Direct at home, with no speed limit. Puts this server's home network address in public DNS."}
               </p>
             </div>

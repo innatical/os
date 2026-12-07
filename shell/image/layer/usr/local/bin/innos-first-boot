@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+status() { curl -s "$@"; }
+live() { grep -qw boot=live /proc/cmdline; }
+until status -o /dev/null http://localhost:8090/api/status; do sleep 0.5; done
+code=$(innos setup-code 2>/dev/null || true)
+if status http://localhost:8090/api/status | grep -q '"mode":"setup"'; then
+    curl -sf -X POST -H "Authorization: Setup $code" http://localhost:8090/api/setup/local
+fi
+until status -kf -o /dev/null https://localhost:8090/api/status; do sleep 0.5; done
+install -D -m 0644 /var/lib/innos/local-tls/cert.pem /run/innos-shell/innos.pem
+status -k https://localhost:8090/api/status | grep -q '"setup_required":true' || exit 0
+code=$(innos setup-code)
+if live; then
+    reply=$(curl -skf -X POST -H 'Content-Type: application/json' \
+        -d "{\"code\":\"$code\",\"username\":\"demo\",\"password\":\"innatical-demo\"}" \
+        https://localhost:8090/api/setup)
+    token=$(printf '%s' "$reply" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    install -m 0600 -o innos -g innos /dev/null /run/innos-shell/token
+    printf '%s' "$token" > /run/innos-shell/token
+else
+    install -m 0600 -o innos -g innos /dev/null /run/innos-shell/setup-code
+    printf '%s' "$code" > /run/innos-shell/setup-code
+fi

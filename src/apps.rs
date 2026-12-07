@@ -18,6 +18,7 @@ use tokio::{
 };
 
 mod backups;
+pub mod chunks;
 mod contain;
 mod found;
 
@@ -29,13 +30,15 @@ use crate::{
     error::{AppError, Result},
     jobs::{Jobs, Running},
     pull::{self, Pull},
-    store::{AppAccess, Install, Mode, Store},
+    store::{AppAccess, Install, Mode, Screen, Store},
     template::{self, Values},
 };
 
 const PREFIX: &str = "innos-";
 const COMPOSE_FILE: &str = "compose.yaml";
 const CLOSED_FILE: &str = "innos.closed.yaml";
+const MESH_FILE: &str = "innos.mesh.yaml";
+pub const MESH_NETWORK: &str = "innos-mesh";
 const PREVIOUS_FILE: &str = "innos.previous.yaml";
 const MIN_FREE: u64 = 2_000_000_000;
 const SETTLE_POLL: Duration = Duration::from_secs(2);
@@ -52,8 +55,12 @@ pub struct App {
     port: Option<u16>,
     public: bool,
     local: bool,
+    embed: bool,
+    screen: Option<Screen>,
     version: Option<String>,
     settings: Option<BTreeMap<String, String>>,
+    service: bool,
+    revision: Option<String>,
 }
 
 pub struct FromStore {
@@ -63,9 +70,24 @@ pub struct FromStore {
     pub settings: BTreeMap<String, String>,
 }
 
+pub struct Opens {
+    pub local: bool,
+    pub embed: bool,
+    pub screen: Option<Screen>,
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Target {
     pub port: u16,
     pub public: bool,
+    pub embed: bool,
+    pub screen: Option<Screen>,
+    #[serde(default = "up")]
+    pub up: bool,
+}
+
+fn up() -> bool {
+    true
 }
 
 pub struct Apps {
@@ -77,9 +99,11 @@ pub struct Apps {
     pub jobs: Arc<Jobs>,
     steady_for: Duration,
     settle_within: Duration,
+    chunks: chunks::Chunks,
+    pub backed_up: tokio::sync::watch::Sender<u64>,
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name != "local"
         && (1..=63).contains(&name.len())
         && !name.starts_with('-')
@@ -126,6 +150,32 @@ fn closed_ports(config: &Value) -> Result<String> {
     Ok(services)
 }
 
+fn mesh_overlay(config: &Value) -> Option<String> {
+    let mut services = serde_json::Map::new();
+    for (name, service) in config["services"].as_object().into_iter().flatten() {
+        if service
+            .get("network_mode")
+            .is_some_and(|mode| !mode.is_null())
+        {
+            continue;
+        }
+        let mut networks: serde_json::Map<String, Value> = service["networks"]
+            .as_object()
+            .map(|existing| existing.keys().map(|k| (k.clone(), json!({}))).collect())
+            .unwrap_or_else(|| [("default".to_owned(), json!({}))].into_iter().collect());
+        networks.insert(MESH_NETWORK.to_owned(), json!({}));
+        services.insert(name.clone(), json!({ "networks": networks }));
+    }
+    if services.is_empty() {
+        return None;
+    }
+    let overlay = json!({
+        "services": services,
+        "networks": { MESH_NETWORK: { "external": true, "name": MESH_NETWORK } },
+    });
+    serde_json::to_string(&overlay).ok()
+}
+
 fn published(containers: &[Container]) -> Vec<u16> {
     let mut ports: Vec<_> = containers
         .iter()
@@ -148,6 +198,13 @@ fn health(containers: &[Container]) -> bool {
         })
 }
 
+fn ready(containers: &[Container]) -> bool {
+    containers
+        .iter()
+        .filter(|c| c.state == "running")
+        .all(|c| !c.status.contains("health: starting") && !c.status.contains("unhealthy"))
+}
+
 fn free_space(path: &Path) -> Option<u64> {
     let docker = Path::new("/var/lib/docker");
     let path = if docker.exists() { docker } else { path };
@@ -168,6 +225,8 @@ impl App {
 impl Apps {
     pub fn new(dir: PathBuf, docker: Arc<Docker>, store: Store, program: PathBuf) -> Self {
         Self {
+            chunks: chunks::Chunks::new(chunks::under(&dir.with_file_name("backups"))),
+            backed_up: tokio::sync::watch::Sender::new(0),
             dir,
             docker,
             store,
@@ -227,6 +286,7 @@ impl Apps {
         }
         let access = self.store.app_access().await?;
         let installs = self.store.installs().await?;
+        let deployed = self.store.deployed().await?;
         Ok(names
             .into_iter()
             .map(|name| {
@@ -240,10 +300,15 @@ impl Apps {
                     .filter(|port| open.contains(port) || open.is_empty())
                     .or_else(|| open.first().copied());
                 let install = installs.iter().find(|i| i.name == name);
+                let deploy = deployed.iter().find(|d| d.name == name);
                 App {
+                    service: deploy.is_some_and(|d| d.service),
+                    revision: deploy.and_then(|d| d.revision.clone()),
                     port,
                     public: chosen.is_some_and(|a| a.public),
                     local: chosen.is_some_and(|a| a.local),
+                    embed: chosen.is_some_and(|a| a.embed),
+                    screen: chosen.and_then(|a| a.screen),
                     version: install.map(|i| template::tag(&i.version).to_owned()),
                     settings: install
                         .map(|i| serde_json::from_str(&i.settings).unwrap_or_default()),
@@ -259,13 +324,16 @@ impl Apps {
         let app = self.list().await?.into_iter().find(|app| app.name == name);
         Ok(app.and_then(|app| {
             Some(Target {
+                up: app.is_up() && ready(&app.containers),
                 port: app.port?,
                 public: app.public,
+                embed: app.embed,
+                screen: app.screen,
             })
         }))
     }
 
-    pub async fn set_access(&self, new: AppAccess) -> Result<()> {
+    pub async fn set_access(&self, mut new: AppAccess) -> Result<()> {
         self.app_dir(&new.name)?;
         let dir = self.installed(&new.name).await?;
         let apps = self.list().await?;
@@ -284,6 +352,10 @@ impl Apps {
             }
         }
         let old = self.access(&new.name).await?;
+        new.screen = old.screen;
+        new.embed &= old.screen != Some(Screen::Windows);
+        new.public &= old.screen.is_none();
+        new.local &= old.screen.is_none();
         self.store.set_app_access(&new).await?;
         if old.local == new.local {
             return Ok(());
@@ -307,6 +379,243 @@ impl Apps {
         serde_json::from_slice(&config).map_err(AppError::internal)
     }
 
+    pub async fn database(&self, name: &str) -> Option<crate::databases::Database> {
+        let config = self.config(name).await.ok()?;
+        let label = config["services"][crate::databases::SERVICE]["labels"]
+            [crate::databases::LABEL]
+            .as_str()?;
+        crate::databases::Database::from_label(label)
+    }
+
+    pub async fn database_stats(
+        &self,
+        name: &str,
+    ) -> Result<Option<(crate::databases::Database, crate::databases::Stats)>> {
+        self.app_dir(name)?;
+        let Some(database) = self.database(name).await else {
+            return Ok(None);
+        };
+        let script = database.stats_script();
+        let output = self
+            .compose_output(
+                name,
+                &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
+            )
+            .await?;
+        let stats = database
+            .parse_stats(&String::from_utf8_lossy(&output))
+            .ok_or_else(|| AppError::Compose("the database didn't answer".into()))?;
+        Ok(Some((database, stats)))
+    }
+
+    async fn database_exec(&self, name: &str, script: &str) -> Result<Vec<u8>> {
+        self.compose_output(
+            name,
+            &["exec", "-T", crate::databases::SERVICE, "sh", "-c", script],
+        )
+        .await
+    }
+
+    pub async fn database_role(
+        &self,
+        name: &str,
+        action: &str,
+        host: &str,
+        server_id: u64,
+    ) -> Result<()> {
+        self.app_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        let _guard = self.lock(name).await;
+        match action {
+            "prepare" => {
+                if let Some(script) = database.prepare_script() {
+                    self.database_exec(name, &script).await?;
+                }
+            }
+            "promote" => {
+                self.database_exec(name, &database.promote_script()).await?;
+            }
+            "follow" => {
+                if self.writing(name, &database).await {
+                    let job = self.begin(name, "backup")?;
+                    let compose =
+                        fs::read_to_string(self.app_dir(name)?.join(COMPOSE_FILE)).await?;
+                    let saved = self
+                        .back_up_locked(&job, name, &compose, backups::Kind::BeforeRestore, false)
+                        .await
+                        .map(drop);
+                    job.finish(&saved);
+                    saved?;
+                }
+                self.follow_now(name, &database, host, server_id).await?;
+            }
+            _ => return Err(AppError::Api(StatusCode::NOT_FOUND, "unknown_action")),
+        }
+        Ok(())
+    }
+
+    async fn database_feed(
+        &self,
+        name: &str,
+        args: &[&str],
+        input: &str,
+    ) -> Result<(bool, String)> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let mut full = vec!["exec", "-T", crate::databases::SERVICE];
+        full.extend_from_slice(args);
+        let mut command = self.compose_command(name, &full).await?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        let output = timeout(Duration::from_secs(45), child.wait_with_output())
+            .await
+            .map_err(|_| AppError::Api(StatusCode::GATEWAY_TIMEOUT, "query_timed_out"))??;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.status.success() && text.trim().is_empty() {
+            text = String::from_utf8_lossy(&output.stderr).into_owned();
+        }
+        Ok((output.status.success(), text))
+    }
+
+    pub async fn database_query(
+        &self,
+        name: &str,
+        inside: &str,
+        query: &str,
+        write: bool,
+    ) -> Result<crate::databases::Answer> {
+        self.app_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        if query.len() > 100_000 {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "query_too_long"));
+        }
+        let (ok, text) = if database.engine == crate::databases::Engine::Redis {
+            let words = crate::databases::words(query);
+            if !database.redis_allowed(&words, write) {
+                return Ok(crate::databases::Answer {
+                    error: Some(
+                        "That command changes data. Turn on Allow changes to run it.".into(),
+                    ),
+                    ..Default::default()
+                });
+            }
+            let mut args = vec!["redis-cli", "--no-raw"];
+            args.extend(words.iter().map(String::as_str));
+            self.database_feed(name, &args, "").await?
+        } else {
+            if !crate::databases::valid_inside(inside) {
+                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+            }
+            let script = database.query_script(inside, write);
+            self.database_feed(name, &["sh", "-c", &script], query)
+                .await?
+        };
+        Ok(database.parse_answer(&text, !ok))
+    }
+
+    pub async fn database_tables(
+        &self,
+        name: &str,
+        inside: &str,
+    ) -> Result<Vec<crate::databases::Table>> {
+        self.app_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        let script = database.tables_script(inside);
+        let (ok, text) = if database.engine == crate::databases::Engine::Redis {
+            let pattern = if inside.is_empty() { "*" } else { inside };
+            self.database_feed(name, &["sh", "-c", &script, "sh", pattern], "")
+                .await?
+        } else {
+            if !crate::databases::valid_inside(inside) {
+                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+            }
+            self.database_feed(name, &["sh", "-c", &script], "").await?
+        };
+        if !ok {
+            return Err(AppError::Compose(text.trim().to_owned()));
+        }
+        Ok(database.parse_tables(&text))
+    }
+
+    async fn writing(&self, name: &str, database: &crate::databases::Database) -> bool {
+        let Ok(output) = self.database_exec(name, &database.stats_script()).await else {
+            return false;
+        };
+        database
+            .parse_stats(&String::from_utf8_lossy(&output))
+            .is_some_and(|stats| !stats.standby)
+    }
+
+    async fn follow_now(
+        &self,
+        name: &str,
+        database: &crate::databases::Database,
+        host: &str,
+        server_id: u64,
+    ) -> Result<()> {
+        match database.follow_script(host, server_id) {
+            crate::databases::Seed::Running(script) => {
+                self.database_exec(name, &script).await?;
+            }
+            crate::databases::Seed::Restarting { first, then } => {
+                let _ = self.database_exec(name, &first).await;
+                let ready = database.ready_script();
+                let started = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if self.database_exec(name, &ready).await.is_ok() {
+                        break;
+                    }
+                    if started.elapsed() > Duration::from_secs(300) {
+                        return Err(AppError::Compose(
+                            "the database didn't come back after copying".into(),
+                        ));
+                    }
+                }
+                self.database_exec(name, &then).await?;
+            }
+            crate::databases::Seed::Stopped(script) => {
+                self.compose(name, &["stop", crate::databases::SERVICE])
+                    .await?;
+                let seeded = self
+                    .compose_output(
+                        name,
+                        &[
+                            "run",
+                            "--rm",
+                            "--no-deps",
+                            "-T",
+                            "--entrypoint",
+                            "sh",
+                            crate::databases::SERVICE,
+                            "-c",
+                            &script,
+                        ],
+                    )
+                    .await;
+                self.compose(name, &["up", "--detach"]).await?;
+                seeded?;
+            }
+        }
+        Ok(())
+    }
+
     async fn host_network(&self, name: &str) -> Result<bool> {
         let config = self.config(name).await?;
         Ok(config["services"]
@@ -326,11 +635,14 @@ impl Apps {
                 port: None,
                 public: false,
                 local: false,
+                embed: false,
+                screen: None,
             }))
     }
 
     async fn closed(&self, name: &str) -> Result<bool> {
-        Ok(self.store.mode().await? != Mode::Local && !self.access(name).await?.local)
+        let access = self.access(name).await?;
+        Ok(access.screen.is_some() || (self.store.mode().await? != Mode::Local && !access.local))
     }
 
     async fn apply(&self, name: &str, dir: &Path, running: bool) -> Result<()> {
@@ -365,10 +677,10 @@ impl Apps {
         job: Running,
         name: &str,
         compose: &str,
-        local: bool,
+        opens: Opens,
         from: Option<FromStore>,
     ) -> Result<()> {
-        let result = self.install_now(&job, name, compose, local, from).await;
+        let result = self.install_now(&job, name, compose, opens, from).await;
         job.finish(&result);
         result
     }
@@ -378,7 +690,11 @@ impl Apps {
         job: &Running,
         name: &str,
         compose: &str,
-        local: bool,
+        Opens {
+            local,
+            embed,
+            screen,
+        }: Opens,
         from: Option<FromStore>,
     ) -> Result<()> {
         let dir = self.app_dir(name)?;
@@ -392,7 +708,9 @@ impl Apps {
         }
         let saved = self.access(name).await?;
         let access = AppAccess {
-            local,
+            local: local && screen.is_none(),
+            embed: embed && screen != Some(Screen::Windows),
+            screen,
             port: from.as_ref().and_then(|f| f.web_port).or(saved.port),
             ..saved
         };
@@ -572,6 +890,122 @@ impl Apps {
             settings: serde_json::to_string(&values.settings).map_err(AppError::internal)?,
         };
         self.store.save_install(&install).await
+    }
+
+    pub async fn stats(&self, name: &str) -> Result<Vec<serde_json::Value>> {
+        self.app_dir(name)?;
+        let project = format!("{PREFIX}{name}");
+        let containers: Vec<Container> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
+            .collect();
+        let measured = futures_util::future::join_all(containers.iter().map(|container| async {
+            let running = container.state == "running";
+            let stats = if running {
+                self.docker.stats(&container.id).await.ok()
+            } else {
+                None
+            };
+            let inspected = self.docker.inspect(&container.id).await.ok();
+            let service = container
+                .labels
+                .get("com.docker.compose.service")
+                .cloned()
+                .unwrap_or_else(|| container.names.first().cloned().unwrap_or_default());
+            serde_json::json!({
+                "service": service,
+                "state": container.state,
+                "status": container.status,
+                "cpu_percent": stats.as_ref().and_then(cpu_percent),
+                "memory_bytes": stats.as_ref().and_then(memory_used),
+                "memory_limit": stats.as_ref().and_then(|s| s["memory_stats"]["limit"].as_u64()),
+                "restarts": inspected.as_ref().and_then(|i| i["RestartCount"].as_u64()),
+            })
+        }))
+        .await;
+        Ok(measured)
+    }
+
+    pub async fn logs(&self, name: &str, tail: u32) -> Result<Vec<serde_json::Value>> {
+        self.installed(name).await?;
+        let tail = tail.clamp(1, 1000).to_string();
+        let output = self
+            .compose_output(
+                name,
+                &["logs", "--no-color", "--timestamps", "--tail", &tail],
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&output)
+            .lines()
+            .filter_map(|line| {
+                let (service, rest) = line.split_once(" | ").unwrap_or(("", line));
+                let (at, text) = rest.split_once(' ').unwrap_or(("", rest));
+                (!text.is_empty() || !at.is_empty()).then(|| {
+                    serde_json::json!({
+                        "service": service.trim(),
+                        "at": at,
+                        "text": text.chars().take(2000).collect::<String>(),
+                    })
+                })
+            })
+            .collect())
+    }
+
+    pub async fn exists(&self, name: &str) -> bool {
+        match self.app_dir(name) {
+            Ok(dir) => fs::try_exists(dir.join(COMPOSE_FILE))
+                .await
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn is_deployed(&self, name: &str) -> Result<bool> {
+        Ok(self.store.deployed().await?.iter().any(|d| d.name == name))
+    }
+
+    pub async fn mark_deployed(&self, deployed: &crate::store::DeployedApp) -> Result<()> {
+        self.app_dir(&deployed.name)?;
+        self.store.set_deployed(deployed).await
+    }
+
+    pub async fn redeploy(&self, job: Running, name: &str, compose: &str) -> Result<()> {
+        let result = self.redeploy_now(&job, name, compose).await;
+        job.finish(&result);
+        result
+    }
+
+    async fn redeploy_now(&self, job: &Running, name: &str, compose: &str) -> Result<()> {
+        let _guard = self.lock(name).await;
+        let dir = self.installed(name).await?;
+        let path = dir.join(COMPOSE_FILE);
+        let previous = fs::read_to_string(&path).await?;
+        fs::remove_file(&path).await?;
+        write_private(&path, compose).await?;
+        let applied = async {
+            self.compose(name, &["config", "--quiet"]).await?;
+            self.match_mode(name, &dir).await?;
+            self.download(job, name).await?;
+            job.step("starting");
+            self.compose(name, &["up", "--detach", "--build", "--remove-orphans"])
+                .await?;
+            self.settle(job, name).await
+        }
+        .await;
+        if applied.is_err() {
+            fs::remove_file(&path).await?;
+            write_private(&path, &previous).await?;
+            if let Err(error) = self
+                .compose(name, &["up", "--detach", "--remove-orphans"])
+                .await
+            {
+                tracing::warn!(%error, app = name, "putting the previous version back");
+            }
+        }
+        applied
     }
 
     pub async fn update(
@@ -766,18 +1200,104 @@ impl Apps {
 
     async fn match_mode(&self, name: &str, dir: &Path) -> Result<()> {
         let path = dir.join(CLOSED_FILE);
-        if fs::try_exists(&path).await? {
-            fs::remove_file(&path).await?;
+        let mesh = dir.join(MESH_FILE);
+        for file in [&path, &mesh] {
+            if fs::try_exists(file).await? {
+                fs::remove_file(file).await?;
+            }
         }
-        if !self.closed(name).await? {
+        let meshed = self.store.deployed().await?.iter().any(|d| d.name == name);
+        let closed = self.closed(name).await?;
+        if !closed && !meshed {
             return Ok(());
         }
         let config = self
             .compose_output(name, &["config", "--format", "json"])
             .await?;
         let config: Value = serde_json::from_slice(&config).map_err(AppError::internal)?;
-        write_private(&path, &closed_ports(&config)?).await?;
+        if closed {
+            write_private(&path, &closed_ports(&config)?).await?;
+        }
+        if meshed && let Some(overlay) = mesh_overlay(&config) {
+            self.mesh_network().await?;
+            write_private(&mesh, &overlay).await?;
+        }
         Ok(())
+    }
+
+    pub async fn mesh_network(&self) -> Result<String> {
+        let gateway = |found: Vec<u8>| String::from_utf8_lossy(&found).trim().to_owned();
+        let format = "{{range .IPAM.Config}}{{.Gateway}}{{end}}";
+        if let Ok(found) = self
+            .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
+            .await
+        {
+            return Ok(gateway(found));
+        }
+        let _ = self
+            .docker(&["network", "create", "--driver", "bridge", MESH_NETWORK])
+            .await;
+        let found = self
+            .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
+            .await?;
+        Ok(gateway(found))
+    }
+
+    pub async fn mesh_ports(&self, name: &str) -> Result<Vec<u16>> {
+        self.app_dir(name)?;
+        let project = format!("{PREFIX}{name}");
+        let mut ports: Vec<u16> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")
+            .flat_map(|c| c.ports)
+            .filter(|p| p.protocol == "tcp")
+            .map(|p| p.private)
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        Ok(ports)
+    }
+
+    pub async fn mesh_address(
+        &self,
+        name: &str,
+        port: u16,
+    ) -> Result<Option<std::net::SocketAddr>> {
+        self.app_dir(name)?;
+        let project = format!("{PREFIX}{name}");
+        let offering: Vec<Container> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")
+            .filter(|c| ready(std::slice::from_ref(c)))
+            .filter(|c| {
+                c.ports
+                    .iter()
+                    .any(|p| p.private == port && p.protocol == "tcp")
+            })
+            .collect();
+        for container in offering {
+            let inspected = self.docker.inspect(&container.id).await?;
+            let networks = inspected["NetworkSettings"]["Networks"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let address = networks
+                .get(MESH_NETWORK)
+                .into_iter()
+                .chain(networks.values())
+                .filter_map(|n| n["IPAddress"].as_str())
+                .find_map(|ip| ip.parse::<std::net::IpAddr>().ok());
+            if let Some(ip) = address {
+                return Ok(Some(std::net::SocketAddr::new(ip, port)));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn reconcile(&self) -> Result<()> {
@@ -867,6 +1387,10 @@ impl Apps {
         if fs::try_exists(&closed).await? {
             command.arg("--file").arg(&closed);
         }
+        let mesh = dir.join(MESH_FILE);
+        if fs::try_exists(&mesh).await? {
+            command.arg("--file").arg(&mesh);
+        }
         command.args(args);
         Ok(self.run(command))
     }
@@ -886,6 +1410,25 @@ async fn output(mut command: Command) -> Result<Vec<u8>> {
     Err(AppError::Compose(
         String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     ))
+}
+
+fn cpu_percent(stats: &serde_json::Value) -> Option<f64> {
+    let total = |key: &str| stats[key]["cpu_usage"]["total_usage"].as_f64();
+    let system = |key: &str| stats[key]["system_cpu_usage"].as_f64();
+    let cpu = total("cpu_stats")? - total("precpu_stats").unwrap_or(0.0);
+    let whole = system("cpu_stats")? - system("precpu_stats").unwrap_or(0.0);
+    let cores = stats["cpu_stats"]["online_cpus"].as_f64().unwrap_or(1.0);
+    (whole > 0.0 && cpu >= 0.0).then(|| cpu / whole * cores * 100.0)
+}
+
+fn memory_used(stats: &serde_json::Value) -> Option<u64> {
+    let memory = &stats["memory_stats"];
+    let usage = memory["usage"].as_u64()?;
+    let cache = memory["stats"]["inactive_file"]
+        .as_u64()
+        .or_else(|| memory["stats"]["total_inactive_file"].as_u64())
+        .unwrap_or(0);
+    Some(usage.saturating_sub(cache))
 }
 
 fn docker_env(mut command: Command, socket: &Path) -> Command {
@@ -989,6 +1532,31 @@ mod tests {
             "Up 3 seconds (health: starting)"
         )]));
         assert!(!health(&[container("running", "Up 2 minutes (unhealthy)")]));
+    }
+
+    #[test]
+    fn joins_every_service_to_the_mesh_and_keeps_its_networks() {
+        let config = json!({
+            "services": {
+                "api": { "networks": { "default": null, "backend": null } },
+                "db": {},
+                "host": { "network_mode": "host" },
+            }
+        });
+        let overlay: Value = serde_json::from_str(&mesh_overlay(&config).unwrap()).unwrap();
+        assert_eq!(
+            overlay["services"]["api"]["networks"],
+            json!({ "default": {}, "backend": {}, "innos-mesh": {} })
+        );
+        assert_eq!(
+            overlay["services"]["db"]["networks"],
+            json!({ "default": {}, "innos-mesh": {} })
+        );
+        assert!(overlay["services"].get("host").is_none());
+        assert_eq!(overlay["networks"]["innos-mesh"]["external"], true);
+        assert!(
+            mesh_overlay(&json!({ "services": { "h": { "network_mode": "host" } } })).is_none()
+        );
     }
 
     #[test]

@@ -202,7 +202,12 @@ impl Front {
             (Mode::Local, true) => {
                 let get = request.method() == axum::http::Method::GET;
                 let path = request.uri().path().to_owned();
-                if let Some(response) = self.desktop(get, &path).await {
+                let host = request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(crate::embeds::host_name);
+                if let Some(response) = self.desktop(get, &path, host.as_deref()).await {
                     return response;
                 }
                 &self.dashboard
@@ -234,12 +239,16 @@ impl Front {
 }
 
 impl Front {
-    async fn desktop(&self, get: bool, path: &str) -> Option<Response> {
+    async fn desktop(&self, get: bool, path: &str, host: Option<&str>) -> Option<Response> {
         if !get || !self.desktop.ready() {
             return None;
         }
         match path {
-            "/" if self.store.has_users().await.unwrap_or(false) => self.desktop.shell(),
+            "/welcome" => self.desktop.shell("'none'"),
+            "/" if self.store.has_users().await.unwrap_or(false) => {
+                let frames = host.map_or("'none'".to_owned(), |host| format!("https://{host}:*"));
+                self.desktop.shell(&frames)
+            }
             path => path
                 .strip_prefix("/desktop/")
                 .map(|file| self.desktop.file(file).unwrap_or_else(not_found)),

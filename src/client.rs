@@ -25,10 +25,10 @@ use crate::{
     release::{self, Version},
 };
 
-pub const USAGE: &str = "usage: innos connect <server>
-       innos install [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] <server>
-       innos update [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] [--force] [<server>]
-       innos versions [--beta]
+pub const USAGE: &str = "usage: inn os connect <server>
+       inn os install [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] <server>
+       inn os update [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] [--force] [<server>]
+       inn os versions [--beta]
 
 <server> is anything ssh accepts, like user@host or a Host from ~/.ssh/config.
 Without a server, update changes the machine it runs on, so run it there with sudo.
@@ -145,7 +145,7 @@ fn versions(beta: bool) -> Result<()> {
 
 fn update(options: &Options) -> Result<()> {
     if options.server.is_none() && !cfg!(target_os = "linux") {
-        return Err("say which server to update, like: innos update user@server".into());
+        return Err("say which server to update, like: inn os update user@server".into());
     }
     let archive = options.archive()?;
     let release = options.release()?;
@@ -497,12 +497,12 @@ fn read_info(ssh: &Ssh, sudo: &Sudo) -> Result<Info> {
             return Err(
                 if output.status.code() == Some(127) || error.contains("not found") {
                     format!(
-                        "innatical OS isn't installed there. Run: innos install {}",
+                        "innatical OS isn't installed there. Run: inn os install {}",
                         ssh.server
                     )
                 } else if error.contains("usage:") {
                     format!(
-                        "innatical OS there is too old. Run: innos update {}",
+                        "innatical OS there is too old. Run: inn os update {}",
                         ssh.server
                     )
                 } else {
@@ -656,9 +656,9 @@ fn parse_status(reply: &str) -> Result<Status> {
 }
 
 #[derive(Debug)]
-struct Pinned {
-    fingerprint: String,
-    provider: Arc<CryptoProvider>,
+pub(crate) struct Pinned {
+    pub(crate) fingerprint: String,
+    pub(crate) provider: Arc<CryptoProvider>,
 }
 
 impl ServerCertVerifier for Pinned {

@@ -33,6 +33,10 @@ pub struct Account {
     pub full_name: String,
     #[serde(skip)]
     pub home: PathBuf,
+    #[serde(skip)]
+    pub uid: u32,
+    #[serde(skip)]
+    pub gid: u32,
 }
 
 #[derive(Clone)]
@@ -172,6 +176,8 @@ impl Accounts {
                 name: f[0].clone(),
                 full_name: f[4].split(',').next().unwrap_or_default().to_owned(),
                 home: f[5].clone().into(),
+                uid: f[2].parse().unwrap_or(0),
+                gid: f[3].parse().unwrap_or(0),
             })
             .collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -262,23 +268,34 @@ impl Accounts {
             .ok_or_else(|| AppError::internal(format!("{name} was not created")))
     }
 
-    pub fn allow_admin(&self, name: &str) -> Result<()> {
+    pub fn allow_admin(&self, name: &str, nopass: bool) -> Result<()> {
         if !valid_name(name) {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
         }
         let sudo = self.etc.join("sudoers.d");
         if sudo.is_dir() || self.program("sudo").is_some() {
             fs::create_dir_all(&sudo)?;
-            let rule = format!("{name} ALL=(ALL:ALL) NOPASSWD: ALL\n");
+            let tag = if nopass { "NOPASSWD: " } else { "" };
+            let rule = format!("{name} ALL=(ALL:ALL) {tag}ALL\n");
             place(&sudo.join(format!("innos-{name}")), &rule)?;
         }
         let doas = self.etc.join("doas.d");
         if doas.is_dir() {
+            let how = if nopass { "nopass" } else { "persist" };
             place(
                 &doas.join(format!("innos-{name}.conf")),
-                &format!("permit nopass {name}\n"),
+                &format!("permit {how} {name}\n"),
             )?;
         }
+        Ok(())
+    }
+
+    pub fn revoke_admin(&self, name: &str) -> Result<()> {
+        if !valid_name(name) {
+            return Ok(());
+        }
+        crate::auth::remove(&self.etc.join("sudoers.d").join(format!("innos-{name}")))?;
+        crate::auth::remove(&self.etc.join("doas.d").join(format!("innos-{name}.conf")))?;
         Ok(())
     }
 }
@@ -397,11 +414,11 @@ mod tests {
         let names: Vec<_> = accounts.list().into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["old"]);
 
-        accounts.allow_admin("old").unwrap();
+        accounts.allow_admin("old", true).unwrap();
         assert!(!etc.join("sudoers.d").exists(), "no sudo, no sudoers file");
         fs::create_dir_all(etc.join("doas.d")).unwrap();
         fs::create_dir_all(etc.join("sudoers.d")).unwrap();
-        accounts.allow_admin("old").unwrap();
+        accounts.allow_admin("old", true).unwrap();
         assert_eq!(
             fs::read_to_string(etc.join("doas.d/innos-old.conf")).unwrap(),
             "permit nopass old\n"
@@ -411,6 +428,14 @@ mod tests {
                 .unwrap()
                 .contains("NOPASSWD")
         );
+        accounts.allow_admin("old", false).unwrap();
+        assert_eq!(
+            fs::read_to_string(etc.join("doas.d/innos-old.conf")).unwrap(),
+            "permit persist old\n"
+        );
+        accounts.revoke_admin("old").unwrap();
+        assert!(!etc.join("doas.d/innos-old.conf").exists());
+        assert!(!etc.join("sudoers.d/innos-old").exists());
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -1,7 +1,4 @@
-use std::{
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    process::Stdio,
-};
+use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
 use serde::Deserialize;
 
@@ -48,6 +45,10 @@ struct SavedAccess {
     port: Option<u16>,
     public: bool,
     local: bool,
+    #[serde(default)]
+    embed: bool,
+    #[serde(default)]
+    screen: Option<Screen>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +66,10 @@ struct Meta {
     install: Option<SavedInstall>,
     access: SavedAccess,
     volumes: Vec<Volume>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    chunks: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployed: Option<crate::store::DeployedApp>,
 }
 
 #[derive(Serialize)]
@@ -247,7 +252,11 @@ impl Apps {
                     kind: meta.kind,
                     created_at: meta.created_at,
                     version: meta.install.map(|i| template::tag(&i.version).to_owned()),
-                    size: folder_size(&dir).await,
+                    size: folder_size(&dir).await
+                        + self
+                            .chunks
+                            .size(&meta.chunks.values().flatten().collect())
+                            .await,
                 });
             }
         }
@@ -293,16 +302,61 @@ impl Apps {
             .iter()
             .any(|a| a.name == name && a.is_up());
         job.step("backing_up");
+        if running
+            && !keep_stopped
+            && let Some(database) = self.database(name).await
+        {
+            self.write_database_backup(name, compose, kind, &database, volumes)
+                .await?;
+            self.prune(name, kind).await?;
+            return Ok(true);
+        }
+        let hold = if keep_stopped { "stop" } else { "pause" };
         if running {
-            self.compose(name, &["stop"]).await?;
+            self.compose(name, &[hold]).await?;
         }
         let saved = self.write_backup(name, compose, kind, volumes).await;
-        if running && (saved.is_err() || !keep_stopped) {
+        if running && !keep_stopped {
+            self.compose(name, &["unpause"]).await?;
+        } else if running && saved.is_err() {
             self.compose(name, &["start"]).await?;
         }
         saved?;
         self.prune(name, kind).await?;
         Ok(running)
+    }
+
+    async fn write_database_backup(
+        &self,
+        name: &str,
+        compose: &str,
+        kind: Kind,
+        database: &crate::databases::Database,
+        volumes: Vec<Volume>,
+    ) -> Result<()> {
+        let scratch = volumes
+            .iter()
+            .find(|v| v.key == "backup")
+            .map(|v| v.name.clone())
+            .ok_or_else(|| AppError::Compose("the database has no backup volume".into()))?;
+        let data: Vec<Volume> = volumes.into_iter().filter(|v| v.key == "data").collect();
+        let script = database.dump_script();
+        self.compose(
+            name,
+            &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
+        )
+        .await?;
+        let saved = self
+            .write_backup_from(name, compose, kind, data, Some(&scratch))
+            .await;
+        let clean = format!("rm -rf {}/now", crate::databases::SCRATCH);
+        let _ = self
+            .compose(
+                name,
+                &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &clean],
+            )
+            .await;
+        saved
     }
 
     async fn write_backup(
@@ -312,25 +366,35 @@ impl Apps {
         kind: Kind,
         volumes: Vec<Volume>,
     ) -> Result<()> {
+        self.write_backup_from(name, compose, kind, volumes, None)
+            .await
+    }
+
+    async fn write_backup_from(
+        &self,
+        name: &str,
+        compose: &str,
+        kind: Kind,
+        volumes: Vec<Volume>,
+        dumped: Option<&str>,
+    ) -> Result<()> {
         let created_at = now_ms();
         let folder = self.backups_dir().join(name);
         let done = folder.join(created_at.to_string());
         let partial = folder.join(format!("{created_at}{PARTIAL}"));
         private_dir(&partial).await?;
         let written = async {
+            let mut chunks = std::collections::BTreeMap::new();
             for volume in &volumes {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(partial.join(format!("{}.tar.gz", volume.key)))?;
-                let mut command = self.helper(
-                    &volume.name,
-                    true,
-                    &["tar", "-czf", "-", "-C", "/data", "."],
-                );
-                command.stdout(Stdio::from(file));
-                Self::stream_helper(command).await?;
+                let command = match dumped {
+                    Some(scratch) => {
+                        self.helper(scratch, true, &["tar", "-cf", "-", "-C", "/data/now", "."])
+                    }
+                    None => {
+                        self.helper(&volume.name, true, &["tar", "-cf", "-", "-C", "/data", "."])
+                    }
+                };
+                chunks.insert(volume.key.clone(), self.chunk_out(command).await?);
             }
             let install = self
                 .store
@@ -339,7 +403,14 @@ impl Apps {
                 .into_iter()
                 .find(|i| i.name == name);
             let access = self.access(name).await?;
+            let deployed = self
+                .store
+                .deployed()
+                .await?
+                .into_iter()
+                .find(|d| d.name == name);
             let meta = Meta {
+                deployed,
                 app: name.to_owned(),
                 kind,
                 created_at,
@@ -354,12 +425,16 @@ impl Apps {
                     port: access.port,
                     public: access.public,
                     local: access.local,
+                    embed: access.embed,
+                    screen: access.screen,
                 },
                 volumes,
+                chunks,
             };
             let text = serde_json::to_string_pretty(&meta).map_err(AppError::internal)?;
             write_private(&partial.join(META), &text).await?;
             fs::rename(&partial, &done).await?;
+            self.backed_up.send_modify(|count| *count += 1);
             Ok(())
         }
         .await;
@@ -379,13 +454,13 @@ impl Apps {
         for old in same.into_iter().skip(kind.keep()) {
             fs::remove_dir_all(self.backups_dir().join(name).join(&old.id)).await?;
         }
-        Ok(())
+        self.collect_chunks().await
     }
 
     pub async fn delete_backup(&self, name: &str, id: &str) -> Result<()> {
         let (dir, _) = self.read_meta(name, id).await?;
         fs::remove_dir_all(dir).await?;
-        Ok(())
+        self.collect_chunks().await
     }
 
     pub(super) async fn forget_backups(&self, name: &str) -> Result<()> {
@@ -393,7 +468,7 @@ impl Apps {
         if fs::try_exists(&dir).await? {
             fs::remove_dir_all(dir).await?;
         }
-        Ok(())
+        self.collect_chunks().await
     }
 
     pub async fn clean_partial_backups(&self) {
@@ -441,10 +516,20 @@ impl Apps {
                     port: meta.access.port,
                     public: meta.access.public,
                     local: meta.access.local,
+                    embed: meta.access.embed,
+                    screen: meta.access.screen,
                 })
                 .await?;
         }
         write_private(&dir.join(COMPOSE_FILE), &meta.compose).await?;
+        if let Some(deployed) = &meta.deployed {
+            self.store
+                .set_deployed(&crate::store::DeployedApp {
+                    name: name.to_owned(),
+                    ..deployed.clone()
+                })
+                .await?;
+        }
         if let Some(install) = &meta.install {
             self.store
                 .save_install(&Install {
@@ -468,6 +553,19 @@ impl Apps {
                 &volume.name,
             ]);
             Self::run_helper(self.run(create)).await?;
+            if let Some(names) = meta.chunks.get(&volume.key) {
+                let command = self.helper(
+                    &volume.name,
+                    false,
+                    &[
+                        "sh",
+                        "-c",
+                        "rm -rf /data/..?* /data/.[!.]* /data/* && tar -xf - -C /data",
+                    ],
+                );
+                self.chunk_in(command, names).await?;
+                continue;
+            }
             let file = std::fs::File::open(folder.join(format!("{}.tar.gz", volume.key)))?;
             let mut command = self.helper(
                 &volume.name,
@@ -488,6 +586,107 @@ impl Apps {
                 .await?;
             self.settle(job, name).await?;
         }
+        Ok(())
+    }
+
+    pub async fn rewind_window(&self, name: &str) -> Result<Option<(u64, u64)>> {
+        self.app_dir(name)?;
+        let Some(database) = self.database(name).await.filter(|d| d.rewinds()) else {
+            return Ok(None);
+        };
+        let oldest_backup = self
+            .backups()
+            .await?
+            .into_iter()
+            .filter(|b| b.app == name)
+            .map(|b| b.created_at / 1000)
+            .min();
+        let oldest_change = self
+            .database_exec(name, &database.oldest_archive_script())
+            .await
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok());
+        let now = now_ms() / 1000;
+        Ok(match (oldest_backup, oldest_change) {
+            (Some(backup), Some(change)) => Some((backup.max(change), now)),
+            _ => None,
+        })
+    }
+
+    pub async fn rewind(&self, job: Running, name: &str, at: u64) -> Result<()> {
+        let result = self.rewind_now(&job, name, at).await;
+        job.finish(&result);
+        result
+    }
+
+    async fn rewind_now(&self, job: &Running, name: &str, at: u64) -> Result<()> {
+        let _guard = self.lock(name).await;
+        let database = self
+            .database(name)
+            .await
+            .filter(|d| d.rewinds())
+            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "cant_rewind"))?;
+        let base = self
+            .backups()
+            .await?
+            .into_iter()
+            .filter(|b| b.app == name && b.created_at / 1000 <= at)
+            .max_by_key(|b| b.created_at)
+            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "too_early"))?;
+        let (_, meta) = self.read_meta(name, &base.id).await?;
+        let data = meta
+            .volumes
+            .iter()
+            .find(|v| v.key == "data")
+            .ok_or_else(|| AppError::Compose("that backup has no data".into()))?;
+        let names = meta
+            .chunks
+            .get("data")
+            .ok_or_else(|| AppError::Compose("that backup has no data".into()))?;
+        let compose = fs::read_to_string(self.app_dir(name)?.join(COMPOSE_FILE)).await?;
+        self.database_exec(name, &database.flush_script()).await?;
+        self.back_up_locked(job, name, &compose, Kind::BeforeRestore, false)
+            .await?;
+        job.step("restoring_backup");
+        let service = crate::databases::SERVICE;
+        let one_off = |script: String| async move {
+            self.compose(
+                name,
+                &[
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "-T",
+                    "--entrypoint",
+                    "sh",
+                    service,
+                    "-c",
+                    &script,
+                ],
+            )
+            .await
+        };
+        self.compose(name, &["stop", service]).await?;
+        one_off(database.keep_archive_script()).await?;
+        let command = self.helper(
+            &data.name,
+            false,
+            &[
+                "sh",
+                "-c",
+                "rm -rf /data/..?* /data/.[!.]* /data/* && tar -xf - -C /data",
+            ],
+        );
+        self.chunk_in(command, names).await?;
+        one_off(database.rewind_script(at)).await?;
+        job.step("starting");
+        self.compose(name, &["up", "--detach"]).await?;
+        timeout(
+            COPY_TIMEOUT,
+            self.database_exec(name, &database.rewound_script()),
+        )
+        .await
+        .map_err(|_| AppError::Compose("the database didn't finish going back".into()))??;
         Ok(())
     }
 
@@ -531,5 +730,305 @@ impl Apps {
             }
         }
         Ok(())
+    }
+}
+
+fn echo(error: &AppError) -> AppError {
+    match error {
+        AppError::Api(status, code) => AppError::Api(*status, code),
+        AppError::Compose(output) => AppError::Compose(output.clone()),
+        error => AppError::Internal(error.to_string()),
+    }
+}
+
+fn swap_port(compose: &str, old: u16, new: u16) -> String {
+    let from = format!("{old}:");
+    let mut out = String::with_capacity(compose.len());
+    let mut rest = compose;
+    while let Some(at) = rest.find(&from) {
+        let before = rest[..at].chars().next_back();
+        out.push_str(&rest[..at]);
+        if before.is_none_or(|c| !c.is_ascii_digit() && c != '.' && c != ':') {
+            out.push_str(&format!("{new}:"));
+        } else {
+            out.push_str(&from);
+        }
+        rest = &rest[at + from.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+impl Apps {
+    pub async fn back_up_for_move(&self, job: Running, name: &str) -> Result<(String, bool)> {
+        let result = async {
+            let _guard = self.lock(name).await;
+            let dir = self.installed(name).await?;
+            let compose = fs::read_to_string(dir.join(COMPOSE_FILE)).await?;
+            let running = self
+                .back_up_locked(&job, name, &compose, Kind::Manual, true)
+                .await?;
+            let id = self
+                .backups()
+                .await?
+                .into_iter()
+                .filter(|b| b.app == name)
+                .max_by_key(|b| b.created_at)
+                .map(|b| b.id)
+                .ok_or_else(|| AppError::internal("the backup went missing"))?;
+            Ok((id, running))
+        }
+        .await;
+        job.finish(&result.as_ref().map(drop).map_err(echo));
+        result
+    }
+
+    pub async fn backup_files(&self, name: &str, id: &str) -> Result<Vec<String>> {
+        let (_, meta) = self.read_meta(name, id).await?;
+        let mut files = vec![META.to_owned()];
+        files.extend(
+            meta.volumes
+                .iter()
+                .filter(|v| !meta.chunks.contains_key(&v.key))
+                .map(|v| format!("{}.tar.gz", v.key)),
+        );
+        Ok(files)
+    }
+
+    pub async fn backup_file(&self, name: &str, id: &str, file: &str) -> Result<PathBuf> {
+        let (dir, _) = self.read_meta(name, id).await?;
+        if !self.backup_files(name, id).await?.iter().any(|f| f == file) {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "backup_not_found"));
+        }
+        Ok(dir.join(file))
+    }
+
+    pub async fn incoming_backup(&self, name: &str, id: &str) -> Result<PathBuf> {
+        self.app_dir(name)?;
+        if !valid_id(id) {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "backup_not_found"));
+        }
+        let dir = self.backups_dir().join(name).join(format!("{id}{PARTIAL}"));
+        if fs::try_exists(&dir).await? {
+            fs::remove_dir_all(&dir).await?;
+        }
+        private_dir(&dir).await?;
+        Ok(dir)
+    }
+
+    pub async fn finish_incoming(&self, name: &str, id: &str) -> Result<()> {
+        let folder = self.backups_dir().join(name);
+        fs::rename(folder.join(format!("{id}{PARTIAL}")), folder.join(id)).await?;
+        let (dir, mut meta) = self.read_meta(name, id).await?;
+        let used: Vec<u16> = self
+            .store
+            .installs()
+            .await?
+            .iter()
+            .filter(|i| i.name != name)
+            .map(|i| i.port)
+            .collect();
+        if let Some(install) = &mut meta.install {
+            let port = install.port;
+            let free =
+                !used.contains(&port) && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+            if !free {
+                let new = self.free_port().await?;
+                meta.compose = swap_port(&meta.compose, port, new);
+                install.port = new;
+                let text = serde_json::to_string(&meta).map_err(AppError::internal)?;
+                write_private(&dir.join(META), &text).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn restore_moved(&self, job: &Running, name: &str, id: &str) -> Result<()> {
+        self.restore_backup_now(job, name, id).await
+    }
+}
+
+impl Apps {
+    async fn chunk_out(&self, mut command: Command) -> Result<Vec<String>> {
+        use tokio::io::AsyncReadExt;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let work = async {
+            let mut child = command.spawn()?;
+            let stdout = child.stdout.take().expect("piped");
+            let mut stderr = child.stderr.take().expect("piped");
+            let mut problem = String::new();
+            let (names, _) = tokio::join!(
+                self.chunks.store(stdout),
+                stderr.read_to_string(&mut problem)
+            );
+            let status = child.wait().await?;
+            if !status.success() {
+                return Err(AppError::Compose(problem.trim().to_owned()));
+            }
+            names
+        };
+        timeout(COPY_TIMEOUT, work)
+            .await
+            .map_err(|_| AppError::Compose("copying the app's data timed out".into()))?
+    }
+
+    async fn chunk_in(&self, mut command: Command, names: &[String]) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let work = async {
+            let mut child = command.spawn()?;
+            let stdin = child.stdin.take().expect("piped");
+            let mut stderr = child.stderr.take().expect("piped");
+            let mut problem = String::new();
+            let (written, _) = tokio::join!(
+                self.chunks.restore(names, stdin),
+                stderr.read_to_string(&mut problem)
+            );
+            let status = child.wait().await?;
+            if !status.success() {
+                return Err(AppError::Compose(problem.trim().to_owned()));
+            }
+            written
+        };
+        timeout(COPY_TIMEOUT, work)
+            .await
+            .map_err(|_| AppError::Compose("copying the app's data timed out".into()))?
+    }
+
+    async fn collect_chunks(&self) -> Result<()> {
+        let mut keep = HashSet::new();
+        let Ok(mut apps) = fs::read_dir(self.backups_dir()).await else {
+            return Ok(());
+        };
+        while let Some(app) = apps.next_entry().await? {
+            let name = app.file_name().to_string_lossy().into_owned();
+            if !valid_name(&name) {
+                continue;
+            }
+            let mut entries = fs::read_dir(app.path()).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path().join(META);
+                let Ok(text) = fs::read_to_string(&path).await else {
+                    if entry.file_name().to_string_lossy().ends_with(PARTIAL) {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                if let Ok(meta) = serde_json::from_str::<Meta>(&text) {
+                    keep.extend(meta.chunks.into_values().flatten());
+                }
+            }
+        }
+        self.chunks.collect(&keep).await
+    }
+
+    pub async fn backup_chunks(&self, name: &str, id: &str) -> Result<Vec<String>> {
+        let (_, meta) = self.read_meta(name, id).await?;
+        Ok(meta.chunks.into_values().flatten().collect())
+    }
+
+    pub async fn missing_chunks(&self, incoming: &Path) -> Result<Vec<String>> {
+        let text = fs::read_to_string(incoming.join(META)).await?;
+        let meta: Meta = serde_json::from_str(&text).map_err(AppError::internal)?;
+        let mut missing = Vec::new();
+        for name in meta.chunks.into_values().flatten() {
+            if !self.chunks.has(&name).await && !missing.contains(&name) {
+                missing.push(name);
+            }
+        }
+        Ok(missing)
+    }
+
+    pub async fn chunk_file(&self, name: &str) -> Result<PathBuf> {
+        self.chunks.file(name).await
+    }
+
+    pub async fn receive_chunk(&self, name: &str, packed: Vec<u8>) -> Result<()> {
+        self.chunks.receive(name, packed).await
+    }
+}
+
+impl Apps {
+    pub async fn backup_copies(&self) -> Result<u8> {
+        self.store.backup_copies().await
+    }
+
+    pub async fn set_backup_copies(&self, copies: u8) -> Result<()> {
+        self.store.set_backup_copies(copies).await
+    }
+
+    pub async fn has_backup(&self, name: &str, id: &str) -> bool {
+        self.read_meta(name, id).await.is_ok()
+    }
+
+    pub async fn accept_copy(&self, name: &str, id: &str) -> Result<()> {
+        let folder = self.backups_dir().join(name);
+        fs::rename(folder.join(format!("{id}{PARTIAL}")), folder.join(id)).await?;
+        let (_, meta) = self.read_meta(name, id).await?;
+        self.prune(name, meta.kind).await
+    }
+}
+
+impl Apps {
+    pub async fn docker(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let mut command = Command::new(&self.program);
+        command.args(args);
+        output(self.run(command)).await
+    }
+
+    pub async fn render(
+        &self,
+        name: &str,
+        file: &Path,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<String> {
+        let folder = file.parent().unwrap_or(file);
+        let mut command = Command::new(&self.program);
+        command
+            .arg("compose")
+            .args(["--project-name", &format!("{}{name}", super::PREFIX)])
+            .arg("--project-directory")
+            .arg(folder)
+            .arg("--file")
+            .arg(file)
+            .args(["config", "--format", "json"]);
+        let mut command = self.run(command);
+        command.envs(env);
+        let rendered = output(command).await?;
+        String::from_utf8(rendered).map_err(AppError::internal)
+    }
+
+    pub async fn system_compose(
+        &self,
+        project: &str,
+        file: &Path,
+        args: &[&str],
+    ) -> Result<Vec<u8>> {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("compose")
+            .args(["--project-name", project])
+            .arg("--file")
+            .arg(file)
+            .args(args);
+        output(self.run(command)).await
+    }
+}
+
+#[cfg(test)]
+mod moving {
+    use super::swap_port;
+
+    #[test]
+    fn swaps_only_the_host_port() {
+        let compose =
+            "ports:\n  - \"8080:80\"\n  - 18080:81\n  - 127.0.0.1:8080:82\nenv: X=8080:\n";
+        assert_eq!(
+            swap_port(compose, 8080, 8085),
+            "ports:\n  - \"8085:80\"\n  - 18080:81\n  - 127.0.0.1:8080:82\nenv: X=8085:\n"
+        );
     }
 }

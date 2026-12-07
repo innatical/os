@@ -1,0 +1,98 @@
+mod disks;
+mod image;
+mod install;
+mod run;
+mod update;
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::{fd::FromRawFd, unix::net::{UnixListener, UnixStream}},
+    process::Command,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Request {
+    Probe,
+    Install { disk: String, how: install::How },
+    Status,
+    Reboot,
+    Mode { mode: String },
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("apply") {
+        let Some(iso) = args.get(2) else {
+            eprintln!("usage: innos-installer apply <image.iso>");
+            std::process::exit(2);
+        };
+        match update::apply(iso) {
+            Ok(version) => println!("installed {version}; restart to switch to it"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let listener = if std::env::var("LISTEN_FDS").as_deref() == Ok("1") {
+        unsafe { UnixListener::from_raw_fd(3) }
+    } else {
+        let path = std::env::args().nth(1).unwrap_or_else(|| "/run/innos/installer.sock".into());
+        let _ = std::fs::remove_file(&path);
+        UnixListener::bind(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let status = Arc::new(Mutex::new(install::Status::default()));
+    for stream in listener.incoming().flatten() {
+        let status = status.clone();
+        thread::spawn(move || serve(stream, &status));
+    }
+}
+
+fn serve(stream: UnixStream, status: &Arc<Mutex<install::Status>>) {
+    let mut line = String::new();
+    if BufReader::new(&stream).read_line(&mut line).is_err() {
+        return;
+    }
+    let reply = match serde_json::from_str::<Request>(&line) {
+        Ok(request) => handle(request, status),
+        Err(e) => Err(e.to_string()),
+    };
+    let message = match reply {
+        Ok(ok) => json!({ "ok": ok }),
+        Err(error) => json!({ "error": error }),
+    };
+    let _ = writeln!(&stream, "{message}");
+}
+
+fn handle(request: Request, status: &Arc<Mutex<install::Status>>) -> Result<Value, String> {
+    match request {
+        Request::Probe => serde_json::to_value(disks::probe()?).map_err(|e| e.to_string()),
+        Request::Install { disk, how } => {
+            eprintln!("install to {disk}: {how:?}");
+            install::start(disk, how, status.clone()).map(|()| Value::Null)
+        }
+        Request::Status => serde_json::to_value(status.lock().unwrap().clone()).map_err(|e| e.to_string()),
+        Request::Mode { mode } => {
+            if mode != "install" && mode != "try" {
+                return Err("unknown mode".into());
+            }
+            std::fs::write("/run/innos/mode", &mode).map_err(|e| e.to_string())?;
+            Command::new("systemctl").args(["restart", "innos-shell.service"]).spawn().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        Request::Reboot => {
+            if status.lock().unwrap().state == install::State::Running {
+                return Err("still installing".into());
+            }
+            Command::new("systemctl").arg("reboot").spawn().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+    }
+}

@@ -15,10 +15,16 @@ pub struct Config {
     pub docker_socket: PathBuf,
     pub api_url: String,
     pub desktop_url: String,
+    pub desktop_dev: Option<String>,
     pub listen_local: SocketAddr,
     pub lan_ip: Option<Ipv4Addr>,
     pub relay_connect: Option<String>,
     pub relay_ca: Option<PathBuf>,
+    pub dev_ca: Option<PathBuf>,
+    pub cluster_listen: SocketAddr,
+    pub cluster_advertise: Option<String>,
+    pub control_socket: PathBuf,
+    pub desktop_user: Option<String>,
 }
 
 impl Default for Config {
@@ -30,10 +36,16 @@ impl Default for Config {
             docker_socket: "/var/run/docker.sock".into(),
             api_url: "https://api.innatical.com".into(),
             desktop_url: "https://cloud.innatical.com/desktop".into(),
+            desktop_dev: None,
             listen_local: ([0, 0, 0, 0], 443).into(),
             lan_ip: None,
             relay_connect: None,
             relay_ca: None,
+            dev_ca: None,
+            cluster_listen: ([0, 0, 0, 0], 8091).into(),
+            cluster_advertise: None,
+            control_socket: crate::vault::socket::DEFAULT_PATH.into(),
+            desktop_user: None,
         }
     }
 }
@@ -55,6 +67,24 @@ impl Config {
             .filter(|url| !url.is_empty())
         {
             config.desktop_url = url;
+        }
+        if let Some(target) = env::var("INNOS_RELAY_CONNECT")
+            .ok()
+            .filter(|target| !target.is_empty())
+        {
+            config.relay_connect = Some(target);
+        }
+        if let Some(path) = env::var_os("INNOS_DEV_CA").filter(|path| !path.is_empty()) {
+            config.dev_ca = Some(path.into());
+        }
+        if let Ok(url) = env::var("INNOS_DESKTOP_DEV") {
+            config.desktop_dev = Some(url).filter(|url| !url.is_empty());
+        }
+        if let Some(address) = env::var("INNOS_CLUSTER_ADVERTISE")
+            .ok()
+            .filter(|address| !address.is_empty())
+        {
+            config.cluster_advertise = Some(address);
         }
         Ok(config)
     }

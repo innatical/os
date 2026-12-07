@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     fs::{self, Metadata},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -97,10 +97,51 @@ pub struct Places {
     pub disks: Vec<Disk>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Look,
+    Read,
+    Write,
+}
+
+const DRIVES: [&str; 3] = ["/media", "/mnt", "/run/media"];
+
+struct Fence {
+    home: Option<PathBuf>,
+}
+
+impl Fence {
+    fn allows(&self, real: &Path, access: Access) -> bool {
+        let home = self.home.as_deref();
+        if home.is_some_and(|home| real.starts_with(home)) || drive_place(real) {
+            return true;
+        }
+        access == Access::Look
+            && (home.is_some_and(|home| home.starts_with(real))
+                || DRIVES
+                    .iter()
+                    .any(|base| real.starts_with(base) || Path::new(base).starts_with(real)))
+    }
+}
+
+pub struct Root {
+    path: PathBuf,
+    fence: Option<Fence>,
+}
+
+impl std::ops::Deref for Root {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
 #[derive(Clone)]
 pub struct Files {
-    root: Arc<PathBuf>,
+    root: Arc<Root>,
     trash: Arc<PathBuf>,
+    owner: Option<(u32, u32)>,
 }
 
 pub fn invalid() -> AppError {
@@ -123,6 +164,10 @@ fn is_folder() -> AppError {
     AppError::Api(StatusCode::CONFLICT, "is_a_folder")
 }
 
+fn system_files() -> AppError {
+    AppError::Api(StatusCode::FORBIDDEN, "system_files")
+}
+
 fn into_itself() -> AppError {
     AppError::Api(StatusCode::CONFLICT, "into_itself")
 }
@@ -135,6 +180,9 @@ fn io_error(error: io::Error) -> AppError {
             AppError::Api(StatusCode::INSUFFICIENT_STORAGE, "disk_full")
         }
         io::ErrorKind::IsADirectory => is_folder(),
+        io::ErrorKind::PermissionDenied => {
+            AppError::Api(StatusCode::FORBIDDEN, "permission_denied")
+        }
         io::ErrorKind::FileTooLarge => AppError::Api(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
         _ => AppError::Io(error),
     }
@@ -172,10 +220,53 @@ fn absent(error: &io::Error) -> bool {
     )
 }
 
-fn locate(root: &Path, path: &str) -> Result<PathBuf> {
+fn locate(root: &Root, path: &str, access: Access) -> Result<PathBuf> {
     let mut at = root.to_path_buf();
     at.extend(parts(path)?);
+    inside(root, &at)?;
+    fenced(root, &at, access)?;
     Ok(at)
+}
+
+fn fenced(root: &Root, at: &Path, access: Access) -> Result<()> {
+    let Some(fence) = &root.fence else {
+        return Ok(());
+    };
+    let real = match (access, at.parent(), at.file_name()) {
+        (Access::Write, Some(parent), Some(name)) => resolved(parent)?.join(name),
+        _ => resolved(at)?,
+    };
+    if fence.allows(&real, access) {
+        Ok(())
+    } else {
+        Err(system_files())
+    }
+}
+
+fn resolved(at: &Path) -> Result<PathBuf> {
+    let mut probe = at;
+    loop {
+        match probe.canonicalize() {
+            Ok(real) => return Ok(real.join(at.strip_prefix(probe).unwrap_or(Path::new("")))),
+            Err(error) if absent(&error) => probe = probe.parent().ok_or_else(missing)?,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+}
+
+fn inside(root: &Path, at: &Path) -> Result<()> {
+    if root == Path::new("/") {
+        return Ok(());
+    }
+    let mut probe = at;
+    loop {
+        match probe.canonicalize() {
+            Ok(real) if real.starts_with(root) => return Ok(()),
+            Ok(_) => return Err(missing()),
+            Err(error) if absent(&error) => probe = probe.parent().ok_or_else(missing)?,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
 }
 
 fn follow(path: &Path) -> Result<Option<Metadata>> {
@@ -261,8 +352,9 @@ fn describe(name: String, meta: &Metadata) -> Entry {
     }
 }
 
-fn parent_folder(root: &Path, parent: &[&str]) -> Result<PathBuf> {
-    let dir = locate(root, &joined(parent))?;
+fn parent_folder(root: &Root, parent: &[&str], name: &str) -> Result<PathBuf> {
+    let dir = locate(root, &joined(parent), Access::Look)?;
+    fenced(root, &dir.join(name), Access::Write)?;
     match follow(&dir)? {
         Some(meta) if meta.is_dir() => Ok(dir),
         Some(_) => Err(not_folder()),
@@ -391,26 +483,82 @@ impl Files {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&trash)?;
         Ok(Self {
-            root: Arc::new(root.canonicalize()?),
+            root: Arc::new(Root {
+                path: root.canonicalize()?,
+                fence: None,
+            }),
             trash: Arc::new(trash.canonicalize()?),
+            owner: None,
         })
+    }
+
+    pub async fn scoped(home: PathBuf, uid: u32, gid: u32) -> Result<Self> {
+        let owner = Some((uid, gid));
+        tokio::task::spawn_blocking(move || {
+            let _person = person::enter(owner)?;
+            let root = home.canonicalize().map_err(io_error)?;
+            let trash = root.join(format!("{HIDDEN}trash"));
+            if let Err(error) = fs::create_dir(&trash)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(io_error(error));
+            }
+            let trash = trash.canonicalize().map_err(io_error)?;
+            if trash.parent() != Some(root.as_path()) {
+                return Err(missing());
+            }
+            Ok(Self {
+                root: Arc::new(Root {
+                    path: root,
+                    fence: None,
+                }),
+                trash: Arc::new(trash),
+                owner,
+            })
+        })
+        .await
+        .map_err(AppError::internal)?
+    }
+
+    pub fn whole_machine(&self) -> bool {
+        self.owner.is_none()
+    }
+
+    pub fn fenced(&self, home: Option<PathBuf>) -> Self {
+        if !self.whole_machine() || self.root.path != Path::new("/") {
+            return self.clone();
+        }
+        let home = home
+            .and_then(|home| home.canonicalize().ok())
+            .filter(|home| home != Path::new("/"));
+        Self {
+            root: Arc::new(Root {
+                path: self.root.path.clone(),
+                fence: Some(Fence { home }),
+            }),
+            ..self.clone()
+        }
     }
 
     async fn run<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&Path, &Path) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&Root, &Path) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (root, trash) = (self.root.clone(), self.trash.clone());
-        tokio::task::spawn_blocking(move || work(&root, &trash))
-            .await
-            .map_err(AppError::internal)?
+        let (root, trash, owner) = (self.root.clone(), self.trash.clone(), self.owner);
+        tokio::task::spawn_blocking(move || {
+            let _person = person::enter(owner)?;
+            work(&root, &trash)
+        })
+        .await
+        .map_err(AppError::internal)?
     }
 
     pub async fn places(&self, home: Option<PathBuf>) -> Result<Places> {
+        let machine = self.whole_machine();
         self.run(move |root, trash| {
             let data = trash.parent().unwrap_or(trash);
             let relative = |path: &Path| -> Option<String> {
-                let rest = path.strip_prefix(root).ok()?.to_str()?.to_owned();
+                let rest = path.strip_prefix(&root.path).ok()?.to_str()?.to_owned();
                 parts(&rest).ok()?;
                 Some(rest)
             };
@@ -419,9 +567,10 @@ impl Files {
                 .and_then(|path| relative(&path));
             let mut disks: Vec<Disk> = Disks::new_with_refreshed_list()
                 .iter()
+                .filter(|_| machine)
                 .filter(|d| {
                     let at = d.mount_point();
-                    at != root
+                    at != root.path
                         && at.is_dir()
                         && !at.starts_with(data)
                         && (d.is_removable() || drive_place(at))
@@ -446,7 +595,7 @@ impl Files {
     pub async fn stat(&self, path: String) -> Result<Option<Entry>> {
         self.run(move |root, _| {
             let parts = parts(&path)?;
-            let at = locate(root, &path)?;
+            let at = locate(root, &path, Access::Look)?;
             let name = parts.last().map_or_else(String::new, |n| (*n).to_owned());
             Ok(follow(&at)?.map(|meta| describe(name, &meta)))
         })
@@ -455,7 +604,7 @@ impl Files {
 
     pub async fn list(&self, path: String) -> Result<Vec<Entry>> {
         self.run(move |root, _| {
-            let dir = locate(root, &path)?;
+            let dir = locate(root, &path, Access::Look)?;
             match follow(&dir)? {
                 Some(meta) if meta.is_dir() => {}
                 Some(_) => return Err(not_folder()),
@@ -484,7 +633,7 @@ impl Files {
         self.run(move |root, _| {
             let parts = parts(&path)?;
             let (parent, name) = split_last(&parts)?;
-            let dir = parent_folder(root, parent)?;
+            let dir = parent_folder(root, parent, name)?;
             fs::create_dir(dir.join(name)).map_err(io_error)?;
             adopt(&dir.join(name), &dir, true);
             Ok(())
@@ -496,7 +645,7 @@ impl Files {
         self.run(move |root, _| {
             let parts = parts(&path)?;
             let (parent, name) = split_last(&parts)?;
-            let dir = parent_folder(root, parent)?;
+            let dir = parent_folder(root, parent, name)?;
             let at = dir.join(name);
             match fs::File::options().write(true).create_new(true).open(&at) {
                 Ok(_) => {
@@ -511,7 +660,7 @@ impl Files {
     }
 
     fn make_room(
-        root: &Path,
+        root: &Root,
         trash: &Path,
         dst: &Path,
         to: &str,
@@ -539,10 +688,10 @@ impl Files {
             if tp.starts_with(&fp) {
                 return Err(into_itself());
             }
-            let src = locate(root, &from)?;
+            let src = locate(root, &from, Access::Write)?;
             lookup(&src)?.ok_or_else(missing)?;
             let (parent, name) = split_last(&tp)?;
-            let dst = parent_folder(root, parent)?.join(name);
+            let dst = parent_folder(root, parent, name)?.join(name);
             let replaced = Self::make_room(root, trash, &dst, &to, replace)?;
             relocate(&src, &dst).map_err(io_error)?;
             Ok(replaced)
@@ -559,10 +708,10 @@ impl Files {
             if tp.starts_with(&fp) {
                 return Err(if fp == tp { exists() } else { into_itself() });
             }
-            let src = locate(root, &from)?;
+            let src = locate(root, &from, Access::Read)?;
             lookup(&src)?.ok_or_else(missing)?;
             let (parent, name) = split_last(&tp)?;
-            let dir = parent_folder(root, parent)?;
+            let dir = parent_folder(root, parent, name)?;
             let part = dir.join(part_name());
             if let Err(error) = copy_tree(&src, &part) {
                 let _ = remove_any(&part);
@@ -583,10 +732,10 @@ impl Files {
         .await
     }
 
-    fn trash_sync(root: &Path, trash: &Path, path: &str) -> Result<()> {
+    fn trash_sync(root: &Root, trash: &Path, path: &str) -> Result<()> {
         let parts = parts(path)?;
         let (_, name) = split_last(&parts)?;
-        let src = locate(root, path)?;
+        let src = locate(root, path, Access::Write)?;
         let meta = lookup(&src)?.ok_or_else(missing)?;
         if junk(name) {
             return remove_any(&src).map_err(io_error);
@@ -654,7 +803,8 @@ impl Files {
             let info: Trashed = serde_json::from_slice(&info).map_err(AppError::internal)?;
             let parts = parts(&info.path)?;
             let (parent, name) = split_last(&parts)?;
-            let folder = locate(root, &joined(parent))?;
+            let folder = locate(root, &joined(parent), Access::Look)?;
+            fenced(root, &folder.join(name), Access::Write)?;
             fs::create_dir_all(&folder).map_err(io_error)?;
             let name = unique(&folder, name);
             relocate(&dir.join("item"), &folder.join(&name)).map_err(io_error)?;
@@ -715,7 +865,7 @@ impl Files {
             let mut found = Vec::new();
             let mut visits = 0;
             while let Some(at) = queue.pop_front() {
-                let dir = locate(root, &at.join("/"))?;
+                let dir = locate(root, &at.join("/"), Access::Look)?;
                 let Ok(read) = fs::read_dir(&dir) else {
                     continue;
                 };
@@ -736,6 +886,11 @@ impl Files {
                     let Ok(meta) = fs::metadata(entry.path()).or_else(|_| entry.metadata()) else {
                         continue;
                     };
+                    if let Some(fence) = &root.fence
+                        && !fence.allows(&entry.path(), Access::Look)
+                    {
+                        continue;
+                    }
                     let mut child: Vec<String> = at.clone();
                     child.push(name.clone());
                     if name.to_lowercase().contains(&needle) {
@@ -754,8 +909,90 @@ impl Files {
         .await
     }
 
+    pub fn path_of(&self, at: &Path) -> Option<String> {
+        let rest = at.canonicalize().ok()?;
+        let rest = rest.strip_prefix(&self.root.path).ok()?;
+        let parts = rest
+            .components()
+            .map(|part| part.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()?;
+        Some(parts.join("/"))
+    }
+
+    pub async fn read(&self, path: String, limit: u64) -> Result<Vec<u8>> {
+        self.run(move |root, _| {
+            let at = locate(root, &path, Access::Look)?;
+            match follow(&at)? {
+                Some(meta) if meta.is_dir() => return Err(is_folder()),
+                Some(meta) if meta.len() > limit => {
+                    return Err(AppError::Api(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+                }
+                Some(_) => {}
+                None => return Err(missing()),
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(&at)
+                .map_err(io_error)?
+                .take(limit + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(AppError::Api(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+            }
+            Ok(bytes)
+        })
+        .await
+    }
+
+    pub async fn write(
+        &self,
+        path: String,
+        contents: Vec<u8>,
+        unchanged_since: Option<i64>,
+    ) -> Result<i64> {
+        self.run(move |root, _| {
+            let parts = parts(&path)?;
+            let (parent, name) = split_last(&parts)?;
+            let dir = parent_folder(root, parent, name)?;
+            let dst = dir.join(name);
+            let existing = follow(&dst)?;
+            if existing.as_ref().is_some_and(Metadata::is_dir) {
+                return Err(is_folder());
+            }
+            if let Some(since) = unchanged_since
+                && existing
+                    .as_ref()
+                    .is_none_or(|old| seconds(old.modified()) != since)
+            {
+                return Err(AppError::Api(StatusCode::CONFLICT, "file_changed"));
+            }
+            let part = dir.join(part_name());
+            let written = (|| {
+                let mut file = fs::File::create(&part)?;
+                file.write_all(&contents)?;
+                file.sync_all()
+            })();
+            if let Err(error) = written {
+                let _ = fs::remove_file(&part);
+                return Err(io_error(error));
+            }
+            match &existing {
+                Some(old) => {
+                    let _ = std::os::unix::fs::lchown(&part, Some(old.uid()), Some(old.gid()));
+                    let _ = fs::set_permissions(&part, old.permissions());
+                }
+                None => adopt(&part, &dir, false),
+            }
+            fs::rename(&part, &dst).map_err(|error| {
+                let _ = fs::remove_file(&part);
+                io_error(error)
+            })?;
+            Ok(seconds(fs::metadata(&dst).and_then(|m| m.modified())))
+        })
+        .await
+    }
+
     pub async fn usage(&self, path: String) -> Result<Option<Usage>> {
-        self.run(move |root, _| Ok(available(&locate(root, &path)?)))
+        self.run(move |root, _| Ok(available(&locate(root, &path, Access::Look)?)))
             .await
     }
 
@@ -766,11 +1003,11 @@ impl Files {
         replace: Replace,
         length: Option<u64>,
     ) -> Result<bool> {
-        let (dst, part) = self
+        let (dst, part, file) = self
             .run(move |root, _| {
                 let parts = parts(&path)?;
                 let (parent, name) = split_last(&parts)?;
-                let dir = parent_folder(root, parent)?;
+                let dir = parent_folder(root, parent, name)?;
                 let dst = dir.join(name);
                 match lookup(&dst)? {
                     Some(meta) if meta.is_dir() => return Err(is_folder()),
@@ -782,10 +1019,12 @@ impl Files {
                 {
                     return Err(AppError::Api(StatusCode::INSUFFICIENT_STORAGE, "disk_full"));
                 }
-                Ok((dst, dir.join(part_name())))
+                let part = dir.join(part_name());
+                let file = fs::File::create(&part).map_err(io_error)?;
+                Ok((dst, part, file))
             })
             .await?;
-        let mut file = File::create(&part).await.map_err(io_error)?;
+        let mut file = File::from_std(file);
         let written = async {
             let mut body = body;
             while let Some(frame) = body.frame().await {
@@ -803,28 +1042,30 @@ impl Files {
         drop(file);
         let moved = part.clone();
         let finished = match written {
-            Ok(()) => tokio::task::spawn_blocking(move || -> Result<bool> {
-                let part = moved;
-                let existing = follow(&dst)?;
-                if existing.is_some() && replace == Replace::Never {
-                    return Err(exists());
-                }
-                match &existing {
-                    Some(old) => {
-                        let _ = std::os::unix::fs::lchown(&part, Some(old.uid()), Some(old.gid()));
-                        let _ = fs::set_permissions(&part, old.permissions());
+            Ok(()) => {
+                self.run(move |_, _| -> Result<bool> {
+                    let part = moved;
+                    let existing = follow(&dst)?;
+                    if existing.is_some() && replace == Replace::Never {
+                        return Err(exists());
                     }
-                    None => adopt(&part, dst.parent().unwrap_or(&dst), false),
-                }
-                fs::rename(&part, &dst).map_err(io_error)?;
-                Ok(existing.is_none())
-            })
-            .await
-            .map_err(AppError::internal)?,
+                    match &existing {
+                        Some(old) => {
+                            let _ =
+                                std::os::unix::fs::lchown(&part, Some(old.uid()), Some(old.gid()));
+                            let _ = fs::set_permissions(&part, old.permissions());
+                        }
+                        None => adopt(&part, dst.parent().unwrap_or(&dst), false),
+                    }
+                    fs::rename(&part, &dst).map_err(io_error)?;
+                    Ok(existing.is_none())
+                })
+                .await
+            }
             Err(error) => Err(error),
         };
         if finished.is_err() {
-            let _ = tokio::fs::remove_file(&part).await;
+            let _ = self.run(move |_, _| Ok(fs::remove_file(&part))).await;
         }
         finished
     }
@@ -840,16 +1081,17 @@ impl Files {
         head: bool,
         download: bool,
     ) -> Result<Response> {
-        let (at, meta, name) = self
+        let (file, meta, name) = self
             .run(move |root, _| {
                 let parts = parts(&path)?;
                 let name = (*parts.last().ok_or_else(is_folder)?).to_owned();
-                let at = locate(root, &path)?;
-                let meta = fs::metadata(&at).map_err(io_error)?;
+                let at = locate(root, &path, Access::Read)?;
+                let file = fs::File::open(&at).map_err(io_error)?;
+                let meta = file.metadata().map_err(io_error)?;
                 if meta.is_dir() {
                     return Err(is_folder());
                 }
-                Ok((at, meta, name))
+                Ok((file, meta, name))
             })
             .await?;
         let size = meta.len();
@@ -900,7 +1142,7 @@ impl Files {
         if head {
             return Ok((status, out).into_response());
         }
-        let mut file = File::open(&at).await.map_err(io_error)?;
+        let mut file = File::from_std(file);
         file.seek(io::SeekFrom::Start(start)).await?;
         let stream = ReaderStream::with_capacity(file.take(length), CHUNK);
         Ok((status, out, Body::from_stream(stream)).into_response())
@@ -913,7 +1155,7 @@ impl Files {
                 for path in &paths {
                     let parts = parts(path)?;
                     let (_, name) = split_last(&parts)?;
-                    let at = locate(root, path)?;
+                    let at = locate(root, path, Access::Read)?;
                     lookup(&at)?.ok_or_else(missing)?;
                     picked.push((name.to_owned(), at));
                 }
@@ -929,7 +1171,12 @@ impl Files {
         };
         let (sender, body) = Channel::<Bytes, io::Error>::new(4);
         let handle = Handle::current();
+        let owner = self.owner;
         tokio::task::spawn_blocking(move || {
+            let Ok(_person) = person::enter(owner) else {
+                sender.abort(io::Error::from(io::ErrorKind::PermissionDenied));
+                return;
+            };
             let mut pipe = Pipe {
                 sender: Some(sender),
                 handle,
@@ -1149,9 +1396,109 @@ pub fn iso_date(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+mod person {
+    use std::io;
+
+    use crate::error::Result;
+
+    pub struct Guard(#[cfg(target_os = "linux")] Option<(u32, u32, Vec<libc::gid_t>)>);
+
+    fn refused() -> crate::error::AppError {
+        crate::error::AppError::Io(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enter(owner: Option<(u32, u32)>) -> Result<Guard> {
+        let Some((uid, gid)) = owner else {
+            return Ok(Guard(None));
+        };
+        // SAFETY: these calls only change the calling thread's filesystem credentials.
+        unsafe {
+            if uid == libc::geteuid() && gid == libc::getegid() {
+                return Ok(Guard(None));
+            }
+            let count = libc::getgroups(0, std::ptr::null_mut());
+            let mut groups = vec![0; usize::try_from(count).map_err(|_| refused())?];
+            let count = libc::getgroups(count, groups.as_mut_ptr());
+            groups.truncate(usize::try_from(count).map_err(|_| refused())?);
+            if libc::syscall(libc::SYS_setgroups, 1usize, [gid].as_ptr()) != 0 {
+                return Err(refused());
+            }
+            let old_gid = libc::setfsgid(gid) as u32;
+            let old_uid = libc::setfsuid(uid) as u32;
+            let guard = Guard(Some((old_uid, old_gid, groups)));
+            if libc::setfsuid(u32::MAX) as u32 != uid || libc::setfsgid(u32::MAX) as u32 != gid {
+                return Err(refused());
+            }
+            Ok(guard)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn enter(owner: Option<(u32, u32)>) -> Result<Guard> {
+        // SAFETY: geteuid and getegid only read the process credentials.
+        let me = unsafe { (libc::geteuid(), libc::getegid()) };
+        match owner {
+            Some(owner) if owner != me => Err(refused()),
+            _ => Ok(Guard()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some((uid, gid, groups)) = self.0.take() {
+                // SAFETY: restores the credentials this thread had before `enter`.
+                unsafe {
+                    libc::setfsuid(uid);
+                    libc::setfsgid(gid);
+                    libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_scoped_drive_acts_as_its_person() {
+        // SAFETY: geteuid only reads the process credentials.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("innos-as-{}", uuid::Uuid::new_v4().simple()));
+        let home = dir.join("ada");
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::chown(&home, Some(4242), Some(4242)).unwrap();
+        fs::write(home.join("root-only"), "secret").unwrap();
+        fs::set_permissions(home.join("root-only"), fs::Permissions::from_mode(0o600)).unwrap();
+        let files = Files::scoped(home.clone(), 4242, 4242).await.unwrap();
+        let refused = files
+            .respond("root-only".into(), &HeaderMap::new(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            AppError::Api(StatusCode::FORBIDDEN, "permission_denied")
+        ));
+        files.create_folder("docs".into()).await.unwrap();
+        let meta = fs::metadata(home.join("docs")).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (4242, 4242));
+        assert_eq!(fs::metadata(home.join(".innos-trash")).unwrap().uid(), 4242);
+        let whole = Files::new(dir.clone(), dir.join(".trash")).unwrap();
+        assert!(
+            whole
+                .respond("ada/root-only".into(), &HeaderMap::new(), false)
+                .await
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn only_drive_locations_count_as_disks() {
@@ -1173,6 +1520,54 @@ mod tests {
         ] {
             assert!(!drive_place(Path::new(at)), "{at}");
         }
+    }
+
+    #[tokio::test]
+    async fn admins_confirm_before_touching_system_files() {
+        let dir =
+            std::env::temp_dir().join(format!("innos-fence-{}", uuid::Uuid::new_v4().simple()));
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink("/etc", home.join("etc")).unwrap();
+        let whole = Files::new("/".into(), dir.join("trash")).unwrap();
+        let fenced = whole.fenced(Some(home.clone()));
+        let home = home.canonicalize().unwrap();
+        let mine = home.strip_prefix("/").unwrap().to_str().unwrap().to_owned();
+        let refused = |result: Result<()>| {
+            assert!(matches!(result, Err(AppError::Api(_, "system_files"))));
+        };
+
+        fenced
+            .create_folder(format!("{mine}/Photos"))
+            .await
+            .unwrap();
+        fenced.list(mine.clone()).await.unwrap();
+        fenced.list(String::new()).await.unwrap();
+        refused(fenced.list("etc".into()).await.map(drop));
+        refused(fenced.stat("etc/hosts".into()).await.map(drop));
+        refused(fenced.create_folder("innos-fence-test".into()).await);
+        refused(
+            fenced
+                .create_folder(format!("{mine}/etc/innos-fence-test"))
+                .await,
+        );
+        refused(
+            fenced
+                .copy_to("etc/hosts".into(), format!("{mine}/hosts"), Replace::Never)
+                .await
+                .map(drop),
+        );
+        refused(
+            fenced
+                .respond(format!("{mine}/etc/hosts"), &HeaderMap::new(), true)
+                .await
+                .map(drop),
+        );
+        let found = fenced.search(String::new(), "hosts".into()).await.unwrap();
+        assert!(found.iter().all(|f| f.path.starts_with(&mine)));
+
+        whole.stat("etc/hosts".into()).await.unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub struct Tunnel {
     pub state: watch::Sender<State>,
     pub relay_ca: Option<Vec<u8>>,
     pub relay_connect: Option<String>,
+    pub allowed: watch::Receiver<bool>,
 }
 
 fn failed(error: impl std::fmt::Display) -> AppError {
@@ -59,8 +60,17 @@ impl Tunnel {
     pub async fn run(self) {
         let mut wait = Duration::from_secs(1);
         let mut changed = self.remote.access_changed();
+        let mut allowed = self.allowed.clone();
         loop {
             changed.mark_unchanged();
+            if !*allowed.borrow_and_update() {
+                self.state.send_replace(State::Off);
+                tokio::select! {
+                    _ = allowed.changed() => {}
+                    _ = changed.changed() => {}
+                }
+                continue;
+            }
             let link = self.remote.accessible().await;
             let Some(link) = link else {
                 self.state.send_replace(State::Off);
@@ -77,6 +87,7 @@ impl Tunnel {
             let result = tokio::select! {
                 result = attempt => result,
                 _ = changed.changed() => Ok(()),
+                _ = allowed.wait_for(|allowed| !*allowed) => Ok(()),
             };
             if *online.borrow() == State::Online {
                 wait = Duration::from_secs(1);
@@ -146,13 +157,12 @@ impl Tunnel {
         self.certificate(address).await?;
         self.state.send_replace(State::Connecting);
         let ticket = self.remote.ticket().await?;
-        let dev = self.remote.dev_relay(&ticket);
-        let target = match (&dev, &self.relay_connect) {
-            (Some((target, _)), _) => target.clone(),
-            (None, Some(target)) => target.clone(),
-            (None, None) => format!("{}:443", ticket.relay),
-        };
-        let dev_ca = dev.map(|(_, ca)| ca);
+        let target = self
+            .relay_connect
+            .clone()
+            .or_else(|| self.remote.dev_relay())
+            .unwrap_or_else(|| format!("{}:443", ticket.relay));
+        let dev_ca = self.remote.dev_relay_ca(&ticket);
         let name = ServerName::try_from(ticket.relay.clone()).map_err(failed)?;
         let dial = async {
             let socket = TcpStream::connect(target).await.map_err(failed)?;

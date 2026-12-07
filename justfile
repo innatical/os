@@ -1,20 +1,34 @@
-dev_api := "http://host.docker.internal:3900"
+set dotenv-load
+
+dev_api := "https://api.innatical.test"
+dev_relay := "host.docker.internal:8443"
 
 # Run the test container on the real API, or a local one with `just up dev`.
 up api="real":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{api}}" in
-        real) other=dev; url= ;;
-        dev) other=real; url={{dev_api}} ;;
+        real) other=dev; url= relay= build=--build ;;
+        dev) other=real; url={{dev_api}} relay={{dev_relay}} build= ;;
         *) echo "use real or dev" >&2; exit 1 ;;
     esac
     docker compose -p "innos-$other" down
-    INNOS_API_URL="$url" docker compose -p "innos-{{api}}" up --build --detach
+    ca=
+    if [ -f ~/.portless/ca.pem ]; then
+        mkdir -p dev
+        cp ~/.portless/ca.pem dev/portless-ca.pem
+        ca=/etc/innos/dev/portless-ca.pem
+    fi
+    [ -n "$build" ] || docker/build-local.sh
+    INNOS_API_URL="$url" INNOS_DEV_CA="$ca" INNOS_RELAY_CONNECT="$relay" docker compose -p "innos-{{api}}" up $build --detach
     until docker compose -p "innos-{{api}}" exec -T innos docker info >/dev/null 2>&1; do sleep 1; done
     sleep 1
     echo "http://localhost:8090 on the {{api}} API"
     docker compose -p "innos-{{api}}" exec -T innos innos setup-code 2>/dev/null || true
+
+# Build the apps that ship inside innos, like Notes, into builtin/.
+builtin:
+    apps/build.sh
 
 # Print the setup code.
 code api="real":
@@ -26,6 +40,10 @@ logs api="real":
 down:
     docker compose -p innos-real down
     docker compose -p innos-dev down
+
+# Run several test servers to try clusters: `just cluster up 3`, then `just cluster link`.
+cluster *args:
+    docker/cluster.sh {{args}}
 
 # Erase one test server, including its account and apps.
 reset api:

@@ -1,0 +1,13 @@
+[Unit]
+Description=Assemble the innatical OS root
+DefaultDependencies=no
+ConditionKernelCommandLine=innatical.image
+Requires=sysroot.mount
+After=sysroot.mount
+Before=initrd-root-fs.target
+OnFailure=emergency.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/innatical-root

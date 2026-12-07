@@ -9,8 +9,8 @@ use exports::innatical::os::{
     widgets::{self, Size, Widget},
 };
 use innatical::os::ui::{
-    Button, Chrome, Empty, Event, Field, FieldKind, Form, Image, Node, NodeId, Row, SidebarItem,
-    Size as Gap, Stack, Stat, Text, TitleStyle, Tone, Tree,
+    Button, Icon, MenuItem, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Image, Node, NodeId, Row, SidebarItem,
+    Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
 };
 
 struct Showcase;
@@ -33,6 +33,8 @@ const TINTS: [(&str, &str); 5] = [
     ("Rose", "#f43f5e"),
     ("Sky", "#0ea5e9"),
 ];
+
+const WAVE: [f32; 12] = [0.2, 0.35, 0.3, 0.5, 0.45, 0.6, 0.4, 0.55, 0.7, 0.5, 0.65, 0.8];
 
 const DOT: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%238da0c4'/></svg>";
 const SQUARE: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect x='2' y='2' width='12' height='12' rx='3' fill='%238da0c4'/></svg>";
@@ -71,12 +73,13 @@ impl Ui {
                 .map(|(n, (path, label))| SidebarItem {
                     label: (*label).into(),
                     icon: match n % 3 {
-                        0 => Some(DOT.into()),
-                        1 => Some(SQUARE.into()),
+                        0 => Some(Icon::Image(DOT.into())),
+                        1 => Some(Icon::Symbol("star".into())),
                         _ => None,
                     },
                     action: format!("go:{path}"),
                     current: *path == route,
+                    count: (n == 1).then_some(3),
                 })
                 .collect()
         } else {
@@ -88,6 +91,7 @@ impl Ui {
             chrome: Chrome {
                 title_style: None,
                 tint: None,
+                accent: None,
                 toolbar_start: Vec::new(),
                 toolbar_end: Vec::new(),
                 sidebar: items,
@@ -117,9 +121,13 @@ impl Ui {
     fn button(&mut self, label: &str, action: &str, tone: Tone) -> NodeId {
         self.node(Node::Button(Button {
             label: label.into(),
+            icon: None,
+            icon_only: false,
             action: action.into(),
             tone,
             disabled: false,
+            shortcut: None,
+            menu: Vec::new(),
         }))
     }
 
@@ -135,6 +143,8 @@ impl Ui {
                 icon: None,
                 action: Some(format!("row:{prefix} {n}")),
                 trailing: Vec::new(),
+                selected: false,
+                menu: Vec::new(),
             }));
         }
     }
@@ -180,6 +190,13 @@ fn overview(ui: &mut Ui, state: &State) {
     ];
     ui.put(Node::Stack(Stack { horizontal: true, gap: Gap::Large, children: stats }));
     ui.put(Node::Divider);
+    let gauges = vec![
+        ui.node(Node::Gauge(Gauge { label: "CPU".into(), detail: Some("4 cores".into()), fraction: 0.37 })),
+        ui.node(Node::Gauge(Gauge { label: "Memory".into(), detail: Some("2.1 GB / 8 GB".into()), fraction: 0.26 })),
+    ];
+    ui.put(Node::Stack(Stack { horizontal: true, gap: Gap::Large, children: gauges }));
+    ui.put(Node::Sparkline(Sparkline { points: WAVE.to_vec() }));
+    ui.put(Node::Divider);
     let buttons = vec![
         ui.button("Primary", "press:Primary", Tone::Primary),
         ui.button("Normal", "press:Normal", Tone::Normal),
@@ -187,9 +204,13 @@ fn overview(ui: &mut Ui, state: &State) {
         ui.button("Danger", "press:Danger", Tone::Danger),
         ui.node(Node::Button(Button {
             label: "Disabled".into(),
+            icon: None,
+            icon_only: false,
             action: "press:Disabled".into(),
             tone: Tone::Normal,
             disabled: true,
+            shortcut: None,
+            menu: Vec::new(),
         })),
     ];
     ui.row_of(buttons);
@@ -209,17 +230,26 @@ fn rows(ui: &mut Ui, state: &State) {
         ui.put(Node::Row(Row {
             title: format!("A row with a button ({n})"),
             detail: Some("Trailing nodes sit on the right".into()),
-            icon: icon.map(str::to_owned),
+            icon: icon.map(|i| Icon::Image(i.to_owned())),
             action: None,
+            selected: n == 2,
             trailing,
+            menu: vec![MenuItem {
+                label: "Remove".into(),
+                icon: Some(Icon::Symbol("trash".into())),
+                action: format!("press:Remove {n}"),
+                tone: Tone::Danger,
+            }],
         }));
     }
     ui.put(Node::Row(Row {
         title: "A row you can choose".into(),
         detail: None,
-        icon: Some(DOT.into()),
+        icon: Some(Icon::Symbol("check".into())),
         action: Some("row:chosen".into()),
         trailing: Vec::new(),
+        selected: false,
+        menu: Vec::new(),
     }));
 }
 
@@ -384,9 +414,13 @@ impl widgets::Guest for Showcase {
             nodes.push(Node::Stat(Stat { label: "Pages".into(), value: PAGES.len().to_string(), fraction: Some(0.5) }));
             nodes.push(Node::Button(Button {
                 label: "Open forms".into(),
+                icon: None,
+                icon_only: false,
                 action: "forms".into(),
                 tone: Tone::Primary,
                 disabled: false,
+                shortcut: None,
+                menu: Vec::new(),
             }));
         }
         Ok(Widget { tree: Tree { title: None, nodes }, refresh_seconds: None })

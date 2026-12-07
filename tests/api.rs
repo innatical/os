@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use innos::{
     accounts::Accounts,
     api::{self, Server},
-    apps::Apps,
+    apps::{Apps, Opens},
     auth::{self, Auth},
     desktop::Desktop,
     docker::Docker,
@@ -27,13 +27,16 @@ use innos::{
     native::Native,
     ratelimit::Limiter,
     remote::Remote,
-    store::{AppAccess, Mode, Store},
+    store::{AppAccess, Mode, Screen, Store},
 };
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "a long enough password";
 
 struct Harness {
+    server: Arc<Server>,
+    cluster: Arc<innos::cluster::Cluster>,
+    store: Store,
     apps: Arc<Apps>,
     native: Arc<Native>,
     front: Front,
@@ -58,8 +61,8 @@ if grep -q broken "$7" 2>/dev/null; then echo 'bad compose file' >&2; exit 1; fi
 case "$*" in
   "volume ls "*) printf 'innos-web_data\tdata\n'; exit 0;;
   *"du -sk /data"*) echo '8 /data'; exit 0;;
-  *"tar -czf"*) printf 'snapshot'; exit 0;;
-  *"tar -xzf"*) cat > {restored}; exit 0;;
+  *"tar -czf"*|*"tar -cf"*) printf 'snapshot'; exit 0;;
+  *"tar -xzf"*|*"tar -xf"*) cat > {restored}; exit 0;;
 esac
 case "$*" in *" pull "*) if grep -q missing-image "$7"; then echo 'image not found' >&2; exit 1; fi;; esac
 case "$*" in *"config --format json --no-env-resolution")
@@ -73,6 +76,8 @@ case "$*" in *" config") echo 'services:'; echo '  hb: {{image: homebridge}}  # 
 case "$*" in *"config --format json")
   if grep -q casaos "$7"; then
     echo '{{"x-casaos":{{"port_map":"8581"}},"services":{{"hb":{{"network_mode":"host"}}}}}}'
+  elif [ -n "$DB_PASSWORD" ]; then
+    echo '{{"services":{{"web":{{"image":"y","environment":{{"DB_PASSWORD":"'"$DB_PASSWORD"'"}}}}}}}}'
   elif grep -q hostnet "$7"; then
     echo '{{"services":{{"a":{{"network_mode":"host"}}}}}}'
   else
@@ -96,6 +101,11 @@ fn stub_accounts(dir: &Path) -> Accounts {
     fs::create_dir_all(&bin).unwrap();
     fs::write(etc.join("passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
     fs::write(etc.join("shadow"), "root:*:20000:0:99999:7:::\n").unwrap();
+    fs::write(etc.join("login.defs"), "UID_MIN 1\n").unwrap();
+    let id = |flag: &str| {
+        let out = std::process::Command::new("id").arg(flag).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
     let scripts = [
         (
             "useradd",
@@ -104,14 +114,15 @@ fn stub_accounts(dir: &Path) -> Accounts {
 for a; do name="$a"; done
 comment=""; prev=""
 for a; do [ "$prev" = "--comment" ] && comment="$a"; prev="$a"; done
-uid=$((999 + $(wc -l < {etc}/passwd)))
 mkdir -p {home}/"$name"
-echo "$name:x:$uid:$uid:$comment:{home}/$name:/bin/bash" >> {etc}/passwd
+echo "$name:x:{uid}:{gid}:$comment:{home}/$name:/bin/bash" >> {etc}/passwd
 echo "$name:!:20000:0:99999:7:::" >> {etc}/shadow
 echo "useradd $*" >> {calls}
 "#,
                 etc = etc.display(),
                 home = home.display(),
+                uid = id("-u"),
+                gid = id("-g"),
                 calls = dir.join("account-calls").display()
             ),
         ),
@@ -207,7 +218,7 @@ async fn harness_with(api_url: &str) -> Harness {
 
     let store = Store::open(&dir.join("innos.db")).await.unwrap();
     let front_store = store.clone();
-    let remote = Remote::new(api_url, store.clone(), &dir).unwrap();
+    let remote = Remote::new(api_url, None, store.clone(), &dir).unwrap();
     let docker = Arc::new(Docker { socket });
     let apps = Arc::new(
         Apps::new(
@@ -219,7 +230,33 @@ async fn harness_with(api_url: &str) -> Harness {
         .settle_after(Duration::ZERO, Duration::from_millis(300)),
     );
     let native = Arc::new(Native::new(dir.join("native"), dir.join("native-data")).unwrap());
+    let cluster_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cluster = innos::cluster::Cluster::new(
+        &dir,
+        ([127, 0, 0, 1], cluster_port).into(),
+        Some(format!("127.0.0.1:{cluster_port}")),
+    );
+    cluster.serve_apps(apps.clone());
+    let embeds = Arc::new(innos::embeds::Embeds::new(
+        apps.clone(),
+        cluster.clone(),
+        store.clone(),
+        innos::front::local_tls(&dir).unwrap(),
+        "127.0.0.1:8090".parse().unwrap(),
+    ));
+    let vaults = innos::vault::Vaults::new(store.clone(), &dir, remote.clone());
+    vaults.start().await.unwrap();
     let server = Arc::new(Server {
+        vaults,
+        linux: Default::default(),
+        deployer: Default::default(),
+        sync: Arc::new(innos::sync::Syncer::new(&dir, &dir.join("files"), apps.clone()).unwrap()),
+        cluster,
+        embeds,
         auth: Auth::new(store.clone(), &dir, stub_accounts(&dir))
             .await
             .unwrap(),
@@ -232,7 +269,11 @@ async fn harness_with(api_url: &str) -> Harness {
         updater: innos::update::Updater::new(&dir),
         data_dir: dir.clone(),
     });
-    let desktop = Desktop::new("https://desktop.invalid", store.clone(), &dir).unwrap();
+    let cluster = server.cluster.clone();
+    let handle = server.clone();
+    cluster.replicate(&store, Some(stub_accounts(&dir)));
+    cluster.serve_api(api::router(server.clone()));
+    let desktop = Desktop::new("https://desktop.invalid", None, None, store.clone(), &dir).unwrap();
     let front = Front {
         store: front_store,
         setup: api::setup_router(server.clone()),
@@ -241,6 +282,9 @@ async fn harness_with(api_url: &str) -> Harness {
         tls: front::local_tls(&dir).unwrap(),
     };
     Harness {
+        server: handle,
+        cluster,
+        store,
         apps,
         native,
         front,
@@ -346,6 +390,14 @@ impl Harness {
 
     fn calls(&self) -> String {
         fs::read_to_string(self.dir.join("calls")).unwrap_or_default()
+    }
+}
+
+fn opens(local: bool) -> Opens {
+    Opens {
+        local,
+        embed: false,
+        screen: None,
     }
 }
 
@@ -752,11 +804,11 @@ async fn forgets_a_link_removed_elsewhere_but_not_when_offline() {
         .unwrap();
     fs::write(dir.join("device.key"), "A".repeat(43)).unwrap();
 
-    let offline = Remote::new("http://127.0.0.1:9", store.clone(), &dir).unwrap();
+    let offline = Remote::new("http://127.0.0.1:9", None, store.clone(), &dir).unwrap();
     assert!(offline.check().await.is_err());
     assert!(store.link().await.unwrap().is_some());
 
-    let remote = Remote::new(&url, store.clone(), &dir).unwrap();
+    let remote = Remote::new(&url, None, store.clone(), &dir).unwrap();
     remote.check().await.unwrap();
     assert!(store.link().await.unwrap().is_some());
     innatical.0.lock().unwrap().2 = true;
@@ -764,6 +816,44 @@ async fn forgets_a_link_removed_elsewhere_but_not_when_offline() {
     assert!(store.link().await.unwrap().is_none());
     assert!(!dir.join("device.key").exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn setup_can_unlink_a_leftover_link() {
+    let innatical = Innatical::default();
+    let server = harness_with(&fake_innatical(innatical.clone()).await).await;
+    let code = server.code().unwrap();
+    let store = &server.front.store;
+    store
+        .save_link(
+            "7f1f5d0e-58a4-4d6c-9c67-0d1b7f0f9a11",
+            "u1",
+            "ada@example.com",
+            "adam.innatical.cloud",
+        )
+        .await
+        .unwrap();
+    let (status, reply) = server
+        .plain("192.168.1.20", "/api/setup/cloud", &code)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"], "already_linked");
+    let (status, _) = server
+        .plain("192.168.1.20", "/api/setup/cloud/unlink", "")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(store.link().await.unwrap().is_some());
+
+    let (status, _) = server
+        .plain("192.168.1.20", "/api/setup/cloud/unlink", &code)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(store.link().await.unwrap().is_none());
+    assert_eq!(server.code().unwrap(), code);
+    let (status, view) = server
+        .plain("192.168.1.20", "/api/setup/cloud", &code)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
 }
 
 #[tokio::test]
@@ -830,14 +920,14 @@ async fn cloud_closes_app_ports_and_going_local_opens_them() {
     let job = server.apps.begin("host", "install").unwrap();
     let host = server
         .apps
-        .install(job, "host", "hostnet", false, None)
+        .install(job, "host", "hostnet", opens(false), None)
         .await;
     assert!(host.is_err() && !server.dir.join("apps/host").exists());
 
     let job = server.apps.begin("host", "install").unwrap();
     server
         .apps
-        .install(job, "host", "hostnet", true, None)
+        .install(job, "host", "hostnet", opens(true), None)
         .await
         .unwrap();
     let access = |name: &str, local| AppAccess {
@@ -845,6 +935,8 @@ async fn cloud_closes_app_ports_and_going_local_opens_them() {
         port: None,
         public: false,
         local,
+        embed: false,
+        screen: None,
     };
     let stuck = server.apps.set_access(access("host", false)).await;
     assert!(matches!(stuck, Err(AppError::Api(_, "host_network"))));
@@ -877,6 +969,24 @@ async fn cloud_closes_app_ports_and_going_local_opens_them() {
     assert!(!closed.exists());
     let calls = server.calls();
     assert!(!calls.lines().last().unwrap().contains("innos.closed.yaml"));
+
+    let streamed = AppAccess {
+        screen: Some(Screen::Page),
+        embed: true,
+        ..access("web", false)
+    };
+    store.set_app_access(&streamed).await.unwrap();
+    server.apps.reconcile().await.unwrap();
+    assert!(closed.exists());
+    let opened = AppAccess {
+        public: true,
+        ..access("web", true)
+    };
+    server.apps.set_access(opened).await.unwrap();
+    let saved = store.app_access().await.unwrap();
+    let web = saved.iter().find(|a| a.name == "web").unwrap();
+    assert!(!web.public && !web.local && web.screen == Some(Screen::Page));
+    assert!(closed.exists());
 }
 
 #[tokio::test]
@@ -1183,10 +1293,19 @@ async fn backs_up_restores_and_brings_back_uninstalled_apps() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    let before = fs::read_to_string(server.dir.join("calls")).unwrap_or_default();
     let (status, _) = server
         .call("POST", "/api/apps/web/backups", &token, json!({}))
         .await;
     assert_eq!(status, StatusCode::CREATED);
+    let calls = fs::read_to_string(server.dir.join("calls")).unwrap();
+    let during = &calls[before.len()..];
+    assert!(during.contains(" pause|"), "{during}");
+    assert!(during.contains(" unpause|"), "{during}");
+    assert!(
+        !during.contains(" stop|"),
+        "a backup doesn't stop the app: {during}"
+    );
     let (_, backups) = server.get("/api/backups", &token).await;
     assert_eq!(
         (backups[0]["kind"].as_str(), backups[0]["version"].as_str()),
@@ -1194,9 +1313,16 @@ async fn backs_up_restores_and_brings_back_uninstalled_apps() {
     );
     let manual = backups[0]["id"].as_str().unwrap().to_owned();
     let saved = server.dir.join(format!("backups/web/{manual}"));
-    assert_eq!(
-        fs::read_to_string(saved.join("data.tar.gz")).unwrap(),
-        "snapshot"
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(saved.join("backup.json")).unwrap()).unwrap();
+    let chunk = meta["chunks"]["data"][0].as_str().unwrap().to_owned();
+    assert!(
+        server
+            .dir
+            .join("backups/.chunks")
+            .join(&chunk[..2])
+            .join(&chunk)
+            .exists()
     );
     assert_eq!(
         fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
@@ -1301,8 +1427,8 @@ async fn runs_a_native_app_with_its_own_storage() {
     let folder = server.dir.join("native/counter");
     fs::create_dir_all(&folder).unwrap();
     fs::copy(counter_app(), folder.join("app.wasm")).unwrap();
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/examples/counter/innatical.toml");
-    fs::copy(example, folder.join("innatical.toml")).unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/examples/counter/innapp.toml");
+    fs::copy(example, folder.join("innapp.toml")).unwrap();
     server.native.load_all().await;
 
     let (_, apps) = server.get("/api/native", &token).await;
@@ -1408,7 +1534,7 @@ async fn installs_updates_and_removes_native_apps_from_bundles() {
         .upload(
             &token,
             bundle(&[
-                ("innatical.toml", manifest("0.1.0").as_bytes()),
+                ("innapp.toml", manifest("0.1.0").as_bytes()),
                 ("app.wasm", &wasm),
             ]),
         )
@@ -1428,7 +1554,7 @@ async fn installs_updates_and_removes_native_apps_from_bundles() {
         .upload(
             &token,
             bundle(&[
-                ("innatical.toml", manifest("0.2.0").as_bytes()),
+                ("innapp.toml", manifest("0.2.0").as_bytes()),
                 ("app.wasm", b"not wasm"),
             ]),
         )
@@ -1448,7 +1574,7 @@ async fn installs_updates_and_removes_native_apps_from_bundles() {
         .upload(
             &token,
             bundle(&[
-                ("innatical.toml", manifest("0.2.0").as_bytes()),
+                ("innapp.toml", manifest("0.2.0").as_bytes()),
                 ("app.wasm", &wasm),
             ]),
         )
@@ -1461,13 +1587,10 @@ async fn installs_updates_and_removes_native_apps_from_bundles() {
 
     for (files, why) in [
         (bundle(&[("../evil", b"x")]), "can't be in an app"),
-        (bundle(&[("app.wasm", &wasm)]), "no innatical.toml"),
+        (bundle(&[("app.wasm", &wasm)]), "no innapp.toml"),
         (b"garbage".to_vec(), "valid .inapp"),
         (
-            bundle(&[
-                ("innatical.toml", bad_action.as_bytes()),
-                ("app.wasm", &wasm),
-            ]),
+            bundle(&[("innapp.toml", bad_action.as_bytes()), ("app.wasm", &wasm)]),
             "route starting with /",
         ),
     ] {
@@ -1498,7 +1621,7 @@ async fn developer_tokens_install_apps_until_revoked() {
     let wasm = fs::read(counter_app()).unwrap();
     let app = bundle(&[
         (
-            "innatical.toml",
+            "innapp.toml",
             b"id = \"counter\"\nname = \"Counter\"\nversion = \"0.1.0\"\n",
         ),
         ("app.wasm", &wasm),
@@ -1575,6 +1698,158 @@ async fn keeps_each_persons_home_screen() {
     let (status, _) = server.call("PUT", "/api/home", &token, big).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _) = server.get("/api/home", "nope").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admins_start_a_cluster_and_get_a_join_token() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let (status, reply) = server.get("/api/cluster", &token).await;
+    assert_eq!(
+        (status, reply),
+        (StatusCode::OK, json!({ "cluster": null }))
+    );
+    let (status, reply) = server
+        .call(
+            "POST",
+            "/api/cluster",
+            &token,
+            json!({ "name": "Home lab" }),
+        )
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::FORBIDDEN, &json!("clustering_off"))
+    );
+    let (_, status_reply) = server.get("/api/status", &token).await;
+    assert_eq!(status_reply["edition"], "home");
+    let (_, reply) = server.get("/api/edition", &token).await;
+    assert_eq!(reply, json!({ "edition": "home" }));
+    let (status, reply) = server
+        .call(
+            "PUT",
+            "/api/edition",
+            &token,
+            json!({ "edition": "enterprise" }),
+        )
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::BAD_REQUEST, &json!("edition_unavailable"))
+    );
+    let (status, _) = server
+        .call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, reply) = server.get("/api/edition", &token).await;
+    assert_eq!(reply, json!({ "edition": "pro" }));
+    let (status, _) = server.get("/api/cluster/token", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, reply) = server
+        .call(
+            "POST",
+            "/api/cluster",
+            &token,
+            json!({ "name": "Home lab" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["cluster"]["name"], "Home lab");
+    let servers = reply["cluster"]["servers"].as_array().unwrap();
+    let (_, status_reply) = server.get("/api/status", &token).await;
+    assert_eq!(status_reply["cluster"]["name"], "Home lab");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["me"], true);
+    assert_eq!(servers[0]["leader"], true);
+    assert_eq!(servers[0]["role"], "voter");
+    assert_eq!(servers[0]["health"], "up");
+
+    let (_, first) = server.get("/api/cluster/token", &token).await;
+    assert!(first["token"].as_str().unwrap().starts_with("INNOS1"));
+    let (_, second) = server
+        .call("POST", "/api/cluster/token", &token, json!({}))
+        .await;
+    assert_ne!(first["token"], second["token"]);
+
+    let (status, _) = server
+        .call("PUT", "/api/cluster", &token, json!({ "name": "Rack" }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, reply) = server.get("/api/cluster", &token).await;
+    assert_eq!(reply["cluster"]["name"], "Rack");
+
+    let (status, reply) = server
+        .call("POST", "/api/cluster", &token, json!({ "name": "Again" }))
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::CONFLICT, &json!("already_in_cluster"))
+    );
+    let id = servers[0]["id"].as_str().unwrap();
+    let (status, reply) = server
+        .call(
+            "DELETE",
+            &format!("/api/cluster/servers/{id}"),
+            &token,
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::BAD_REQUEST, &json!("cannot_remove_self"))
+    );
+    let (status, reply) = server
+        .call("PUT", "/api/edition", &token, json!({ "edition": "home" }))
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::CONFLICT, &json!("in_cluster"))
+    );
+    let (status, _) = server.get("/api/cluster", "nope").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn keeps_each_persons_open_windows() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let (status, saved) = server.get("/api/windows", &ada).await;
+    assert_eq!((status, saved), (StatusCode::OK, json!({})));
+
+    let session =
+        json!({ "windows": [{ "key": "files", "route": "/at/%2Fhome", "layout": "left" }] });
+    let (status, _) = server
+        .call("PUT", "/api/windows", &ada, session.clone())
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, saved) = server.get("/api/windows", &ada).await;
+    assert_eq!(saved, session);
+
+    let bob =
+        json!({ "username": "bob", "password": PASSWORD, "role": "standard", "confirm": PASSWORD });
+    let (status, _) = server.call("POST", "/api/people", &ada, bob).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, reply) = server
+        .call(
+            "POST",
+            "/api/login",
+            "",
+            json!({ "username": "bob", "password": PASSWORD }),
+        )
+        .await;
+    let (_, saved) = server
+        .get("/api/windows", reply["token"].as_str().unwrap())
+        .await;
+    assert_eq!(saved, json!({}));
+
+    let (status, _) = server.call("PUT", "/api/windows", &ada, json!([1])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let big = json!({ "junk": "x".repeat(70 * 1024) });
+    let (status, _) = server.call("PUT", "/api/windows", &ada, big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) = server.get("/api/windows", "nope").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
@@ -1987,7 +2262,172 @@ async fn local_setup_makes_a_linux_account_and_signs_in_with_it() {
         (status, &reply["error"]),
         (StatusCode::CONFLICT, &json!("account_chosen"))
     );
-    assert_eq!(view["accounts"][0]["name"], "ada");
+    assert_eq!(
+        view["accounts"],
+        json!([]),
+        "only a Cloud owner picks from the list"
+    );
+}
+
+#[tokio::test]
+async fn local_people_sign_in_on_their_own_and_standard_ones_keep_to_their_home() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let mut bob = json!({ "username": "Bob", "password": PASSWORD, "role": "standard" });
+    let (status, reply) = server.call("POST", "/api/people", &ada, bob.clone()).await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::UNAUTHORIZED, &json!("invalid_credentials"))
+    );
+    bob["confirm"] = json!("not my password");
+    let (_, reply) = server.call("POST", "/api/people", &ada, bob.clone()).await;
+    assert_eq!(reply["error"], "invalid_credentials");
+    bob["confirm"] = json!(PASSWORD);
+    let (status, reply) = server.call("POST", "/api/people", &ada, bob.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (_, reply) = server.call("POST", "/api/people", &ada, bob).await;
+    assert_eq!(reply["error"], "account_exists");
+    let odd =
+        json!({ "username": "cy", "password": PASSWORD, "role": "owner", "confirm": PASSWORD });
+    let (_, reply) = server.call("POST", "/api/people", &ada, odd).await;
+    assert_eq!(reply["error"], "invalid_role");
+    let shadow = fs::read_to_string(server.dir.join("etc/shadow")).unwrap();
+    assert!(shadow.lines().any(|l| l.starts_with("bob:$6$")));
+
+    let (_, list) = server.get("/api/people", &ada).await;
+    assert_eq!(list["cloud"], false);
+    let names: Vec<_> = list["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].clone(), p["role"].clone(), p["me"].clone()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (json!("ada"), json!("admin"), json!(true)),
+            (json!("bob"), json!("standard"), json!(false)),
+        ]
+    );
+    let bob_id = list["people"][1]["id"].as_str().unwrap().to_owned();
+    let ada_id = list["people"][0]["id"].as_str().unwrap().to_owned();
+
+    let login = json!({ "username": "bob", "password": PASSWORD });
+    let (_, reply) = server.call("POST", "/api/login", "", login).await;
+    let bob = reply["token"].as_str().unwrap().to_owned();
+    let (_, status) = server.get("/api/status", &bob).await;
+    assert_eq!(status["user"]["role"], "standard");
+    for path in [
+        "/api/people",
+        "/api/containers",
+        "/api/backups",
+        "/api/found",
+    ] {
+        let (status, _) = server.get(path, &bob).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _) = server.get("/api/apps", &bob).await;
+    assert_eq!(status, StatusCode::OK);
+    let promote = json!({ "role": "admin" });
+    let (status, _) = server
+        .call(
+            "PUT",
+            &format!("/api/people/{bob_id}"),
+            &bob,
+            promote.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (_, places) = server.get("/api/files/places", &bob).await;
+    assert_eq!(places, json!({ "home": "", "disks": [] }));
+    let (status, _) = server
+        .call("POST", "/api/files/folder", &bob, json!({ "path": "docs" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let home = server.dir.join("homes/bob");
+    assert!(home.join("docs").is_dir());
+    let (_, listed) = server.get("/api/files?path=", &bob).await;
+    let names: Vec<_> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("docs")]);
+    std::os::unix::fs::symlink(server.dir.join("etc"), home.join("out")).unwrap();
+    let (status, reply) = server.get("/api/files?path=out", &bob).await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::NOT_FOUND, &json!("file_not_found"))
+    );
+    let (status, _, _) = server
+        .raw(
+            "GET",
+            "/api/files/content?path=out/shadow",
+            &[("authorization", &format!("Bearer {bob}"))],
+            b"",
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = server
+        .call(
+            "POST",
+            "/api/files/trash",
+            &bob,
+            json!({ "paths": ["docs"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, trashed) = server.get("/api/files/trash", &bob).await;
+    assert_eq!(trashed[0]["name"], "docs");
+    let (_, theirs) = server.get("/api/files/trash", &ada).await;
+    assert_eq!(theirs, json!([]), "each person has their own trash");
+
+    let (status, reply) = server
+        .call(
+            "PUT",
+            &format!("/api/people/{ada_id}"),
+            &ada,
+            json!({ "role": "standard" }),
+        )
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::CONFLICT, &json!("yourself"))
+    );
+    let (status, _) = server
+        .call("PUT", &format!("/api/people/{bob_id}"), &ada, promote)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "making an admin needs the password"
+    );
+    let promote = json!({ "role": "admin", "confirm": PASSWORD });
+    let (status, _) = server
+        .call("PUT", &format!("/api/people/{bob_id}"), &ada, promote)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = server.get("/api/people", &bob).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = server
+        .call(
+            "DELETE",
+            &format!("/api/people/{bob_id}"),
+            &ada,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = server.get("/api/home", &bob).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let passwd = fs::read_to_string(server.dir.join("etc/passwd")).unwrap();
+    assert!(
+        passwd.lines().any(|l| l.starts_with("bob:")),
+        "keeps the account and its files"
+    );
 }
 
 #[tokio::test]
@@ -2177,4 +2617,1305 @@ async fn finds_containers_it_did_not_start_and_brings_them_in() {
         .call("POST", "/api/found/hb/import", "", json!({ "name": "x" }))
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn embedded_apps_open_over_https_at_home() {
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = app.local_addr().unwrap().port();
+    let page =
+        Router::new().fallback(async || ([(header::X_FRAME_OPTIONS, "DENY")], "hello from hb"));
+    tokio::spawn(async move { axum::serve(app, page).await });
+
+    let server = harness().await;
+    let token = server.set_up().await;
+    let auth = format!("Bearer {token}");
+    let ask = async || {
+        let headers = [("authorization", auth.as_str()), ("host", "localhost:8090")];
+        server
+            .raw("POST", "/api/apps/hb/embed", &headers, b"")
+            .await
+    };
+    fs::create_dir_all(server.dir.join("apps/hb")).unwrap();
+    fs::write(server.dir.join("apps/hb/compose.yaml"), "services: {}").unwrap();
+    let mut access = AppAccess {
+        name: "hb".into(),
+        port: Some(app_port),
+        public: false,
+        local: false,
+        embed: false,
+        screen: None,
+    };
+    server.store.set_app_access(&access).await.unwrap();
+    assert_eq!(ask().await.0, StatusCode::NOT_FOUND);
+
+    access.embed = true;
+    server.store.set_app_access(&access).await.unwrap();
+    let (status, _, body) = ask().await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let url: Value = serde_json::from_slice(&body).unwrap();
+    let url = url["url"].as_str().unwrap().to_owned();
+    let port: u16 = url
+        .strip_prefix("https://localhost:")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(server.store.secure_port("hb").await.unwrap(), Some(port));
+    let (_, _, again) = ask().await;
+    assert_eq!(again, body);
+
+    let cert = front::local_certificate(&server.dir).unwrap().0;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.into()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into().unwrap(), socket)
+        .await
+        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let request = Request::builder()
+        .uri("/")
+        .header(header::HOST, format!("localhost:{port}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(header::X_FRAME_OPTIONS));
+    assert_eq!(
+        response.headers()[header::CONTENT_SECURITY_POLICY],
+        "frame-ancestors https://localhost:8090"
+    );
+    let text = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(text, "hello from hb");
+
+    access.screen = Some(Screen::Page);
+    server.store.set_app_access(&access).await.unwrap();
+    let mut send = async |path: &str, cookie: Option<&str>| {
+        let mut request = Request::builder()
+            .uri(path)
+            .header(header::HOST, format!("localhost:{port}"));
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        sender
+            .send_request(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    assert_eq!(send("/", None).await.status(), StatusCode::FORBIDDEN);
+    let (_, _, body) = ask().await;
+    let url: Value = serde_json::from_slice(&body).unwrap();
+    let url = url["url"].as_str().unwrap().to_owned();
+    let enter = url
+        .strip_prefix(&format!("https://localhost:{port}"))
+        .unwrap()
+        .to_owned();
+    assert!(enter.starts_with("/_innatical/enter?ticket="));
+    let entered = send(&enter, None).await;
+    assert_eq!(entered.status(), StatusCode::SEE_OTHER);
+    let cookie = entered.headers()[header::SET_COOKIE].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    assert!(cookie.starts_with("__Host-innos_screen_hb="));
+    assert_eq!(send(&enter, None).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send("/", Some(&cookie)).await.status(), StatusCode::OK);
+    let forged = "__Host-innos_screen_hb=made-up";
+    assert_eq!(
+        send("/", Some(forged)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    access.screen = Some(Screen::Windows);
+    access.embed = false;
+    server.store.set_app_access(&access).await.unwrap();
+    assert_eq!(
+        send("/", Some(&cookie)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let (_, _, body) = ask().await;
+    let url: Value = serde_json::from_slice(&body).unwrap();
+    let url = url["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("wss://localhost:{port}/_innatical/socket?ticket=")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_and_moves_files_between_servers() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    let (status, _) = a
+        .call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = a
+        .call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if b.store.has_users().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let photos = b.dir.join("files/Photos");
+    fs::create_dir_all(photos.join("Trip")).unwrap();
+    fs::write(photos.join("a.txt"), "hello").unwrap();
+    fs::write(photos.join("Trip/b.txt"), "world").unwrap();
+    let b_id = b.cluster.me().await.unwrap().to_string();
+
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/files/import",
+            &token,
+            json!({ "server": b_id, "paths": ["Photos"], "to": "" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let copied = a.dir.join("files/Photos");
+    assert_eq!(fs::read_to_string(copied.join("a.txt")).unwrap(), "hello");
+    assert_eq!(
+        fs::read_to_string(copied.join("Trip/b.txt")).unwrap(),
+        "world"
+    );
+    assert!(photos.join("a.txt").exists(), "a copy leaves the original");
+
+    fs::create_dir_all(a.dir.join("files/Moved")).unwrap();
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/files/import",
+            &token,
+            json!({ "server": b_id, "paths": ["Photos/a.txt"], "to": "Moved", "remove": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert_eq!(
+        fs::read_to_string(a.dir.join("files/Moved/a.txt")).unwrap(),
+        "hello"
+    );
+    assert!(
+        !photos.join("a.txt").exists(),
+        "a move takes the original away"
+    );
+
+    let (_, reply) = a
+        .call(
+            "POST",
+            "/api/files/import",
+            &token,
+            json!({ "server": b_id, "paths": ["Photos/missing.txt"], "to": "" }),
+        )
+        .await;
+    assert_eq!(reply["error"], "file_not_found");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_an_app_and_its_data_to_another_server() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if b.store.has_users().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let b_id = b.cluster.me().await.unwrap().to_string();
+
+    let template = "services:\n  web:\n    image: memos:{{version}}\n    ports: [\"{{port}}:5230\"]\n    volumes: [data:/data]\nvolumes:\n  data:\n";
+    let body = json!({ "name": "web", "compose": template, "version": "1.0", "digest": DIGEST });
+    let (status, reply) = a
+        .call("POST", &format!("/api/servers/{b_id}/apps"), &token, body)
+        .await;
+    assert!(status.is_success(), "{status} {reply}");
+    assert!(b.dir.join("apps/web/compose.yaml").exists());
+
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/apps/web/move-here",
+            &token,
+            json!({ "from": b_id }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(
+        fs::read_to_string(a.dir.join("apps/web/compose.yaml"))
+            .unwrap()
+            .contains("memos:1.0")
+    );
+    assert_eq!(
+        fs::read_to_string(a.dir.join("restored")).unwrap(),
+        "snapshot",
+        "the app's data came along"
+    );
+    assert!(
+        !b.dir.join("apps/web/compose.yaml").exists(),
+        "the original is gone"
+    );
+    let (_, apps) = a.get("/api/apps", &token).await;
+    assert_eq!(apps[0]["name"], "web");
+
+    let (_, reply) = a
+        .call(
+            "POST",
+            "/api/apps/web/move-here",
+            &token,
+            json!({ "from": b_id }),
+        )
+        .await;
+    assert_eq!(reply["error"], "app_exists");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_copies_of_backups_on_other_servers() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if b.store.has_users().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, copies) = a.get("/api/backups/copies", &token).await;
+    assert_eq!(copies, json!({ "copies": 2 }));
+
+    let template = "services:\n  web:\n    image: memos:{{version}}\n    volumes: [data:/data]\nvolumes:\n  data:\n";
+    let body = json!({ "name": "web", "compose": template, "version": "1.0", "digest": DIGEST });
+    a.call("POST", "/api/apps", &token, body).await;
+    let (status, _) = a
+        .call("POST", "/api/apps/web/backups", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, backups) = a.get("/api/backups", &token).await;
+    let id = backups[0]["id"].as_str().unwrap().to_owned();
+
+    innos::copies::pass(&a.server).await.unwrap();
+    let copy = b.dir.join(format!("backups/web/{id}"));
+    assert!(copy.join("backup.json").exists(), "the backup reached b");
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(copy.join("backup.json")).unwrap()).unwrap();
+    let chunk = meta["chunks"]["data"][0].as_str().unwrap().to_owned();
+    assert!(
+        b.dir
+            .join("backups/.chunks")
+            .join(&chunk[..2])
+            .join(&chunk)
+            .exists()
+    );
+
+    let (status, _) = a
+        .call("PUT", "/api/backups/copies", &token, json!({ "copies": 1 }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for _ in 0..100 {
+        if b.server.apps.backup_copies().await.unwrap() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    innos::copies::pass(&b.server).await.unwrap();
+    assert!(
+        !copy.exists(),
+        "b lets go of its copy once only one is wanted"
+    );
+    assert!(
+        a.dir.join(format!("backups/web/{id}/backup.json")).exists(),
+        "the server running the app keeps it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replicates_folders_across_the_cluster() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    let (status, _) = a.get("/api/folders", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    let b_id = b.cluster.me().await.unwrap().to_string();
+    add_linux_user(&a.dir, "ada", "!");
+    fs::create_dir_all(a.dir.join("files/home/ada/Photos/Trip")).unwrap();
+    fs::create_dir_all(a.dir.join("files/home/ada/.ssh")).unwrap();
+    fs::create_dir_all(a.dir.join("files/etc")).unwrap();
+
+    for (path, error) in [
+        ("../etc", "invalid_path"),
+        ("home/ada/Missing", "file_not_found"),
+        ("etc", "not_keepable"),
+        ("home/ada", "not_keepable"),
+        ("home/ada/.ssh", "not_keepable"),
+    ] {
+        let (_, reply) = a
+            .call(
+                "POST",
+                "/api/folders",
+                &token,
+                json!({ "path": path, "servers": [b_id] }),
+            )
+            .await;
+        assert_eq!(reply["error"], error, "{path}");
+    }
+    let (_, reply) = a
+        .call(
+            "POST",
+            "/api/folders",
+            &token,
+            json!({ "path": "home/ada/Photos", "servers": [] }),
+        )
+        .await;
+    assert_eq!(reply["error"], "choose_another_server");
+
+    let (status, made) = a
+        .call(
+            "POST",
+            "/api/folders",
+            &token,
+            json!({ "path": "/home/ada/Photos/", "servers": [b_id] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let id = made["id"].as_str().unwrap().to_owned();
+    let (_, reply) = a
+        .call(
+            "POST",
+            "/api/folders",
+            &token,
+            json!({ "path": "home/ada/Photos/Trip", "servers": [b_id] }),
+        )
+        .await;
+    assert_eq!(reply["error"], "already_replicated");
+
+    for _ in 0..100 {
+        if b.cluster
+            .folder_view()
+            .await
+            .is_some_and(|v| v.folders.contains_key(&id))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let view = b.cluster.folder_view().await.unwrap();
+    let folder = &view.folders[&id];
+    assert_eq!(folder.path, "home/ada/Photos");
+    assert_eq!(folder.label, "Photos");
+    assert_eq!(folder.servers.len(), 2);
+
+    let (_, listed) = a.get("/api/folders", &token).await;
+    assert_eq!(listed[0]["path"], "home/ada/Photos");
+    assert_eq!(listed[0]["servers"].as_array().unwrap().len(), 2);
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            &format!("/api/folders/{id}"),
+            &token,
+            json!({ "servers": [] }),
+        )
+        .await;
+    assert_eq!(
+        (status, &reply["error"]),
+        (StatusCode::BAD_REQUEST, &json!("choose_another_server"))
+    );
+    let (status, _) = a
+        .call("DELETE", &format!("/api/folders/{id}"), &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = a.get("/api/folders", &token).await;
+    assert_eq!(listed, json!([]));
+    assert!(
+        a.dir.join("files/home/ada/Photos/Trip").exists(),
+        "stopping keeps the files"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_apps_open_from_any_server_in_the_cluster() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = app.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = app.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut head = vec![0; 4096];
+                let count = socket.read(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..count]).to_lowercase();
+                if head.contains("upgrade: websocket") {
+                    socket
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut message = [0; 4];
+                    socket.read_exact(&mut message).await.unwrap();
+                    socket.write_all(&message).await.unwrap();
+                } else {
+                    let host = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("x-forwarded-host: "))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let body = format!("hello from b via {host}");
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    fs::create_dir_all(b.dir.join("apps/hb")).unwrap();
+    fs::write(b.dir.join("apps/hb/compose.yaml"), "services: {}").unwrap();
+    b.store
+        .set_app_access(&AppAccess {
+            name: "hb".into(),
+            port: Some(app_port),
+            public: false,
+            local: false,
+            embed: true,
+            screen: None,
+        })
+        .await
+        .unwrap();
+
+    let auth = format!("Bearer {token}");
+    let headers = [("authorization", auth.as_str()), ("host", "localhost:8090")];
+    let mut reply = (
+        StatusCode::NOT_FOUND,
+        Default::default(),
+        Default::default(),
+    );
+    for _ in 0..50 {
+        reply = a.raw("POST", "/api/apps/hb/embed", &headers, b"").await;
+        if reply.0 == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (status, _, body) = reply;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let url: Value = serde_json::from_slice(&body).unwrap();
+    let port: u16 = url["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://localhost:")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let cert = front::local_certificate(&a.dir).unwrap().0;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.into()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let open = async || {
+        let socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio_rustls::TlsConnector::from(config.clone())
+            .connect("localhost".try_into().unwrap(), socket)
+            .await
+            .unwrap()
+    };
+
+    let mut page = open().await;
+    let request = format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    page.write_all(request.as_bytes()).await.unwrap();
+    let mut text = String::new();
+    page.read_to_string(&mut text).await.ok();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.to_lowercase()
+            .contains("content-security-policy: frame-ancestors https://localhost:8090"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!("hello from b via localhost:{port}")),
+        "{text}"
+    );
+
+    let mut socket = open().await;
+    let request = format!(
+        "GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    socket.write_all(b"ping").await.unwrap();
+    let mut echoed = [0; 4];
+    socket.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn databases_get_a_password_and_hand_their_address_to_services() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let source = "[databases.main]\nengine = \"postgres\"\n\n[services.web]\ncompose = \"services: {x: {image: y}}\"\ndatabases = [\"main\"]\n";
+    let (status, reply) = a
+        .call("PUT", "/api/deploy", &token, json!({ "source": source }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    innos::deploy::run::round(&a.server).await.unwrap();
+
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    let main = reply["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "main")
+        .unwrap()
+        .clone();
+    assert_eq!(main["kind"], "database", "{reply}");
+    assert_eq!(main["from"], "postgres 18");
+    assert_eq!(main["database"]["address"], "main.innos");
+    assert_eq!(main["database"]["used_by"], json!(["web"]));
+    assert!(
+        !reply.to_string().contains("postgres://"),
+        "passwords stay out of the view"
+    );
+
+    let (status, found) = a.get("/api/deploy/databases/main/connection", &token).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let url = found["url"].as_str().unwrap().to_owned();
+    assert!(
+        url.starts_with("postgres://app:") && url.ends_with("@main.innos:5432/app"),
+        "{url}"
+    );
+    let password = &url["postgres://app:".len()..url.find('@').unwrap()];
+    assert_eq!(password.len(), 32);
+
+    let compose = fs::read_to_string(a.dir.join("apps/web/compose.yaml")).unwrap();
+    assert!(
+        compose.contains(&url),
+        "services get DATABASE_URL: {compose}"
+    );
+    assert!(compose.contains("\"PGHOST\":\"main.innos\""), "{compose}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploys_apps_across_the_cluster_from_a_file() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    let a_id = a.cluster.me().await.unwrap().to_string();
+    let b_id = b.cluster.me().await.unwrap().to_string();
+    for _ in 0..50 {
+        let (_, servers) = a.get("/api/servers", &token).await;
+        if servers
+            .as_array()
+            .is_some_and(|s| s.len() == 2 && s.iter().all(|s| s["health"] == "up"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let (_, made) = a
+        .call(
+            "POST",
+            "/api/dev/tokens",
+            &token,
+            json!({ "name": "laptop" }),
+        )
+        .await;
+    let developer = made["secret"].as_str().unwrap().to_owned();
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/dev/deploy/plan",
+            &developer,
+            json!({ "source": "" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the CLI plans with a developer token: {reply}"
+    );
+    let (status, _) = a
+        .call(
+            "POST",
+            "/api/deploy/plan",
+            &developer,
+            json!({ "source": "" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "developer tokens only reach the developer routes"
+    );
+
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/deploy/plan",
+            &token,
+            json!({ "source": "[apps.Web]\ncompose = \"x\"" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply["problems"][0]["app"], "Web");
+
+    let on =
+        |server: &str| format!("[apps.web]\ncompose = \"services: {{}}\"\non = \"{server}\"\n");
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/deploy/plan",
+            &token,
+            json!({ "source": on(&b_id) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["plan"]["steps"][0]["kind"], "install");
+    assert_eq!(
+        reply["plan"]["steps"][0]["on"],
+        json!(b_id.parse::<u64>().unwrap())
+    );
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy",
+            &token,
+            json!({ "source": on(&b_id), "name": "cluster.toml" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["file"], on(&b_id));
+    assert_eq!(reply["source"]["kind"], "upload");
+    assert_eq!(reply["source"]["name"], "cluster.toml");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["items"][0]["name"], "web");
+    assert_eq!(reply["items"][0]["servers"][0]["id"], b_id);
+    let on_b = format!("/api/servers/{b_id}/apps");
+    let (_, apps) = a.get(&on_b, &token).await;
+    assert!(apps[0]["revision"].is_string(), "{apps}");
+
+    let services =
+        format!("[services.web]\ncompose = \"services: {{x: {{image: y}}}}\"\non = \"{b_id}\"\n");
+    a.call("PUT", "/api/deploy", &token, json!({ "source": services }))
+        .await;
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["plan"]["steps"][0]["kind"], "update", "{reply}");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let (_, apps) = a.get(&on_b, &token).await;
+    let (_, why) = a.get("/api/deploy", &token).await;
+    assert_eq!(
+        apps[0]["service"], true,
+        "services stay off the desktop: {why}"
+    );
+    let compose = fs::read_to_string(b.dir.join("apps/web/compose.yaml")).unwrap();
+    assert!(
+        compose.contains("image: y"),
+        "a new compose file is applied: {compose}"
+    );
+
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["history"][0]["title"], "Uploaded deploy.toml");
+    assert_eq!(reply["history"][0]["status"], "done", "{reply}");
+    assert_eq!(reply["history"][1]["status"], "replaced");
+    let services_release = reply["history"][0]["id"].clone();
+
+    let secret = format!(
+        "[services.web]\ncompose = \"services: {{x: {{image: y}}}}\"\non = \"{b_id}\"\nsecrets = [\"DB_PASSWORD\"]\n"
+    );
+    a.call("PUT", "/api/deploy", &token, json!({ "source": secret }))
+        .await;
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["plan"]["steps"], json!([]), "{reply}");
+    assert!(
+        reply["plan"]["notes"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("DB_PASSWORD")
+    );
+    let vault = &reply["vaults"]["services"][0];
+    assert_eq!(vault["app"], "web");
+    assert_eq!(
+        vault["needs"],
+        json!([{ "name": "DB_PASSWORD", "from": null }])
+    );
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["history"][0]["status"], "failed", "{reply}");
+
+    let (status, _) = a
+        .call(
+            "POST",
+            "/api/secrets/server",
+            &token,
+            json!({ "name": "DB_PASSWORD", "value": "shared-pw" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(
+        reply["vaults"]["services"][0]["needs"][0]["from"], "server",
+        "falls back to the shared server vault: {reply}"
+    );
+    assert_eq!(reply["vaults"]["shared"][0]["name"], "DB_PASSWORD");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let compose = fs::read_to_string(b.dir.join("apps/web/compose.yaml")).unwrap();
+    assert!(compose.contains("shared-pw"), "{compose}");
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy/services/web/secrets/DB_PASSWORD",
+            &token,
+            json!({ "value": "hunter2" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let vault = &reply["vaults"]["services"][0];
+    assert_eq!(vault["needs"][0]["from"], "service", "its own vault wins");
+    assert_eq!(vault["own"][0]["name"], "DB_PASSWORD");
+    assert!(
+        !reply.to_string().contains("hunter2"),
+        "secret values never leave the cluster"
+    );
+    assert_eq!(reply["plan"]["steps"][0]["kind"], "update", "{reply}");
+    assert!(
+        reply["plan"]["steps"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("new secrets")
+    );
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let compose = fs::read_to_string(b.dir.join("apps/web/compose.yaml")).unwrap();
+    assert!(compose.contains("hunter2"), "{compose}");
+    let (status, _) = a
+        .call(
+            "PUT",
+            "/api/deploy/services/web/secrets/lower",
+            &token,
+            json!({ "value": "x" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/deploy/rollback",
+            &token,
+            json!({ "id": services_release }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["file"], services, "{}", reply["history"]);
+    assert_eq!(reply["history"][0]["rollback_of"], services_release);
+    assert_eq!(reply["held"], false, "uploads don't hold new deploys");
+    let (status, _) = a
+        .call("POST", "/api/deploy/approve", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "nothing is waiting");
+    let (status, _) = a
+        .call(
+            "POST",
+            "/api/deploy/move-now",
+            &token,
+            json!({ "app": "nope" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/deploy/move-now",
+            &token,
+            json!({ "app": "web" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["items"][0]["moving_now"], true, "{reply}");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(
+        reply["items"][0]["moving_now"], false,
+        "nothing is lost, so it stops hurrying"
+    );
+    a.call(
+        "PUT",
+        "/api/deploy/services/gone/secrets/OLD",
+        &token,
+        json!({ "value": "x" }),
+    )
+    .await;
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    let gone = reply["vaults"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["app"] == "gone")
+        .cloned()
+        .unwrap();
+    assert_eq!(gone["removed"], true);
+    let (_, reply) = a
+        .call(
+            "DELETE",
+            "/api/deploy/services/gone/vault",
+            &token,
+            json!({}),
+        )
+        .await;
+    assert!(
+        !reply["vaults"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["app"] == "gone")
+    );
+    let (status, logs) = a
+        .get(&format!("/api/servers/{b_id}/apps/web/logs"), &token)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{logs}");
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy",
+            &token,
+            json!({ "source": "[services.api]\ncompose = \"deploy/api.yaml\"" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("git")
+    );
+    a.call("PUT", "/api/deploy", &token, json!({ "source": on(&b_id) }))
+        .await;
+    innos::deploy::run::round(&a.server).await.unwrap();
+    assert!(
+        b.dir.join("apps/web/compose.yaml").exists(),
+        "installed where the file says"
+    );
+    assert!(!a.dir.join("apps/web").exists());
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["plan"]["steps"], json!([]), "{reply}");
+
+    a.call("PUT", "/api/deploy", &token, json!({ "source": on(&a_id) }))
+        .await;
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["plan"]["steps"][0]["kind"], "move", "{reply}");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    assert!(
+        a.dir.join("apps/web/compose.yaml").exists(),
+        "moved with its data"
+    );
+    assert!(!b.dir.join("apps/web/compose.yaml").exists());
+
+    a.call("PUT", "/api/deploy", &token, json!({ "source": "" }))
+        .await;
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["plan"]["steps"][0]["kind"], "remove", "{reply}");
+    innos::deploy::run::round(&a.server).await.unwrap();
+    assert!(!a.dir.join("apps/web/compose.yaml").exists());
+    let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["plan"]["steps"], json!([]));
+    assert!(a.cluster.deploy_state().await.unwrap().retired.is_empty());
+}
+
+#[tokio::test]
+async fn keeps_secrets_encrypted_per_person_and_for_the_server() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let (status, made) = server
+        .call(
+            "POST",
+            "/api/secrets/mine",
+            &ada,
+            json!({ "name": "GitHub", "value": "ghp_supersecret", "note": "work" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = made["id"].as_str().unwrap().to_owned();
+    let (_, listed) = server.get("/api/secrets/mine", &ada).await;
+    assert_eq!(listed[0]["name"], "GitHub");
+    assert!(listed[0].get("value").is_none());
+    let (_, read) = server.get(&format!("/api/secrets/mine/{id}"), &ada).await;
+    assert_eq!(read["value"], "ghp_supersecret");
+
+    let (status, _) = server
+        .call(
+            "POST",
+            "/api/secrets/mine",
+            &ada,
+            json!({ "name": "GitHub", "value": "x" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = server
+        .call(
+            "PUT",
+            &format!("/api/secrets/mine/{id}"),
+            &ada,
+            json!({ "name": "GitHub", "value": "ghp_rotated" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = server
+        .call(
+            "POST",
+            "/api/secrets/server",
+            &ada,
+            json!({ "name": "STRIPE_KEY", "value": "sk_live_1" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        server
+            .server
+            .vaults
+            .server_secret("STRIPE_KEY")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("sk_live_1")
+    );
+
+    let bob =
+        json!({ "username": "bob", "password": PASSWORD, "role": "standard", "confirm": PASSWORD });
+    server.call("POST", "/api/people", &ada, bob).await;
+    let (_, reply) = server
+        .call(
+            "POST",
+            "/api/login",
+            "",
+            json!({ "username": "bob", "password": PASSWORD }),
+        )
+        .await;
+    let bob = reply["token"].as_str().unwrap();
+    let (_, listed) = server.get("/api/secrets/mine", bob).await;
+    assert_eq!(listed, json!([]));
+    let (status, _) = server.get(&format!("/api/secrets/mine/{id}"), bob).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = server.get("/api/secrets/server", bob).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, status) = server.get("/api/secrets", bob).await;
+    assert_eq!(status["vaults"].as_array().unwrap().len(), 1);
+
+    let (_, status) = server.get("/api/secrets", &ada).await;
+    assert_eq!(status["protection"], "none");
+    assert_eq!(status["vaults"][0]["unlocked"], true);
+    assert_eq!(status["vaults"][1]["secrets"], 1);
+
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sealed FROM secrets")
+        .fetch_all(&server.store.pool())
+        .await
+        .unwrap();
+    for sealed in rows {
+        let text = String::from_utf8_lossy(&sealed);
+        assert!(!text.contains("ghp_") && !text.contains("GitHub") && !text.contains("sk_live"));
+    }
+
+    let again = innos::vault::Vaults::new(server.store.clone(), &server.dir, server.remote.clone());
+    again.start().await.unwrap();
+    assert_eq!(
+        again.server_secret("STRIPE_KEY").await.unwrap().as_deref(),
+        Some("sk_live_1")
+    );
+
+    let (status, _) = server
+        .call(
+            "DELETE",
+            &format!("/api/secrets/mine/{id}"),
+            &ada,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn demoting_an_admin_changes_the_server_vault_key() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let bob =
+        json!({ "username": "bob", "password": PASSWORD, "role": "admin", "confirm": PASSWORD });
+    let (status, made) = server.call("POST", "/api/people", &ada, bob).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, list) = server.get("/api/people", &ada).await;
+    let bob_id = list["people"][1]["id"].as_str().unwrap().to_owned();
+    let secret = json!({ "name": "DB_PASSWORD", "value": "hunter2" });
+    let (status, _) = server
+        .call("POST", "/api/secrets/server", &ada, secret)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let app_item = json!({
+        "name": "Chrome Safe Storage", "value": "aGVsbG8=",
+        "attributes": { "application": "chrome" },
+    });
+    let (status, _) = server
+        .call("POST", "/api/secrets/server", &ada, app_item.clone())
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = server
+        .call("POST", "/api/secrets/server", &ada, app_item)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "items with attributes may share a label"
+    );
+
+    let vault_id = || async {
+        sqlx::query_scalar::<_, String>("SELECT id FROM vaults WHERE kind = 'server'")
+            .fetch_one(&server.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = vault_id().await;
+    server.server.vaults.check_admins().await.unwrap();
+    assert_eq!(vault_id().await, before, "adding nobody changes nothing");
+
+    let demote = json!({ "role": "standard" });
+    let (status, _) = server
+        .call("PUT", &format!("/api/people/{bob_id}"), &ada, demote)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    server.server.vaults.check_admins().await.unwrap();
+    let after = vault_id().await;
+    assert_ne!(after, before);
+    let old_keys: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_keys WHERE vault_id = $1")
+        .bind(&before)
+        .fetch_one(&server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(old_keys, 0);
+    let vaults: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults WHERE kind = 'server'")
+        .fetch_one(&server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(vaults, 1);
+    assert_eq!(
+        server
+            .server
+            .vaults
+            .server_secret("DB_PASSWORD")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("hunter2")
+    );
+    let (_, listed) = server.get("/api/secrets/server", &ada).await;
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    assert_eq!(listed[0]["attributes"]["application"], "chrome");
+
+    let again = innos::vault::Vaults::new(server.store.clone(), &server.dir, server.remote.clone());
+    again.start().await.unwrap();
+    assert_eq!(
+        again.server_secret("DB_PASSWORD").await.unwrap().as_deref(),
+        Some("hunter2")
+    );
+    server.server.vaults.check_admins().await.unwrap();
+    assert_eq!(vault_id().await, after);
+}
+
+#[tokio::test]
+async fn the_local_socket_knows_who_is_asking() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let item = json!({ "name": "GitHub", "value": "ghp_local" });
+    let (status, _) = server.call("POST", "/api/secrets/mine", &ada, item).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let socket = server.dir.join("run/control.sock");
+    innos::vault::socket::listen(server.server.clone(), &socket, None).unwrap();
+    let cli = |args: &[&str]| {
+        let mut all = vec!["--socket".to_owned(), socket.display().to_string()];
+        all.extend(args.iter().map(|a| a.to_string()));
+        innos::vault::cli::run(all.into_iter())
+    };
+    let refused = cli(&["list"]).await.unwrap_err();
+    assert!(refused.contains("only root"), "{refused}");
+    cli(&["--mine", "list"]).await.unwrap();
+    cli(&["--mine", "get", "GitHub"]).await.unwrap();
+    let missing = cli(&["--mine", "get", "Nope"]).await.unwrap_err();
+    assert!(missing.contains("no secret"), "{missing}");
+    cli(&["--mine", "rm", "GitHub"]).await.unwrap();
+    let (_, listed) = server.get("/api/secrets/mine", &ada).await;
+    assert_eq!(listed, json!([]));
+}
+
+#[tokio::test]
+async fn marks_entry_servers_and_connects_a_tunnel() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let me = a.cluster.me().await.unwrap().to_string();
+    let source = "[services.web]\ncompose = \"services: {x: {image: y}}\"\ndomains = [\"App.Example.com\"]\n";
+    let (status, reply) = a
+        .call("PUT", "/api/deploy", &token, json!({ "source": source }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["traffic"]["domains"][0]["domain"], "app.example.com");
+    assert_eq!(reply["traffic"]["domains"][0]["app"], "web");
+    assert_eq!(reply["traffic"]["entries"][0]["entry"], false);
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            &format!("/api/cluster/servers/{me}/entry"),
+            &token,
+            json!({ "entry": true, "only": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let entry = &reply["traffic"]["entries"][0];
+    assert_eq!(entry["entry"], true);
+    assert_eq!(entry["ports"], true);
+    assert_eq!(entry["only"], true);
+    assert!(
+        reply["plan"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["app"] == "web"),
+        "nothing else can run it, so it says so: {reply}"
+    );
+    let (status, _) = a
+        .call(
+            "PUT",
+            "/api/cluster/servers/123/entry",
+            &token,
+            json!({ "entry": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy/tunnel",
+            &token,
+            json!({ "token": "eyJhIjoidGVzdCJ9" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["traffic"]["tunnel"]["by"], "ada");
+    assert!(!reply.to_string().contains("eyJhIjoidGVzdCJ9"));
+    let (status, _) = a
+        .call("PUT", "/api/deploy/tunnel", &token, json!({ "token": " " }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, reply) = a
+        .call("DELETE", "/api/deploy/tunnel", &token, json!({}))
+        .await;
+    assert!(reply["traffic"]["tunnel"].is_null());
+
+    let (status, reply) = a.get("/api/entry/status", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["entry"], true);
+    let (status, _) = a
+        .call("POST", "/api/deploy/certificates/retry", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

@@ -1,0 +1,491 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use openraft::async_runtime::WatchReceiver;
+use serde::{Deserialize, Serialize};
+
+use super::{Cluster, Command, unix_now};
+use crate::error::Result;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeployState {
+    pub deployed: Option<Deployed>,
+    #[serde(default)]
+    pub retired: BTreeSet<String>,
+    #[serde(default)]
+    pub placed: BTreeMap<String, BTreeSet<u64>>,
+    #[serde(default)]
+    pub git: Option<crate::deploy::git::Repo>,
+    #[serde(default)]
+    pub key: Option<DeployKey>,
+    #[serde(default)]
+    pub history: Vec<Release>,
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
+    #[serde(default)]
+    pub skipped: Option<String>,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub approve: bool,
+    #[serde(default)]
+    pub hurry: BTreeSet<String>,
+    #[serde(default)]
+    pub ports: BTreeMap<String, Vec<u16>>,
+    #[serde(default)]
+    pub writers: BTreeMap<String, Writer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writer {
+    pub server: u64,
+    pub since: u64,
+    pub took_over_from: Option<u64>,
+}
+
+pub const HISTORY: usize = 30;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Release {
+    pub id: u64,
+    pub at: u64,
+    pub by: String,
+    pub origin: Origin,
+    pub title: String,
+    pub author: Option<String>,
+    pub changes: Vec<String>,
+    pub status: ReleaseStatus,
+    pub finished_at: Option<u64>,
+    pub error: Option<String>,
+    pub rollback_of: Option<u64>,
+    pub source: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseStatus {
+    Deploying,
+    Done,
+    Failed,
+    Replaced,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct About {
+    pub title: String,
+    pub author: Option<String>,
+    pub changes: Vec<String>,
+    pub rollback_of: Option<u64>,
+    pub hold: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub commit: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub source: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeployKey {
+    pub private: String,
+    pub public: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Editor,
+    Upload {
+        name: String,
+    },
+    Git {
+        commit: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Deployed {
+    pub source: String,
+    pub format: String,
+    pub apps: BTreeSet<String>,
+    pub applied_at: u64,
+    pub by: String,
+    #[serde(default)]
+    pub origin: Origin,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DeployChange {
+    Apply(Deployed),
+    Stop,
+    Placed {
+        app: String,
+        servers: BTreeSet<u64>,
+    },
+    Retired(String),
+    Git(Option<crate::deploy::git::Repo>),
+    Key(Option<DeployKey>),
+    Release(Deployed, About),
+    Finished {
+        id: u64,
+        at: u64,
+        error: Option<String>,
+    },
+    Waiting(Option<Waiting>),
+    Skip(String),
+    Hold(bool),
+    Approve(bool),
+    Hurry {
+        app: String,
+        on: bool,
+    },
+    Ports {
+        app: String,
+        ports: Vec<u16>,
+    },
+    Writer {
+        app: String,
+        writer: Option<Writer>,
+    },
+}
+
+impl std::fmt::Display for DeployChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeployChange::Apply(deployed) => write!(f, "deploy {} apps", deployed.apps.len()),
+            DeployChange::Stop => write!(f, "stop managing apps from a deploy"),
+            DeployChange::Placed { app, .. } => write!(f, "note where {app} runs"),
+            DeployChange::Retired(app) => write!(f, "finish removing {app}"),
+            DeployChange::Git(Some(repo)) => write!(f, "deploy from {}", repo.url),
+            DeployChange::Git(None) => write!(f, "stop deploying from git"),
+            DeployChange::Key(_) => write!(f, "keep a deploy key"),
+            DeployChange::Release(_, about) => write!(f, "deploy {}", about.title),
+            DeployChange::Finished { id, .. } => write!(f, "finish deploy {id}"),
+            DeployChange::Waiting(_) => write!(f, "note a commit waiting to deploy"),
+            DeployChange::Skip(commit) => write!(f, "skip {commit}"),
+            DeployChange::Hold(held) => write!(f, "hold deploys: {held}"),
+            DeployChange::Approve(on) => write!(f, "approve deploys: {on}"),
+            DeployChange::Hurry { app, .. } => write!(f, "move {app} now"),
+            DeployChange::Ports { app, .. } => write!(f, "note {app}'s ports"),
+            DeployChange::Writer { app, writer } => match writer {
+                Some(writer) => write!(f, "send {app}'s writes to {}", writer.server),
+                None => write!(f, "forget where {app}'s writes go"),
+            },
+        }
+    }
+}
+
+impl DeployState {
+    pub fn retiring(&self, apps: &BTreeSet<String>) -> BTreeSet<String> {
+        let before = self
+            .deployed
+            .as_ref()
+            .map(|d| d.apps.clone())
+            .unwrap_or_default();
+        before
+            .union(&self.retired)
+            .filter(|app| !apps.contains(*app))
+            .cloned()
+            .collect()
+    }
+
+    pub fn live(&self) -> Option<&Release> {
+        self.history
+            .iter()
+            .rev()
+            .find(|r| r.status != ReleaseStatus::Replaced)
+    }
+
+    fn deploy(&mut self, deployed: &Deployed) {
+        self.retired = self.retiring(&deployed.apps);
+        self.placed.retain(|app, _| deployed.apps.contains(app));
+        self.hurry.retain(|app| deployed.apps.contains(app));
+        self.ports.retain(|app, _| deployed.apps.contains(app));
+        self.writers.retain(|app, _| deployed.apps.contains(app));
+        self.deployed = Some(deployed.clone());
+    }
+
+    pub(super) fn apply(&mut self, change: &DeployChange) {
+        match change {
+            DeployChange::Apply(deployed) => self.deploy(deployed),
+            DeployChange::Release(deployed, about) => {
+                self.deploy(deployed);
+                for release in &mut self.history {
+                    if release.status == ReleaseStatus::Deploying {
+                        release.status = ReleaseStatus::Replaced;
+                    }
+                }
+                let id = self.history.last().map_or(1, |r| r.id + 1);
+                self.history.push(Release {
+                    id,
+                    at: deployed.applied_at,
+                    by: deployed.by.clone(),
+                    origin: deployed.origin.clone(),
+                    title: about.title.clone(),
+                    author: about.author.clone(),
+                    changes: about.changes.clone(),
+                    status: ReleaseStatus::Deploying,
+                    finished_at: None,
+                    error: None,
+                    rollback_of: about.rollback_of,
+                    source: deployed.source.clone(),
+                });
+                let extra = self.history.len().saturating_sub(HISTORY);
+                self.history.drain(..extra);
+                self.held = about.hold;
+                if let Origin::Git { commit } = &deployed.origin
+                    && self.waiting.as_ref().is_some_and(|w| &w.commit == commit)
+                {
+                    self.waiting = None;
+                }
+            }
+            DeployChange::Finished { id, at, error } => {
+                if let Some(release) = self.history.iter_mut().find(|r| r.id == *id)
+                    && matches!(
+                        release.status,
+                        ReleaseStatus::Deploying | ReleaseStatus::Failed
+                    )
+                {
+                    release.status = if error.is_some() {
+                        ReleaseStatus::Failed
+                    } else {
+                        ReleaseStatus::Done
+                    };
+                    release.error = error.clone();
+                    release.finished_at = Some(*at);
+                }
+            }
+            DeployChange::Waiting(waiting) => self.waiting = waiting.clone(),
+            DeployChange::Skip(commit) => {
+                self.skipped = Some(commit.clone());
+                self.waiting = None;
+            }
+            DeployChange::Hold(held) => self.held = *held,
+            DeployChange::Approve(on) => self.approve = *on,
+            DeployChange::Ports { app, ports } => {
+                if ports.is_empty() {
+                    self.ports.remove(app);
+                } else {
+                    self.ports.insert(app.clone(), ports.clone());
+                }
+            }
+            DeployChange::Writer { app, writer } => match writer {
+                Some(writer) => {
+                    self.writers.insert(app.clone(), writer.clone());
+                }
+                None => {
+                    self.writers.remove(app);
+                }
+            },
+            DeployChange::Hurry { app, on } => {
+                if *on {
+                    self.hurry.insert(app.clone());
+                } else {
+                    self.hurry.remove(app);
+                }
+            }
+            DeployChange::Stop => {
+                *self = Self {
+                    key: self.key.take(),
+                    history: std::mem::take(&mut self.history),
+                    approve: self.approve,
+                    ..Self::default()
+                };
+                for release in &mut self.history {
+                    if release.status == ReleaseStatus::Deploying {
+                        release.status = ReleaseStatus::Replaced;
+                    }
+                }
+            }
+            DeployChange::Placed { app, servers } => {
+                if servers.is_empty() {
+                    self.placed.remove(app);
+                } else {
+                    self.placed.insert(app.clone(), servers.clone());
+                }
+            }
+            DeployChange::Retired(app) => {
+                self.retired.remove(app);
+            }
+            DeployChange::Git(repo) => self.git = repo.clone(),
+            DeployChange::Key(key) => self.key = key.clone(),
+        }
+    }
+}
+
+impl Cluster {
+    pub async fn deploy_state(&self) -> Option<DeployState> {
+        let running = self.running.read().await.clone()?;
+        Some(running.shared.borrow().deploy.clone())
+    }
+
+    pub async fn apply_deploy(
+        &self,
+        source: String,
+        apps: BTreeSet<String>,
+        by: String,
+        origin: Origin,
+        about: About,
+    ) -> Result<()> {
+        self.current().await?;
+        let deployed = Deployed {
+            source,
+            format: "toml".into(),
+            apps,
+            applied_at: unix_now(),
+            by,
+            origin,
+        };
+        self.write(Command::Deploy(DeployChange::Release(deployed, about)))
+            .await
+    }
+
+    pub async fn deploy_change(&self, change: DeployChange) -> Result<()> {
+        self.write(Command::Deploy(change)).await
+    }
+
+    pub async fn finish_release(&self, id: u64, error: Option<String>) -> Result<()> {
+        self.deploy_change(DeployChange::Finished {
+            id,
+            at: unix_now(),
+            error,
+        })
+        .await
+    }
+
+    pub async fn set_deploy_git(&self, repo: Option<crate::deploy::git::Repo>) -> Result<()> {
+        self.write(Command::Deploy(DeployChange::Git(repo))).await
+    }
+
+    pub async fn set_deploy_key(&self, key: DeployKey) -> Result<()> {
+        self.write(Command::Deploy(DeployChange::Key(Some(key))))
+            .await
+    }
+
+    pub async fn stop_deploy(&self) -> Result<()> {
+        self.write(Command::Deploy(DeployChange::Stop)).await
+    }
+
+    pub async fn note_placed(&self, app: &str, servers: BTreeSet<u64>) -> Result<()> {
+        self.write(Command::Deploy(DeployChange::Placed {
+            app: app.to_owned(),
+            servers,
+        }))
+        .await
+    }
+
+    pub async fn done_retiring(&self, app: &str) -> Result<()> {
+        self.write(Command::Deploy(DeployChange::Retired(app.to_owned())))
+            .await
+    }
+
+    pub async fn leading(&self) -> bool {
+        match self.running.read().await.as_ref() {
+            Some(running) => Self::is_leader(running),
+            None => false,
+        }
+    }
+
+    pub async fn leader_id(&self) -> Option<u64> {
+        let running = self.running.read().await.clone()?;
+        running.raft.metrics().borrow_watched().current_leader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deployed(apps: &[&str]) -> Deployed {
+        Deployed {
+            source: String::new(),
+            format: "toml".into(),
+            apps: apps.iter().map(|a| (*a).to_owned()).collect(),
+            applied_at: 0,
+            by: String::new(),
+            origin: Origin::Editor,
+        }
+    }
+
+    fn about(title: &str) -> About {
+        About {
+            title: title.into(),
+            author: None,
+            changes: Vec::new(),
+            rollback_of: None,
+            hold: false,
+        }
+    }
+
+    #[test]
+    fn keeps_a_history_of_deploys() {
+        let mut state = DeployState::default();
+        state.apply(&DeployChange::Release(deployed(&["a"]), about("first")));
+        state.apply(&DeployChange::Finished {
+            id: 1,
+            at: 5,
+            error: None,
+        });
+        state.apply(&DeployChange::Release(deployed(&["a"]), about("second")));
+        state.apply(&DeployChange::Release(
+            deployed(&["a"]),
+            About {
+                rollback_of: Some(1),
+                hold: true,
+                ..about("third")
+            },
+        ));
+        let statuses: Vec<_> = state.history.iter().map(|r| r.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                ReleaseStatus::Done,
+                ReleaseStatus::Replaced,
+                ReleaseStatus::Deploying
+            ]
+        );
+        assert!(state.held);
+        assert_eq!(state.live().unwrap().id, 3);
+        state.apply(&DeployChange::Finished {
+            id: 3,
+            at: 9,
+            error: Some("broke".into()),
+        });
+        assert_eq!(state.history[2].status, ReleaseStatus::Failed);
+        state.apply(&DeployChange::Finished {
+            id: 3,
+            at: 10,
+            error: None,
+        });
+        assert_eq!(state.history[2].status, ReleaseStatus::Done);
+        for n in 0..40 {
+            state.apply(&DeployChange::Release(
+                deployed(&["a"]),
+                about(&n.to_string()),
+            ));
+        }
+        assert_eq!(state.history.len(), HISTORY);
+        assert_eq!(state.history.last().unwrap().id, 43);
+    }
+
+    #[test]
+    fn apps_taken_out_are_retired_until_removed() {
+        let mut state = DeployState::default();
+        state.apply(&DeployChange::Apply(deployed(&["a", "b"])));
+        assert!(state.retired.is_empty());
+        state.apply(&DeployChange::Apply(deployed(&["b"])));
+        assert_eq!(state.retired, BTreeSet::from(["a".to_owned()]));
+        state.apply(&DeployChange::Apply(deployed(&["c"])));
+        assert_eq!(
+            state.retired,
+            BTreeSet::from(["a".to_owned(), "b".to_owned()])
+        );
+        state.apply(&DeployChange::Apply(deployed(&["a", "c"])));
+        assert_eq!(state.retired, BTreeSet::from(["b".to_owned()]));
+        state.apply(&DeployChange::Retired("b".into()));
+        assert!(state.retired.is_empty());
+    }
+}

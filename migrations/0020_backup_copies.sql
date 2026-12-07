@@ -1,0 +1,1 @@
+ALTER TABLE backup_schedule ADD COLUMN copies INTEGER NOT NULL DEFAULT 2;

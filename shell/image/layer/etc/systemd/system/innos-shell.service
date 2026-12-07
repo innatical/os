@@ -1,0 +1,30 @@
+[Unit]
+Description=innatical shell
+After=systemd-user-sessions.service getty@tty1.service innos-first-boot.service innos-gpu.service
+Requires=innos-first-boot.service
+Conflicts=getty@tty1.service
+
+[Service]
+User=innos
+PAMName=innos-shell
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+Environment=WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+Environment=INNOS_SHELL_VIEW=/usr/local/bin/innos-shell-view
+Environment=INNOS_SHELL_NATIVE=/usr/local/bin/innatical-shell
+Environment=INNOS_SHELL_TRUST=localhost=/run/innos-shell/innos.pem
+Environment=INNOS_SHELL_GREETER=1
+ExecStart=/usr/local/bin/innos-shell-session
+Restart=always
+TimeoutStopSec=3
+RestartSec=2
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,1219 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    error::Error,
+    ffi::OsString,
+    sync::Arc,
+    time::Instant,
+};
+
+use base64::{Engine, prelude::BASE64_STANDARD};
+use serde_json::{Value, json};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        allocator::dmabuf::Dmabuf,
+        renderer::element::memory::MemoryRenderBuffer,
+        session::libseat::LibSeatSession,
+    },
+    desktop::{PopupManager, Window, WindowSurfaceType, space::SpaceElement},
+    input::{Seat, SeatState, pointer::CursorImageStatus},
+    output::Output,
+    reexports::{
+        calloop::{
+            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction,
+            channel::{Event as ChannelEvent, Sender, channel},
+            generic::Generic,
+        },
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            Display, DisplayHandle, Resource,
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
+            protocol::wl_surface::WlSurface,
+        },
+    },
+    utils::{Buffer, Logical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState, send_surface_state},
+        dmabuf::{DmabufGlobal, DmabufState},
+        drm_syncobj::DrmSyncobjState,
+        output::OutputManagerState,
+        selection::data_device::DataDeviceState,
+        shell::xdg::{ToplevelSurface, XdgShellState, decoration::XdgDecorationState},
+        shm::ShmState,
+        socket::ListeningSocketSource,
+    },
+};
+
+use crate::{
+    apps::{self, App},
+    bridge::{Area, AreaExt, Bridge, Event, FrameState, Info, Message, Request, Saved, WindowState, area},
+    frame::{self, Chrome, Painted, Part, Shaders},
+    grab::Grab,
+    wm::{self, Bars, Layout, Rect},
+};
+
+pub struct Native {
+    pub id: u32,
+    pub window: Window,
+    pub key: String,
+    pub screen: usize,
+    pub rect: Option<Rect>,
+    pub layout: Layout,
+    pub float: Layout,
+    pub free: Option<Rect>,
+    pub back: Option<Layout>,
+    pub minimized: bool,
+    pub route: Option<String>,
+    pub info: Option<Info>,
+    pub max: bool,
+    pub framed: bool,
+    pub view: bool,
+    pub painted: HashMap<u64, Painted>,
+    /// When the window first had something to show, which its opening animation starts from.
+    pub appeared: Option<std::time::Instant>,
+    /// Where the icon it was opened from is, which its opening animation grows out of.
+    pub from: Option<Rect>,
+}
+
+impl Native {
+    fn new(id: u32, window: Window, key: String) -> Self {
+        Self {
+            id,
+            window,
+            key,
+            screen: 0,
+            rect: None,
+            layout: Layout::Default,
+            float: Layout::Default,
+            free: None,
+            back: None,
+            minimized: false,
+            route: None,
+            info: None,
+            max: false,
+            framed: false,
+            view: false,
+            painted: HashMap::new(),
+            appeared: None,
+            from: None,
+        }
+    }
+
+    pub fn content(&self) -> Option<Rect> {
+        self.rect.map(|rect| if self.framed { frame::content(rect) } else { rect })
+    }
+
+    pub fn render_location(&self) -> Option<Point<i32, Logical>> {
+        self.content().map(|rect| rect.loc - self.window.geometry().loc)
+    }
+
+    pub fn shown(&self) -> bool {
+        !self.minimized && self.rect.is_some()
+    }
+
+    pub fn decorated(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.decorated)
+    }
+
+    fn surface(&self) -> &WlSurface {
+        self.window.toplevel().expect("wayland window").wl_surface()
+    }
+
+    pub fn configure(&self, output: Option<&Output>) {
+        let (Some(content), Some(toplevel)) = (self.content(), self.window.toplevel()) else { return };
+        let max = self.max;
+        toplevel.with_pending_state(|state| {
+            state.size = Some(content.size);
+            if max {
+                state.states.set(xdg_toplevel::State::Maximized);
+            } else {
+                state.states.unset(xdg_toplevel::State::Maximized);
+            }
+        });
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+        if let Some(output) = output {
+            self.window.output_enter(output, Rectangle::from_size(content.size));
+        }
+    }
+}
+
+pub struct Layer {
+    pub id: u32,
+    pub name: String,
+    pub window: Window,
+    pub input: Vec<Rect>,
+}
+
+const NATIVE_LAYERS: [&str; 2] = ["dock", "bar"];
+
+pub struct Header {
+    pub id: u32,
+    pub owner: u32,
+    pub window: Window,
+    pub input: Vec<Rect>,
+    sent: Option<FrameState>,
+}
+
+enum Pending {
+    Window { id: u32, key: String, route: Option<String>, saved: Option<Saved>, from: Option<Area> },
+    Header { id: u32, owner: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Target {
+    Shell,
+    Layer(u32),
+    Native(u32),
+    Frame(u32, Part),
+}
+
+pub type Hit = (Target, Option<(WlSurface, Point<f64, Logical>)>);
+
+pub struct Wallpaper {
+    pub buffer: MemoryRenderBuffer,
+    pub size: Size<i32, Buffer>,
+}
+
+pub struct State {
+    pub start: Instant,
+    pub display: DisplayHandle,
+    pub socket: OsString,
+    pub signal: LoopSignal,
+    pub outputs: Vec<Output>,
+    pub shell: Option<Window>,
+    pub shell_client: Option<ClientId>,
+    pub natives: Vec<Native>,
+    pub layers: Vec<Layer>,
+    pub headers: Vec<Header>,
+    pub home: String,
+    pub x11: Option<String>,
+    pub grab: Option<Grab>,
+    pub preview: Option<Rect>,
+    pub decorations: HashMap<ObjectId, bool>,
+    pub kde_decoration_state: smithay::wayland::shell::kde::decoration::KdeDecorationState,
+    next_id: u32,
+    bridge: Bridge,
+    native_bridge: Option<Bridge>,
+    pub native_client: Option<ClientId>,
+    look: Option<innos_shell_protocol::Look>,
+    wanted_layers: Vec<String>,
+    dirty: bool,
+    pub import_dmabuf: Option<Box<dyn Fn(&Dmabuf) -> bool>>,
+    pub session: Option<LibSeatSession>,
+    pub syncobj: Option<DrmSyncobjState>,
+    pub handle: LoopHandle<'static, State>,
+    pub cursor: CursorImageStatus,
+    pub cursor_image: Option<crate::cursor::Cursor>,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub wallpaper: Option<Wallpaper>,
+    pub chrome: Option<Chrome>,
+    pub shaders: Option<Shaders>,
+    pub last_header: Option<(u32, Instant)>,
+    pending_views: VecDeque<Pending>,
+    apps: Vec<App>,
+    installer: Sender<(u64, Result<Value, String>)>,
+
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    _decoration_state: XdgDecorationState,
+    pub shm_state: ShmState,
+    _output_state: OutputManagerState,
+    _viewporter: smithay::wayland::viewporter::ViewporterState,
+    pub seat_state: SeatState<State>,
+    pub data_device_state: DataDeviceState,
+    pub popups: PopupManager,
+    pub seat: Seat<State>,
+}
+
+impl State {
+    pub fn new(
+        event_loop: &EventLoop<'static, State>,
+        display: Display<State>,
+        bridge: std::os::unix::net::UnixStream,
+    ) -> Result<Self, Box<dyn Error>> {
+        let dh = display.handle();
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        let layout = keyboard_layout();
+        seat.add_keyboard(smithay::input::keyboard::XkbConfig { layout: &layout, ..Default::default() }, 200, 25)
+            .or_else(|_| seat.add_keyboard(Default::default(), 200, 25))?;
+        seat.add_pointer();
+
+        let listener = ListeningSocketSource::new_auto()?;
+        let socket = listener.socket_name().to_os_string();
+        let handle = event_loop.handle();
+        handle.insert_source(listener, |stream, _, state| {
+            if let Err(e) = state.display.insert_client(stream, Arc::new(ClientState::default())) {
+                tracing::warn!("rejected client: {e}");
+            }
+        })?;
+        handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
+            unsafe { display.get_mut().dispatch_clients(state)? };
+            Ok(PostAction::Continue)
+        })?;
+
+        let bridge = Bridge::new(bridge)?;
+        handle.insert_source(Generic::new(bridge.source()?, Interest::READ, Mode::Level), |_, _, state| {
+            state.on_bridge(false);
+            Ok(PostAction::Continue)
+        })?;
+
+        let (installer, replies) = channel();
+        handle.insert_source(replies, |event, _, state| {
+            if let ChannelEvent::Msg((seq, result)) = event {
+                state.bridge.reply(seq, result);
+                state.flush();
+            }
+        })?;
+
+        let kde_decoration_state = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Self>(
+            &dh,
+            smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+        );
+        Ok(Self {
+            start: Instant::now(),
+            compositor_state: CompositorState::new::<Self>(&dh),
+            xdg_shell_state: XdgShellState::new::<Self>(&dh),
+            _decoration_state: XdgDecorationState::new::<Self>(&dh),
+            shm_state: ShmState::new::<Self>(&dh, vec![]),
+            _output_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
+            _viewporter: smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh),
+            data_device_state: DataDeviceState::new::<Self>(&dh),
+            popups: PopupManager::default(),
+            seat_state,
+            seat,
+            display: dh,
+            socket,
+            signal: event_loop.get_signal(),
+            outputs: Vec::new(),
+            shell: None,
+            shell_client: None,
+            natives: Vec::new(),
+            layers: Vec::new(),
+            headers: Vec::new(),
+            home: String::new(),
+            x11: None,
+            grab: None,
+            preview: None,
+            decorations: HashMap::new(),
+            kde_decoration_state,
+            next_id: 1,
+            bridge,
+            native_bridge: None,
+            native_client: None,
+            look: None,
+            wanted_layers: Vec::new(),
+            dirty: false,
+            import_dmabuf: None,
+            session: None,
+            syncobj: None,
+            handle: event_loop.handle(),
+            cursor: CursorImageStatus::default_named(),
+            cursor_image: None,
+            dmabuf_state: DmabufState::new(),
+            dmabuf_global: None,
+            wallpaper: None,
+            chrome: None,
+            shaders: None,
+            last_header: None,
+            pending_views: VecDeque::new(),
+            apps: apps::scan(),
+            installer,
+        })
+    }
+
+    pub fn flush(&mut self) {
+        if std::mem::take(&mut self.dirty) {
+            let snapshot = self.snapshot();
+            self.bridge.event(&snapshot);
+            if let Some(native) = self.native_bridge.as_mut() {
+                native.event(&snapshot);
+            }
+            for index in 0..self.headers.len() {
+                let Some(state) = self.frame_state(self.headers[index].owner) else { continue };
+                if self.headers[index].sent.as_ref() != Some(&state) {
+                    self.bridge.event_for(self.headers[index].id, &Event::Frame(state.clone()));
+                    self.headers[index].sent = Some(state);
+                }
+            }
+        }
+        if let Err(e) = self.bridge.flush() {
+            tracing::error!("shell view went away: {e}");
+            self.signal.stop();
+        }
+        if let Some(Err(e)) = self.native_bridge.as_mut().map(Bridge::flush) {
+            tracing::error!("native shell went away: {e}");
+            self.drop_native();
+        }
+    }
+
+    pub fn attach_native(&mut self, client: ClientId, stream: std::os::unix::net::UnixStream) -> std::io::Result<()> {
+        let bridge = Bridge::new(stream)?;
+        let source = bridge.source()?;
+        self.handle
+            .insert_source(Generic::new(source, Interest::READ, Mode::Level), |_, _, state| {
+                state.on_bridge(true);
+                Ok(if state.native_bridge.is_some() { PostAction::Continue } else { PostAction::Remove })
+            })
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.native_bridge = Some(bridge);
+        self.native_client = Some(client);
+        Ok(())
+    }
+
+    fn drop_native(&mut self) {
+        self.native_bridge = None;
+        self.native_client = None;
+        self.layers.clear();
+    }
+
+    fn bridge_for(&mut self, native: bool) -> Option<&mut Bridge> {
+        if native { self.native_bridge.as_mut() } else { Some(&mut self.bridge) }
+    }
+
+    fn on_bridge(&mut self, native: bool) {
+        let Some(bridge) = self.bridge_for(native) else { return };
+        match bridge.read() {
+            Ok(Some(requests)) => {
+                for Message { seq, view, request } in requests {
+                    if let Ok(Request::Installer { request }) = &request {
+                        let request = request.clone();
+                        if native {
+                            std::thread::spawn(move || drop(crate::installer::ask(&request)));
+                            if let Some(bridge) = self.bridge_for(true) {
+                                bridge.reply(seq, Ok(Value::Null));
+                            }
+                        } else {
+                            let installer = self.installer.clone();
+                            std::thread::spawn(move || drop(installer.send((seq, crate::installer::ask(&request)))));
+                        }
+                        continue;
+                    }
+                    let result = request.and_then(|request| self.handle(view, request));
+                    if let Some(bridge) = self.bridge_for(native) {
+                        bridge.reply(seq, result);
+                    }
+                }
+                self.flush();
+            }
+            Ok(None) if native => {
+                tracing::error!("native shell closed its bridge");
+                self.drop_native();
+            }
+            Ok(None) => {
+                tracing::error!("shell view closed the bridge");
+                self.signal.stop();
+            }
+            Err(e) if native => {
+                tracing::error!("native bridge read failed: {e}");
+                self.drop_native();
+            }
+            Err(e) => {
+                tracing::error!("bridge read failed: {e}");
+                self.signal.stop();
+            }
+        }
+    }
+
+    fn frame_state(&self, owner: u32) -> Option<FrameState> {
+        let native = self.native(owner)?;
+        let info = native.info.as_ref();
+        Some(FrameState {
+            title: info.and_then(|i| i.title.clone()),
+            app_id: info.and_then(|i| i.app_id.clone()),
+            app: info
+                .and_then(|i| i.app_id.as_deref())
+                .and_then(|app_id| self.apps.iter().find(|a| a.matches(app_id)))
+                .map(|a| a.id.clone()),
+            max: native.max,
+            focused: self.focused_window() == Some(owner),
+        })
+    }
+
+    fn owner(&self, view: u32) -> u32 {
+        self.headers.iter().find(|h| h.id == view).map_or(view, |h| h.owner)
+    }
+
+    fn target(&self, from: Option<u32>, id: Option<u32>) -> Result<u32, String> {
+        let from = from.map(|f| self.owner(f));
+        let id = id.or(from.filter(|f| self.native(*f).is_some())).ok_or("no window given")?;
+        self.native(id).map(|n| n.id).ok_or_else(|| "no such window".into())
+    }
+
+    fn handle(&mut self, from: Option<u32>, request: Request) -> Result<Value, String> {
+        match request {
+            Request::Ping => return Ok(json!("pong")),
+            Request::Windows => return serde_json::to_value(self.snapshot()).map_err(|e| e.to_string()),
+            Request::System => {
+                let gpu = std::fs::read_to_string("/run/innos/gpu").ok().map(|s| s.trim().to_owned());
+                let nvidia_setup = std::path::Path::new("/run/innos/nvidia-setup").exists();
+                let session = std::env::var("USER").ok().map(|user| format!("/run/innos-shell/sessions/{user}.token"));
+                let live_token = session
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .or_else(|| std::fs::read_to_string("/run/innos-shell/token").ok())
+                    .map(|s| s.trim().to_owned());
+                let live = std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|a| a == "boot=live"));
+                let setup_code = std::fs::read_to_string("/run/innos-shell/setup-code").ok().map(|s| s.trim().to_owned());
+                let greeter = !live && std::env::var_os("INNOS_SHELL_GREETER").is_some();
+                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "live_token": live_token, "live": live, "setup_code": setup_code, "greeter": greeter, "home": self.home, "look": self.look }));
+            }
+            Request::Apps => {
+                self.apps = apps::scan();
+                self.dirty = true;
+                return serde_json::to_value(&self.apps).map_err(|e| e.to_string());
+            }
+            Request::Launch { id } => {
+                let app = self.apps.iter().find(|a| a.id == id).ok_or("no such app")?;
+                app.launch(&self.socket, self.x11.as_deref())?;
+            }
+            Request::Open { key, url, route, state, from } => return Ok(self.open(key, url, route, state, from)),
+            Request::OpenLayer { name } => {
+                if !NATIVE_LAYERS.contains(&name.as_str()) {
+                    return Err(format!("no layer called {name}"));
+                }
+                if !self.wanted_layers.contains(&name) {
+                    self.wanted_layers.push(name.clone());
+                }
+                return Ok(json!(self.layers.iter().find(|l| l.name == name).map_or(0, |l| l.id)));
+            }
+            Request::Focus { id: Some(id) } => self.raise(self.target(from, Some(id))?),
+            Request::Focus { id: None } => self.focus(Target::Shell),
+            Request::Close { id } => self.close(self.target(from, id)?),
+            Request::Minimize { id } => self.minimize(self.target(from, id)?),
+            Request::Maximize { id } => self.toggle_max(self.target(from, id)?),
+            Request::Restore { id } => {
+                let id = self.target(from, id)?;
+                self.change(id, |n| {
+                    n.layout = n.float;
+                    n.back = None;
+                });
+            }
+            Request::Snap { id, layout } => {
+                let id = self.target(from, id)?;
+                self.snap(id, layout);
+            }
+            Request::Move | Request::Resize { .. } => {
+                let id = self.target(from, None)?;
+                let Some(at) = self.seat.get_pointer().filter(|p| p.is_grabbed()).map(|p| p.current_location()) else {
+                    return Ok(Value::Null);
+                };
+                match request {
+                    Request::Resize { edges } => {
+                        if let Some(edges) = parse_edges(&edges) {
+                            self.start_resize(id, edges, at);
+                        }
+                    }
+                    _ => self.start_move(id, at),
+                }
+            }
+            Request::Route { route } => {
+                let id = self.target(from, None)?;
+                if let Some(native) = self.natives.iter_mut().find(|n| n.id == id) {
+                    native.route = Some(route);
+                    self.dirty = true;
+                }
+            }
+            Request::Input { rects } => {
+                let rects: Vec<Rect> = rects.into_iter().map(Area::rect).collect();
+                if let Some(header) = self.headers.iter_mut().find(|h| Some(h.id) == from) {
+                    header.input = rects;
+                } else {
+                    let layer = self.layers.iter_mut().find(|l| Some(l.id) == from).ok_or("only a layer has an input region")?;
+                    layer.input = rects;
+                }
+            }
+            Request::Installer { .. } => return Err("the installer answers on its own thread".into()),
+            Request::Frame => {
+                let owner = self.headers.iter().find(|h| Some(h.id) == from).ok_or("only a window header can ask for that")?.owner;
+                return serde_json::to_value(self.frame_state(owner)).map_err(|e| e.to_string());
+            }
+            Request::Keyboard { take: true } if self.headers.iter().any(|h| Some(h.id) == from) => {}
+            Request::Keyboard { take: true } => {
+                let id = self.layers.iter().find(|l| Some(l.id) == from).ok_or("only a layer can take the keyboard")?.id;
+                self.focus(Target::Layer(id));
+            }
+            Request::Keyboard { take: false } => self.focus_top(),
+            Request::KeyboardLayout { layout } => {
+                if layout.is_empty() || layout.len() > 12 || !layout.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                    return Err("that isn't a keyboard layout".into());
+                }
+                let keyboard = self.seat.get_keyboard().ok_or("no keyboard")?;
+                keyboard
+                    .set_xkb_config(self, smithay::input::keyboard::XkbConfig { layout: &layout, ..Default::default() })
+                    .map_err(|e| format!("couldn't use {layout}: {e:?}"))?;
+            }
+            Request::Wallpaper { image } => self.wallpaper = Some(decode_wallpaper(&image)?),
+            Request::Chrome { panel, border, look } => {
+                if let (Some(look), Some(native)) = (&look, self.native_bridge.as_mut()) {
+                    if self.look.as_ref() != Some(look) {
+                        native.event(&Event::Look(look.clone()));
+                    }
+                }
+                if look.is_some() {
+                    self.look = look;
+                }
+                self.chrome = Some(Chrome { panel, border });
+                self.refresh_frames();
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    fn next(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn open(&mut self, key: String, url: String, route: Option<String>, saved: Option<Saved>, from: Option<Area>) -> Value {
+        if let Some((id, view, current)) = self.natives.iter().find(|n| n.key == key).map(|n| (n.id, n.view, n.route.clone())) {
+            self.raise(id);
+            if let (true, Some(route)) = (view, route) {
+                if Some(&route) != current.as_ref() {
+                    self.bridge.event_for(id, &Event::Route { route });
+                }
+            }
+            return json!(id);
+        }
+        if let Some(id) = self.pending_views.iter().find_map(|p| match p {
+            Pending::Window { id, key: k, .. } if *k == key => Some(*id),
+            _ => None,
+        }) {
+            return json!(id);
+        }
+        let id = self.next();
+        self.bridge.command(json!({ "type": "open", "id": id, "url": url, "layer": false }));
+        self.pending_views.push_back(Pending::Window { id, key, route, saved, from });
+        json!(id)
+    }
+
+    fn close(&mut self, id: u32) {
+        let Some(native) = self.native(id) else { return };
+        if native.view {
+            self.bridge.command(json!({ "type": "close", "id": id }));
+        } else {
+            native.window.toplevel().unwrap().send_close();
+        }
+    }
+
+    pub fn native(&self, id: u32) -> Option<&Native> {
+        self.natives.iter().find(|n| n.id == id)
+    }
+
+    pub fn output_size(&self) -> Option<Size<i32, Logical>> {
+        self.outputs.first().and_then(logical_size)
+    }
+
+    pub fn screen(&self, index: usize) -> Option<(Rect, Bars, &Output)> {
+        let index = if index < self.outputs.len() { index } else { 0 };
+        let output = self.outputs.get(index)?;
+        let area = Rectangle::new(output.current_location(), logical_size(output)?);
+        Some((area, if index == 0 { Bars::MAIN } else { Bars::NONE }, output))
+    }
+
+    pub fn screen_at(&self, at: Point<f64, Logical>) -> usize {
+        let areas: Vec<Rect> = (0..self.outputs.len()).filter_map(|i| self.screen(i).map(|(area, ..)| area)).collect();
+        areas.iter().position(|area| area.to_f64().contains(at)).unwrap_or_else(|| {
+            let distance = |area: &Rect| {
+                let r = area.to_f64();
+                let dx = (r.loc.x - at.x).max(at.x - (r.loc.x + r.size.w)).max(0.0);
+                let dy = (r.loc.y - at.y).max(at.y - (r.loc.y + r.size.h)).max(0.0);
+                dx * dx + dy * dy
+            };
+            (0..areas.len()).min_by(|a, b| distance(&areas[*a]).total_cmp(&distance(&areas[*b]))).unwrap_or(0)
+        })
+    }
+
+    pub fn keep_on_screen(&self, at: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some((area, ..)) = self.screen(self.screen_at(at)) else { return at };
+        let r = area.to_f64();
+        (at.x.clamp(r.loc.x, r.loc.x + r.size.w - 1.0), at.y.clamp(r.loc.y, r.loc.y + r.size.h - 1.0)).into()
+    }
+
+    fn pointer_screen(&self) -> usize {
+        self.seat.get_pointer().map_or(0, |p| self.screen_at(p.current_location()))
+    }
+
+    pub fn is_shell_client(&self, surface: &WlSurface) -> bool {
+        self.shell_client
+            .as_ref()
+            .is_some_and(|shell| surface.client().is_some_and(|client| &client.id() == shell))
+    }
+
+    fn fullscreen(&self, toplevel: &ToplevelSurface) -> Window {
+        let size = self.output_size();
+        toplevel.with_pending_state(|state| {
+            state.size = size;
+            state.states.set(xdg_toplevel::State::Fullscreen);
+            state.states.set(xdg_toplevel::State::Activated);
+        });
+        let window = Window::new_wayland_window(toplevel.clone());
+        if let (Some(output), Some(size)) = (self.outputs.first(), size) {
+            window.output_enter(output, Rectangle::from_size(size));
+        }
+        window
+    }
+
+    pub fn layer_shown(&self, layer: &Layer) -> bool {
+        self.wanted_layers.contains(&layer.name)
+    }
+
+    fn is_native_client(&self, surface: &WlSurface) -> bool {
+        self.native_client.as_ref().is_some_and(|native| surface.client().is_some_and(|client| &client.id() == native))
+    }
+
+    pub fn add_toplevel(&mut self, toplevel: ToplevelSurface) {
+        if self.is_native_client(toplevel.wl_surface()) {
+            let id = self.next();
+            let window = self.fullscreen(&toplevel);
+            self.layers.push(Layer { id, name: String::new(), window, input: Vec::new() });
+            return;
+        }
+        if !self.is_shell_client(toplevel.wl_surface()) {
+            let id = self.next();
+            self.insert(Native::new(id, Window::new_wayland_window(toplevel), format!("surface/{id}")), None);
+            return;
+        }
+        if self.shell.is_none() {
+            let surface = toplevel.wl_surface().clone();
+            self.shell = Some(self.fullscreen(&toplevel));
+            if self.focused_window().is_none() {
+                self.set_keyboard_focus(Some(surface));
+            }
+            return;
+        }
+        match self.pending_views.pop_front() {
+            None => toplevel.send_close(),
+            Some(Pending::Header { id, owner }) => {
+                if self.native(owner).is_none() {
+                    toplevel.send_close();
+                    return;
+                }
+                let window = Window::new_wayland_window(toplevel);
+                self.headers.push(Header { id, owner, window, input: Vec::new(), sent: None });
+                self.size_header(owner);
+                self.dirty = true;
+            }
+            Some(Pending::Window { id, key, route, saved, from }) => {
+                let mut native = Native::new(id, Window::new_wayland_window(toplevel), key);
+                native.view = true;
+                native.route = route;
+                native.from = from.map(Area::rect);
+                self.insert(native, saved);
+            }
+        }
+    }
+
+    fn insert(&mut self, mut native: Native, saved: Option<Saved>) {
+        native.screen = self.pointer_screen();
+        let screen = native.screen;
+        match saved {
+            Some(saved) => {
+                native.layout = saved.layout;
+                native.float = if saved.float.loose() { saved.float } else { Layout::Default };
+                native.free = saved.rect.map(Area::rect);
+                native.back = saved.back;
+                native.minimized = saved.minimized;
+            }
+            None => {
+                native.layout =
+                    wm::free_snap(self.natives.iter().filter(|n| !n.minimized && n.screen == screen).map(|n| n.layout))
+            }
+        }
+        let (id, minimized) = (native.id, native.minimized);
+        self.natives.push(native);
+        self.place(self.natives.len() - 1);
+        if !minimized {
+            self.focus(Target::Native(id));
+        }
+        self.dirty = true;
+    }
+
+    pub fn place(&mut self, index: usize) {
+        let Some((area, bars, output)) = self.screen(self.natives[index].screen) else { return };
+        let output = output.clone();
+        if self.grab.as_ref().map(Grab::id) == Some(self.natives[index].id) {
+            return;
+        }
+        let native = &mut self.natives[index];
+        let max = native.layout == Layout::Max || wm::compact(area.size);
+        if native.view && max != native.max {
+            self.bridge.event_for(native.id, &Event::State { max });
+        }
+        native.max = max;
+        let local = wm::frame_for(native.layout, native.free, area.size, bars);
+        native.rect = Some(Rectangle::new(local.loc + area.loc, local.size));
+        native.configure(Some(&output));
+        let (window, id) = (native.window.clone(), native.id);
+        self.send_scale(&window, &output);
+        self.size_header(id);
+        self.dirty = true;
+    }
+
+    pub fn size_header(&self, owner: u32) {
+        let (Some(native), Some(header)) = (self.native(owner), self.headers.iter().find(|h| h.owner == owner)) else {
+            return;
+        };
+        let (Some(rect), Some(toplevel)) = (native.rect, header.window.toplevel()) else { return };
+        toplevel.with_pending_state(|state| {
+            state.size = Some(rect.size);
+            state.states.set(xdg_toplevel::State::Activated);
+        });
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+        if let Some((.., output)) = self.screen(native.screen) {
+            header.window.output_enter(output, Rectangle::from_size(rect.size));
+            self.send_scale(&header.window, output);
+        }
+    }
+
+    fn open_header(&mut self, owner: u32) {
+        let waiting = self.pending_views.iter().any(|p| matches!(p, Pending::Header { owner: o, .. } if *o == owner));
+        if waiting || self.headers.iter().any(|h| h.owner == owner) || self.home.is_empty() {
+            return;
+        }
+        let id = self.next();
+        let url = format!("{}?frame={owner}", self.home.split('?').next().unwrap_or(&self.home));
+        self.bridge.command(json!({ "type": "open", "id": id, "url": url, "layer": false }));
+        self.pending_views.push_back(Pending::Header { id, owner });
+    }
+
+    fn close_header(&mut self, owner: u32) {
+        if let Some(index) = self.headers.iter().position(|h| h.owner == owner) {
+            let header = self.headers.remove(index);
+            self.bridge.command(json!({ "type": "close", "id": header.id }));
+        }
+    }
+
+    pub fn output_of(&self, index: usize) -> Option<Output> {
+        self.screen(self.natives[index].screen).map(|(.., output)| output.clone())
+    }
+
+    fn index(&self, id: u32) -> Option<usize> {
+        self.natives.iter().position(|n| n.id == id)
+    }
+
+    pub fn change(&mut self, id: u32, f: impl FnOnce(&mut Native)) {
+        let Some(index) = self.index(id) else { return };
+        f(&mut self.natives[index]);
+        self.place(index);
+    }
+
+    pub fn raise(&mut self, id: u32) {
+        let Some(index) = self.index(id) else { return };
+        let mut native = self.natives.remove(index);
+        native.minimized = false;
+        self.natives.push(native);
+        self.focus(Target::Native(id));
+        self.dirty = true;
+    }
+
+    pub fn minimize(&mut self, id: u32) {
+        let Some(index) = self.index(id) else { return };
+        let mut native = self.natives.remove(index);
+        native.minimized = true;
+        self.natives.insert(0, native);
+        self.focus_top();
+        self.dirty = true;
+    }
+
+    pub fn toggle_max(&mut self, id: u32) {
+        self.change(id, |n| {
+            if n.layout == Layout::Max {
+                n.layout = n.back.take().unwrap_or(n.float);
+            } else {
+                n.back = Some(n.layout);
+                n.layout = Layout::Max;
+            }
+        });
+    }
+
+    pub fn snap(&mut self, id: u32, layout: Layout) {
+        self.change(id, |n| {
+            n.back = (layout == Layout::Max).then_some(n.float);
+            n.layout = layout;
+        });
+    }
+
+    pub fn place_free(&mut self, id: u32, rect: Rect) {
+        self.change(id, |n| {
+            n.layout = Layout::Free;
+            n.float = Layout::Free;
+            n.free = Some(rect);
+            n.back = None;
+        });
+    }
+
+    pub fn focused_window(&self) -> Option<u32> {
+        self.natives.iter().rev().find(|n| !n.minimized).map(|n| n.id)
+    }
+
+    pub fn focus_top(&mut self) {
+        match self.focused_window() {
+            Some(id) => self.focus(Target::Native(id)),
+            None => self.focus(Target::Shell),
+        }
+    }
+
+    fn snapshot(&self) -> Event {
+        let windows = self
+            .natives
+            .iter()
+            .filter(|n| n.view || n.info.is_some())
+            .map(|n| WindowState {
+                id: n.id,
+                key: n.key.clone(),
+                title: n.info.as_ref().and_then(|i| i.title.clone()),
+                app_id: n.info.as_ref().and_then(|i| i.app_id.clone()),
+                decorated: n.decorated(),
+                view: n.view,
+                app: (!n.view)
+                    .then(|| n.info.as_ref().and_then(|i| i.app_id.as_deref()))
+                    .flatten()
+                    .and_then(|app_id| self.apps.iter().find(|a| a.matches(app_id)))
+                    .map(|a| a.id.clone()),
+                route: n.route.clone(),
+                layout: n.layout,
+                float: n.float,
+                rect: n.free.map(area),
+                back: n.back,
+                minimized: n.minimized,
+                frame: n.rect.map(area),
+            })
+            .collect();
+        Event::Windows { windows, focused: self.focused_window() }
+    }
+
+    pub fn send_to(&mut self, id: u32, event: &Event) {
+        let native = self.layers.iter().any(|l| l.id == id);
+        if let Some(bridge) = self.bridge_for(native) {
+            bridge.event_for(id, event);
+        }
+    }
+
+    pub fn remove_toplevel(&mut self, toplevel: &ToplevelSurface) {
+        if self.shell.as_ref().and_then(|w| w.toplevel()) == Some(toplevel) {
+            tracing::warn!("shell window closed");
+            self.shell = None;
+            return;
+        }
+        if let Some(index) = self.layers.iter().position(|l| l.window.toplevel() == Some(toplevel)) {
+            self.layers.remove(index);
+            return;
+        }
+        if let Some(index) = self.headers.iter().position(|h| h.window.toplevel() == Some(toplevel)) {
+            self.headers.remove(index);
+            return;
+        }
+        let Some(index) = self.natives.iter().position(|n| n.window.toplevel() == Some(toplevel)) else {
+            return;
+        };
+        let native = self.natives.remove(index);
+        self.close_header(native.id);
+        if self.grab.as_ref().is_some_and(|g| g.id() == native.id) {
+            self.grab = None;
+            self.preview = None;
+        }
+        self.dirty = true;
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        if focused.is_none_or(|s| !s.is_alive() || &s == native.surface()) {
+            self.focus_top();
+        }
+    }
+
+    pub fn toplevel_committed(&mut self, surface: &WlSurface) {
+        if let Some(index) = self.layers.iter().position(|l| l.window.toplevel().is_some_and(|t| t.wl_surface() == surface)) {
+            if self.layers[index].name.is_empty() {
+                let Some(app_id) = read_app_id(surface) else { return };
+                let name = app_id.strip_prefix("innatical-").unwrap_or(&app_id).to_owned();
+                if !NATIVE_LAYERS.contains(&name.as_str()) || self.layers.iter().any(|l| l.name == name) {
+                    tracing::warn!(%app_id, "native shell opened a window that isn't a layer it may draw");
+                    if let Some(toplevel) = self.layers[index].window.toplevel() {
+                        toplevel.send_close();
+                    }
+                    return;
+                }
+                let id = self.layers[index].id;
+                self.layers[index].name = name.clone();
+                if let Some(bridge) = self.native_bridge.as_mut() {
+                    bridge.event(&Event::Layer { name, id });
+                }
+            }
+            return;
+        }
+        let chrome = self.chrome.is_some();
+        let Some(native) = self.natives.iter_mut().find(|n| n.surface() == surface) else {
+            return;
+        };
+        let decorated = !native.view && self.decorations.get(&surface.id()).copied().unwrap_or(false);
+        let info = Info { title: read_title(surface), app_id: read_app_id(surface), decorated };
+        let changed = native.info.as_ref().is_none_or(|old| {
+            old.title != info.title || old.app_id != info.app_id || old.decorated != info.decorated
+        });
+        if changed {
+            native.info = Some(info);
+            self.dirty = true;
+        }
+        let framed = decorated && chrome;
+        if framed != native.framed {
+            native.framed = framed;
+            let (screen, owner) = (native.screen, native.id);
+            let output = self.screen(screen).map(|(.., output)| output.clone());
+            if let Some(native) = self.natives.iter().find(|n| n.surface() == surface) {
+                native.configure(output.as_ref());
+            }
+            if framed {
+                self.open_header(owner);
+            } else {
+                self.close_header(owner);
+            }
+        }
+    }
+
+    pub fn window_for_root(&self, root: &WlSurface) -> Option<&Window> {
+        self.shell
+            .iter()
+            .chain(self.layers.iter().map(|l| &l.window))
+            .chain(self.headers.iter().map(|h| &h.window))
+            .chain(self.natives.iter().map(|n| &n.window))
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == root))
+    }
+
+    pub fn window_location(&self, root: &WlSurface) -> Option<Point<i32, Logical>> {
+        let fullscreen = self.shell.iter().chain(self.layers.iter().map(|l| &l.window));
+        if fullscreen.into_iter().any(|w| w.toplevel().unwrap().wl_surface() == root) {
+            return Some(self.screen(0).map_or_else(Default::default, |(area, ..)| area.loc));
+        }
+        if let Some(header) = self.headers.iter().find(|h| h.window.toplevel().is_some_and(|t| t.wl_surface() == root)) {
+            return self.native(header.owner).and_then(|n| n.rect).map(|r| r.loc);
+        }
+        self.natives.iter().find(|n| n.surface() == root).and_then(|n| n.content().map(|r| r.loc))
+    }
+
+    pub fn output_changed(&mut self) {
+        let size = self.output_size();
+        let fullscreen: Vec<Window> = self.shell.iter().chain(self.layers.iter().map(|l| &l.window)).cloned().collect();
+        let primary = self.outputs.first().cloned();
+        for window in &fullscreen {
+            let toplevel = window.toplevel().unwrap();
+            toplevel.with_pending_state(|state| state.size = size);
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_pending_configure();
+            }
+            if let (Some(output), Some(size)) = (&primary, size) {
+                window.output_enter(output, Rectangle::from_size(size));
+                self.send_scale(window, output);
+            }
+        }
+        for index in 0..self.natives.len() {
+            self.place(index);
+        }
+    }
+
+    pub fn send_scale(&self, window: &Window, output: &Output) {
+        let scale = output.current_scale().integer_scale();
+        window.with_surfaces(|surface, data| send_surface_state(surface, data, scale, Transform::Normal));
+    }
+
+    pub fn window_output(&self, root: &WlSurface) -> Option<Output> {
+        let owner = self.headers.iter().find(|h| h.window.toplevel().is_some_and(|t| t.wl_surface() == root)).map(|h| h.owner);
+        let owned = owner.and_then(|o| self.index(o));
+        if let Some(index) = owned {
+            return self.output_of(index);
+        }
+        match self.natives.iter().position(|n| n.surface() == root) {
+            Some(index) => self.output_of(index),
+            None => self.outputs.first().cloned(),
+        }
+    }
+
+    pub fn under(&self, pos: Point<f64, Logical>) -> Option<Hit> {
+        let shown = || self.natives.iter().rev().filter(|n| n.shown());
+        for native in shown() {
+            let Some(loc) = native.render_location() else { continue };
+            let popups = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
+            if let Some((surface, at)) = native.window.surface_under(pos - loc.to_f64(), popups) {
+                return Some((Target::Native(native.id), Some((surface, (at + loc).to_f64()))));
+            }
+        }
+        let origin = self.screen(0).map_or_else(Point::default, |(area, ..)| area.loc);
+        for layer in self.layers.iter().rev() {
+            if !self.layer_shown(layer) {
+                continue;
+            }
+            if !layer.input.iter().any(|r| Rectangle::new(r.loc + origin, r.size).to_f64().contains(pos)) {
+                continue;
+            }
+            let loc = origin - layer.window.geometry().loc;
+            if let Some((surface, at)) = layer.window.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL) {
+                return Some((Target::Layer(layer.id), Some((surface, (at + loc).to_f64()))));
+            }
+        }
+        for native in shown() {
+            if let (true, Some(rect)) = (native.framed, native.rect) {
+                if let Some(header) = self.headers.iter().find(|h| h.owner == native.id) {
+                    let local = pos - rect.loc.to_f64();
+                    if header.input.iter().any(|r| r.to_f64().contains(local)) {
+                        let loc = rect.loc - header.window.geometry().loc;
+                        if let Some((surface, at)) = header.window.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL) {
+                            return Some((Target::Native(native.id), Some((surface, (at + loc).to_f64()))));
+                        }
+                    }
+                }
+            }
+            let inside = if native.framed {
+                native.rect.and_then(|rect| frame::part(rect, native.max, pos)).is_some()
+            } else if native.view || native.decorated() {
+                native.rect.is_some_and(|r| r.to_f64().contains(pos))
+            } else {
+                native.render_location().is_some_and(|loc| {
+                    let bbox = native.window.bbox();
+                    Rectangle::new(loc + bbox.loc, bbox.size).to_f64().contains(pos)
+                })
+            };
+            if inside {
+                return self.frame_under(native, pos).or(Some((Target::Native(native.id), None)));
+            }
+        }
+        let shell = self.shell.as_ref()?;
+        if self.screen_at(pos) != 0 {
+            return None;
+        }
+        let loc = origin - shell.geometry().loc;
+        shell
+            .surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL)
+            .map(|(surface, at)| (Target::Shell, Some((surface, (at + loc).to_f64()))))
+    }
+
+    fn frame_under(&self, native: &Native, pos: Point<f64, Logical>) -> Option<Hit> {
+        if native.framed {
+            let part = frame::part(native.rect?, native.max, pos)?;
+            if part != Part::Content {
+                return Some((Target::Frame(native.id, part), None));
+            }
+        }
+        let loc = native.render_location()?;
+        let toplevel = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
+        let (surface, at) = native.window.surface_under(pos - loc.to_f64(), toplevel)?;
+        Some((Target::Native(native.id), Some((surface, (at + loc).to_f64()))))
+    }
+
+    pub fn refresh_frames(&mut self) {
+        let chrome = self.chrome.is_some();
+        for index in 0..self.natives.len() {
+            let output = self.output_of(index);
+            let native = &mut self.natives[index];
+            native.framed = chrome && !native.view && native.decorated();
+            native.configure(output.as_ref());
+            let (framed, owner) = (native.framed, native.id);
+            if framed {
+                self.open_header(owner);
+            }
+        }
+    }
+
+    pub fn focus(&mut self, target: Target) {
+        let surface = match target {
+            Target::Shell => self.shell.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone()),
+            Target::Layer(id) => self.layers.iter().find(|l| l.id == id).and_then(|l| l.window.toplevel()).map(|t| t.wl_surface().clone()),
+            Target::Native(id) | Target::Frame(id, _) => self.native(id).map(|n| n.surface().clone()),
+        };
+        let active = match target {
+            Target::Native(id) | Target::Frame(id, _) => Some(id),
+            _ => self.focused_window(),
+        };
+        for native in &self.natives {
+            if native.window.set_activated(active == Some(native.id)) {
+                native.window.toplevel().unwrap().send_pending_configure();
+            }
+        }
+        self.dirty = true;
+        self.set_keyboard_focus(surface);
+    }
+
+    pub fn clicked(&mut self, target: Target) {
+        match target {
+            Target::Native(id) | Target::Frame(id, _) if self.focused_window() != Some(id) => self.raise(id),
+            other => self.focus(other),
+        }
+    }
+
+    fn set_keyboard_focus(&mut self, surface: Option<WlSurface>) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        }
+    }
+}
+
+fn logical_size(output: &Output) -> Option<Size<i32, Logical>> {
+    let mode = output.current_mode()?;
+    Some(mode.size.to_logical(output.current_scale().integer_scale()))
+}
+
+fn parse_edges(edges: &str) -> Option<xdg_toplevel::ResizeEdge> {
+    use xdg_toplevel::ResizeEdge;
+    Some(match edges {
+        "top" => ResizeEdge::Top,
+        "bottom" => ResizeEdge::Bottom,
+        "left" => ResizeEdge::Left,
+        "right" => ResizeEdge::Right,
+        "top-left" => ResizeEdge::TopLeft,
+        "top-right" => ResizeEdge::TopRight,
+        "bottom-left" => ResizeEdge::BottomLeft,
+        "bottom-right" => ResizeEdge::BottomRight,
+        _ => return None,
+    })
+}
+
+fn decode_wallpaper(image: &str) -> Result<Wallpaper, String> {
+    let data = image.split_once(',').map_or(image, |(_, data)| data);
+    let bytes = BASE64_STANDARD.decode(data.trim()).map_err(|e| format!("wallpaper isn't base64: {e}"))?;
+    let decoded = image::load_from_memory(&bytes).map_err(|e| format!("wallpaper isn't an image: {e}"))?.into_rgba8();
+    let size: Size<i32, Buffer> = (decoded.width() as i32, decoded.height() as i32).into();
+    let opaque = vec![Rectangle::from_size(size)];
+    let buffer = MemoryRenderBuffer::from_slice(&decoded, Fourcc::Abgr8888, size, 1, Transform::Normal, Some(opaque));
+    Ok(Wallpaper { buffer, size })
+}
+
+fn read_title(surface: &WlSurface) -> Option<String> {
+    with_toplevel_data(surface, |data| data.title.clone())
+}
+
+fn read_app_id(surface: &WlSurface) -> Option<String> {
+    with_toplevel_data(surface, |data| data.app_id.clone())
+}
+
+fn with_toplevel_data<T>(
+    surface: &WlSurface,
+    f: impl FnOnce(&smithay::wayland::shell::xdg::XdgToplevelSurfaceRoleAttributes) -> Option<T>,
+) -> Option<T> {
+    smithay::wayland::compositor::with_states(surface, |states| {
+        let data = states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()?;
+        f(&data.lock().unwrap())
+    })
+}
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+fn keyboard_layout() -> String {
+    std::fs::read_to_string("/etc/default/keyboard")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("XKBLAYOUT="))
+                .map(|value| value.trim_matches('"').split(',').next().unwrap_or_default().to_owned())
+        })
+        .unwrap_or_default()
+}

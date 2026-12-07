@@ -21,6 +21,24 @@ interface ui {
         large,
     }
 
+    /// An OS symbol, drawn in the current text colour, or a picture.
+    variant icon {
+        /// One of: plus, compose, trash, pin, unpin, search, folder, note, back, more,
+        /// share, edit, check, close, settings, star, archive, download,
+        /// upload, refresh, link, copy, calendar, clock, list, grid, person.
+        symbol(string),
+        /// A data: URL or a path the app serves from its own files.
+        image(string),
+    }
+
+    record menu-item {
+        label: string,
+        icon: option<icon>,
+        /// Sent back to the app as `event.action` when chosen.
+        action: string,
+        tone: tone,
+    }
+
     record stack {
         horizontal: bool,
         gap: size,
@@ -35,20 +53,35 @@ interface ui {
     }
 
     record button {
+        /// Also the button's name for screen readers and its tooltip when
+        /// only the icon shows.
         label: string,
+        icon: option<icon>,
+        icon-only: bool,
         /// Sent back to the app as `event.action` when pressed.
         action: string,
         tone: tone,
         disabled: bool,
+        /// Keys that press the button while its window is focused, like
+        /// `mod+alt+n`. `mod` is Command on a Mac and Ctrl elsewhere.
+        shortcut: option<string>,
+        /// When not empty, pressing the button opens this menu instead of
+        /// sending `action`.
+        menu: list<menu-item>,
     }
 
     record row {
         title: string,
         detail: option<string>,
-        icon: option<string>,
+        icon: option<icon>,
         /// Sent back to the app when the row is chosen.
         action: option<string>,
+        /// Drawn as the chosen row, like the open item in a list beside it.
+        selected: bool,
         trailing: list<node-id>,
+        /// Shown when the row is right-clicked or long-pressed, and from a
+        /// button on the row.
+        menu: list<menu-item>,
     }
 
     record stat {
@@ -56,6 +89,19 @@ interface ui {
         value: string,
         /// From 0 to 1, drawn as a meter.
         fraction: option<f32>,
+    }
+
+    record gauge {
+        label: string,
+        detail: option<string>,
+        /// From 0 to 1, drawn as a ring with the percentage inside.
+        fraction: f32,
+    }
+
+    record sparkline {
+        /// Oldest first, each from 0 to 1, drawn as a line from the bottom
+        /// (0) to the top (1) of the chart. Up to 240 points.
+        points: list<f32>,
     }
 
     record image {
@@ -91,6 +137,47 @@ interface ui {
         required: bool,
     }
 
+    /// A Markdown editor that fills the rest of the screen and styles the text
+    /// as it's typed. Changes are saved for the app without a button: a moment
+    /// after typing stops, and before the window does anything else, it sends
+    /// `action` with the text under `name` in `event.values`.
+    record editor {
+        name: string,
+        value: string,
+        placeholder: option<string>,
+        action: string,
+    }
+
+    /// A small heading over a group of nodes, like "Today" above a list.
+    record section {
+        title: string,
+        children: list<node-id>,
+    }
+
+    /// A search box that sends `action`, with the text under `name` in
+    /// `event.values`, a moment after typing stops, without blocking the window.
+    record search {
+        name: string,
+        value: string,
+        placeholder: option<string>,
+        action: string,
+    }
+
+    enum pane {
+        items,
+        detail,
+    }
+
+    /// A list beside the item it opens, like mail or notes. Narrow windows show
+    /// only the `focus` pane; on the detail pane they show a back button that
+    /// sends `back`.
+    record split {
+        items: node-id,
+        detail: node-id,
+        focus: pane,
+        back: option<string>,
+    }
+
     record form {
         fields: list<node-id>,
         submit: node-id,
@@ -104,10 +191,16 @@ interface ui {
         button(button),
         row(row),
         stat(stat),
+        gauge(gauge),
+        sparkline(sparkline),
         image(image),
         empty(empty),
         field(field),
         form(form),
+        editor(editor),
+        section(section),
+        search(search),
+        split(split),
         divider,
     }
 
@@ -125,11 +218,11 @@ interface ui {
 
     record sidebar-item {
         label: string,
-        /// A data: URL or a path the app serves from its own files.
-        icon: option<string>,
+        icon: option<icon>,
         /// Sent back to the app as `event.action` when chosen.
         action: string,
         current: bool,
+        count: option<u32>,
     }
 
     /// How the window around a screen looks. Each screen picks its own, so a
@@ -139,6 +232,9 @@ interface ui {
         title-style: option<title-style>,
         /// A colour like "#3b82f6", washed behind the large title.
         tint: option<string>,
+        /// A colour like "#f59e0b" for the window's primary buttons, selection,
+        /// cursor and focus rings.
+        accent: option<string>,
         /// Nodes from the screen's tree to show in the window's toolbar, at
         /// its start and its end. They sit beside the title when they fit.
         toolbar-start: list<node-id>,

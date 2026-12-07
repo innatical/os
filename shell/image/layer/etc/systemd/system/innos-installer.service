@@ -1,0 +1,9 @@
+[Unit]
+Description=innatical OS installer
+ConditionKernelCommandLine=boot=live
+Requires=innos-installer.socket
+
+[Service]
+ExecStart=/usr/local/bin/innos-installer
+StandardOutput=journal
+StandardError=journal

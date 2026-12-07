@@ -23,6 +23,7 @@ use crate::{
 };
 
 pub const ADMIN: &str = "admin";
+pub const STANDARD: &str = "standard";
 const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -148,6 +149,83 @@ impl Auth {
         self.store.set_linux_user(name).await
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub async fn linux_name(&self, user: &User) -> Result<Option<String>> {
+        match self.store.mode().await? {
+            Mode::Local => Ok(Some(user.username.clone())),
+            Mode::Setup => Ok(None),
+            Mode::Cloud => {
+                let link = self.store.link().await?;
+                if link.is_some_and(|link| link.account_id == user.id) {
+                    self.store.linux_user().await
+                } else {
+                    Ok(self.store.member(&user.id).await?.map(|m| m.linux_user))
+                }
+            }
+        }
+    }
+
+    pub async fn owner(&self) -> Result<Option<User>> {
+        match self.store.mode().await? {
+            Mode::Setup => Ok(None),
+            Mode::Local => self.store.first_admin().await,
+            Mode::Cloud => Ok(self
+                .store
+                .link()
+                .await?
+                .map(|link| crate::people::owner(&link))),
+        }
+    }
+
+    pub async fn person_for_linux(&self, name: &str) -> Result<Option<User>> {
+        match self.store.mode().await? {
+            Mode::Setup => Ok(None),
+            Mode::Local => self.store.user_named(name).await,
+            Mode::Cloud => {
+                if let Some(link) = self.store.link().await?
+                    && self.store.linux_user().await?.as_deref() == Some(name)
+                {
+                    return Ok(Some(crate::people::owner(&link)));
+                }
+                Ok(self
+                    .store
+                    .members()
+                    .await?
+                    .into_iter()
+                    .find(|member| member.linux_user == name)
+                    .and_then(|member| {
+                        Some(User {
+                            id: member.account_id?,
+                            username: member.email,
+                            role: member.role,
+                        })
+                    }))
+            }
+        }
+    }
+
+    pub async fn add_local(&self, username: &str, password: &str, role: &str) -> Result<User> {
+        let taken = || AppError::Api(StatusCode::CONFLICT, "account_exists");
+        if self.store.password(username).await?.is_some() || self.accounts.find(username).is_some()
+        {
+            return Err(taken());
+        }
+        let hash = hash(password.to_owned()).await?;
+        self.accounts
+            .create(username, username, Some(password))
+            .await?;
+        if role == ADMIN {
+            self.accounts.allow_admin(username, false)?;
+        }
+        self.store
+            .create_user(username, &hash, role)
+            .await?
+            .ok_or_else(taken)
+    }
+
     pub async fn has_password(&self, user: &User) -> Result<bool> {
         Ok(self.store.password_of(&user.id).await?.is_some())
     }
@@ -205,6 +283,7 @@ impl Auth {
             self.accounts
                 .create(username, username, Some(password))
                 .await?;
+            self.accounts.allow_admin(username, false)?;
         }
         let hash = hash(password.to_owned()).await?;
         let user = self
@@ -260,6 +339,22 @@ impl Auth {
         self.store.set_home(user, layout).await
     }
 
+    pub async fn look(&self, user: &str) -> Result<Option<String>> {
+        self.store.look(user).await
+    }
+
+    pub async fn set_look(&self, user: &str, look: &str) -> Result<()> {
+        self.store.set_look(user, look).await
+    }
+
+    pub async fn windows(&self, user: &str) -> Result<Option<String>> {
+        self.store.windows(user).await
+    }
+
+    pub async fn set_windows(&self, user: &str, session: &str) -> Result<()> {
+        self.store.set_windows(user, session).await
+    }
+
     pub async fn dev_tokens(&self) -> Result<Vec<DevToken>> {
         self.store.dev_tokens().await
     }
@@ -310,23 +405,14 @@ impl Auth {
             return Ok(None);
         }
         let user = match self.store.mode().await? {
-            Mode::Cloud => self
-                .store
-                .link()
-                .await?
-                .filter(|link| link.account_id == login.user_id)
-                .map(|link| User {
-                    id: link.account_id,
-                    username: link.account_email,
-                    role: ADMIN.into(),
-                }),
-            Mode::Local => self
-                .store
-                .user(&login.user_id)
-                .await?
-                .filter(|user| user.role == ADMIN),
+            Mode::Cloud => match self.store.link().await? {
+                Some(link) => crate::people::cloud_user(&self.store, &link, &login.user_id).await?,
+                None => None,
+            },
+            Mode::Local => self.store.user(&login.user_id).await?,
             Mode::Setup => None,
-        };
+        }
+        .filter(|user| user.role == ADMIN);
         if user.is_some() {
             self.store.used_file_password(&login.id).await?;
         }

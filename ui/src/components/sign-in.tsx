@@ -45,7 +45,7 @@ export function SignIn({ setup }: { setup: boolean }) {
             </h1>
             {setup ? (
               <p className="text-mist text-pretty">
-                Run <code className="text-foreground">sudo innos setup-code</code> on
+                Run <code className="text-foreground">sudo inn os setup-code</code> on
                 the server to get a new code.
               </p>
             ) : null}

@@ -13,12 +13,15 @@ base64 = "=0.23.1"
 http-body-util = { version = "=0.1.5", features = ["channel"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
+instant-acme = "=0.8.5"
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
+libc = "=0.2.191"
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 password-hash = { version = "=0.6.1", default-features = false }
 mime_guess = { version = "=2.0.5", default-features = false }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rpassword = "=7.5.5"
 rust-embed = { version = "=8.14.0", features = ["mime-guess"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "=1.16.0"
@@ -26,12 +29,12 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha-crypt = "=0.6.0"
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }
-sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk"] }
+sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk", "network"] }
 tar = { version = "=0.4.46", default-features = false }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["full"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
-toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde"] }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "display", "serde"] }
 tokio-util = { version = "=0.7.20", features = ["compat", "io"] }
 tower = { version = "=0.5.3", features = ["util"] }
 tower-http = { version = "=0.7.1", features = ["set-header", "trace"] }
@@ -43,3 +46,13 @@ tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 webpki-roots = "=1.0.12"
 yamux = "=0.14.1"
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+
+[profile.local]
+inherits = "dev"
+debug = "line-tables-only"
+debug-assertions = false
+
+[profile.local.package."*"]
+opt-level = 3

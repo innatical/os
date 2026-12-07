@@ -21,6 +21,8 @@ pub enum AppError {
     Io(#[from] std::io::Error),
     #[error("app: {0}")]
     Native(String),
+    #[error("git: {0}")]
+    Git(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -44,6 +46,10 @@ impl IntoResponse for AppError {
             Self::Native(detail) => (
                 StatusCode::BAD_GATEWAY,
                 json!({ "error": "app_failed", "detail": detail }),
+            ),
+            Self::Git(detail) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "error": "git_failed", "detail": detail }),
             ),
             Self::Innatical(reason) => {
                 tracing::warn!(reason, "request to innatical failed");

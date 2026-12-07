@@ -1,0 +1,12 @@
+[Unit]
+Description=innatical OS installer
+ConditionKernelCommandLine=boot=live
+
+[Socket]
+ListenStream=/run/innos/installer.sock
+SocketUser=root
+SocketGroup=innos
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

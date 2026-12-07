@@ -6,7 +6,10 @@
 !migrations
 !src
 !sdk/wit
+!apps
+!sdk/template
 !docker/start.sh
 !ui
 ui/node_modules
 ui/dist
+apps/*/target

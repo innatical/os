@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+echo innos > /etc/hostname
+groupadd -f render
+touch /etc/subuid /etc/subgid
+useradd -m -s /bin/bash -G video,input,render innos
+passwd -d root
+systemctl enable systemd-networkd.service systemd-resolved.service
+systemctl set-default graphical.target
+systemctl disable ssh.service ssh.socket 2>/dev/null || true
+rm -f /etc/ssh/ssh_host_*

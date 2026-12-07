@@ -1,0 +1,1724 @@
+mod cloud;
+mod deploy;
+pub mod identity;
+mod leave;
+mod net;
+mod peers;
+mod primary;
+mod reach;
+pub use deploy::{
+    About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus, Waiting,
+    Writer,
+};
+pub use reach::Elsewhere;
+pub use traffic::{Certificate, EntryRole, TrafficChange, TrafficState, Tunnel};
+pub mod rows;
+mod storage;
+mod traffic;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr, UdpSocket},
+    path::{Path, PathBuf},
+    sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use axum::http::StatusCode;
+use openraft::{
+    ChangeMembers, Instant, RaftTypeConfig, ServerState,
+    async_runtime::WatchReceiver,
+    errors::{ClientWriteError, RaftError},
+};
+use rustls::ClientConfig;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, RwLock, watch},
+    task::JoinHandle,
+    time::{interval, sleep},
+};
+
+use crate::{
+    edition::{self, Edition},
+    error::{AppError, Result},
+};
+use identity::{Identity, Pinned, Token};
+use net::Link;
+use storage::{LogStore, StateMachine};
+
+openraft::declare_raft_types!(
+    pub Types:
+        D = Command,
+        R = Reply,
+        Node = Member,
+);
+
+pub type Entry = <Types as RaftTypeConfig>::Entry;
+type Raft = openraft::Raft<Types, StateMachine>;
+
+const DOWN_AFTER: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_secs(2);
+const MAX_VOTERS: usize = 5;
+const TICKET_LIFE: Duration = Duration::from_secs(600);
+const SETUP_PORT: u16 = 8090;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub name: String,
+    pub address: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Command {
+    SetSecret(String),
+    SetName(String),
+    AddTicket {
+        hash: String,
+        expires: u64,
+    },
+    UseTicket(String),
+    SetHome(String),
+    Rows(Vec<rows::Change>),
+    Seed(rows::Rows),
+    RowsFrom {
+        changes: Vec<rows::Change>,
+        node: u64,
+        generation: u64,
+    },
+    SeedFrom {
+        tables: rows::Rows,
+        node: u64,
+    },
+    SetMode(String),
+    Restore(Box<Shared>),
+    SetCloud(Option<cloud::Secrets>),
+    SetSyncDevice {
+        node: u64,
+        device: String,
+    },
+    SetFolder {
+        id: String,
+        folder: Option<SharedFolder>,
+    },
+    SetPrimary(Option<u64>),
+    Deploy(deploy::DeployChange),
+    Traffic(traffic::TrafficChange),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFolder {
+    pub path: String,
+    pub label: String,
+    pub servers: Vec<u64>,
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderView {
+    pub me: u64,
+    pub folders: BTreeMap<String, SharedFolder>,
+    pub devices: BTreeMap<u64, String>,
+    pub members: BTreeMap<u64, (String, String)>,
+}
+
+impl std::fmt::Display for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at {}", self.name, self.address)
+    }
+}
+
+impl std::fmt::Display for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::SetSecret(_) => write!(f, "set join secret"),
+            Command::SetName(name) => write!(f, "rename to {name}"),
+            Command::AddTicket { .. } => write!(f, "add a join ticket"),
+            Command::UseTicket(_) => write!(f, "use a join ticket"),
+            Command::SetHome(home) => write!(f, "manage from {home}"),
+            Command::Rows(changes) => write!(f, "change {} rows", changes.len()),
+            Command::Seed(tables) => write!(f, "share {} tables", tables.len()),
+            Command::RowsFrom { changes, .. } => write!(f, "change {} rows", changes.len()),
+            Command::SeedFrom { tables, .. } => write!(f, "share {} tables", tables.len()),
+            Command::SetMode(mode) => write!(f, "run in {mode} mode"),
+            Command::Restore(_) => write!(f, "restore the cluster's state"),
+            Command::SetCloud(Some(_)) => write!(f, "share the innatical Cloud link"),
+            Command::SetCloud(None) => write!(f, "forget the innatical Cloud link"),
+            Command::SetSyncDevice { node, .. } => write!(f, "note {node}'s sync device"),
+            Command::SetFolder {
+                id,
+                folder: Some(_),
+            } => write!(f, "replicate folder {id}"),
+            Command::SetFolder { id, folder: None } => write!(f, "stop replicating folder {id}"),
+            Command::SetPrimary(Some(id)) => write!(f, "prefer {id} as the primary"),
+            Command::SetPrimary(None) => write!(f, "stop preferring a primary"),
+            Command::Deploy(change) => write!(f, "{change}"),
+            Command::Traffic(change) => write!(f, "{change}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Reply {}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shared {
+    pub name: String,
+    pub secret: String,
+    #[serde(default)]
+    pub tickets: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub home: Option<String>,
+    #[serde(default)]
+    pub rows: rows::Rows,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub cloud: Option<cloud::Secrets>,
+    #[serde(default)]
+    pub sync_devices: BTreeMap<u64, String>,
+    #[serde(default)]
+    pub folders: BTreeMap<String, SharedFolder>,
+    #[serde(default)]
+    pub epoch: String,
+    #[serde(default)]
+    pub primary: Option<u64>,
+    #[serde(default)]
+    pub deploy: deploy::DeployState,
+    #[serde(default)]
+    pub traffic: traffic::TrafficState,
+}
+
+impl Shared {
+    fn apply(&mut self, command: &Command) {
+        match command {
+            Command::SetSecret(secret) => self.secret = secret.clone(),
+            Command::SetName(name) => self.name = name.clone(),
+            Command::AddTicket { hash, expires } => {
+                let now = expires.saturating_sub(TICKET_LIFE.as_secs());
+                self.tickets.retain(|_, until| *until > now);
+                self.tickets.insert(hash.clone(), *expires);
+            }
+            Command::UseTicket(hash) => {
+                self.tickets.remove(hash);
+            }
+            Command::SetHome(home) => self.home = Some(home.clone()),
+            Command::Rows(changes) => rows::apply_to(&mut self.rows, changes),
+            Command::Seed(tables) | Command::SeedFrom { tables, .. } => {
+                for (table, rows) in tables {
+                    self.rows
+                        .entry(table.clone())
+                        .or_insert_with(|| rows.clone());
+                }
+            }
+            Command::RowsFrom { changes, .. } => rows::apply_to(&mut self.rows, changes),
+            Command::SetMode(mode) => self.mode = Some(mode.clone()),
+            Command::Restore(shared) => *self = (**shared).clone(),
+            Command::SetCloud(secrets) => self.cloud = secrets.clone(),
+            Command::SetSyncDevice { node, device } => {
+                self.sync_devices.insert(*node, device.clone());
+            }
+            Command::SetFolder { id, folder } => match folder {
+                Some(folder) => {
+                    self.folders.insert(id.clone(), folder.clone());
+                }
+                None => {
+                    self.folders.remove(id);
+                }
+            },
+            Command::SetPrimary(primary) => self.primary = *primary,
+            Command::Deploy(change) => self.deploy.apply(change),
+            Command::Traffic(change) => self.traffic.apply(change),
+        }
+    }
+}
+
+pub fn now() -> u64 {
+    unix_now()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn setup_address(input: &str) -> Option<String> {
+    let address = input.trim();
+    let address = address
+        .strip_prefix("http://")
+        .or_else(|| address.strip_prefix("https://"))
+        .unwrap_or(address)
+        .trim_end_matches('/');
+    let valid = !address.is_empty()
+        && address
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    if !valid {
+        return None;
+    }
+    let has_port = match address.rsplit_once(':') {
+        Some((host, port)) => {
+            !host.ends_with(':')
+                && port.parse::<u16>().is_ok()
+                && (!host.contains(':') || host.ends_with(']'))
+        }
+        None => false,
+    };
+    Some(if has_port {
+        address.to_owned()
+    } else if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{SETUP_PORT}")
+    } else {
+        format!("{address}:{SETUP_PORT}")
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct JoinRequest {
+    secret: String,
+    id: u64,
+    name: String,
+    address: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct JoinReply {
+    identity: Identity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Health {
+    Up,
+    Down,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Voter,
+    Learner,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServerView {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub role: Role,
+    pub health: Health,
+    pub leader: bool,
+    pub me: bool,
+    pub primary: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub name: String,
+    pub home: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub id: String,
+    pub name: String,
+    pub servers: Vec<ServerView>,
+}
+
+struct Running {
+    raft: Raft,
+    identity: Identity,
+    tls: Arc<ClientConfig>,
+    shared: watch::Receiver<Shared>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+pub struct Cluster {
+    data_dir: PathBuf,
+    dir: PathBuf,
+    listen: SocketAddr,
+    advertise: Option<String>,
+    running: RwLock<Option<Arc<Running>>>,
+    busy: Mutex<()>,
+    watching: AtomicBool,
+    mirror: std::sync::OnceLock<rows::Mirror>,
+    sent: std::sync::atomic::AtomicU64,
+    store: std::sync::OnceLock<crate::store::Store>,
+    api: std::sync::OnceLock<axum::Router>,
+    apps: std::sync::OnceLock<Arc<crate::apps::Apps>>,
+    found: reach::Found,
+    pool: Arc<net::Pool>,
+    primary_ready: std::sync::Mutex<Option<std::time::Instant>>,
+    heard: peers::Heard,
+    standby: std::sync::Mutex<peers::Standby>,
+    remote: std::sync::OnceLock<Arc<crate::remote::Remote>>,
+    gate: watch::Sender<bool>,
+    gating: AtomicBool,
+}
+
+fn host_name() -> String {
+    let name: String = sysinfo::System::host_name()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let name = name.trim();
+    if name.is_empty() { "Server" } else { name }.to_owned()
+}
+
+fn outward_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+fn raft_config(cluster: &str) -> Result<Arc<openraft::Config>> {
+    let config = openraft::Config {
+        cluster_name: cluster.to_owned(),
+        heartbeat_interval: 250,
+        election_timeout_min: 1000,
+        election_timeout_max: 2000,
+        enable_pre_vote: Some(true),
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(100),
+        ..Default::default()
+    };
+    Ok(Arc::new(config.validate().map_err(AppError::internal)?))
+}
+
+fn write_error(error: RaftError<Types, ClientWriteError<Types>>) -> AppError {
+    match error {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
+            AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader")
+        }
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(_)) => {
+            AppError::Api(StatusCode::CONFLICT, "membership_changing")
+        }
+        error => AppError::internal(error),
+    }
+}
+
+fn voter_target(servers: usize) -> usize {
+    match servers {
+        0..3 => 1,
+        3..5 => 3,
+        _ => MAX_VOTERS,
+    }
+}
+
+impl Cluster {
+    pub fn new(data_dir: &Path, listen: SocketAddr, advertise: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            data_dir: data_dir.to_owned(),
+            dir: data_dir.join("cluster"),
+            listen,
+            advertise,
+            running: RwLock::default(),
+            busy: Mutex::default(),
+            watching: AtomicBool::new(false),
+            mirror: std::sync::OnceLock::new(),
+            sent: std::sync::atomic::AtomicU64::new(0),
+            store: std::sync::OnceLock::new(),
+            api: std::sync::OnceLock::new(),
+            apps: std::sync::OnceLock::new(),
+            found: reach::Found::default(),
+            pool: Arc::default(),
+            primary_ready: std::sync::Mutex::default(),
+            heard: peers::Heard::default(),
+            standby: std::sync::Mutex::default(),
+            remote: std::sync::OnceLock::new(),
+            gate: watch::Sender::new(true),
+            gating: AtomicBool::new(false),
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.edition() == Edition::Pro
+    }
+
+    pub fn edition(&self) -> Edition {
+        if self.dir.join("identity.json").exists() {
+            Edition::Pro
+        } else {
+            edition::load(&self.data_dir)
+        }
+    }
+
+    pub async fn resume(self: &Arc<Self>) {
+        if !self.enabled() {
+            return;
+        }
+        if let Err(error) = self.start().await {
+            tracing::warn!(%error, "starting the cluster");
+        }
+        self.watch();
+    }
+
+    fn watch(self: &Arc<Self>) {
+        if !self.watching.swap(true, Ordering::SeqCst) {
+            tokio::spawn(self.clone().keep_watching());
+        }
+    }
+
+    pub async fn set_edition(self: &Arc<Self>, chosen: Edition) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        if chosen != Edition::Pro
+            && (self.running.read().await.is_some() || Identity::load(&self.dir)?.is_some())
+        {
+            return Err(AppError::Api(StatusCode::CONFLICT, "in_cluster"));
+        }
+        edition::save(&self.data_dir, chosen)?;
+        if chosen == Edition::Pro {
+            self.watch();
+        }
+        Ok(())
+    }
+
+    fn require_enabled(&self) -> Result<()> {
+        if self.enabled() {
+            Ok(())
+        } else {
+            Err(AppError::Api(StatusCode::FORBIDDEN, "clustering_off"))
+        }
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        if self.running.read().await.is_some() {
+            return Ok(());
+        }
+        if let Some(identity) = Identity::load(&self.dir)?
+            && self.enabled()
+        {
+            self.boot(identity).await?;
+        }
+        Ok(())
+    }
+
+    async fn keep_watching(self: Arc<Self>) {
+        let mut tick = interval(TICK);
+        loop {
+            tick.tick().await;
+            if !self.enabled() {
+                self.watching.store(false, Ordering::SeqCst);
+                return;
+            }
+            if self.running.read().await.is_none()
+                && self.dir.join("identity.json").exists()
+                && let Err(error) = self.start().await
+            {
+                tracing::warn!(%error, "starting the cluster");
+            }
+        }
+    }
+
+    fn advertised(&self, ip: Option<IpAddr>) -> String {
+        if let Some(address) = &self.advertise {
+            return address.clone();
+        }
+        let ip = ip
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            .or_else(outward_ip)
+            .unwrap_or(self.listen.ip());
+        SocketAddr::new(ip, self.listen.port()).to_string()
+    }
+
+    async fn boot(self: &Arc<Self>, identity: Identity) -> Result<Arc<Running>> {
+        let pool = storage::open(&self.dir.join("cluster.db")).await?;
+        let state =
+            StateMachine::load(pool.clone(), self.mirror.get().cloned(), identity.node).await?;
+        let shared = state.shared();
+        let tls = identity.client_config()?;
+        let network = net::Network { tls: tls.clone() };
+        let raft = Raft::new(
+            identity.node,
+            raft_config(&identity.cluster)?,
+            network,
+            LogStore::new(pool),
+            state,
+        )
+        .await
+        .map_err(AppError::internal)?;
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(self.listen).await {
+                Ok(listener) => break listener,
+                Err(error) if tries < 20 && error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tries += 1;
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        tracing::info!(address = %self.listen, "cluster listening");
+        let server = tokio::spawn(net::serve(
+            Arc::downgrade(self),
+            listener,
+            identity.server_config()?,
+        ));
+        let promoter = tokio::spawn(keep_promoting(Arc::downgrade(self)));
+        let listener = tokio::spawn(peers::keep_listening(Arc::downgrade(self)));
+        let mut tasks = vec![server, promoter, listener];
+        if let Some(store) = self.store.get() {
+            tasks.push(tokio::spawn(keep_adopting(
+                store.clone(),
+                self.data_dir.clone(),
+                shared.clone(),
+            )));
+            tasks.push(tokio::spawn(keep_cloud(
+                Arc::downgrade(self),
+                shared.clone(),
+            )));
+        }
+        let running = Arc::new(Running {
+            raft,
+            identity,
+            tls,
+            shared,
+            tasks,
+        });
+        *self.running.write().await = Some(running.clone());
+        Ok(running)
+    }
+
+    async fn current(&self) -> Result<Arc<Running>> {
+        self.running
+            .read()
+            .await
+            .clone()
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))
+    }
+
+    async fn raft(&self) -> Option<Raft> {
+        self.running.read().await.as_ref().map(|r| r.raft.clone())
+    }
+
+    pub async fn create(self: &Arc<Self>, name: &str) -> Result<()> {
+        self.require_enabled()?;
+        let _busy = self.busy.lock().await;
+        if self.running.read().await.is_some() || Identity::load(&self.dir)?.is_some() {
+            return Err(AppError::Api(StatusCode::CONFLICT, "already_in_cluster"));
+        }
+        let identity = Identity::create(identity::random_id()?)?;
+        let me = Member {
+            name: host_name(),
+            address: self.advertised(None),
+            fingerprint: identity.own_fingerprint()?,
+        };
+        identity.save(&self.dir)?;
+        let running = self.boot(identity).await?;
+        let members = BTreeMap::from([(running.identity.node, me)]);
+        running
+            .raft
+            .initialize(members)
+            .await
+            .map_err(AppError::internal)?;
+        let mut metrics = running.raft.metrics();
+        while metrics.borrow_watched().current_leader != Some(running.identity.node) {
+            metrics.changed().await.map_err(AppError::internal)?;
+        }
+        let name = name.trim();
+        let name = if name.is_empty() { "Cluster" } else { name };
+        for command in [
+            Command::SetName(name.to_owned()),
+            Command::SetSecret(identity::random_secret()?),
+        ] {
+            running
+                .raft
+                .client_write(command)
+                .await
+                .map_err(write_error)?;
+        }
+        if let Some(mirror) = self.mirror.get() {
+            running
+                .raft
+                .client_write(Command::SeedFrom {
+                    tables: rows::everything(&mirror.pool).await?,
+                    node: running.identity.node,
+                })
+                .await
+                .map_err(write_error)?;
+        }
+        Ok(())
+    }
+
+    async fn seed_missing(&self) -> Result<()> {
+        let (Some(mirror), Some(running)) = (self.mirror.get(), self.running.read().await.clone())
+        else {
+            return Ok(());
+        };
+        if !Self::is_leader(&running) {
+            return Ok(());
+        }
+        let known: Vec<String> = running.shared.borrow().rows.keys().cloned().collect();
+        let missing: rows::Rows = rows::everything(&mirror.pool)
+            .await?
+            .into_iter()
+            .filter(|(table, _)| !known.contains(table))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.write(Command::SeedFrom {
+            tables: missing,
+            node: running.identity.node,
+        })
+        .await
+    }
+
+    pub fn replicate(
+        self: &Arc<Self>,
+        store: &crate::store::Store,
+        accounts: Option<crate::accounts::Accounts>,
+    ) {
+        let mirror = rows::Mirror {
+            pool: store.pool(),
+            accounts,
+            generation: store.generation(),
+        };
+        if self.mirror.set(mirror).is_err() {
+            return;
+        }
+        let _ = self.store.set(store.clone());
+        if let Some(changes) = store.watch_changes() {
+            tokio::spawn(keep_replicating(Arc::downgrade(self), changes));
+        }
+    }
+
+    async fn send_changes(&self, touched: Vec<rows::Touched>) -> Result<()> {
+        let (Some(mirror), Some(running)) = (self.mirror.get(), self.running.read().await.clone())
+        else {
+            return Ok(());
+        };
+        let generation = mirror.now();
+        let shared = running.shared.borrow().rows.clone();
+        let mut changes: Vec<rows::Change> = Vec::new();
+        for touched in &touched {
+            let local = rows::matching(&mirror.pool, touched).await?;
+            for change in rows::diff(touched, local, &shared) {
+                changes.retain(|c| c.table != change.table || c.key != change.key);
+                changes.push(change);
+            }
+        }
+        if !changes.is_empty() {
+            self.write(Command::RowsFrom {
+                changes,
+                node: running.identity.node,
+                generation,
+            })
+            .await?;
+        }
+        self.sent.store(generation, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn reconcile(&self) -> Result<()> {
+        let (Some(mirror), Some(running)) = (self.mirror.get(), self.running.read().await.clone())
+        else {
+            return Ok(());
+        };
+        if mirror.now() != self.sent.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let shared = running.shared.borrow().rows.clone();
+        let local = rows::everything(&mirror.pool).await?;
+        let drifted = shared
+            .iter()
+            .any(|(table, rows)| local.get(table).is_some_and(|mine| mine != rows));
+        if drifted && mirror.now() == self.sent.load(Ordering::SeqCst) {
+            tracing::info!("bringing this server's copy back in step with the cluster");
+            mirror.reset(&shared).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn join(self: &Arc<Self>, token: &str) -> Result<()> {
+        self.require_enabled()?;
+        let _busy = self.busy.lock().await;
+        if self.running.read().await.is_some() || Identity::load(&self.dir)?.is_some() {
+            return Err(AppError::Api(StatusCode::CONFLICT, "already_in_cluster"));
+        }
+        let identity = request_join(token, |ip| self.advertised(ip)).await?;
+        if let Some(mirror) = self.mirror.get() {
+            mirror.clear().await?;
+        }
+        identity.save(&self.dir)?;
+        let running = self.boot(identity).await?;
+        let mut metrics = running.raft.metrics();
+        let me = running.identity.node;
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            while metrics
+                .borrow_watched()
+                .membership_config
+                .membership()
+                .get_node(&me)
+                .is_none()
+            {
+                if metrics.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn leader(&self, running: &Running) -> Result<(u64, Member)> {
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let leader = metrics
+            .current_leader
+            .ok_or(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"))?;
+        let member = metrics
+            .membership_config
+            .membership()
+            .get_node(&leader)
+            .cloned()
+            .ok_or(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"))?;
+        Ok((leader, member))
+    }
+
+    async fn forward<B: Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        running: &Running,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let (leader, member) = self.leader(running).await?;
+        let mut link = Link::new(
+            &member.address,
+            &identity::node_name(leader),
+            running.tls.clone(),
+        );
+        Ok(link.call(path, body, Duration::from_secs(15)).await?)
+    }
+
+    fn is_leader(running: &Running) -> bool {
+        running.raft.metrics().borrow_watched().current_leader == Some(running.identity.node)
+    }
+
+    async fn write(&self, command: Command) -> Result<()> {
+        retry(|| async { self.write_once(command.clone()).await.map(drop) }).await
+    }
+
+    async fn write_once(&self, command: Command) -> Result<Option<u64>> {
+        let running = self.current().await?;
+        if !Self::is_leader(&running) {
+            let index: Option<u64> = self.forward(&running, "/forward/write", &command).await?;
+            if let Some(index) = index {
+                let _ = running
+                    .raft
+                    .wait(Some(Duration::from_secs(2)))
+                    .applied_index_at_least(Some(index), "a forwarded write")
+                    .await;
+            }
+            return Ok(index);
+        }
+        let written = running
+            .raft
+            .client_write(command)
+            .await
+            .map_err(write_error)?;
+        Ok(Some(written.log_id.index))
+    }
+
+    async fn accept_join(&self, request: JoinRequest) -> Result<JoinReply> {
+        let running = self.current().await?;
+        if !Self::is_leader(&running) {
+            return self.forward(&running, "/join", &request).await;
+        }
+        let (secret, ticket) = {
+            let shared = running.shared.borrow();
+            let hash = identity::fingerprint(request.secret.as_bytes());
+            let ticket = shared
+                .tickets
+                .get(&hash)
+                .is_some_and(|until| *until > unix_now())
+                .then_some(hash);
+            (shared.secret.clone(), ticket)
+        };
+        let main = !secret.is_empty()
+            && verify_slices_are_equal(secret.as_bytes(), request.secret.as_bytes()).is_ok();
+        if !main && ticket.is_none() {
+            return Err(AppError::Api(StatusCode::FORBIDDEN, "invalid_token"));
+        }
+        if let Some(hash) = ticket {
+            running
+                .raft
+                .client_write(Command::UseTicket(hash))
+                .await
+                .map_err(write_error)?;
+        }
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        if membership.membership().get_node(&request.id).is_some() {
+            return Err(AppError::Api(StatusCode::CONFLICT, "already_in_cluster"));
+        }
+        let credentials = running.identity.issue(request.id)?;
+        let member = Member {
+            name: request.name.chars().take(64).collect(),
+            address: request.address,
+            fingerprint: credentials.fingerprint,
+        };
+        running
+            .raft
+            .add_learner(request.id, member, false)
+            .await
+            .map_err(write_error)?;
+        Ok(JoinReply {
+            identity: Identity {
+                node: request.id,
+                cert_pem: credentials.cert_pem,
+                key_pem: credentials.key_pem,
+                ..running.identity.clone()
+            },
+        })
+    }
+
+    async fn may_hold_tunnel(&self) -> bool {
+        if !self.in_cluster() {
+            return true;
+        }
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        let me = running.identity.node;
+        let leader = running.raft.metrics().borrow_watched().current_leader;
+        if leader == Some(me) || leader.is_some_and(|leader| !self.down(leader)) {
+            *self.standby.lock().unwrap() = peers::Standby::default();
+            return leader == Some(me);
+        }
+        let since = *self
+            .standby
+            .lock()
+            .unwrap()
+            .leaderless
+            .get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < peers::STANDBY_AFTER {
+            return false;
+        }
+        let holding = *self.gate.borrow();
+        let may = self.standby_may_hold(me, holding).await;
+        if may && !holding {
+            tracing::info!(
+                "no leader can be reached, so this server answers the Cloud address until the cluster recovers"
+            );
+        }
+        may
+    }
+
+    pub fn tunnel_gate(self: &Arc<Self>) -> watch::Receiver<bool> {
+        if !self.gating.swap(true, Ordering::SeqCst) {
+            tokio::spawn(keep_gating(Arc::downgrade(self)));
+        }
+        self.gate.subscribe()
+    }
+
+    async fn sync_cloud(&self) -> Result<()> {
+        let (Some(store), Some(running)) = (self.store.get(), self.running.read().await.clone())
+        else {
+            return Ok(());
+        };
+        let shared = running.shared.borrow().clone();
+        let me = running.identity.node;
+        let leader = Self::is_leader(&running);
+        let linked_here = store.link().await?.is_some();
+        let link_known = shared.rows.contains_key("link");
+        let linked_there = shared.rows.get("link").is_some_and(|rows| !rows.is_empty());
+        let unlinked = link_known && !linked_there;
+        let mine = cloud::local(&self.data_dir, store)
+            .await?
+            .map(|secrets| cloud::Secrets {
+                origin: me,
+                ..secrets
+            });
+        let accounts = self.mirror.get().and_then(|m| m.accounts.as_ref());
+        let same = |a: &cloud::Secrets, b: &cloud::Secrets| {
+            a.key == b.key && a.tls == b.tls && a.linux_user == b.linux_user
+        };
+        match (&shared.cloud, &mine) {
+            (Some(_), _) if unlinked && leader => self.write(Command::SetCloud(None)).await,
+            (None, Some(mine)) if linked_here && !unlinked => {
+                self.write(Command::SetCloud(Some(mine.clone()))).await
+            }
+            (Some(theirs), Some(mine)) if same(theirs, mine) => Ok(()),
+            (Some(theirs), Some(mine)) if linked_here && theirs.origin == me => {
+                self.write(Command::SetCloud(Some(mine.clone()))).await
+            }
+            (Some(theirs), Some(mine)) if leader && theirs.key == mine.key => {
+                let renewed = cloud::Secrets {
+                    origin: theirs.origin,
+                    ..mine.clone()
+                };
+                self.write(Command::SetCloud(Some(renewed))).await
+            }
+            (Some(theirs), _) if linked_there && theirs.origin != me && theirs.origin != 0 => {
+                cloud::adopt(&self.data_dir, store, accounts, theirs).await
+            }
+            (None, Some(_)) if unlinked && !linked_here => {
+                cloud::forget(&self.data_dir, store).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn serve_api(&self, router: axum::Router) {
+        let _ = self.api.set(router);
+    }
+
+    pub async fn me(&self) -> Option<u64> {
+        self.running.read().await.as_ref().map(|r| r.identity.node)
+    }
+
+    async fn serve_locally(
+        &self,
+        person: crate::store::User,
+        client: SocketAddr,
+        mut request: axum::extract::Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        use tower::ServiceExt;
+        let Some(router) = self.api.get().cloned() else {
+            return AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "not_ready").into_response();
+        };
+        request
+            .headers_mut()
+            .remove(axum::http::header::AUTHORIZATION);
+        request.headers_mut().remove(axum::http::header::COOKIE);
+        request
+            .extensions_mut()
+            .insert(crate::api::Forwarded(person));
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(client));
+        match router.oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
+    }
+
+    pub async fn relay(
+        &self,
+        server: u64,
+        person: crate::store::User,
+        client: SocketAddr,
+        mut request: axum::extract::Request,
+    ) -> Result<axum::response::Response> {
+        let running = self.current().await?;
+        if server == running.identity.node {
+            return Ok(self.serve_locally(person, client, request).await);
+        }
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let member = membership
+            .membership()
+            .get_node(&server)
+            .cloned()
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"))?;
+        let host = member
+            .address
+            .rsplit_once(':')
+            .map_or(member.address.as_str(), |(host, _)| host)
+            .to_owned();
+        let headers = request.headers_mut();
+        headers.remove(axum::http::header::AUTHORIZATION);
+        headers.remove(axum::http::header::COOKIE);
+        if let Ok(host) = host.parse() {
+            headers.insert(axum::http::header::HOST, host);
+        }
+        let who = serde_json::json!({
+            "id": person.id,
+            "username": person.username,
+            "role": person.role,
+        })
+        .to_string();
+        headers.insert(net::PERSON, who.parse().map_err(AppError::internal)?);
+        headers.insert(
+            net::CLIENT,
+            client.to_string().parse().map_err(AppError::internal)?,
+        );
+        Ok(self
+            .pool
+            .send(
+                &member.address,
+                &identity::node_name(server),
+                running.tls.clone(),
+                request,
+            )
+            .await?
+            .map(axum::body::Body::new))
+    }
+
+    async fn is_member(&self, fingerprint: &str) -> bool {
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        membership
+            .membership()
+            .nodes()
+            .any(|(_, member)| member.fingerprint == fingerprint)
+    }
+
+    async fn health(&self) -> Result<BTreeMap<u64, Health>> {
+        let running = self.current().await?;
+        if !Self::is_leader(&running) {
+            let leader = running.raft.metrics().borrow_watched().current_leader;
+            if leader.is_some_and(|leader| !self.down(leader))
+                && let Ok(health) = self.forward(&running, "/forward/health", &()).await
+            {
+                return Ok(health);
+            }
+            let membership = running
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .clone();
+            return Ok(membership
+                .membership()
+                .nodes()
+                .map(|(id, _)| {
+                    let health = if *id == running.identity.node || self.alive(*id) {
+                        Health::Up
+                    } else if self.down(*id) {
+                        Health::Down
+                    } else {
+                        Health::Unknown
+                    };
+                    (*id, health)
+                })
+                .collect());
+        }
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let heartbeats = metrics.heartbeat.clone().unwrap_or_default();
+        Ok(metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| {
+                let health = if *id == running.identity.node {
+                    Health::Up
+                } else {
+                    match heartbeats.get(id) {
+                        Some(Some(at)) if at.elapsed() < DOWN_AFTER => Health::Up,
+                        _ => Health::Down,
+                    }
+                };
+                (*id, health)
+            })
+            .collect())
+    }
+
+    pub async fn view(&self) -> Result<Option<View>> {
+        let Some(running) = self.running.read().await.clone() else {
+            return Ok(None);
+        };
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let health = self.health().await.unwrap_or_default();
+        let membership = metrics.membership_config.membership();
+        let voters: BTreeSet<u64> = membership.voter_ids().collect();
+        let primary = running.shared.borrow().primary;
+        let mut servers: Vec<ServerView> = membership
+            .nodes()
+            .map(|(id, member)| ServerView {
+                id: id.to_string(),
+                name: member.name.clone(),
+                address: member.address.clone(),
+                role: if voters.contains(id) {
+                    Role::Voter
+                } else {
+                    Role::Learner
+                },
+                health: health.get(id).copied().unwrap_or(Health::Unknown),
+                leader: metrics.current_leader == Some(*id) && !self.down(*id),
+                me: *id == running.identity.node,
+                primary: primary == Some(*id),
+            })
+            .collect();
+        servers.sort_by(|a, b| b.me.cmp(&a.me).then_with(|| a.name.cmp(&b.name)));
+        Ok(Some(View {
+            id: running.identity.cluster.clone(),
+            name: running.shared.borrow().name.clone(),
+            servers,
+        }))
+    }
+
+    pub async fn token(&self) -> Result<String> {
+        let running = self.current().await?;
+        let secret = running.shared.borrow().secret.clone();
+        if secret.is_empty() {
+            return Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"));
+        }
+        self.token_with(&running, secret)
+    }
+
+    pub async fn ticket(&self) -> Result<String> {
+        let secret = identity::random_secret()?;
+        self.write(Command::AddTicket {
+            hash: identity::fingerprint(secret.as_bytes()),
+            expires: unix_now() + TICKET_LIFE.as_secs(),
+        })
+        .await?;
+        let running = self.current().await?;
+        self.token_with(&running, secret)
+    }
+
+    pub async fn add_server(&self, address: &str, code: &str) -> Result<()> {
+        let address = setup_address(address)
+            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_address"))?;
+        let token = self.ticket().await?;
+        let http = crate::remote::http_client(None).map_err(AppError::internal)?;
+        let request = hyper::Request::post(format!("http://{address}/api/setup/cluster/join"))
+            .header(
+                hyper::header::AUTHORIZATION,
+                format!("Setup {}", code.trim()),
+            )
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(hyper::body::Bytes::from(
+                serde_json::json!({ "token": token }).to_string(),
+            )))
+            .map_err(AppError::internal)?;
+        let host = address
+            .rsplit_once(':')
+            .map_or(address.as_str(), |(host, _)| host)
+            .trim_matches(['[', ']']);
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let unreachable = || {
+            AppError::Api(
+                StatusCode::BAD_GATEWAY,
+                if loopback {
+                    "loopback_address"
+                } else {
+                    "setup_unreachable"
+                },
+            )
+        };
+        let response = tokio::time::timeout(Duration::from_secs(60), http.request(request))
+            .await
+            .map_err(|_| unreachable())?
+            .map_err(|_| unreachable())?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = http_body_util::BodyExt::collect(http_body_util::Limited::new(
+            response.into_body(),
+            64 * 1024,
+        ))
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        Err(match (status, code.as_str()) {
+            (_, "wrong_setup_code") => AppError::Api(StatusCode::FORBIDDEN, "wrong_setup_code"),
+            (_, "rate_limited") => AppError::Api(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            (_, "already_in_cluster") => AppError::Api(StatusCode::CONFLICT, "already_in_cluster"),
+            (_, "server_unreachable") => {
+                AppError::Api(StatusCode::BAD_GATEWAY, "cluster_unreachable")
+            }
+            (
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::UNAUTHORIZED,
+                _,
+            ) => AppError::Api(StatusCode::CONFLICT, "already_set_up"),
+            _ => AppError::internal(format!("the new server refused with {status} {code}")),
+        })
+    }
+
+    fn token_with(&self, running: &Running, secret: String) -> Result<String> {
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let mut addresses: Vec<String> = membership
+            .membership()
+            .nodes()
+            .map(|(_, member)| member.address.clone())
+            .collect();
+        addresses.dedup();
+        Ok(Token {
+            ca: running.identity.ca_fingerprint()?,
+            secret,
+            addresses,
+        }
+        .encode())
+    }
+
+    pub async fn rotate_token(&self) -> Result<String> {
+        self.write(Command::SetSecret(identity::random_secret()?))
+            .await?;
+        let running = self.current().await?;
+        let mut shared = running.shared.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), shared.changed()).await;
+        self.token().await
+    }
+
+    pub fn in_cluster(&self) -> bool {
+        self.dir.join("identity.json").exists()
+    }
+
+    pub async fn settled(&self) -> bool {
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        let shared = running.shared.borrow();
+        let people = shared
+            .rows
+            .get("users")
+            .is_some_and(|rows| !rows.is_empty());
+        shared.cloud.is_some() || (shared.mode.as_deref() == Some("local") && people)
+    }
+
+    pub async fn summary(&self) -> Option<Summary> {
+        if !self.settled().await {
+            return None;
+        }
+        let running = self.running.read().await.clone()?;
+        let shared = running.shared.borrow();
+        Some(Summary {
+            name: shared.name.clone(),
+            home: shared.home.clone(),
+        })
+    }
+
+    pub async fn folder_view(&self) -> Option<FolderView> {
+        let running = self.running.read().await.clone()?;
+        let shared = running.shared.borrow().clone();
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let members = membership
+            .membership()
+            .nodes()
+            .map(|(id, member)| {
+                let host = member
+                    .address
+                    .rsplit_once(':')
+                    .map_or(member.address.as_str(), |(host, _)| host)
+                    .to_owned();
+                (*id, (member.name.clone(), host))
+            })
+            .collect();
+        Some(FolderView {
+            me: running.identity.node,
+            folders: shared.folders,
+            devices: shared.sync_devices,
+            members,
+        })
+    }
+
+    pub async fn set_sync_device(&self, node: u64, device: &str) -> Result<()> {
+        self.write(Command::SetSyncDevice {
+            node,
+            device: device.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn set_folder(&self, id: &str, folder: Option<SharedFolder>) -> Result<()> {
+        self.write(Command::SetFolder {
+            id: id.to_owned(),
+            folder,
+        })
+        .await
+    }
+
+    pub async fn set_mode(&self, mode: &str) -> Result<()> {
+        let running = self.current().await?;
+        if running.shared.borrow().mode.as_deref() == Some(mode) {
+            return Ok(());
+        }
+        self.write(Command::SetMode(mode.to_owned())).await
+    }
+
+    pub async fn set_home(&self, home: &str) -> Result<()> {
+        let running = self.current().await?;
+        if running.shared.borrow().home.as_deref() == Some(home) {
+            return Ok(());
+        }
+        self.write(Command::SetHome(home.to_owned())).await
+    }
+
+    pub async fn rename(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+        }
+        self.write(Command::SetName(name.to_owned())).await
+    }
+
+    pub async fn remove(&self, id: u64) -> Result<()> {
+        retry(|| self.remove_once(id)).await
+    }
+
+    async fn remove_once(&self, id: u64) -> Result<()> {
+        let running = self.current().await?;
+        if id == running.identity.node {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "cannot_remove_self"));
+        }
+        self.refuse_if_primary_online(id).await?;
+        if !Self::is_leader(&running) {
+            return self.forward(&running, "/forward/remove", &id).await;
+        }
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let membership = membership.membership();
+        if membership.get_node(&id).is_none() {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"));
+        }
+        if membership.voter_ids().any(|voter| voter == id) {
+            running
+                .raft
+                .change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([id])), true)
+                .await
+                .map_err(write_error)?;
+        }
+        running
+            .raft
+            .change_membership(ChangeMembers::RemoveNodes(BTreeSet::from([id])), false)
+            .await
+            .map_err(write_error)?;
+        running
+            .raft
+            .client_write(Command::SetSecret(identity::random_secret()?))
+            .await
+            .map_err(write_error)?;
+        if running.shared.borrow().primary == Some(id) {
+            running
+                .raft
+                .client_write(Command::SetPrimary(None))
+                .await
+                .map_err(write_error)?;
+        }
+        Ok(())
+    }
+
+    async fn promote(&self) -> Result<()> {
+        let Some(running) = self.running.read().await.clone() else {
+            return Ok(());
+        };
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        if metrics.state != ServerState::Leader {
+            return Ok(());
+        }
+        if self.steer_toward_primary(&running).await? {
+            return Ok(());
+        }
+        let membership = metrics.membership_config.membership();
+        let voters: BTreeSet<u64> = membership.voter_ids().collect();
+        let learners: Vec<u64> = membership.non_write_voter_ids().collect();
+        let wanted = voter_target(voters.len() + learners.len());
+        if voters.len() >= wanted || learners.is_empty() {
+            return Ok(());
+        }
+        let health = self.health().await?;
+        let last = metrics.last_log_index.unwrap_or_default();
+        let replication = metrics.replication.clone().unwrap_or_default();
+        let ready: BTreeSet<u64> = learners
+            .into_iter()
+            .filter(|id| health.get(id) == Some(&Health::Up))
+            .filter(|id| {
+                replication
+                    .get(id)
+                    .and_then(|matched| matched.as_ref())
+                    .is_some_and(|matched| matched.index() + 10 >= last)
+            })
+            .take(wanted - voters.len())
+            .collect();
+        if voters.len() + ready.len() < wanted {
+            return Ok(());
+        }
+        running
+            .raft
+            .change_membership(ChangeMembers::AddVoterIds(ready), true)
+            .await
+            .map_err(write_error)?;
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        if let Some(running) = self.running.write().await.take() {
+            let _ = running.raft.shutdown().await;
+        }
+    }
+
+    pub async fn recover(self: &Arc<Self>) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let running = self
+            .running
+            .write()
+            .await
+            .take()
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
+        let mut shared = running.shared.borrow().clone();
+        shared.epoch = identity::random_secret()?;
+        shared.secret = identity::random_secret()?;
+        shared.tickets.clear();
+        if shared.primary != Some(running.identity.node) {
+            shared.primary = None;
+        }
+        let identity = running.identity.clone();
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let me = membership
+            .membership()
+            .get_node(&identity.node)
+            .cloned()
+            .unwrap_or_else(|| Member {
+                name: host_name(),
+                address: self.advertised(None),
+                fingerprint: identity.own_fingerprint().unwrap_or_default(),
+            });
+        let _ = running.raft.shutdown().await;
+        drop(running);
+        for name in ["cluster.db", "cluster.db-wal", "cluster.db-shm"] {
+            crate::auth::remove(&self.dir.join(name))?;
+        }
+        let running = self.boot(identity).await?;
+        running
+            .raft
+            .initialize(BTreeMap::from([(running.identity.node, me)]))
+            .await
+            .map_err(AppError::internal)?;
+        let mut metrics = running.raft.metrics();
+        while metrics.borrow_watched().current_leader != Some(running.identity.node) {
+            metrics.changed().await.map_err(AppError::internal)?;
+        }
+        running
+            .raft
+            .client_write(Command::Restore(Box::new(shared)))
+            .await
+            .map_err(write_error)?;
+        tracing::warn!("recovered the cluster with only this server");
+        Ok(())
+    }
+}
+
+async fn retry<F, Fut>(mut attempt: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut left = 20;
+    loop {
+        match attempt().await {
+            Err(AppError::Api(_, "no_leader" | "membership_changing" | "server_unreachable"))
+                if left > 0 =>
+            {
+                left -= 1;
+                sleep(Duration::from_millis(300)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn keep_cloud(cluster: std::sync::Weak<Cluster>, mut shared: watch::Receiver<Shared>) {
+    loop {
+        shared.mark_unchanged();
+        let Some(strong) = cluster.upgrade() else {
+            return;
+        };
+        if let Err(error) = strong.reconcile().await {
+            tracing::warn!(%error, "checking this server's copy of the cluster");
+        }
+        if let Err(error) = strong.seed_missing().await {
+            tracing::warn!(%error, "sharing newly shared tables");
+        }
+        if let Err(error) = strong.sync_cloud().await {
+            tracing::warn!(%error, "keeping the innatical Cloud link in step");
+        }
+        drop(strong);
+        tokio::select! {
+            changed = shared.changed() => if changed.is_err() { return },
+            () = sleep(Duration::from_secs(5)) => {}
+        }
+    }
+}
+
+async fn keep_gating(cluster: std::sync::Weak<Cluster>) {
+    let mut tick = interval(Duration::from_millis(250));
+    loop {
+        tick.tick().await;
+        let Some(cluster) = cluster.upgrade() else {
+            return;
+        };
+        let allowed = cluster.may_hold_tunnel().await;
+        cluster.gate.send_if_modified(|now| {
+            let changed = *now != allowed;
+            *now = allowed;
+            changed
+        });
+    }
+}
+
+async fn keep_adopting(
+    store: crate::store::Store,
+    data_dir: PathBuf,
+    mut shared: watch::Receiver<Shared>,
+) {
+    loop {
+        let local = shared.borrow_and_update().mode.as_deref() == Some("local");
+        if local && let Ok(crate::store::Mode::Setup) = store.mode().await {
+            match store.set_mode(crate::store::Mode::Local).await {
+                Ok(()) => {
+                    let _ = crate::auth::remove(&data_dir.join("setup-code"));
+                    tracing::info!("using the cluster's people, so this server is set up");
+                }
+                Err(error) => tracing::warn!(%error, "adopting the cluster's mode"),
+            }
+        }
+        if shared.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn keep_replicating(
+    cluster: std::sync::Weak<Cluster>,
+    mut changes: tokio::sync::mpsc::UnboundedReceiver<rows::Touched>,
+) {
+    while let Some(first) = changes.recv().await {
+        let mut batch = vec![first];
+        while let Ok(more) = changes.try_recv() {
+            batch.push(more);
+        }
+        let Some(cluster) = cluster.upgrade() else {
+            return;
+        };
+        if let Err(error) = cluster.send_changes(batch).await {
+            tracing::warn!(%error, "sharing changes with the cluster");
+        }
+    }
+}
+
+async fn keep_promoting(cluster: std::sync::Weak<Cluster>) {
+    let mut tick = interval(TICK);
+    loop {
+        tick.tick().await;
+        let Some(cluster) = cluster.upgrade() else {
+            return;
+        };
+        if let Err(error) = cluster.promote().await {
+            tracing::debug!(%error, "promoting servers");
+        }
+    }
+}
+
+pub async fn request_join(
+    token: &str,
+    advertised: impl Fn(Option<IpAddr>) -> String,
+) -> Result<Identity> {
+    let token =
+        Token::decode(token).ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_token"))?;
+    let tls = Pinned::client_config(&token.ca)?;
+    let id = identity::random_id()?;
+    let mut last = AppError::Api(StatusCode::BAD_GATEWAY, "server_unreachable");
+    for address in &token.addresses {
+        let mut link = Link::new(address, identity::JOIN_NAME, tls.clone());
+        let local = match link.connect().await {
+            Ok(local) => local,
+            Err(error) => {
+                last = error.into();
+                continue;
+            }
+        };
+        let request = JoinRequest {
+            secret: token.secret.clone(),
+            id,
+            name: host_name(),
+            address: advertised(Some(local.ip())),
+        };
+        match link
+            .call::<_, JoinReply>("/join", &request, Duration::from_secs(20))
+            .await
+        {
+            Ok(reply)
+                if reply.identity.ca_fingerprint()? == token.ca && reply.identity.node == id =>
+            {
+                return Ok(reply.identity);
+            }
+            Ok(_) => return Err(AppError::internal("the cluster sent the wrong identity")),
+            Err(error) => {
+                last = error.into();
+                if matches!(last, AppError::Api(StatusCode::FORBIDDEN, _)) {
+                    return Err(last);
+                }
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    Err(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_addresses_get_the_setup_port() {
+        let cases = [
+            ("192.168.1.20", Some("192.168.1.20:8090")),
+            (" http://tower.local:8091/ ", Some("tower.local:8091")),
+            ("server-2", Some("server-2:8090")),
+            ("fd00::2", Some("[fd00::2]:8090")),
+            ("[fd00::2]:9000", Some("[fd00::2]:9000")),
+            ("", None),
+            ("evil.com/path", None),
+            ("a b", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(setup_address(input).as_deref(), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn voter_counts_stay_odd() {
+        assert_eq!(
+            (1..=7).map(voter_target).collect::<Vec<_>>(),
+            [1, 1, 3, 3, 5, 5, 5]
+        );
+    }
+}

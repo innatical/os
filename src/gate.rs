@@ -1,4 +1,9 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Router,
@@ -8,31 +13,46 @@ use axum::{
         HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header,
         uri::PathAndQuery,
     },
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Json, Response},
 };
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use serde_json::json;
 use tokio::{net::TcpStream, time::timeout};
 use tower::ServiceExt;
 
 use crate::{
-    api::Owner,
-    apps::Apps,
+    api::CloudUser,
+    apps::{Apps, Target},
+    cluster::Cluster,
     dav,
     error::{AppError, Result},
+    people,
     remote::Remote,
-    store::{Link, Store},
+    store::{Link, Screen, Store, User},
     visits,
 };
 
 const VISIT: &str = "__Host-innos_visit";
 const LOGIN: &str = "__Host-innos_login";
-const OURS: &str = "__Host-innos_";
+pub(crate) const OURS: &str = "__Host-innos_";
 const APP_VISIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const DASHBOARD_VISIT: Duration = Duration::from_secs(12 * 60 * 60);
 const CONNECT: Duration = Duration::from_secs(10);
 const CALLBACK: &str = "/_innatical/callback";
 const LOGOUT: &str = "/_innatical/logout";
+const CONFIRM: &str = "/_innatical/confirm";
+const CONFIRMED: &str = "/_innatical/confirmed";
+const CLOSE: &str = "/_innatical/close.js";
+const EMBED: &str = "/_innatical/embed/";
+pub(crate) const ENTER: &str = "/_innatical/enter";
+pub(crate) const SOCKET: &str = "/_innatical/socket";
+pub(crate) const HOLDER: &str = "/_innatical/holder";
+const TICKET: Duration = Duration::from_secs(60);
+const CONFIRMED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Confirmed</title>\
+<p>Confirmed. You can close this window.</p><script src=\"/_innatical/close.js\"></script>";
+const CLOSE_SCRIPT: &str = "window.opener?.postMessage(\"innatical-confirmed\", location.origin);\
+window.close();";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Via {
@@ -50,7 +70,35 @@ pub struct Gate {
     pub store: Store,
     pub remote: Arc<Remote>,
     pub apps: Arc<Apps>,
+    pub cluster: Arc<Cluster>,
     pub dashboard: Router,
+    pub desktop_dev: Option<String>,
+    pub tickets: Tickets,
+}
+
+struct Ticket {
+    host: String,
+    account_id: String,
+    auth_at: Option<i64>,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub struct Tickets(Mutex<HashMap<Vec<u8>, Ticket>>);
+
+impl Tickets {
+    fn issue(&self, ticket: Ticket) -> Result<String> {
+        let secret = visits::random()?;
+        let mut held = self.0.lock().unwrap();
+        held.retain(|_, t| t.expires > Instant::now());
+        held.insert(visits::sha256(&secret), ticket);
+        Ok(secret)
+    }
+
+    fn redeem(&self, secret: &str, host: &str) -> Option<Ticket> {
+        let ticket = self.0.lock().unwrap().remove(&visits::sha256(secret))?;
+        (ticket.host == host && ticket.expires > Instant::now()).then_some(ticket)
+    }
 }
 
 fn page(status: StatusCode, text: &'static str) -> Response {
@@ -66,17 +114,29 @@ fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|pair| pair.trim().split_once('='))
 }
 
-fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     cookies(headers)
         .find(|(n, _)| *n == name)
         .map(|(_, value)| value.to_owned())
 }
 
-fn set_cookie(name: &str, value: &str, max_age: u64) -> String {
+pub(crate) fn set_cookie(name: &str, value: &str, max_age: u64) -> String {
     format!("{name}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax")
 }
 
-fn redirect(url: &str, cookies: &[String]) -> Response {
+fn served(kind: &'static str, body: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CACHE_CONTROL, "no-store"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'",
+        ),
+    ];
+    (headers, body).into_response()
+}
+
+pub(crate) fn redirect(url: &str, cookies: &[String]) -> Response {
     let mut response = StatusCode::SEE_OTHER.into_response();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -172,18 +232,42 @@ impl Gate {
         if ask.uri.path() == CALLBACK {
             return self.callback(&ask, host, &link).await;
         }
+        if app.is_none() && ask.method == Method::GET && ask.uri.path() == HOLDER {
+            return Ok(match self.cluster.me().await {
+                Some(node) => node.to_string().into_response(),
+                None => page(StatusCode::NOT_FOUND, "Not in a cluster"),
+            });
+        }
+        if app.is_some() && ask.uri.path() == ENTER {
+            return self.enter(&ask, host).await;
+        }
+        if app.is_none() && ask.method == Method::GET {
+            match ask.uri.path() {
+                CONFIRM => return self.sign_in(&ask, &link, None, via),
+                CONFIRMED => return Ok(served("text/html; charset=utf-8", CONFIRMED_PAGE)),
+                CLOSE => return Ok(served("text/javascript", CLOSE_SCRIPT)),
+                _ => {}
+            }
+        }
         let port = match app {
             None => None,
             Some(name) => {
-                let Some(target) = self.apps.target(name).await? else {
+                let Some((target, upstream)) = locate(&self.apps, &self.cluster, name).await?
+                else {
                     return self.unknown(&ask, host, &link, app, via).await;
                 };
+                if target.screen.is_some() && via == Via::Relay {
+                    return Ok(home_only(&link));
+                }
+                if ask.uri.path() == SOCKET {
+                    return self.socket(request, &target, &upstream, host, client).await;
+                }
                 if target.public {
                     return self
-                        .proxy(request, target.port, host, client, via, &link)
+                        .proxy(request, &upstream, target.embed, host, client, via, &link)
                         .await;
                 }
-                Some(target.port)
+                Some((upstream, target.embed))
             }
         };
         if app.is_none() && (developer(&ask) || dav::relative(ask.uri.path()).is_some()) {
@@ -197,12 +281,18 @@ impl Gate {
                 .map_err(AppError::internal)?;
             return Ok(no_video(response, via, &link));
         }
-        if !self.signed_in(&ask.headers, host).await? {
+        let Some(user) = self.visitor(&ask.headers, host, &link).await? else {
             return self.sign_in(&ask, &link, app, via);
-        }
+        };
         let strict = port.is_none() && !ask.method.is_safe();
         if !same_origin(&ask, host) || (strict && !ask.headers.contains_key(header::ORIGIN)) {
             return Ok(page(StatusCode::FORBIDDEN, "Cross-site request refused"));
+        }
+        if let Some(name) = ask.uri.path().strip_prefix(EMBED)
+            && app.is_none()
+            && ask.method == Method::POST
+        {
+            return self.embed(&ask, name, host, &base, via).await;
         }
         if ask.uri.path() == LOGOUT && ask.method == Method::POST {
             if let Some(token) = cookie(&ask.headers, VISIT) {
@@ -211,16 +301,22 @@ impl Gate {
             return Ok(redirect("/", &[set_cookie(VISIT, "", 0)]));
         }
         match port {
-            Some(port) => self.proxy(request, port, host, client, via, &link).await,
+            Some((upstream, embed)) => {
+                self.proxy(request, &upstream, embed, host, client, via, &link)
+                    .await
+            }
             None if via == Via::Local || ask.uri.path().starts_with("/api/") => {
-                let address = link.clone();
-                let response = self.dashboard(request, client, link).await?;
-                Ok(no_video(response, via, &address))
+                let response = self.dashboard(request, client, user).await?;
+                Ok(no_video(response, via, &link))
             }
             None if ask.method == Method::GET && ask.uri.path() == "/" => {
+                let frames = format!("https://*.{}", link.address);
+                if let Some(origin) = &self.desktop_dev {
+                    return Ok(crate::desktop::dev_page(origin, &frames));
+                }
                 Ok(self.remote.desktop().map_or_else(
                     || page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"),
-                    |origin| crate::desktop::page(&origin, &origin),
+                    |origin| crate::desktop::page(&origin, &origin, &frames),
                 ))
             }
             None => Ok(page(StatusCode::NOT_FOUND, "Not found")),
@@ -235,32 +331,124 @@ impl Gate {
         app: Option<&str>,
         via: Via,
     ) -> Result<Response> {
-        if self.signed_in(&request.headers, host).await? {
+        if self.visitor(&request.headers, host, link).await?.is_some() {
             return Ok(page(StatusCode::NOT_FOUND, "That app isn't running"));
         }
         self.sign_in(request, link, app, via)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn proxy(
         &self,
         request: Request<Body>,
-        port: u16,
+        upstream: &Upstream,
+        embed: bool,
         host: &str,
         client: SocketAddr,
         via: Via,
         link: &Link,
     ) -> Result<Response> {
-        let response = proxy(request, port, host, client).await?;
-        Ok(no_video(response, via, link))
+        let mut response = no_video(relay(request, upstream, host, client).await?, via, link);
+        if embed {
+            framed_by(response.headers_mut(), &format!("https://{}", link.address));
+        }
+        Ok(response)
+    }
+
+    async fn embed(
+        &self,
+        request: &Ask,
+        name: &str,
+        host: &str,
+        base: &str,
+        via: Via,
+    ) -> Result<Response> {
+        let Some((target, _)) = locate(&self.apps, &self.cluster, name).await? else {
+            return Ok(page(StatusCode::NOT_FOUND, "That app isn't running"));
+        };
+        let windows = target.screen == Some(Screen::Windows);
+        if !target.embed && !windows {
+            return Ok(page(StatusCode::FORBIDDEN, "That app opens in its own tab"));
+        }
+        if target.screen.is_some() && via == Via::Relay {
+            return Ok(page(StatusCode::FORBIDDEN, "That app only opens at home"));
+        }
+        let Some((account_id, auth_at)) = self.account(&request.headers, host).await? else {
+            return Ok(page(StatusCode::UNAUTHORIZED, "Sign in first"));
+        };
+        let app_host = format!("{name}.{base}");
+        let ticket = self.tickets.issue(Ticket {
+            host: app_host.clone(),
+            account_id,
+            auth_at,
+            expires: Instant::now() + TICKET,
+        })?;
+        let url = if windows {
+            format!("wss://{app_host}{SOCKET}?ticket={ticket}")
+        } else {
+            format!("https://{app_host}{ENTER}?ticket={ticket}")
+        };
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "url": url })),
+        )
+            .into_response())
+    }
+
+    async fn socket(
+        &self,
+        request: Request<Body>,
+        target: &Target,
+        upstream: &Upstream,
+        host: &str,
+        client: SocketAddr,
+    ) -> Result<Response> {
+        let redeemed = ticket(request.uri()).and_then(|secret| self.tickets.redeem(secret, host));
+        let upgrade = request.headers().contains_key(header::UPGRADE);
+        if redeemed.is_none() || !upgrade || target.screen != Some(Screen::Windows) {
+            return Ok(page(StatusCode::FORBIDDEN, "Open the app again"));
+        }
+        relay(request, upstream, host, client).await
+    }
+
+    async fn enter(&self, request: &Ask, host: &str) -> Result<Response> {
+        let ticket = ticket(&request.uri).and_then(|secret| self.tickets.redeem(secret, host));
+        let current = self.account(&request.headers, host).await?;
+        let Some(ticket) = ticket else {
+            return Ok(match current {
+                Some(_) => redirect("/", &[]),
+                None => page(
+                    StatusCode::FORBIDDEN,
+                    "This link has expired. Open the app again.",
+                ),
+            });
+        };
+        if current.is_some_and(|(account, _)| account == ticket.account_id) {
+            return Ok(redirect("/", &[]));
+        }
+        let visit = visits::random()?;
+        self.store
+            .save_visit(
+                &visits::sha256(&visit),
+                host,
+                APP_VISIT,
+                &ticket.account_id,
+                ticket.auth_at,
+            )
+            .await?;
+        Ok(redirect(
+            "/",
+            &[set_cookie(VISIT, &visit, APP_VISIT.as_secs())],
+        ))
     }
 
     async fn dashboard(
         &self,
         mut request: Request<Body>,
         client: SocketAddr,
-        link: Link,
+        (user, auth_at): (User, Option<i64>),
     ) -> Result<Response> {
-        request.extensions_mut().insert(Owner(link));
+        request.extensions_mut().insert(CloudUser(user, auth_at));
         request.extensions_mut().insert(ConnectInfo(client));
         self.dashboard
             .clone()
@@ -269,11 +457,29 @@ impl Gate {
             .map_err(AppError::internal)
     }
 
-    async fn signed_in(&self, headers: &HeaderMap, host: &str) -> Result<bool> {
-        match cookie(headers, VISIT) {
-            Some(token) => self.store.visit(&visits::sha256(&token), host).await,
-            None => Ok(false),
-        }
+    async fn visitor(
+        &self,
+        headers: &HeaderMap,
+        host: &str,
+        link: &Link,
+    ) -> Result<Option<(User, Option<i64>)>> {
+        let Some((account, auth_at)) = self.account(headers, host).await? else {
+            return Ok(None);
+        };
+        Ok(people::cloud_user(&self.store, link, &account)
+            .await?
+            .map(|user| (user, auth_at)))
+    }
+
+    async fn account(
+        &self,
+        headers: &HeaderMap,
+        host: &str,
+    ) -> Result<Option<(String, Option<i64>)>> {
+        let Some(token) = cookie(headers, VISIT) else {
+            return Ok(None);
+        };
+        self.store.visit(&visits::sha256(&token), host).await
     }
 
     fn sign_in(&self, request: &Ask, link: &Link, app: Option<&str>, via: Via) -> Result<Response> {
@@ -291,7 +497,14 @@ impl Gate {
             .uri
             .path_and_query()
             .map_or("/", PathAndQuery::as_str);
-        let path = if safe_path(path) { path } else { "/" };
+        let again = app.is_none() && request.uri.path() == CONFIRM;
+        let path = if again {
+            CONFIRMED
+        } else if safe_path(path) {
+            path
+        } else {
+            "/"
+        };
         let mut url = format!(
             "{cloud_url}/open?server={}&nonce={}",
             link.server_id,
@@ -303,6 +516,9 @@ impl Gate {
         }
         if via == Via::Local {
             url.push_str("&local=1");
+        }
+        if again {
+            url.push_str("&reauth=1");
         }
         let login = set_cookie(LOGIN, &format!("{secret}.{path}"), 600);
         Ok(redirect(&url, &[login]))
@@ -321,8 +537,17 @@ impl Gate {
         let Some((secret, path)) = login.split_once('.') else {
             return Ok(refused());
         };
-        if !safe_path(path) || !self.remote.allows_visit(token, host, link, secret).await {
+        if !safe_path(path) {
             return Ok(refused());
+        }
+        let Some(visitor) = self.remote.visitor(token, host, link, secret).await else {
+            return Ok(refused());
+        };
+        if !people::admit(&self.store, link, &visitor).await? {
+            return Ok(page(
+                StatusCode::FORBIDDEN,
+                "You don't have access to this server. Ask its owner to invite you.",
+            ));
         }
         let visit = visits::random()?;
         let dashboard = host == link.address || host == format!("local.{}", link.address);
@@ -332,7 +557,13 @@ impl Gate {
             APP_VISIT
         };
         self.store
-            .save_visit(&visits::sha256(&visit), host, ttl)
+            .save_visit(
+                &visits::sha256(&visit),
+                host,
+                ttl,
+                &visitor.account_id,
+                visitor.auth_at,
+            )
             .await?;
         let cookies = [
             set_cookie(VISIT, &visit, ttl.as_secs()),
@@ -340,6 +571,21 @@ impl Gate {
         ];
         Ok(redirect(path, &cookies))
     }
+}
+
+pub(crate) fn ticket(uri: &Uri) -> Option<&str> {
+    uri.query()?
+        .split('&')
+        .find_map(|p| p.strip_prefix("ticket="))
+}
+
+fn home_only(link: &Link) -> Response {
+    let text = format!(
+        "This app streams its screen, which can't go through innatical Cloud.\n\n\
+         At home, use https://local.{}.\n",
+        link.address
+    );
+    (StatusCode::FORBIDDEN, text).into_response()
 }
 
 fn no_video(response: Response, via: Via, link: &Link) -> Response {
@@ -352,6 +598,41 @@ fn no_video(response: Response, via: Via, link: &Link) -> Response {
         link.address
     );
     (StatusCode::FORBIDDEN, text).into_response()
+}
+
+pub(crate) fn framed_by(headers: &mut HeaderMap, parent: &str) {
+    headers.remove(header::X_FRAME_OPTIONS);
+    let kept: Vec<HeaderValue> = headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|value| {
+            let Ok(text) = value.to_str() else {
+                return Some(value.clone());
+            };
+            let rest = text
+                .split(';')
+                .map(str::trim)
+                .filter(|directive| {
+                    !directive.is_empty()
+                        && !directive
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("frame-ancestors"))
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            (!rest.is_empty())
+                .then(|| HeaderValue::from_str(&rest).ok())
+                .flatten()
+        })
+        .collect();
+    headers.remove(header::CONTENT_SECURITY_POLICY);
+    for value in kept {
+        headers.append(header::CONTENT_SECURITY_POLICY, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("frame-ancestors {parent}")) {
+        headers.append(header::CONTENT_SECURITY_POLICY, value);
+    }
 }
 
 fn developer(ask: &Ask) -> bool {
@@ -438,13 +719,62 @@ fn strip_our_cookies(headers: &mut HeaderMap) {
     }
 }
 
-async fn proxy(
-    mut request: Request<Body>,
+pub enum Upstream {
+    Here(u16),
+    There(crate::cluster::Elsewhere),
+}
+
+pub async fn locate(
+    apps: &Apps,
+    cluster: &Cluster,
+    name: &str,
+) -> Result<Option<(Target, Upstream)>> {
+    static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let local = apps.target(name).await?;
+    if let Some(target) = local.clone().filter(|t| t.up) {
+        let others = cluster.copies_elsewhere(name);
+        let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if (others == 0 && !turn.is_multiple_of(8))
+            || (others > 0 && turn.is_multiple_of(others + 1))
+        {
+            let here = Upstream::Here(target.port);
+            return Ok(Some((target, here)));
+        }
+        if let Some((remote, elsewhere)) = cluster.find_app(name).await
+            && remote.up
+        {
+            return Ok(Some((remote, Upstream::There(elsewhere))));
+        }
+        let here = Upstream::Here(target.port);
+        return Ok(Some((target, here)));
+    }
+    if let Some((target, elsewhere)) = cluster.find_app(name).await
+        && (target.up || local.is_none())
+    {
+        return Ok(Some((target, Upstream::There(elsewhere))));
+    }
+    Ok(local.map(|target| {
+        let here = Upstream::Here(target.port);
+        (target, here)
+    }))
+}
+
+pub(crate) async fn proxy(
+    request: Request<Body>,
     port: u16,
     host: &str,
     client: SocketAddr,
 ) -> Result<Response> {
-    let failed = |e: &dyn std::fmt::Display| AppError::Internal(format!("port {port}: {e}"));
+    relay(request, &Upstream::Here(port), host, client).await
+}
+
+pub(crate) async fn relay(
+    mut request: Request<Body>,
+    upstream: &Upstream,
+    host: &str,
+    client: SocketAddr,
+) -> Result<Response> {
+    let failed = |e: &dyn std::fmt::Display| AppError::Internal(format!("app: {e}"));
     let upgrade = request.headers().get(header::UPGRADE).cloned();
     let upgrading = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
 
@@ -476,18 +806,21 @@ async fn proxy(
     let path = parts.uri.path_and_query().map_or("/", PathAndQuery::as_str);
     parts.uri = path.parse::<Uri>().map_err(|e| failed(&e))?;
 
-    let socket = timeout(CONNECT, TcpStream::connect(("127.0.0.1", port)))
-        .await
-        .map_err(|e| failed(&e))?
-        .map_err(|e| failed(&e))?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(|e| failed(&e))?;
-    tokio::spawn(connection.with_upgrades());
-    let mut response = sender
-        .send_request(Request::from_parts(parts, body))
-        .await
-        .map_err(|e| failed(&e))?;
+    let request = Request::from_parts(parts, body);
+    let mut response = match upstream {
+        Upstream::Here(port) => {
+            let socket = timeout(CONNECT, TcpStream::connect(("127.0.0.1", *port)))
+                .await
+                .map_err(|e| failed(&e))?
+                .map_err(|e| failed(&e))?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
+                .await
+                .map_err(|e| failed(&e))?;
+            tokio::spawn(connection.with_upgrades());
+            sender.send_request(request).await.map_err(|e| failed(&e))?
+        }
+        Upstream::There(elsewhere) => elsewhere.send(request, host, client).await?,
+    };
 
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let app = hyper::upgrade::on(&mut response);
@@ -561,6 +894,52 @@ mod tests {
             ("content-length", "2000000")
         ]));
         assert!(!video(&[("content-type", "text/html")]));
+    }
+
+    #[test]
+    fn embedded_apps_can_only_be_framed_by_the_desktop() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; Frame-Ancestors 'none'"),
+        );
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'self'"),
+        );
+        framed_by(&mut headers, "https://a.example");
+        assert!(!headers.contains_key(header::X_FRAME_OPTIONS));
+        let policies: Vec<_> = headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            policies,
+            ["default-src 'self'", "frame-ancestors https://a.example"]
+        );
+    }
+
+    #[test]
+    fn tickets_work_once_and_only_for_their_app() {
+        let tickets = Tickets::default();
+        let issue = || {
+            tickets
+                .issue(Ticket {
+                    host: "web.a.example".into(),
+                    account_id: "acct".into(),
+                    auth_at: None,
+                    expires: Instant::now() + TICKET,
+                })
+                .unwrap()
+        };
+        let secret = issue();
+        assert!(tickets.redeem(&secret, "other.a.example").is_none());
+        assert!(tickets.redeem(&secret, "web.a.example").is_none());
+        let secret = issue();
+        assert!(tickets.redeem(&secret, "web.a.example").is_some());
+        assert!(tickets.redeem(&secret, "web.a.example").is_none());
     }
 
     #[test]

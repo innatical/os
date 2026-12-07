@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::Duration,
@@ -23,6 +24,7 @@ pub struct Local {
     pub listen: SocketAddr,
     pub lan_ip: Option<Ipv4Addr>,
     pub ready: watch::Sender<bool>,
+    pub problem: watch::Sender<Option<&'static str>>,
 }
 
 fn lan_ip() -> Option<Ipv4Addr> {
@@ -50,7 +52,10 @@ impl Local {
                     _ = local.changed() => {}
                 }
                 self.ready.send_replace(false);
-            } else if link.is_some()
+            } else {
+                self.problem.send_replace(None);
+            }
+            if link.is_some()
                 && !wanted
                 && let Err(error) = self.remote.set_local_ip(None).await
             {
@@ -72,18 +77,32 @@ impl Local {
     async fn serve(&self) -> String {
         let listener = match TcpListener::bind(self.listen).await {
             Ok(listener) => listener,
-            Err(error) => return format!("{}: {error}", self.listen),
+            Err(error) => {
+                self.problem.send_replace(Some(match error.kind() {
+                    io::ErrorKind::AddrInUse => "port_in_use",
+                    io::ErrorKind::PermissionDenied => "port_denied",
+                    _ => "port_failed",
+                }));
+                return format!("{}: {error}", self.listen);
+            }
         };
         let announce = async {
             loop {
                 match self.lan_ip.or_else(lan_ip) {
                     Some(ip) => match self.remote.set_local_ip(Some(ip)).await {
                         Ok(()) => {
+                            self.problem.send_replace(None);
                             self.ready.send_replace(true);
                         }
-                        Err(error) => tracing::warn!(%error, "publishing the local address"),
+                        Err(error) => {
+                            self.problem.send_replace(Some("publish_failed"));
+                            tracing::warn!(%error, "publishing the local address");
+                        }
                     },
-                    None => tracing::warn!("no home network address found"),
+                    None => {
+                        self.problem.send_replace(Some("no_home_address"));
+                        tracing::warn!("no home network address found");
+                    }
                 }
                 sleep(CHECK).await;
             }

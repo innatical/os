@@ -14,7 +14,15 @@ const MESSAGES: Record<string, string> = {
   app_not_found: "That app isn't installed.",
   innatical_unreachable: "Couldn't reach innatical. Check this server's internet.",
   wrong_clock: "This server's clock is wrong. Fix its time, then try again.",
-  already_linked: "This server was already linked. Try again.",
+  invalid_token:
+    "That join token isn't right. Copy a fresh one from Settings › Servers on a server in the cluster.",
+  already_in_cluster: "This server is already in a cluster.",
+  in_cluster: "This server is part of a cluster, so it's set up from there.",
+  clustering_off: "Clusters are part of the Pro edition.",
+  server_unreachable:
+    "Couldn't reach the cluster. Check that port 8091 is open between the servers.",
+  no_leader: "The cluster is choosing a leader. Try again in a few seconds.",
+  already_linked: "This server is still linked to an innatical account.",
   address_taken: "That address was just taken. Start again with another one.",
   remote_unavailable: "Remote access isn't available right now. Try again later.",
   host_network:

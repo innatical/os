@@ -72,6 +72,8 @@ world native-app {
     import notify;
     import schedule;
     import daemon;
+    import files;
+    import locale;
     import log;
 
     export app;

@@ -1,0 +1,1088 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub const LABEL: &str = "innos.database";
+pub const SERVICE: &str = "db";
+pub const SCRATCH: &str = "/innos-backup";
+pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
+pub const KEEP_DAYS: u64 = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Postgres,
+    Mysql,
+    Redis,
+}
+
+struct Release {
+    engine: Engine,
+    major: &'static str,
+    image: &'static str,
+}
+
+const RELEASES: &[Release] = &[
+    Release {
+        engine: Engine::Postgres,
+        major: "17",
+        image: "postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9",
+    },
+    Release {
+        engine: Engine::Postgres,
+        major: "18",
+        image: "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
+    },
+    Release {
+        engine: Engine::Postgres,
+        major: "19",
+        image: "postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
+    },
+    Release {
+        engine: Engine::Mysql,
+        major: "8.4",
+        image: "mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5",
+    },
+    Release {
+        engine: Engine::Mysql,
+        major: "9.7",
+        image: "mysql:9.7.4@sha256:c9a3824e69ce61f18b2573ec26639904bd83e772e922439523729983d0d12330",
+    },
+    Release {
+        engine: Engine::Redis,
+        major: "8",
+        image: "redis:8.12.1-alpine3.23@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434",
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Database {
+    pub engine: Engine,
+    pub version: String,
+}
+
+impl Engine {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "postgres" | "postgresql" => Some(Self::Postgres),
+            "mysql" => Some(Self::Mysql),
+            "redis" => Some(Self::Redis),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Redis => "redis",
+        }
+    }
+
+    pub fn default_version(self) -> &'static str {
+        match self {
+            Self::Postgres => "18",
+            Self::Mysql => "8.4",
+            Self::Redis => "8",
+        }
+    }
+
+    pub fn versions(self) -> Vec<&'static str> {
+        RELEASES
+            .iter()
+            .filter(|r| r.engine == self)
+            .map(|r| r.major)
+            .collect()
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            Self::Postgres => 5432,
+            Self::Mysql => 3306,
+            Self::Redis => 6379,
+        }
+    }
+
+    pub fn secrets(self) -> Vec<String> {
+        match self {
+            Self::Mysql => vec!["PASSWORD".into(), "ROOT_PASSWORD".into()],
+            _ => vec!["PASSWORD".into()],
+        }
+    }
+}
+
+impl Database {
+    pub fn image(&self) -> Option<&'static str> {
+        RELEASES
+            .iter()
+            .find(|r| r.engine == self.engine && r.major == self.version)
+            .map(|r| r.image)
+    }
+
+    pub fn compose(&self) -> String {
+        let image = self.image().unwrap_or_default();
+        let label = format!("{}:{}", self.engine.name(), self.version);
+        let service = match self.engine {
+            Engine::Postgres => format!(
+                r#"    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${{PASSWORD}}
+      PGDATA: /var/lib/postgresql/{major}/docker
+    volumes:
+      - data:/var/lib/postgresql
+      - backup:{SCRATCH}
+    command: ["postgres", "-c", "wal_keep_size=1024", "-c", "max_wal_senders=10", "-c", "hot_standby=on", "-c", "archive_mode=always", "-c", "archive_command=mkdir -p {ARCHIVE} && cp %p {ARCHIVE}/%f", "-c", "archive_timeout=60"]
+    shm_size: 256m
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "app", "-h", "127.0.0.1"]
+"#,
+                major = self.version
+            ),
+            Engine::Mysql => format!(
+                r#"    command: ["--plugin-load-add=mysql_clone.so", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${{ROOT_PASSWORD}}
+      MYSQL_DATABASE: app
+      MYSQL_USER: app
+      MYSQL_PASSWORD: ${{PASSWORD}}
+    volumes:
+      - data:/var/lib/mysql
+      - backup:{SCRATCH}
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+"#
+            ),
+            Engine::Redis => format!(
+                r#"    command: ["redis-server", "--requirepass", "${{PASSWORD}}", "--masterauth", "${{PASSWORD}}", "--appendonly", "yes", "--appendfsync", "everysec", "--dir", "/data"]
+    environment:
+      REDISCLI_AUTH: ${{PASSWORD}}
+    volumes:
+      - data:/data
+      - backup:{SCRATCH}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+"#
+            ),
+        };
+        format!(
+            r#"services:
+  {SERVICE}:
+    image: {image}
+    restart: unless-stopped
+    expose: ["{port}"]
+    labels:
+      {LABEL}: "{label}"
+{service}      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 2m
+volumes:
+  data:
+  backup:
+"#,
+            port = self.engine.port(),
+        )
+    }
+
+    pub fn dump_script(&self) -> String {
+        let now = format!("{SCRATCH}/now");
+        match self.engine {
+            Engine::Postgres => format!(
+                "rm -rf {now} && mkdir -p {now}/{major} && chown -R postgres:postgres {now} && \
+                 gosu postgres pg_basebackup -h /var/run/postgresql -U app -D {now}/{major}/docker -X fetch -c fast && \
+                 (find {ARCHIVE} -type f -mtime +{days} -delete 2>/dev/null; true)",
+                major = self.version,
+                days = KEEP_DAYS + 1
+            ),
+            Engine::Mysql => format!(
+                "rm -rf {now} && chown mysql:mysql {SCRATCH} && \
+                 mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -e \"CLONE LOCAL DATA DIRECTORY = '{now}'\""
+            ),
+            Engine::Redis => format!(
+                "rm -rf {now} && mkdir -p {now}/appendonlydir && \
+                 redis-cli --rdb {now}/appendonlydir/appendonly.aof.1.base.rdb >/dev/null && \
+                 printf 'file appendonly.aof.1.base.rdb seq 1 type b\\n' > {now}/appendonlydir/appendonly.aof.manifest"
+            ),
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        let (engine, version) = label.split_once(':')?;
+        let database = Self {
+            engine: Engine::parse(engine)?,
+            version: version.to_owned(),
+        };
+        database.image().map(|_| database)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Inside {
+    pub name: String,
+    pub size: u64,
+    pub owner: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    pub size: u64,
+    pub connections: u64,
+    pub max_connections: Option<u64>,
+    pub operations: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub memory: Option<u64>,
+    pub max_memory: Option<u64>,
+    pub keys: Option<u64>,
+    pub inside: Vec<Inside>,
+    pub standby: bool,
+    pub following: bool,
+    pub lag: Option<f64>,
+    pub standbys: u64,
+}
+
+const MYSQL: &str = "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -B 2>/dev/null";
+const PSQL: &str = "psql -U app -d app -h /var/run/postgresql -AtX -F '|'";
+
+impl Database {
+    pub fn stats_script(&self) -> String {
+        match self.engine {
+            Engine::Postgres => format!(
+                "{PSQL} -c \"select (select sum(pg_database_size(datname)) from pg_database), \
+                 (select count(*) from pg_stat_activity where backend_type = 'client backend'), \
+                 current_setting('max_connections'), \
+                 (select sum(xact_commit + xact_rollback) from pg_stat_database), \
+                 (select sum(blks_hit) from pg_stat_database), (select sum(blks_read) from pg_stat_database)\" \
+                 -c \"select datname, pg_database_size(datname), pg_get_userbyid(datdba) from pg_database \
+                 where not datistemplate order by 1\" \
+                 -c \"select pg_is_in_recovery(), coalesce((select status from pg_stat_wal_receiver limit 1), ''), \
+                 case when not pg_is_in_recovery() or pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() then 0 \
+                 else coalesce(extract(epoch from now() - pg_last_xact_replay_timestamp()), 0) end, \
+                 (select count(*) from pg_stat_replication)\""
+            ),
+            Engine::Mysql => {
+                let status = |name: &str| {
+                    format!(
+                        "select variable_value from performance_schema.global_status where variable_name = '{name}';"
+                    )
+                };
+                format!(
+                    "{MYSQL} -e \"select ifnull(sum(data_length + index_length), 0) from information_schema.tables; \
+                     {} select @@max_connections; {} {} {} \
+                     select s.schema_name, ifnull(sum(t.data_length + t.index_length), 0) \
+                     from information_schema.schemata s left join information_schema.tables t on t.table_schema = s.schema_name \
+                     where s.schema_name not in ('mysql', 'sys', 'performance_schema', 'information_schema') \
+                     group by s.schema_name order by 1; \
+                     select concat('role|', @@super_read_only, '|', \
+                     ifnull((select service_state from performance_schema.replication_connection_status limit 1), ''), '|', \
+                     (select count(*) from information_schema.processlist where command like 'Binlog Dump%'));\"",
+                    status("Threads_connected"),
+                    status("Questions"),
+                    status("Innodb_buffer_pool_read_requests"),
+                    status("Innodb_buffer_pool_reads"),
+                )
+            }
+            Engine::Redis => "redis-cli info".into(),
+        }
+    }
+
+    pub fn parse_stats(&self, output: &str) -> Option<Stats> {
+        let lines: Vec<&str> = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let number = |text: &str| text.trim().parse::<u64>().ok();
+        match self.engine {
+            Engine::Postgres => {
+                let role: Vec<&str> = lines.last()?.split('|').collect();
+                let [standby, receiver, lag, standbys] = role.as_slice() else {
+                    return None;
+                };
+                let lines = &lines[..lines.len() - 1];
+                let first: Vec<&str> = lines.first()?.split('|').collect();
+                let [size, connections, max, operations, hits, misses] = first.as_slice() else {
+                    return None;
+                };
+                let inside = lines[1..]
+                    .iter()
+                    .filter_map(|line| {
+                        let mut parts = line.split('|');
+                        Some(Inside {
+                            name: parts.next()?.to_owned(),
+                            size: number(parts.next()?)?,
+                            owner: parts.next().map(str::to_owned),
+                        })
+                    })
+                    .collect();
+                Some(Stats {
+                    size: number(size)?,
+                    connections: number(connections)?,
+                    max_connections: number(max),
+                    operations: number(operations).unwrap_or(0),
+                    hits: number(hits).unwrap_or(0),
+                    misses: number(misses).unwrap_or(0),
+                    inside,
+                    standby: *standby == "t",
+                    following: *receiver == "streaming",
+                    lag: (*standby == "t").then(|| lag.parse().ok()).flatten(),
+                    standbys: number(standbys).unwrap_or(0),
+                    ..Stats::default()
+                })
+            }
+            Engine::Mysql => {
+                let role: Vec<&str> = lines.last()?.strip_prefix("role|")?.split('|').collect();
+                let [read_only, receiver, standbys] = role.as_slice() else {
+                    return None;
+                };
+                let lines = &lines[..lines.len() - 1];
+                if lines.len() < 6 {
+                    return None;
+                }
+                let requests = number(lines[4]).unwrap_or(0);
+                let reads = number(lines[5]).unwrap_or(0);
+                let inside = lines[6..]
+                    .iter()
+                    .filter_map(|line| {
+                        let (name, size) = line.split_once('\t')?;
+                        Some(Inside {
+                            name: name.to_owned(),
+                            size: number(size)?,
+                            owner: None,
+                        })
+                    })
+                    .collect();
+                Some(Stats {
+                    size: number(lines[0])?,
+                    connections: number(lines[1])?,
+                    max_connections: number(lines[2]),
+                    operations: number(lines[3]).unwrap_or(0),
+                    hits: requests.saturating_sub(reads),
+                    misses: reads,
+                    inside,
+                    standby: *read_only == "1",
+                    following: *receiver == "ON",
+                    lag: None,
+                    standbys: number(standbys).unwrap_or(0),
+                    ..Stats::default()
+                })
+            }
+            Engine::Redis => {
+                let info: BTreeMap<&str, &str> =
+                    lines.iter().filter_map(|l| l.split_once(':')).collect();
+                let keys = info
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.starts_with("db") && k[2..].bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .filter_map(|(_, v)| {
+                        v.split(',')
+                            .find_map(|part| part.strip_prefix("keys="))
+                            .and_then(number)
+                    })
+                    .sum();
+                let memory = info.get("used_memory").and_then(|v| number(v));
+                Some(Stats {
+                    size: memory?,
+                    connections: info.get("connected_clients").and_then(|v| number(v))?,
+                    max_connections: info.get("maxclients").and_then(|v| number(v)),
+                    operations: info
+                        .get("total_commands_processed")
+                        .and_then(|v| number(v))
+                        .unwrap_or(0),
+                    hits: info
+                        .get("keyspace_hits")
+                        .and_then(|v| number(v))
+                        .unwrap_or(0),
+                    misses: info
+                        .get("keyspace_misses")
+                        .and_then(|v| number(v))
+                        .unwrap_or(0),
+                    memory,
+                    max_memory: info
+                        .get("maxmemory")
+                        .and_then(|v| number(v))
+                        .filter(|m| *m > 0),
+                    keys: Some(keys),
+                    inside: Vec::new(),
+                    standby: info.get("role") == Some(&"slave"),
+                    following: info.get("master_link_status") == Some(&"up"),
+                    lag: None,
+                    standbys: info
+                        .get("connected_slaves")
+                        .and_then(|v| number(v))
+                        .unwrap_or(0),
+                })
+            }
+        }
+    }
+}
+
+pub enum Seed {
+    Running(String),
+    Stopped(String),
+    Restarting { first: String, then: String },
+}
+
+impl Database {
+    pub fn prepare_script(&self) -> Option<String> {
+        match self.engine {
+            Engine::Postgres => Some(format!(
+                "grep -q '^host replication all all scram-sha-256' \"$PGDATA/pg_hba.conf\" || \
+                 echo 'host replication all all scram-sha-256' >> \"$PGDATA/pg_hba.conf\"; \
+                 {PSQL} -c 'select pg_reload_conf()' >/dev/null"
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn ready_script(&self) -> String {
+        match self.engine {
+            Engine::Postgres => format!("{PSQL} -c 'select 1' >/dev/null"),
+            Engine::Mysql => "mysqladmin ping -h 127.0.0.1 -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent 2>/dev/null".into(),
+            Engine::Redis => "redis-cli ping >/dev/null".into(),
+        }
+    }
+
+    pub fn promote_script(&self) -> String {
+        match self.engine {
+            Engine::Postgres => format!(
+                "if [ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = t ]; then {PSQL} -c 'select pg_promote(true, 60)' >/dev/null; fi; \
+                 {PSQL} -c 'alter system reset primary_conninfo' -c 'select pg_reload_conf()' >/dev/null"
+            ),
+            Engine::Mysql => format!(
+                "{MYSQL} -e 'STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;'"
+            ),
+            Engine::Redis => "redis-cli REPLICAOF NO ONE >/dev/null".into(),
+        }
+    }
+
+    pub fn follow_script(&self, host: &str, server_id: u64) -> Seed {
+        let port = self.engine.port();
+        match self.engine {
+            Engine::Postgres => Seed::Stopped(format!(
+                "rm -rf \"$PGDATA\" && mkdir -p \"$PGDATA\" && chown postgres:postgres \"$PGDATA\" && chmod 700 \"$PGDATA\" && \
+                 PGPASSWORD=\"$POSTGRES_PASSWORD\" gosu postgres pg_basebackup -h {host} -p {port} -U app -D \"$PGDATA\" -R -X stream -c fast"
+            )),
+            Engine::Mysql => {
+                let id = server_id % 4_000_000_000 + 2;
+                Seed::Restarting {
+                    first: format!(
+                        "{MYSQL} -e \"SET GLOBAL clone_valid_donor_list = '{host}:{port}'; \
+                         CLONE INSTANCE FROM 'root'@'{host}':{port} IDENTIFIED BY '$MYSQL_ROOT_PASSWORD';\""
+                    ),
+                    then: format!(
+                        "{MYSQL} -e \"SET PERSIST server_id = {id}; STOP REPLICA; \
+                         CHANGE REPLICATION SOURCE TO SOURCE_HOST = '{host}', SOURCE_PORT = {port}, SOURCE_USER = 'root', \
+                         SOURCE_PASSWORD = '$MYSQL_ROOT_PASSWORD', SOURCE_AUTO_POSITION = 1, GET_SOURCE_PUBLIC_KEY = 1; \
+                         START REPLICA; SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;\""
+                    ),
+                }
+            }
+            Engine::Redis => Seed::Running(format!("redis-cli REPLICAOF {host} {port} >/dev/null")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Answer {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Table {
+    pub name: String,
+    pub rows: Option<u64>,
+    pub size: Option<u64>,
+    pub kind: Option<String>,
+    pub expires_in: Option<i64>,
+}
+
+pub const MAX_ROWS: usize = 1000;
+
+const READ_COMMANDS: &[&str] = &[
+    "DBSIZE",
+    "EXISTS",
+    "GET",
+    "GETRANGE",
+    "HEXISTS",
+    "HGET",
+    "HGETALL",
+    "HKEYS",
+    "HLEN",
+    "HMGET",
+    "HVALS",
+    "INFO",
+    "KEYS",
+    "LINDEX",
+    "LLEN",
+    "LRANGE",
+    "MEMORY",
+    "MGET",
+    "PING",
+    "PTTL",
+    "SCAN",
+    "SCARD",
+    "SISMEMBER",
+    "SMEMBERS",
+    "SRANDMEMBER",
+    "STRLEN",
+    "TTL",
+    "TYPE",
+    "XLEN",
+    "XRANGE",
+    "XREVRANGE",
+    "ZCARD",
+    "ZCOUNT",
+    "ZRANGE",
+    "ZRANGEBYSCORE",
+    "ZREVRANGE",
+    "ZSCORE",
+    "HSCAN",
+    "SSCAN",
+    "ZSCAN",
+    "OBJECT",
+];
+
+pub fn valid_inside(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in line.trim().chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+impl Database {
+    pub fn query_script(&self, inside: &str, write: bool) -> String {
+        let run = match self.engine {
+            Engine::Postgres => {
+                let read = if write {
+                    ""
+                } else {
+                    " -c default_transaction_read_only=on"
+                };
+                format!(
+                    "PGOPTIONS='-c statement_timeout=30000{read}' psql -U app -d '{inside}' -h /var/run/postgresql \
+                     -X -q --csv -v ON_ERROR_STOP=1 -f -"
+                )
+            }
+            Engine::Mysql => {
+                let read = if write {
+                    "SET SESSION max_execution_time = 30000"
+                } else {
+                    "SET SESSION transaction_read_only = 1, SESSION max_execution_time = 30000"
+                };
+                format!(
+                    "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" --batch --database='{inside}' --init-command='{read}'"
+                )
+            }
+            Engine::Redis => return String::new(),
+        };
+        format!(
+            "{run} 2>/tmp/innos-error 1>/tmp/innos-answer; code=$?; \
+             if [ $code -ne 0 ]; then grep -v 'Using a password' /tmp/innos-error; else cat /tmp/innos-answer; fi; \
+             rm -f /tmp/innos-error /tmp/innos-answer; exit $code"
+        )
+    }
+
+    pub fn redis_allowed(&self, words: &[String], write: bool) -> bool {
+        let Some(command) = words.first() else {
+            return false;
+        };
+        let command = command.to_ascii_uppercase();
+        write || READ_COMMANDS.contains(&command.as_str())
+    }
+
+    pub fn tables_script(&self, inside: &str) -> String {
+        match self.engine {
+            Engine::Postgres => format!(
+                "psql -U app -d '{inside}' -h /var/run/postgresql -AtX -F '|' -c \"select case when n.nspname = 'public' then c.relname \
+                 else n.nspname || '.' || c.relname end, case when pg_total_relation_size(c.oid) < 52428800 then (xpath('/row/c/text()', \
+                 query_to_xml(format('select count(*) as c from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text::bigint \
+                 else greatest(c.reltuples, 0)::bigint end, pg_total_relation_size(c.oid) \
+                 from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p') \
+                 and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg_toast%' order by 1\""
+            ),
+            Engine::Mysql => format!(
+                "{MYSQL} -e \"select table_name, ifnull(table_rows, 0), ifnull(data_length + index_length, 0) \
+                 from information_schema.tables where table_schema = '{inside}' order by 1\""
+            ),
+            Engine::Redis => "redis-cli --scan --pattern \"$1\" --count 1000 | head -n 200 | while IFS= read -r key; do \
+                 printf '%s\\t%s\\t%s\\n' \"$key\" \"$(redis-cli type \"$key\")\" \"$(redis-cli ttl \"$key\")\"; done"
+                .into(),
+        }
+    }
+
+    pub fn parse_tables(&self, output: &str) -> Vec<Table> {
+        let separator = if self.engine == Engine::Postgres {
+            '|'
+        } else {
+            '\t'
+        };
+        output
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.split(separator).collect();
+                match self.engine {
+                    Engine::Redis => {
+                        let [name, kind, ttl] = parts.as_slice() else {
+                            return None;
+                        };
+                        Some(Table {
+                            name: (*name).to_owned(),
+                            rows: None,
+                            size: None,
+                            kind: Some((*kind).to_owned()),
+                            expires_in: ttl.parse::<i64>().ok().filter(|t| *t >= 0),
+                        })
+                    }
+                    _ => {
+                        let [name, rows, size] = parts.as_slice() else {
+                            return None;
+                        };
+                        Some(Table {
+                            name: (*name).to_owned(),
+                            rows: rows.parse().ok(),
+                            size: size.parse().ok(),
+                            kind: None,
+                            expires_in: None,
+                        })
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn parse_answer(&self, output: &str, failed: bool) -> Answer {
+        if failed {
+            let error = output
+                .lines()
+                .map(|l| l.trim_start_matches("psql:<stdin>:").trim())
+                .filter(|l| !l.is_empty() && !l.contains("Using a password"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Answer {
+                error: Some(if error.is_empty() {
+                    "It didn't run.".into()
+                } else {
+                    error
+                }),
+                ..Answer::default()
+            };
+        }
+        let mut table: Vec<Vec<Option<String>>> = match self.engine {
+            Engine::Postgres => csv(output)
+                .into_iter()
+                .map(|row| row.into_iter().map(Some).collect())
+                .collect(),
+            Engine::Mysql => output
+                .lines()
+                .map(|line| {
+                    line.split('\t')
+                        .map(|cell| (cell != "NULL").then(|| unescape_tsv(cell)))
+                        .collect()
+                })
+                .collect(),
+            Engine::Redis => output
+                .lines()
+                .map(|line| vec![Some(line.to_owned())])
+                .collect(),
+        };
+        if self.engine == Engine::Redis
+            && let [row] = table.as_slice()
+            && let Some(Some(reply)) = row.first()
+            && let Some(error) = reply.strip_prefix("(error) ")
+        {
+            return Answer {
+                error: Some(error.to_owned()),
+                ..Answer::default()
+            };
+        }
+        if self.engine == Engine::Redis {
+            let truncated = table.len() > MAX_ROWS;
+            table.truncate(MAX_ROWS);
+            return Answer {
+                columns: vec!["reply".into()],
+                rows: table,
+                truncated,
+                error: None,
+            };
+        }
+        if table.is_empty() {
+            return Answer::default();
+        }
+        let columns = table
+            .remove(0)
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect();
+        let truncated = table.len() > MAX_ROWS;
+        table.truncate(MAX_ROWS);
+        Answer {
+            columns,
+            rows: table,
+            truncated,
+            error: None,
+        }
+    }
+}
+
+fn unescape_tsv(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut chars = cell.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('0') => out.push('\0'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                cell.push('"');
+                chars.next();
+            }
+            (true, '"') => quoted = false,
+            (true, c) => cell.push(c),
+            (false, '"') => quoted = true,
+            (false, ',') => row.push(std::mem::take(&mut cell)),
+            (false, '\n') => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+            }
+            (false, '\r') => {}
+            (false, c) => cell.push(c),
+        }
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+impl Database {
+    pub fn rewinds(&self) -> bool {
+        self.engine == Engine::Postgres
+    }
+
+    pub fn flush_script(&self) -> String {
+        format!(
+            "w=$({PSQL} -c 'select pg_walfile_name(pg_switch_wal())'); i=0; \
+             until [ \"$({PSQL} -c \"select coalesce(last_archived_wal >= '$w', false) from pg_stat_archiver\")\" = t ] || [ $i -ge 30 ]; \
+             do sleep 1; i=$((i+1)); done"
+        )
+    }
+
+    pub fn keep_archive_script(&self) -> String {
+        format!("rm -rf {SCRATCH}/keep && mkdir -p {ARCHIVE} && cp -a {ARCHIVE} {SCRATCH}/keep")
+    }
+
+    pub fn rewind_script(&self, at: u64) -> String {
+        let target = timestamp(at);
+        format!(
+            "mkdir -p {ARCHIVE} && cp -a {SCRATCH}/keep/. {ARCHIVE}/ && rm -rf {SCRATCH}/keep && \
+             touch \"$PGDATA/recovery.signal\" && \
+             printf \"restore_command = 'cp {ARCHIVE}/%%f %%p'\\nrecovery_target_time = '{target}'\\nrecovery_target_action = 'promote'\\n\" >> \"$PGDATA/postgresql.auto.conf\" && \
+             chown -R postgres:postgres /var/lib/postgresql"
+        )
+    }
+
+    pub fn rewound_script(&self) -> String {
+        format!(
+            "until [ \"$({PSQL} -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do sleep 1; done; \
+             {PSQL} -c 'alter system reset restore_command' -c 'alter system reset recovery_target_time' \
+             -c 'alter system reset recovery_target_action' -c 'select pg_reload_conf()' >/dev/null"
+        )
+    }
+
+    pub fn oldest_archive_script(&self) -> String {
+        format!(
+            "f=$(ls -tr {ARCHIVE} 2>/dev/null | head -1); [ -n \"$f\" ] && stat -c %Y \"{ARCHIVE}/$f\" || true"
+        )
+    }
+}
+
+pub fn timestamp(at: u64) -> String {
+    let days = (at / 86_400) as i64;
+    let rest = at % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}+00",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+pub fn address(name: &str) -> String {
+    format!("{name}.innos")
+}
+
+fn env_name(name: &str) -> String {
+    name.to_ascii_uppercase().replace('-', "_")
+}
+
+pub fn env_for(uses: &[(String, Engine, String)]) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let mut first_sql = true;
+    let mut first_redis = true;
+    for (name, engine, password) in uses {
+        let host = address(name);
+        let port = engine.port();
+        let url = match engine {
+            Engine::Postgres => format!("postgres://app:{password}@{host}:{port}/app"),
+            Engine::Mysql => format!("mysql://app:{password}@{host}:{port}/app"),
+            Engine::Redis => format!("redis://:{password}@{host}:{port}"),
+        };
+        env.insert(format!("{}_URL", env_name(name)), url.clone());
+        match engine {
+            Engine::Postgres | Engine::Mysql if first_sql => {
+                first_sql = false;
+                env.insert("DATABASE_URL".into(), url);
+                let prefix = if *engine == Engine::Postgres {
+                    "PG"
+                } else {
+                    "MYSQL_"
+                };
+                let keys = ["HOST", "PORT", "USER", "PASSWORD", "DATABASE"];
+                let values = [
+                    host.clone(),
+                    port.to_string(),
+                    "app".into(),
+                    password.clone(),
+                    "app".into(),
+                ];
+                for (key, value) in keys.iter().zip(values) {
+                    env.insert(format!("{prefix}{key}"), value);
+                }
+            }
+            Engine::Redis if first_redis => {
+                first_redis = false;
+                env.insert("REDIS_URL".into(), url);
+                env.insert("REDIS_HOST".into(), host.clone());
+                env.insert("REDIS_PORT".into(), port.to_string());
+                env.insert("REDIS_PASSWORD".into(), password.clone());
+            }
+            _ => {}
+        }
+    }
+    env
+}
+
+pub fn password() -> String {
+    const LETTERS: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut bytes).expect("random bytes");
+    bytes
+        .iter()
+        .map(|b| LETTERS[usize::from(*b) % LETTERS.len()] as char)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_engine_has_its_default_version() {
+        for engine in [Engine::Postgres, Engine::Mysql, Engine::Redis] {
+            assert!(engine.versions().contains(&engine.default_version()));
+        }
+    }
+
+    #[test]
+    fn the_label_names_the_engine_and_version() {
+        let db = Database {
+            engine: Engine::Postgres,
+            version: "18".into(),
+        };
+        assert!(db.compose().contains("innos.database: \"postgres:18\""));
+        assert_eq!(Database::from_label("postgres:18"), Some(db));
+        assert_eq!(Database::from_label("postgres:12"), None);
+    }
+
+    #[test]
+    fn reads_each_engines_numbers() {
+        let pg = Database {
+            engine: Engine::Postgres,
+            version: "18".into(),
+        };
+        let stats = pg
+            .parse_stats("7700000|3|100|5120|990|10\napp|7600000|app\npostgres|7500000|app\nt|streaming|0.25|0\n")
+            .unwrap();
+        assert!(stats.standby && stats.following);
+        assert_eq!(stats.lag, Some(0.25));
+        assert_eq!(stats.inside.len(), 2);
+        assert_eq!(
+            (stats.size, stats.connections, stats.max_connections),
+            (7_700_000, 3, Some(100))
+        );
+        assert_eq!(stats.inside[0].name, "app");
+        assert_eq!(stats.inside[0].owner.as_deref(), Some("app"));
+
+        let mysql = Database {
+            engine: Engine::Mysql,
+            version: "8.4".into(),
+        };
+        let stats = mysql
+            .parse_stats("2048\n4\n151\n900\n1000\n10\napp\t2048\nrole|0||1\n")
+            .unwrap();
+        assert!(!stats.standby);
+        assert_eq!(stats.standbys, 1);
+        assert_eq!((stats.hits, stats.misses), (990, 10));
+        assert_eq!(stats.inside[0].size, 2048);
+
+        let redis = Database {
+            engine: Engine::Redis,
+            version: "8".into(),
+        };
+        let stats = redis
+            .parse_stats("# Memory\r\nused_memory:1024\r\nmaxmemory:0\r\nconnected_clients:2\r\nrole:slave\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:1\r\ndb0:keys=5,expires=1,avg_ttl=0\r\ndb1:keys=2,expires=0\r\n")
+            .unwrap();
+        assert_eq!(
+            (stats.keys, stats.max_memory, stats.memory),
+            (Some(7), None, Some(1024))
+        );
+        assert!(stats.standby && stats.following);
+        assert_eq!(stats.lag, None);
+    }
+
+    #[test]
+    fn reads_answers_from_each_engine() {
+        let pg = Database {
+            engine: Engine::Postgres,
+            version: "18".into(),
+        };
+        let answer = pg.parse_answer("id,name\n1,\"Ada, Byron\"\n2,\"say \"\"hi\"\"\"\n", false);
+        assert_eq!(answer.columns, vec!["id", "name"]);
+        assert_eq!(answer.rows[0][1].as_deref(), Some("Ada, Byron"));
+        assert_eq!(answer.rows[1][1].as_deref(), Some("say \"hi\""));
+        let failed = pg.parse_answer(
+            "psql:<stdin>:1: ERROR:  relation \"nope\" does not exist\n",
+            true,
+        );
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("1: ERROR:  relation \"nope\" does not exist")
+        );
+
+        let mysql = Database {
+            engine: Engine::Mysql,
+            version: "8.4".into(),
+        };
+        let answer = mysql.parse_answer("id\tnote\n1\tNULL\n2\ta\\tb\n", false);
+        assert_eq!(answer.rows[0][1], None);
+        assert_eq!(answer.rows[1][1].as_deref(), Some("a\tb"));
+        assert!(!mysql.redis_allowed(&[], false));
+    }
+
+    #[test]
+    fn splits_commands_into_words_and_keeps_redis_read_only() {
+        assert_eq!(
+            words(r#"SET "my key" 'a b' c"#),
+            vec!["SET", "my key", "a b", "c"]
+        );
+        assert_eq!(words(r#"GET """#), vec!["GET", ""]);
+        let redis = Database {
+            engine: Engine::Redis,
+            version: "8".into(),
+        };
+        assert!(redis.redis_allowed(&words("get session:1"), false));
+        assert!(!redis.redis_allowed(&words("flushall"), false));
+        assert!(redis.redis_allowed(&words("flushall"), true));
+        let failed = redis.parse_answer(
+            "(error) READONLY You can't write against a read only replica.\n",
+            false,
+        );
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("READONLY You can't write against a read only replica.")
+        );
+        let tables = redis.parse_tables("session:1\thash\t3600\nconfig\tstring\t-1\n");
+        assert_eq!(tables[0].expires_in, Some(3600));
+        assert_eq!(tables[1].expires_in, None);
+    }
+
+    #[test]
+    fn writes_moments_as_postgres_timestamps() {
+        assert_eq!(timestamp(0), "1970-01-01 00:00:00+00");
+        assert_eq!(timestamp(1_796_563_930), "2026-12-06 13:32:10+00");
+        assert_eq!(timestamp(951_782_400), "2000-02-29 00:00:00+00");
+    }
+
+    #[test]
+    fn services_get_urls_for_each_database_and_plain_names_for_the_first() {
+        let env = env_for(&[
+            ("main".into(), Engine::Postgres, "pw".into()),
+            ("old-db".into(), Engine::Mysql, "pw2".into()),
+            ("cache".into(), Engine::Redis, "pw3".into()),
+        ]);
+        assert_eq!(env["DATABASE_URL"], "postgres://app:pw@main.innos:5432/app");
+        assert_eq!(env["OLD_DB_URL"], "mysql://app:pw2@old-db.innos:3306/app");
+        assert_eq!(env["PGHOST"], "main.innos");
+        assert!(!env.contains_key("MYSQL_HOST"));
+        assert_eq!(env["REDIS_URL"], "redis://:pw3@cache.innos:6379");
+    }
+}

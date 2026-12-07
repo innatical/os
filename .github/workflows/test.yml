@@ -26,11 +26,15 @@ jobs:
             ~/.cargo/registry
             target
             sdk/target
-          key: rust-${{ hashFiles('Cargo.lock', 'sdk/Cargo.lock') }}
+            apps/*/target
+          key: rust-${{ hashFiles('Cargo.lock', 'sdk/Cargo.lock', 'apps/*/Cargo.lock') }}
           restore-keys: rust-
+      - run: apps/build.sh
       - run: cargo test --locked
       - run: cargo test --locked
         working-directory: sdk
+      - run: cargo test --locked
+        working-directory: apps/notes
 
   ui:
     runs-on: ubuntu-24.04

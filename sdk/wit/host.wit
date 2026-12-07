@@ -85,6 +85,43 @@ interface daemon {
     status: func() -> state;
 }
 
+/// Files in one folder of the person's home, named by the manifest's
+/// `permissions.files`. Paths are relative to that folder and use `/`.
+/// Errors are codes such as `file_not_found`, `file_exists` or `invalid_path`.
+interface files {
+    record entry {
+        name: string,
+        folder: bool,
+        size: u64,
+        /// Seconds since 1970.
+        modified: s64,
+    }
+
+    /// The folder itself is "". It's created the first time it's needed.
+    %list: func(path: string) -> result<list<entry>, string>;
+    stat: func(path: string) -> result<option<entry>, string>;
+    /// Up to 8 MB.
+    read: func(path: string) -> result<list<u8>, string>;
+    /// Replaces the file if it exists. With `unchanged-since`, the modified
+    /// time the app last saw, it fails with `file_changed` if the file was
+    /// changed or removed since. Returns the file's new modified time.
+    write: func(path: string, contents: list<u8>, unchanged-since: option<s64>) -> result<s64, string>;
+    create-folder: func(path: string) -> result<_, string>;
+    /// Moves `path` to `to`, and fails if something is already there.
+    rename: func(path: string, to: string) -> result<_, string>;
+    /// Moves it to the person's Trash.
+    trash: func(path: string) -> result<_, string>;
+}
+
+/// The time zone and clock of the person using the app, from their device
+/// when it's known and otherwise the server's, so apps can show local times.
+interface locale {
+    /// Minutes east of UTC at `at`, in seconds since 1970.
+    utc-offset: func(at: s64) -> s32;
+    /// Whether they read times on a 12-hour clock, like 2:05 PM.
+    hour12: func() -> bool;
+}
+
 interface log {
     enum level {
         debug,

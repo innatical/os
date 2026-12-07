@@ -1,0 +1,18 @@
+id = "notes"
+name = "Notes"
+version = "0.2.0"
+icon = "icon.png"
+icon_style = "glyph"
+hue = "#f5b40b"
+
+[permissions]
+files = "Notes"
+
+[[widgets]]
+name = "recent"
+title = "Recent notes"
+sizes = ["small", "medium"]
+
+[[actions]]
+title = "New note"
+route = "/new"

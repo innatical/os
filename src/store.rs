@@ -17,6 +17,24 @@ pub struct User {
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct Local {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct Member {
+    pub email: String,
+    #[serde(skip)]
+    pub account_id: Option<String>,
+    pub role: String,
+    pub linux_user: String,
+    pub invited_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct Link {
     pub server_id: String,
     pub account_id: String,
@@ -33,6 +51,16 @@ pub struct AppAccess {
     pub port: Option<u16>,
     pub public: bool,
     pub local: bool,
+    pub embed: bool,
+    pub screen: Option<Screen>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+pub enum Screen {
+    Page,
+    Windows,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, sqlx::FromRow)]
@@ -67,6 +95,13 @@ pub struct FileLogin {
     pub username: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DeployedApp {
+    pub name: String,
+    pub service: bool,
+    pub revision: Option<String>,
+}
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Install {
     pub name: String,
@@ -85,8 +120,14 @@ pub enum Mode {
     Cloud,
 }
 
+pub use crate::cluster::rows::{Cell, Touched};
+
 #[derive(Clone)]
-pub struct Store(SqlitePool);
+pub struct Store(
+    SqlitePool,
+    std::sync::Arc<std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Touched>>>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+);
 
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
@@ -104,7 +145,74 @@ impl Store {
             .run(&pool)
             .await
             .map_err(crate::error::AppError::internal)?;
-        Ok(Self(pool))
+        Ok(Self(pool, Default::default(), Default::default()))
+    }
+
+    pub fn pool(&self) -> SqlitePool {
+        self.0.clone()
+    }
+
+    pub fn watch_changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Touched>> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.1.set(sender).ok().map(|()| receiver)
+    }
+
+    pub fn generation(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.2.clone()
+    }
+
+    pub fn touch_everything(&self) {
+        for (table, _) in crate::cluster::rows::TABLES {
+            self.touched_all(table);
+        }
+    }
+
+    pub(crate) fn touched(
+        &self,
+        table: &'static str,
+        column: &'static str,
+        value: impl Into<Cell>,
+    ) {
+        self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(sender) = self.1.get() {
+            let _ = sender.send(Touched {
+                table,
+                column,
+                value: value.into(),
+            });
+        }
+    }
+
+    fn touched_all(&self, table: &'static str) {
+        self.touched(table, "", Cell::Null);
+    }
+
+    fn touched_person(&self, id: &str) {
+        for table in ["home_layouts", "windows", "looks", "file_passwords"] {
+            self.touched(table, "user_id", id);
+        }
+    }
+
+    pub async fn look(&self, user: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT look FROM looks WHERE user_id = $1")
+                .bind(user)
+                .fetch_optional(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn set_look(&self, user: &str, look: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO looks (user_id, look) VALUES ($1, $2)
+             ON CONFLICT (user_id) DO UPDATE SET look = $2",
+        )
+        .bind(user)
+        .bind(look)
+        .execute(&self.0)
+        .await?;
+        self.touched("looks", "user_id", user);
+        Ok(())
     }
 
     pub async fn mode(&self) -> Result<Mode> {
@@ -133,6 +241,7 @@ impl Store {
             .bind(token_hash)
             .execute(&self.0)
             .await?;
+        self.touched("visits", "token_hash", token_hash);
         Ok(())
     }
 
@@ -158,7 +267,163 @@ impl Store {
         .bind(password_hash)
         .bind(role)
         .fetch_optional(&self.0)
+        .await
+        .inspect(|user: &Option<User>| {
+            if let Some(user) = user {
+                self.touched("users", "id", user.id.as_str());
+            }
+        })?)
+    }
+
+    pub async fn locals(&self) -> Result<Vec<Local>> {
+        Ok(sqlx::query_as(
+            "SELECT id, username, role, created_at FROM users ORDER BY created_at, username",
+        )
+        .fetch_all(&self.0)
         .await?)
+    }
+
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+    ) -> Result<Option<User>> {
+        Ok(sqlx::query_as(
+            "INSERT INTO users (id, username, password_hash, role, created_at)
+             VALUES ($1, $2, $3, $4, unixepoch()) ON CONFLICT DO NOTHING
+             RETURNING id, username, role",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(username)
+        .bind(password_hash)
+        .bind(role)
+        .fetch_optional(&self.0)
+        .await
+        .inspect(|user: &Option<User>| {
+            if let Some(user) = user {
+                self.touched("users", "id", user.id.as_str());
+            }
+        })?)
+    }
+
+    pub async fn delete_user(&self, id: &str) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        for sql in [
+            "DELETE FROM home_layouts WHERE user_id = $1",
+            "DELETE FROM windows WHERE user_id = $1",
+            "DELETE FROM looks WHERE user_id = $1",
+            "DELETE FROM file_passwords WHERE user_id = $1",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        }
+        let gone = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        tx.commit().await?;
+        self.touched("users", "id", id);
+        self.touched_person(id);
+        Ok(gone)
+    }
+
+    pub async fn set_role(&self, id: &str, role: &str) -> Result<bool> {
+        let changed = sqlx::query("UPDATE users SET role = $2 WHERE id = $1")
+            .bind(id)
+            .bind(role)
+            .execute(&self.0)
+            .await?
+            .rows_affected()
+            > 0;
+        self.touched("users", "id", id);
+        Ok(changed)
+    }
+
+    pub async fn members(&self) -> Result<Vec<Member>> {
+        Ok(sqlx::query_as(
+            "SELECT email, account_id, role, linux_user, invited_at FROM members ORDER BY invited_at",
+        )
+        .fetch_all(&self.0)
+        .await?)
+    }
+
+    pub async fn add_member(&self, email: &str, role: &str, linux_user: &str) -> Result<bool> {
+        let added = sqlx::query(
+            "INSERT INTO members (email, role, linux_user, invited_at)
+             VALUES ($1, $2, $3, unixepoch()) ON CONFLICT DO NOTHING",
+        )
+        .bind(email)
+        .bind(role)
+        .bind(linux_user)
+        .execute(&self.0)
+        .await?
+        .rows_affected()
+            > 0;
+        self.touched("members", "email", email);
+        Ok(added)
+    }
+
+    pub async fn remove_member(&self, email: &str) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        let account: Option<Option<String>> =
+            sqlx::query_scalar("DELETE FROM members WHERE email = $1 RETURNING account_id")
+                .bind(email)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(Some(account)) = &account {
+            for sql in [
+                "DELETE FROM visits WHERE account_id = $1",
+                "DELETE FROM home_layouts WHERE user_id = $1",
+                "DELETE FROM windows WHERE user_id = $1",
+                "DELETE FROM looks WHERE user_id = $1",
+                "DELETE FROM file_passwords WHERE user_id = $1",
+            ] {
+                sqlx::query(sql).bind(account).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        self.touched("members", "email", email);
+        if let Some(Some(account)) = &account {
+            self.touched_person(account);
+            self.touched("visits", "account_id", account.as_str());
+        }
+        Ok(account.is_some())
+    }
+
+    pub async fn set_member_role(&self, email: &str, role: &str) -> Result<bool> {
+        let changed = sqlx::query("UPDATE members SET role = $2 WHERE email = $1")
+            .bind(email)
+            .bind(role)
+            .execute(&self.0)
+            .await?
+            .rows_affected()
+            > 0;
+        self.touched("members", "email", email);
+        Ok(changed)
+    }
+
+    pub async fn member(&self, account_id: &str) -> Result<Option<Member>> {
+        Ok(sqlx::query_as(
+            "SELECT email, account_id, role, linux_user, invited_at FROM members
+             WHERE account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub async fn claim_member(&self, email: &str, account_id: &str) -> Result<Option<Member>> {
+        Ok(sqlx::query_as(
+            "UPDATE members SET account_id = $2 WHERE email = $1 AND account_id IS NULL
+             RETURNING email, account_id, role, linux_user, invited_at",
+        )
+        .bind(email)
+        .bind(account_id)
+        .fetch_optional(&self.0)
+        .await
+        .inspect(|_| self.touched("members", "email", email))?)
     }
 
     pub async fn password(&self, username: &str) -> Result<Option<(String, Option<String>)>> {
@@ -186,6 +451,7 @@ impl Store {
             .bind(password_hash)
             .execute(&self.0)
             .await?;
+        self.touched("users", "id", id);
         Ok(())
     }
 
@@ -282,12 +548,17 @@ impl Store {
         .bind(address)
         .execute(&self.0)
         .await?;
+        self.touched("link", "id", 1);
         Ok(())
     }
 
     pub async fn delete_link(&self) -> Result<()> {
         sqlx::query("DELETE FROM link").execute(&self.0).await?;
         sqlx::query("DELETE FROM visits").execute(&self.0).await?;
+        sqlx::query("DELETE FROM members").execute(&self.0).await?;
+        self.touched("link", "id", 1);
+        self.touched_all("members");
+        self.touched_all("visits");
         Ok(())
     }
 
@@ -298,7 +569,9 @@ impl Store {
             .await?;
         if !on {
             sqlx::query("DELETE FROM visits").execute(&self.0).await?;
+            self.touched_all("visits");
         }
+        self.touched("link", "id", 1);
         Ok(())
     }
 
@@ -307,49 +580,87 @@ impl Store {
             .bind(on)
             .execute(&self.0)
             .await?;
+        self.touched("link", "id", 1);
         Ok(())
     }
 
-    pub async fn visit(&self, token_hash: &[u8], host: &str) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM visits
-             WHERE token_hash = $1 AND host = $2 AND expires_at > unixepoch())",
+    pub async fn visit(
+        &self,
+        token_hash: &[u8],
+        host: &str,
+    ) -> Result<Option<(String, Option<i64>)>> {
+        Ok(sqlx::query_as(
+            "SELECT account_id, auth_at FROM visits WHERE token_hash = $1 AND host = $2
+               AND expires_at > unixepoch() AND account_id IS NOT NULL",
         )
         .bind(token_hash)
         .bind(host)
-        .fetch_one(&self.0)
+        .fetch_optional(&self.0)
         .await?)
     }
 
-    pub async fn save_visit(&self, token_hash: &[u8], host: &str, ttl: Duration) -> Result<()> {
+    pub async fn save_visit(
+        &self,
+        token_hash: &[u8],
+        host: &str,
+        ttl: Duration,
+        account_id: &str,
+        auth_at: Option<i64>,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO visits (token_hash, host, expires_at) VALUES ($1, $2, unixepoch() + $3)",
+            "INSERT INTO visits (token_hash, host, expires_at, account_id, auth_at)
+             VALUES ($1, $2, unixepoch() + $3, $4, $5)",
         )
         .bind(token_hash)
         .bind(host)
         .bind(ttl.as_secs().cast_signed())
+        .bind(account_id)
+        .bind(auth_at)
         .execute(&self.0)
         .await?;
+        self.touched("visits", "token_hash", token_hash);
         Ok(())
     }
 
     pub async fn app_access(&self) -> Result<Vec<AppAccess>> {
         Ok(
-            sqlx::query_as("SELECT name, port, public, local FROM app_access")
+            sqlx::query_as("SELECT name, port, public, local, embed, screen FROM app_access")
                 .fetch_all(&self.0)
                 .await?,
         )
     }
 
+    pub async fn secure_port(&self, name: &str) -> Result<Option<u16>> {
+        let port: Option<Option<u16>> =
+            sqlx::query_scalar("SELECT secure_port FROM app_access WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&self.0)
+                .await?;
+        Ok(port.flatten())
+    }
+
+    pub async fn set_secure_port(&self, name: &str, port: u16) -> Result<()> {
+        sqlx::query("UPDATE app_access SET secure_port = $2 WHERE name = $1")
+            .bind(name)
+            .bind(port)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_app_access(&self, app: &AppAccess) -> Result<()> {
         sqlx::query(
-            "INSERT INTO app_access (name, port, public, local) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (name) DO UPDATE SET port = $2, public = $3, local = $4",
+            "INSERT INTO app_access (name, port, public, local, embed, screen)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (name) DO UPDATE
+             SET port = $2, public = $3, local = $4, embed = $5, screen = $6",
         )
         .bind(&app.name)
         .bind(app.port)
         .bind(app.public)
         .bind(app.local)
+        .bind(app.embed)
+        .bind(app.screen)
         .execute(&self.0)
         .await?;
         Ok(())
@@ -374,6 +685,25 @@ impl Store {
         ))
     }
 
+    pub async fn backup_copies(&self) -> Result<u8> {
+        let saved: Option<i64> = sqlx::query_scalar("SELECT copies FROM backup_schedule")
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(saved.map_or(2, |copies| copies.clamp(0, 10) as u8))
+    }
+
+    pub async fn set_backup_copies(&self, copies: u8) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO backup_schedule (id, enabled, hour, copies) VALUES (1, 1, 3, $1)
+             ON CONFLICT (id) DO UPDATE SET copies = $1",
+        )
+        .bind(i64::from(copies))
+        .execute(&self.0)
+        .await?;
+        self.touched("backup_schedule", "id", 1);
+        Ok(())
+    }
+
     pub async fn set_backup_schedule(&self, schedule: Schedule) -> Result<()> {
         sqlx::query(
             "INSERT INTO backup_schedule (id, enabled, hour) VALUES (1, $1, $2)
@@ -383,6 +713,7 @@ impl Store {
         .bind(i64::from(schedule.hour.min(23)))
         .execute(&self.0)
         .await?;
+        self.touched("backup_schedule", "id", 1);
         Ok(())
     }
 
@@ -404,6 +735,29 @@ impl Store {
         .bind(layout)
         .execute(&self.0)
         .await?;
+        self.touched("home_layouts", "user_id", user);
+        Ok(())
+    }
+
+    pub async fn windows(&self, user: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT session FROM windows WHERE user_id = $1")
+                .bind(user)
+                .fetch_optional(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn set_windows(&self, user: &str, session: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO windows (user_id, session) VALUES ($1, $2)
+             ON CONFLICT (user_id) DO UPDATE SET session = $2",
+        )
+        .bind(user)
+        .bind(session)
+        .execute(&self.0)
+        .await?;
+        self.touched("windows", "user_id", user);
         Ok(())
     }
 
@@ -425,6 +779,7 @@ impl Store {
         .bind(token_hash)
         .execute(&self.0)
         .await?;
+        self.touched("dev_tokens", "id", id.as_str());
         Ok(self
             .dev_tokens()
             .await?
@@ -444,6 +799,7 @@ impl Store {
                 .bind(token_hash)
                 .execute(&self.0)
                 .await?;
+        self.touched("dev_tokens", "token_hash", token_hash);
         Ok(done.rows_affected() == 1)
     }
 
@@ -452,6 +808,7 @@ impl Store {
             .bind(id)
             .execute(&self.0)
             .await?;
+        self.touched("dev_tokens", "id", id);
         Ok(done.rows_affected() == 1)
     }
 
@@ -483,7 +840,8 @@ impl Store {
         .bind(name)
         .bind(password_hash)
         .fetch_one(&self.0)
-        .await?)
+        .await
+        .inspect(|_| self.touched("file_passwords", "id", id.as_str()))?)
     }
 
     pub async fn file_login(&self, password_hash: &[u8]) -> Result<Option<FileLogin>> {
@@ -503,6 +861,7 @@ impl Store {
         .bind(id)
         .execute(&self.0)
         .await?;
+        self.touched("file_passwords", "id", id);
         Ok(())
     }
 
@@ -512,7 +871,26 @@ impl Store {
             .bind(user_id)
             .execute(&self.0)
             .await?;
+        self.touched("file_passwords", "id", id);
         Ok(done.rows_affected() == 1)
+    }
+
+    pub async fn first_admin(&self) -> Result<Option<User>> {
+        Ok(sqlx::query_as(
+            "SELECT id, username, role FROM users WHERE role = 'admin'
+             ORDER BY created_at, id LIMIT 1",
+        )
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub async fn user_named(&self, username: &str) -> Result<Option<User>> {
+        Ok(
+            sqlx::query_as("SELECT id, username, role FROM users WHERE username = $1")
+                .bind(username)
+                .fetch_optional(&self.0)
+                .await?,
+        )
     }
 
     pub async fn user(&self, id: &str) -> Result<Option<User>> {
@@ -528,9 +906,31 @@ impl Store {
         for query in [
             "DELETE FROM app_access WHERE name = $1",
             "DELETE FROM app_installs WHERE name = $1",
+            "DELETE FROM deployed WHERE name = $1",
         ] {
             sqlx::query(query).bind(name).execute(&self.0).await?;
         }
+        Ok(())
+    }
+
+    pub async fn deployed(&self) -> Result<Vec<DeployedApp>> {
+        Ok(
+            sqlx::query_as("SELECT name, service, revision FROM deployed")
+                .fetch_all(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn set_deployed(&self, deployed: &DeployedApp) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO deployed (name, service, revision) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET service = excluded.service, revision = excluded.revision",
+        )
+        .bind(&deployed.name)
+        .bind(deployed.service)
+        .bind(&deployed.revision)
+        .execute(&self.0)
+        .await?;
         Ok(())
     }
 
@@ -561,11 +961,14 @@ impl Store {
 
     pub async fn prune_sessions(&self) -> Result<()> {
         for table in ["sessions", "visits"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            let pruned = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE expires_at <= unixepoch()"
             )))
             .execute(&self.0)
             .await?;
+            if table == "visits" && pruned.rows_affected() > 0 {
+                self.touched_all("visits");
+            }
         }
         Ok(())
     }

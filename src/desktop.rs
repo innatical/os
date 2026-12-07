@@ -36,8 +36,7 @@ const MAX_FILES: usize = 1000;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(6 * 3600);
-const ENTRY: &str = "desktop.js";
-const STYLE: &str = "desktop.css";
+const ENTRY: &str = "boot.js";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +52,7 @@ struct Bundle {
 
 pub struct Desktop {
     url: String,
+    dev: Option<String>,
     dir: PathBuf,
     key: Vec<u8>,
     http: Http,
@@ -62,10 +62,20 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(url: &str, store: Store, data_dir: &Path) -> Result<Arc<Self>, String> {
+    pub fn new(
+        url: &str,
+        dev: Option<&str>,
+        extra_ca: Option<&[u8]>,
+        store: Store,
+        data_dir: &Path,
+    ) -> Result<Arc<Self>, String> {
         let url = url.trim_end_matches('/').to_owned();
         if !allowed_url(&url) {
             return Err(format!("desktop_url: {url} must use https"));
+        }
+        let dev = dev.map(dev_origin).transpose()?;
+        if let Some(origin) = &dev {
+            tracing::warn!(%origin, "loading the desktop unsigned from a dev server");
         }
         let key = STANDARD
             .decode(PUBLIC_KEY.trim())
@@ -80,9 +90,10 @@ impl Desktop {
         };
         Ok(Arc::new(Self {
             url,
+            dev,
             dir,
             key,
-            http: http_client()?,
+            http: http_client(extra_ca)?,
             store,
             bundle: RwLock::new(bundle),
             checked: Mutex::default(),
@@ -94,11 +105,18 @@ impl Desktop {
     }
 
     pub fn ready(&self) -> bool {
-        self.current().is_some()
+        self.dev.is_some() || self.current().is_some()
     }
 
-    pub fn shell(&self) -> Option<Response> {
-        self.current().map(|_| page("", "'self'"))
+    pub fn dev(&self) -> Option<&str> {
+        self.dev.as_deref()
+    }
+
+    pub fn shell(&self, frames: &str) -> Option<Response> {
+        if let Some(origin) = &self.dev {
+            return Some(dev_page(origin, frames));
+        }
+        self.current().map(|_| page("", "'self'", frames))
     }
 
     pub fn file(&self, path: &str) -> Option<Response> {
@@ -117,6 +135,9 @@ impl Desktop {
     }
 
     pub async fn keep_fresh(self: Arc<Self>) {
+        if self.dev.is_some() {
+            return;
+        }
         let mut every = interval(TICK);
         loop {
             every.tick().await;
@@ -189,7 +210,10 @@ impl Desktop {
     }
 }
 
-pub fn page(origin: &str, sources: &str) -> Response {
+const CANVAS: &str = "html, body { margin: 0; height: 100%; overflow: hidden; } \
+    canvas { display: block; width: 100%; height: 100%; outline: none; user-select: none; touch-action: none; }";
+
+fn shell_page(title: &str, script: &str, sources: &str, frames: &str) -> Response {
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -197,20 +221,23 @@ pub fn page(origin: &str, sources: &str) -> Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>innatical</title>
-<link rel="icon" href="{origin}/favicon.ico">
-<link rel="stylesheet" href="{origin}/desktop/{STYLE}" crossorigin>
-<script type="module" src="{origin}/desktop/{ENTRY}"></script>
+<title>{title}</title>
+<style>{CANVAS}</style>
+<script type="module" src="{script}"></script>
 </head>
-<body><div id="app"></div></body>
+<body></body>
 </html>
 "#
     );
+    let connect = if sources == "'self'" {
+        "'self'".to_owned()
+    } else {
+        format!("'self' {sources}")
+    };
     let policy = format!(
-        "default-src 'none'; script-src {sources}; style-src {sources}; font-src {sources}; \
-         img-src {sources} 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; \
-         base-uri 'none'; form-action 'none'; \
-         frame-ancestors 'none'"
+        "default-src 'none'; script-src {sources} 'wasm-unsafe-eval'; style-src 'unsafe-inline'; \
+         img-src 'self' data: blob:; media-src 'self' blob:; connect-src {connect}; \
+         frame-src {frames}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     let headers = [
         (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
@@ -221,6 +248,45 @@ pub fn page(origin: &str, sources: &str) -> Response {
         (header::X_FRAME_OPTIONS, "DENY".to_owned()),
     ];
     (headers, html).into_response()
+}
+
+pub fn page(origin: &str, sources: &str, frames: &str) -> Response {
+    shell_page(
+        "innatical",
+        &format!("{origin}/desktop/{ENTRY}"),
+        sources,
+        frames,
+    )
+}
+
+pub fn dev_page(origin: &str, frames: &str) -> Response {
+    shell_page(
+        "innatical (dev)",
+        &format!("{origin}/native/{ENTRY}"),
+        origin,
+        frames,
+    )
+}
+
+fn dev_origin(url: &str) -> Result<String, String> {
+    let invalid = || {
+        format!(
+            "desktop_dev: {url} must be http://localhost or an https .test or .localhost address"
+        )
+    };
+    let uri: Uri = url.parse().map_err(|_| invalid())?;
+    let host = uri.host().ok_or_else(invalid)?;
+    let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    let dev_name = host.ends_with(".test") || host.ends_with(".localhost");
+    let allowed = match uri.scheme_str() {
+        Some("http") => loopback,
+        Some("https") => loopback || dev_name,
+        _ => false,
+    };
+    if !allowed || uri.path() != "/" || uri.query().is_some() {
+        return Err(invalid());
+    }
+    Ok(url.trim_end_matches('/').to_owned())
 }
 
 fn open(key: &[u8], raw: &[u8], signature: &[u8]) -> Result<Manifest> {
@@ -234,7 +300,7 @@ fn open(key: &[u8], raw: &[u8], signature: &[u8]) -> Result<Manifest> {
     if manifest.files.len() > MAX_FILES {
         return Err(invalid("too many files"));
     }
-    if !manifest.files.contains_key(ENTRY) || !manifest.files.contains_key(STYLE) {
+    if !manifest.files.contains_key(ENTRY) {
         return Err(invalid("missing the entry files"));
     }
     for (name, hash) in &manifest.files {
@@ -366,7 +432,7 @@ mod tests {
 
     #[test]
     fn opens_only_signed_manifests() {
-        let raw = manifest(&[(ENTRY, b"js"), (STYLE, b"css")]);
+        let raw = manifest(&[(ENTRY, b"js"), ("innatical-web_bg.wasm", b"wasm")]);
         let (key, signature) = signed(&raw);
         assert_eq!(open(&key, &raw, &signature).unwrap().built, 5);
         let mut tampered = raw.clone();
@@ -377,9 +443,39 @@ mod tests {
     }
 
     #[test]
+    fn dev_servers_must_be_local() {
+        for good in [
+            "http://localhost:3000",
+            "http://127.0.0.1:5173/",
+            "https://innatical.test",
+            "https://desktop.innatical.localhost:8443",
+        ] {
+            assert!(dev_origin(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://innatical.test",
+            "https://cloud.innatical.com",
+            "http://192.168.1.5:3000",
+            "https://innatical.test/desktop",
+            "ftp://localhost",
+            "localhost:3000",
+        ] {
+            assert!(dev_origin(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            dev_origin("https://innatical.test/").unwrap(),
+            "https://innatical.test"
+        );
+    }
+
+    #[test]
     fn refuses_unsafe_names() {
         for name in ["../x.js", "/x.js", "a/b/c.js", ".hidden", "a//b", "x y.js"] {
-            let raw = manifest(&[(ENTRY, b"js"), (STYLE, b"css"), (name, b"x")]);
+            let raw = manifest(&[
+                (ENTRY, b"js"),
+                ("innatical-web_bg.wasm", b"wasm"),
+                (name, b"x"),
+            ]);
             let (key, signature) = signed(&raw);
             assert!(open(&key, &raw, &signature).is_err(), "{name}");
         }
@@ -390,18 +486,30 @@ mod tests {
     fn saves_and_loads_a_bundle() {
         let dir = std::env::temp_dir().join(format!("innos-desktop-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let raw = manifest(&[(ENTRY, b"js"), (STYLE, b"css"), ("assets/a.woff2", b"font")]);
+        let raw = manifest(&[
+            (ENTRY, b"js"),
+            ("innatical-web_bg.wasm", b"wasm"),
+            ("assets/a.woff2", b"font"),
+        ]);
         let (key, signature) = signed(&raw);
-        let files: HashMap<_, _> = [(ENTRY, "js"), (STYLE, "css"), ("assets/a.woff2", "font")]
-            .into_iter()
-            .map(|(n, d)| (n.to_owned(), Bytes::from(d)))
-            .collect();
+        let files: HashMap<_, _> = [
+            (ENTRY, "js"),
+            ("innatical-web_bg.wasm", "wasm"),
+            ("assets/a.woff2", "font"),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.to_owned(), Bytes::from(d)))
+        .collect();
         let target = dir.join("desktop");
         save(&target, &raw, &signature, &files).unwrap();
         save(&target, &raw, &signature, &files).unwrap();
         let bundle = load(&key, &target).unwrap().unwrap();
         assert_eq!(bundle.files[ENTRY], Bytes::from("js"));
-        fs::write(target.join("files").join(STYLE), "changed").unwrap();
+        fs::write(
+            target.join("files").join("innatical-web_bg.wasm"),
+            "changed",
+        )
+        .unwrap();
         assert!(load(&key, &target).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

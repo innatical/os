@@ -37,6 +37,12 @@ pub fn nonce(secret: &str) -> String {
     URL_SAFE_NO_PAD.encode(sha256(secret))
 }
 
+pub struct Visitor {
+    pub account_id: String,
+    pub email: Option<String>,
+    pub auth_at: Option<i64>,
+}
+
 #[derive(Default)]
 pub struct Keys {
     keys: Mutex<HashMap<String, Vec<u8>>>,
@@ -68,25 +74,35 @@ impl Keys {
         *self.keys.lock().unwrap() = keys;
     }
 
-    pub fn allows(&self, token: &str, issuer: &str, host: &str, link: &Link, secret: &str) -> bool {
-        self.claims(token).is_some_and(|claims| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            claims["iss"] == issuer
-                && claims["aud"] == host
-                && claims["exp"]
-                    .as_i64()
-                    .is_some_and(|exp| exp + LEEWAY >= now)
-                && claims["server"] == link.server_id.as_str()
-                && claims["sub"] == link.account_id.as_str()
-                && claims["nonce"].as_str().is_some_and(|value| {
-                    constant_time::verify_slices_are_equal(
-                        value.as_bytes(),
-                        nonce(secret).as_bytes(),
-                    )
+    pub fn visitor(
+        &self,
+        token: &str,
+        issuer: &str,
+        host: &str,
+        link: &Link,
+        secret: &str,
+    ) -> Option<Visitor> {
+        let claims = self.claims(token)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let valid = claims["iss"] == issuer
+            && claims["aud"] == host
+            && claims["exp"]
+                .as_i64()
+                .is_some_and(|exp| exp + LEEWAY >= now)
+            && claims["server"] == link.server_id.as_str()
+            && claims["nonce"].as_str().is_some_and(|value| {
+                constant_time::verify_slices_are_equal(value.as_bytes(), nonce(secret).as_bytes())
                     .is_ok()
-                })
+            });
+        if !valid {
+            return None;
+        }
+        Some(Visitor {
+            account_id: claims["sub"].as_str()?.to_owned(),
+            email: claims["email"].as_str().map(str::to_lowercase),
+            auth_at: claims["auth_time"].as_i64(),
         })
     }
 

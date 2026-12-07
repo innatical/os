@@ -1,0 +1,2 @@
+ALTER TABLE vault_holders ADD COLUMN node TEXT;
+ALTER TABLE vaults ADD COLUMN admins TEXT;

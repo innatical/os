@@ -1,0 +1,266 @@
+use std::{
+    collections::BTreeMap,
+    net::{SocketAddr, UdpSocket},
+    time::Duration,
+};
+
+use tokio::net::lookup_host;
+
+use axum::http::StatusCode;
+use openraft::{ChangeMembers, async_runtime::WatchReceiver};
+use serde::{Deserialize, Serialize};
+
+use super::{Cluster, Health, Member, cloud, write_error};
+use crate::{
+    error::{AppError, Result},
+    store::Mode,
+};
+
+pub(super) const REMOVED_AFTER: Duration = Duration::from_secs(10);
+const HANDOVER: Duration = Duration::from_secs(10);
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Refusal {
+    pub error: String,
+    #[serde(default)]
+    pub epoch: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct NewAddress {
+    pub id: u64,
+    pub address: String,
+}
+
+impl Cluster {
+    pub async fn leave(&self) -> Result<()> {
+        let running = self.current().await?;
+        let me = running.identity.node;
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let alone = membership.membership().nodes().all(|(id, _)| *id == me);
+        if !alone && running.shared.borrow().primary == Some(me) {
+            return Err(AppError::Api(StatusCode::CONFLICT, "primary_online"));
+        }
+        if !alone {
+            if Self::is_leader(&running) {
+                self.hand_over(&running).await?;
+            }
+            super::retry(|| async {
+                let running = self.current().await?;
+                if Self::is_leader(&running) {
+                    return Err(AppError::Api(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "membership_changing",
+                    ));
+                }
+                self.forward::<_, ()>(&running, "/forward/remove", &me)
+                    .await
+            })
+            .await?;
+        }
+        drop(running);
+        self.depart(alone).await
+    }
+
+    async fn hand_over(&self, running: &super::Running) -> Result<()> {
+        let me = running.identity.node;
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership().clone();
+        let health = self.health().await.unwrap_or_default();
+        let up = |id: &u64| *id != me && health.get(id) == Some(&Health::Up);
+        let next = match membership.voter_ids().find(up) {
+            Some(voter) => voter,
+            None => {
+                let learner = membership
+                    .non_write_voter_ids()
+                    .find(up)
+                    .ok_or(AppError::Api(StatusCode::CONFLICT, "no_one_to_hand_over"))?;
+                running
+                    .raft
+                    .change_membership(
+                        ChangeMembers::AddVoterIds([learner].into_iter().collect()),
+                        true,
+                    )
+                    .await
+                    .map_err(write_error)?;
+                learner
+            }
+        };
+        running
+            .raft
+            .trigger()
+            .transfer_leader(next)
+            .await
+            .map_err(AppError::internal)?;
+        let mut metrics = running.raft.metrics();
+        let handed = tokio::time::timeout(HANDOVER, async {
+            while metrics.borrow_watched().current_leader == Some(me) {
+                if metrics.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        if handed.is_err() {
+            return Err(AppError::Api(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "membership_changing",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn depart(&self, keep_cloud: bool) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        if let Some(running) = self.running.write().await.take() {
+            let _ = running.raft.shutdown().await;
+        }
+        for name in [
+            "identity.json",
+            "cluster.db",
+            "cluster.db-wal",
+            "cluster.db-shm",
+        ] {
+            crate::auth::remove(&self.dir.join(name))?;
+        }
+        self.heard.0.lock().unwrap().clear();
+        self.found.0.lock().unwrap().clear();
+        *self.standby.lock().unwrap() = super::peers::Standby::default();
+        if !keep_cloud && let Some(store) = self.store.get() {
+            cloud::forget(&self.data_dir, store).await?;
+            if store.link().await?.is_some() {
+                store.delete_link().await?;
+            }
+            if store.mode().await? == Mode::Cloud {
+                store.set_mode(Mode::Setup).await?;
+            }
+        }
+        tracing::warn!("this server left the cluster and now runs on its own");
+        Ok(())
+    }
+
+    pub(super) async fn refusal(&self) -> Refusal {
+        let epoch = match self.running.read().await.as_ref() {
+            Some(running) => running.shared.borrow().epoch.clone(),
+            None => String::new(),
+        };
+        Refusal {
+            error: "not_a_member".into(),
+            epoch,
+        }
+    }
+
+    pub(super) async fn knows_members(&self) -> bool {
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        let me = running.identity.node;
+        running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .nodes()
+            .any(|(id, _)| *id == me)
+    }
+
+    pub(super) async fn epoch(&self) -> Option<String> {
+        let running = self.running.read().await.clone()?;
+        Some(running.shared.borrow().epoch.clone())
+    }
+
+    pub(super) async fn keep_address(&self) -> Result<()> {
+        let running = self.current().await?;
+        let me = running.identity.node;
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership().clone();
+        let Some(mine) = membership.get_node(&me).cloned() else {
+            return Ok(());
+        };
+        let toward = metrics
+            .current_leader
+            .filter(|leader| *leader != me)
+            .or_else(|| membership.nodes().map(|(id, _)| *id).find(|id| *id != me))
+            .and_then(|id| membership.get_node(&id))
+            .map(|member| member.address.clone());
+        let Some(toward) = toward else {
+            return Ok(());
+        };
+        let address = match &self.advertise {
+            Some(address) => address.clone(),
+            None => {
+                let Some(ip) = route_to(&toward).await else {
+                    return Ok(());
+                };
+                SocketAddr::new(ip, self.listen.port()).to_string()
+            }
+        };
+        if address == mine.address {
+            return Ok(());
+        }
+        tracing::info!(
+            from = mine.address,
+            to = address,
+            "this server's address changed"
+        );
+        let update = NewAddress { id: me, address };
+        if Self::is_leader(&running) {
+            self.set_address(&mine.fingerprint, update).await
+        } else {
+            self.forward(&running, "/forward/address", &update).await
+        }
+    }
+
+    pub(super) async fn set_address(&self, peer: &str, update: NewAddress) -> Result<()> {
+        let running = self.current().await?;
+        if !Self::is_leader(&running) {
+            return Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"));
+        }
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let member = membership
+            .membership()
+            .get_node(&update.id)
+            .cloned()
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"))?;
+        if member.fingerprint != peer || update.address.len() > 255 {
+            return Err(AppError::Api(StatusCode::FORBIDDEN, "not_a_member"));
+        }
+        let changed = Member {
+            address: update.address,
+            ..member
+        };
+        running
+            .raft
+            .change_membership(
+                ChangeMembers::SetNodes(BTreeMap::from([(update.id, changed)])),
+                true,
+            )
+            .await
+            .map_err(write_error)?;
+        Ok(())
+    }
+}
+
+async fn route_to(address: &str) -> Option<std::net::IpAddr> {
+    let target = lookup_host(address).await.ok()?.next()?;
+    let unspecified: SocketAddr = if target.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(unspecified).ok()?;
+    socket.connect(target).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}

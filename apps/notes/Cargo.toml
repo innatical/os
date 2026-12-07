@@ -1,0 +1,19 @@
+[package]
+name = "notes"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.63.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[workspace]

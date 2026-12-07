@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { Dashboard } from "@/components/dashboard";
 import { Problem } from "@/components/problem";
-import { Setup } from "@/components/setup";
+import { Member, Setup } from "@/components/setup";
 import { SignIn } from "@/components/sign-in";
 import { api } from "@/lib/api";
 import { errorText } from "@/lib/errors";
@@ -20,6 +20,9 @@ const App = () => {
   if (data?.user) return (
     <Dashboard user={data.user} cloud={data.cloud} cloudUrl={data.cloud_url} />
   );
+  if (data?.mode === "setup" && data.cluster) {
+    return <Member name={data.cluster.name} home={data.cluster.home} />;
+  }
   if (data?.mode === "setup") return <Setup />;
   if (data) return <SignIn setup={data.setup_required} />;
   return (

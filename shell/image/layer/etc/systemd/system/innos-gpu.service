@@ -1,0 +1,12 @@
+[Unit]
+Description=Pick the graphics driver
+After=systemd-udevd.service systemd-modules-load.service
+Before=innos-shell.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/innos-gpu
+
+[Install]
+WantedBy=multi-user.target

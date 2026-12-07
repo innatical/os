@@ -1,0 +1,196 @@
+mounts := "-v \"$PWD\":/shell -v innos-shell-cargo:/cargo -v innos-shell-target:/shell/target"
+
+image:
+    docker build -q -t innos-shell-dev dev >/dev/null
+
+build: image
+    docker run --rm {{mounts}} --entrypoint cargo innos-shell-dev build --locked
+
+# Run the shell in a container, then open vnc://localhost:5900 with the password innos.
+run url="file:///shell/dev/test.html" app="weston-terminal": build
+    docker rm -f innos-shell >/dev/null 2>&1 || true
+    docker run -d --name innos-shell {{mounts}} \
+        -p 127.0.0.1:5900:5900 \
+        -e WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 -e INNOS_SHELL_SCALE \
+        -e INNOS_SHELL_VIEW=/shell/target/debug/innos-shell-view \
+        innos-shell-dev /shell/target/debug/innos-shell {{url}} {{app}} >/dev/null
+    @echo "vnc://localhost:5900, password innos"
+
+logs:
+    docker logs --follow innos-shell
+
+shot:
+    docker exec innos-shell import -window root /tmp/shot.png
+    docker cp innos-shell:/tmp/shot.png shot.png
+
+stop:
+    docker rm -f innos-shell
+
+# Build an arm64 live ISO that boots into the shell, for UTM. It ends up in image/out.
+iso: image iso-files
+    mkdir -p image/bin
+    docker run --rm {{mounts}} --entrypoint sh innos-shell-dev -c \
+        'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/'
+    cd .. && cargo zigbuild --quiet --release --locked --target aarch64-unknown-linux-musl
+    cp ../target/aarch64-unknown-linux-musl/release/innos image/bin/innos
+    just -f ../../frontend/native/justfile release "$PWD/image/bin" arm64
+    docker build -q -t innos-shell-image image >/dev/null
+    docker run --rm --privileged -v "$PWD":/shell:ro -v "$PWD/image/out":/out \
+        -v innos-shell-image-cache:/build/cache innos-shell-image
+
+# Build an x86_64 live ISO for a PC in image/out. `just iso-pc dev` adds root ssh with your keys at innos.local, for `just push`.
+iso-pc mode="": iso-files pc-bins
+    docker build -q --platform linux/amd64 -t innos-shell-image-amd64 image >/dev/null
+    key="$HOME/.config/innatical/secure-boot.key"; keys=""; [ -f "$key" ] && keys="-v $key:/keys/secure-boot.key:ro"; \
+    if [ "{{mode}}" = dev ]; then \
+        { cat ~/.ssh/*.pub 2>/dev/null; ssh-add -L 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' | sort -u > image/out/authorized_keys; \
+        [ -s image/out/authorized_keys ] || { echo "no ssh public keys in ~/.ssh or ssh-agent" >&2; exit 1; }; \
+        keys="$keys -v $PWD/image/out/authorized_keys:/keys/authorized_keys:ro"; \
+    elif [ -n "{{mode}}" ]; then echo "use dev or nothing" >&2; exit 1; fi; \
+    docker run --rm --privileged --platform linux/amd64 -v "$PWD":/shell:ro -v "$PWD/image/out":/out $keys \
+        -v innos-shell-image-cache-amd64:/build/cache innos-shell-image-amd64
+
+pc-bins:
+    mkdir -p image/bin/amd64
+    docker build -q --platform linux/amd64 -t innos-shell-dev-amd64 dev >/dev/null
+    docker run --rm --platform linux/amd64 -v "$PWD":/shell -v innos-shell-cargo:/cargo -v innos-shell-target-amd64:/shell/target \
+        --entrypoint sh innos-shell-dev-amd64 -c \
+        'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/amd64/'
+    cd .. && cargo zigbuild --quiet --release --locked --target x86_64-unknown-linux-musl
+    cp ../target/x86_64-unknown-linux-musl/release/innos image/bin/amd64/innos
+    just -f ../../frontend/native/justfile release "$PWD/image/bin/amd64" amd64
+
+ssh := "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
+
+# Copy this checkout onto a PC booted from `just iso-pc dev` and restart the shell. Lasts until it reboots.
+push host="innos.local": iso-files pc-bins
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    cp -R image/layer/. "$stage/"
+    for bin in innos-shell innos-shell-view innatical-shell innos-keyring innos-installer xwayland-satellite innos; do
+        install -m 0755 "image/bin/amd64/$bin" "$stage/usr/local/bin/$bin"
+    done
+    install -m 0644 image/bin/innos.service "$stage/etc/systemd/system/innos.service"
+    desktop="$stage/var/lib/innos/desktop"
+    mkdir -p "$desktop/files"
+    cp image/desktop/manifest.json image/desktop/manifest.sig "$desktop/"
+    (cd image/desktop && find . -type f ! -name 'manifest.*' ! -name '*.map' | tar -cf - -T -) | tar -C "$desktop/files" -xf -
+    (cd "$stage" && find . -type f | COPYFILE_DISABLE=1 tar -czf - -T -) | {{ssh}} "root@{{host}}" \
+        'rm -rf /var/lib/innos/desktop && tar -C / -xzf - --no-same-owner --no-overwrite-dir --warning=no-unknown-keyword \
+        && chmod 0700 /var/lib/innos && systemctl daemon-reload && systemctl restart innos.service innos-shell.service'
+    echo "pushed to {{host}}"
+
+# Follow the PC's logs from this boot.
+pc-logs host="innos.local":
+    {{ssh}} "root@{{host}}" journalctl -b -f
+
+# Write an ISO to a USB stick. Only lists external drives and asks before erasing anything.
+usb iso="image/out/innos-shell-amd64.iso" *force="":
+    image/usb.sh "{{iso}}" {{force}}
+
+# Make the key that signs NVIDIA's modules for Secure Boot. Its certificate goes in image/base; keep the key safe.
+secure-boot-key:
+    test ! -e "$HOME/.config/innatical/secure-boot.key"
+    umask 077 && openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 36500 \
+        -subj "/CN=innatical Secure Boot module signing/" \
+        -keyout "$HOME/.config/innatical/secure-boot.key" -outform DER -out image/base/secure-boot.der
+    chmod 644 image/base/secure-boot.der
+
+iso-files:
+    mkdir -p image/bin image/out
+    cp ../packaging/innos.service image/bin/innos.service
+    cd ../../frontend && bun scripts/desktop-build.js "$OLDPWD/image/desktop"
+    cd ../../frontend && bun scripts/desktop-sign.js "$OLDPWD/image/desktop"
+
+# Boot the ISO in QEMU with a software TPM and a blank 40 GB disk to install onto, then open vnc://localhost:5901. `just vm no` starts without the USB, from the disk.
+vm usb="yes":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f image/out/disk.qcow2 ] || qemu-img create -q -f qcow2 image/out/disk.qcow2 40G
+    [ -f image/out/vars.fd ] || cp "$(brew --prefix)/share/qemu/edk2-arm-vars.fd" image/out/vars.fd
+    cd_args=()
+    [ "{{usb}}" = no ] || cd_args=(-drive id=cd,if=none,media=cdrom,readonly=on,file=image/out/innos-shell-arm64.iso -device usb-storage,drive=cd,bootindex=0)
+    command -v swtpm >/dev/null || { echo "the VM's TPM needs swtpm: brew install swtpm" >&2; exit 1; }
+    mkdir -p image/out/tpm
+    rm -f image/out/tpm.sock
+    swtpm socket --tpm2 --tpmstate dir=image/out/tpm --ctrl type=unixio,path=image/out/tpm.sock --terminate --daemon
+    until [ -S image/out/tpm.sock ]; do sleep 0.1; done
+    qemu-system-aarch64 -M virt -accel hvf -cpu host -smp 4 -m 4096 \
+        -chardev socket,id=tpm,path=image/out/tpm.sock -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-tis-device,tpmdev=tpm0 \
+        -drive if=pflash,format=raw,readonly=on,file="$(brew --prefix)/share/qemu/edk2-aarch64-code.fd" \
+        -drive if=pflash,format=raw,file=image/out/vars.fd \
+        -device virtio-gpu-pci -display vnc=127.0.0.1:1 \
+        -device qemu-xhci -device usb-kbd -device usb-tablet \
+        ${cd_args[@]+"${cd_args[@]}"} -drive id=disk,if=none,file=image/out/disk.qcow2 -device virtio-blk-pci,drive=disk,bootindex=1 \
+        -monitor unix:image/out/monitor.sock,server,nowait -serial unix:image/out/serial.sock,server,nowait
+
+# Boot the ISO in QEMU with VNC open to your network, e.g. for an iPad. Passwords are at most 8 characters.
+vm-lan password="innos123" mouse="usb-tablet":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if lsof -nP -iTCP:5901 -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "a VM is already running on port 5901; stop it first" >&2
+        exit 1
+    fi
+    rm -f image/out/monitor.sock image/out/serial.sock
+    qemu-system-aarch64 -M virt -accel hvf -cpu host -smp 4 -m 4096 \
+        -drive if=pflash,format=raw,readonly=on,file="$(brew --prefix)/share/qemu/edk2-aarch64-code.fd" \
+        -device virtio-gpu-pci -display vnc=0.0.0.0:1,password=on \
+        -device qemu-xhci -device usb-kbd -device {{mouse}} \
+        -drive id=cd,if=none,media=cdrom,readonly=on,file=image/out/innos-shell-arm64.iso -device usb-storage,drive=cd \
+        -monitor unix:image/out/monitor.sock,server,nowait -serial unix:image/out/serial.sock,server,nowait &
+    qemu=$!
+    trap 'kill $qemu 2>/dev/null' INT TERM
+    until [ -S image/out/monitor.sock ]; do sleep 0.2; done
+    echo "set_password vnc {{password}}" | nc -U -w 1 image/out/monitor.sock >/dev/null
+    echo "vnc://$(ipconfig getifaddr en0 || ipconfig getifaddr en1):5901, password {{password}}"
+    wait $qemu
+
+net := "innos-shell-net"
+login := "shell"
+password := "shell-test-password"
+
+# Start an innos of its own for the shell, separate from your other test servers, with the desktop from `bun run dev`.
+innos:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker network inspect {{net}} >/dev/null 2>&1 || docker network create {{net}} >/dev/null
+    if [ -z "$(docker ps -q --filter name=^innos-shell-innos$)" ]; then
+        docker rm -f innos-shell-innos >/dev/null 2>&1 || true
+        docker run -d --name innos-shell-innos --privileged --init --hostname innos \
+            --network {{net}} --network-alias innos.test \
+            -e DOCKER_TLS_CERTDIR= -e TINI_SUBREAPER= \
+            -e INNOS_DESKTOP_DEV=https://innatical.test -e INNOS_DEV_CA=/etc/innos/dev/portless-ca.pem \
+            --add-host innatical.test:host-gateway --add-host api.innatical.test:host-gateway \
+            -v "$PWD/../dev":/etc/innos/dev:ro \
+            -v innos-shell-innos:/var/lib/innos -v innos-shell-innos-docker:/var/lib/docker \
+            -v innos-shell-innos-home:/home -v innos-shell-innos-accounts:/var/lib/innos-accounts \
+            innos-dev >/dev/null
+    fi
+    curl() { docker run --rm --network {{net}} curlimages/curl -s "$@"; }
+    until curl -o /dev/null http://innos.test:8090/api/status; do sleep 1; done
+    code=$(docker exec innos-shell-innos innos setup-code 2>/dev/null || true)
+    if curl http://innos.test:8090/api/status | grep -q '"mode":"setup"'; then
+        curl -f -X POST -H "Authorization: Setup $code" http://innos.test:8090/api/setup/local
+    fi
+    until curl -k -o /dev/null -f https://innos.test:8090/api/status; do sleep 1; done
+    if curl -k https://innos.test:8090/api/status | grep -q '"setup_required":true'; then
+        curl -k -f -X POST -H 'Content-Type: application/json' \
+            -d "{\"code\":\"$code\",\"username\":\"{{login}}\",\"password\":\"{{password}}\"}" https://innos.test:8090/api/setup >/dev/null
+    fi
+    docker exec innos-shell-innos cat /var/lib/innos/local-tls/cert.pem > dev/innos.pem
+    echo "innos is up at https://innos.test:8090 inside {{net}}; sign in as {{login}} / {{password}}"
+
+# Run the shell on the real desktop from `just innos`. Open vnc://localhost:5900 with the password innos.
+desktop *apps="foot weston-terminal": build innos
+    docker rm -f innos-shell >/dev/null 2>&1 || true
+    docker run -d --name innos-shell {{mounts}} --network {{net}} -p 127.0.0.1:5900:5900 \
+        --add-host innatical.test:host-gateway --add-host api.innatical.test:host-gateway \
+        -v "$PWD/../dev/portless-ca.pem":/etc/innos-shell/ca/portless.pem:ro \
+        -e WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 -e INNOS_SHELL_SCALE -e INNOS_SHELL_CONSOLE=1 \
+        -e INNOS_SHELL_TRUST=innos.test=/shell/dev/innos.pem \
+        -e INNOS_SHELL_VIEW=/shell/target/debug/innos-shell-view \
+        innos-shell-dev /shell/target/debug/innos-shell https://innos.test:8090/ {{apps}} >/dev/null
+    @echo "vnc://localhost:5900, password innos"

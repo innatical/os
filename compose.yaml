@@ -12,11 +12,19 @@ services:
     environment:
       DOCKER_TLS_CERTDIR: ""
       INNOS_API_URL: ${INNOS_API_URL:-}
-      INNOS_DESKTOP_URL: ${INNOS_DESKTOP_URL:-http://host.docker.internal:3003/desktop}
+      INNOS_DESKTOP_URL: ${INNOS_DESKTOP_URL:-}
+      INNOS_DESKTOP_DEV: ${INNOS_DESKTOP_DEV:-}
+      INNOS_DEV_CA: ${INNOS_DEV_CA:-}
+      INNOS_RELAY_CONNECT: ${INNOS_RELAY_CONNECT:-}
       TINI_SUBREAPER: ""
+    extra_hosts:
+      - "innatical.test:host-gateway"
+      - "api.innatical.test:host-gateway"
     ports:
       - "127.0.0.1:8080-8099:8080-8099"
+      - "127.0.0.1:9443:443"
     volumes:
+      - ./dev:/etc/innos/dev:ro
       - innos:/var/lib/innos
       - docker:/var/lib/docker
       - home:/home

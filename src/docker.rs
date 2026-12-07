@@ -101,4 +101,13 @@ impl Docker {
     pub async fn containers(&self) -> Result<Vec<Container>> {
         self.get("/containers/json?all=1").await
     }
+
+    pub async fn stats(&self, id: &str) -> Result<serde_json::Value> {
+        self.get(&format!("/containers/{id}/stats?stream=false"))
+            .await
+    }
+
+    pub async fn inspect(&self, id: &str) -> Result<serde_json::Value> {
+        self.get(&format!("/containers/{id}/json")).await
+    }
 }

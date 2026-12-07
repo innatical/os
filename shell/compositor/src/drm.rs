@@ -1,0 +1,267 @@
+use std::{cell::RefCell, error::Error, rc::Rc, time::Duration};
+
+use smithay::{
+    backend::{
+        allocator::{
+            Fourcc,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+        },
+        drm::{
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
+            compositor::{DrmCompositor, FrameFlags},
+            exporter::gbm::GbmFramebufferExporter,
+        },
+        egl::{EGLContext, EGLDisplay},
+        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::{ImportDma, gles::GlesRenderer},
+        session::{Event as SessionEvent, Session, libseat::LibSeatSession},
+        udev::{all_gpus, primary_gpu},
+    },
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::{
+            EventLoop,
+            timer::{TimeoutAction, Timer},
+        },
+        drm::control::{Device as _, ModeTypeFlags, connector, crtc},
+        input::Libinput,
+        rustix::fs::OFlags,
+    },
+    utils::{DeviceFd, Size, Transform},
+    wayland::{
+        dmabuf::DmabufFeedbackBuilder,
+        drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
+    },
+};
+
+use crate::{cursor, frame::Shaders, render::scale_for, state::State};
+
+type Compositor = DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+
+const CLEAR: [f32; 4] = [0.05, 0.05, 0.06, 1.0];
+
+struct Screen {
+    output: Output,
+    compositor: Compositor,
+    crtc: crtc::Handle,
+    pending: bool,
+}
+
+struct Backend {
+    drm: DrmDevice,
+    renderer: GlesRenderer,
+    screens: Vec<Screen>,
+}
+
+impl Backend {
+    fn render(&mut self, state: &mut State) {
+        for index in 0..self.screens.len() {
+            self.render_screen(index, state);
+        }
+    }
+
+    fn render_screen(&mut self, index: usize, state: &mut State) {
+        if !state.session.as_ref().is_some_and(|s| s.is_active()) {
+            tracing::debug!("session inactive, not drawing");
+            return;
+        }
+        let screen = &mut self.screens[index];
+        if screen.pending {
+            return;
+        }
+        let elements = state.render_elements(&mut self.renderer, &screen.output);
+        match screen.compositor.render_frame(&mut self.renderer, &elements, CLEAR, FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT) {
+            Ok(frame) if !frame.is_empty => match screen.compositor.queue_frame(()) {
+                Ok(()) => screen.pending = true,
+                Err(e) => tracing::warn!("queue frame failed: {e}"),
+            },
+            Ok(_) => {}
+            Err(e) => tracing::warn!("render failed: {e:?}"),
+        }
+        state.send_frames(&screen.output);
+        state.popups.cleanup();
+        let _ = state.display.flush_clients();
+    }
+}
+
+fn connector_name(connector: &connector::Info) -> String {
+    format!("{}-{}", connector.interface().as_str(), connector.interface_id())
+}
+
+pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<dyn Error>> {
+    let (mut session, notifier) = LibSeatSession::new().map_err(|e| format!("no seat session: {e}"))?;
+    let seat = session.seat();
+    let path = primary_gpu(&seat)?
+        .or_else(|| all_gpus(&seat).ok()?.into_iter().next())
+        .ok_or("no GPU found")?;
+    tracing::info!(?path, "drawing on");
+    let fd = session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK)?;
+    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (mut drm, drm_events) = DrmDevice::new(fd.clone(), true)?;
+    if supports_syncobj_eventfd(&fd) {
+        tracing::info!("explicit sync is on");
+        state.syncobj = Some(DrmSyncobjState::new::<State>(&state.display, fd.clone()));
+    }
+    let gbm = GbmDevice::new(fd.clone())?;
+    let display = unsafe { EGLDisplay::new(gbm.clone())? };
+    let context = EGLContext::new(&display)?;
+    let mut renderer = unsafe { GlesRenderer::new(context)? };
+
+    let node = DrmNode::from_file(&fd).ok();
+    let render_node = node.and_then(|n| n.node_with_type(NodeType::Render).and_then(Result::ok)).or(node);
+    let formats = renderer.dmabuf_formats();
+    let feedback = render_node.and_then(|n| DmabufFeedbackBuilder::new(n.dev_id(), formats.clone()).build().ok());
+    state.dmabuf_global = Some(match &feedback {
+        Some(feedback) => state.dmabuf_state.create_global_with_default_feedback::<State>(&state.display, feedback),
+        None => state.dmabuf_state.create_global::<State>(&state.display, formats),
+    });
+
+    let resources = drm.resource_handles()?;
+    let mut connectors: Vec<connector::Info> = resources
+        .connectors()
+        .iter()
+        .filter_map(|c| drm.get_connector(*c, false).ok())
+        .filter(|c| c.state() == connector::State::Connected && !c.modes().is_empty())
+        .collect();
+    if connectors.is_empty() {
+        return Err("no screen is connected".into());
+    }
+    let chosen = std::env::var("INNOS_SHELL_PRIMARY").ok();
+    connectors.sort_by_key(|c| {
+        let name = connector_name(c);
+        (Some(&name) != chosen.as_ref(), c.interface() != connector::Interface::EmbeddedDisplayPort)
+    });
+
+    let mut screens = Vec::new();
+    let mut used = Vec::new();
+    let mut x = 0;
+    for connector in connectors {
+        let name = connector_name(&connector);
+        let mode = connector
+            .modes()
+            .iter()
+            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .unwrap_or(&connector.modes()[0])
+            .to_owned();
+        let Some(crtc) = connector
+            .encoders()
+            .iter()
+            .filter_map(|e| drm.get_encoder(*e).ok())
+            .flat_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()))
+            .find(|crtc| !used.contains(crtc))
+        else {
+            tracing::warn!(name, "no display controller left for this screen");
+            continue;
+        };
+        let surface = match drm.create_surface(crtc, mode, &[connector.handle()]) {
+            Ok(surface) => surface,
+            Err(e) => {
+                tracing::warn!(name, "couldn't drive this screen: {e}");
+                continue;
+            }
+        };
+        let (w, h) = mode.size();
+        let size: Size<i32, _> = (w as i32, h as i32).into();
+        let (mm_w, mm_h) = connector.size().unwrap_or((0, 0));
+        let output = Output::new(
+            name.clone(),
+            PhysicalProperties { size: (mm_w as i32, mm_h as i32).into(), subpixel: Subpixel::Unknown, make: "innatical".into(), model: "screen".into() },
+        );
+        let output_mode = Mode { size, refresh: mode.vrefresh() as i32 * 1000 };
+        let scale = scale_for(size, Some(mm_w));
+        output.create_global::<State>(&state.display);
+        output.change_current_state(Some(output_mode), Some(Transform::Normal), Some(scale), Some((x, 0).into()));
+        output.set_preferred(output_mode);
+        tracing::info!(name, ?size, mm_w, ?scale, x, "screen");
+        let compositor = DrmCompositor::new(
+            &output,
+            surface,
+            None,
+            GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
+            GbmFramebufferExporter::new(gbm.clone(), render_node),
+            [Fourcc::Argb8888, Fourcc::Xrgb8888],
+            renderer.egl_context().dmabuf_render_formats().clone(),
+            drm.cursor_size(),
+            Some(gbm.clone()),
+        )?;
+        x += size.w / scale.integer_scale();
+        used.push(crtc);
+        screens.push(Screen { output, compositor, crtc, pending: false });
+    }
+    if screens.is_empty() {
+        return Err("couldn't drive any screen".into());
+    }
+    state.outputs = screens.iter().map(|s| s.output.clone()).collect();
+    let refresh = screens
+        .iter()
+        .filter_map(|s| s.output.current_mode())
+        .map(|mode| Duration::from_micros(1_000_000_000 / mode.refresh.max(1000) as u64))
+        .min()
+        .unwrap_or(Duration::from_millis(16));
+    let scale = screens[0].output.current_scale();
+
+    match Shaders::compile(&mut renderer) {
+        Ok(shaders) => state.shaders = Some(shaders),
+        Err(e) => tracing::warn!("{e}"),
+    }
+    state.cursor_image = Some(cursor::load(scale.integer_scale()));
+
+    let mut libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
+    libinput.udev_assign_seat(&seat).map_err(|()| "libinput couldn't use the seat")?;
+    state.session = Some(session);
+
+    let backend = Rc::new(RefCell::new(Backend { drm, renderer, screens }));
+    let importer = backend.clone();
+    state.import_dmabuf = Some(Box::new(move |dmabuf| importer.borrow_mut().renderer.import_dmabuf(dmabuf, None).is_ok()));
+
+    let handle = event_loop.handle();
+    handle.insert_source(LibinputInputBackend::new(libinput.clone()), |event, _, state| state.process_input_event(event))?;
+
+    let flips = backend.clone();
+    handle.insert_source(drm_events, move |event, _, state| match event {
+        DrmEvent::VBlank(crtc) => {
+            let mut backend = flips.borrow_mut();
+            let Some(index) = backend.screens.iter().position(|s| s.crtc == crtc) else { return };
+            let screen = &mut backend.screens[index];
+            if let Err(e) = screen.compositor.frame_submitted() {
+                tracing::warn!("frame submission failed: {e}");
+            }
+            screen.pending = false;
+            backend.render_screen(index, state);
+        }
+        DrmEvent::Error(e) => tracing::warn!("drm error: {e}"),
+    })?;
+
+    let ticks = backend.clone();
+    handle.insert_source(Timer::from_duration(refresh), move |_, _, state| {
+        ticks.borrow_mut().render(state);
+        TimeoutAction::ToDuration(refresh)
+    })?;
+
+    let sessions = backend;
+    handle.insert_source(notifier, move |event, _, state| match event {
+        SessionEvent::PauseSession => {
+            tracing::info!("session paused");
+            libinput.suspend();
+            sessions.borrow_mut().drm.pause();
+        }
+        SessionEvent::ActivateSession => {
+            tracing::info!("session active");
+            if libinput.resume().is_err() {
+                tracing::warn!("libinput didn't resume");
+            }
+            let mut backend = sessions.borrow_mut();
+            if let Err(e) = backend.drm.activate(false) {
+                tracing::warn!("couldn't take the screen back: {e}");
+            }
+            for screen in &mut backend.screens {
+                if let Err(e) = screen.compositor.reset_state() {
+                    tracing::warn!("couldn't reset the screen: {e}");
+                }
+                screen.pending = false;
+            }
+            backend.render(state);
+        }
+    })?;
+    Ok(())
+}

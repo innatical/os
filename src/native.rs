@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -7,6 +7,7 @@ use std::{
 
 use axum::http::StatusCode;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sqlx::{
@@ -22,6 +23,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::{
     error::{AppError, Result},
+    files::{self, Files, Kind, Replace},
     store::User,
 };
 
@@ -33,9 +35,16 @@ wasmtime::component::bindgen!({
 });
 
 use exports::innatical::os::{app, widgets};
-use innatical::os::{daemon, identity, log, notify, schedule, settings, storage, ui};
+use innatical::os::{
+    daemon, files as folder, identity, locale, log, notify, schedule, settings, storage, ui,
+};
 
-const MANIFEST: &str = "innatical.toml";
+#[derive(RustEmbed)]
+#[folder = "builtin"]
+#[allow_missing = true]
+struct Builtin;
+
+const MANIFEST: &str = "innapp.toml";
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(100);
 const CALL_TICKS: u64 = 50;
@@ -45,6 +54,8 @@ const MAX_UNPACKED: u64 = 128 * 1024 * 1024;
 const MAX_FILES: usize = 32;
 const INCOMING: &str = ".incoming-";
 const PREVIOUS: &str = ".previous-";
+const MAX_READ: u64 = 8 * 1024 * 1024;
+const MAX_FOUND: usize = 20;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WidgetSpec {
@@ -75,12 +86,28 @@ struct SettingSpec {
     default: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum IconStyle {
+    Glyph,
+    #[default]
+    Full,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Permissions {
+    files: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct Manifest {
     id: String,
     name: String,
     version: String,
     icon: Option<String>,
+    #[serde(default)]
+    icon_style: IconStyle,
+    hue: Option<String>,
     #[serde(default = "default_component")]
     component: String,
     #[serde(default)]
@@ -89,6 +116,40 @@ struct Manifest {
     widgets: Vec<WidgetSpec>,
     #[serde(default)]
     actions: Vec<ActionSpec>,
+    #[serde(default)]
+    permissions: Permissions,
+}
+
+impl Manifest {
+    fn check(&self) -> std::result::Result<(), String> {
+        if !valid_id(&self.id) {
+            return Err("the app's id must be lowercase letters, numbers and hyphens".into());
+        }
+        if !valid_actions(&self.actions) {
+            return Err(format!(
+                "an app can have up to {MAX_ACTIONS} actions, each with a short title and a route starting with /"
+            ));
+        }
+        if self
+            .icon
+            .as_deref()
+            .is_some_and(|f| image_type(f).is_none())
+        {
+            return Err("icon must be a png or webp file".into());
+        }
+        if self.hue.as_deref().is_some_and(|h| !tint(h)) {
+            return Err("hue must be a colour like #f59e0b".into());
+        }
+        if self
+            .permissions
+            .files
+            .as_deref()
+            .is_some_and(|name| !files::valid_name(name))
+        {
+            return Err("permissions.files must be the name of one folder".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -97,8 +158,35 @@ pub struct Listing {
     name: String,
     version: String,
     icon: Option<String>,
+    icon_style: IconStyle,
+    hue: Option<String>,
     widgets: Vec<WidgetSpec>,
     actions: Vec<ActionSpec>,
+    builtin: bool,
+}
+
+pub struct Home {
+    pub files: Files,
+    pub base: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Viewer {
+    offset: i32,
+    #[serde(default)]
+    hour12: bool,
+}
+
+pub struct Caller {
+    pub person: User,
+    pub home: Option<Home>,
+    pub viewer: Option<Viewer>,
+}
+
+struct Folder {
+    files: Files,
+    base: String,
+    ready: bool,
 }
 
 struct Loaded {
@@ -115,7 +203,9 @@ pub struct Host {
     app: String,
     db: SqlitePool,
     person: Option<User>,
+    viewer: Option<Viewer>,
     settings: BTreeMap<String, String>,
+    folder: Option<Folder>,
 }
 
 impl WasiView for Host {
@@ -134,6 +224,7 @@ pub struct Native {
     data: PathBuf,
     apps: RwLock<HashMap<String, Arc<Loaded>>>,
     installing: tokio::sync::Mutex<()>,
+    builtin: BTreeSet<String>,
 }
 
 fn default_component() -> String {
@@ -173,6 +264,26 @@ fn unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         files.insert(name, content);
     }
     Ok(files)
+}
+
+fn image_type(name: &str) -> Option<&'static str> {
+    match name.rsplit_once('.')?.1 {
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+async fn picture(folder: &Path, name: Option<&str>) -> Result<Option<String>> {
+    let Some(name) = name.filter(|n| plain_file(n)) else {
+        return Ok(None);
+    };
+    let kind = image_type(name).ok_or_else(|| failed("pictures must be png or webp"))?;
+    let bytes = fs::read(folder.join(name)).await?;
+    Ok(Some(format!(
+        "data:{kind};base64,{}",
+        STANDARD.encode(bytes)
+    )))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -241,6 +352,9 @@ impl Native {
             data,
             apps: RwLock::default(),
             installing: tokio::sync::Mutex::default(),
+            builtin: Builtin::iter()
+                .filter_map(|path| Some(path.split_once('/')?.0.to_owned()))
+                .collect(),
         })
     }
 
@@ -284,22 +398,8 @@ impl Native {
                 "the manifest's id or component doesn't match its folder",
             ));
         }
-        if !valid_actions(&manifest.actions) {
-            return Err(failed("the manifest's actions are invalid"));
-        }
-        let icon = match manifest.icon.as_deref().filter(|i| plain_file(i)) {
-            Some(icon) => {
-                let kind = match icon.rsplit('.').next() {
-                    Some("svg") => "image/svg+xml",
-                    Some("png") => "image/png",
-                    Some("webp") => "image/webp",
-                    _ => return Err(failed("icon must be svg, png or webp")),
-                };
-                let bytes = fs::read(folder.join(icon)).await?;
-                Some(format!("data:{kind};base64,{}", STANDARD.encode(bytes)))
-            }
-            None => None,
-        };
+        manifest.check().map_err(failed)?;
+        let icon = picture(&folder, manifest.icon.as_deref()).await?;
         let engine = self.engine.clone();
         let path = folder.join(&manifest.component);
         let component = tokio::task::spawn_blocking(move || Component::from_file(&engine, path))
@@ -338,22 +438,46 @@ impl Native {
         let files = tokio::task::spawn_blocking(move || unpack(&bytes))
             .await
             .map_err(AppError::internal)??;
+        self.put(files).await
+    }
+
+    pub async fn install_builtin(&self) {
+        let _guard = self.installing.lock().await;
+        for id in &self.builtin {
+            let prefix = format!("{id}/");
+            let files: BTreeMap<String, Vec<u8>> = Builtin::iter()
+                .filter_map(|path| {
+                    let name = path.strip_prefix(&prefix)?.to_owned();
+                    Some((name, Builtin::get(&path)?.data.into_owned()))
+                })
+                .collect();
+            let loaded = self.apps.read().unwrap().contains_key(id);
+            let mut same = loaded;
+            for (name, bytes) in &files {
+                if !same {
+                    break;
+                }
+                same = fs::read(self.dir.join(id).join(name))
+                    .await
+                    .is_ok_and(|on_disk| &on_disk == bytes);
+            }
+            if same {
+                continue;
+            }
+            if let Err(error) = self.put(files).await {
+                tracing::warn!(app = id, %error, "installing a built-in app");
+            }
+        }
+    }
+
+    async fn put(&self, files: BTreeMap<String, Vec<u8>>) -> Result<Listing> {
         let text = files
             .get(MANIFEST)
             .and_then(|m| std::str::from_utf8(m).ok())
-            .ok_or_else(|| invalid("the app has no innatical.toml"))?;
+            .ok_or_else(|| invalid("the app has no innapp.toml"))?;
         let manifest: Manifest =
-            toml::from_str(text).map_err(|e| invalid(format!("innatical.toml: {e}")))?;
-        if !valid_id(&manifest.id) {
-            return Err(invalid(
-                "the app's id must be lowercase letters, numbers and hyphens",
-            ));
-        }
-        if !valid_actions(&manifest.actions) {
-            return Err(invalid(format!(
-                "an app can have up to {MAX_ACTIONS} actions, each with a short title and a route starting with /"
-            )));
-        }
+            toml::from_str(text).map_err(|e| invalid(format!("innapp.toml: {e}")))?;
+        manifest.check().map_err(invalid)?;
         if !files.contains_key(&manifest.component) {
             return Err(invalid(format!("the app has no {}", manifest.component)));
         }
@@ -395,6 +519,9 @@ impl Native {
 
     pub async fn uninstall(&self, id: &str, delete_data: bool) -> Result<()> {
         let _guard = self.installing.lock().await;
+        if self.builtin.contains(id) {
+            return Err(AppError::Api(StatusCode::CONFLICT, "builtin_app"));
+        }
         let removed = self.apps.write().unwrap().remove(id);
         let removed = removed.ok_or(AppError::Api(StatusCode::NOT_FOUND, "app_not_found"))?;
         removed.db.close().await;
@@ -417,8 +544,11 @@ impl Native {
                 name: app.manifest.name.clone(),
                 version: app.manifest.version.clone(),
                 icon: app.icon.clone(),
+                icon_style: app.manifest.icon_style,
+                hue: app.manifest.hue.clone(),
                 widgets: app.manifest.widgets.clone(),
                 actions: app.manifest.actions.clone(),
+                builtin: self.builtin.contains(&app.manifest.id),
             })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -437,8 +567,27 @@ impl Native {
     async fn instance(
         &self,
         loaded: &Loaded,
-        person: Option<User>,
+        caller: Option<Caller>,
     ) -> Result<(Store<Host>, NativeApp)> {
+        let (person, home, viewer) = match caller {
+            Some(c) => (Some(c.person), c.home, c.viewer),
+            None => (None, None, None),
+        };
+        let folder = loaded
+            .manifest
+            .permissions
+            .files
+            .as_ref()
+            .zip(home)
+            .map(|(name, home)| Folder {
+                base: [home.base.as_str(), name]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                files: home.files,
+                ready: false,
+            });
         let settings = loaded
             .manifest
             .settings
@@ -452,7 +601,9 @@ impl Native {
             app: loaded.manifest.id.clone(),
             db: loaded.db.clone(),
             person,
+            viewer,
             settings,
+            folder,
         };
         let mut store = Store::new(&self.engine, host);
         store.limiter(|host| &mut host.limits);
@@ -469,13 +620,13 @@ impl Native {
     pub async fn view(
         &self,
         id: &str,
-        person: User,
+        caller: Caller,
         route: String,
         state: Option<String>,
         event: Option<Event>,
     ) -> Result<Json> {
         let loaded = self.get(id)?;
-        let (mut store, bindings) = self.instance(&loaded, Some(person)).await?;
+        let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let context = app::Context { route, state };
         let app = bindings.innatical_os_app();
         let screen = match event {
@@ -492,7 +643,23 @@ impl Native {
         }))
     }
 
-    pub async fn widget(&self, id: &str, person: User, name: &str, size: &str) -> Result<Json> {
+    pub async fn search(&self, id: &str, caller: Caller, query: &str) -> Result<Json> {
+        let loaded = self.get(id)?;
+        let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
+        let found = bindings
+            .innatical_os_search()
+            .call_find(&mut store, query)
+            .await
+            .map_err(failed)?;
+        Ok(found
+            .into_iter()
+            .take(MAX_FOUND)
+            .filter(|f| f.route.starts_with('/'))
+            .map(|f| json!({ "title": f.title, "detail": f.detail, "route": f.route }))
+            .collect())
+    }
+
+    pub async fn widget(&self, id: &str, caller: Caller, name: &str, size: &str) -> Result<Json> {
         let loaded = self.get(id)?;
         if !loaded.manifest.widgets.iter().any(|w| w.name == name) {
             return Err(AppError::Api(StatusCode::NOT_FOUND, "widget_not_found"));
@@ -502,7 +669,7 @@ impl Native {
             "large" => widgets::Size::Large,
             _ => widgets::Size::Medium,
         };
-        let (mut store, bindings) = self.instance(&loaded, Some(person)).await?;
+        let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let widget = bindings
             .innatical_os_widgets()
             .call_render(&mut store, name, size)
@@ -515,12 +682,12 @@ impl Native {
     pub async fn widget_event(
         &self,
         id: &str,
-        person: User,
+        caller: Caller,
         name: &str,
         event: Event,
     ) -> Result<Json> {
         let loaded = self.get(id)?;
-        let (mut store, bindings) = self.instance(&loaded, Some(person)).await?;
+        let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let route = bindings
             .innatical_os_widgets()
             .call_handle(&mut store, name, &event.into())
@@ -582,6 +749,56 @@ fn field_kind(kind: &ui::FieldKind) -> Json {
     }
 }
 
+const MAX_POINTS: usize = 240;
+
+fn fraction(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+const MAX_MENU: usize = 12;
+
+fn icon(icon: &Option<ui::Icon>) -> Json {
+    match icon {
+        Some(ui::Icon::Symbol(name)) => json!({ "symbol": name }),
+        Some(ui::Icon::Image(source)) => json!({ "image": source }),
+        None => Json::Null,
+    }
+}
+
+fn menu(items: &[ui::MenuItem]) -> Json {
+    items
+        .iter()
+        .take(MAX_MENU)
+        .map(|item| {
+            json!({
+                "label": item.label, "icon": icon(&item.icon), "action": item.action,
+                "tone": tone(item.tone),
+            })
+        })
+        .collect()
+}
+
+fn shortcut(keys: &str) -> bool {
+    let parts: Vec<&str> = keys.split('+').collect();
+    let Some((key, mods)) = parts.split_last() else {
+        return false;
+    };
+    let key_ok = matches!(key.len(), 1) && key.chars().all(|c| c.is_ascii_alphanumeric())
+        || matches!(
+            *key,
+            "enter" | "backspace" | "delete" | "escape" | "comma" | "period" | "slash"
+        );
+    key_ok
+        && mods.iter().any(|m| matches!(*m, "mod" | "ctrl" | "alt"))
+        && mods
+            .iter()
+            .all(|m| matches!(*m, "mod" | "ctrl" | "alt" | "shift"))
+}
+
 fn node(node: &ui::Node) -> Json {
     match node {
         ui::Node::Stack(s) => json!({
@@ -593,14 +810,23 @@ fn node(node: &ui::Node) -> Json {
         }),
         ui::Node::Markdown(text) => json!({ "type": "markdown", "text": text }),
         ui::Node::Button(b) => json!({
-            "type": "button", "label": b.label, "action": b.action, "tone": tone(b.tone), "disabled": b.disabled,
+            "type": "button", "label": b.label, "icon": icon(&b.icon), "icon_only": b.icon_only && b.icon.is_some(),
+            "action": b.action, "tone": tone(b.tone), "disabled": b.disabled,
+            "shortcut": b.shortcut.as_deref().filter(|keys| shortcut(keys)), "menu": menu(&b.menu),
         }),
         ui::Node::Row(r) => json!({
-            "type": "row", "title": r.title, "detail": r.detail, "icon": r.icon,
-            "action": r.action, "trailing": r.trailing,
+            "type": "row", "title": r.title, "detail": r.detail, "icon": icon(&r.icon),
+            "action": r.action, "selected": r.selected, "trailing": r.trailing, "menu": menu(&r.menu),
         }),
         ui::Node::Stat(s) => json!({
             "type": "stat", "label": s.label, "value": s.value, "fraction": s.fraction,
+        }),
+        ui::Node::Gauge(g) => json!({
+            "type": "gauge", "label": g.label, "detail": g.detail, "fraction": fraction(g.fraction),
+        }),
+        ui::Node::Sparkline(s) => json!({
+            "type": "sparkline",
+            "points": s.points.iter().rev().take(MAX_POINTS).rev().copied().map(fraction).collect::<Vec<_>>(),
         }),
         ui::Node::Image(i) => json!({ "type": "image", "source": i.source, "alt": i.alt }),
         ui::Node::Empty(e) => json!({
@@ -611,6 +837,22 @@ fn node(node: &ui::Node) -> Json {
             "kind": field_kind(&f.kind), "value": f.value, "required": f.required,
         }),
         ui::Node::Form(f) => json!({ "type": "form", "fields": f.fields, "submit": f.submit }),
+        ui::Node::Editor(e) => json!({
+            "type": "editor", "name": e.name, "value": e.value, "placeholder": e.placeholder,
+            "action": e.action,
+        }),
+        ui::Node::Section(s) => {
+            json!({ "type": "section", "title": s.title, "children": s.children })
+        }
+        ui::Node::Search(s) => json!({
+            "type": "search", "name": s.name, "value": s.value, "placeholder": s.placeholder,
+            "action": s.action,
+        }),
+        ui::Node::Split(s) => json!({
+            "type": "split", "items": s.items, "detail": s.detail,
+            "focus": match s.focus { ui::Pane::Items => "items", ui::Pane::Detail => "detail" },
+            "back": s.back,
+        }),
         ui::Node::Divider => json!({ "type": "divider" }),
     }
 }
@@ -636,12 +878,18 @@ fn chrome(chrome: &ui::Chrome, nodes: usize) -> Result<Json> {
             "a toolbar can hold up to {MAX_TOOLBAR} nodes from the screen's tree"
         )));
     }
-    if chrome.tint.as_deref().is_some_and(|color| !tint(color)) {
-        return Err(invalid("a tint is a colour like #3b82f6"));
+    if [&chrome.tint, &chrome.accent]
+        .into_iter()
+        .any(|color| color.as_deref().is_some_and(|color| !tint(color)))
+    {
+        return Err(invalid("tints and accents are colours like #3b82f6"));
     }
     let short = |text: &str| !text.trim().is_empty() && text.chars().count() <= 40;
     if chrome.sidebar.len() > MAX_SIDEBAR
-        || chrome.sidebar.iter().any(|item| !short(&item.label) || item.action.is_empty())
+        || chrome
+            .sidebar
+            .iter()
+            .any(|item| !short(&item.label) || item.action.is_empty())
     {
         return Err(invalid(format!(
             "a sidebar can have up to {MAX_SIDEBAR} items, each with a short label and an action"
@@ -653,10 +901,12 @@ fn chrome(chrome: &ui::Chrome, nodes: usize) -> Result<Json> {
             ui::TitleStyle::Collapsed => "collapsed",
         }),
         "tint": chrome.tint,
+        "accent": chrome.accent,
         "toolbar_start": chrome.toolbar_start,
         "toolbar_end": chrome.toolbar_end,
         "sidebar": chrome.sidebar.iter().map(|item| json!({
-            "label": item.label, "icon": item.icon, "action": item.action, "current": item.current,
+            "label": item.label, "icon": icon(&item.icon), "action": item.action, "current": item.current,
+            "count": item.count,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -780,6 +1030,109 @@ impl daemon::Host for Host {
     }
 }
 
+impl Host {
+    async fn folder(&mut self, path: &str) -> std::result::Result<(Files, String), String> {
+        let folder = self
+            .folder
+            .as_mut()
+            .ok_or("this app can't use files, or the person has no home folder")?;
+        if !folder.ready {
+            match folder.files.create_folder(folder.base.clone()).await {
+                Ok(()) | Err(AppError::Api(_, "file_exists")) => folder.ready = true,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let parts = files::parts(path).map_err(|e| e.to_string())?;
+        let full = std::iter::once(folder.base.as_str())
+            .chain(parts)
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok((folder.files.clone(), full))
+    }
+}
+
+fn entry(entry: files::Entry) -> folder::Entry {
+    folder::Entry {
+        folder: entry.kind == Kind::Folder,
+        name: entry.name,
+        size: entry.size,
+        modified: entry.modified,
+    }
+}
+
+impl folder::Host for Host {
+    async fn list(&mut self, path: String) -> std::result::Result<Vec<folder::Entry>, String> {
+        let (files, path) = self.folder(&path).await?;
+        let list = files.list(path).await.map_err(|e| e.to_string())?;
+        Ok(list.into_iter().map(entry).collect())
+    }
+
+    async fn stat(&mut self, path: String) -> std::result::Result<Option<folder::Entry>, String> {
+        let (files, path) = self.folder(&path).await?;
+        let found = files.stat(path).await.map_err(|e| e.to_string())?;
+        Ok(found.map(entry))
+    }
+
+    async fn read(&mut self, path: String) -> std::result::Result<Vec<u8>, String> {
+        let (files, path) = self.folder(&path).await?;
+        files.read(path, MAX_READ).await.map_err(|e| e.to_string())
+    }
+
+    async fn write(
+        &mut self,
+        path: String,
+        contents: Vec<u8>,
+        unchanged_since: Option<i64>,
+    ) -> std::result::Result<i64, String> {
+        if contents.len() as u64 > MAX_READ {
+            return Err("too_large".into());
+        }
+        let (files, path) = self.folder(&path).await?;
+        files
+            .write(path, contents, unchanged_since)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn create_folder(&mut self, path: String) -> std::result::Result<(), String> {
+        let (files, path) = self.folder(&path).await?;
+        files.create_folder(path).await.map_err(|e| e.to_string())
+    }
+
+    async fn rename(&mut self, path: String, to: String) -> std::result::Result<(), String> {
+        let (files, from) = self.folder(&path).await?;
+        let (_, to) = self.folder(&to).await?;
+        files
+            .move_to(from, to, Replace::Never)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn trash(&mut self, path: String) -> std::result::Result<(), String> {
+        let (files, path) = self.folder(&path).await?;
+        files.trash(path).await.map_err(|e| e.to_string())
+    }
+}
+
+impl locale::Host for Host {
+    async fn utc_offset(&mut self, at: i64) -> i32 {
+        if let Some(viewer) = self.viewer {
+            return viewer.offset.clamp(-16 * 60, 16 * 60);
+        }
+        let mut local = unsafe { std::mem::zeroed::<libc::tm>() };
+        // SAFETY: localtime_r only writes the struct it's given.
+        if unsafe { libc::localtime_r(&(at as _), &mut local) }.is_null() {
+            return 0;
+        }
+        (local.tm_gmtoff / 60) as i32
+    }
+
+    async fn hour12(&mut self) -> bool {
+        self.viewer.is_some_and(|v| v.hour12)
+    }
+}
+
 impl log::Host for Host {
     async fn write(&mut self, level: log::Level, message: String) {
         let message = message.chars().take(2000).collect::<String>();
@@ -819,10 +1172,132 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn notes_keeps_markdown_files_in_the_home_folder() {
+        if Builtin::get("notes/app.wasm").is_none() {
+            eprintln!("skipped: run apps/build.sh first");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("innos-notes-{}", uuid::Uuid::new_v4()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let native = Native::new(dir.join("native"), dir.join("native-data")).unwrap();
+        native.install_builtin().await;
+        assert!(
+            native
+                .list()
+                .iter()
+                .any(|app| app.id == "notes" && app.builtin)
+        );
+        assert!(native.uninstall("notes", false).await.is_err());
+
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let files = Files::scoped(home.clone(), uid, gid).await.unwrap();
+        let person = User {
+            id: "1".into(),
+            username: "sam".into(),
+            role: "member".into(),
+        };
+        let mut route = "/".to_owned();
+        let mut state: Option<String> = None;
+        let mut act = async |action: &str, values: &[(&str, &str)]| {
+            let event = Event {
+                action: action.into(),
+                values: values
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            };
+            let caller = Caller {
+                person: person.clone(),
+                home: Some(Home {
+                    files: files.clone(),
+                    base: String::new(),
+                }),
+                viewer: Some(Viewer {
+                    offset: 60,
+                    hour12: false,
+                }),
+            };
+            let screen = native
+                .view("notes", caller, route.clone(), state.clone(), Some(event))
+                .await
+                .unwrap();
+            if let Some(next) = screen["route"].as_str() {
+                route = next.to_owned();
+            }
+            state = screen["state"].as_str().map(str::to_owned);
+            screen
+        };
+
+        act("new", &[]).await;
+        assert!(home.join("Notes/Untitled.md").exists());
+        act("save", &[("body", "# Groceries\n- milk\n")]).await;
+        assert_eq!(
+            std::fs::read_to_string(home.join("Notes/Groceries.md")).unwrap(),
+            "# Groceries\n- milk\n"
+        );
+        assert!(!home.join("Notes/Untitled.md").exists());
+        let list = act("back", &[]).await;
+        assert!(list.to_string().contains("Groceries"));
+        act("open:Groceries.md", &[]).await;
+        let original = home.join("Notes/Groceries.md");
+        std::fs::write(&original, "# Groceries\n- bread\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&original)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let copied = act("save", &[("body", "# Groceries\n- milk\n- jam\n")]).await;
+        assert_eq!(copied["route"], "/note/Groceries%202.md");
+        assert_eq!(
+            std::fs::read_to_string(&original).unwrap(),
+            "# Groceries\n- bread\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("Notes/Groceries 2.md")).unwrap(),
+            "# Groceries\n- milk\n- jam\n"
+        );
+        act("save", &[("body", "# Groceries\n- milk\n- jam\n- tea\n")]).await;
+        assert!(home.join("Notes/Groceries 2.md").exists());
+        let pinned = act("pin", &[]).await;
+        assert!(pinned.to_string().contains("Pinned"));
+        let found = act("search", &[("query", "milk")]).await;
+        assert!(found.to_string().contains("Groceries"));
+        let missing = act("search", &[("query", "zebra")]).await;
+        assert!(missing.to_string().contains("No results"));
+        act("new-folder", &[]).await;
+        let made = act("create-folder", &[("name", "Work")]).await;
+        assert_eq!(made["route"], "/folder/Work");
+        assert!(home.join("Notes/Work").is_dir());
+        act("new-folder", &[]).await;
+        let again = act("create-folder", &[("name", "Work")]).await;
+        assert!(again.to_string().contains("already a folder"));
+        act("move:Work\u{1f}Groceries 2.md", &[]).await;
+        assert!(home.join("Notes/Work/Groceries 2.md").exists());
+        act("open:Work/Groceries 2.md", &[]).await;
+        act("trash", &[]).await;
+        assert!(!home.join("Notes/Work/Groceries 2.md").exists());
+        assert!(original.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_need_a_modifier_and_one_key() {
+        for good in ["mod+alt+n", "ctrl+shift+enter", "alt+1"] {
+            assert!(shortcut(good), "{good}");
+        }
+        for bad in ["n", "shift+n", "mod+", "mod+alt+nn", "mod+super+n", "mod+<"] {
+            assert!(!shortcut(bad), "{bad}");
+        }
+    }
+
     fn plain() -> ui::Chrome {
         ui::Chrome {
             title_style: None,
             tint: None,
+            accent: None,
             toolbar_start: vec![],
             toolbar_end: vec![],
             sidebar: vec![],
@@ -831,16 +1306,56 @@ mod tests {
 
     #[test]
     fn chrome_points_only_at_the_screens_nodes() {
-        assert!(chrome(&ui::Chrome { toolbar_end: vec![1], ..plain() }, 2).is_ok());
-        assert!(chrome(&ui::Chrome { toolbar_end: vec![2], ..plain() }, 2).is_err());
-        assert!(chrome(&ui::Chrome { toolbar_start: vec![0; MAX_TOOLBAR + 1], ..plain() }, 2).is_err());
+        assert!(
+            chrome(
+                &ui::Chrome {
+                    toolbar_end: vec![1],
+                    ..plain()
+                },
+                2
+            )
+            .is_ok()
+        );
+        assert!(
+            chrome(
+                &ui::Chrome {
+                    toolbar_end: vec![2],
+                    ..plain()
+                },
+                2
+            )
+            .is_err()
+        );
+        assert!(
+            chrome(
+                &ui::Chrome {
+                    toolbar_start: vec![0; MAX_TOOLBAR + 1],
+                    ..plain()
+                },
+                2
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn chrome_tints_are_plain_colours() {
-        let with = |tint: &str| chrome(&ui::Chrome { tint: Some(tint.into()), ..plain() }, 1);
+        let with = |tint: &str| {
+            chrome(
+                &ui::Chrome {
+                    tint: Some(tint.into()),
+                    ..plain()
+                },
+                1,
+            )
+        };
         assert!(with("#3b82f6").is_ok());
-        for bad in ["#3b82f", "blue", "#3b82f6;background:url(x)", "url(#abcdef)"] {
+        for bad in [
+            "#3b82f",
+            "blue",
+            "#3b82f6;background:url(x)",
+            "url(#abcdef)",
+        ] {
             assert!(with(bad).is_err(), "{bad}");
         }
     }
@@ -852,8 +1367,17 @@ mod tests {
             icon: None,
             action: action.into(),
             current: false,
+            count: None,
         };
-        let with = |items| chrome(&ui::Chrome { sidebar: items, ..plain() }, 1);
+        let with = |items| {
+            chrome(
+                &ui::Chrome {
+                    sidebar: items,
+                    ..plain()
+                },
+                1,
+            )
+        };
         assert!(with(vec![item("Inbox", "inbox")]).is_ok());
         assert!(with(vec![item(" ", "inbox")]).is_err());
         assert!(with(vec![item("Inbox", "")]).is_err());

@@ -1,0 +1,345 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use sqlx::{AssertSqlSafe, Column, Row as _, SqlitePool, TypeInfo, ValueRef, sqlite::SqliteRow};
+
+use crate::{
+    accounts::Accounts,
+    error::{AppError, Result},
+};
+
+pub const TABLES: [(&str, &str); 15] = [
+    ("link", "id"),
+    ("users", "id"),
+    ("members", "email"),
+    ("home_layouts", "user_id"),
+    ("windows", "user_id"),
+    ("looks", "user_id"),
+    ("file_passwords", "id"),
+    ("backup_schedule", "id"),
+    ("dev_tokens", "id"),
+    ("visits", "token_hash"),
+    ("vaults", "id"),
+    ("vault_holders", "id"),
+    ("vault_keys", "id"),
+    ("secrets", "id"),
+    ("vault_cloud", "id"),
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Cell::Text(text.to_owned())
+    }
+}
+
+impl From<i64> for Cell {
+    fn from(n: i64) -> Self {
+        Cell::Int(n)
+    }
+}
+
+impl From<&[u8]> for Cell {
+    fn from(bytes: &[u8]) -> Self {
+        Cell::Blob(bytes.to_vec())
+    }
+}
+
+pub type Row = BTreeMap<String, Cell>;
+pub type Rows = BTreeMap<String, BTreeMap<String, Row>>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub table: String,
+    pub key: String,
+    pub row: Option<Row>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Touched {
+    pub table: &'static str,
+    pub column: &'static str,
+    pub value: Cell,
+}
+
+fn primary(table: &str) -> Option<&'static str> {
+    TABLES
+        .iter()
+        .find(|(name, _)| *name == table)
+        .map(|(_, key)| *key)
+}
+
+pub fn key_of(cell: &Cell) -> String {
+    serde_json::to_string(cell).expect("cells serialize")
+}
+
+fn cell(row: &SqliteRow, index: usize) -> Result<Cell> {
+    let raw = row.try_get_raw(index).map_err(AppError::internal)?;
+    if raw.is_null() {
+        return Ok(Cell::Null);
+    }
+    let kind = raw.type_info().name().to_ascii_uppercase();
+    Ok(match kind.as_str() {
+        "INTEGER" | "BOOLEAN" => Cell::Int(row.try_get(index).map_err(AppError::internal)?),
+        "REAL" => Cell::Real(row.try_get(index).map_err(AppError::internal)?),
+        "BLOB" => Cell::Blob(row.try_get(index).map_err(AppError::internal)?),
+        _ => Cell::Text(row.try_get(index).map_err(AppError::internal)?),
+    })
+}
+
+fn to_row(row: &SqliteRow) -> Result<Row> {
+    (0..row.columns().len())
+        .map(|i| Ok((row.columns()[i].name().to_owned(), cell(row, i)?)))
+        .collect()
+}
+
+fn bind<'q>(
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+    cell: &'q Cell,
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
+    match cell {
+        Cell::Null => query.bind(None::<String>),
+        Cell::Int(n) => query.bind(*n),
+        Cell::Real(n) => query.bind(*n),
+        Cell::Text(text) => query.bind(text.as_str()),
+        Cell::Blob(bytes) => query.bind(bytes.as_slice()),
+    }
+}
+
+fn safe(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+pub async fn matching(pool: &SqlitePool, touched: &Touched) -> Result<BTreeMap<String, Row>> {
+    let key = primary(touched.table).ok_or_else(|| AppError::internal("unknown table"))?;
+    let rows = if touched.column.is_empty() {
+        sqlx::query(AssertSqlSafe(format!("SELECT * FROM {}", touched.table)))
+            .fetch_all(pool)
+            .await?
+    } else {
+        let sql = format!(
+            "SELECT * FROM {} WHERE {} = $1",
+            touched.table, touched.column
+        );
+        bind(sqlx::query(AssertSqlSafe(sql)), &touched.value)
+            .fetch_all(pool)
+            .await?
+    };
+    rows.iter()
+        .map(|row| {
+            let row = to_row(row)?;
+            let id = row.get(key).map(key_of).unwrap_or_default();
+            Ok((id, row))
+        })
+        .collect()
+}
+
+pub async fn everything(pool: &SqlitePool) -> Result<Rows> {
+    let mut all = Rows::new();
+    for (table, key) in TABLES {
+        let rows = sqlx::query(AssertSqlSafe(format!("SELECT * FROM {table}")))
+            .fetch_all(pool)
+            .await?;
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let row = to_row(row)?;
+                Ok((row.get(key).map(key_of).unwrap_or_default(), row))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        all.insert(table.to_owned(), rows);
+    }
+    Ok(all)
+}
+
+pub fn diff(touched: &Touched, local: BTreeMap<String, Row>, shared: &Rows) -> Vec<Change> {
+    let mut changes: Vec<Change> = Vec::new();
+    let known = shared.get(touched.table);
+    if let Some(known) = known {
+        for (key, row) in known {
+            let in_scope =
+                touched.column.is_empty() || row.get(touched.column) == Some(&touched.value);
+            if in_scope && !local.contains_key(key) {
+                changes.push(Change {
+                    table: touched.table.to_owned(),
+                    key: key.clone(),
+                    row: None,
+                });
+            }
+        }
+    }
+    for (key, row) in local {
+        if known.and_then(|known| known.get(&key)) != Some(&row) {
+            changes.push(Change {
+                table: touched.table.to_owned(),
+                key,
+                row: Some(row),
+            });
+        }
+    }
+    changes
+}
+
+pub fn everything_as_changes(all: Rows) -> Vec<Change> {
+    all.into_iter()
+        .flat_map(|(table, rows)| {
+            rows.into_iter().map(move |(key, row)| Change {
+                table: table.clone(),
+                key,
+                row: Some(row),
+            })
+        })
+        .collect()
+}
+
+pub fn apply_to(rows: &mut Rows, changes: &[Change]) {
+    for change in changes {
+        let table = rows.entry(change.table.clone()).or_default();
+        match &change.row {
+            Some(row) => {
+                table.insert(change.key.clone(), row.clone());
+            }
+            None => {
+                table.remove(&change.key);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Mirror {
+    pub pool: SqlitePool,
+    pub accounts: Option<Accounts>,
+    pub generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Mirror {
+    pub fn now(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Mirror {
+    pub async fn apply(&self, changes: &[Change]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for change in changes {
+            write(&mut tx, change).await?;
+        }
+        tx.commit().await?;
+        for change in changes {
+            self.ensure_account(change).await;
+        }
+        Ok(())
+    }
+
+    pub async fn reset(&self, rows: &Rows) -> Result<()> {
+        let local = everything(&self.pool).await?;
+        let mut changes = Vec::new();
+        for (table, _) in TABLES {
+            let Some(wanted) = rows.get(table) else {
+                continue;
+            };
+            let wanted = Some(wanted);
+            for key in local.get(table).into_iter().flat_map(|rows| rows.keys()) {
+                if wanted.is_none_or(|wanted| !wanted.contains_key(key)) {
+                    changes.push(Change {
+                        table: table.to_owned(),
+                        key: key.clone(),
+                        row: None,
+                    });
+                }
+            }
+            for (key, row) in wanted.into_iter().flatten() {
+                if local.get(table).and_then(|rows| rows.get(key)) != Some(row) {
+                    changes.push(Change {
+                        table: table.to_owned(),
+                        key: key.clone(),
+                        row: Some(row.clone()),
+                    });
+                }
+            }
+        }
+        self.apply(&changes).await
+    }
+
+    pub async fn clear(&self) -> Result<()> {
+        let empty = TABLES
+            .iter()
+            .map(|(table, _)| ((*table).to_owned(), BTreeMap::new()))
+            .collect();
+        self.reset(&empty).await
+    }
+
+    async fn ensure_account(&self, change: &Change) {
+        let (Some(accounts), Some(row)) = (&self.accounts, &change.row) else {
+            return;
+        };
+        let column = match change.table.as_str() {
+            "users" => "username",
+            "members" => "linux_user",
+            _ => return,
+        };
+        let Some(Cell::Text(name)) = row.get(column) else {
+            return;
+        };
+        if accounts.find(name).is_some() {
+            return;
+        }
+        if let Err(error) = accounts.create(name, name, None).await {
+            tracing::warn!(%error, name, "making the account for a cluster person");
+        }
+    }
+}
+
+async fn write(tx: &mut sqlx::SqliteConnection, change: &Change) -> Result<()> {
+    let key = primary(&change.table).ok_or_else(|| AppError::internal("unknown table"))?;
+    let table = change.table.as_str();
+    let Some(row) = &change.row else {
+        let id: Cell = serde_json::from_str(&change.key).map_err(AppError::internal)?;
+        let sql = format!("DELETE FROM {table} WHERE {key} = $1");
+        bind(sqlx::query(AssertSqlSafe(sql)), &id)
+            .execute(&mut *tx)
+            .await?;
+        return Ok(());
+    };
+    if !row.keys().all(|column| safe(column)) || !row.contains_key(key) {
+        return Err(AppError::internal("unexpected row"));
+    }
+    let columns: Vec<&String> = row.keys().collect();
+    let names = columns
+        .iter()
+        .map(|c| c.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let slots = (1..=columns.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let updates = columns
+        .iter()
+        .filter(|c| c.as_str() != key)
+        .map(|c| format!("{c} = excluded.{c}"))
+        .collect::<Vec<_>>();
+    let conflict = if updates.is_empty() {
+        "DO NOTHING".to_owned()
+    } else {
+        format!("DO UPDATE SET {}", updates.join(", "))
+    };
+    let sql =
+        format!("INSERT INTO {table} ({names}) VALUES ({slots}) ON CONFLICT ({key}) {conflict}");
+    let mut query = sqlx::query(AssertSqlSafe(sql));
+    for column in &columns {
+        query = bind(query, &row[*column]);
+    }
+    query.execute(&mut *tx).await?;
+    Ok(())
+}

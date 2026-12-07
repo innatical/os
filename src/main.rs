@@ -13,12 +13,14 @@ use innos::{
     apps::Apps,
     auth::{self, Auth},
     client,
+    cluster::Cluster,
     config::Config,
     desktop::Desktop,
     docker::Docker,
     files::Files,
     front::{self, Front},
     gate::Gate,
+    inn::Route,
     local::Local,
     native::Native,
     ratelimit::Limiter,
@@ -33,21 +35,59 @@ use tokio::{
 };
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str =
-    "usage: innos [--config <file>] [setup-code | fingerprint | use-local | use-cloud | connect-info]
-       innos connect <server>
-       innos install [--beta | --version <version> | --archive <file>] <server>
-       innos update [--beta | --version <version> | --archive <file>] [--force] [<server>]
-       innos versions [--beta]
-       innos version";
+const USAGE: &str = innos::inn::OS_HELP;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut argv = std::env::args();
+    let program = argv.next();
+    let mut all: Vec<String> = argv.collect();
+    if innos::inn::invoked(program.as_deref()) {
+        match innos::inn::route(all) {
+            Route::Innos(args) => all = args,
+            Route::Sdk(args) => {
+                return match tokio::task::block_in_place(|| innos::sdk::run(&args)) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            Route::Help(text) => {
+                print!("{text}");
+                return ExitCode::SUCCESS;
+            }
+            Route::Unknown(command, help) => {
+                eprint!("error: there's no `{command}` command\n\n{help}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let mut args = all.clone().into_iter();
     match args.next().as_deref() {
         Some(command @ ("connect" | "install" | "update" | "versions")) => {
             let command = command.to_owned();
             return match tokio::task::block_in_place(|| client::run(&command, args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some(command @ ("plan" | "apply")) => {
+            let command = command.to_owned();
+            return match innos::deploy::cli::run(&command, args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("secret") => {
+            return match innos::vault::cli::run(args).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("error: {error}");
@@ -67,7 +107,7 @@ async fn main() -> ExitCode {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    match run().await {
+    match run(all).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error}");
@@ -76,15 +116,20 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut config_path = PathBuf::from("/etc/innos/config.json");
     let mut command = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = args.next().ok_or(USAGE)?.into(),
             "setup-code" | "fingerprint" | "use-local" | "use-cloud" | "connect-info" => {
                 command = Some(arg)
+            }
+            "join" => {
+                let token = args.next().ok_or(USAGE)?;
+                let config = Config::load(&config_path)?;
+                return join(&config, &token).await;
             }
             _ => return Err(USAGE.into()),
         }
@@ -129,6 +174,8 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
         "use-cloud" => {
             if let Some(link) = store.link().await? {
                 store.set_mode(Mode::Cloud).await?;
+                store.set_access(true).await?;
+                nudge(&data_dir);
                 println!("Open https://{}", link.address);
             } else {
                 let code = auth::new_setup_code(&data_dir)?;
@@ -146,6 +193,58 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
         },
     }
     Ok(())
+}
+
+async fn join(config: &Config, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = config.data_dir.canonicalize()?;
+    let cluster = Cluster::new(
+        &data_dir,
+        config.cluster_listen,
+        config.cluster_advertise.clone(),
+    );
+    if cluster.view().await?.is_some() || data_dir.join("cluster/identity.json").exists() {
+        return Err("this server is already in a cluster".into());
+    }
+    let identity = innos::cluster::request_join(token, |ip| {
+        let ip = ip
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            .unwrap_or(config.cluster_listen.ip());
+        config
+            .cluster_advertise
+            .clone()
+            .unwrap_or_else(|| SocketAddr::new(ip, config.cluster_listen.port()).to_string())
+    })
+    .await
+    .map_err(|error| match error {
+        innos::error::AppError::Api(_, "invalid_token") => {
+            "that join token isn't right; copy a fresh one from Settings > Servers".to_owned()
+        }
+        innos::error::AppError::Api(_, "server_unreachable") => {
+            "couldn't reach the cluster; check that port 8091 is open between the servers"
+                .to_owned()
+        }
+        innos::error::AppError::Api(_, code) => code.replace('_', " "),
+        error => error.to_string(),
+    })?;
+    identity.save(&data_dir.join("cluster"))?;
+    innos::edition::save(&data_dir, innos::edition::Edition::Pro)?;
+    nudge(&data_dir);
+    println!("Joined. This server connects to the cluster within a few seconds.");
+    Ok(())
+}
+
+fn nudge(data_dir: &Path) {
+    let Some(pid) = fs::read_to_string(data_dir.join("innos.pid"))
+        .ok()
+        .and_then(|pid| pid.trim().parse::<i32>().ok())
+    else {
+        return;
+    };
+    let ours =
+        fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "innos");
+    if ours {
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
 }
 
 fn dial(listen: SocketAddr) -> SocketAddr {
@@ -168,6 +267,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     private_dir(&config.data_dir)?;
     let data_dir = config.data_dir.canonicalize()?;
+    innos::stats::start(&data_dir);
     let store = Store::open(&data_dir.join("innos.db")).await?;
     let auth = Auth::new(
         store.clone(),
@@ -182,13 +282,20 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!(%error, "apps won't work until docker is reachable");
     }
     if auth.setup_required().await? {
-        tracing::info!("run `innos setup-code` to get the code for setting up this server");
+        tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
     }
 
     let tunnel_store = store.clone();
-    let remote = Remote::new(&config.api_url, store.clone(), &data_dir)?;
+    let dev_ca = config.dev_ca.as_ref().map(fs::read).transpose()?;
+    let remote = Remote::new(&config.api_url, dev_ca.as_deref(), store.clone(), &data_dir)?;
     tokio::spawn(remote.clone().keep_checking());
-    let desktop = Desktop::new(&config.desktop_url, store.clone(), &data_dir)?;
+    let desktop = Desktop::new(
+        &config.desktop_url,
+        config.desktop_dev.as_deref(),
+        dev_ca.as_deref(),
+        store.clone(),
+        &data_dir,
+    )?;
     tokio::spawn(desktop.clone().keep_fresh());
     tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(3600));
@@ -218,9 +325,49 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         data_dir.join("native-data"),
     )?);
     native.load_all().await;
+    native.install_builtin().await;
     let files = Files::new(config.files_root.clone(), data_dir.join("trash"))?;
     tokio::spawn(files.clone().keep_trash_tidy());
+    let cluster = Cluster::new(
+        &data_dir,
+        config.cluster_listen,
+        config.cluster_advertise.clone(),
+    );
+    cluster.serve_apps(apps.clone());
+    cluster.watch_cloud(remote.clone());
+    let embeds = Arc::new(innos::embeds::Embeds::new(
+        apps.clone(),
+        cluster.clone(),
+        tunnel_store.clone(),
+        front::local_tls(&data_dir)?,
+        config.listen,
+    ));
+    cluster.replicate(&tunnel_store, Some(innos::accounts::Accounts::system()));
+    let nudged_store = tunnel_store.clone();
+    cluster.resume().await;
+    let syncer = Arc::new(innos::sync::Syncer::new(
+        &data_dir,
+        &config.files_root,
+        apps.clone(),
+    )?);
+    tokio::spawn(innos::sync::keep_folders(
+        cluster.clone(),
+        syncer.clone(),
+        config.files_root.clone(),
+        innos::accounts::Accounts::system(),
+    ));
+    let vaults = innos::vault::Vaults::new(tunnel_store.clone(), &data_dir, remote.clone());
+    vaults.use_cluster(cluster.clone());
+    if let Err(error) = vaults.start().await {
+        tracing::error!(%error, "secrets won't work until the vault key can be loaded");
+    }
     let server = Arc::new(Server {
+        vaults,
+        linux: Default::default(),
+        deployer: Default::default(),
+        sync: syncer,
+        cluster: cluster.clone(),
+        embeds,
         auth,
         native,
         apps: apps.clone(),
@@ -231,7 +378,20 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         updater: innos::update::Updater::new(&data_dir),
         data_dir: data_dir.clone(),
     });
+    if let Err(error) = innos::vault::socket::listen(
+        server.clone(),
+        &config.control_socket,
+        config.desktop_user.clone(),
+    ) {
+        tracing::warn!(%error, "the inn os secret command and desktop keyring won't work");
+    }
     let app = api::router(server.clone());
+    cluster.serve_api(app.clone());
+    tokio::spawn(innos::copies::keep_copies(server.clone()));
+    tokio::spawn(innos::deploy::run::keep_deployed(server.clone()));
+    tokio::spawn(innos::mesh::keep_meshed(server.clone()));
+    tokio::spawn(innos::entry::keep_entry(server.clone()));
+    let desktop_dev = desktop.dev().map(str::to_owned);
     let front = Arc::new(Front {
         store: tunnel_store.clone(),
         setup: api::setup_router(server),
@@ -243,7 +403,10 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         store: tunnel_store,
         remote: remote.clone(),
         apps,
+        cluster: cluster.clone(),
         dashboard: app.clone(),
+        desktop_dev,
+        tickets: Default::default(),
     });
     let local = Local {
         remote: remote.clone(),
@@ -252,6 +415,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         listen: config.listen_local,
         lan_ip: config.lan_ip,
         ready: remote.local.clone(),
+        problem: remote.local_problem.clone(),
     };
     tokio::spawn(local.run());
     let tunnel = Tunnel {
@@ -261,8 +425,20 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         gate,
         relay_ca: config.relay_ca.map(fs::read).transpose()?,
         relay_connect: config.relay_connect,
+        allowed: cluster.tunnel_gate(),
     };
     tokio::spawn(tunnel.run());
+    let nudged = cluster.clone();
+    tokio::spawn(async move {
+        let Ok(mut nudges) = signal(SignalKind::user_defined1()) else {
+            return;
+        };
+        while nudges.recv().await.is_some() {
+            nudged.resume().await;
+            nudged_store.touch_everything();
+        }
+    });
+    fs::write(data_dir.join("innos.pid"), std::process::id().to_string())?;
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!(address = %config.listen, "listening");
     tokio::select! {

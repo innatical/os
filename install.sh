@@ -87,14 +87,15 @@ install_client() {
         dir=$HOME/.local/bin
     fi
     mkdir -p "$dir"
-    install -m 0755 "$tmp/innos" "$dir/innos"
+    install -m 0755 "$tmp/innos" "$dir/inn"
+    [ ! -e "$dir/innos" ] || ln -sf inn "$dir/innos"
     say ""
-    say "Installed innos to $dir."
+    say "Installed inn to $dir."
     case ":$PATH:" in
         *":$dir:"*) ;;
         *) say "Add $dir to your PATH to use it." ;;
     esac
-    say "Run 'innos install <server>' to install innatical OS on a server over ssh."
+    say "Run 'inn os install <server>' to install innatical OS on a server over ssh."
 }
 
 unsupported() {
@@ -236,6 +237,7 @@ install_innos() {
     fi
     install -m 0755 "$tmp/innos" /usr/local/bin/innos
     install -m 0644 "$tmp/innos.service" /etc/systemd/system/innos.service
+    ln -sf innos /usr/local/bin/inn
     start_innos && return
     [ -n "$previous" ] || die "innatical OS didn't start. Check: journalctl -u innos"
     say "The new version didn't start. Going back to the previous one."
@@ -249,8 +251,8 @@ finish() {
     [ -z "$connect" ] || return 0
     say ""
     say "innatical OS is running."
-    say "If this is a new server, run 'sudo innos setup-code', then open http://<this server>:8090 from the same network."
-    say "Or skip the network: run 'innos connect <this server>' on your computer to set it up over ssh."
+    say "If this is a new server, run 'sudo inn os setup-code', then open http://<this server>:8090 from the same network."
+    say "Or skip the network: run 'inn os connect <this server>' on your computer to set it up over ssh."
     if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
         say "firewalld is on. If the page doesn't load, run: sudo firewall-cmd --permanent --add-port=8090/tcp && sudo firewall-cmd --reload"
     elif has ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then

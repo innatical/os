@@ -1,0 +1,47 @@
+#!/bin/bash
+set -u
+
+choice=auto
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in innos.gpu=*) choice=${arg#innos.gpu=} ;; esac
+done
+
+device=""
+for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor")" = 0x10de ] || continue
+    case "$(cat "$dev/class")" in 0x0300* | 0x0302*) device=$(cat "$dev/device") ;; esac
+done
+[ -n "$device" ] || exit 0
+
+mkdir -p /run/innos
+key=/usr/share/innatical/secure-boot.der
+password=innatical
+
+open_driver() {
+    modprobe nouveau && echo open > /run/innos/gpu
+    udevadm settle --timeout=10
+}
+
+nvidia_driver() {
+    modprobe nvidia-drm modeset=1 fbdev=1 || return 1
+    nvidia-modprobe -u -c 0 || true
+    echo nvidia > /run/innos/gpu
+    udevadm settle --timeout=10
+    systemctl start --no-block nvidia-persistenced.service nvidia-powerd.service || true
+}
+
+untrusted() {
+    mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled" &&
+        ! mokutil --test-key "$key" 2>&1 | grep -q "already enrolled"
+}
+
+# NVIDIA's open kernel modules need Turing (RTX 20 and GTX 16 series) or newer.
+if [ "$choice" != open ] && { [ "$choice" = nvidia ] || (( device >= 0x1e00 )); }; then
+    nvidia_driver && exit 0
+    echo "innos-gpu: NVIDIA's driver didn't load, using nouveau" >&2
+    if [ -f "$key" ] && untrusted; then
+        printf '%s\n%s\n' "$password" "$password" | mokutil --import "$key" >/dev/null 2>&1
+        touch /run/innos/nvidia-setup
+    fi
+fi
+open_driver

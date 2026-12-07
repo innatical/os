@@ -19,7 +19,7 @@ You get a single binary at `target/release/innos` with the UI built in.
 
 ```sh
 curl -fsSL https://innatical.cloud/install | sudo sh
-sudo innos setup-code
+sudo inn os setup-code
 ```
 
 To install your own build, run `sudo sh install.sh target/release/innos` instead.
@@ -29,33 +29,33 @@ This installs Docker and the Compose plugin if they're missing, and leaves a wor
 Open `http://<your server>:8090` from the same network and enter the code. Then either:
 
 - Link innatical Cloud. You get your own address and sign in with your innatical ID. There's no local password, and plain HTTP is turned off.
-- Run it on your own. It switches to HTTPS with a self-signed certificate, which you can check against `sudo innos fingerprint` before creating your account.
+- Run it on your own. It switches to HTTPS with a self-signed certificate, which you can check against `sudo inn os fingerprint` before creating your account.
 
-If Cloud is ever unreachable, `sudo innos use-local` switches you back to local HTTPS. `sudo innos use-cloud` switches back to Cloud, or, if the server isn't linked yet, starts setup again so you can link it.
+If Cloud is ever unreachable, `sudo inn os use-local` switches you back to local HTTPS. `sudo inn os use-cloud` switches back to Cloud, or, if the server isn't linked yet, starts setup again so you can link it.
 
 ### From your computer
 
-If you can reach the server over ssh, you can install and set it up without opening any ports. On macOS or Linux, get `innos` for your computer and point it at the server:
+If you can reach the server over ssh, you can install and set it up without opening any ports. On macOS or Linux, get `inn` for your computer and point it at the server:
 
 ```sh
 curl -fsSL https://innatical.cloud/install | sh -s -- --client
-innos install user@server
+inn os install user@server
 ```
 
 On a Mac, `--client` isn't needed. The server can be anything ssh accepts, including a Host from `~/.ssh/config`. If the server can't download releases itself, add `--archive innos-linux-x86_64.tar.gz` to upload one from your computer.
 
 It asks for your sudo password once if it needs it, runs the installer, then opens setup in your browser through an ssh tunnel with the setup code filled in. If you set it up on your own, it checks the server's certificate before opening the HTTPS page.
 
-Later, `innos connect user@server` opens the same tunnel to a server that's already installed. Keep it running while you use the page. The tunnel needs `AllowTcpForwarding` in the server's sshd, which is on by default.
+Later, `inn os connect user@server` opens the same tunnel to a server that's already installed. Keep it running while you use the page. The tunnel needs `AllowTcpForwarding` in the server's sshd, which is on by default.
 
 ## Update
 
 ```sh
-sudo innos update            # on the server
-innos update user@server     # from your computer, over ssh
+sudo inn os update            # on the server
+inn os update user@server     # from your computer, over ssh
 ```
 
-Either way installs the newest release. Add `--beta` to include pre-releases, or `--version 0.2.0-beta.1` to pick one. `innos versions` lists releases, and `innos versions --beta` includes pre-releases. It won't install a version older than the one running, because an older version may not start on a database a newer one has changed. Add `--force` to do it anyway, or to reinstall the same version.
+Either way installs the newest release. Add `--beta` to include pre-releases, or `--version 0.2.0-beta.1` to pick one. `inn os versions` lists releases, and `inn os versions --beta` includes pre-releases. It won't install a version older than the one running, because an older version may not start on a database a newer one has changed. Add `--force` to do it anyway, or to reinstall the same version.
 
 If the new version doesn't start, the installer puts the previous one back.
 
@@ -80,9 +80,15 @@ Optional, in `/etc/innos/config.json`:
 
 On its own, without Cloud, the server downloads the innatical desktop from `desktop_url` and serves it once you've made your account. Every download must be signed by innatical's key, which is built into innatical OS, and every file must match the signed list, or the server keeps what it had. The desktop isn't open source and isn't part of this repository. Until one has been downloaded, and always at `/basic`, you get the basic page from this repository.
 
+### Working on the desktop
+
+Set `desktop_dev` in the config, or `INNOS_DESKTOP_DEV`, to the frontend's dev server, such as `https://innatical.test` from `bun run dev`. The page then loads the desktop's source from that server in your browser, with hot reload, instead of the signed download. That covers both the server's own address and its Cloud address. Only your browser needs to reach the dev server, so this works on a remote server too, as long as you open it from the machine running `bun run dev`.
+
+This skips signing, so it only accepts `http://localhost` or an `https` address ending in `.test` or `.localhost`, and the server warns about it at startup. Remove it to go back to the signed desktop.
+
 ## Files
 
-The Files app shows the whole server, starting at `files_root`. Deleted items go to a trash in the data folder for 30 days. New files and folders get the owner of the folder they're made in.
+The Files app shows the whole server, starting at `files_root`. When that's `/`, admins can freely use their home folder and drives, but have to confirm before opening anything else, like system folders or other people's homes. Over WebDAV those stay closed. Deleted items go to a trash in the data folder for 30 days. New files and folders get the owner of the folder they're made in.
 
 To open them from your computer, make a password for it in the Files app, then connect over WebDAV to `https://<your address>/files`:
 
@@ -109,14 +115,16 @@ If you use Cloud:
 
 ```sh
 docker compose up --build --detach
-docker compose exec innos innos setup-code
+docker compose exec innos inn os setup-code
 ```
 
 Works on macOS and Linux. Open http://localhost:8090 and enter the code. It runs its own Docker inside, so test apps don't mix with your containers. Only ports 8080 to 8099 are published, so use those for apps. To wipe everything, run `docker compose down --volumes`.
 
-With [just](https://just.systems), `just up` runs it on the real API and `just up dev` on one running on your machine, port 3900. Each keeps its own data. `just reset real` or `just reset dev` wipes one.
+With [just](https://just.systems), `just up` runs it on the real API and `just up dev` on the one running on your machine at `https://api.innatical.test` (`just dev` in the backend repo). Each keeps its own data. `just reset real` or `just reset dev` wipes one.
 
-The container loads the desktop from the frontend's dev server (`bun run dev` in the frontend repo), which rebuilds and signs it as you edit; the container picks up changes within a minute.
+The container downloads the signed desktop from innatical Cloud. If you work on the desktop, copy `.env.example` to `.env` to load it from the frontend's dev server instead (`bun run dev` in the frontend repo). `INNOS_DESKTOP_URL` uses the signed build it makes as you edit, picked up within a minute, and `INNOS_DESKTOP_DEV` loads its source with hot reload, at the server's own address and its Cloud address. The container resolves `innatical.test` and `api.innatical.test` to your machine, and `just up` copies portless's certificate authority into `dev/` so it trusts them (`dev_ca` in the config, or `INNOS_DEV_CA`). With `just up dev`, it also reaches your local relay (`just relay` in the backend repo) through `host.docker.internal:8443` (`relay_connect`, or `INNOS_RELAY_CONNECT`), and trusts the backend's dev certificate authority for it.
+
+See [Working on the desktop](#working-on-the-desktop).
 
 The container is privileged, so don't run a real server this way.
 
@@ -129,7 +137,7 @@ cargo run --locked -- --config dev/config.json
 (cd ui && bun run dev)
 ```
 
-To try this checkout on a real server, run `just deploy user@server`. It builds for the server's architecture in Docker, uploads the build over ssh and installs it, so it needs Docker and ssh access with sudo. Builds for the other architecture compile natively with Zig instead of under emulation. `innos version` on the server shows the commit it was built from. `innos update` takes it back to a release.
+To try this checkout on a real server, run `just deploy user@server`. It builds for the server's architecture in Docker, uploads the build over ssh and installs it, so it needs Docker and ssh access with sudo. Builds for the other architecture compile natively with Zig instead of under emulation. `inn version` on the server shows the commit it was built from. `inn os update` takes it back to a release.
 
 The tests build the example native app in `sdk/`, which needs `rustup target add wasm32-wasip2`. Native apps are loaded from `native/<id>/` in the data folder. See [`sdk/DESIGN.md`](sdk/DESIGN.md) for how they work.
 
@@ -137,7 +145,7 @@ The tests build the example native app in `sdk/`, which needs `rustup target add
 
 Create a release in GitHub with a tag such as `v0.2.0`. GitHub Actions builds both architectures with that version, checks that each installs, adds them to the release, and updates `Cargo.toml` and `Cargo.lock` on `main`. The release stays a pre-release until the builds are ready.
 
-To test something that isn't ready, create a pre-release with a tag such as `v0.2.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with `innos update --version 0.2.0-beta.1`, or with its own link:
+To test something that isn't ready, create a pre-release with a tag such as `v0.2.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with `inn os update --version 0.2.0-beta.1`, or with its own link:
 
 ```sh
 curl -fsSL https://github.com/innatical/os/releases/download/v0.2.0-beta.1/install.sh | sudo sh

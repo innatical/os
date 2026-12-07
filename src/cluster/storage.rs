@@ -1,0 +1,416 @@
+use std::{
+    fmt::Debug,
+    io::{self, Cursor},
+    ops::{Bound, RangeBounds},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use futures_util::{Stream, TryStreamExt};
+use openraft::{
+    EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder,
+    entry::RaftEntry,
+    storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine},
+    type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+use tokio::sync::{Mutex, watch};
+
+use super::{Command, Entry, Reply, Shared, Types, rows::Mirror};
+
+fn io_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await?;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry TEXT NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS raft_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
+    ] {
+        sqlx::query(sql).execute(&pool).await?;
+    }
+    Ok(pool)
+}
+
+async fn read_meta<T: DeserializeOwned>(pool: &SqlitePool, name: &str) -> io::Result<Option<T>> {
+    let value: Option<String> = sqlx::query_scalar("SELECT value FROM raft_meta WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(io_error)?;
+    value
+        .map(|v| serde_json::from_str(&v).map_err(io_error))
+        .transpose()
+}
+
+async fn write_meta<T: Serialize>(pool: &SqlitePool, name: &str, value: &T) -> io::Result<()> {
+    let value = serde_json::to_string(value).map_err(io_error)?;
+    sqlx::query(
+        "INSERT INTO raft_meta (name, value) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET value = $2",
+    )
+    .bind(name)
+    .bind(value)
+    .execute(pool)
+    .await
+    .map_err(io_error)?;
+    Ok(())
+}
+
+fn bounds(range: &impl RangeBounds<u64>) -> (i64, i64) {
+    let start = match range.start_bound() {
+        Bound::Included(&n) => n as i64,
+        Bound::Excluded(&n) => n as i64 + 1,
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(&n) => n as i64,
+        Bound::Excluded(&n) => n as i64 - 1,
+        Bound::Unbounded => i64::MAX,
+    };
+    (start, end)
+}
+
+#[derive(Clone)]
+pub struct LogStore {
+    pool: SqlitePool,
+}
+
+impl LogStore {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+impl RaftLogReader<Types> for LogStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> io::Result<Vec<Entry>> {
+        let (start, end) = bounds(&range);
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT entry FROM raft_log WHERE idx >= $1 AND idx <= $2 ORDER BY idx",
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(io_error)?;
+        rows.iter()
+            .map(|row| serde_json::from_str(row).map_err(io_error))
+            .collect()
+    }
+
+    async fn read_vote(&mut self) -> io::Result<Option<VoteOf<Types>>> {
+        read_meta(&self.pool, "vote").await
+    }
+}
+
+impl RaftLogStorage<Types> for LogStore {
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
+        let purged: Option<LogIdOf<Types>> = read_meta(&self.pool, "purged").await?;
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT entry FROM raft_log ORDER BY idx DESC LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(io_error)?;
+        let last = match last {
+            Some(row) => Some(
+                serde_json::from_str::<Entry>(&row)
+                    .map_err(io_error)?
+                    .log_id(),
+            ),
+            None => purged,
+        };
+        Ok(LogState {
+            last_purged_log_id: purged,
+            last_log_id: last,
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &VoteOf<Types>) -> io::Result<()> {
+        write_meta(&self.pool, "vote", vote).await
+    }
+
+    async fn save_committed(&mut self, committed: Option<LogIdOf<Types>>) -> io::Result<()> {
+        write_meta(&self.pool, "committed", &committed).await
+    }
+
+    async fn read_committed(&mut self) -> io::Result<Option<LogIdOf<Types>>> {
+        Ok(read_meta::<Option<LogIdOf<Types>>>(&self.pool, "committed")
+            .await?
+            .flatten())
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let rows = entries
+            .into_iter()
+            .map(|entry| {
+                Ok((
+                    entry.index() as i64,
+                    serde_json::to_string(&entry).map_err(io_error)?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut tx = self.pool.begin().await.map_err(io_error)?;
+        for (idx, entry) in rows {
+            sqlx::query("INSERT OR REPLACE INTO raft_log (idx, entry) VALUES ($1, $2)")
+                .bind(idx)
+                .bind(entry)
+                .execute(&mut *tx)
+                .await
+                .map_err(io_error)?;
+        }
+        tx.commit().await.map_err(io_error)?;
+        callback.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last: Option<LogIdOf<Types>>) -> io::Result<()> {
+        let after = last.map_or(-1, |id| id.index() as i64);
+        sqlx::query("DELETE FROM raft_log WHERE idx > $1")
+            .bind(after)
+            .execute(&self.pool)
+            .await
+            .map_err(io_error)?;
+        Ok(())
+    }
+
+    async fn purge(&mut self, log_id: LogIdOf<Types>) -> io::Result<()> {
+        write_meta(&self.pool, "purged", &log_id).await?;
+        sqlx::query("DELETE FROM raft_log WHERE idx <= $1")
+            .bind(log_id.index() as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(io_error)?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    meta: SnapshotMetaOf<Types>,
+    data: Vec<u8>,
+}
+
+struct Inner {
+    applied: Option<LogIdOf<Types>>,
+    membership: StoredMembershipOf<Types>,
+    shared: Shared,
+    snapshot: Option<Saved>,
+}
+
+#[derive(Clone)]
+pub struct StateMachine {
+    pool: SqlitePool,
+    mirror: Option<Mirror>,
+    me: u64,
+    inner: Arc<Mutex<Inner>>,
+    changed: Arc<watch::Sender<Shared>>,
+}
+
+impl StateMachine {
+    pub async fn load(pool: SqlitePool, mirror: Option<Mirror>, me: u64) -> io::Result<Self> {
+        let saved: Option<Saved> = read_meta(&pool, "snapshot").await?;
+        let mut inner = Inner {
+            applied: None,
+            membership: StoredMembershipOf::<Types>::default(),
+            shared: Shared::default(),
+            snapshot: None,
+        };
+        if let Some(saved) = saved {
+            inner.applied = saved.meta.last_log_id;
+            inner.membership = saved.meta.last_membership.clone();
+            inner.shared = serde_json::from_slice(&saved.data).map_err(io_error)?;
+            inner.snapshot = Some(saved);
+        }
+        let changed = Arc::new(watch::channel(inner.shared.clone()).0);
+        Ok(Self {
+            pool,
+            mirror,
+            me,
+            inner: Arc::new(Mutex::new(inner)),
+            changed,
+        })
+    }
+
+    pub fn shared(&self) -> watch::Receiver<Shared> {
+        self.changed.subscribe()
+    }
+}
+
+impl RaftSnapshotBuilder<Types> for StateMachine {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, Cursor<Vec<u8>>>> {
+        let mut inner = self.inner.lock().await;
+        let data = serde_json::to_vec(&inner.shared).map_err(io_error)?;
+        let meta = SnapshotMetaOf::<Types> {
+            last_log_id: inner.applied,
+            last_membership: inner.membership.clone(),
+        };
+        let saved = Saved {
+            meta: meta.clone(),
+            data: data.clone(),
+        };
+        write_meta(&self.pool, "snapshot", &saved).await?;
+        inner.snapshot = Some(saved);
+        Ok(SnapshotOf::<Types, Cursor<Vec<u8>>> {
+            meta,
+            snapshot: Cursor::new(data),
+        })
+    }
+}
+
+impl RaftStateMachine<Types> for StateMachine {
+    type SnapshotData = Cursor<Vec<u8>>;
+    type SnapshotBuilder = Self;
+
+    async fn applied_state(
+        &mut self,
+    ) -> io::Result<(Option<LogIdOf<Types>>, StoredMembershipOf<Types>)> {
+        let inner = self.inner.lock().await;
+        Ok((inner.applied, inner.membership.clone()))
+    }
+
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
+    where
+        S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
+    {
+        let mut inner = self.inner.lock().await;
+        let mut answered = Vec::new();
+        while let Some((entry, responder)) = entries.try_next().await? {
+            inner.applied = Some(entry.log_id);
+            match &entry.payload {
+                EntryPayload::Blank => {}
+                EntryPayload::Normal(command) => {
+                    let seeded: Vec<String> = match command {
+                        Command::Seed(tables) | Command::SeedFrom { tables, .. } => tables
+                            .keys()
+                            .filter(|table| !inner.shared.rows.contains_key(*table))
+                            .cloned()
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    inner.shared.apply(command);
+                    let own_seed =
+                        matches!(command, Command::SeedFrom { node, .. } if *node == self.me);
+                    if let (
+                        Command::Seed(tables) | Command::SeedFrom { tables, .. },
+                        Some(mirror),
+                        false,
+                    ) = (command, &self.mirror, own_seed)
+                    {
+                        let fresh: super::rows::Rows = tables
+                            .iter()
+                            .filter(|(table, _)| seeded.contains(table))
+                            .map(|(table, rows)| (table.clone(), rows.clone()))
+                            .collect();
+                        mirror
+                            .apply(&super::rows::everything_as_changes(fresh))
+                            .await
+                            .map_err(io_error)?;
+                    }
+                    match (command, &self.mirror) {
+                        (Command::Rows(changes), Some(mirror)) => {
+                            mirror.apply(changes).await.map_err(io_error)?;
+                        }
+                        (
+                            Command::RowsFrom {
+                                changes,
+                                node,
+                                generation,
+                            },
+                            Some(mirror),
+                        ) => {
+                            let stale = *node == self.me && mirror.now() > *generation;
+                            if !stale {
+                                mirror.apply(changes).await.map_err(io_error)?;
+                            }
+                        }
+                        (Command::Restore(shared), Some(mirror)) => {
+                            mirror.reset(&shared.rows).await.map_err(io_error)?;
+                        }
+                        _ => {}
+                    }
+                }
+                EntryPayload::Membership(membership) => {
+                    inner.membership =
+                        StoredMembershipOf::<Types>::new(Some(entry.log_id), membership.clone());
+                }
+            }
+            answered.extend(responder);
+        }
+        self.changed.send_replace(inner.shared.clone());
+        for responder in answered {
+            responder.send(Reply::default());
+        }
+        Ok(())
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<Types>,
+        snapshot: Cursor<Vec<u8>>,
+    ) -> io::Result<()> {
+        let data = snapshot.into_inner();
+        let shared: Shared = serde_json::from_slice(&data).map_err(io_error)?;
+        let saved = Saved {
+            meta: meta.clone(),
+            data,
+        };
+        write_meta(&self.pool, "snapshot", &saved).await?;
+        let mut inner = self.inner.lock().await;
+        inner.applied = meta.last_log_id;
+        inner.membership = meta.last_membership.clone();
+        if let Some(mirror) = &self.mirror {
+            mirror.reset(&shared.rows).await.map_err(io_error)?;
+        }
+        inner.shared = shared;
+        inner.snapshot = Some(saved);
+        self.changed.send_replace(inner.shared.clone());
+        Ok(())
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> io::Result<Option<SnapshotOf<Types, Cursor<Vec<u8>>>>> {
+        let inner = self.inner.lock().await;
+        Ok(inner
+            .snapshot
+            .as_ref()
+            .map(|saved| SnapshotOf::<Types, Cursor<Vec<u8>>> {
+                meta: saved.meta.clone(),
+                snapshot: Cursor::new(saved.data.clone()),
+            }))
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.clone()
+    }
+}

@@ -1,0 +1,105 @@
+pub use innos_shell_protocol::Layout;
+use smithay::utils::{Logical, Rectangle, Size};
+
+pub type Rect = Rectangle<i32, Logical>;
+
+pub const TOP: i32 = 36;
+const GAP: i32 = 8;
+const DOCK: i32 = 80;
+pub const MIN: (i32, i32) = (380, 300);
+const COMPACT: i32 = 640;
+const CORNER: f64 = 120.0;
+const EDGE: f64 = 12.0;
+
+pub fn compact(view: Size<i32, Logical>) -> bool {
+    view.w < COMPACT
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rectangle::new((x, y).into(), (w.max(1), h.max(1)).into())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Bars {
+    pub top: i32,
+    pub dock: i32,
+}
+
+impl Bars {
+    pub const MAIN: Bars = Bars { top: TOP, dock: DOCK };
+    pub const NONE: Bars = Bars { top: 0, dock: GAP };
+}
+
+pub fn frame_for(layout: Layout, free: Option<Rect>, view: Size<i32, Logical>, bars: Bars) -> Rect {
+    let (vw, vh) = (view.w, view.h);
+    if compact(view) || layout == Layout::Max {
+        return rect(0, bars.top, vw, vh - bars.top);
+    }
+    let top = bars.top.max(GAP);
+    let half = (vw - GAP * 3) / 2;
+    let tall = vh - top - bars.dock;
+    let short = (tall - GAP) / 2;
+    let right = GAP * 2 + half;
+    let lower = top + GAP + short;
+    match (layout, free) {
+        (Layout::Left, _) => rect(GAP, top, half, tall),
+        (Layout::Right, _) => rect(right, top, half, tall),
+        (Layout::TopLeft, _) => rect(GAP, top, half, short),
+        (Layout::TopRight, _) => rect(right, top, half, short),
+        (Layout::BottomLeft, _) => rect(GAP, lower, half, short),
+        (Layout::BottomRight, _) => rect(right, lower, half, short),
+        (Layout::Free, Some(free)) => clamp(free, view),
+        _ => {
+            let w = (vw - 64).min(1152);
+            let margin = (vh as f64 * 0.07).round() as i32;
+            let y = margin.max(top);
+            rect((vw - w) / 2, y, w, vh - y - margin.max(bars.dock))
+        }
+    }
+}
+
+pub fn clamp(r: Rect, view: Size<i32, Logical>) -> Rect {
+    let w = r.size.w.max(MIN.0).min(view.w);
+    let h = r.size.h.max(MIN.1).min(view.h);
+    let x = r.loc.x.max(96 - w).min(view.w - 96);
+    let y = r.loc.y.max(0).min(view.h - 64);
+    rect(x, y, w, h)
+}
+
+pub fn zone_at(x: f64, y: f64, view: Size<i32, Logical>) -> Option<Layout> {
+    let (vw, vh) = (view.w as f64, view.h as f64);
+    let side = if x <= EDGE { Some(false) } else if x >= vw - EDGE { Some(true) } else { None };
+    if let Some(right) = side {
+        return Some(match (right, y <= CORNER, y >= vh - CORNER) {
+            (false, true, _) => Layout::TopLeft,
+            (true, true, _) => Layout::TopRight,
+            (false, _, true) => Layout::BottomLeft,
+            (true, _, true) => Layout::BottomRight,
+            (false, ..) => Layout::Left,
+            (true, ..) => Layout::Right,
+        });
+    }
+    if y > 6.0 {
+        return None;
+    }
+    Some(if x <= CORNER {
+        Layout::TopLeft
+    } else if x >= vw - CORNER {
+        Layout::TopRight
+    } else {
+        Layout::Max
+    })
+}
+
+pub fn free_snap(others: impl Iterator<Item = Layout>) -> Layout {
+    let snapped: Vec<Layout> = others.filter(|l| *l == Layout::Max || !l.quarters().is_empty()).collect();
+    if snapped.is_empty() || snapped.contains(&Layout::Max) {
+        return Layout::Default;
+    }
+    let taken: Vec<Layout> = snapped.iter().flat_map(|l| l.quarters().iter().copied()).collect();
+    use Layout::*;
+    [Left, Right, TopLeft, TopRight, BottomLeft, BottomRight]
+        .into_iter()
+        .find(|l| l.quarters().iter().all(|q| !taken.contains(q)))
+        .unwrap_or(Default)
+}

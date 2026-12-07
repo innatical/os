@@ -1,0 +1,223 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+use futures_util::future::join_all;
+use openraft::async_runtime::WatchReceiver;
+use serde::{Deserialize, Serialize};
+use tokio::time::{interval, timeout};
+
+use axum::http::StatusCode;
+
+use super::{
+    Cluster, identity,
+    leave::{REMOVED_AFTER, Refusal},
+    net::{CallError, Link},
+};
+use crate::error::Result;
+
+const EVERY: Duration = Duration::from_secs(1);
+const PATIENCE: Duration = Duration::from_millis(1500);
+const ALIVE: Duration = Duration::from_secs(4);
+const DOWN: Duration = Duration::from_secs(2);
+pub(super) const STANDBY_AFTER: Duration = Duration::from_secs(5);
+const RECHECK: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Hello {
+    pub node: u64,
+    pub leader: Option<u64>,
+    pub holding: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Peer {
+    hello: Option<(Hello, Instant)>,
+    failing: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct Heard(pub(super) std::sync::Mutex<HashMap<u64, Peer>>);
+
+#[derive(Default)]
+pub(super) struct Standby {
+    pub leaderless: Option<Instant>,
+    pub checked: Option<(Instant, bool)>,
+}
+
+impl Cluster {
+    pub(super) async fn hello(&self) -> Result<Hello> {
+        let running = self.current().await?;
+        let leader = running.raft.metrics().borrow_watched().current_leader;
+        Ok(Hello {
+            node: running.identity.node,
+            leader,
+            holding: *self.gate.borrow(),
+        })
+    }
+
+    pub(super) fn heard(&self) -> Vec<Hello> {
+        let heard = self.heard.0.lock().unwrap();
+        heard
+            .values()
+            .filter_map(|peer| peer.hello.as_ref())
+            .filter(|(_, at)| at.elapsed() < ALIVE)
+            .map(|(hello, _)| hello.clone())
+            .collect()
+    }
+
+    pub(super) fn alive(&self, node: u64) -> bool {
+        let heard = self.heard.0.lock().unwrap();
+        heard
+            .get(&node)
+            .and_then(|peer| peer.hello.as_ref())
+            .is_some_and(|(_, at)| at.elapsed() < ALIVE)
+    }
+
+    pub fn unreachable(&self, node: u64) -> bool {
+        self.down(node)
+    }
+
+    pub(super) fn down(&self, node: u64) -> bool {
+        let heard = self.heard.0.lock().unwrap();
+        heard
+            .get(&node)
+            .and_then(|peer| peer.failing)
+            .is_some_and(|since| since.elapsed() >= DOWN)
+    }
+
+    pub fn watch_cloud(&self, remote: Arc<crate::remote::Remote>) {
+        let _ = self.remote.set(remote);
+    }
+
+    pub(super) async fn standby_may_hold(&self, me: u64, holding: bool) -> bool {
+        let heard = self.heard();
+        if heard.iter().any(|peer| peer.leader == Some(peer.node)) {
+            return false;
+        }
+        if heard.iter().any(|peer| peer.node < me) {
+            return false;
+        }
+        if let Some((at, free)) = self.standby.lock().unwrap().checked
+            && at.elapsed() < RECHECK
+        {
+            return free;
+        }
+        let free = self.nobody_else_holds(me, holding).await;
+        self.standby.lock().unwrap().checked = Some((Instant::now(), free));
+        free
+    }
+
+    async fn nobody_else_holds(&self, me: u64, holding: bool) -> bool {
+        let Some(remote) = self.remote.get() else {
+            return true;
+        };
+        match remote.holder().await {
+            Some(node) if node != me => {
+                if holding {
+                    tracing::info!(
+                        node,
+                        "another server holds the Cloud address, so stepping back"
+                    );
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
+pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
+    let mut links: HashMap<u64, (String, Link)> = HashMap::new();
+    let mut tick = interval(EVERY);
+    let mut refused_since: Option<Instant> = None;
+    let mut ticks: u64 = 0;
+    loop {
+        tick.tick().await;
+        ticks += 1;
+        let Some(cluster) = cluster.upgrade() else {
+            return;
+        };
+        let Some(running) = cluster.running.read().await.clone() else {
+            continue;
+        };
+        let me = running.identity.node;
+        let members: Vec<(u64, String)> = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .nodes()
+            .filter(|(id, _)| **id != me)
+            .map(|(id, member)| (*id, member.address.clone()))
+            .collect();
+        drop(running);
+        links.retain(|id, (address, _)| members.iter().any(|m| m.0 == *id && m.1 == *address));
+        for (id, address) in &members {
+            if !links.contains_key(id) {
+                let tls = match cluster.running.read().await.as_ref() {
+                    Some(running) => running.tls.clone(),
+                    None => break,
+                };
+                let link = Link::new(address, &identity::node_name(*id), tls);
+                links.insert(*id, (address.clone(), link));
+            }
+        }
+        let asked = join_all(links.iter_mut().map(|(id, (_, link))| async move {
+            let reply = timeout(PATIENCE, link.call::<_, Hello>("/hello", &(), PATIENCE)).await;
+            (*id, reply.ok())
+        }))
+        .await;
+        let epoch = cluster.epoch().await.unwrap_or_default();
+        let (mut accepted, mut refused, mut overtaken) = (0, 0, false);
+        {
+            let mut heard = cluster.heard.0.lock().unwrap();
+            heard.retain(|id, _| members.iter().any(|(member, _)| member == id));
+            for (id, reply) in asked {
+                let peer = heard.entry(id).or_default();
+                match reply {
+                    Some(Ok(hello)) if hello.node == id => {
+                        accepted += 1;
+                        peer.hello = Some((hello, Instant::now()));
+                        peer.failing = None;
+                    }
+                    Some(Err(CallError::Status(StatusCode::FORBIDDEN, body))) => {
+                        if let Ok(refusal) = serde_json::from_slice::<Refusal>(&body)
+                            && refusal.error == "not_a_member"
+                        {
+                            refused += 1;
+                            overtaken |= refusal.epoch != epoch;
+                        }
+                        peer.failing.get_or_insert_with(Instant::now);
+                    }
+                    _ => {
+                        peer.failing.get_or_insert_with(Instant::now);
+                    }
+                }
+            }
+        }
+        if (refused > 0 && accepted == 0) || overtaken {
+            let since = *refused_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= REMOVED_AFTER {
+                tracing::warn!(
+                    "the cluster no longer counts this server as a member, so it's leaving"
+                );
+                if let Err(error) = cluster.depart(false).await {
+                    tracing::warn!(%error, "leaving the cluster");
+                }
+                refused_since = None;
+                links.clear();
+            }
+            continue;
+        }
+        refused_since = None;
+        if ticks.is_multiple_of(10)
+            && let Err(error) = cluster.keep_address().await
+        {
+            tracing::debug!(%error, "checking this server's address");
+        }
+    }
+}

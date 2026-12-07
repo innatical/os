@@ -134,7 +134,7 @@ pub async fn choose(wanted: Option<&str>, beta: bool) -> Result<Version, String>
             versions
                 .into_iter()
                 .find(|version| *version == wanted)
-                .ok_or_else(|| format!("there's no release {wanted}. See: innos versions --beta"))
+                .ok_or_else(|| format!("there's no release {wanted}. See: inn os versions --beta"))
         }
         None => versions
             .into_iter()

@@ -83,13 +83,19 @@ impl Apps {
         Ok(Others { found })
     }
 
-    pub async fn import(&self, job: Running, project: &str, name: &str) -> Result<()> {
-        let result = self.import_now(&job, project, name).await;
+    pub async fn import(&self, job: Running, project: &str, name: &str, embed: bool) -> Result<()> {
+        let result = self.import_now(&job, project, name, embed).await;
         job.finish(&result);
         result
     }
 
-    async fn import_now(&self, job: &Running, project: &str, name: &str) -> Result<()> {
+    async fn import_now(
+        &self,
+        job: &Running,
+        project: &str,
+        name: &str,
+        embed: bool,
+    ) -> Result<()> {
         let dir = self.app_dir(name)?;
         let _guard = self.lock(name).await;
         job.step("preparing");
@@ -111,6 +117,7 @@ impl Apps {
         self.store
             .set_app_access(&AppAccess {
                 local: true,
+                embed,
                 ..saved
             })
             .await?;

@@ -1,0 +1,31 @@
+title-text: ""
+desktop-color: "#f4f8ff"
+
++ image {
+    left = 50%-42
+    top = 50%-230
+    file = "logo.png"
+}
+
++ boot_menu {
+    left = 50%-280
+    top = 50%-50
+    width = 480
+    height = 320
+    item_color = "#f4f8ff"
+    selected_item_color = "#d9e6fc"
+    item_height = 32
+    item_padding = 10
+    item_spacing = 24
+    icon_width = 440
+    icon_height = 32
+    item_icon_space = 0
+    selected_item_pixmap_style = "select_*.png"
+    scrollbar = false
+}
+
++ image {
+    left = 50%-240
+    top = 100%-70
+    file = "hint.png"
+}

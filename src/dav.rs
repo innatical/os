@@ -150,8 +150,8 @@ pub async fn handle(server: Arc<Server>, client: SocketAddr, request: Request<Bo
     let Some((user, password)) = credentials(headers) else {
         return unauthorized();
     };
-    match server.auth.file_user(&user, &password).await {
-        Ok(Some(_)) => {}
+    let user = match server.auth.file_user(&user, &password).await {
+        Ok(Some(user)) => user,
         Ok(None) => {
             if server.limiter.check(key, FAILED_SIGN_INS).is_err() {
                 return status(StatusCode::TOO_MANY_REQUESTS);
@@ -159,14 +159,18 @@ pub async fn handle(server: Arc<Server>, client: SocketAddr, request: Request<Bo
             return unauthorized();
         }
         Err(error) => return failed(&error),
-    }
+    };
     let Some(path) = relative(parts.uri.path()) else {
         return status(StatusCode::NOT_FOUND);
     };
     if files::parts(&path).is_err() {
         return status(StatusCode::FORBIDDEN);
     }
-    let files = &server.files;
+    let files = match crate::api::drive(&server, &user, false).await {
+        Ok(files) => files,
+        Err(error) => return failed(&error),
+    };
+    let files = &files;
     let result = match parts.method.as_str() {
         "GET" => get(files, path, headers, false).await,
         "HEAD" => get(files, path, headers, true).await,

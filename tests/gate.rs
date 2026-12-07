@@ -17,12 +17,12 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
 use innos::{
-    api::Owner,
+    api::CloudUser,
     apps::Apps,
     docker::Docker,
     gate::{Gate, Via},
     remote::Remote,
-    store::{AppAccess, Store},
+    store::{AppAccess, Screen, Store},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -63,6 +63,8 @@ fn public(name: &str) -> AppAccess {
         port: None,
         public: true,
         local: false,
+        embed: false,
+        screen: None,
     }
 }
 
@@ -123,7 +125,7 @@ async fn world() -> World {
         .unwrap();
     store.set_access(true).await.unwrap();
     fs::write(dir.join("device.key"), "A".repeat(43)).unwrap();
-    let remote = Remote::new(&issuer, store.clone(), &dir).unwrap();
+    let remote = Remote::new(&issuer, None, store.clone(), &dir).unwrap();
     remote.ticket().await.unwrap();
     let docker = Arc::new(Docker { socket });
     let apps = Apps::new(dir.join("apps"), docker, store.clone(), "false".into());
@@ -131,8 +133,14 @@ async fn world() -> World {
         store: store.clone(),
         remote,
         apps: Arc::new(apps),
-        dashboard: Router::new().fallback(async |owner: Option<Extension<Owner>>| {
-            owner.map_or_else(|| "nobody".into(), |o| o.0.0.account_email)
+        cluster: innos::cluster::Cluster::new(&dir, "127.0.0.1:0".parse().unwrap(), None),
+        desktop_dev: None,
+        tickets: Default::default(),
+        dashboard: Router::new().fallback(async |user: Option<Extension<CloudUser>>| {
+            user.map_or_else(
+                || "nobody".into(),
+                |u| format!("{} {}", u.0.0.username, u.0.0.role),
+            )
         }),
     };
     World {
@@ -282,6 +290,117 @@ async fn private_apps_need_the_owner() {
 }
 
 #[tokio::test]
+async fn invited_people_get_in_as_themselves_until_removed() {
+    let world = world().await;
+    world
+        .store
+        .add_member("eve@example.com", "standard", "eve")
+        .await
+        .unwrap();
+    let enter = async |changes: &[(&str, Value)]| {
+        let (_, cookie) = world.login(ADDRESS).await;
+        let secret = cookie.split('=').nth(1).unwrap().split('.').next().unwrap();
+        let mut changes = changes.to_vec();
+        changes.push(("aud", json!(ADDRESS)));
+        let token = world.token(secret, &changes);
+        world.finish_at(ADDRESS, &token, &cookie).await
+    };
+    let stranger = enter(&[
+        ("sub", json!("u3")),
+        ("email", json!("mallory@example.com")),
+    ])
+    .await;
+    assert_eq!(stranger.status(), StatusCode::FORBIDDEN);
+    let unclaimed = enter(&[("sub", json!("u2"))]).await;
+    assert_eq!(unclaimed.status(), StatusCode::FORBIDDEN);
+
+    let eve = enter(&[("sub", json!("u2")), ("email", json!("Eve@Example.com"))]).await;
+    assert_eq!(eve.status(), StatusCode::SEE_OTHER);
+    let cookie = eve.headers()[header::SET_COOKIE].to_str().unwrap();
+    let visit = cookie.split(';').next().unwrap().to_owned();
+    let page = world.ask(ADDRESS, "/api/x", &[("cookie", &visit)]).await;
+    assert_eq!(body(page).await, json!("eve@example.com standard"));
+
+    let thief = enter(&[("sub", json!("u4")), ("email", json!("eve@example.com"))]).await;
+    assert_eq!(
+        thief.status(),
+        StatusCode::FORBIDDEN,
+        "claimed by the first account"
+    );
+    let again = enter(&[("sub", json!("u2"))]).await;
+    assert_eq!(
+        again.status(),
+        StatusCode::SEE_OTHER,
+        "known by account now"
+    );
+
+    let owner = world.visit_at(ADDRESS).await;
+    let page = world.ask(ADDRESS, "/api/x", &[("cookie", &owner)]).await;
+    assert_eq!(body(page).await, json!("ada@example.com admin"));
+
+    world.store.remove_member("eve@example.com").await.unwrap();
+    let gone = world.ask(ADDRESS, "/api/x", &[("cookie", &visit)]).await;
+    assert_eq!(gone.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn confirming_signs_in_again_in_a_small_window() {
+    let world = world().await;
+    let html = [("accept", "text/html")];
+    let app = world.ask(HOST, "/_innatical/confirm", &html).await;
+    assert!(
+        !app.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("reauth"),
+        "only the dashboard confirms"
+    );
+    let reply = world.ask(ADDRESS, "/_innatical/confirm", &html).await;
+    let to = reply.headers()[header::LOCATION].to_str().unwrap();
+    assert!(to.ends_with("&reauth=1"), "{to}");
+    let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let secret = cookie.split('=').nth(1).unwrap().split('.').next().unwrap();
+    let signed = now() as i64 - 10;
+    let token = world.token(
+        secret,
+        &[("aud", json!(ADDRESS)), ("auth_time", json!(signed))],
+    );
+    let done = world.finish_at(ADDRESS, &token, &cookie).await;
+    assert_eq!(done.headers()[header::LOCATION], "/_innatical/confirmed");
+    let visit = done.headers()[header::SET_COOKIE].to_str().unwrap();
+    let visit = visit.split(';').next().unwrap().split_once('=').unwrap().1;
+    let saved = world
+        .store
+        .visit(&innos::visits::sha256(visit), ADDRESS)
+        .await
+        .unwrap();
+    assert_eq!(saved, Some(("u1".into(), Some(signed))));
+    let page = world.ask(ADDRESS, "/_innatical/confirmed", &[]).await;
+    assert!(
+        page.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'")
+    );
+    assert!(
+        body(page)
+            .await
+            .as_str()
+            .unwrap()
+            .contains("/_innatical/close.js")
+    );
+    let script = world.ask(ADDRESS, "/_innatical/close.js", &[]).await;
+    assert!(
+        body(script)
+            .await
+            .as_str()
+            .unwrap()
+            .contains("innatical-confirmed")
+    );
+}
+
+#[tokio::test]
 async fn apps_see_the_visitor_but_never_our_session() {
     let world = world().await;
     let visit = world.visit().await;
@@ -382,7 +501,10 @@ async fn websockets_pass_through() {
             world.store.clone(),
             "false".into(),
         )),
+        cluster: world.gate.cluster.clone(),
         dashboard: Router::new(),
+        desktop_dev: None,
+        tickets: Default::default(),
     });
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = front.local_addr().unwrap();
@@ -424,7 +546,7 @@ async fn the_owner_is_admin_without_a_password_until_signing_out() {
     let visit = world.visit_at(ADDRESS).await;
     let cookie = ("cookie", visit.as_str());
     let reply = world.ask(ADDRESS, "/api/status", &[cookie]).await;
-    assert_eq!(body(reply).await, "ada@example.com");
+    assert_eq!(body(reply).await, "ada@example.com admin");
 
     let own = format!("https://{ADDRESS}");
     let post = (":method", "POST");
@@ -478,7 +600,7 @@ async fn video_is_for_home_only() {
     assert!(to.ends_with("&local=1") && !to.contains("app="));
     let visit = world.visit_at(home).await;
     let reply = world.ask(home, "/", &[("cookie", &visit)]).await;
-    assert_eq!(body(reply).await, "ada@example.com");
+    assert_eq!(body(reply).await, "ada@example.com admin");
 }
 
 #[tokio::test]
@@ -492,10 +614,10 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
     let reply = world.ask(ADDRESS, "/", &cookie).await;
     let policy = reply.headers()[header::CONTENT_SECURITY_POLICY].to_str();
     let policy = policy.unwrap().to_owned();
-    assert!(policy.contains("script-src https://cloud.innatical.com;"));
-    assert!(policy.contains("connect-src 'self';"));
+    assert!(policy.contains("script-src https://cloud.innatical.com 'wasm-unsafe-eval';"));
+    assert!(policy.contains("connect-src 'self' https://cloud.innatical.com;"));
     let page = body(reply).await.to_string();
-    assert!(page.contains("https://cloud.innatical.com/desktop/desktop.js"));
+    assert!(page.contains("https://cloud.innatical.com/desktop/boot.js"));
     let reply = world.ask(ADDRESS, "/index.html", &cookie).await;
     assert_eq!(reply.status(), StatusCode::NOT_FOUND);
 
@@ -504,7 +626,7 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
     let home = format!("local.{ADDRESS}");
     let visit = world.visit_at(&home).await;
     let reply = world.ask(&home, "/", &[("cookie", &visit)]).await;
-    assert_eq!(body(reply).await, "ada@example.com");
+    assert_eq!(body(reply).await, "ada@example.com admin");
 }
 
 #[tokio::test]
@@ -548,4 +670,145 @@ async fn webdav_signs_in_on_its_own_and_never_as_the_owner() {
     assert_eq!(text(reply).await, "nobody");
     let reply = world.ask(ADDRESS, "/filesros", &[]).await;
     assert_ne!(reply.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn embedded_apps_sign_in_from_the_desktop() {
+    let world = world().await;
+    let desktop = world.visit_at(ADDRESS).await;
+    let origin = format!("https://{ADDRESS}");
+    let mint = async || {
+        let headers = [
+            (":method", "POST"),
+            ("cookie", desktop.as_str()),
+            ("origin", origin.as_str()),
+        ];
+        world.ask(ADDRESS, "/_innatical/embed/web", &headers).await
+    };
+    assert_eq!(mint().await.status(), StatusCode::FORBIDDEN);
+
+    let embedded = AppAccess {
+        embed: true,
+        public: false,
+        ..public("web")
+    };
+    world.store.set_app_access(&embedded).await.unwrap();
+    let forged = [
+        (":method", "POST"),
+        ("cookie", desktop.as_str()),
+        ("origin", "https://evil.example"),
+    ];
+    let reply = world.ask(ADDRESS, "/_innatical/embed/web", &forged).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+
+    let reply = mint().await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let url = body(reply).await["url"].as_str().unwrap().to_owned();
+    let path = url
+        .strip_prefix(&format!("https://{HOST}"))
+        .unwrap()
+        .to_owned();
+    assert!(path.starts_with("/_innatical/enter?ticket="));
+    assert_eq!(
+        world
+            .ask("other.adam.innatical.cloud", &path, &[])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let reply = world.ask(HOST, &path, &[]).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    let url = body(mint().await).await["url"].as_str().unwrap().to_owned();
+    let path = url
+        .strip_prefix(&format!("https://{HOST}"))
+        .unwrap()
+        .to_owned();
+    let reply = world.ask(HOST, &path, &[]).await;
+    assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+    assert_eq!(reply.headers()[header::LOCATION], "/");
+    let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    assert_eq!(
+        world.ask(HOST, &path, &[]).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let reply = world.ask(HOST, "/", &[("cookie", &cookie)]).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        reply.headers()[header::CONTENT_SECURITY_POLICY],
+        format!("frame-ancestors https://{ADDRESS}")
+    );
+}
+
+#[tokio::test]
+async fn screen_apps_open_only_at_home_and_windows_by_ticket() {
+    let mut world = world().await;
+    let streamed = AppAccess {
+        embed: true,
+        screen: Some(Screen::Page),
+        ..public("web")
+    };
+    world.store.set_app_access(&streamed).await.unwrap();
+    let reply = world.ask(HOST, "/", &[]).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body(reply)
+            .await
+            .as_str()
+            .unwrap()
+            .contains("local.adam.innatical.cloud")
+    );
+
+    let desktop = world.visit_at(ADDRESS).await;
+    let origin = format!("https://{ADDRESS}");
+    let headers = [
+        (":method", "POST"),
+        ("cookie", desktop.as_str()),
+        ("origin", origin.as_str()),
+    ];
+    let reply = world.ask(ADDRESS, "/_innatical/embed/web", &headers).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+
+    world.store.set_local(true).await.unwrap();
+    world.via = Via::Local;
+    let home = format!("local.{ADDRESS}");
+    let app_host = format!("web.{home}");
+    let windows = AppAccess {
+        embed: false,
+        public: false,
+        screen: Some(Screen::Windows),
+        ..public("web")
+    };
+    world.store.set_app_access(&windows).await.unwrap();
+    let desktop = world.visit_at(&home).await;
+    let origin = format!("https://{home}");
+    let mint = async || {
+        let headers = [
+            (":method", "POST"),
+            ("cookie", desktop.as_str()),
+            ("origin", origin.as_str()),
+        ];
+        let reply = world.ask(&home, "/_innatical/embed/web", &headers).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let url = body(reply).await["url"].as_str().unwrap().to_owned();
+        url.strip_prefix(&format!("wss://{app_host}"))
+            .unwrap()
+            .to_owned()
+    };
+    let upgrade = [("connection", "upgrade"), ("upgrade", "websocket")];
+    let path = mint().await;
+    assert!(path.starts_with("/_innatical/socket?ticket="));
+    let plain = world.ask(&app_host, &path, &[]).await;
+    assert_eq!(plain.status(), StatusCode::FORBIDDEN);
+
+    let path = mint().await;
+    let reply = world.ask(&app_host, &path, &upgrade).await;
+    assert_ne!(reply.status(), StatusCode::FORBIDDEN);
+    let again = world.ask(&app_host, &path, &upgrade).await;
+    assert_eq!(again.status(), StatusCode::FORBIDDEN);
+    let made_up = "/_innatical/socket?ticket=made-up";
+    let reply = world.ask(&app_host, made_up, &upgrade).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
 }

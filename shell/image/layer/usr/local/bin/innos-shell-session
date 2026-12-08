@@ -1,10 +1,8 @@
 #!/bin/sh
-url=https://localhost:8090/
+url=innos://desktop/
 if grep -qw boot=live /proc/cmdline; then
     mode=$(cat /run/innos/mode 2>/dev/null || true)
     [ -n "$mode" ] || { grep -qw innos.live /proc/cmdline && mode=try || mode=install; }
     [ "$mode" = install ] && url="${url}?install"
-elif [ -s /run/innos-shell/setup-code ]; then
-    url="${url}welcome"
 fi
 exec /usr/local/bin/innos-shell "$url"

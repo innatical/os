@@ -9,7 +9,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub listen: SocketAddr,
+    pub listen: Option<SocketAddr>,
     pub data_dir: PathBuf,
     pub files_root: PathBuf,
     pub docker_socket: PathBuf,
@@ -25,12 +25,14 @@ pub struct Config {
     pub cluster_advertise: Option<String>,
     pub control_socket: PathBuf,
     pub desktop_user: Option<String>,
+    pub admin_socket: PathBuf,
+    pub seat_dir: PathBuf,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            listen: ([0, 0, 0, 0], 8090).into(),
+            listen: Some(([0, 0, 0, 0], 8090).into()),
             data_dir: "/var/lib/innos".into(),
             files_root: "/".into(),
             docker_socket: "/var/run/docker.sock".into(),
@@ -46,6 +48,8 @@ impl Default for Config {
             cluster_advertise: None,
             control_socket: crate::vault::socket::DEFAULT_PATH.into(),
             desktop_user: None,
+            admin_socket: crate::front::ADMIN_SOCKET.into(),
+            seat_dir: crate::seats::DIR.into(),
         }
     }
 }

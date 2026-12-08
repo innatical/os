@@ -6,7 +6,7 @@ use smithay::{
             element::{
                 AsRenderElements, Kind,
                 memory::MemoryRenderBufferRenderElement,
-                utils::{CropRenderElement, Relocate, RelocateRenderElement},
+                utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
                 render_elements,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
             },
@@ -27,8 +27,10 @@ render_elements! {
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
     Wallpaper=MemoryRenderBufferRenderElement<GlesRenderer>,
     Pixel=PixelShaderElement,
-    Cropped=CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    Moved=frame::Moved,
+    Cropped=CropRenderElement<frame::Moved>,
     Rounded=frame::Rounded,
+    Ghost=frame::Ghost,
 }
 
 pub type OutputElement = RelocateRenderElement<Element>;
@@ -37,6 +39,14 @@ pub type OutputElement = RelocateRenderElement<Element>;
 const APPEAR: Duration = Duration::from_millis(300);
 /// How long a window takes to grow out of the icon it was opened from.
 const GROW: Duration = Duration::from_millis(420);
+/// How long a minimizing window takes to shrink into its dock button.
+pub const COLLAPSE: Duration = Duration::from_millis(320);
+/// How long a window takes to fade away once it's gone.
+pub const CLOSE: Duration = Duration::from_millis(180);
+/// How long what an app window draws takes to fade in once it's ready.
+const REVEAL: Duration = Duration::from_millis(150);
+/// How long an app window that never says it's ready waits after its first frame before showing.
+const READY_WAIT: Duration = Duration::from_secs(2);
 /// How big a window starts its opening animation, as a share of its full size.
 const APPEAR_FROM: f64 = 0.94;
 
@@ -54,11 +64,46 @@ pub fn scale_for(size: Size<i32, Physical>, width_mm: Option<u32>) -> OutputScal
 }
 
 impl State {
+    /// Windows whose apps quit on their own, fading away like a window closed from its frame.
+    fn departed_elements(&mut self, scale: Scale<f64>, screen: (Point<i32, Logical>, i32)) -> Vec<Element> {
+        self.departed.retain(|d| d.at.elapsed() < CLOSE);
+        let mut elements = Vec::new();
+        let Some(shaders) = self.shaders.clone() else { return elements };
+        for departed in &mut self.departed {
+            let p = (departed.at.elapsed().as_secs_f64() / CLOSE.as_secs_f64()).min(1.0);
+            let eased = 1.0 - (1.0 - p).powi(2);
+            let (grow, fade) = (1.0 - 0.05 * eased, (1.0 - eased) as f32);
+            let rect = departed.rect.to_f64();
+            let center = rect.loc + Point::from((rect.size.w / 2.0, rect.size.h / 2.0));
+            let physical = center.to_physical(scale);
+            let fit = |r: Rectangle<i32, Logical>| {
+                let r = r.to_f64();
+                Rectangle::new((center + (r.loc - center).upscale(grow)).to_i32_round(), r.size.upscale(grow).to_i32_round())
+            };
+            let (origin, height) = screen;
+            let clip = departed.clip.map(|content| {
+                let c = fit(content).to_physical_precise_round(scale);
+                (Rectangle::new(c.loc - origin.to_physical_precise_round(scale), c.size), frame::RADIUS * (scale.x * grow) as f32, height)
+            });
+            elements.extend(departed.header.iter().map(|inner| Element::Ghost(shaders.ghost(inner.clone(), physical, grow, fade, None))));
+            elements.extend(departed.frame.iter().map(|inner| Element::Ghost(shaders.ghost(inner.clone(), physical, grow, fade, clip))));
+            if let (true, Some(chrome)) = (departed.panel, &self.chrome) {
+                let fitted = fit(departed.rect);
+                let pieces = frame::faded(&shaders, chrome, fitted, false, fade);
+                elements.push(Element::Pixel(pieces.panel));
+                elements.extend(pieces.shadow.map(Element::Pixel));
+            }
+        }
+        elements
+    }
+
     pub fn render_elements(&mut self, renderer: &mut GlesRenderer, output: &Output) -> Vec<OutputElement> {
         let scale = Scale::from(output.current_scale().fractional_scale());
         let origin = output.current_location();
         let primary = self.outputs.first() == Some(output);
-        let shown: Vec<usize> = (0..self.natives.len()).rev().filter(|&i| self.natives[i].shown()).collect();
+        let collapsing = |n: &crate::state::Native| n.collapsing.is_some_and(|at| at.elapsed() < COLLAPSE);
+        let shown: Vec<usize> =
+            (0..self.natives.len()).rev().filter(|&i| self.natives[i].shown() || collapsing(&self.natives[i])).collect();
         let mut elements: Vec<Element> = self.cursor_elements(renderer, scale);
         for &index in &shown {
             elements.extend(self.popup_elements(renderer, index, scale));
@@ -72,6 +117,7 @@ impl State {
             elements.push(Element::Pixel(frame::preview(shaders, chrome, preview)));
         }
         let height = output.current_mode().map_or(0, |mode| mode.size.h);
+        elements.extend(self.departed_elements(scale, (origin, height)));
         for &index in &shown {
             elements.extend(self.native_elements(renderer, index, scale, (origin, height)));
         }
@@ -155,16 +201,48 @@ impl State {
             1.0,
             Kind::Unspecified,
         );
-        // Nothing of a window, not even its shadow, shows until it has drawn its first frame.
-        if content.is_empty() {
+        // App windows get their background and outline from here, so their frame can show and
+        // grow as soon as they're placed, with what they draw fading in once they're ready.
+        // Anything else waits for its first frame, so its shadow never shows around nothing.
+        let has_content = !content.is_empty();
+        let framed_view = {
+            let native = &self.natives[index];
+            native.view && !native.max && native.rect.is_some() && self.chrome.is_some() && self.shaders.is_some()
+        };
+        if has_content {
+            // Kept so the window can still fade away if its app quits without being asked.
+            self.natives[index].last_frame = render_elements_from_surface_tree(
+                renderer,
+                &surface,
+                loc.to_physical_precise_round(scale),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            )
+            .into_iter()
+            .map(std::rc::Rc::new)
+            .collect();
+        }
+        let native = &mut self.natives[index];
+        if has_content {
+            native.first_frame.get_or_insert_with(Instant::now);
+        }
+        let ready = has_content
+            && (!native.view || native.ready || native.first_frame.is_some_and(|at| at.elapsed() >= READY_WAIT));
+        if ready {
+            native.shown_at.get_or_insert_with(Instant::now);
+        }
+        if !ready && !framed_view {
             return elements;
         }
-        let appeared = *self.natives[index].appeared.get_or_insert_with(Instant::now);
+        let appeared = *native.appeared.get_or_insert_with(Instant::now);
+        let shown_at = native.shown_at;
         let native = &self.natives[index];
         let duration = if native.from.is_some() { GROW } else { APPEAR };
         let progress = (appeared.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
         let eased = 1.0 - (1.0 - progress).powi(3);
-        let animating = progress < 1.0;
+        let reveal = shown_at.map_or(0.0, |at| (at.elapsed().as_secs_f64() / REVEAL.as_secs_f64()).min(1.0));
+        let mut animating = progress < 1.0 || reveal < 1.0;
         let place = native.rect.unwrap_or(Rectangle::new(loc, native.window.geometry().size)).to_f64();
         let center = place.loc + Point::from((place.size.w / 2.0, place.size.h / 2.0));
         // While opening, everything about the window is drawn scaled about its centre, which glides
@@ -178,37 +256,87 @@ impl State {
             }
             None => (APPEAR_FROM + (1.0 - APPEAR_FROM) * eased, center, eased as f32),
         };
+        // Closing fades the window away as it shrinks a little; minimizing shrinks it into its dock button.
+        let (grow, now_center, alpha) = if let (true, Some(at)) = (native.minimized, native.collapsing) {
+            let p = (at.elapsed().as_secs_f64() / COLLAPSE.as_secs_f64()).min(1.0);
+            if p >= 1.0 {
+                return elements;
+            }
+            animating = true;
+            let eased = if p < 0.5 { 4.0 * p * p * p } else { 1.0 - (-2.0 * p + 2.0).powi(3) / 2.0 };
+            // Without its own button, it shrinks into the middle of the dock.
+            let dock = self.layers.iter().find(|l| l.name == "dock").and_then(|l| l.input.first().copied());
+            let spot = self.dock_spots.get(&native.id).copied().or_else(|| {
+                dock.map(|d| Rectangle::new(d.loc + Point::from((d.size.w / 2 - 20, d.size.h / 2 - 20)), Size::from((40, 40))))
+            });
+            let spot = spot.map(|r| r.to_f64()).unwrap_or_else(|| {
+                let screen = self.output_size().unwrap_or_default().to_f64();
+                Rectangle::new(Point::from((screen.w / 2.0 - 24.0, screen.h - 64.0)), Size::from((48.0, 48.0)))
+            });
+            let target = (spot.size.w / place.size.w.max(1.0)).min(spot.size.h / place.size.h.max(1.0));
+            let spot_center = spot.loc + Point::from((spot.size.w / 2.0, spot.size.h / 2.0));
+            (1.0 + (target - 1.0) * eased, center + (spot_center - center).upscale(eased), alpha * (1.0 - p.powi(3)) as f32)
+        } else {
+            (grow, now_center, alpha)
+        };
         let fit_point = |p: Point<i32, Logical>| now_center + (p.to_f64() - center).upscale(grow);
         let fit = |r: Rectangle<i32, Logical>| {
             Rectangle::new(fit_point(r.loc).to_i32_round(), r.size.to_f64().upscale(grow).to_i32_round())
         };
-        let drawn = Scale::from((scale.x * grow, scale.y * grow));
-        if animating {
+        let pivot: Point<i32, Physical> = center.to_physical_precise_round(scale);
+        let shift: Point<i32, Physical> = (now_center - center).to_physical_precise_round(scale);
+        let moved = move |element: WaylandSurfaceRenderElement<GlesRenderer>| -> frame::Moved {
+            RelocateRenderElement::from_element(RescaleRenderElement::from_element(element, pivot, grow), shift, Relocate::Relative)
+        };
+        let content_alpha = if framed_view { alpha * reveal as f32 } else { alpha };
+        if !ready {
+            content.clear();
+        } else if animating {
             content = render_elements_from_surface_tree(
                 renderer,
                 &surface,
-                fit_point(loc).to_physical_precise_round(scale),
-                drawn,
-                alpha,
+                loc.to_physical_precise_round(scale),
+                scale,
+                content_alpha,
                 Kind::Unspecified,
             );
         }
+        let content: Vec<frame::Moved> = content.into_iter().map(moved).collect();
+        if framed_view {
+            let (Some(chrome), Some(shaders), Some(rect)) = (&self.chrome, &self.shaders, native.rect) else { return elements };
+            elements.extend(content.into_iter().map(Element::Moved));
+            let pieces = if animating {
+                frame::faded(shaders, chrome, fit(rect), false, alpha)
+            } else {
+                self.natives[index].painted.entry(scale.x.to_bits()).or_default().elements(shaders, chrome, rect, false, scale.x)
+            };
+            elements.push(Element::Pixel(pieces.panel));
+            elements.extend(pieces.shadow.map(Element::Pixel));
+            return elements;
+        }
         if let (true, false, Some(shaders), Some(rect)) = (native.view, native.max, &self.shaders, native.rect) {
-            elements.extend(content.into_iter().map(Element::Surface));
+            elements.extend(content.into_iter().map(Element::Moved));
             elements.push(Element::Pixel(frame::faded_shadow(shaders, fit(rect), alpha)));
             return elements;
         }
         let (Some(chrome), Some(shaders), true, Some(frame)) = (&self.chrome, &self.shaders, native.framed, native.rect) else {
-            elements.extend(content.into_iter().map(Element::Surface));
+            elements.extend(content.into_iter().map(Element::Moved));
             return elements;
         };
-        if let Some(header) = self.headers.iter().find(|h| h.owner == native.id) {
-            let at = fit_point(frame.loc - header.window.geometry().loc).to_physical_precise_round(scale);
+        if let Some(at_header) = self.headers.iter().position(|h| h.owner == native.id) {
+            let header = &self.headers[at_header].window;
+            let resting = (frame.loc - header.geometry().loc).to_physical_precise_round(scale);
             elements.extend(
-                AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(&header.window, renderer, at, drawn, alpha)
+                AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(header, renderer, resting, scale, alpha)
                     .into_iter()
-                    .map(Element::Surface),
+                    .map(|e| Element::Moved(moved(e))),
             );
+            // Kept so the title bar can fade away with its window.
+            let kept = AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(header, renderer, resting, scale, 1.0)
+                .into_iter()
+                .map(std::rc::Rc::new)
+                .collect();
+            self.headers[at_header].last_frame = kept;
         }
         let max = native.max;
         let clip = frame::content(fit(frame)).to_physical_precise_round(scale);

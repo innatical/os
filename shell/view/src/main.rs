@@ -12,6 +12,7 @@ use std::{
 use serde_json::Value;
 
 mod gpu;
+mod scheme;
 
 type Ptr = *mut c_void;
 
@@ -41,7 +42,6 @@ unsafe extern "C" {
     fn g_signal_connect_data(instance: Ptr, signal: *const c_char, handler: Ptr, data: Ptr, destroy: Ptr, flags: c_uint) -> u64;
     fn g_unix_fd_add(fd: c_int, condition: c_uint, function: Ptr, data: Ptr) -> c_uint;
     fn g_free(memory: Ptr);
-    fn g_object_ref(object: Ptr) -> Ptr;
     fn g_object_unref(object: Ptr);
 
     fn webkit_web_view_new(backend: Ptr) -> Ptr;
@@ -100,13 +100,12 @@ unsafe extern "C" {
     fn g_object_new(object_type: usize, first_property: *const c_char, ...) -> Ptr;
 
     fn jsc_value_to_json(value: Ptr, indent: c_uint) -> *mut c_char;
-    fn jsc_value_get_context(value: Ptr) -> Ptr;
-    fn jsc_value_new_from_json(context: Ptr, json: *const c_char) -> Ptr;
+    fn jsc_context_new() -> Ptr;
+    fn jsc_value_new_string(context: Ptr, string: *const c_char) -> Ptr;
 }
 
 struct Pending {
     reply: Ptr,
-    context: Ptr,
 }
 
 struct App {
@@ -125,6 +124,16 @@ struct Handler {
 }
 
 fn main() {
+    // The session's apps run as the same user, so they mustn't be able to ptrace us or read our memory and fds.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let channel = match innos_shell_protocol::channel::Channel::from_env() {
+        Some(Ok(channel)) => Some(channel),
+        Some(Err(e)) => {
+            eprintln!("innos-shell-view: couldn't use the channel to innos: {e}");
+            None
+        }
+        None => None,
+    };
     if gpu::usable() {
         eprintln!("innos-shell-view: drawing with the GPU");
     } else {
@@ -141,10 +150,10 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .expect("INNOS_SHELL_FD must name the bridge socket");
     let url = CString::new(url).expect("url has no NUL bytes");
-    unsafe { run(&url, fd) }
+    unsafe { run(&url, fd, channel) }
 }
 
-unsafe fn run(url: &CStr, fd: RawFd) {
+unsafe fn run(url: &CStr, fd: RawFd, channel: Option<innos_shell_protocol::channel::Channel>) {
     unsafe {
         let app = Box::into_raw(Box::new(App {
             shell: ptr::null_mut(),
@@ -155,6 +164,7 @@ unsafe fn run(url: &CStr, fd: RawFd) {
             seq: 0,
             pending: HashMap::new(),
         }));
+        scheme::register(channel);
         let shell = open(app, None, url);
         (*app).shell = shell;
         let toplevel = wpe_view_get_toplevel(webkit_web_view_get_wpe_view(shell));
@@ -274,7 +284,6 @@ unsafe extern "C" fn on_message(_manager: Ptr, value: Ptr, reply: Ptr, data: Ptr
         }
         let pending = Pending {
             reply: webkit_script_message_reply_ref(reply),
-            context: g_object_ref(jsc_value_get_context(value)),
         };
         app.pending.insert(app.seq, pending);
         1
@@ -354,14 +363,16 @@ unsafe fn deliver(app: *mut App, mut message: Value) {
                 webkit_script_message_reply_return_error_message(pending.reply, text.as_ptr());
             }
             None => {
+                // Sent as a JSON string from a fresh context: the request's context can be gone by the time a slow reply arrives.
                 let ok = message.get("ok").cloned().unwrap_or(Value::Null).to_string();
                 let ok = CString::new(ok).unwrap();
-                let value = jsc_value_new_from_json(pending.context, ok.as_ptr());
+                let context = jsc_context_new();
+                let value = jsc_value_new_string(context, ok.as_ptr());
                 webkit_script_message_reply_return_value(pending.reply, value);
                 g_object_unref(value);
+                g_object_unref(context);
             }
         }
         webkit_script_message_reply_unref(pending.reply);
-        g_object_unref(pending.context);
     }
 }

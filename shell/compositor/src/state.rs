@@ -69,8 +69,19 @@ pub struct Native {
     pub framed: bool,
     pub view: bool,
     pub painted: HashMap<u64, Painted>,
-    /// When the window first had something to show, which its opening animation starts from.
+    /// When the window committed its first frame.
+    pub first_frame: Option<std::time::Instant>,
+    /// Whether an app window has said it has drawn what it opens with. App windows' first frames
+    /// can be blank, so they aren't shown until then.
+    pub ready: bool,
+    /// When the window was first shown, which its opening animation starts from.
     pub appeared: Option<std::time::Instant>,
+    /// When what the window draws was first shown, which it fades in from.
+    pub shown_at: Option<std::time::Instant>,
+    /// When the window started shrinking into the dock as it minimized.
+    pub collapsing: Option<std::time::Instant>,
+    /// What the window last showed, kept so it can fade away if the app quits on its own.
+    pub last_frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
     /// Where the icon it was opened from is, which its opening animation grows out of.
     pub from: Option<Rect>,
 }
@@ -94,7 +105,12 @@ impl Native {
             framed: false,
             view: false,
             painted: HashMap::new(),
+            first_frame: None,
+            ready: false,
             appeared: None,
+            shown_at: None,
+            collapsing: None,
+            last_frame: Vec::new(),
             from: None,
         }
     }
@@ -139,6 +155,18 @@ impl Native {
     }
 }
 
+pub struct Departed {
+    pub frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
+    /// The title bar it had from here, if any.
+    pub header: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
+    pub rect: Rect,
+    /// Whether it had its background and outline from here.
+    pub panel: bool,
+    /// The part its app drew in, for windows framed with our title bar.
+    pub clip: Option<Rect>,
+    pub at: std::time::Instant,
+}
+
 pub struct Layer {
     pub id: u32,
     pub name: String,
@@ -154,6 +182,8 @@ pub struct Header {
     pub window: Window,
     pub input: Vec<Rect>,
     sent: Option<FrameState>,
+    /// What the header last showed, kept so it can fade away with its window.
+    pub last_frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
 }
 
 enum Pending {
@@ -197,9 +227,16 @@ pub struct State {
     bridge: Bridge,
     native_bridge: Option<Bridge>,
     pub native_client: Option<ClientId>,
+    pub native_child: Option<std::process::Child>,
+    pub native_failures: u32,
+    pub native_runs: u64,
     look: Option<innos_shell_protocol::Look>,
     wanted_layers: Vec<String>,
     dirty: bool,
+    /// Where each window's button in the dock is, by window id.
+    pub dock_spots: HashMap<u32, Rect>,
+    /// Windows whose apps quit on their own, fading away from their last frame.
+    pub departed: Vec<Departed>,
     pub import_dmabuf: Option<Box<dyn Fn(&Dmabuf) -> bool>>,
     pub session: Option<LibSeatSession>,
     pub syncobj: Option<DrmSyncobjState>,
@@ -304,9 +341,14 @@ impl State {
             bridge,
             native_bridge: None,
             native_client: None,
+            native_child: None,
+            native_failures: 0,
+            native_runs: 0,
             look: None,
             wanted_layers: Vec::new(),
             dirty: false,
+            dock_spots: HashMap::new(),
+            departed: Vec::new(),
             import_dmabuf: None,
             session: None,
             syncobj: None,
@@ -364,10 +406,33 @@ impl State {
         Ok(())
     }
 
-    fn drop_native(&mut self) {
+    pub(crate) fn drop_native(&mut self) {
         self.native_bridge = None;
-        self.native_client = None;
+        if let Some(client) = self.native_client.take() {
+            self.display
+                .backend_handle()
+                .kill_client(client, smithay::reexports::wayland_server::backend::DisconnectReason::ConnectionClosed);
+        }
         self.layers.clear();
+        self.dirty = true;
+        if let Some(mut child) = self.native_child.take() {
+            let _ = child.kill();
+            match child.wait() {
+                Ok(status) => tracing::error!(%status, "innos-shell-ui exited"),
+                Err(error) => tracing::error!(%error, "couldn't collect innos-shell-ui"),
+            }
+        }
+        self.native_failures += 1;
+        if self.native_failures > 8 {
+            tracing::error!("innos-shell-ui keeps failing; giving up on the dock and top bar");
+            return;
+        }
+        let wait = std::time::Duration::from_secs(u64::from(self.native_failures).min(10));
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(wait);
+        let _ = self.handle.insert_source(timer, |_, _, state| {
+            crate::start_native(state);
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        });
     }
 
     fn bridge_for(&mut self, native: bool) -> Option<&mut Bridge> {
@@ -405,6 +470,7 @@ impl State {
             }
             Ok(None) => {
                 tracing::error!("shell view closed the bridge");
+                crate::view_failed();
                 self.signal.stop();
             }
             Err(e) if native => {
@@ -413,6 +479,7 @@ impl State {
             }
             Err(e) => {
                 tracing::error!("bridge read failed: {e}");
+                crate::view_failed();
                 self.signal.stop();
             }
         }
@@ -450,15 +517,11 @@ impl State {
             Request::System => {
                 let gpu = std::fs::read_to_string("/run/innos/gpu").ok().map(|s| s.trim().to_owned());
                 let nvidia_setup = std::path::Path::new("/run/innos/nvidia-setup").exists();
-                let session = std::env::var("USER").ok().map(|user| format!("/run/innos-shell/sessions/{user}.token"));
-                let live_token = session
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .or_else(|| std::fs::read_to_string("/run/innos-shell/token").ok())
-                    .map(|s| s.trim().to_owned());
                 let live = std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|a| a == "boot=live"));
-                let setup_code = std::fs::read_to_string("/run/innos-shell/setup-code").ok().map(|s| s.trim().to_owned());
-                let greeter = !live && std::env::var_os("INNOS_SHELL_GREETER").is_some();
-                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "live_token": live_token, "live": live, "setup_code": setup_code, "greeter": greeter, "home": self.home, "look": self.look }));
+                let greeter_unit = std::env::var_os("INNOS_SHELL_GREETER").is_some();
+                let greeter = !live && greeter_unit;
+                let live_token = crate::innos::session_token(greeter_unit, live);
+                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look }));
             }
             Request::Apps => {
                 self.apps = apps::scan();
@@ -479,8 +542,19 @@ impl State {
                 }
                 return Ok(json!(self.layers.iter().find(|l| l.name == name).map_or(0, |l| l.id)));
             }
-            Request::Focus { id: Some(id) } => self.raise(self.target(from, Some(id))?),
-            Request::Focus { id: None } => self.focus(Target::Shell),
+            Request::DockSpots { spots } => {
+                self.dock_spots = spots.into_iter().map(|s| (s.id, s.area.rect())).collect();
+            }
+            Request::Ready => {
+                if let Some(native) = from.and_then(|id| self.natives.iter_mut().find(|n| n.id == id)) {
+                    native.ready = true;
+                }
+            }
+            Request::Focus { id: Some(id), from: icon } => {
+                let id = self.target(from, Some(id))?;
+                self.raise_from(id, icon);
+            }
+            Request::Focus { id: None, .. } => self.focus(Target::Shell),
             Request::Close { id } => self.close(self.target(from, id)?),
             Request::Minimize { id } => self.minimize(self.target(from, id)?),
             Request::Maximize { id } => self.toggle_max(self.target(from, id)?),
@@ -570,7 +644,7 @@ impl State {
 
     fn open(&mut self, key: String, url: String, route: Option<String>, saved: Option<Saved>, from: Option<Area>) -> Value {
         if let Some((id, view, current)) = self.natives.iter().find(|n| n.key == key).map(|n| (n.id, n.view, n.route.clone())) {
-            self.raise(id);
+            self.raise_from(id, from);
             if let (true, Some(route)) = (view, route) {
                 if Some(&route) != current.as_ref() {
                     self.bridge.event_for(id, &Event::Route { route });
@@ -586,10 +660,13 @@ impl State {
         }
         let id = self.next();
         self.bridge.command(json!({ "type": "open", "id": id, "url": url, "layer": false }));
+        tracing::info!(id, ?from, "opening app window");
         self.pending_views.push_back(Pending::Window { id, key, route, saved, from });
         json!(id)
     }
 
+    /// Asks a window's app to close it. It fades away from its last frame once it's gone, so an
+    /// app that asks first, like about unsaved changes, simply stays.
     fn close(&mut self, id: u32) {
         let Some(native) = self.native(id) else { return };
         if native.view {
@@ -693,7 +770,7 @@ impl State {
                     return;
                 }
                 let window = Window::new_wayland_window(toplevel);
-                self.headers.push(Header { id, owner, window, input: Vec::new(), sent: None });
+                self.headers.push(Header { id, owner, window, input: Vec::new(), sent: None, last_frame: Vec::new() });
                 self.size_header(owner);
                 self.dirty = true;
             }
@@ -803,9 +880,26 @@ impl State {
         self.place(index);
     }
 
+    /// Brings a window forward. A minimized one opens again as it first did, growing out of `from`
+    /// when that's where it was brought back from.
+    pub fn raise_from(&mut self, id: u32, from: Option<Area>) {
+        let minimized = self.native(id).is_some_and(|n| n.minimized);
+        self.raise(id);
+        if let (true, Some(index)) = (minimized, self.index(id)) {
+            self.natives[index].from = from.map(Area::rect);
+        }
+    }
+
     pub fn raise(&mut self, id: u32) {
         let Some(index) = self.index(id) else { return };
         let mut native = self.natives.remove(index);
+        native.collapsing = None;
+        if native.minimized && native.appeared.is_some() {
+            let now = std::time::Instant::now();
+            native.appeared = Some(now);
+            native.shown_at = native.shown_at.map(|_| now);
+            native.from = None;
+        }
         native.minimized = false;
         self.natives.push(native);
         self.focus(Target::Native(id));
@@ -815,6 +909,9 @@ impl State {
     pub fn minimize(&mut self, id: u32) {
         let Some(index) = self.index(id) else { return };
         let mut native = self.natives.remove(index);
+        if !native.minimized && native.appeared.is_some() {
+            native.collapsing = Some(std::time::Instant::now());
+        }
         native.minimized = true;
         self.natives.insert(0, native);
         self.focus_top();
@@ -912,7 +1009,27 @@ impl State {
         let Some(index) = self.natives.iter().position(|n| n.window.toplevel() == Some(toplevel)) else {
             return;
         };
-        let native = self.natives.remove(index);
+        let mut native = self.natives.remove(index);
+        // A window fades away from the last frame it showed, however its app went.
+        if native.shown() && native.appeared.is_some() && !native.last_frame.is_empty() {
+            if let Some(rect) = native.rect {
+                let header = self
+                    .headers
+                    .iter_mut()
+                    .find(|h| h.owner == native.id)
+                    .map(|h| std::mem::take(&mut h.last_frame))
+                    .unwrap_or_default();
+                let framed = native.framed && self.chrome.is_some();
+                self.departed.push(Departed {
+                    frame: std::mem::take(&mut native.last_frame),
+                    header,
+                    rect,
+                    panel: (native.view || framed) && !native.max,
+                    clip: (framed && !native.max).then(|| crate::frame::content(rect)),
+                    at: std::time::Instant::now(),
+                });
+            }
+        }
         self.close_header(native.id);
         if self.grab.as_ref().is_some_and(|g| g.id() == native.id) {
             self.grab = None;
@@ -939,6 +1056,7 @@ impl State {
                 }
                 let id = self.layers[index].id;
                 self.layers[index].name = name.clone();
+                tracing::info!(%name, "native shell mapped a layer");
                 if let Some(bridge) = self.native_bridge.as_mut() {
                     bridge.event(&Event::Layer { name, id });
                 }

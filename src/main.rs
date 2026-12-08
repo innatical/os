@@ -30,7 +30,7 @@ use innos::{
     tunnel::Tunnel,
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, UnixListener},
     signal::unix::{SignalKind, signal},
 };
 use tracing_subscriber::EnvFilter;
@@ -153,7 +153,7 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
         "connect-info" => {
             let info = serde_json::json!({
                 "mode": store.mode().await?,
-                "dial": dial(config.listen),
+                "dial": config.listen.map(dial),
                 "setup_code": auth::setup_code(&data_dir)?,
                 "fingerprint": fingerprint()?,
                 "address": store.link().await?.map(|link| link.address),
@@ -166,10 +166,12 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
             }
             store.set_mode(Mode::Local).await?;
             println!("Fingerprint: {}", fingerprint()?);
-            println!(
-                "Open https://<this server>:{} on your network.",
-                config.listen.port()
-            );
+            if let Some(listen) = config.listen {
+                println!(
+                    "Open https://<this server>:{} on your network.",
+                    listen.port()
+                );
+            }
         }
         "use-cloud" => {
             if let Some(link) = store.link().await? {
@@ -181,10 +183,12 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
                 let code = auth::new_setup_code(&data_dir)?;
                 store.set_mode(Mode::Setup).await?;
                 println!("Setup code:  {code}");
-                println!(
-                    "Open http://<this server>:{} on your network and choose innatical Cloud.",
-                    config.listen.port()
-                );
+                if let Some(listen) = config.listen {
+                    println!(
+                        "Open http://<this server>:{} on your network and choose innatical Cloud.",
+                        listen.port()
+                    );
+                }
             }
         }
         _ => match auth::setup_code(&data_dir)? {
@@ -285,6 +289,9 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
     }
 
+    if config.desktop_user.is_some() && store.mode().await? == Mode::Setup {
+        store.set_mode(Mode::Local).await?;
+    }
     let tunnel_store = store.clone();
     let dev_ca = config.dev_ca.as_ref().map(fs::read).transpose()?;
     let remote = Remote::new(&config.api_url, dev_ca.as_deref(), store.clone(), &data_dir)?;
@@ -340,7 +347,9 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         cluster.clone(),
         tunnel_store.clone(),
         front::local_tls(&data_dir)?,
-        config.listen,
+        config
+            .listen
+            .unwrap_or_else(|| ([127, 0, 0, 1], 8090).into()),
     ));
     cluster.replicate(&tunnel_store, Some(innos::accounts::Accounts::system()));
     let nudged_store = tunnel_store.clone();
@@ -361,7 +370,10 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = vaults.start().await {
         tracing::error!(%error, "secrets won't work until the vault key can be loaded");
     }
+    let (seats, opened_seats) = innos::seats::Seats::new(&config.seat_dir);
+    let seats = Arc::new(seats);
     let server = Arc::new(Server {
+        seats: seats.clone(),
         vaults,
         linux: Default::default(),
         deployer: Default::default(),
@@ -378,11 +390,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         updater: innos::update::Updater::new(&data_dir),
         data_dir: data_dir.clone(),
     });
-    if let Err(error) = innos::vault::socket::listen(
-        server.clone(),
-        &config.control_socket,
-        config.desktop_user.clone(),
-    ) {
+    if let Err(error) = innos::vault::socket::listen(server.clone(), &config.control_socket) {
         tracing::warn!(%error, "the inn os secret command and desktop keyring won't work");
     }
     let app = api::router(server.clone());
@@ -439,13 +447,51 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     fs::write(data_dir.join("innos.pid"), std::process::id().to_string())?;
-    let listener = TcpListener::bind(config.listen).await?;
-    tracing::info!(address = %config.listen, "listening");
+    if config.desktop_user.is_some() {
+        match admin_listener(&config.admin_socket) {
+            Ok(listener) => {
+                tracing::info!(socket = %config.admin_socket.display(), "listening for root on this machine");
+                tokio::spawn(front.clone().serve_admin(listener));
+            }
+            Err(error) => tracing::error!(%error, "first boot setup can't reach innos"),
+        }
+        tokio::spawn(front.clone().serve_seats(opened_seats));
+        if let Err(error) = seats.open(innos::seats::Seat::Greeter) {
+            tracing::error!(%error, "the sign-in screen can't reach innos");
+        }
+    }
+    let tcp = match config.listen {
+        Some(address) => {
+            let listener = TcpListener::bind(address).await?;
+            tracing::info!(%address, "listening");
+            Some(listener)
+        }
+        None => None,
+    };
+    let served = async {
+        match tcp {
+            Some(listener) => front.serve(listener).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        () = front.serve(listener) => {}
+        () = served => {}
         () = shutdown() => {}
     }
     Ok(())
+}
+
+fn admin_listener(path: &Path) -> io::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 async fn shutdown() {

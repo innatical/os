@@ -16,11 +16,10 @@ StandardOutput=journal
 StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
-Environment=WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
-Environment=INNOS_SHELL_VIEW=/usr/local/bin/innos-shell-view
-Environment=INNOS_SHELL_NATIVE=/usr/local/bin/innatical-shell
-Environment=INNOS_SHELL_TRUST=localhost=/run/innos-shell/innos.pem
-ExecStart=/usr/local/bin/innos-shell https://localhost:8090/
+Environment=INNOS_SHELL_VIEW=/usr/local/bin/innos-shell-ui
+Environment=INNOS_SHELL_NATIVE=/usr/local/bin/innos-shell-ui
+OpenFile=/run/innos/seat/session.sock:innos
+ExecStart=/usr/local/bin/innos-shell innos://desktop/
 ExecStopPost=+/usr/bin/systemctl --no-block start innos-shell.service
 Restart=no
 TimeoutStopSec=3

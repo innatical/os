@@ -5,8 +5,8 @@ ConditionKernelCommandLine=boot=live
 [Socket]
 ListenStream=/run/innos/installer.sock
 SocketUser=root
-SocketGroup=innos
-SocketMode=0660
+SocketGroup=root
+SocketMode=0600
 
 [Install]
 WantedBy=sockets.target

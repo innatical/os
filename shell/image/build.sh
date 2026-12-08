@@ -8,7 +8,11 @@ case "$arch" in
 esac
 hash=$(cd /shell/image/base && find . -type f | sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
 
-if [ ! -f "$base/base.iso" ] || [ "$(cat "$base/hash" 2>/dev/null)" != "$hash" ]; then
+only=${1:-}
+
+if [ "$only" = layer ]; then
+    :
+elif [ ! -f "$base/base.iso" ] || [ "$(cat "$base/hash" 2>/dev/null)" != "$hash" ]; then
     echo "building the base image"
     mkdir -p /build "$base"
     cd /build
@@ -26,7 +30,7 @@ layer=$(mktemp -d)
 cp -a /shell/image/layer/. "$layer/"
 install -D -m 0755 "$bin/innos-shell" "$layer/usr/local/bin/innos-shell"
 install -D -m 0755 "$bin/innos-shell-view" "$layer/usr/local/bin/innos-shell-view"
-install -D -m 0755 "$bin/innatical-shell" "$layer/usr/local/bin/innatical-shell"
+install -D -m 0755 "$bin/innos-shell-ui" "$layer/usr/local/bin/innos-shell-ui"
 install -D -m 0755 "$bin/innos-keyring" "$layer/usr/local/bin/innos-keyring"
 install -D -m 0755 "$bin/innos-installer" "$layer/usr/local/bin/innos-installer"
 install -D -m 0755 "$bin/xwayland-satellite" "$layer/usr/local/bin/xwayland-satellite"
@@ -60,6 +64,12 @@ if [ -f /keys/authorized_keys ]; then
 fi
 
 mksquashfs "$layer" /tmp/zz-innos.squashfs -all-root -noappend -comp zstd -quiet
+if [ "$only" = layer ]; then
+    mkdir -p "/out/layer-$arch"
+    cp /tmp/zz-innos.squashfs "/out/layer-$arch/zz-innos.squashfs"
+    echo "built /out/layer-$arch/zz-innos.squashfs, version $(cat "$layer/usr/lib/innatical/version")"
+    exit 0
+fi
 module=""
 if xorriso -osirrox on -indev "$base/base.iso" -extract /live/filesystem.module /tmp/filesystem.module >/dev/null 2>&1; then
     echo zz-innos.squashfs >> /tmp/filesystem.module

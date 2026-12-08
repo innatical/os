@@ -1,0 +1,108 @@
+use std::{
+    collections::HashMap,
+    io,
+    os::fd::{FromRawFd, OwnedFd, RawFd},
+    sync::{Mutex, OnceLock},
+};
+
+use innos_shell_protocol::channel::Channel;
+use serde_json::{Value, json};
+
+const LISTEN_FDS_START: RawFd = 3;
+const DEMO: (&str, &str) = ("demo", "innatical-demo");
+
+static CHANNEL: OnceLock<Channel> = OnceLock::new();
+static TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+pub struct Passed {
+    pub installer: Option<OwnedFd>,
+}
+
+// Takes the sockets systemd opened for us with OpenFile=, so nothing else in the session can reach innos.
+pub fn take_passed() -> Passed {
+    let ours = std::env::var("LISTEN_PID").ok().and_then(|pid| pid.parse::<u32>().ok()) == Some(std::process::id());
+    let count: RawFd = std::env::var("LISTEN_FDS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let names = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
+    for name in ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"] {
+        unsafe { std::env::remove_var(name) };
+    }
+    let mut fds: HashMap<String, OwnedFd> = HashMap::new();
+    if ours {
+        for (index, name) in names.split(':').chain(std::iter::repeat("")).take(count.max(0) as usize).enumerate() {
+            let fd = LISTEN_FDS_START + index as RawFd;
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            fds.insert(name.to_owned(), unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+    }
+    if let Some(fd) = fds.remove("innos") {
+        use std::os::fd::IntoRawFd;
+        match unsafe { Channel::from_fd(fd.into_raw_fd()) } {
+            Ok(channel) => {
+                let _ = CHANNEL.set(channel);
+                watch_for_innos_leaving();
+            }
+            Err(error) => tracing::error!(%error, "couldn't use the channel to innos"),
+        }
+    } else {
+        tracing::warn!("systemd passed no channel to innos, so the desktop can't sign in by itself");
+    }
+    Passed { installer: fds.remove("installer") }
+}
+
+fn watch_for_innos_leaving() {
+    let Some(fd) = CHANNEL.get().map(Channel::as_raw_fd) else { return };
+    std::thread::spawn(move || loop {
+        let mut poll = libc::pollfd { fd, events: libc::POLLRDHUP, revents: 0 };
+        let ready = unsafe { libc::poll(&mut poll, 1, -1) };
+        if ready == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if poll.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            tracing::error!("innos ended this session's channel, so the session ends");
+            std::process::exit(1);
+        }
+    });
+}
+
+pub fn child_channel() -> Option<OwnedFd> {
+    let channel = CHANNEL.get()?;
+    match channel.new_channel() {
+        Ok(fd) => Some(fd),
+        Err(error) => {
+            tracing::error!(%error, "innos didn't give a child process its own channel");
+            None
+        }
+    }
+}
+
+fn ask(method: &str, path: &str, body: Value) -> Option<Value> {
+    let channel = CHANNEL.get()?;
+    let body = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+    match channel.request(method, path, &body) {
+        Ok((200, reply)) => serde_json::from_slice(&reply).ok(),
+        Ok((status, reply)) => {
+            tracing::warn!(status, path, reply = %String::from_utf8_lossy(&reply), "innos refused");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, path, "couldn't ask innos");
+            None
+        }
+    }
+}
+
+fn token_from(reply: Option<Value>) -> Option<String> {
+    reply?.get("token")?.as_str().map(str::to_owned)
+}
+
+pub fn session_token(greeter_unit: bool, live: bool) -> Option<String> {
+    let mut held = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        *held = match (greeter_unit, live) {
+            (false, _) => token_from(ask("POST", "/api/desktop/token", Value::Null)),
+            (true, true) => token_from(ask("POST", "/api/login", json!({ "username": DEMO.0, "password": DEMO.1 }))),
+            (true, false) => None,
+        };
+    }
+    held.clone()
+}

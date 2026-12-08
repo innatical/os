@@ -5,4 +5,7 @@ fn main() {
             .probe(library)
             .unwrap_or_else(|e| panic!("{library}: {e}"));
     }
+    for library in ["libsoup-3.0", "gio-unix-2.0"] {
+        pkg_config::probe_library(library).unwrap_or_else(|e| panic!("{library}: {e}"));
+    }
 }

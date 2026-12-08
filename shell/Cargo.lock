@@ -718,6 +718,7 @@ dependencies = [
 name = "innos-shell-protocol"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -726,6 +727,7 @@ dependencies = [
 name = "innos-shell-view"
 version = "0.1.0"
 dependencies = [
+ "innos-shell-protocol",
  "libc",
  "pkg-config",
  "serde_json",

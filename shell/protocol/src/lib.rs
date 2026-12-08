@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+pub mod channel;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -88,7 +91,16 @@ pub enum Request {
         from: Option<Area>,
     },
     OpenLayer { name: String },
-    Focus { id: Option<u32> },
+    /// From an app window: it has drawn what it should open with, so it can be shown.
+    Ready,
+    /// Where each window's button in the dock is, which minimizing windows shrink into.
+    DockSpots { spots: Vec<DockSpot> },
+    Focus {
+        id: Option<u32>,
+        /// Where what brought it forward is, so a minimized window can grow back out of it.
+        #[serde(default)]
+        from: Option<Area>,
+    },
     Close { id: Option<u32> },
     Minimize { id: Option<u32> },
     Maximize { id: Option<u32> },
@@ -109,6 +121,12 @@ pub enum Request {
     },
     Frame,
     Installer { request: Value },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct DockSpot {
+    pub id: u32,
+    pub area: Area,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]

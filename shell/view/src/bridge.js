@@ -7,7 +7,7 @@ document.addEventListener("innos-shell-request", async (e) => {
   const { id, body } = JSON.parse(e.detail);
   let reply;
   try {
-    reply = { id, ok: await window.webkit.messageHandlers.innos.postMessage(body) };
+    reply = { id, ok: JSON.parse(await window.webkit.messageHandlers.innos.postMessage(body)) };
   } catch (err) {
     reply = { id, error: String(err?.message ?? err) };
   }

@@ -27,12 +27,13 @@ enum Request {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("apply") {
-        let Some(iso) = args.get(2) else {
-            eprintln!("usage: innos-installer apply <image.iso>");
+    if let (Some(command @ ("apply" | "apply-layer")), file) = (args.get(1).map(String::as_str), args.get(2)) {
+        let Some(file) = file else {
+            eprintln!("usage: innos-installer apply <image.iso> | apply-layer <layer.squashfs>");
             std::process::exit(2);
         };
-        match update::apply(iso) {
+        let applied = if command == "apply" { update::apply(file) } else { update::apply_layer(file) };
+        match applied {
             Ok(version) => println!("installed {version}; restart to switch to it"),
             Err(error) => {
                 eprintln!("{error}");
@@ -56,19 +57,22 @@ fn main() {
 }
 
 fn serve(stream: UnixStream, status: &Arc<Mutex<install::Status>>) {
+    let mut reader = BufReader::new(&stream);
     let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
-        return;
+    while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+        let reply = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => handle(request, status),
+            Err(e) => Err(e.to_string()),
+        };
+        let message = match reply {
+            Ok(ok) => json!({ "ok": ok }),
+            Err(error) => json!({ "error": error }),
+        };
+        if writeln!(&stream, "{message}").is_err() {
+            return;
+        }
+        line.clear();
     }
-    let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => handle(request, status),
-        Err(e) => Err(e.to_string()),
-    };
-    let message = match reply {
-        Ok(ok) => json!({ "ok": ok }),
-        Err(error) => json!({ "error": error }),
-    };
-    let _ = writeln!(&stream, "{message}");
 }
 
 fn handle(request: Request, status: &Arc<Mutex<install::Status>>) -> Result<Value, String> {

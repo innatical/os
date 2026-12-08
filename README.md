@@ -76,6 +76,8 @@ Optional, in `/etc/innos/config.json`:
 }
 ```
 
+Set `listen` to `null` to stop listening on the network. With `desktop_user` set, innos also answers root on `/run/innos/admin.sock` (`admin_socket`) and the desktop shell on root-only sockets in `/run/innos/seat` (`seat_dir`), which systemd connects to for it.
+
 ## Desktop
 
 On its own, without Cloud, the server downloads the innatical desktop from `desktop_url` and serves it once you've made your account. Every download must be signed by innatical's key, which is built into innatical OS, and every file must match the signed list, or the server keeps what it had. The desktop isn't open source and isn't part of this repository. Until one has been downloaded, and always at `/basic`, you get the basic page from this repository.

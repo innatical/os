@@ -37,7 +37,6 @@ impl Connected<IncomingStream<'_, UnixListener>> for Peer {
 #[derive(Clone)]
 struct Shared {
     server: Arc<Server>,
-    desktop_user: Option<String>,
 }
 
 impl std::ops::Deref for Shared {
@@ -56,7 +55,7 @@ fn router(server: Shared) -> Router {
         .with_state(server)
 }
 
-pub fn listen(server: Arc<Server>, path: &Path, desktop_user: Option<String>) -> io::Result<()> {
+pub fn listen(server: Arc<Server>, path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -66,10 +65,7 @@ pub fn listen(server: Arc<Server>, path: &Path, desktop_user: Option<String>) ->
     }
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    let shared = Shared {
-        server,
-        desktop_user,
-    };
+    let shared = Shared { server };
     let app = router(shared).into_make_service_with_connect_info::<Peer>();
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
@@ -110,9 +106,6 @@ async fn caller(server: &Shared, peer: Peer, which: Which) -> Result<User> {
                 .into_iter()
                 .find(|account| account.uid == uid)
                 .ok_or_else(no_person)?;
-            if server.desktop_user.as_deref() == Some(account.name.as_str()) {
-                return server.auth.owner().await?.ok_or_else(no_person);
-            }
             server
                 .auth
                 .person_for_linux(&account.name)

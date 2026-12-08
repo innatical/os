@@ -27,6 +27,7 @@ use innos::{
     native::Native,
     ratelimit::Limiter,
     remote::Remote,
+    seats::Seat,
     store::{AppAccess, Mode, Screen, Store},
 };
 use serde_json::{Value, json};
@@ -42,6 +43,7 @@ struct Harness {
     front: Front,
     remote: Arc<Remote>,
     dir: PathBuf,
+    _opened_seats: tokio::sync::mpsc::UnboundedReceiver<innos::seats::Opened>,
 }
 
 impl Drop for Harness {
@@ -250,6 +252,8 @@ async fn harness_with(api_url: &str) -> Harness {
     ));
     let vaults = innos::vault::Vaults::new(store.clone(), &dir, remote.clone());
     vaults.start().await.unwrap();
+    let (seats, opened_seats) = innos::seats::Seats::new(&dir.join("seat"));
+    let seats = Arc::new(seats);
     let server = Arc::new(Server {
         vaults,
         linux: Default::default(),
@@ -268,6 +272,7 @@ async fn harness_with(api_url: &str) -> Harness {
         files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
         updater: innos::update::Updater::new(&dir),
         data_dir: dir.clone(),
+        seats: seats.clone(),
     });
     let cluster = server.cluster.clone();
     let handle = server.clone();
@@ -290,6 +295,7 @@ async fn harness_with(api_url: &str) -> Harness {
         front,
         remote,
         dir,
+        _opened_seats: opened_seats,
     }
 }
 
@@ -386,6 +392,61 @@ impl Harness {
         let (status, reply) = self.call("POST", "/api/setup", "", body).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
         reply["token"].as_str().unwrap().to_owned()
+    }
+
+    async fn seat_call_with(
+        &self,
+        method: &str,
+        path: &str,
+        seat: Option<Seat>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.seat_request(method, path, "", seat, Some(body)).await
+    }
+
+    async fn seat_call(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        seat: Option<Seat>,
+    ) -> (StatusCode, Value) {
+        self.seat_request(method, path, token, seat, None).await
+    }
+
+    async fn seat_request(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        seat: Option<Seat>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if !token.is_empty() {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        let mut request = request.body(body).unwrap();
+        let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(loopback));
+        if let Some(seat) = seat {
+            request.extensions_mut().insert(seat);
+        }
+        let response = tower::ServiceExt::oneshot(self.front.dashboard.clone(), request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     fn calls(&self) -> String {
@@ -3825,7 +3886,7 @@ async fn the_local_socket_knows_who_is_asking() {
     let (status, _) = server.call("POST", "/api/secrets/mine", &ada, item).await;
     assert_eq!(status, StatusCode::CREATED);
     let socket = server.dir.join("run/control.sock");
-    innos::vault::socket::listen(server.server.clone(), &socket, None).unwrap();
+    innos::vault::socket::listen(server.server.clone(), &socket).unwrap();
     let cli = |args: &[&str]| {
         let mut all = vec!["--socket".to_owned(), socket.display().to_string()];
         all.extend(args.iter().map(|a| a.to_string()));
@@ -3918,4 +3979,166 @@ async fn marks_entry_servers_and_connects_a_tunnel() {
         .call("POST", "/api/deploy/certificates/retry", &token, json!({}))
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn only_the_sign_in_screen_lists_who_can_sign_in() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    for seat in [None, Some(Seat::User("ada".into()))] {
+        let (status, _) = server
+            .seat_call("GET", "/api/desktop/people", &token, seat)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, people) = server
+        .seat_call("GET", "/api/desktop/people", "", Some(Seat::Greeter))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(people, json!([{ "username": "ada", "name": "ada" }]));
+}
+
+#[tokio::test]
+async fn the_desktop_only_trusts_its_own_seat() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let ada = || Some(Seat::User("ada".into()));
+    let bob = || Some(Seat::User("bob".into()));
+
+    for (method, path) in [
+        ("POST", "/api/desktop/session"),
+        ("DELETE", "/api/desktop/session"),
+        ("POST", "/api/desktop/token"),
+    ] {
+        let (status, _) = server.seat_call(method, path, &token, None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {path} without a seat"
+        );
+    }
+    let (status, _) = server
+        .seat_call("POST", "/api/desktop/session", &token, ada())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "only the sign-in screen starts desktops"
+    );
+    let (status, _) = server
+        .seat_call("POST", "/api/desktop/token", "", Some(Seat::Greeter))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the sign-in screen gets no one's token"
+    );
+    let (status, _) = server
+        .seat_call("POST", "/api/desktop/token", "", ada())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a seat that isn't open gets nothing"
+    );
+
+    server.server.seats.open(Seat::User("ada".into())).unwrap();
+    let (status, reply) = server
+        .seat_call("POST", "/api/desktop/token", "", ada())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let minted = reply["token"].as_str().unwrap().to_owned();
+    assert_eq!(server.get("/api/system", &minted).await.0, StatusCode::OK);
+    let (status, _) = server
+        .seat_call("POST", "/api/desktop/token", "", bob())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        server
+            .seat_call("GET", "/api/system", &minted, ada())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .seat_call("GET", "/api/system", &minted, bob())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .seat_call("GET", "/api/system", &minted, Some(Seat::Greeter))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (_, reply) = server
+        .seat_call("POST", "/api/desktop/token", "", ada())
+        .await;
+    let other = reply["token"].as_str().unwrap().to_owned();
+    let (status, _) = server
+        .seat_call("DELETE", "/api/desktop/session", &other, bob())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a seat only ends its own desktop"
+    );
+    server
+        .seat_call("DELETE", "/api/desktop/session", &other, ada())
+        .await;
+    assert_eq!(
+        server.get("/api/system", &other).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server.get("/api/system", &minted).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = server
+        .seat_call("POST", "/api/desktop/token", "", ada())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an ended seat can't sign in again"
+    );
+    assert_eq!(server.get("/api/system", &token).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_the_sign_in_screen_makes_the_first_account_without_a_code() {
+    let server = harness().await;
+    server.go_local().await;
+    let body = json!({ "username": "Ada", "password": PASSWORD });
+    let (status, _) = server.call("POST", "/api/setup", "", body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = server
+        .seat_call_with(
+            "POST",
+            "/api/setup",
+            Some(Seat::User("ada".into())),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, reply) = server
+        .seat_call_with("POST", "/api/setup", Some(Seat::Greeter), body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        server
+            .get("/api/system", reply["token"].as_str().unwrap())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, _) = server
+        .seat_call_with("POST", "/api/setup", Some(Seat::Greeter), body)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }

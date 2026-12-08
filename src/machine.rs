@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 const ZONEINFO: &str = "/usr/share/zoneinfo";
-const REGIONS: [&str; 10] = [
+const REGIONS: [&str; 11] = [
     "Africa",
     "America",
     "Antarctica",
@@ -15,6 +15,7 @@ const REGIONS: [&str; 10] = [
     "Asia",
     "Atlantic",
     "Australia",
+    "Etc",
     "Europe",
     "Indian",
     "Pacific",
@@ -284,6 +285,7 @@ mod tests {
     #[test]
     fn time_zones_cannot_escape_zoneinfo() {
         assert!(valid_timezone("UTC"));
+        assert!(valid_timezone("Etc/UTC"));
         assert!(!valid_timezone("../../etc/passwd"));
         assert!(!valid_timezone("Europe/../../etc"));
         assert!(!valid_timezone("Mars/Base"));

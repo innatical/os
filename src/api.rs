@@ -7,7 +7,7 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, RawQuery, Request, State,
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
-    middleware::map_response,
+    middleware::{Next, from_fn_with_state, map_response},
     response::{IntoResponse, Response},
     routing::{any, delete, get, post, put},
 };
@@ -28,6 +28,7 @@ use crate::{
     people,
     ratelimit::Limiter,
     remote::{Remote, View},
+    seats::Seat,
     store::{AppAccess, DevToken, FilePassword, Mode, Schedule, Screen, User},
     system, template,
     update::{self, Updater},
@@ -53,6 +54,7 @@ pub struct Server {
     pub deployer: crate::deploy::run::Deployer,
     pub vaults: Arc<crate::vault::Vaults>,
     pub linux: crate::linux::Linux,
+    pub seats: Arc<crate::seats::Seats>,
 }
 
 type AppState = Arc<Server>;
@@ -94,6 +96,8 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/containers", get(containers))
         .route("/store", get(store))
         .route("/desktop/session", post(start_desktop).delete(end_desktop))
+        .route("/desktop/token", post(desktop_token))
+        .route("/desktop/people", get(desktop_people))
         .route("/linux", get(linux_status))
         .route("/linux/search", get(linux_search))
         .route("/linux/{id}", post(linux_install).delete(linux_remove))
@@ -254,7 +258,7 @@ pub fn router(server: Arc<Server>) -> Router {
             "/secrets/{vault}/{id}",
             get(read_secret).put(change_secret).delete(delete_secret),
         );
-    finish(api, server, true)
+    finish(api, server.clone(), true).layer(from_fn_with_state(server, seat_guard))
 }
 
 async fn dav_route(
@@ -542,6 +546,7 @@ struct SignedInResponse {
 
 #[derive(Deserialize)]
 struct Setup {
+    #[serde(default)]
     code: String,
     username: String,
     password: String,
@@ -558,6 +563,7 @@ fn check_new_password(password: &str) -> Result<()> {
 async fn setup(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
+    seat: Option<Extension<Seat>>,
     Json(body): Json<Setup>,
 ) -> Result<Json<SignedInResponse>> {
     let username = body.username.trim().to_ascii_lowercase();
@@ -568,11 +574,18 @@ async fn setup(
     if state.auth.mode().await? != Mode::Local {
         return Err(AppError::Api(StatusCode::CONFLICT, "already_set_up"));
     }
-    state.limiter.check(format!("setup:{}", address.ip()), 10)?;
-    let token = state
-        .auth
-        .setup(&body.code, &username, &body.password)
-        .await?;
+    let token = if matches!(seat, Some(Extension(Seat::Greeter))) {
+        state
+            .auth
+            .setup_at_screen(&username, &body.password)
+            .await?
+    } else {
+        state.limiter.check(format!("setup:{}", address.ip()), 10)?;
+        state
+            .auth
+            .setup(&body.code, &username, &body.password)
+            .await?
+    };
     Ok(Json(SignedInResponse { token }))
 }
 
@@ -695,10 +708,7 @@ async fn store(State(state): State<AppState>, _: SignedIn) -> Result<Response> {
     Ok((headers, apps).into_response())
 }
 
-async fn desktop_user(state: &AppState, address: SocketAddr, token: &str) -> Result<String> {
-    if !address.ip().to_canonical().is_loopback() {
-        return Err(AppError::Api(StatusCode::FORBIDDEN, "forbidden"));
-    }
+async fn desktop_user(state: &AppState, token: &str) -> Result<String> {
     let user = state
         .auth
         .user(token)
@@ -711,25 +721,149 @@ async fn desktop_user(state: &AppState, address: SocketAddr, token: &str) -> Res
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "account_not_found"))
 }
 
+fn forbidden() -> AppError {
+    AppError::Api(StatusCode::FORBIDDEN, "forbidden")
+}
+
 async fn start_desktop(
     State(state): State<AppState>,
-    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    seat: Option<Extension<Seat>>,
     Token(token): Token,
 ) -> Result<StatusCode> {
-    let linux = desktop_user(&state, address, &token).await?;
-    crate::seat::start(&linux, &token).await?;
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        return Err(forbidden());
+    }
+    let linux = desktop_user(&state, &token).await?;
+    if !crate::seat::available() {
+        return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
+    }
+    let stale = state
+        .seats
+        .open(Seat::User(linux.clone()))
+        .map_err(AppError::internal)?;
+    for token in stale {
+        state.auth.logout(&token).await?;
+    }
+    if let Err(error) = crate::seat::start(&linux).await {
+        for token in state.seats.revoke(&Seat::User(linux)) {
+            state.auth.logout(&token).await?;
+        }
+        return Err(error);
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
 async fn end_desktop(
     State(state): State<AppState>,
-    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    seat: Option<Extension<Seat>>,
     Token(token): Token,
 ) -> Result<StatusCode> {
-    let linux = desktop_user(&state, address, &token).await?;
+    let linux = desktop_user(&state, &token).await?;
+    match seat {
+        Some(Extension(Seat::Greeter)) => {}
+        Some(Extension(Seat::User(name))) if name == linux => {}
+        _ => return Err(forbidden()),
+    }
     state.auth.logout(&token).await?;
+    for token in state.seats.revoke(&Seat::User(linux.clone())) {
+        state.auth.logout(&token).await?;
+    }
     crate::seat::stop(&linux).await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Serialize)]
+struct DesktopPerson {
+    username: String,
+    name: String,
+}
+
+async fn desktop_people(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+) -> Result<Json<Vec<DesktopPerson>>> {
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        return Err(forbidden());
+    }
+    if state.auth.mode().await? != Mode::Local {
+        return Ok(Json(Vec::new()));
+    }
+    let accounts = state.auth.accounts().list();
+    let people = state
+        .auth
+        .store()
+        .locals()
+        .await?
+        .into_iter()
+        .filter_map(|local| {
+            let account = accounts.iter().find(|a| a.name == local.username)?;
+            let name = match account.full_name.trim() {
+                "" => local.username.clone(),
+                name => name.to_owned(),
+            };
+            Some(DesktopPerson {
+                username: local.username,
+                name,
+            })
+        })
+        .collect();
+    Ok(Json(people))
+}
+
+async fn desktop_token(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+) -> Result<Json<SignedInResponse>> {
+    let Some(Extension(seat)) = seat else {
+        return Err(forbidden());
+    };
+    let Seat::User(linux) = &seat else {
+        return Err(forbidden());
+    };
+    let user = state
+        .auth
+        .user_for_linux(linux)
+        .await?
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "account_not_found"))?;
+    let token = state.auth.seat_session(&user).await?;
+    if !state.seats.remember(&seat, &token) {
+        state.auth.logout(&token).await?;
+        return Err(forbidden());
+    }
+    Ok(Json(SignedInResponse { token }))
+}
+
+async fn seat_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let Some(Seat::User(linux)) = request.extensions().get::<Seat>().cloned() else {
+        return next.run(request).await;
+    };
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let key = files::query_values(request.uri().query().unwrap_or_default(), "key")
+        .and_then(|keys| keys.into_iter().next());
+    for (credential, media) in [(token, false), (key, true)] {
+        let Some(credential) = credential else {
+            continue;
+        };
+        let user = if media {
+            state.auth.media_user(&credential).await
+        } else {
+            state.auth.user(&credential).await
+        };
+        let owner = match user {
+            Ok(Some(user)) => state.auth.linux_name(&user).await.ok().flatten(),
+            Ok(None) => continue,
+            Err(error) => return error.into_response(),
+        };
+        if owner.as_deref() != Some(linux.as_str()) {
+            return forbidden().into_response();
+        }
+    }
+    next.run(request).await
 }
 
 async fn linux_status(State(state): State<AppState>, _: SignedIn) -> Json<crate::linux::Status> {

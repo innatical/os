@@ -5,6 +5,7 @@ mod drm;
 mod frame;
 mod grab;
 mod handlers;
+mod innos;
 mod input;
 mod installer;
 mod render;
@@ -35,6 +36,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // logind sessions hand out CAP_WAKE_ALARM as ambient, and bubblewrap refuses to sandbox apps that inherit it.
     unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+    // The session's apps run as the same user, so they mustn't be able to ptrace us or read our memory and fds.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let passed = innos::take_passed();
+    installer::use_passed(passed.installer);
 
     let mut args = std::env::args().skip(1);
     let url = args.next().ok_or("usage: innos-shell <url> [command...]")?;
@@ -54,20 +59,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         drm::init(&event_loop, &mut state)?;
     }
 
-    let _view = spawn_view(&url, wayland_view, bridge_view)?;
-    let _native = {
-        let program = std::env::var_os("INNOS_SHELL_NATIVE").unwrap_or_else(|| "innatical-shell".into());
-        let (bridge, bridge_native) = UnixStream::pair()?;
-        let (wayland, wayland_native) = UnixStream::pair()?;
-        let client = state.display.insert_client(wayland, Arc::new(ClientState::default()))?;
-        state.attach_native(client.id(), bridge)?;
-        let mut native = spawn_command(program, None, &wayland_native, &bridge_native);
-        native.env("WAYLAND_DISPLAY", &state.socket).env_remove("DISPLAY");
-        native
-            .spawn()
-            .inspect_err(|error| tracing::warn!(%error, "no innatical-shell, so there's no dock or top bar"))
-            .ok()
-    };
+    let _view = spawn_view(&url, wayland_view, bridge_view, &state.socket)?;
+    start_native(&mut state);
     state.x11 = start_x11(&state.socket);
     for command in args {
         Command::new(command).env("WAYLAND_DISPLAY", &state.socket).spawn()?;
@@ -94,21 +87,131 @@ fn start_x11(wayland: &std::ffi::OsStr) -> Option<String> {
     }
 }
 
-fn spawn_view(url: &str, wayland: UnixStream, bridge: UnixStream) -> io::Result<Child> {
-    let program = std::env::var_os("INNOS_SHELL_VIEW").unwrap_or_else(|| "innos-shell-view".into());
-    spawn_command(program, Some(url), &wayland, &bridge).spawn()
+// Mesa's software Vulkan, for GPUs whose Vulkan driver crashes the native shell.
+const VULKAN_ICDS: &str = "/usr/share/vulkan/icd.d";
+
+pub(crate) fn start_native(state: &mut State) {
+    let program = std::env::var_os("INNOS_SHELL_NATIVE").unwrap_or_else(|| "innos-shell-ui".into());
+    let started = (|| -> io::Result<Child> {
+        let (bridge, bridge_native) = UnixStream::pair()?;
+        let (wayland, wayland_native) = UnixStream::pair()?;
+        let client = state.display.insert_client(wayland, Arc::new(ClientState::default()))?;
+        state.attach_native(client.id(), bridge)?;
+        let channel = innos::child_channel();
+        let mut native = spawn_command(program, None, &wayland_native, &bridge_native, channel.as_ref());
+        native.env("WAYLAND_DISPLAY", &state.socket).env_remove("DISPLAY");
+        software_vulkan_if_needed(&mut native, state.native_failures >= 2);
+        native.spawn()
+    })();
+    match started {
+        Ok(child) => {
+            tracing::info!(pid = child.id(), attempt = state.native_failures + 1, "started innos-shell-ui");
+            state.native_child = Some(child);
+            state.native_runs += 1;
+            let run = state.native_runs;
+            let timer = smithay::reexports::calloop::timer::Timer::from_duration(std::time::Duration::from_secs(15));
+            let _ = state.handle.insert_source(timer, move |_, _, state| {
+                let shown = ["bar", "dock"].iter().all(|name| state.layers.iter().any(|l| l.name == *name));
+                if state.native_runs == run && state.native_child.is_some() && !shown {
+                    tracing::warn!("innos-shell-ui didn't show its dock and top bar in time; restarting it");
+                    state.drop_native();
+                }
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            });
+        }
+        Err(error) => tracing::warn!(%error, "couldn't start innos-shell-ui, so there's no dock or top bar"),
+    }
 }
 
-fn spawn_command(program: std::ffi::OsString, arg: Option<&str>, wayland: &UnixStream, bridge: &UnixStream) -> Command {
-    let fds = [wayland.as_raw_fd(), bridge.as_raw_fd()];
+// What virtio-gpu draws can come back blank, so the native shell renders in software there.
+fn virtual_gpu() -> bool {
+    std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("renderD")
+            && std::fs::read_link(entry.path().join("device/driver"))
+                .is_ok_and(|driver| driver.file_name().is_some_and(|name| name == "virtio_gpu" || name == "virtio-pci"))
+    })
+}
+
+fn crash_marker() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|dir| std::path::Path::new(&dir).join("innos-shell-desktop-crashed"))
+}
+
+// After the desktop crashes once in a login, it draws in software from then on.
+fn spawn_view(url: &str, wayland: UnixStream, bridge: UnixStream, display: &std::ffi::OsStr) -> io::Result<Child> {
+    let program = std::env::var_os("INNOS_SHELL_VIEW").unwrap_or_else(|| "innos-shell-ui".into());
+    let crashed = crash_marker().is_some_and(|marker| marker.exists());
+    let channel = innos::child_channel();
+    let mut command = spawn_command(program, Some(url), &wayland, &bridge, channel.as_ref());
+    // WAYLAND_SOCKET is what connects it to us; GPUI only picks Wayland when WAYLAND_DISPLAY is set.
+    command.env("WAYLAND_DISPLAY", display).env_remove("DISPLAY");
+    software_vulkan_if_needed(&mut command, crashed);
+    let child = command.spawn()?;
+    VIEW_PID.store(child.id(), std::sync::atomic::Ordering::Relaxed);
+    Ok(child)
+}
+
+static VIEW_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+// Only a crash counts: a view stopped along with the session isn't a reason to give up on it.
+pub(crate) fn view_failed() {
+    let pid = VIEW_PID.load(std::sync::atomic::Ordering::Relaxed);
+    let crashed = (0..20).find_map(|_| {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let found = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        let status = unsafe { info.si_status() };
+        if found == 0 && unsafe { info.si_pid() } == pid as i32 {
+            return Some(match info.si_code {
+                libc::CLD_EXITED => status != 0,
+                _ => ![libc::SIGTERM, libc::SIGKILL, libc::SIGINT, libc::SIGHUP].contains(&status),
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        None
+    });
+    if crashed == Some(true)
+        && let Some(marker) = crash_marker()
+    {
+        tracing::error!("the desktop crashed; it draws in software from now on in this login");
+        let _ = std::fs::write(marker, b"");
+    }
+}
+
+fn software_vulkan_if_needed(command: &mut Command, failing: bool) {
+    let forced = std::env::var_os("INNOS_SHELL_GPU").is_some();
+    if !failing && (forced || !virtual_gpu()) {
+        return;
+    }
+    let software = std::fs::read_dir(VULKAN_ICDS)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lvp_icd")));
+    if let Some(icd) = software {
+        tracing::warn!(icd = %icd.display(), "drawing natively on software Vulkan");
+        command.env("VK_ICD_FILENAMES", &icd).env("VK_DRIVER_FILES", &icd).env("WGPU_BACKEND", "vulkan");
+    }
+}
+
+fn spawn_command(
+    program: std::ffi::OsString,
+    arg: Option<&str>,
+    wayland: &UnixStream,
+    bridge: &UnixStream,
+    channel: Option<&std::os::fd::OwnedFd>,
+) -> Command {
+    let fds = [wayland.as_raw_fd(), bridge.as_raw_fd(), channel.map_or(-1, |c| c.as_raw_fd())];
     let mut command = Command::new(program);
     command.args(arg);
     command
         .env("WAYLAND_SOCKET", fds[0].to_string())
         .env("INNOS_SHELL_FD", fds[1].to_string());
+    if channel.is_some() {
+        command.env(innos_shell_protocol::channel::ENV, fds[2].to_string());
+    }
     unsafe {
         command.pre_exec(move || {
-            for fd in fds {
+            for fd in fds.into_iter().filter(|fd| *fd >= 0) {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }

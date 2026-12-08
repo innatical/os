@@ -276,6 +276,14 @@ impl Auth {
 
     pub async fn setup(&self, code: &str, username: &str, password: &str) -> Result<String> {
         self.check_code(code).await?;
+        self.create_owner(username, password).await
+    }
+
+    pub async fn setup_at_screen(&self, username: &str, password: &str) -> Result<String> {
+        self.create_owner(username, password).await
+    }
+
+    async fn create_owner(&self, username: &str, password: &str) -> Result<String> {
         if self.store.has_users().await? {
             return Err(AppError::Api(StatusCode::CONFLICT, "already_set_up"));
         }
@@ -307,6 +315,17 @@ impl Auth {
                 "invalid_credentials",
             )),
         }
+    }
+
+    pub async fn user_for_linux(&self, linux: &str) -> Result<Option<User>> {
+        match self.store.mode().await? {
+            Mode::Local => self.store.user_named(linux).await,
+            Mode::Setup | Mode::Cloud => Ok(None),
+        }
+    }
+
+    pub async fn seat_session(&self, user: &User) -> Result<String> {
+        self.start_session(&user.id).await
     }
 
     async fn start_session(&self, user_id: &str) -> Result<String> {

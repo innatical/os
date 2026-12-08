@@ -26,25 +26,36 @@ shot:
 stop:
     docker rm -f innos-shell
 
-# Build an arm64 live ISO that boots into the shell, for UTM. It ends up in image/out.
-iso: image iso-files
+# Build an arm64 live ISO that boots into the shell, for `just vm`. It ends up in image/out. `just iso dev` adds root ssh with your keys, for `just update`.
+iso mode="": image iso-files arm-bins
+    #!/usr/bin/env bash
+    set -euo pipefail
+    keys=""
+    if [ "{{mode}}" = dev ]; then just dev-keys; keys="-v $PWD/image/out/authorized_keys:/keys/authorized_keys:ro"
+    elif [ -n "{{mode}}" ]; then echo "use dev or nothing" >&2; exit 1; fi
+    docker build -q -t innos-shell-image image >/dev/null
+    docker run --rm --privileged -v "$PWD":/shell:ro -v "$PWD/image/out":/out $keys \
+        -v innos-shell-image-cache:/build/cache innos-shell-image
+
+arm-bins: image
     mkdir -p image/bin
     docker run --rm {{mounts}} --entrypoint sh innos-shell-dev -c \
         'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/'
     cd .. && cargo zigbuild --quiet --release --locked --target aarch64-unknown-linux-musl
     cp ../target/aarch64-unknown-linux-musl/release/innos image/bin/innos
     just -f ../../frontend/native/justfile release "$PWD/image/bin" arm64
-    docker build -q -t innos-shell-image image >/dev/null
-    docker run --rm --privileged -v "$PWD":/shell:ro -v "$PWD/image/out":/out \
-        -v innos-shell-image-cache:/build/cache innos-shell-image
+
+dev-keys:
+    mkdir -p image/out
+    { cat ~/.ssh/*.pub 2>/dev/null; ssh-add -L 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' | sort -u > image/out/authorized_keys
+    [ -s image/out/authorized_keys ] || { echo "no ssh public keys in ~/.ssh or ssh-agent" >&2; exit 1; }
 
 # Build an x86_64 live ISO for a PC in image/out. `just iso-pc dev` adds root ssh with your keys at innos.local, for `just push`.
 iso-pc mode="": iso-files pc-bins
     docker build -q --platform linux/amd64 -t innos-shell-image-amd64 image >/dev/null
     key="$HOME/.config/innatical/secure-boot.key"; keys=""; [ -f "$key" ] && keys="-v $key:/keys/secure-boot.key:ro"; \
     if [ "{{mode}}" = dev ]; then \
-        { cat ~/.ssh/*.pub 2>/dev/null; ssh-add -L 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' | sort -u > image/out/authorized_keys; \
-        [ -s image/out/authorized_keys ] || { echo "no ssh public keys in ~/.ssh or ssh-agent" >&2; exit 1; }; \
+        just dev-keys; \
         keys="$keys -v $PWD/image/out/authorized_keys:/keys/authorized_keys:ro"; \
     elif [ -n "{{mode}}" ]; then echo "use dev or nothing" >&2; exit 1; fi; \
     docker run --rm --privileged --platform linux/amd64 -v "$PWD":/shell:ro -v "$PWD/image/out":/out $keys \
@@ -69,7 +80,7 @@ push host="innos.local": iso-files pc-bins
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp -R image/layer/. "$stage/"
-    for bin in innos-shell innos-shell-view innatical-shell innos-keyring innos-installer xwayland-satellite innos; do
+    for bin in innos-shell innos-shell-view innos-shell-ui innos-keyring innos-installer xwayland-satellite innos; do
         install -m 0755 "image/bin/amd64/$bin" "$stage/usr/local/bin/$bin"
     done
     install -m 0644 image/bin/innos.service "$stage/etc/systemd/system/innos.service"
@@ -81,6 +92,30 @@ push host="innos.local": iso-files pc-bins
         'rm -rf /var/lib/innos/desktop && tar -C / -xzf - --no-same-owner --no-overwrite-dir --warning=no-unknown-keyword \
         && chmod 0700 /var/lib/innos && systemctl daemon-reload && systemctl restart innos.service innos-shell.service'
     echo "pushed to {{host}}"
+
+# Rebuild this checkout's layer and install it on an installed system from a dev ISO, then restart into it. `vm` is `just vm no`; anything else is a PC's address.
+update target="vm": iso-files
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{target}}" = vm ]; then
+        arch=arm64 platform=linux/arm64 image=innos-shell-image bins=image/bin to=(-p 2222 root@127.0.0.1)
+        just arm-bins
+    else
+        arch=amd64 platform=linux/amd64 image=innos-shell-image-amd64 bins=image/bin/amd64 to=("root@{{target}}")
+        just pc-bins
+    fi
+    just dev-keys
+    docker build -q --platform "$platform" -t "$image" image >/dev/null
+    docker run --rm --privileged --platform "$platform" -v "$PWD":/shell:ro -v "$PWD/image/out":/out \
+        -v "$PWD/image/out/authorized_keys":/keys/authorized_keys:ro "$image" layer
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    cp "image/out/layer-$arch/zz-innos.squashfs" "$bins/innos-installer" "$stage/"
+    (cd "$stage" && COPYFILE_DISABLE=1 tar -cf - zz-innos.squashfs innos-installer) | {{ssh}} "${to[@]}" \
+        'set -e; rm -rf /var/tmp/innos-update; mkdir -p /var/tmp/innos-update; tar -C /var/tmp/innos-update -xf - --no-same-owner \
+        && /var/tmp/innos-update/innos-installer apply-layer /var/tmp/innos-update/zz-innos.squashfs; rm -rf /var/tmp/innos-update'
+    {{ssh}} "${to[@]}" 'systemctl reboot' || true
+    echo "{{target}} is restarting into the update"
 
 # Follow the PC's logs from this boot.
 pc-logs host="innos.local":
@@ -104,7 +139,7 @@ iso-files:
     cd ../../frontend && bun scripts/desktop-build.js "$OLDPWD/image/desktop"
     cd ../../frontend && bun scripts/desktop-sign.js "$OLDPWD/image/desktop"
 
-# Boot the ISO in QEMU with a software TPM and a blank 40 GB disk to install onto, then open vnc://localhost:5901. `just vm no` starts without the USB, from the disk.
+# Boot the ISO in QEMU with a software TPM and a blank 40 GB disk to install onto, then open vnc://localhost:5901. `just vm no` starts without the USB, from the disk. ssh reaches it at 127.0.0.1:2222.
 vm usb="yes":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -124,6 +159,7 @@ vm usb="yes":
         -device virtio-gpu-pci -display vnc=127.0.0.1:1 \
         -device qemu-xhci -device usb-kbd -device usb-tablet \
         ${cd_args[@]+"${cd_args[@]}"} -drive id=disk,if=none,file=image/out/disk.qcow2 -device virtio-blk-pci,drive=disk,bootindex=1 \
+        -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
         -monitor unix:image/out/monitor.sock,server,nowait -serial unix:image/out/serial.sock,server,nowait
 
 # Boot the ISO in QEMU with VNC open to your network, e.g. for an iPad. Passwords are at most 8 characters.

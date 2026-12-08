@@ -3,7 +3,7 @@ use smithay::{
         element::{
             Element, Id, Kind, RenderElement, UnderlyingStorage,
             surface::WaylandSurfaceRenderElement,
-            utils::CropRenderElement,
+            utils::{CropRenderElement, RelocateRenderElement, RescaleRenderElement},
         },
         gles::{
             GlesError, GlesFrame, GlesPixelProgram, GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType,
@@ -131,6 +131,7 @@ uniform vec4 clip;
 uniform float radius;
 uniform float height;
 uniform float flip;
+uniform float fade;
 
 void main() {
     vec4 color = texture2D(tex, v_coords);
@@ -139,14 +140,42 @@ void main() {
 #endif
     float y = flip > 0.5 ? height - gl_FragCoord.y : gl_FragCoord.y;
     vec2 p = vec2(gl_FragCoord.x, y) - clip.xy;
-    float keep = 1.0;
+    float keep = (p.x < 0.0 || p.y < 0.0 || p.x > clip.z || p.y > clip.w) ? 0.0 : 1.0;
     if (p.y > clip.w - radius) {
         float cx = clamp(p.x, radius, clip.z - radius);
         if (cx != p.x) {
             keep = clamp(radius + 0.5 - length(p - vec2(cx, clip.w - radius)), 0.0, 1.0);
         }
     }
-    gl_FragColor = color * alpha * keep;
+    gl_FragColor = color * alpha * keep * fade;
+}
+"#;
+
+// Draws an app's pixels more transparent, for a window fading away after it's gone.
+const FADE: &str = r#"#version 100
+//_DEFINES_
+#if defined(EXTERNAL)
+#extension GL_OES_EGL_image_external : require
+#endif
+precision highp float;
+#if defined(EXTERNAL)
+uniform samplerExternalOES tex;
+#else
+uniform sampler2D tex;
+#endif
+uniform float alpha;
+varying vec2 v_coords;
+#if defined(DEBUG_FLAGS)
+uniform float tint;
+#endif
+uniform float fade;
+
+void main() {
+    vec4 color = texture2D(tex, v_coords);
+#if defined(NO_ALPHA)
+    color = vec4(color.rgb, 1.0);
+#endif
+    gl_FragColor = color * alpha * fade;
 }
 "#;
 
@@ -155,6 +184,7 @@ pub struct Shaders {
     panel: GlesPixelProgram,
     shadow: GlesPixelProgram,
     clip: GlesTexProgram,
+    fade: GlesTexProgram,
 }
 
 impl Shaders {
@@ -178,15 +208,19 @@ impl Shaders {
                     UniformName::new("radius", UniformType::_1f),
                     UniformName::new("height", UniformType::_1f),
                     UniformName::new("flip", UniformType::_1f),
+                    UniformName::new("fade", UniformType::_1f),
                 ],
             )
             .map_err(|e| format!("clip shader: {e:?}"))?;
-        Ok(Self { panel: compile(renderer, PANEL)?, shadow: compile(renderer, SHADOW)?, clip })
+        let fade = renderer
+            .compile_custom_texture_shader(FADE, &[UniformName::new("fade", UniformType::_1f)])
+            .map_err(|e| format!("fade shader: {e:?}"))?;
+        Ok(Self { panel: compile(renderer, PANEL)?, shadow: compile(renderer, SHADOW)?, clip, fade })
     }
 
     pub fn rounded(
         &self,
-        inner: CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+        inner: CropRenderElement<Moved>,
         clip: Rectangle<i32, Physical>,
         radius: f32,
         height: i32,
@@ -195,8 +229,118 @@ impl Shaders {
     }
 }
 
+/// A window's last frame, kept after the window is gone so it can fade away: drawn scaled by
+/// `grow` about `center`, and `fade` times as opaque.
+pub struct Ghost {
+    inner: std::rc::Rc<WaylandSurfaceRenderElement<GlesRenderer>>,
+    program: GlesTexProgram,
+    center: Point<f64, Physical>,
+    grow: f64,
+    fade: f32,
+    /// For windows framed with our title bar: where it's rounded and clipped, in screen pixels
+    /// from the top left, with the corner radius and the screen's height.
+    clip: Option<(Rectangle<i32, Physical>, f32, i32)>,
+}
+
+impl Shaders {
+    pub fn ghost(
+        &self,
+        inner: std::rc::Rc<WaylandSurfaceRenderElement<GlesRenderer>>,
+        center: Point<f64, Physical>,
+        grow: f64,
+        fade: f32,
+        clip: Option<(Rectangle<i32, Physical>, f32, i32)>,
+    ) -> Ghost {
+        let program = if clip.is_some() { self.clip.clone() } else { self.fade.clone() };
+        Ghost { inner, program, center, grow, fade, clip }
+    }
+}
+
+impl Ghost {
+    fn scaled(&self, r: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
+        let loc = self.center + (r.loc.to_f64() - self.center).upscale(self.grow);
+        Rectangle::new(loc.to_i32_round(), r.size.to_f64().upscale(self.grow).to_i32_round())
+    }
+}
+
+impl Element for Ghost {
+    fn id(&self) -> &Id {
+        self.inner.id()
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.inner.current_commit()
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        self.inner.src()
+    }
+
+    fn transform(&self) -> Transform {
+        self.inner.transform()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.scaled(self.inner.geometry(scale))
+    }
+
+    fn damage_since(&self, scale: Scale<f64>, _commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        DamageSet::from_slice(&[Rectangle::from_size(self.geometry(scale).size)])
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::default()
+    }
+
+    fn alpha(&self) -> f32 {
+        self.inner.alpha() * self.fade
+    }
+
+    fn kind(&self) -> Kind {
+        self.inner.kind()
+    }
+}
+
+impl RenderElement<GlesRenderer> for Ghost {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let uniforms = match self.clip {
+            Some((c, radius, height)) => {
+                let flip = if smithay::backend::renderer::Frame::transformation(frame) == Transform::Flipped180 { 1.0 } else { 0.0 };
+                vec![
+                    Uniform::new("clip", UniformValue::_4f(c.loc.x as f32, c.loc.y as f32, c.size.w as f32, c.size.h as f32)),
+                    Uniform::new("radius", UniformValue::_1f(radius)),
+                    Uniform::new("height", UniformValue::_1f(height as f32)),
+                    Uniform::new("flip", UniformValue::_1f(flip)),
+                    Uniform::new("fade", UniformValue::_1f(self.fade)),
+                ]
+            }
+            None => vec![Uniform::new("fade", UniformValue::_1f(self.fade))],
+        };
+        frame.override_default_tex_program(self.program.clone(), uniforms);
+        let result = RenderElement::<GlesRenderer>::draw(&*self.inner, frame, src, dst, damage, opaque_regions);
+        frame.clear_tex_program_override();
+        result
+    }
+
+    fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
+        None
+    }
+}
+
+/// A surface drawn scaled about a point and shifted, as windows are while they open, minimize
+/// and come back. A surface's own size always follows the screen's scale, so it can't be
+/// scaled any other way.
+pub type Moved = RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>;
+
 pub struct Rounded {
-    inner: CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    inner: CropRenderElement<Moved>,
     program: GlesTexProgram,
     clip: Rectangle<i32, Physical>,
     radius: f32,
@@ -263,6 +407,7 @@ impl RenderElement<GlesRenderer> for Rounded {
                 Uniform::new("radius", UniformValue::_1f(self.radius)),
                 Uniform::new("height", UniformValue::_1f(self.height as f32)),
                 Uniform::new("flip", UniformValue::_1f(flip)),
+                Uniform::new("fade", UniformValue::_1f(1.0)),
             ],
         );
         let result = RenderElement::<GlesRenderer>::draw(&self.inner, frame, src, dst, damage, opaque_regions);

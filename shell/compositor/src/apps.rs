@@ -22,14 +22,28 @@ pub struct App {
     exec: Vec<String>,
     #[serde(skip)]
     wm_class: Option<String>,
+    #[serde(skip)]
+    icon_name: Option<String>,
+    #[serde(skip)]
+    variants: Vec<String>,
 }
 
 impl App {
+    fn program(&self) -> Option<&str> {
+        self.exec.first().and_then(|p| Path::new(p).file_name()).and_then(|p| p.to_str())
+    }
+
+    fn is_variant_of(&self, main: &App) -> bool {
+        self.icon_name.is_some()
+            && self.icon_name == main.icon_name
+            && self.name.strip_prefix(main.name.as_str()).is_some_and(|rest| rest.starts_with(' '))
+    }
+
     pub fn matches(&self, app_id: &str) -> bool {
-        let program = self.exec.first().and_then(|p| Path::new(p).file_name()).and_then(|p| p.to_str());
-        [Some(self.id.as_str()), self.wm_class.as_deref(), program]
+        [Some(self.id.as_str()), self.wm_class.as_deref(), self.program()]
             .into_iter()
             .flatten()
+            .chain(self.variants.iter().map(String::as_str))
             .any(|name| name.eq_ignore_ascii_case(app_id) || name.rsplit('.').next().is_some_and(|n| n.eq_ignore_ascii_case(app_id)))
     }
 
@@ -82,7 +96,22 @@ pub fn scan() -> Vec<App> {
             found.insert(id.to_owned(), app);
         }
     }
-    let mut apps: Vec<App> = found.into_values().flatten().collect();
+    merge(found.into_values().flatten().collect())
+}
+
+fn merge(mut found: Vec<App>) -> Vec<App> {
+    found.sort_by_key(|a| a.name.len());
+    let mut apps: Vec<App> = Vec::new();
+    for app in found {
+        match apps.iter_mut().find(|main| app.is_variant_of(main)) {
+            Some(main) => {
+                let names = [Some(app.id.as_str()), app.wm_class.as_deref(), app.program()];
+                main.variants.extend(names.into_iter().flatten().map(str::to_owned));
+                main.variants.extend(app.variants);
+            }
+            None => apps.push(app),
+        }
+    }
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
@@ -121,6 +150,8 @@ fn parse(id: &str, text: &str, dirs: &[PathBuf]) -> Option<App> {
         icon: fields.get("Icon").and_then(|icon| find_icon(icon, dirs)),
         exec,
         wm_class: fields.get("StartupWMClass").map(|c| c.to_string()),
+        icon_name: fields.get("Icon").map(|icon| icon.to_string()),
+        variants: Vec::new(),
     })
 }
 
@@ -188,4 +219,29 @@ fn find_icon(name: &str, dirs: &[PathBuf]) -> Option<String> {
         _ => return None,
     };
     Some(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(fs::read(&path).ok()?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str, name: &str, icon: &str, exec: &str) -> App {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nIcon={icon}\nExec={exec}\n");
+        parse(id, &text, &[]).unwrap()
+    }
+
+    #[test]
+    fn an_apps_extra_launchers_fold_into_it() {
+        let apps = merge(vec![
+            app("foot-server", "Foot Server", "foot", "sh --server"),
+            app("footclient", "Foot Client", "foot", "true"),
+            app("foot", "Foot", "foot", "sh"),
+            app("writer", "LibreOffice Writer", "libreoffice-writer", "sh"),
+            app("office", "LibreOffice", "libreoffice-startcenter", "sh"),
+        ]);
+        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Foot", "LibreOffice", "LibreOffice Writer"]);
+        assert!(apps[0].matches("footclient"));
+        assert!(apps[0].matches("foot-server"));
+    }
 }

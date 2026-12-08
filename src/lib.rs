@@ -33,6 +33,7 @@ pub mod release;
 pub mod remote;
 pub mod sdk;
 pub mod seat;
+pub mod seats;
 pub mod stats;
 pub mod store;
 pub mod sync;

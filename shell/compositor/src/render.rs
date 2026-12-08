@@ -41,12 +41,15 @@ const APPEAR: Duration = Duration::from_millis(300);
 const GROW: Duration = Duration::from_millis(420);
 /// How long a minimizing window takes to shrink into its dock button.
 pub const COLLAPSE: Duration = Duration::from_millis(320);
+/// How long an app window that hasn't drawn at its new size is given before it's asked again.
+const NUDGE: Duration = Duration::from_millis(500);
 /// How long a window takes to fade away once it's gone.
 pub const CLOSE: Duration = Duration::from_millis(180);
 /// How long what an app window draws takes to fade in once it's ready.
 const REVEAL: Duration = Duration::from_millis(150);
 /// How long an app window that never says it's ready waits after its first frame before showing.
 const READY_WAIT: Duration = Duration::from_secs(2);
+const HEADER_WAIT: Duration = Duration::from_millis(800);
 /// How big a window starts its opening animation, as a share of its full size.
 const APPEAR_FROM: f64 = 0.94;
 
@@ -125,7 +128,7 @@ impl State {
             elements.extend(fullscreen_elements(shell, renderer, origin, scale).into_iter().map(Element::Surface));
         }
 
-        let size = output.current_mode().map(|mode| mode.size.to_logical(output.current_scale().integer_scale()));
+        let size = crate::settings::logical_size(output);
         if let (Some(wallpaper), Some(size)) = (&self.wallpaper, size) {
             let (w, h) = (wallpaper.size.w as f64, wallpaper.size.h as f64);
             let cover = (size.w as f64 / w).max(size.h as f64 / h);
@@ -223,12 +226,19 @@ impl State {
             .map(std::rc::Rc::new)
             .collect();
         }
+        let header_drawn = {
+            let native = &self.natives[index];
+            !native.framed
+                || self.headers.iter().any(|h| h.owner == native.id && h.drawn && native.rect.is_some_and(|r| h.window.geometry().size == r.size))
+        };
         let native = &mut self.natives[index];
         if has_content {
             native.first_frame.get_or_insert_with(Instant::now);
         }
+        let waited = |wait| native.first_frame.is_some_and(|at| at.elapsed() >= wait);
         let ready = has_content
-            && (!native.view || native.ready || native.first_frame.is_some_and(|at| at.elapsed() >= READY_WAIT));
+            && (!native.view || native.ready || waited(READY_WAIT))
+            && (header_drawn || native.appeared.is_some() || waited(HEADER_WAIT));
         if ready {
             native.shown_at.get_or_insert_with(Instant::now);
         }
@@ -283,11 +293,67 @@ impl State {
         let fit = |r: Rectangle<i32, Logical>| {
             Rectangle::new(fit_point(r.loc).to_i32_round(), r.size.to_f64().upscale(grow).to_i32_round())
         };
+        // Gliding to a new place, like after snapping, the window's frame follows where it is now,
+        // and what its app drew, at whatever size it last drew it, is stretched to fill it.
+        let gliding = native.glide.filter(|(_, at)| at.elapsed() < crate::state::GLIDE).and_then(|_| native.displayed());
+        // An app window that hasn't drawn at the size it was given yet, like while it's being resized,
+        // shows what it drew at its own size, cut to the window; if it's slow to, it's asked again.
+        let lagging = native.view && native.content().is_some_and(|c| c.size != native.window.geometry().size);
+        let cropping = lagging && gliding.is_none();
+        // While its edge is dragged, the window keeps to the size its app last drew, so its edge and
+        // what it drew move together, behind the pointer rather than apart.
+        let held = match (&self.grab, cropping, native.content()) {
+            (Some(crate::grab::Grab::Resize { id, edges, .. }), true, Some(rect)) if *id == native.id => {
+                use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
+                let size = native.window.geometry().size;
+                let left = matches!(edges, ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft);
+                let top = matches!(edges, ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight);
+                let x = if left { rect.loc.x + rect.size.w - size.w } else { rect.loc.x };
+                let y = if top { rect.loc.y + rect.size.h - size.h } else { rect.loc.y };
+                Some(Rectangle::new((x, y).into(), size))
+            }
+            _ => None,
+        };
+        if gliding.is_some() {
+            animating = true;
+        }
+        if lagging && native.glide.is_none_or(|(_, at)| at.elapsed() >= crate::state::GLIDE) {
+            if native.nudged.is_none_or(|at| at.elapsed() >= NUDGE) {
+                if let Some(toplevel) = native.window.toplevel() {
+                    toplevel.send_configure();
+                }
+                self.natives[index].nudged = Some(Instant::now());
+            }
+        } else if !lagging && native.nudged.is_some() {
+            self.natives[index].nudged = None;
+        }
+        let native = &self.natives[index];
+        let mapping = |anchor: Point<f64, Logical>, from: Size<i32, Logical>, to: Rectangle<i32, Logical>| {
+            let pivot: Point<i32, Physical> = anchor.to_physical_precise_round(scale);
+            let shift: Point<i32, Physical> = (to.loc.to_f64() - anchor).to_physical_precise_round(scale);
+            let stretch = Scale::from((to.size.w as f64 / from.w.max(1) as f64, to.size.h as f64 / from.h.max(1) as f64));
+            move |element: WaylandSurfaceRenderElement<GlesRenderer>| -> frame::Moved {
+                RelocateRenderElement::from_element(RescaleRenderElement::from_element(element, pivot, stretch), shift, Relocate::Relative)
+            }
+        };
         let pivot: Point<i32, Physical> = center.to_physical_precise_round(scale);
         let shift: Point<i32, Physical> = (now_center - center).to_physical_precise_round(scale);
-        let moved = move |element: WaylandSurfaceRenderElement<GlesRenderer>| -> frame::Moved {
+        let centered = move |element: WaylandSurfaceRenderElement<GlesRenderer>| -> frame::Moved {
             RelocateRenderElement::from_element(RescaleRenderElement::from_element(element, pivot, grow), shift, Relocate::Relative)
         };
+        let content_rect = native.content();
+        let surface_size = native.window.geometry().size;
+        let framed = native.framed;
+        let moved = move |element: WaylandSurfaceRenderElement<GlesRenderer>| -> frame::Moved {
+            match (gliding.or(held), content_rect) {
+                (Some(shown), Some(content)) => {
+                    let to = if framed { frame::content(shown) } else { shown };
+                    mapping(content.loc.to_f64(), surface_size, to)(element)
+                }
+                _ => centered(element),
+            }
+        };
+        let fit = move |r: Rectangle<i32, Logical>| gliding.unwrap_or_else(|| fit(r));
         let content_alpha = if framed_view { alpha * reveal as f32 } else { alpha };
         if !ready {
             content.clear();
@@ -302,6 +368,35 @@ impl State {
             );
         }
         let content: Vec<frame::Moved> = content.into_iter().map(moved).collect();
+        let cut = |content: Vec<frame::Moved>, shaders: &frame::Shaders, rect: Rectangle<i32, Logical>, round: bool| -> Vec<Element> {
+            let clip = rect.to_physical_precise_round(scale);
+            let (origin, height) = screen;
+            let local = Rectangle::new(clip.loc - origin.to_physical_precise_round(scale), clip.size);
+            let radius = frame::RADIUS * (scale.x * grow) as f32;
+            content
+                .into_iter()
+                .filter_map(|element| CropRenderElement::from_element(element, scale, clip))
+                .map(|cropped| if round { Element::Rounded(shaders.rounded(cropped, local, radius, height)) } else { Element::Cropped(cropped) })
+                .collect()
+        };
+        if let (true, Some(shaders), Some(rect)) = (cropping, &self.shaders, native.rect) {
+            let rect = held.unwrap_or(rect);
+            let max = native.max;
+            elements.extend(cut(content, shaders, fit(rect), !max));
+            if framed_view {
+                let Some(chrome) = &self.chrome else { return elements };
+                let pieces = if animating {
+                    frame::faded(shaders, chrome, fit(rect), false, alpha)
+                } else {
+                    self.natives[index].painted.entry(scale.x.to_bits()).or_default().elements(shaders, chrome, rect, false, scale.x)
+                };
+                elements.push(Element::Pixel(pieces.panel));
+                elements.extend(pieces.shadow.map(Element::Pixel));
+            } else if !max {
+                elements.push(Element::Pixel(frame::faded_shadow(shaders, fit(rect), alpha)));
+            }
+            return elements;
+        }
         if framed_view {
             let (Some(chrome), Some(shaders), Some(rect)) = (&self.chrome, &self.shaders, native.rect) else { return elements };
             elements.extend(content.into_iter().map(Element::Moved));
@@ -324,15 +419,33 @@ impl State {
             return elements;
         };
         if let Some(at_header) = self.headers.iter().position(|h| h.owner == native.id) {
-            let header = &self.headers[at_header].window;
+            let header = self.headers[at_header].window.clone();
             let resting = (frame.loc - header.geometry().loc).to_physical_precise_round(scale);
+            let header_size = header.geometry().size;
+            // A title bar that hasn't drawn at its window's width yet is stretched to it, so its controls
+            // stay on the window, and asked again if it's slow to.
+            let header_lagging = header_size != frame.size;
+            if header_lagging && self.headers[at_header].nudged.is_none_or(|at| at.elapsed() >= NUDGE) {
+                if let Some(toplevel) = header.toplevel() {
+                    toplevel.send_configure();
+                }
+                self.headers[at_header].nudged = Some(Instant::now());
+            } else if !header_lagging {
+                self.headers[at_header].nudged = None;
+            }
+            let stretch_to = gliding.or(header_lagging.then_some(frame));
             elements.extend(
-                AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(header, renderer, resting, scale, alpha)
+                AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(&header, renderer, resting, scale, alpha)
                     .into_iter()
-                    .map(|e| Element::Moved(moved(e))),
+                    .map(|e| {
+                        Element::Moved(match stretch_to {
+                            Some(shown) => mapping(frame.loc.to_f64(), header_size, shown)(e),
+                            None => centered(e),
+                        })
+                    }),
             );
             // Kept so the title bar can fade away with its window.
-            let kept = AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(header, renderer, resting, scale, 1.0)
+            let kept = AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(&header, renderer, resting, scale, 1.0)
                 .into_iter()
                 .map(std::rc::Rc::new)
                 .collect();
@@ -345,7 +458,11 @@ impl State {
         let radius = frame::RADIUS * (scale.x * grow) as f32;
         for element in content {
             let Some(cropped) = CropRenderElement::from_element(element, scale, clip) else { continue };
-            elements.push(if max { Element::Cropped(cropped) } else { Element::Rounded(shaders.rounded(cropped, local, radius, height)) });
+            elements.push(if max {
+                Element::Cropped(cropped)
+            } else {
+                Element::Rounded(shaders.rounded(cropped, local, radius, height))
+            });
         }
         let pieces = if animating {
             frame::faded(shaders, chrome, fit(frame), max, alpha)
@@ -358,12 +475,16 @@ impl State {
     }
 
     pub fn send_frames(&self, output: &Output) {
-        let Some(size) = output.current_mode().map(|mode| mode.size.to_logical(output.current_scale().integer_scale())) else {
+        let Some(size) = crate::settings::logical_size(output) else {
             return;
         };
         let area = Rectangle::new(output.current_location(), size);
         let visible = |n: &&crate::state::Native| n.shown() && n.rect.is_some_and(|r| r.overlaps(area));
-        let headers = self.headers.iter().filter(|h| self.natives.iter().filter(visible).any(|n| n.id == h.owner)).map(|h| &h.window);
+        let headers = self
+            .headers
+            .iter()
+            .filter(|h| h.owner == crate::state::SPARE || self.natives.iter().filter(visible).any(|n| n.id == h.owner))
+            .map(|h| &h.window);
         let placed = self.natives.iter().filter(visible).map(|n| &n.window).chain(headers);
         let primary = self.outputs.first() == Some(output);
         let fullscreen = self.shell.iter().chain(self.layers.iter().map(|l| &l.window)).filter(|_| primary);

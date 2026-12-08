@@ -1,4 +1,5 @@
 mod apps;
+mod appearance;
 mod bridge;
 mod cursor;
 mod drm;
@@ -8,7 +9,9 @@ mod handlers;
 mod innos;
 mod input;
 mod installer;
+mod picker;
 mod render;
+mod settings;
 mod state;
 mod winit;
 mod wm;
@@ -50,6 +53,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (wayland, wayland_view) = UnixStream::pair()?;
 
     let mut state = State::new(&event_loop, display, bridge)?;
+    settings::init(&state);
+    appearance::install();
     state.home = url.clone();
     let shell = state.display.insert_client(wayland, Arc::new(ClientState::default()))?;
     state.shell_client = Some(shell.id());
@@ -62,6 +67,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _view = spawn_view(&url, wayland_view, bridge_view, &state.socket)?;
     start_native(&mut state);
     state.x11 = start_x11(&state.socket);
+    picker::listen(&mut state);
+    appearance::start(&state.socket);
     for command in args {
         Command::new(command).env("WAYLAND_DISPLAY", &state.socket).spawn()?;
     }

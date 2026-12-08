@@ -1,0 +1,51 @@
+/* innos: window buttons in the shell's style. Delete this line to keep your own changes. */
+
+windowcontrols > button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  margin: 0 1px;
+  border: none;
+  box-shadow: none;
+  background: none;
+}
+
+windowcontrols > button > image {
+  min-width: 16px;
+  min-height: 16px;
+  padding: 4px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.08);
+  color: alpha(currentColor, 0.75);
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+windowcontrols > button:hover > image {
+  background-color: alpha(currentColor, 0.16);
+  color: currentColor;
+}
+
+windowcontrols > button:active > image {
+  background-color: alpha(currentColor, 0.22);
+}
+
+windowcontrols > button.close {
+  margin-left: 4px;
+}
+
+windowcontrols > button.close > image {
+  padding: 6px;
+  background-color: alpha(currentColor, 0.12);
+  color: currentColor;
+}
+
+windowcontrols > button.close:hover > image,
+windowcontrols > button.close:active > image {
+  background-color: #ef4444;
+  color: #ffffff;
+}
+
+windowcontrols > button:backdrop > image {
+  background-color: alpha(currentColor, 0.05);
+  color: alpha(currentColor, 0.5);
+}

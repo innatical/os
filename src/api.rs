@@ -86,6 +86,12 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/logout", post(logout))
         .route("/system", get(system_info))
         .route("/machine", get(machine_view).put(machine_change))
+        .route("/network", get(network_view))
+        .route("/network/wifi", put(network_wifi))
+        .route("/network/wifi/connect", post(network_join))
+        .route("/network/wifi/forget", post(network_forget))
+        .route("/network/wifi/scan", post(network_scan))
+        .route("/power", get(power_view).post(power_action))
         .route("/stats", get(stats))
         .route("/stats/processes", get(stats_processes))
         .route(
@@ -102,6 +108,9 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/linux/search", get(linux_search))
         .route("/linux/{id}", post(linux_install).delete(linux_remove))
         .route("/linux/{id}/dismiss", post(linux_dismiss))
+        .route("/linux/{id}/pause", post(linux_pause))
+        .route("/linux/{id}/resume", post(linux_resume))
+        .route("/linux/{id}/cancel", post(linux_cancel))
         .route("/remote", get(remote).delete(unlink))
         .route("/remote/pair", post(pair))
         .route("/remote/confirm", post(confirm_pairing))
@@ -689,6 +698,96 @@ async fn machine_change(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn network_error(why: crate::network::Failure) -> AppError {
+    use crate::network::Failure;
+    match why {
+        Failure::Other(detail) => AppError::internal(detail),
+        Failure::Unmanaged => AppError::Api(StatusCode::CONFLICT, why.code()),
+        _ => AppError::Api(StatusCode::BAD_REQUEST, why.code()),
+    }
+}
+
+async fn network_blocking(
+    work: impl FnOnce() -> std::result::Result<(), crate::network::Failure> + Send + 'static,
+) -> Result<StatusCode> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(AppError::internal)?
+        .map_err(network_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn network_view(_: SignedIn) -> Result<Json<crate::network::Network>> {
+    tokio::task::spawn_blocking(|| Json(crate::network::read()))
+        .await
+        .map_err(AppError::internal)
+}
+
+fn at_desk_or_admin(seat: &Option<Extension<Seat>>, user: &User) -> Result<()> {
+    if user.role == auth::ADMIN || matches!(seat, Some(Extension(Seat::User(_)))) {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+async fn network_wifi(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<crate::network::Toggle>,
+) -> Result<StatusCode> {
+    at_desk_or_admin(&seat, &user)?;
+    network_blocking(move || crate::network::set_wifi(body.enabled)).await
+}
+
+async fn network_join(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<crate::network::Join>,
+) -> Result<StatusCode> {
+    at_desk_or_admin(&seat, &user)?;
+    crate::network::check_join(&body).map_err(network_error)?;
+    network_blocking(move || crate::network::join(&body)).await
+}
+
+async fn network_forget(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<crate::network::Forget>,
+) -> Result<StatusCode> {
+    at_desk_or_admin(&seat, &user)?;
+    crate::network::check_ssid(&body.ssid).map_err(network_error)?;
+    network_blocking(move || crate::network::forget(&body.ssid)).await
+}
+
+async fn network_scan(_: Person) -> Result<StatusCode> {
+    network_blocking(crate::network::scan).await
+}
+
+async fn power_view(_: SignedIn) -> Result<Json<crate::power::Power>> {
+    tokio::task::spawn_blocking(|| Json(crate::power::read()))
+        .await
+        .map_err(AppError::internal)
+}
+
+async fn power_action(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<crate::power::Action>,
+) -> Result<StatusCode> {
+    at_desk_or_admin(&seat, &user)?;
+    let verb = crate::power::command(&body.action)
+        .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_action"))?;
+    if !crate::power::managed() {
+        return Err(AppError::Api(StatusCode::CONFLICT, "unmanaged"));
+    }
+    tokio::task::spawn_blocking(move || crate::power::act(verb))
+        .await
+        .map_err(AppError::internal)?
+        .map_err(AppError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn set_update_channel(
     State(state): State<AppState>,
     _: Admin,
@@ -776,6 +875,7 @@ async fn end_desktop(
 struct DesktopPerson {
     username: String,
     name: String,
+    look: Option<Value>,
 }
 
 async fn desktop_people(
@@ -789,24 +889,33 @@ async fn desktop_people(
         return Ok(Json(Vec::new()));
     }
     let accounts = state.auth.accounts().list();
-    let people = state
-        .auth
-        .store()
-        .locals()
-        .await?
-        .into_iter()
-        .filter_map(|local| {
-            let account = accounts.iter().find(|a| a.name == local.username)?;
-            let name = match account.full_name.trim() {
-                "" => local.username.clone(),
-                name => name.to_owned(),
-            };
-            Some(DesktopPerson {
-                username: local.username,
-                name,
-            })
-        })
-        .collect();
+    let mut people = Vec::new();
+    for local in state.auth.store().locals().await? {
+        let Some(account) = accounts.iter().find(|a| a.name == local.username) else {
+            continue;
+        };
+        let name = match account.full_name.trim() {
+            "" => local.username.clone(),
+            name => name.to_owned(),
+        };
+        let look = state
+            .auth
+            .look(&local.id)
+            .await?
+            .and_then(|saved| serde_json::from_str::<Value>(&saved).ok())
+            .map(|saved| {
+                let shown = ["accent", "wallpaper", "icons", "mode"]
+                    .into_iter()
+                    .filter_map(|key| Some((key.to_owned(), Value::String(saved[key].as_str()?.to_owned()))))
+                    .collect::<serde_json::Map<_, _>>();
+                Value::Object(shown)
+            });
+        people.push(DesktopPerson {
+            username: local.username,
+            name,
+            look,
+        });
+    }
     Ok(Json(people))
 }
 
@@ -889,8 +998,15 @@ async fn linux_install(
     State(state): State<AppState>,
     _: Admin,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<StatusCode> {
-    state.linux.start(&id, crate::linux::Action::Install)?;
+    let meta = if body.iter().all(u8::is_ascii_whitespace) {
+        crate::linux::Meta::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| AppError::Api(StatusCode::BAD_REQUEST, "invalid_body"))?
+    };
+    state.linux.start(&id, crate::linux::Action::Install, meta)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -899,7 +1015,9 @@ async fn linux_remove(
     _: Admin,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    state.linux.start(&id, crate::linux::Action::Remove)?;
+    state
+        .linux
+        .start(&id, crate::linux::Action::Remove, crate::linux::Meta::default())?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -910,6 +1028,33 @@ async fn linux_dismiss(
 ) -> StatusCode {
     state.linux.dismiss(&id);
     StatusCode::NO_CONTENT
+}
+
+async fn linux_pause(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    state.linux.pause(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn linux_resume(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    state.linux.resume(&id)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn linux_cancel(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    state.linux.cancel(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remote(State(state): State<AppState>, _: SignedIn) -> Result<Json<View>> {

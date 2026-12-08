@@ -80,6 +80,10 @@ pub struct Native {
     pub shown_at: Option<std::time::Instant>,
     /// When the window started shrinking into the dock as it minimized.
     pub collapsing: Option<std::time::Instant>,
+    /// Where the window was drawn when it last moved to a new place, and when, so it can glide there.
+    pub glide: Option<(Rect, std::time::Instant)>,
+    /// When an app window that hadn't taken up its size was last asked again.
+    pub nudged: Option<std::time::Instant>,
     /// What the window last showed, kept so it can fade away if the app quits on its own.
     pub last_frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
     /// Where the icon it was opened from is, which its opening animation grows out of.
@@ -110,6 +114,8 @@ impl Native {
             appeared: None,
             shown_at: None,
             collapsing: None,
+            glide: None,
+            nudged: None,
             last_frame: Vec::new(),
             from: None,
         }
@@ -117,6 +123,15 @@ impl Native {
 
     pub fn content(&self) -> Option<Rect> {
         self.rect.map(|rect| if self.framed { frame::content(rect) } else { rect })
+    }
+
+    /// Where the window is drawn now, part of the way through gliding to a new place.
+    pub fn displayed(&self) -> Option<Rect> {
+        let rect = self.rect?;
+        Some(match self.glide {
+            Some((from, at)) => glide_between(from, rect, at),
+            None => rect,
+        })
     }
 
     pub fn render_location(&self) -> Option<Point<i32, Logical>> {
@@ -162,7 +177,7 @@ pub struct Departed {
     pub rect: Rect,
     /// Whether it had its background and outline from here.
     pub panel: bool,
-    /// The part its app drew in, for windows framed with our title bar.
+    /// The part its app drew in, for windows with our frame.
     pub clip: Option<Rect>,
     pub at: std::time::Instant,
 }
@@ -176,12 +191,19 @@ pub struct Layer {
 
 const NATIVE_LAYERS: [&str; 2] = ["dock", "bar"];
 
+/// The owner of a title bar loaded ahead of any window, so the next one gets its controls at once.
+pub const SPARE: u32 = 0;
+
 pub struct Header {
     pub id: u32,
     pub owner: u32,
     pub window: Window,
     pub input: Vec<Rect>,
     sent: Option<FrameState>,
+    /// Whether it has drawn since it was last given a window.
+    pub drawn: bool,
+    /// When a header that hadn't taken up its window's width was last asked again.
+    pub nudged: Option<std::time::Instant>,
     /// What the header last showed, kept so it can fade away with its window.
     pub last_frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
 }
@@ -222,6 +244,8 @@ pub struct State {
     pub grab: Option<Grab>,
     pub preview: Option<Rect>,
     pub decorations: HashMap<ObjectId, bool>,
+    /// Whether each client is a Chromium or Electron app.
+    chromium: HashMap<smithay::reexports::wayland_server::backend::ClientId, bool>,
     pub kde_decoration_state: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     next_id: u32,
     bridge: Bridge,
@@ -232,7 +256,7 @@ pub struct State {
     pub native_runs: u64,
     look: Option<innos_shell_protocol::Look>,
     wanted_layers: Vec<String>,
-    dirty: bool,
+    pub dirty: bool,
     /// Where each window's button in the dock is, by window id.
     pub dock_spots: HashMap<u32, Rect>,
     /// Windows whose apps quit on their own, fading away from their last frame.
@@ -251,7 +275,9 @@ pub struct State {
     pub last_header: Option<(u32, Instant)>,
     pending_views: VecDeque<Pending>,
     apps: Vec<App>,
-    installer: Sender<(u64, Result<Value, String>)>,
+    installer: Sender<(bool, u64, Result<Value, String>)>,
+    pub settings: crate::settings::Settings,
+    pub(crate) pickers: crate::picker::Pickers,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -300,8 +326,10 @@ impl State {
 
         let (installer, replies) = channel();
         handle.insert_source(replies, |event, _, state| {
-            if let ChannelEvent::Msg((seq, result)) = event {
-                state.bridge.reply(seq, result);
+            if let ChannelEvent::Msg((native, seq, result)) = event {
+                if let Some(bridge) = state.bridge_for(native) {
+                    bridge.reply(seq, result);
+                }
                 state.flush();
             }
         })?;
@@ -336,6 +364,7 @@ impl State {
             grab: None,
             preview: None,
             decorations: HashMap::new(),
+            chromium: HashMap::new(),
             kde_decoration_state,
             next_id: 1,
             bridge,
@@ -364,6 +393,8 @@ impl State {
             pending_views: VecDeque::new(),
             apps: apps::scan(),
             installer,
+            settings: Default::default(),
+            pickers: Default::default(),
         })
     }
 
@@ -390,6 +421,7 @@ impl State {
             tracing::error!("native shell went away: {e}");
             self.drop_native();
         }
+        self.flush_pickers();
     }
 
     pub fn attach_native(&mut self, client: ClientId, stream: std::os::unix::net::UnixStream) -> std::io::Result<()> {
@@ -435,7 +467,7 @@ impl State {
         });
     }
 
-    fn bridge_for(&mut self, native: bool) -> Option<&mut Bridge> {
+    pub(crate) fn bridge_for(&mut self, native: bool) -> Option<&mut Bridge> {
         if native { self.native_bridge.as_mut() } else { Some(&mut self.bridge) }
     }
 
@@ -453,8 +485,18 @@ impl State {
                             }
                         } else {
                             let installer = self.installer.clone();
-                            std::thread::spawn(move || drop(installer.send((seq, crate::installer::ask(&request)))));
+                            std::thread::spawn(move || drop(installer.send((false, seq, crate::installer::ask(&request)))));
                         }
+                        continue;
+                    }
+                    if let Ok(Request::PickFiles(pick)) = request {
+                        let parent = view.map(|v| self.owner(v)).filter(|w| self.native(*w).is_some()).or_else(|| self.focused_window());
+                        self.start_pick(crate::picker::Asker::Bridge { native, seq }, pick, parent);
+                        continue;
+                    }
+                    if let Some(work) = request.as_ref().ok().and_then(crate::settings::slow) {
+                        let replies = self.installer.clone();
+                        std::thread::spawn(move || drop(replies.send((native, seq, work()))));
                         continue;
                     }
                     let result = request.and_then(|request| self.handle(view, request));
@@ -600,6 +642,16 @@ impl State {
                 }
             }
             Request::Installer { .. } => return Err("the installer answers on its own thread".into()),
+            Request::PickFiles(_) => return Err("the picker answers once it's closed".into()),
+            Request::Picked { id, paths, filter } => {
+                self.finish_pick(id, paths.map(|paths| innos_shell_protocol::Picked { paths, filter }));
+            }
+            Request::Displays | Request::SetDisplay { .. } | Request::Pointer | Request::SetPointer { .. } => {
+                return self.settings_request(request);
+            }
+            Request::Sound | Request::SetSound { .. } | Request::DefaultApps | Request::SetDefaultApp { .. } => {
+                return Err("that's answered on its own thread".into());
+            }
             Request::Frame => {
                 let owner = self.headers.iter().find(|h| Some(h.id) == from).ok_or("only a window header can ask for that")?.owner;
                 return serde_json::to_value(self.frame_state(owner)).map_err(|e| e.to_string());
@@ -626,6 +678,11 @@ impl State {
                         native.event(&Event::Look(look.clone()));
                     }
                 }
+                if let Some(look) = &look {
+                    if self.look.as_ref().is_none_or(|old| old.dark != look.dark) {
+                        crate::appearance::apply(look.dark);
+                    }
+                }
                 if look.is_some() {
                     self.look = look;
                 }
@@ -642,7 +699,7 @@ impl State {
         id
     }
 
-    fn open(&mut self, key: String, url: String, route: Option<String>, saved: Option<Saved>, from: Option<Area>) -> Value {
+    pub(crate) fn open(&mut self, key: String, url: String, route: Option<String>, saved: Option<Saved>, from: Option<Area>) -> Value {
         if let Some((id, view, current)) = self.natives.iter().find(|n| n.key == key).map(|n| (n.id, n.view, n.route.clone())) {
             self.raise_from(id, from);
             if let (true, Some(route)) = (view, route) {
@@ -667,7 +724,7 @@ impl State {
 
     /// Asks a window's app to close it. It fades away from its last frame once it's gone, so an
     /// app that asks first, like about unsaved changes, simply stays.
-    fn close(&mut self, id: u32) {
+    pub(crate) fn close(&mut self, id: u32) {
         let Some(native) = self.native(id) else { return };
         if native.view {
             self.bridge.command(json!({ "type": "close", "id": id }));
@@ -710,7 +767,7 @@ impl State {
         (at.x.clamp(r.loc.x, r.loc.x + r.size.w - 1.0), at.y.clamp(r.loc.y, r.loc.y + r.size.h - 1.0)).into()
     }
 
-    fn pointer_screen(&self) -> usize {
+    pub(crate) fn pointer_screen(&self) -> usize {
         self.seat.get_pointer().map_or(0, |p| self.screen_at(p.current_location()))
     }
 
@@ -764,13 +821,16 @@ impl State {
         }
         match self.pending_views.pop_front() {
             None => toplevel.send_close(),
-            Some(Pending::Header { id, owner }) => {
-                if self.native(owner).is_none() {
-                    toplevel.send_close();
-                    return;
+            Some(Pending::Header { id, mut owner }) => {
+                if owner == SPARE || self.native(owner).is_none() {
+                    if self.headers.iter().any(|h| h.owner == SPARE) {
+                        toplevel.send_close();
+                        return;
+                    }
+                    owner = SPARE;
                 }
                 let window = Window::new_wayland_window(toplevel);
-                self.headers.push(Header { id, owner, window, input: Vec::new(), sent: None, last_frame: Vec::new() });
+                self.headers.push(Header { id, owner, window, input: Vec::new(), sent: None, drawn: false, nudged: None, last_frame: Vec::new() });
                 self.size_header(owner);
                 self.dirty = true;
             }
@@ -816,6 +876,7 @@ impl State {
             return;
         }
         let native = &mut self.natives[index];
+        let (before, shown_before) = (native.rect, native.displayed());
         let max = native.layout == Layout::Max || wm::compact(area.size);
         if native.view && max != native.max {
             self.bridge.event_for(native.id, &Event::State { max });
@@ -823,6 +884,9 @@ impl State {
         native.max = max;
         let local = wm::frame_for(native.layout, native.free, area.size, bars);
         native.rect = Some(Rectangle::new(local.loc + area.loc, local.size));
+        if let (Some(from), true) = (shown_before, before != native.rect && native.appeared.is_some() && !native.minimized) {
+            native.glide = Some((from, std::time::Instant::now()));
+        }
         native.configure(Some(&output));
         let (window, id) = (native.window.clone(), native.id);
         self.send_scale(&window, &output);
@@ -848,19 +912,64 @@ impl State {
         }
     }
 
+    /// Whether a surface belongs to a Chromium or Electron app, which can draw its own title bar
+    /// well, in the GTK theme's style. Told apart by the files every Chromium build ships
+    /// beside its program, rather than by name, so it covers any of them, packaged any way.
+    pub fn draws_own_title_bar(&mut self, surface: &WlSurface) -> bool {
+        let Some(client) = surface.client() else { return false };
+        if let Some(&known) = self.chromium.get(&client.id()) {
+            return known;
+        }
+        let found = client.get_credentials(&self.display).ok().is_some_and(|c| {
+            let root = std::path::PathBuf::from(format!("/proc/{}/root", c.pid));
+            let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", c.pid)) else { return false };
+            let Some(dir) = exe.parent() else { return false };
+            let dir = root.join(dir.strip_prefix("/").unwrap_or(dir));
+            let snapshot = dir.join("v8_context_snapshot.bin").exists() || dir.join("snapshot_blob.bin").exists();
+            snapshot && dir.join("resources.pak").exists()
+        });
+        self.chromium.insert(client.id(), found);
+        found
+    }
+
     fn open_header(&mut self, owner: u32) {
         let waiting = self.pending_views.iter().any(|p| matches!(p, Pending::Header { owner: o, .. } if *o == owner));
         if waiting || self.headers.iter().any(|h| h.owner == owner) || self.home.is_empty() {
             return;
         }
+        if owner != SPARE {
+            if let Some(spare) = self.headers.iter_mut().find(|h| h.owner == SPARE) {
+                spare.owner = owner;
+                spare.sent = None;
+                spare.drawn = false;
+                spare.nudged = None;
+                self.size_header(owner);
+                self.dirty = true;
+                self.open_header(SPARE);
+                return;
+            }
+        }
         let id = self.next();
         let url = format!("{}?frame={owner}", self.home.split('?').next().unwrap_or(&self.home));
         self.bridge.command(json!({ "type": "open", "id": id, "url": url, "layer": false }));
         self.pending_views.push_back(Pending::Header { id, owner });
+        if owner != SPARE {
+            self.open_header(SPARE);
+        }
     }
 
     fn close_header(&mut self, owner: u32) {
+        let spare = self.headers.iter().any(|h| h.owner == SPARE) || self.pending_views.iter().any(|p| matches!(p, Pending::Header { owner: SPARE, .. }));
         if let Some(index) = self.headers.iter().position(|h| h.owner == owner) {
+            if !spare {
+                let header = &mut self.headers[index];
+                header.owner = SPARE;
+                header.sent = None;
+                header.drawn = false;
+                header.nudged = None;
+                header.last_frame.clear();
+                return;
+            }
             let header = self.headers.remove(index);
             self.bridge.command(json!({ "type": "close", "id": header.id }));
         }
@@ -1031,6 +1140,7 @@ impl State {
             }
         }
         self.close_header(native.id);
+        self.picker_window_gone(native.id);
         if self.grab.as_ref().is_some_and(|g| g.id() == native.id) {
             self.grab = None;
             self.preview = None;
@@ -1089,6 +1199,7 @@ impl State {
             } else {
                 self.close_header(owner);
             }
+            self.dirty = true;
         }
     }
 
@@ -1134,7 +1245,11 @@ impl State {
 
     pub fn send_scale(&self, window: &Window, output: &Output) {
         let scale = output.current_scale().integer_scale();
-        window.with_surfaces(|surface, data| send_surface_state(surface, data, scale, Transform::Normal));
+        let fractional = output.current_scale().fractional_scale();
+        window.with_surfaces(|surface, data| {
+            send_surface_state(surface, data, scale, Transform::Normal);
+            smithay::wayland::fractional_scale::with_fractional_scale(data, |f| f.set_preferred_scale(fractional));
+        });
     }
 
     pub fn window_output(&self, root: &WlSurface) -> Option<Output> {
@@ -1227,8 +1342,8 @@ impl State {
             let native = &mut self.natives[index];
             native.framed = chrome && !native.view && native.decorated();
             native.configure(output.as_ref());
-            let (framed, owner) = (native.framed, native.id);
-            if framed {
+            let (headed, owner) = (native.framed, native.id);
+            if headed {
                 self.open_header(owner);
             }
         }
@@ -1268,21 +1383,20 @@ impl State {
 }
 
 fn logical_size(output: &Output) -> Option<Size<i32, Logical>> {
-    let mode = output.current_mode()?;
-    Some(mode.size.to_logical(output.current_scale().integer_scale()))
+    crate::settings::logical_size(output)
 }
 
 fn parse_edges(edges: &str) -> Option<xdg_toplevel::ResizeEdge> {
     use xdg_toplevel::ResizeEdge;
     Some(match edges {
-        "top" => ResizeEdge::Top,
-        "bottom" => ResizeEdge::Bottom,
-        "left" => ResizeEdge::Left,
-        "right" => ResizeEdge::Right,
-        "top-left" => ResizeEdge::TopLeft,
-        "top-right" => ResizeEdge::TopRight,
-        "bottom-left" => ResizeEdge::BottomLeft,
-        "bottom-right" => ResizeEdge::BottomRight,
+        "top" | "n" => ResizeEdge::Top,
+        "bottom" | "s" => ResizeEdge::Bottom,
+        "left" | "w" => ResizeEdge::Left,
+        "right" | "e" => ResizeEdge::Right,
+        "top-left" | "nw" => ResizeEdge::TopLeft,
+        "top-right" | "ne" => ResizeEdge::TopRight,
+        "bottom-left" | "sw" => ResizeEdge::BottomLeft,
+        "bottom-right" | "se" => ResizeEdge::BottomRight,
         _ => return None,
     })
 }
@@ -1334,4 +1448,18 @@ fn keyboard_layout() -> String {
                 .map(|value| value.trim_matches('"').split(',').next().unwrap_or_default().to_owned())
         })
         .unwrap_or_default()
+}
+
+/// How long a window takes to glide to a new place, like when it snaps or maximizes.
+pub const GLIDE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Where a window gliding from `from` to `to` since `at` is drawn now.
+pub fn glide_between(from: Rect, to: Rect, at: std::time::Instant) -> Rect {
+    let p = (at.elapsed().as_secs_f64() / GLIDE.as_secs_f64()).min(1.0);
+    let t = 1.0 - (1.0 - p).powi(3);
+    let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * t).round() as i32;
+    Rectangle::new(
+        (lerp(from.loc.x, to.loc.x), lerp(from.loc.y, to.loc.y)).into(),
+        (lerp(from.size.w, to.size.w), lerp(from.size.h, to.size.h)).into(),
+    )
 }

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.innos
+Exec=/usr/local/bin/innos-portal

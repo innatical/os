@@ -40,7 +40,7 @@ iso mode="": image iso-files arm-bins
 arm-bins: image
     mkdir -p image/bin
     docker run --rm {{mounts}} --entrypoint sh innos-shell-dev -c \
-        'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/'
+        'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/'
     cd .. && cargo zigbuild --quiet --release --locked --target aarch64-unknown-linux-musl
     cp ../target/aarch64-unknown-linux-musl/release/innos image/bin/innos
     just -f ../../frontend/native/justfile release "$PWD/image/bin" arm64
@@ -66,7 +66,7 @@ pc-bins:
     docker build -q --platform linux/amd64 -t innos-shell-dev-amd64 dev >/dev/null
     docker run --rm --platform linux/amd64 -v "$PWD":/shell -v innos-shell-cargo:/cargo -v innos-shell-target-amd64:/shell/target \
         --entrypoint sh innos-shell-dev-amd64 -c \
-        'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/amd64/'
+        'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/amd64/'
     cd .. && cargo zigbuild --quiet --release --locked --target x86_64-unknown-linux-musl
     cp ../target/x86_64-unknown-linux-musl/release/innos image/bin/amd64/innos
     just -f ../../frontend/native/justfile release "$PWD/image/bin/amd64" amd64
@@ -80,31 +80,27 @@ push host="innos.local": iso-files pc-bins
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp -R image/layer/. "$stage/"
-    for bin in innos-shell innos-shell-view innos-shell-ui innos-keyring innos-installer xwayland-satellite innos; do
+    for bin in innos-shell innos-shell-view innos-shell-ui innos-keyring innos-portal innos-installer xwayland-satellite innos; do
         install -m 0755 "image/bin/amd64/$bin" "$stage/usr/local/bin/$bin"
     done
     install -m 0644 image/bin/innos.service "$stage/etc/systemd/system/innos.service"
-    desktop="$stage/var/lib/innos/desktop"
-    mkdir -p "$desktop/files"
-    cp image/desktop/manifest.json image/desktop/manifest.sig "$desktop/"
-    (cd image/desktop && find . -type f ! -name 'manifest.*' ! -name '*.map' | tar -cf - -T -) | tar -C "$desktop/files" -xf -
     (cd "$stage" && find . -type f | COPYFILE_DISABLE=1 tar -czf - -T -) | {{ssh}} "root@{{host}}" \
-        'rm -rf /var/lib/innos/desktop && tar -C / -xzf - --no-same-owner --no-overwrite-dir --warning=no-unknown-keyword \
+        'tar -C / -xzf - --no-same-owner --no-overwrite-dir --warning=no-unknown-keyword \
         && chmod 0700 /var/lib/innos && systemctl daemon-reload && systemctl restart innos.service innos-shell.service'
     echo "pushed to {{host}}"
 
-# Rebuild this checkout's layer and install it on an installed system from a dev ISO, then restart into it. `vm` is `just vm no`; anything else is a PC's address.
-update target="vm": iso-files
+# Rebuild this checkout's layer and install it on a system installed from a dev ISO, then restart into it. `vm` is `just vm no`; otherwise give its address, like innatical-pc.local once installed (innos.local while live) or a UTM VM's IP.
+update target="vm":
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ "{{target}}" = vm ]; then
-        arch=arm64 platform=linux/arm64 image=innos-shell-image bins=image/bin to=(-p 2222 root@127.0.0.1)
-        just arm-bins
-    else
-        arch=amd64 platform=linux/amd64 image=innos-shell-image-amd64 bins=image/bin/amd64 to=("root@{{target}}")
-        just pc-bins
-    fi
-    just dev-keys
+    if [ "{{target}}" = vm ]; then to=(-p 2222 root@127.0.0.1); else to=("root@{{target}}"); fi
+    machine=$({{ssh}} "${to[@]}" uname -m) || { echo "couldn't reach {{target}} over ssh; is it installed from a dev ISO?" >&2; exit 1; }
+    case "$machine" in
+        aarch64) arch=arm64 platform=linux/arm64 image=innos-shell-image bins=image/bin; just arm-bins ;;
+        x86_64) arch=amd64 platform=linux/amd64 image=innos-shell-image-amd64 bins=image/bin/amd64; just pc-bins ;;
+        *) echo "{{target}} is $machine, which there's no image for" >&2; exit 1 ;;
+    esac
+    just dev-keys iso-files
     docker build -q --platform "$platform" -t "$image" image >/dev/null
     docker run --rm --privileged --platform "$platform" -v "$PWD":/shell:ro -v "$PWD/image/out":/out \
         -v "$PWD/image/out/authorized_keys":/keys/authorized_keys:ro "$image" layer
@@ -136,8 +132,6 @@ secure-boot-key:
 iso-files:
     mkdir -p image/bin image/out
     cp ../packaging/innos.service image/bin/innos.service
-    cd ../../frontend && bun scripts/desktop-build.js "$OLDPWD/image/desktop"
-    cd ../../frontend && bun scripts/desktop-sign.js "$OLDPWD/image/desktop"
 
 # Boot the ISO in QEMU with a software TPM and a blank 40 GB disk to install onto, then open vnc://localhost:5901. `just vm no` starts without the USB, from the disk. ssh reaches it at 127.0.0.1:2222.
 vm usb="yes":

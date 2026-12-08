@@ -90,6 +90,9 @@ impl CompositorHandler for State {
             }
         }
 
+        if let Some(header) = self.headers.iter_mut().find(|h| h.window.toplevel().is_some_and(|t| t.wl_surface() == surface)) {
+            header.drawn = true;
+        }
         if let Some(toplevel) = self.window_for_root(surface).and_then(|w| w.toplevel()).cloned() {
             if !toplevel.is_initial_configure_sent() {
                 toplevel.send_configure();
@@ -259,18 +262,33 @@ impl State {
     }
 }
 
+// Chromium and Electron apps draw their own title bar, styled by the GTK theme, when they ask to;
+// asking for a system title bar, or any other app, gets ours.
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        server_side(&toplevel);
-        self.decorate(toplevel.wl_surface(), true);
+        let own = self.draws_own_title_bar(toplevel.wl_surface());
+        self.set_decoration(&toplevel, own);
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-        server_side(&toplevel);
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        let own = mode == DecorationMode::ClientSide && self.draws_own_title_bar(toplevel.wl_surface());
+        self.set_decoration(&toplevel, own);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        server_side(&toplevel);
+        let own = self.draws_own_title_bar(toplevel.wl_surface());
+        self.set_decoration(&toplevel, own);
+    }
+}
+
+impl State {
+    fn set_decoration(&mut self, toplevel: &ToplevelSurface, own: bool) {
+        let mode = if own { DecorationMode::ClientSide } else { DecorationMode::ServerSide };
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+        self.decorate(toplevel.wl_surface(), !own);
     }
 }
 
@@ -293,13 +311,6 @@ impl KdeDecorationHandler for State {
 
     fn release(&mut self, _decoration: &OrgKdeKwinServerDecoration, surface: &WlSurface) {
         self.decorate(surface, false);
-    }
-}
-
-fn server_side(toplevel: &ToplevelSurface) {
-    toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
-    if toplevel.is_initial_configure_sent() {
-        toplevel.send_pending_configure();
     }
 }
 

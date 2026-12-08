@@ -121,6 +121,168 @@ pub enum Request {
     },
     Frame,
     Installer { request: Value },
+    Sound,
+    SetSound {
+        #[serde(default)]
+        volume: Option<f32>,
+        #[serde(default)]
+        muted: Option<bool>,
+        #[serde(default)]
+        output: Option<u32>,
+        #[serde(default)]
+        input_volume: Option<f32>,
+        #[serde(default)]
+        input_muted: Option<bool>,
+        #[serde(default)]
+        input: Option<u32>,
+    },
+    Displays,
+    SetDisplay {
+        name: String,
+        #[serde(default)]
+        mode: Option<DisplayMode>,
+        #[serde(default)]
+        scale: Option<f64>,
+    },
+    Pointer,
+    SetPointer {
+        #[serde(default)]
+        speed: Option<f64>,
+        #[serde(default)]
+        natural: Option<bool>,
+        #[serde(default)]
+        tap: Option<bool>,
+    },
+    DefaultApps,
+    SetDefaultApp { kind: String, id: String },
+    /// Opens the file picker. Answers with a [`Picked`], or null if it was cancelled.
+    PickFiles(Pick),
+    /// From a picker window: what was chosen, or nothing if it was cancelled.
+    Picked {
+        id: u64,
+        #[serde(default)]
+        paths: Option<Vec<String>>,
+        #[serde(default)]
+        filter: Option<usize>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PickMode {
+    #[default]
+    Open,
+    Save,
+    Folder,
+}
+
+/// What a file picker should offer. Paths are absolute, or start with `~/` for the person's home.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Pick {
+    /// Set by the compositor, so the picker window can say which request it answers.
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub mode: PickMode,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub accept_label: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<PickFilter>,
+    #[serde(default)]
+    pub filter: Option<usize>,
+    /// The name a save starts with.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct PickFilter {
+    pub name: String,
+    #[serde(default)]
+    pub globs: Vec<String>,
+    #[serde(default)]
+    pub mimes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Picked {
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub filter: Option<usize>,
+}
+
+/// Where other programs in the session, like the desktop portal, ask the compositor for a picker.
+pub const PICKER_SOCKET: &str = "innos-shell-picker.sock";
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Sound {
+    pub available: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub outputs: Vec<SoundDevice>,
+    pub input: Option<SoundLevel>,
+    pub inputs: Vec<SoundDevice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct SoundDevice {
+    pub id: u32,
+    pub name: String,
+    pub default: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct SoundLevel {
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    /// In millihertz.
+    pub refresh: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Display {
+    pub name: String,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+    pub scale: f64,
+    pub modes: Vec<DisplayMode>,
+    pub builtin: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct PointerSettings {
+    pub speed: f64,
+    pub natural: bool,
+    pub tap: bool,
+    pub touchpad: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct DefaultApp {
+    pub kind: String,
+    pub current: Option<String>,
+    pub choices: Vec<AppChoice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct AppChoice {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]

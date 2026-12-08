@@ -303,7 +303,9 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         &data_dir,
     )?;
-    tokio::spawn(desktop.clone().keep_fresh());
+    if config.listen.is_some() {
+        tokio::spawn(desktop.clone().keep_fresh());
+    }
     tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(3600));
         loop {

@@ -12,7 +12,7 @@ use smithay::{
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 
-use crate::{frame::Shaders, render::scale_for, state::State};
+use crate::{frame::Shaders, state::State};
 
 pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<dyn Error>> {
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
@@ -35,7 +35,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "innatical".into(), model: "shell".into() },
     );
     output.create_global::<State>(&state.display);
-    output.change_current_state(Some(mode), Some(Transform::Flipped180), Some(scale_for(size, None)), Some((0, 0).into()));
+    output.change_current_state(Some(mode), Some(Transform::Flipped180), Some(state.scale_for("winit", size, None)), Some((0, 0).into()));
     output.set_preferred(mode);
     state.outputs = vec![output.clone()];
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
@@ -49,7 +49,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
 
     event_loop.handle().insert_source(winit, move |event, _, state| match event {
         WinitEvent::Resized { size, .. } => {
-            output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, Some(scale_for(size, None)), None);
+            output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, Some(state.scale_for("winit", size, None)), None);
             state.output_changed();
         }
         WinitEvent::Input(event) => state.process_input_event(event),

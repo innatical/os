@@ -23,7 +23,7 @@ use smithay::{
             EventLoop,
             timer::{TimeoutAction, Timer},
         },
-        drm::control::{Device as _, ModeTypeFlags, connector, crtc},
+        drm::control::{self, Device as _, ModeTypeFlags, connector, crtc},
         input::Libinput,
         rustix::fs::OFlags,
     },
@@ -34,7 +34,7 @@ use smithay::{
     },
 };
 
-use crate::{cursor, frame::Shaders, render::scale_for, state::State};
+use crate::{cursor, frame::Shaders, state::State};
 
 type Compositor = DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 
@@ -45,6 +45,7 @@ struct Screen {
     compositor: Compositor,
     crtc: crtc::Handle,
     pending: bool,
+    modes: Vec<control::Mode>,
 }
 
 struct Backend {
@@ -82,6 +83,17 @@ impl Backend {
         state.popups.cleanup();
         let _ = state.display.flush_clients();
     }
+}
+
+fn edid(drm: &DrmDevice, connector: connector::Handle) -> Option<Vec<u8>> {
+    let properties = drm.get_properties(connector).ok()?;
+    let blob = properties
+        .iter()
+        .find_map(|(handle, value)| drm.get_property(*handle).ok().filter(|p| p.name().to_bytes() == b"EDID").map(|_| *value))?;
+    if blob == 0 {
+        return None;
+    }
+    drm.get_property_blob(blob).ok()
 }
 
 fn connector_name(connector: &connector::Info) -> String {
@@ -137,12 +149,19 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     let mut x = 0;
     for connector in connectors {
         let name = connector_name(&connector);
-        let mode = connector
+        let preferred = connector
             .modes()
             .iter()
             .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
             .unwrap_or(&connector.modes()[0])
             .to_owned();
+        let saved = state.settings.config.mode(&name);
+        let mode = connector
+            .modes()
+            .iter()
+            .find(|m| Some(crate::settings::display_mode(Mode::from(**m))) == saved)
+            .copied()
+            .unwrap_or(preferred);
         let Some(crtc) = connector
             .encoders()
             .iter()
@@ -163,15 +182,25 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         let (w, h) = mode.size();
         let size: Size<i32, _> = (w as i32, h as i32).into();
         let (mm_w, mm_h) = connector.size().unwrap_or((0, 0));
+        let names = edid(&drm, connector.handle()).map(|edid| crate::settings::edid(&edid));
+        let (make, model) = names.map_or((None, None), |n| (n.make, n.model));
         let output = Output::new(
             name.clone(),
-            PhysicalProperties { size: (mm_w as i32, mm_h as i32).into(), subpixel: Subpixel::Unknown, make: "innatical".into(), model: "screen".into() },
+            PhysicalProperties {
+                size: (mm_w as i32, mm_h as i32).into(),
+                subpixel: Subpixel::Unknown,
+                make: make.unwrap_or_else(|| "Unknown".into()),
+                model: model.unwrap_or_else(|| "Unknown".into()),
+            },
         );
-        let output_mode = Mode { size, refresh: mode.vrefresh() as i32 * 1000 };
-        let scale = scale_for(size, Some(mm_w));
+        let output_mode = Mode::from(mode);
+        let scale = state.scale_for(&name, size, Some(mm_w));
         output.create_global::<State>(&state.display);
+        for available in connector.modes() {
+            output.add_mode(Mode::from(*available));
+        }
         output.change_current_state(Some(output_mode), Some(Transform::Normal), Some(scale), Some((x, 0).into()));
-        output.set_preferred(output_mode);
+        output.set_preferred(Mode::from(preferred));
         tracing::info!(name, ?size, mm_w, ?scale, x, "screen");
         let compositor = DrmCompositor::new(
             &output,
@@ -184,9 +213,9 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
             drm.cursor_size(),
             Some(gbm.clone()),
         )?;
-        x += size.w / scale.integer_scale();
+        x += crate::settings::logical_size(&output).map_or(0, |s| s.w);
         used.push(crtc);
-        screens.push(Screen { output, compositor, crtc, pending: false });
+        screens.push(Screen { output, compositor, crtc, pending: false, modes: connector.modes().to_vec() });
     }
     if screens.is_empty() {
         return Err("couldn't drive any screen".into());
@@ -198,13 +227,13 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         .map(|mode| Duration::from_micros(1_000_000_000 / mode.refresh.max(1000) as u64))
         .min()
         .unwrap_or(Duration::from_millis(16));
-    let scale = screens[0].output.current_scale();
+    let scale = screens.iter().map(|s| s.output.current_scale().integer_scale()).max().unwrap_or(1);
 
     match Shaders::compile(&mut renderer) {
         Ok(shaders) => state.shaders = Some(shaders),
         Err(e) => tracing::warn!("{e}"),
     }
-    state.cursor_image = Some(cursor::load(scale.integer_scale()));
+    state.cursor_image = Some(cursor::load(scale));
 
     let mut libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
     libinput.udev_assign_seat(&seat).map_err(|()| "libinput couldn't use the seat")?;
@@ -215,7 +244,24 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     state.import_dmabuf = Some(Box::new(move |dmabuf| importer.borrow_mut().renderer.import_dmabuf(dmabuf, None).is_ok()));
 
     let handle = event_loop.handle();
-    handle.insert_source(LibinputInputBackend::new(libinput.clone()), |event, _, state| state.process_input_event(event))?;
+    handle.insert_source(LibinputInputBackend::new(libinput.clone()), |event, _, state| {
+        state.input_device(&event);
+        state.process_input_event(event);
+    })?;
+
+    let modesets = backend.clone();
+    state.settings.modeset = Some(Box::new(move |output, wanted| {
+        let mut backend = modesets.borrow_mut();
+        let screen = backend.screens.iter_mut().find(|s| s.output == *output).ok_or("no such display")?;
+        let mode = screen
+            .modes
+            .iter()
+            .copied()
+            .find(|m| crate::settings::display_mode(Mode::from(*m)) == wanted)
+            .ok_or("that display can't use that resolution")?;
+        screen.compositor.use_mode(mode).map_err(|e| format!("couldn't change the resolution: {e}"))?;
+        Ok(Mode::from(mode))
+    }));
 
     let flips = backend.clone();
     handle.insert_source(drm_events, move |event, _, state| match event {

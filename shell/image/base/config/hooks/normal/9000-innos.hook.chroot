@@ -5,7 +5,8 @@ groupadd -f render
 touch /etc/subuid /etc/subgid
 useradd -m -s /bin/bash -G video,input,render innos
 passwd -d root
-systemctl enable systemd-networkd.service systemd-resolved.service
+systemctl disable systemd-networkd.service systemd-networkd-wait-online.service 2>/dev/null || true
+systemctl enable NetworkManager.service NetworkManager-wait-online.service systemd-resolved.service
 systemctl set-default graphical.target
 systemctl disable ssh.service ssh.socket 2>/dev/null || true
 rm -f /etc/ssh/ssh_host_*

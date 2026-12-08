@@ -26,6 +26,8 @@ pub struct App {
     icon_name: Option<String>,
     #[serde(skip)]
     variants: Vec<String>,
+    #[serde(skip)]
+    pub mime: Vec<String>,
 }
 
 impl App {
@@ -55,9 +57,15 @@ impl App {
             None => command.env_remove("DISPLAY"),
         };
         let data = env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        if chromium(program) {
+            command.arg("--ozone-platform-hint=auto");
+        }
         let mut child = command
             .args(args)
             .env("WAYLAND_DISPLAY", wayland)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", crate::appearance::DESKTOP)
+            .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
             .env("XDG_DATA_DIRS", format!("/var/lib/flatpak/exports/share:{data}"))
             .current_dir(env::var_os("HOME").unwrap_or_else(|| "/".into()))
             .process_group(0)
@@ -152,7 +160,15 @@ fn parse(id: &str, text: &str, dirs: &[PathBuf]) -> Option<App> {
         wm_class: fields.get("StartupWMClass").map(|c| c.to_string()),
         icon_name: fields.get("Icon").map(|icon| icon.to_string()),
         variants: Vec::new(),
+        mime: fields.get("MimeType").map_or_else(Vec::new, |m| m.split(';').filter(|t| !t.is_empty()).map(str::to_owned).collect()),
     })
+}
+
+fn chromium(program: &str) -> bool {
+    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program);
+    ["chrome", "chromium", "brave", "microsoft-edge", "vivaldi", "opera", "thorium"]
+        .iter()
+        .any(|known| name.starts_with(known) || name.starts_with(&format!("google-{known}")))
 }
 
 fn on_path(program: &str) -> bool {

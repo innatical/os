@@ -699,6 +699,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "innos-portal"
+version = "0.1.0"
+dependencies = [
+ "innos-shell-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+]
+
+[[package]]
 name = "innos-shell"
 version = "0.1.0"
 dependencies = [

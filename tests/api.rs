@@ -3995,7 +3995,18 @@ async fn only_the_sign_in_screen_lists_who_can_sign_in() {
         .seat_call("GET", "/api/desktop/people", "", Some(Seat::Greeter))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(people, json!([{ "username": "ada", "name": "ada" }]));
+    assert_eq!(people, json!([{ "username": "ada", "name": "ada", "look": null }]));
+
+    let look = json!({ "accent": "moss", "mode": "light", "image": { "path": "/home/ada/me.png" } });
+    let (status, _) = server.call("PUT", "/api/look", &token, look).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, people) = server
+        .seat_call("GET", "/api/desktop/people", "", Some(Seat::Greeter))
+        .await;
+    assert_eq!(
+        people,
+        json!([{ "username": "ada", "name": "ada", "look": { "accent": "moss", "mode": "light" } }])
+    );
 }
 
 #[tokio::test]

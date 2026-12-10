@@ -1,0 +1,21 @@
+<!doctype html>
+<html style="--w: 1200px; --h: 400px">
+<head><meta charset="utf-8"><link rel="stylesheet" href="base.css">
+<style>
+  .grid { position: absolute; inset: 40px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+  .card { position: relative; overflow: hidden; border-radius: 28px; padding: 40px 36px; background: linear-gradient(180deg, color-mix(in oklch, var(--accent) 14%, var(--bg)), color-mix(in oklch, var(--accent) 6%, var(--bg))); border: 1px solid rgb(255 255 255 / .08); }
+  .card .tile { width: 76px; height: 76px; margin-bottom: 34px; }
+  .card h2 { font-size: 36px; margin-bottom: 14px; }
+  .card p { color: var(--mist); font-size: 19px; line-height: 1.45; }
+  .card::after { content: ""; position: absolute; right: -60px; top: -60px; width: 220px; height: 220px; border-radius: 50%;
+    background: radial-gradient(closest-side, color-mix(in oklch, var(--accent) 40%, transparent), transparent); opacity: .45; }
+</style></head>
+<body><div class="canvas">
+  <div class="grid">
+    <div class="card"><div class="tile" data-icon="lock"></div><h2 class="display">Private by default</h2><p>Encrypted from the first boot. No account needed, and nothing leaves until you say so.</p></div>
+    <div class="card"><div class="tile" data-icon="arrows-rotate"></div><h2 class="display">Updates itself</h2><p>New versions install on their own, so you never have to think about it.</p></div>
+    <div class="card"><div class="tile" data-icon="laptop"></div><h2 class="display">Fits right in</h2><p>Install it next to Windows, or try it from a USB stick first.</p></div>
+  </div>
+</div>
+<script src="icons.js"></script><script src="base.js"></script>
+</body></html>

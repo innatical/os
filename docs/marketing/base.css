@@ -1,0 +1,130 @@
+@font-face {
+  font-family: "Allo";
+  src: url("../../ui/src/assets/fonts/allo-innatical.woff2") format("woff2");
+  font-weight: 800;
+}
+
+@font-face {
+  font-family: "Allo";
+  src: url("../../ui/src/assets/fonts/allo-innatical-medium.woff2") format("woff2");
+  font-weight: 500;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("../../ui/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+}
+
+:root {
+  --accent: #1e6feb;
+  --soft: #6aa8ff;
+  --bg: #020a1b;
+  --raised: color-mix(in oklch, var(--accent) 22%, var(--bg));
+  --line: color-mix(in oklch, var(--accent) 30%, var(--bg));
+  --mist: #9aa8c4;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+
+html,
+body {
+  width: var(--w);
+  height: var(--h);
+  overflow: hidden;
+  background: var(--bg);
+  color: #fff;
+  font-family: "Inter", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.canvas {
+  position: relative;
+  width: var(--w);
+  height: var(--h);
+  overflow: hidden;
+}
+
+.lines {
+  position: absolute;
+  inset: 0;
+}
+
+.display {
+  font-family: "Allo", sans-serif;
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 0.98;
+}
+
+.lede {
+  color: var(--mist);
+  font-size: 22px;
+  line-height: 1.5;
+}
+
+.wordmark {
+  display: flex;
+  align-items: center;
+  font-family: "Allo", sans-serif;
+  font-weight: 800;
+  font-size: 30px;
+  line-height: 1;
+}
+
+.wordmark .mark {
+  width: 20px;
+  height: 25px;
+  color: var(--accent);
+  margin-right: 7px;
+}
+
+.wordmark .seam {
+  width: 2px;
+  height: 26px;
+  background: var(--accent);
+  transform: skewX(-18deg);
+  margin: 0 10px;
+  border-radius: 2px;
+}
+
+.wordmark .product {
+  font-weight: 500;
+}
+
+.window {
+  position: absolute;
+  border-radius: 22px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 0.12);
+  box-shadow:
+    0 40px 90px rgb(0 0 0 / 0.55),
+    0 0 0 1px rgb(0 0 0 / 0.4);
+}
+
+.window img {
+  display: block;
+  width: 100%;
+}
+
+.tile {
+  display: grid;
+  place-items: center;
+  border-radius: 28%;
+  background: linear-gradient(160deg, color-mix(in oklch, var(--accent) 34%, var(--bg)), color-mix(in oklch, var(--accent) 16%, var(--bg)));
+  border: 1px solid rgb(255 255 255 / 0.1);
+  box-shadow: 0 14px 30px rgb(0 0 0 / 0.4);
+  color: var(--soft);
+}
+
+.tile svg {
+  width: 46%;
+  height: 46%;
+}
+
+.accent {
+  color: var(--soft);
+}

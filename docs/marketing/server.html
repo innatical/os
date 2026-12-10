@@ -1,0 +1,35 @@
+<!doctype html>
+<html style="--w: 1200px; --h: 640px">
+<head><meta charset="utf-8"><link rel="stylesheet" href="base.css">
+<style>
+  .text { position: absolute; right: 60px; top: 150px; width: 440px; }
+  h1 { font-size: 64px; margin-bottom: 24px; }
+  .browser { position: absolute; left: 48px; top: 92px; width: 620px; border-radius: 18px; overflow: hidden; background: #0b1630;
+    border: 1px solid rgb(255 255 255 / .12); box-shadow: 0 40px 90px rgb(0 0 0 / .55); }
+  .bar { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px; background: #101d3a; }
+  .bar i { width: 12px; height: 12px; border-radius: 50%; background: rgb(255 255 255 / .18); }
+  .url { margin-left: 18px; flex: 1; height: 26px; border-radius: 13px; background: rgb(0 0 0 / .3); color: var(--mist); font-size: 13px; display: flex; align-items: center; padding: 0 14px; gap: 8px; }
+  .url svg { width: 11px; height: 11px; color: var(--soft); }
+  .browser img { display: block; width: 100%; }
+  .pills { display: flex; gap: 12px; margin-top: 30px; }
+  .pill { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 999px; background: var(--raised); color: #dfe8fb; font-size: 16px; font-weight: 500; }
+  .pill span { width: 18px; height: 18px; color: var(--soft); }
+  .lines { -webkit-mask-image: linear-gradient(to bottom, transparent 35%, black 80%); }
+</style></head>
+<body><div class="canvas">
+  <div class="lines" data-lines='{"x": 300, "y": 260, "scale": 1.4}'></div>
+  <div class="browser">
+    <div class="bar"><i></i><i></i><i></i><div class="url"><span data-icon="lock"></span>your server, from any browser</div></div>
+    <img src="shots/stats-nodock.png">
+  </div>
+  <div class="text">
+    <h1 class="display">Your server,<br>made simple.</h1>
+    <p class="lede">Put it on any Linux box. Install apps in a click and open them from any browser at home, or anywhere with innatical Cloud.</p>
+    <div class="pills">
+      <div class="pill"><span data-icon="server"></span>Any Linux</div>
+      <div class="pill"><span data-icon="cloud"></span>Cloud optional</div>
+    </div>
+  </div>
+</div>
+<script src="icons.js"></script><script src="base.js"></script>
+</body></html>

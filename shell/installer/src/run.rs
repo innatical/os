@@ -35,6 +35,17 @@ pub fn both(program: &str, args: &[&str]) -> Result<String> {
     Ok(text)
 }
 
+pub fn attempt(program: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(program).args(args).stdin(Stdio::null()).output() {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            (out.status.success(), text)
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
 pub fn input(program: &str, args: &[&str], stdin: &str) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)

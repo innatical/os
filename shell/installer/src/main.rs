@@ -1,6 +1,7 @@
 mod disks;
 mod image;
 mod install;
+mod luks;
 mod run;
 mod update;
 
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 enum Request {
     Probe,
     Install { disk: String, how: install::How },
+    Unlock { partition: String, passphrase: luks::Secret },
     Status,
     Reboot,
     Mode { mode: String },
@@ -81,6 +83,12 @@ fn handle(request: Request, status: &Arc<Mutex<install::Status>>) -> Result<Valu
         Request::Install { disk, how } => {
             eprintln!("install to {disk}: {how:?}");
             install::start(disk, how, status.clone()).map(|()| Value::Null)
+        }
+        Request::Unlock { partition, passphrase } => {
+            if status.lock().unwrap().state == install::State::Running {
+                return Err("still installing".into());
+            }
+            serde_json::to_value(luks::measure(&partition, &passphrase)?).map_err(|e| e.to_string())
         }
         Request::Status => serde_json::to_value(status.lock().unwrap().clone()).map_err(|e| e.to_string()),
         Request::Mode { mode } => {

@@ -10,7 +10,11 @@ It lists disks other than the stick, with any systems os-prober finds, and offer
 
 - erase a disk,
 - use free space on a GPT disk, or
-- shrink an NTFS or ext4 partition. BitLocker volumes can't be shrunk from Linux, so it says to shrink them in Windows first.
+- shrink an NTFS, ext4 or btrfs partition.
+
+A LUKS-encrypted partition (e.g. Bazzite or Fedora with encryption) asks for its passphrase or recovery key. `unlock` opens it read-only to measure the file system inside, and the install reopens it to shrink the file system, then the LUKS mapping (`cryptsetup resize`), then the partition. The passphrase is only passed to `cryptsetup` on stdin and never logged. LVM inside LUKS can't be shrunk.
+
+When a partition can't be shrunk it says why: BitLocker (shrink it in Windows first), Windows not fully shut down because of Fast Startup or hibernation (hold Shift while choosing Shut down), or not enough free space.
 
 It needs 20 GB. Next to another system it reuses that disk's EFI partition and shows the boot menu, with a Windows entry when there is one. On an erased disk the menu stays hidden unless Shift is held.
 

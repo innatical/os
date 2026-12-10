@@ -3,7 +3,7 @@ use std::{collections::HashMap, fs, path::Path};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::run::{Result, output};
+use crate::run::{Result, attempt, output, run};
 
 pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
@@ -51,8 +51,16 @@ pub struct Partition {
     pub esp: bool,
     pub system: Option<String>,
     pub mounted: bool,
-    pub bitlocker: bool,
     pub shrink_to: Option<u64>,
+    pub blocked: Option<Blocked>,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocked {
+    Bitlocker,
+    Hibernated,
+    Encrypted,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Debug)]
@@ -105,9 +113,16 @@ pub fn probe() -> Result<Probe> {
             let child = info.get(node);
             let fstype = child.and_then(|c| text(&c["fstype"]));
             let mounted = child.is_some_and(|c| mounted(&c["mountpoints"]));
-            let bitlocker = fstype.as_deref() == Some("BitLocker");
             let start = start * sector;
             let length = length * sector;
+            let (shrink_to, blocked) = if mounted || medium.as_deref() == Some(path.as_str()) {
+                (None, None)
+            } else {
+                match shrinkable(node, fstype.as_deref(), length) {
+                    Ok(to) => (to, None),
+                    Err(why) => (None, Some(why)),
+                }
+            };
             partitions.push(Partition {
                 path: node.clone(),
                 number: *number,
@@ -117,12 +132,8 @@ pub fn probe() -> Result<Probe> {
                 esp: kind.eq_ignore_ascii_case(ESP_TYPE),
                 system: systems.get(node).cloned(),
                 mounted,
-                bitlocker,
-                shrink_to: if mounted || medium.as_deref() == Some(path.as_str()) {
-                    None
-                } else {
-                    shrinkable(node, fstype.as_deref(), length)
-                },
+                shrink_to,
+                blocked,
                 fstype,
             });
         }
@@ -195,20 +206,58 @@ pub fn align_down(n: u64) -> u64 {
     n / MIB * MIB
 }
 
-fn shrinkable(node: &str, fstype: Option<&str>, size: u64) -> Option<u64> {
-    let min = match fstype? {
-        "ntfs" => ntfs_min(&output("ntfsresize", &["--info", "--force", "--no-progress-bar", node]).ok()?)?,
-        "ext4" | "ext3" | "ext2" => {
-            let estimate = crate::run::both("resize2fs", &["-P", node]).ok()?;
-            let blocks: u64 = estimate.lines().find_map(|l| l.split("filesystem:").nth(1))?.trim().parse().ok()?;
-            let info = output("tune2fs", &["-l", node]).ok()?;
-            let block: u64 = info.lines().find_map(|l| l.strip_prefix("Block size:"))?.trim().parse().ok()?;
-            blocks * block
+fn shrinkable(node: &str, fstype: Option<&str>, size: u64) -> std::result::Result<Option<u64>, Blocked> {
+    let min = match fstype {
+        Some("BitLocker") => return Err(Blocked::Bitlocker),
+        Some("crypto_LUKS") => return Err(Blocked::Encrypted),
+        Some("ntfs") => {
+            let (ok, info) = attempt("ntfsresize", &["--info", "--force", "--no-progress-bar", node]);
+            if !ok && hibernated(&info) {
+                return Err(Blocked::Hibernated);
+            }
+            ntfs_min(&info)
         }
-        _ => return None,
+        other => fs_min(node, other),
     };
-    let to = align_up(min + SHRINK_MARGIN.max(min / 10));
-    (to + MIN <= size).then_some(to)
+    Ok(min.map(with_margin).filter(|&to| to < size))
+}
+
+pub fn with_margin(min: u64) -> u64 {
+    align_up(min + SHRINK_MARGIN.max(min / 10))
+}
+
+pub fn fs_min(device: &str, fstype: Option<&str>) -> Option<u64> {
+    match fstype? {
+        "ext4" | "ext3" | "ext2" => ext_min(device),
+        "btrfs" => btrfs_min(device),
+        _ => None,
+    }
+}
+
+pub fn hibernated(info: &str) -> bool {
+    let info = info.to_lowercase();
+    info.contains("hibernat") || info.contains("windows cache") || info.contains("unclean file system")
+}
+
+fn ext_min(node: &str) -> Option<u64> {
+    let estimate = crate::run::both("resize2fs", &["-P", node]).ok()?;
+    let blocks: u64 = estimate.lines().find_map(|l| l.split("filesystem:").nth(1))?.trim().parse().ok()?;
+    let info = output("tune2fs", &["-l", node]).ok()?;
+    let block: u64 = info.lines().find_map(|l| l.strip_prefix("Block size:"))?.trim().parse().ok()?;
+    Some(blocks * block)
+}
+
+fn btrfs_min(node: &str) -> Option<u64> {
+    let dir = "/run/innos/probe";
+    fs::create_dir_all(dir).ok()?;
+    run("mount", &["-t", "btrfs", "-o", "ro,rescue=nologreplay", node, dir]).ok()?;
+    let min = output("btrfs", &["inspect-internal", "min-dev-size", dir]);
+    let _ = run("umount", &[dir]);
+    btrfs_bytes(&min.ok()?)
+}
+
+pub fn btrfs_bytes(text: &str) -> Option<u64> {
+    text.split_whitespace().next()?.parse().ok()
 }
 
 pub fn ntfs_min(info: &str) -> Option<u64> {
@@ -281,5 +330,18 @@ mod tests {
         let info = "ntfsresize v2022.10.3\nYou might resize at 25409376256 bytes or 25410 MB (freeing 7520 MB).\n";
         assert_eq!(ntfs_min(info), Some(25409376256));
         assert_eq!(ntfs_min("nothing"), None);
+    }
+
+    #[test]
+    fn spots_hibernated_windows() {
+        assert!(hibernated("Windows is hibernated, refused to mount."));
+        assert!(hibernated("The disk contains an unclean file system (0, 0).\nMetadata kept in Windows cache, refused to mount."));
+        assert!(!hibernated("ERROR(2): Opening '/dev/sda3' as NTFS failed: No such file or directory"));
+    }
+
+    #[test]
+    fn reads_btrfs_min_dev_size() {
+        assert_eq!(btrfs_bytes("41204768768 bytes (38.38GiB)\n"), Some(41204768768));
+        assert_eq!(btrfs_bytes(""), None);
     }
 }

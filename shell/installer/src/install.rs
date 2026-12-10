@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     image,
     disks::{self, BOOT, Disk, ESP, Gap, MIB, align_down, align_up},
+    luks::{self, Secret},
     run::{Result, both, chroot, input, output, run},
 };
 
@@ -25,7 +26,12 @@ const MEDIUM: &str = "/run/live/medium/live";
 pub enum How {
     Erase,
     Free { start: u64 },
-    Shrink { partition: String, size: u64 },
+    Shrink {
+        partition: String,
+        size: u64,
+        #[serde(default)]
+        passphrase: Option<Secret>,
+    },
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -190,18 +196,21 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
             let gap = disk.free.iter().find(|g| g.start == *start).ok_or("That free space is gone.")?;
             (*gap, disk.esp().map(|p| p.path.clone()))
         }
-        How::Shrink { partition, size } => {
+        How::Shrink { partition, size, passphrase } => {
             let part = disk.partitions.iter().find(|p| &p.path == partition).ok_or("That partition is gone.")?;
-            let min = part.shrink_to.ok_or("That partition can't be shrunk.")?;
             let size = align_up(*size);
-            if size < min || size >= part.size {
+            if size >= part.size {
                 return Err("That size doesn't fit.".into());
             }
-            match part.fstype.as_deref() {
-                Some("ntfs") => run("ntfsresize", &["--force", "--force", "--no-progress-bar", "--size", &size.to_string(), &part.path])?,
-                _ => {
-                    let _ = run("e2fsck", &["-f", "-y", &part.path]);
-                    run("resize2fs", &[&part.path, &format!("{}M", size / MIB)])?;
+            match (part.fstype.as_deref(), passphrase) {
+                (Some("crypto_LUKS"), Some(passphrase)) => shrink_encrypted(&part.path, passphrase, size)?,
+                (Some("crypto_LUKS"), None) => return Err("Unlock that partition first.".into()),
+                (fstype, _) => {
+                    let min = part.shrink_to.ok_or("That partition can't be shrunk.")?;
+                    if size < min {
+                        return Err("That size doesn't fit.".into());
+                    }
+                    shrink_fs(&part.path, fstype, size)?;
                 }
             }
             input("sfdisk", &["--no-reread", "-N", &part.number.to_string(), &disk.path], &format!(", {}\n", size / sector))?;
@@ -233,6 +242,39 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
     let boot = add(Some(BOOT), "8300", "innatical boot")?;
     let root = add(None, "8309", "innatical")?;
     Ok(Layout { esp, new_esp, boot, root })
+}
+
+fn shrink_encrypted(node: &str, passphrase: &Secret, size: u64) -> Result<()> {
+    let opened = luks::open(node, passphrase, false)?;
+    let shrunk = (|| {
+        if size < luks::minimum(&opened)? {
+            return Err("That size doesn't fit.".to_owned());
+        }
+        let inner = size - opened.offset;
+        shrink_fs(&opened.device, opened.fstype.as_deref(), inner)?;
+        luks::resize(passphrase, inner)
+    })();
+    luks::close();
+    shrunk
+}
+
+fn shrink_fs(device: &str, fstype: Option<&str>, size: u64) -> Result<()> {
+    match fstype {
+        Some("ntfs") => run("ntfsresize", &["--force", "--force", "--no-progress-bar", "--size", &size.to_string(), device]),
+        Some("btrfs") => {
+            let dir = "/run/innos/shrink";
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            run("mount", &["-t", "btrfs", device, dir])?;
+            let resized = run("btrfs", &["filesystem", "resize", &size.to_string(), dir]);
+            let _ = run("umount", &[dir]);
+            resized
+        }
+        Some("ext4" | "ext3" | "ext2") => {
+            let _ = run("e2fsck", &["-f", "-y", device]);
+            run("resize2fs", &[device, &format!("{}M", size / MIB)])
+        }
+        _ => Err("That partition can't be shrunk.".into()),
+    }
 }
 
 fn node_at(disk: &str, start: u64) -> Result<String> {

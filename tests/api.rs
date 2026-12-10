@@ -252,6 +252,7 @@ async fn harness_with(api_url: &str) -> Harness {
     ));
     let vaults = innos::vault::Vaults::new(store.clone(), &dir, remote.clone());
     vaults.start().await.unwrap();
+    let revocations = innos::revoke::Revocations::new(Some(&dir)).unwrap();
     let (seats, opened_seats) = innos::seats::Seats::new(&dir.join("seat"));
     let seats = Arc::new(seats);
     let server = Arc::new(Server {
@@ -270,7 +271,7 @@ async fn harness_with(api_url: &str) -> Harness {
         limiter: Limiter::default(),
         native: native.clone(),
         files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
-        updater: innos::update::Updater::new(&dir),
+        updater: innos::update::Updater::new(&dir, revocations.clone()),
         data_dir: dir.clone(),
         seats: seats.clone(),
     });
@@ -278,7 +279,7 @@ async fn harness_with(api_url: &str) -> Harness {
     let handle = server.clone();
     cluster.replicate(&store, Some(stub_accounts(&dir)));
     cluster.serve_api(api::router(server.clone()));
-    let desktop = Desktop::new("https://desktop.invalid", None, None, store.clone(), &dir).unwrap();
+    let desktop = Desktop::new("https://desktop.invalid", None, None, store.clone(), &dir, revocations).unwrap();
     let front = Front {
         store: front_store,
         setup: api::setup_router(server.clone()),
@@ -2568,6 +2569,13 @@ async fn reports_updates_and_refuses_them_outside_systemd() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(server.get("/api/update", &token).await.1["beta"], true);
+    assert_eq!(server.get("/api/update", &token).await.1["channel"], "beta");
+    let (status, _) = server
+        .call("PUT", "/api/update/channel", &token, json!({ "channel": "dev" }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let view = server.get("/api/update", &token).await.1;
+    assert_eq!((view["channel"].as_str(), view["beta"].as_bool()), (Some("dev"), Some(true)));
 
     let (status, body) = server
         .call(

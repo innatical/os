@@ -23,6 +23,7 @@ const GIVE_UP: u64 = 30 * 60;
 const INNOS: &str = "/usr/local/bin/innos";
 
 pub struct Updater {
+    data_dir: PathBuf,
     dir: PathBuf,
     revocations: Arc<Revocations>,
     releases: Mutex<Option<(Instant, Vec<Version>)>>,
@@ -47,6 +48,7 @@ pub struct View {
     version: &'static str,
     supported: bool,
     beta: bool,
+    channel: Channel,
     revoked: bool,
     available: Option<String>,
     unreachable: bool,
@@ -67,6 +69,40 @@ fn supported() -> bool {
         && env::current_exe().is_ok_and(|exe| exe.to_string_lossy().starts_with(INNOS))
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Ga,
+    Beta,
+    Dev,
+}
+
+impl Channel {
+    pub fn betas(self) -> bool {
+        self != Channel::Ga
+    }
+
+    pub fn segment(self) -> &'static str {
+        match self {
+            Channel::Ga => "",
+            Channel::Beta => "beta",
+            Channel::Dev => "dev",
+        }
+    }
+}
+
+pub fn channel(data_dir: &Path) -> Channel {
+    let dir = data_dir.join("update");
+    match fs::read_to_string(dir.join("channel")).as_deref().map(str::trim) {
+        Ok("beta") => Channel::Beta,
+        Ok("dev") => Channel::Dev,
+        Ok(_) => Channel::Ga,
+        Err(_) if dir.join("beta").exists() => Channel::Beta,
+        Err(_) => Channel::Ga,
+    }
+}
+
 fn newest(versions: &[Version], beta: bool) -> Option<&Version> {
     let current = Version::parse(VERSION)?;
     versions
@@ -78,6 +114,7 @@ fn newest(versions: &[Version], beta: bool) -> Option<&Version> {
 impl Updater {
     pub fn new(data_dir: &Path, revocations: Arc<Revocations>) -> Self {
         Self {
+            data_dir: data_dir.to_owned(),
             dir: data_dir.join("update"),
             revocations,
             releases: Mutex::default(),
@@ -89,16 +126,18 @@ impl Updater {
     }
 
     fn beta(&self) -> bool {
-        self.path("beta").exists()
+        self.channel().betas()
     }
 
-    pub fn set_beta(&self, on: bool) -> Result<()> {
-        if on {
-            fs::create_dir_all(&self.dir)?;
-            fs::write(self.path("beta"), b"")?;
-        } else {
-            remove(&self.path("beta"))?;
-        }
+    pub fn channel(&self) -> Channel {
+        channel(&self.data_dir)
+    }
+
+    pub fn set_channel(&self, channel: Channel) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let name = serde_json::to_value(channel).map_err(AppError::internal)?;
+        fs::write(self.path("channel"), name.as_str().unwrap_or("ga"))?;
+        remove(&self.path("beta"))?;
         Ok(())
     }
 
@@ -164,6 +203,7 @@ impl Updater {
             version: VERSION,
             supported,
             beta,
+            channel: self.channel(),
             revoked: Version::parse(VERSION).is_some_and(|current| {
                 self.revocations
                     .known()
@@ -318,9 +358,13 @@ mod tests {
         assert_eq!(updater.state().unwrap().0, State::Idle);
         assert!(!updater.path("pending.json").exists());
 
-        updater.set_beta(true).unwrap();
-        assert!(updater.beta());
-        updater.set_beta(false).unwrap();
+        assert_eq!(updater.channel(), Channel::Ga);
+        fs::write(updater.path("beta"), b"").unwrap();
+        assert_eq!(updater.channel(), Channel::Beta);
+        updater.set_channel(Channel::Dev).unwrap();
+        assert_eq!(updater.channel(), Channel::Dev);
+        assert!(updater.beta() && !updater.path("beta").exists());
+        updater.set_channel(Channel::Ga).unwrap();
         assert!(!updater.beta());
         fs::remove_dir_all(dir).unwrap();
     }

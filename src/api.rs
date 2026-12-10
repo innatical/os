@@ -667,7 +667,8 @@ async fn dismiss_update(State(state): State<AppState>, _: Admin) -> Result<Statu
 
 #[derive(Deserialize)]
 struct Channel {
-    beta: bool,
+    beta: Option<bool>,
+    channel: Option<update::Channel>,
 }
 
 async fn machine_view(
@@ -793,7 +794,13 @@ async fn set_update_channel(
     _: Admin,
     Json(body): Json<Channel>,
 ) -> Result<StatusCode> {
-    state.updater.set_beta(body.beta)?;
+    let channel = match (body.channel, body.beta) {
+        (Some(channel), _) => channel,
+        (None, Some(true)) => update::Channel::Beta,
+        (None, Some(false)) => update::Channel::Ga,
+        (None, None) => return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_body")),
+    };
+    state.updater.set_channel(channel)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

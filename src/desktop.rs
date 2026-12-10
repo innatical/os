@@ -23,6 +23,7 @@ use crate::{
     error::{AppError, Result},
     remote::{Http, allowed_url, http_client},
     revoke::Revocations,
+    update::{self, Channel},
     store::{Mode, Store},
 };
 
@@ -46,6 +47,7 @@ struct Manifest {
 
 struct Bundle {
     built: u64,
+    channel: Channel,
     files: HashMap<String, Bytes>,
 }
 
@@ -54,6 +56,7 @@ pub struct Desktop {
     dev: Option<String>,
     dir: PathBuf,
     revocations: Arc<Revocations>,
+    data_dir: PathBuf,
     http: Http,
     store: Store,
     bundle: RwLock<Option<Arc<Bundle>>>,
@@ -95,6 +98,7 @@ impl Desktop {
             dev,
             dir,
             revocations,
+            data_dir: data_dir.to_owned(),
             http: http_client(extra_ca)?,
             store,
             bundle: RwLock::new(bundle),
@@ -176,21 +180,25 @@ impl Desktop {
             tracing::warn!("the saved desktop was withdrawn");
             *self.bundle.write().unwrap() = None;
         }
-        let raw = self.fetch("manifest.json", MAX_MANIFEST).await?;
-        let signature = self.fetch("manifest.sig", MAX_SIGNATURE).await?;
+        let channel = update::channel(&self.data_dir);
+        let raw = self.fetch(channel, "manifest.json", MAX_MANIFEST).await?;
+        let signature = self.fetch(channel, "manifest.sig", MAX_SIGNATURE).await?;
         let manifest = open(&self.revocations.primary(), &raw, &signature)?;
         if revoked.desktop(manifest.built) {
             return Err(AppError::Innatical(
                 "the published desktop was withdrawn".into(),
             ));
         }
-        if self.current().is_some_and(|b| b.built >= manifest.built) {
+        if self
+            .current()
+            .is_some_and(|b| b.channel == channel && b.built >= manifest.built)
+        {
             return Ok(());
         }
         let mut files = HashMap::new();
         let mut total = 0;
         for (name, hash) in &manifest.files {
-            let data = self.fetch(name, MAX_FILE).await?;
+            let data = self.fetch(channel, name, MAX_FILE).await?;
             total += data.len();
             if total > MAX_TOTAL {
                 return Err(AppError::Innatical("desktop is too large".into()));
@@ -200,18 +208,28 @@ impl Desktop {
         }
         let dir = self.dir.clone();
         let (raw_copy, signature_copy, saved) = (raw.clone(), signature.clone(), files.clone());
-        tokio::task::spawn_blocking(move || save(&dir, &raw_copy, &signature_copy, &saved))
+        tokio::task::spawn_blocking(move || {
+            save(&dir, &raw_copy, &signature_copy, &saved, channel)
+        })
             .await
             .map_err(AppError::internal)??;
         let built = manifest.built;
-        *self.bundle.write().unwrap() = Some(Arc::new(Bundle { built, files }));
-        tracing::info!(built, "desktop updated");
+        *self.bundle.write().unwrap() = Some(Arc::new(Bundle {
+            built,
+            channel,
+            files,
+        }));
+        tracing::info!(built, ?channel, "desktop updated");
         Ok(())
     }
 
-    async fn fetch(&self, name: &str, limit: usize) -> Result<Bytes> {
+    async fn fetch(&self, channel: Channel, name: &str, limit: usize) -> Result<Bytes> {
         let failed = |e: &dyn std::fmt::Display| AppError::Innatical(format!("{name}: {e}"));
-        let uri: Uri = format!("{}/{name}", self.url)
+        let base = match channel.segment() {
+            "" => self.url.clone(),
+            segment => format!("{}/{segment}", self.url),
+        };
+        let uri: Uri = format!("{base}/{name}")
             .parse()
             .map_err(|e| failed(&e))?;
         let fetch = async {
@@ -367,13 +385,25 @@ fn load(key: &[u8], dir: &Path) -> Result<Option<Bundle>> {
         check(&name, &hash, &data)?;
         files.insert(name, Bytes::from(data));
     }
+    let channel = match fs::read_to_string(dir.join("channel")).as_deref() {
+        Ok("beta") => Channel::Beta,
+        Ok("dev") => Channel::Dev,
+        _ => Channel::Ga,
+    };
     Ok(Some(Bundle {
         built: manifest.built,
+        channel,
         files,
     }))
 }
 
-fn save(dir: &Path, raw: &[u8], signature: &[u8], files: &HashMap<String, Bytes>) -> Result<()> {
+fn save(
+    dir: &Path,
+    raw: &[u8],
+    signature: &[u8],
+    files: &HashMap<String, Bytes>,
+    channel: Channel,
+) -> Result<()> {
     let fresh = dir.with_extension("new");
     let old = dir.with_extension("old");
     for path in [&fresh, &old] {
@@ -389,6 +419,7 @@ fn save(dir: &Path, raw: &[u8], signature: &[u8], files: &HashMap<String, Bytes>
         }
         fs::write(path, data)?;
     }
+    fs::write(fresh.join("channel"), channel.segment())?;
     fs::write(fresh.join("manifest.sig"), signature)?;
     fs::write(fresh.join("manifest.json"), raw)?;
     match fs::rename(dir, &old) {
@@ -514,10 +545,11 @@ mod tests {
         .map(|(n, d)| (n.to_owned(), Bytes::from(d)))
         .collect();
         let target = dir.join("desktop");
-        save(&target, &raw, &signature, &files).unwrap();
-        save(&target, &raw, &signature, &files).unwrap();
+        save(&target, &raw, &signature, &files, Channel::Ga).unwrap();
+        save(&target, &raw, &signature, &files, Channel::Dev).unwrap();
         let bundle = load(&key, &target).unwrap().unwrap();
         assert_eq!(bundle.files[ENTRY], Bytes::from("js"));
+        assert_eq!(bundle.channel, Channel::Dev);
         fs::write(
             target.join("files").join("innatical-web_bg.wasm"),
             "changed",

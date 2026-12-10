@@ -88,6 +88,8 @@ pub struct Native {
     pub last_frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
     /// Where the icon it was opened from is, which its opening animation grows out of.
     pub from: Option<Rect>,
+    /// Whether the app picks its window's size while it floats, until it's resized by hand.
+    pub natural: bool,
 }
 
 impl Native {
@@ -118,7 +120,31 @@ impl Native {
             nudged: None,
             last_frame: Vec::new(),
             from: None,
+            natural: false,
         }
+    }
+
+    pub fn sized_by_app(&self) -> bool {
+        (self.natural || self.fixed()) && self.layout.loose() && !self.max
+    }
+
+    /// Whether the app keeps its window one size, like an updater or a splash screen.
+    pub fn fixed(&self) -> bool {
+        let Some(toplevel) = self.window.toplevel() else { return false };
+        smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+            let state = cached.current();
+            state.min_size.w > 0 && state.min_size.h > 0 && state.min_size == state.max_size
+        })
+    }
+
+    /// The frame the app's own size needs, once it has drawn.
+    pub fn natural_size(&self) -> Option<Size<i32, Logical>> {
+        let size = self.window.geometry().size;
+        if size.w <= 0 || size.h <= 0 {
+            return None;
+        }
+        Some(if self.framed { (size.w, size.h + frame::HEADER).into() } else { size })
     }
 
     pub fn content(&self) -> Option<Rect> {
@@ -151,10 +177,15 @@ impl Native {
     }
 
     pub fn configure(&self, output: Option<&Output>) {
-        let (Some(content), Some(toplevel)) = (self.content(), self.window.toplevel()) else { return };
+        let Some(toplevel) = self.window.toplevel() else { return };
+        let own = self.sized_by_app();
+        let content = self.content();
+        if content.is_none() && !own {
+            return;
+        }
         let max = self.max;
         toplevel.with_pending_state(|state| {
-            state.size = Some(content.size);
+            state.size = if own { None } else { content.map(|c| c.size) };
             if max {
                 state.states.set(xdg_toplevel::State::Maximized);
             } else {
@@ -164,7 +195,7 @@ impl Native {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
-        if let Some(output) = output {
+        if let (Some(output), Some(content)) = (output, content) {
             self.window.output_enter(output, Rectangle::from_size(content.size));
         }
     }
@@ -244,12 +275,14 @@ pub struct State {
     pub grab: Option<Grab>,
     pub preview: Option<Rect>,
     pub decorations: HashMap<ObjectId, bool>,
+    /// Surfaces whose apps asked to draw their own title bar, or none.
+    pub asked_own: std::collections::HashSet<ObjectId>,
     /// Whether each client is a Chromium or Electron app.
     chromium: HashMap<smithay::reexports::wayland_server::backend::ClientId, bool>,
     pub kde_decoration_state: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     next_id: u32,
-    bridge: Bridge,
-    native_bridge: Option<Bridge>,
+    pub(crate) bridge: Bridge,
+    pub(crate) native_bridge: Option<Bridge>,
     pub native_client: Option<ClientId>,
     pub native_child: Option<std::process::Child>,
     pub native_failures: u32,
@@ -278,6 +311,9 @@ pub struct State {
     installer: Sender<(bool, u64, Result<Value, String>)>,
     pub settings: crate::settings::Settings,
     pub(crate) pickers: crate::picker::Pickers,
+    pub(crate) clipboard: crate::clipboard::Clipboard,
+    /// Keys whose press went to the app as Ctrl+key, so their release does too.
+    pub(crate) remapped: std::collections::HashSet<smithay::input::keyboard::Keycode>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -364,6 +400,7 @@ impl State {
             grab: None,
             preview: None,
             decorations: HashMap::new(),
+            asked_own: Default::default(),
             chromium: HashMap::new(),
             kde_decoration_state,
             next_id: 1,
@@ -394,7 +431,9 @@ impl State {
             apps: apps::scan(),
             installer,
             settings: Default::default(),
+            remapped: Default::default(),
             pickers: Default::default(),
+            clipboard: crate::clipboard::Clipboard::new(&handle),
         })
     }
 
@@ -646,9 +685,20 @@ impl State {
             Request::Picked { id, paths, filter } => {
                 self.finish_pick(id, paths.map(|paths| innos_shell_protocol::Picked { paths, filter }));
             }
-            Request::Displays | Request::SetDisplay { .. } | Request::Pointer | Request::SetPointer { .. } => {
+            Request::Displays
+            | Request::SetDisplay { .. }
+            | Request::Pointer
+            | Request::SetPointer { .. }
+            | Request::Keys
+            | Request::SetKeys { .. } => {
                 return self.settings_request(request);
             }
+            Request::Clipboard
+            | Request::ClipboardUse { .. }
+            | Request::ClipboardPin { .. }
+            | Request::ClipboardRemove { .. }
+            | Request::ClipboardClear
+            | Request::ClipboardImage { .. } => return self.clipboard_request(request),
             Request::Sound | Request::SetSound { .. } | Request::DefaultApps | Request::SetDefaultApp { .. } => {
                 return Err("that's answered on its own thread".into());
             }
@@ -808,7 +858,9 @@ impl State {
         }
         if !self.is_shell_client(toplevel.wl_surface()) {
             let id = self.next();
-            self.insert(Native::new(id, Window::new_wayland_window(toplevel), format!("surface/{id}")), None);
+            let mut native = Native::new(id, Window::new_wayland_window(toplevel), format!("surface/{id}"));
+            native.natural = true;
+            self.insert(native, None);
             return;
         }
         if self.shell.is_none() {
@@ -855,6 +907,7 @@ impl State {
                 native.back = saved.back;
                 native.minimized = saved.minimized;
             }
+            None if native.natural => {}
             None => {
                 native.layout =
                     wm::free_snap(self.natives.iter().filter(|n| !n.minimized && n.screen == screen).map(|n| n.layout))
@@ -875,16 +928,23 @@ impl State {
         if self.grab.as_ref().map(Grab::id) == Some(self.natives[index].id) {
             return;
         }
+        let parent = self.parent_rect(index).map(|r| Rectangle::new(r.loc - area.loc, r.size));
         let native = &mut self.natives[index];
-        let (before, shown_before) = (native.rect, native.displayed());
+        let (before, shown_before, was_own) = (native.rect, native.displayed(), native.sized_by_app());
         let max = native.layout == Layout::Max || wm::compact(area.size);
         if native.view && max != native.max {
             self.bridge.event_for(native.id, &Event::State { max });
         }
         native.max = max;
-        let local = wm::frame_for(native.layout, native.free, area.size, bars);
-        native.rect = Some(Rectangle::new(local.loc + area.loc, local.size));
-        if let (Some(from), true) = (shown_before, before != native.rect && native.appeared.is_some() && !native.minimized) {
+        let local = if native.sized_by_app() {
+            let at = native.free.filter(|_| native.layout == Layout::Free);
+            native.natural_size().map(|size| wm::natural(size, at, parent, area.size, bars))
+        } else {
+            Some(wm::frame_for(native.layout, native.free, area.size, bars))
+        };
+        native.rect = local.map(|local| Rectangle::new(local.loc + area.loc, local.size));
+        let moved = !(was_own && native.sized_by_app());
+        if let (Some(from), true) = (shown_before, moved && before != native.rect && native.appeared.is_some() && !native.minimized) {
             native.glide = Some((from, std::time::Instant::now()));
         }
         native.configure(Some(&output));
@@ -892,6 +952,11 @@ impl State {
         self.send_scale(&window, &output);
         self.size_header(id);
         self.dirty = true;
+    }
+
+    fn parent_rect(&self, index: usize) -> Option<Rect> {
+        let parent = self.natives[index].window.toplevel()?.parent()?;
+        self.natives.iter().find(|n| n.surface() == &parent && !n.minimized)?.rect
     }
 
     pub fn size_header(&self, owner: u32) {
@@ -1028,6 +1093,9 @@ impl State {
     }
 
     pub fn toggle_max(&mut self, id: u32) {
+        if self.native(id).is_some_and(Native::fixed) {
+            return;
+        }
         self.change(id, |n| {
             if n.layout == Layout::Max {
                 n.layout = n.back.take().unwrap_or(n.float);
@@ -1039,6 +1107,9 @@ impl State {
     }
 
     pub fn snap(&mut self, id: u32, layout: Layout) {
+        if self.native(id).is_some_and(Native::fixed) {
+            return;
+        }
         self.change(id, |n| {
             n.back = (layout == Layout::Max).then_some(n.float);
             n.layout = layout;
@@ -1052,6 +1123,16 @@ impl State {
             n.free = Some(rect);
             n.back = None;
         });
+    }
+
+    /// The focused window's app, as the dock knows it: a built-in's key, or `linux/<id>`.
+    pub fn focused_key(&self) -> Option<String> {
+        let native = self.native(self.focused_window()?)?;
+        if native.view {
+            return Some(native.key.clone());
+        }
+        let app_id = native.info.as_ref()?.app_id.as_deref()?;
+        self.apps.iter().find(|a| a.matches(app_id)).map(|a| format!("linux/{}", a.id))
     }
 
     pub fn focused_window(&self) -> Option<u32> {
@@ -1119,6 +1200,7 @@ impl State {
             return;
         };
         let mut native = self.natives.remove(index);
+        self.asked_own.remove(&toplevel.wl_surface().id());
         // A window fades away from the last frame it showed, however its app went.
         if native.shown() && native.appeared.is_some() && !native.last_frame.is_empty() {
             if let Some(rect) = native.rect {
@@ -1177,6 +1259,12 @@ impl State {
         let Some(native) = self.natives.iter_mut().find(|n| n.surface() == surface) else {
             return;
         };
+        if native.fixed() && self.asked_own.contains(&surface.id()) && self.decorations.get(&surface.id()) == Some(&true) {
+            if let Some(toplevel) = native.window.toplevel().cloned() {
+                self.set_decoration(&toplevel, true);
+            }
+            return;
+        }
         let decorated = !native.view && self.decorations.get(&surface.id()).copied().unwrap_or(false);
         let info = Info { title: read_title(surface), app_id: read_app_id(surface), decorated };
         let changed = native.info.as_ref().is_none_or(|old| {
@@ -1200,6 +1288,12 @@ impl State {
                 self.close_header(owner);
             }
             self.dirty = true;
+        }
+        if let Some(index) = self.natives.iter().position(|n| n.surface() == surface) {
+            let native = &self.natives[index];
+            if native.sized_by_app() && native.natural_size() != native.rect.map(|r| r.size) {
+                self.place(index);
+            }
         }
     }
 

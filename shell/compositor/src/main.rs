@@ -1,6 +1,7 @@
 mod apps;
 mod appearance;
 mod bridge;
+mod clipboard;
 mod cursor;
 mod drm;
 mod frame;

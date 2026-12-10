@@ -172,6 +172,23 @@ pub enum Request {
     },
     DefaultApps,
     SetDefaultApp { kind: String, id: String },
+    Keys,
+    SetKeys {
+        #[serde(default)]
+        primary: Option<Primary>,
+        #[serde(default)]
+        clipboard_history: Option<bool>,
+    },
+    /// Answers with the clipboard's history, newest first. It also arrives as [`Event::Clipboard`] whenever it changes.
+    Clipboard,
+    /// Puts an earlier clip back on the clipboard.
+    ClipboardUse { id: u64 },
+    ClipboardPin { id: u64, pinned: bool },
+    ClipboardRemove { id: u64 },
+    /// Forgets every clip that isn't pinned.
+    ClipboardClear,
+    /// Answers with a clip's image as a data URL.
+    ClipboardImage { id: u64 },
     /// Opens the file picker. Answers with a [`Picked`], or null if it was cancelled.
     PickFiles(Pick),
     /// From a picker window: what was chosen, or nothing if it was cancelled.
@@ -289,6 +306,44 @@ pub struct PointerSettings {
     pub touchpad: bool,
 }
 
+/// Which key selects all, copies, pastes and cuts with A, C, V and X. Apps get Ctrl either way; other shortcuts always use Ctrl.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Primary {
+    /// The Command or Windows key.
+    #[default]
+    Super,
+    Ctrl,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct Keys {
+    pub primary: Primary,
+    pub clipboard_history: bool,
+    /// Whether an Apple keyboard is plugged in, whose Super key is labelled ⌘.
+    #[serde(default)]
+    pub apple_keyboard: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Clip {
+    pub id: u64,
+    /// Up to the first few thousand characters of its text.
+    pub text: Option<String>,
+    pub image: Option<ClipImage>,
+    pub pinned: bool,
+    /// Milliseconds since the Unix epoch.
+    pub copied: u64,
+    /// The app it was copied from, when known.
+    pub app: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct ClipImage {
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct DefaultApp {
     pub kind: String,
@@ -363,6 +418,8 @@ pub enum Event {
     Layer { name: String, id: u32 },
     Look(Look),
     Frame(FrameState),
+    Clipboard { clips: Vec<Clip> },
+    Keys(Keys),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

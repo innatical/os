@@ -24,6 +24,7 @@ use crate::{
 enum Shortcut {
     Vt(i32),
     Search,
+    Clipboard,
     Left,
     Right,
     Up,
@@ -34,23 +35,47 @@ const VT_ACTIVATE: libc::c_ulong = 0x5606;
 const VT_FIRST: u32 = 0x1008_fe01;
 const VT_LAST: u32 = 0x1008_fe0c;
 
-fn shortcut(modifiers: &ModifiersState, sym: Keysym) -> Option<Shortcut> {
+fn shortcut(modifiers: &ModifiersState, sym: Keysym, latin: Keysym) -> Option<Shortcut> {
     if (VT_FIRST..=VT_LAST).contains(&sym.raw()) {
         return Some(Shortcut::Vt((sym.raw() - VT_FIRST + 1) as i32));
     }
-    if modifiers.logo || !modifiers.ctrl {
+    if modifiers.logo {
+        let alone = !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+        return (alone && sym == Keysym::space).then_some(Shortcut::Search);
+    }
+    if !modifiers.ctrl || !modifiers.alt || modifiers.shift {
         return None;
     }
-    if !modifiers.alt {
-        return (sym == Keysym::k).then_some(Shortcut::Search);
-    }
     Some(match sym {
+        _ if matches!(latin, Keysym::v | Keysym::V) => Shortcut::Clipboard,
         Keysym::Left => Shortcut::Left,
         Keysym::Right => Shortcut::Right,
         Keysym::Up => Shortcut::Up,
         Keysym::Down => Shortcut::Down,
         _ => return None,
     })
+}
+
+enum Pressed {
+    Shortcut(Option<Shortcut>),
+    /// Command/Windows with A, C, V or X, which the app gets as Ctrl.
+    Copy(ModifiersState),
+}
+
+fn copy_key(modifiers: &ModifiersState, latin: Keysym) -> bool {
+    modifiers.logo && !modifiers.ctrl && !modifiers.alt && matches!(latin, Keysym::a | Keysym::c | Keysym::v | Keysym::x)
+}
+
+/// Terminals copy, paste and select all with Ctrl+Shift, since Ctrl+C stops what's running.
+const TERMINALS: [&str; 14] = [
+    "foot", "footclient", "kitty", "alacritty", "wezterm", "ghostty", "konsole", "xterm", "urxvt", "tilix",
+    "terminator", "st", "kgx", "ptyxis",
+];
+
+fn terminal(app_id: &str) -> bool {
+    let app_id = app_id.to_ascii_lowercase();
+    let name = app_id.rsplit('.').next().unwrap_or(&app_id);
+    TERMINALS.contains(&name) || name.contains("terminal") || app_id == "org.gnome.console"
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -60,20 +85,36 @@ impl State {
         match event {
             InputEvent::Keyboard { event } => {
                 let keyboard = self.seat.get_keyboard().unwrap();
-                let pressed = event.state() == KeyState::Pressed;
-                let shortcut = keyboard.input::<Option<Shortcut>, _>(
-                    self,
-                    event.key_code(),
-                    event.state(),
-                    SERIAL_COUNTER.next_serial(),
-                    event.time_msec(),
-                    |_, modifiers, handle| match shortcut(modifiers, handle.modified_sym()) {
-                        Some(shortcut) => FilterResult::Intercept(pressed.then_some(shortcut)),
+                let (code, state, time) = (event.key_code(), event.state(), event.time_msec());
+                let serial = SERIAL_COUNTER.next_serial();
+                let pressed = state == KeyState::Pressed;
+                if !pressed && self.remapped.remove(&code) {
+                    let ((), _) = keyboard.input_intercept(self, code, state, |_, _, _| ());
+                    keyboard.input_forward(self, code, state, serial, time, true);
+                    return;
+                }
+                let copy = self.copy_with_super();
+                let result = keyboard.input::<Pressed, _>(self, code, state, serial, time, |_, modifiers, handle| {
+                    let latin = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(handle.modified_sym());
+                    match shortcut(modifiers, handle.modified_sym(), latin) {
+                        Some(shortcut) => FilterResult::Intercept(Pressed::Shortcut(pressed.then_some(shortcut))),
+                        None if copy && pressed && copy_key(modifiers, latin) => FilterResult::Intercept(Pressed::Copy(*modifiers)),
                         None => FilterResult::Forward,
-                    },
-                );
-                if let Some(Some(shortcut)) = shortcut {
-                    self.run(shortcut);
+                    }
+                });
+                match result {
+                    Some(Pressed::Shortcut(Some(shortcut))) => self.run(shortcut),
+                    Some(Pressed::Copy(held)) => {
+                        let mut sent = held;
+                        sent.logo = false;
+                        sent.ctrl = true;
+                        sent.shift |= self.typing_in_terminal();
+                        keyboard.set_modifier_state(sent);
+                        keyboard.input_forward(self, code, state, serial, time, true);
+                        keyboard.set_modifier_state(held);
+                        self.remapped.insert(code);
+                    }
+                    _ => {}
                 }
             }
             InputEvent::PointerMotionAbsolute { event } => {
@@ -131,6 +172,14 @@ impl State {
 }
 
 impl State {
+    fn typing_in_terminal(&self) -> bool {
+        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else { return false };
+        self.natives.iter().any(|n| {
+            n.window.toplevel().is_some_and(|t| *t.wl_surface() == focus)
+                && n.info.as_ref().and_then(|i| i.app_id.as_deref()).is_some_and(terminal)
+        })
+    }
+
     fn pointer_to(&mut self, location: Point<f64, Logical>, time: u32) {
         let hit = self.under(location);
         let under = hit.and_then(|(_, surface)| surface);
@@ -172,10 +221,11 @@ impl State {
             }
             return;
         }
-        if let Shortcut::Search = shortcut {
+        if let Shortcut::Search | Shortcut::Clipboard = shortcut {
+            let name = if let Shortcut::Search = shortcut { "search" } else { "clipboard" };
             if let Some(id) = self.layers.iter().find(|l| l.name == "dock").map(|l| l.id) {
                 self.focus(Target::Layer(id));
-                self.send_to(id, &ShellEvent::Shortcut { name: "search".into() });
+                self.send_to(id, &ShellEvent::Shortcut { name: name.into() });
             }
             return;
         }
@@ -196,7 +246,7 @@ impl State {
                     n.back = None;
                 }),
             },
-            Shortcut::Search | Shortcut::Vt(_) => {}
+            Shortcut::Search | Shortcut::Clipboard | Shortcut::Vt(_) => {}
         }
     }
 }

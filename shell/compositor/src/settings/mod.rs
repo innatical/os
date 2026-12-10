@@ -1,6 +1,7 @@
 mod defaults;
 mod displays;
 mod edid;
+mod keys;
 mod pointer;
 mod sound;
 
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use innos_shell_protocol::{DisplayMode, Request};
+use innos_shell_protocol::{DisplayMode, Primary, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smithay::{
@@ -29,6 +30,20 @@ use crate::state::State;
 pub struct Config {
     pub displays: BTreeMap<String, DisplayConfig>,
     pub pointer: PointerConfig,
+    pub keys: KeysConfig,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(default)]
+pub struct KeysConfig {
+    pub primary: Primary,
+    pub clipboard_history: bool,
+}
+
+impl Default for KeysConfig {
+    fn default() -> Self {
+        Self { primary: Primary::Super, clipboard_history: true }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy)]
@@ -103,11 +118,13 @@ pub struct Settings {
     pub config: Config,
     pub devices: Vec<Device>,
     pub modeset: Option<Modeset>,
+    /// Whether an Apple keyboard was plugged in when last told.
+    pub apple_keyboard: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { config: Config::load(), devices: Vec::new(), modeset: None }
+        Self { config: Config::load(), devices: Vec::new(), modeset: None, apple_keyboard: false }
     }
 }
 
@@ -141,6 +158,10 @@ impl State {
             Request::SetDisplay { name, mode, scale } => self.set_display(&name, mode, scale).map(|()| Value::Null),
             Request::Pointer => json(self.pointer()),
             Request::SetPointer { speed, natural, tap } => self.set_pointer(speed, natural, tap).map(|()| Value::Null),
+            Request::Keys => json(self.keys()),
+            Request::SetKeys { primary, clipboard_history } => {
+                self.set_keys(primary, clipboard_history).map(|()| Value::Null)
+            }
             _ => Err("that isn't a settings request".into()),
         }
     }

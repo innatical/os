@@ -59,11 +59,30 @@ pub fn frame_for(layout: Layout, free: Option<Rect>, view: Size<i32, Logical>, b
 }
 
 pub fn clamp(r: Rect, view: Size<i32, Logical>) -> Rect {
-    let w = r.size.w.max(MIN.0).min(view.w);
-    let h = r.size.h.max(MIN.1).min(view.h);
+    reach(Rectangle::new(r.loc, (r.size.w.max(MIN.0), r.size.h.max(MIN.1)).into()), view)
+}
+
+pub fn reach(r: Rect, view: Size<i32, Logical>) -> Rect {
+    let w = r.size.w.min(view.w);
+    let h = r.size.h.min(view.h);
     let x = r.loc.x.max(96 - w).min(view.w - 96);
     let y = r.loc.y.max(0).min(view.h - 64);
     rect(x, y, w, h)
+}
+
+/// Where a window the app sizes itself goes: where it was moved to, or centered on `around`
+/// (its parent, for a dialog) or the screen.
+pub fn natural(size: Size<i32, Logical>, at: Option<Rect>, around: Option<Rect>, view: Size<i32, Logical>, bars: Bars) -> Rect {
+    let top = bars.top.max(GAP);
+    if let Some(at) = at {
+        return reach(Rectangle::new(at.loc, size), view);
+    }
+    let (cx, cy) = match around {
+        Some(r) => (r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2),
+        None => (view.w / 2, top + (view.h - top - bars.dock) / 2),
+    };
+    let y = (cy - size.h / 2).max(top).min((view.h - bars.dock - size.h).max(top));
+    reach(rect(cx - size.w / 2, y, size.w, size.h), view)
 }
 
 pub fn zone_at(x: f64, y: f64, view: Size<i32, Logical>) -> Option<Layout> {

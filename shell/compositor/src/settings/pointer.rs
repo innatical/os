@@ -32,8 +32,9 @@ impl State {
                 self.settings.devices.push(device);
             }
             InputEvent::DeviceRemoved { device } => self.settings.devices.retain(|d| d != device),
-            _ => {}
+            _ => return,
         }
+        self.keyboards_changed();
     }
 
     pub fn pointer(&self) -> PointerSettings {

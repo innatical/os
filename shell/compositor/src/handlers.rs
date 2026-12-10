@@ -32,7 +32,7 @@ use smithay::{
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
         output::OutputHandler,
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
                 set_data_device_focus,
@@ -46,6 +46,8 @@ use smithay::{
         shm::{ShmHandler, ShmState},
     },
 };
+
+use std::os::fd::OwnedFd;
 
 use crate::state::{ClientState, State};
 
@@ -157,7 +159,15 @@ impl SeatHandler for State {
 }
 
 impl SelectionHandler for State {
-    type SelectionUserData = ();
+    type SelectionUserData = crate::clipboard::Formats;
+
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.clip_offered(ty, source);
+    }
+
+    fn send_selection(&mut self, _ty: SelectionTarget, mime: String, fd: OwnedFd, _seat: Seat<Self>, formats: &Self::SelectionUserData) {
+        self.clip_wanted(mime, fd, formats);
+    }
 }
 
 impl DataDeviceHandler for State {
@@ -271,18 +281,29 @@ impl XdgDecorationHandler for State {
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        let id = toplevel.wl_surface().id();
+        if mode == DecorationMode::ClientSide {
+            self.asked_own.insert(id);
+        } else {
+            self.asked_own.remove(&id);
+        }
+        let fixed = self.natives.iter().any(|n| n.window.toplevel() == Some(&toplevel) && n.fixed());
+        if fixed && mode == DecorationMode::ClientSide {
+            return self.set_decoration(&toplevel, true);
+        }
         let own = mode == DecorationMode::ClientSide && self.draws_own_title_bar(toplevel.wl_surface());
         self.set_decoration(&toplevel, own);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.asked_own.remove(&toplevel.wl_surface().id());
         let own = self.draws_own_title_bar(toplevel.wl_surface());
         self.set_decoration(&toplevel, own);
     }
 }
 
 impl State {
-    fn set_decoration(&mut self, toplevel: &ToplevelSurface, own: bool) {
+    pub fn set_decoration(&mut self, toplevel: &ToplevelSurface, own: bool) {
         let mode = if own { DecorationMode::ClientSide } else { DecorationMode::ServerSide };
         toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
         if toplevel.is_initial_configure_sent() {

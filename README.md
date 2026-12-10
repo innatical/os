@@ -55,7 +55,7 @@ sudo inn os update            # on the server
 inn os update user@server     # from your computer, over ssh
 ```
 
-Either way installs the newest release. Add `--beta` to include pre-releases, or `--version 0.2.0-beta.1` to pick one. `inn os versions` lists releases, and `inn os versions --beta` includes pre-releases. It won't install a version older than the one running, because an older version may not start on a database a newer one has changed. Add `--force` to do it anyway, or to reinstall the same version.
+Either way installs the newest release. Add `--beta` to include pre-releases, or `--version 26.50.0-beta.1` to pick one. `inn os versions` lists releases, and `inn os versions --beta` includes pre-releases. It won't install a version older than the one running, because an older version may not start on a database a newer one has changed. Add `--force` to do it anyway, or to reinstall the same version. Versions innatical has withdrawn can't be installed at all.
 
 If the new version doesn't start, the installer puts the previous one back.
 
@@ -145,15 +145,19 @@ The tests build the example native app in `sdk/`, which needs `rustup target add
 
 ## Release
 
-Create a release in GitHub with a tag such as `v0.2.0`. GitHub Actions builds both architectures with that version, checks that each installs, adds them to the release, and updates `Cargo.toml` and `Cargo.lock` on `main`. The release stays a pre-release until the builds are ready.
+Versions are `year.week.n`: the two-digit year, the ISO week, and a count from 0 for each release that week, like `26.50.0` then `26.50.1`. `just next-version` prints the next one, and `just next-version beta` the next pre-release.
 
-To test something that isn't ready, create a pre-release with a tag such as `v0.2.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with `inn os update --version 0.2.0-beta.1`, or with its own link:
+Create a release in GitHub with a tag such as `v26.50.0`. GitHub Actions builds both architectures with that version, checks that each installs, adds them to the release, and updates `Cargo.toml` and `Cargo.lock` on `main`. The release stays a pre-release until the builds are ready.
+
+To test something that isn't ready, create a pre-release with a tag such as `v26.50.0-beta.1`. It's built the same way, but never becomes the latest release or changes `main`. Install it on a test server with `inn os update --version 26.50.0-beta.1`, or with its own link:
 
 ```sh
-curl -fsSL https://github.com/innatical/os/releases/download/v0.2.0-beta.1/install.sh | sudo sh
+curl -fsSL https://github.com/innatical/os/releases/download/v26.50.0-beta.1/install.sh | sudo sh
 ```
 
 A server that has run a pre-release may not start on an older version, because its database has been migrated.
+
+To withdraw a release, add its version to `os` in the frontend repo's `revocations.json`. innos stops offering it, refuses to install it, and tells servers running it to update.
 
 ## License
 

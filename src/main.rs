@@ -296,12 +296,14 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let dev_ca = config.dev_ca.as_ref().map(fs::read).transpose()?;
     let remote = Remote::new(&config.api_url, dev_ca.as_deref(), store.clone(), &data_dir)?;
     tokio::spawn(remote.clone().keep_checking());
+    let revocations = innos::revoke::Revocations::new(Some(&data_dir))?;
     let desktop = Desktop::new(
         &config.desktop_url,
         config.desktop_dev.as_deref(),
         dev_ca.as_deref(),
         store.clone(),
         &data_dir,
+        revocations.clone(),
     )?;
     if config.listen.is_some() {
         tokio::spawn(desktop.clone().keep_fresh());
@@ -389,7 +391,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         limiter: Limiter::default(),
         remote: remote.clone(),
         files,
-        updater: innos::update::Updater::new(&data_dir),
+        updater: innos::update::Updater::new(&data_dir, revocations),
         data_dir: data_dir.clone(),
     });
     if let Err(error) = innos::vault::socket::listen(server.clone(), &config.control_socket) {

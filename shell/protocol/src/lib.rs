@@ -4,6 +4,23 @@ pub mod channel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const VERSION: u32 = 1;
+pub const OLDEST: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct UiBuild {
+    pub build: String,
+    pub protocol: u32,
+    #[serde(default)]
+    pub built: u64,
+}
+
+impl UiBuild {
+    pub fn compatible(&self) -> bool {
+        (OLDEST..=VERSION).contains(&self.protocol)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum Layout {

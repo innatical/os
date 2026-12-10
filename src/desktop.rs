@@ -14,7 +14,6 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Uri, body::Bytes};
 use serde::Deserialize;
@@ -23,11 +22,11 @@ use tokio::time::{interval, timeout};
 use crate::{
     error::{AppError, Result},
     remote::{Http, allowed_url, http_client},
+    revoke::Revocations,
     store::{Mode, Store},
 };
 
 const CONTEXT: &[u8] = b"innatical desktop\n";
-const PUBLIC_KEY: &str = include_str!("desktop.pub");
 const MAX_MANIFEST: usize = 256 * 1024;
 const MAX_SIGNATURE: usize = 8 * 1024;
 const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -54,7 +53,7 @@ pub struct Desktop {
     url: String,
     dev: Option<String>,
     dir: PathBuf,
-    key: Vec<u8>,
+    revocations: Arc<Revocations>,
     http: Http,
     store: Store,
     bundle: RwLock<Option<Arc<Bundle>>>,
@@ -68,6 +67,7 @@ impl Desktop {
         extra_ca: Option<&[u8]>,
         store: Store,
         data_dir: &Path,
+        revocations: Arc<Revocations>,
     ) -> Result<Arc<Self>, String> {
         let url = url.trim_end_matches('/').to_owned();
         if !allowed_url(&url) {
@@ -77,12 +77,14 @@ impl Desktop {
         if let Some(origin) = &dev {
             tracing::warn!(%origin, "loading the desktop unsigned from a dev server");
         }
-        let key = STANDARD
-            .decode(PUBLIC_KEY.trim())
-            .map_err(|e| format!("desktop key: {e}"))?;
         let dir = data_dir.join("desktop");
-        let bundle = match load(&key, &dir) {
-            Ok(bundle) => bundle.map(Arc::new),
+        let withdrawn = |bundle: &Bundle| {
+            revocations
+                .known()
+                .is_some_and(|revoked| revoked.desktop(bundle.built))
+        };
+        let bundle = match load(&revocations.primary(), &dir) {
+            Ok(bundle) => bundle.filter(|bundle| !withdrawn(bundle)).map(Arc::new),
             Err(error) => {
                 tracing::warn!(%error, "ignoring the saved desktop");
                 None
@@ -92,7 +94,7 @@ impl Desktop {
             url,
             dev,
             dir,
-            key,
+            revocations,
             http: http_client(extra_ca)?,
             store,
             bundle: RwLock::new(bundle),
@@ -162,9 +164,26 @@ impl Desktop {
     }
 
     async fn refresh(&self) -> Result<()> {
+        let revoked = self
+            .revocations
+            .fresh()
+            .await
+            .map_err(AppError::Innatical)?;
+        if self
+            .current()
+            .is_some_and(|bundle| revoked.desktop(bundle.built))
+        {
+            tracing::warn!("the saved desktop was withdrawn");
+            *self.bundle.write().unwrap() = None;
+        }
         let raw = self.fetch("manifest.json", MAX_MANIFEST).await?;
         let signature = self.fetch("manifest.sig", MAX_SIGNATURE).await?;
-        let manifest = open(&self.key, &raw, &signature)?;
+        let manifest = open(&self.revocations.primary(), &raw, &signature)?;
+        if revoked.desktop(manifest.built) {
+            return Err(AppError::Innatical(
+                "the published desktop was withdrawn".into(),
+            ));
+        }
         if self.current().is_some_and(|b| b.built >= manifest.built) {
             return Ok(());
         }
@@ -425,12 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_key_parses() {
-        let key = STANDARD.decode(PUBLIC_KEY.trim()).unwrap();
-        assert_eq!(key.len(), 1952);
-    }
-
-    #[test]
     fn opens_only_signed_manifests() {
         let raw = manifest(&[(ENTRY, b"js"), ("innatical-web_bg.wasm", b"wasm")]);
         let (key, signature) = signed(&raw);
@@ -438,7 +451,7 @@ mod tests {
         let mut tampered = raw.clone();
         tampered[2] ^= 1;
         assert!(open(&key, &tampered, &signature).is_err());
-        let pinned = STANDARD.decode(PUBLIC_KEY.trim()).unwrap();
+        let pinned = Revocations::new(None).unwrap().primary();
         assert!(open(&pinned, &raw, &signature).is_err());
     }
 

@@ -8,6 +8,8 @@ use rustls::crypto::aws_lc_rs;
 use serde::Deserialize;
 use tokio::time::timeout;
 
+use crate::revoke::Revocations;
+
 const RELEASES: &str = "https://api.github.com/repos/innatical/os/releases?per_page=100";
 pub const DOWNLOAD: &str = "https://github.com/innatical/os/releases/download";
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -101,11 +103,14 @@ struct Asset {
     name: String,
 }
 
-pub async fn versions(beta: bool) -> Result<Vec<Version>, String> {
+pub async fn versions(beta: bool, revocations: &Revocations) -> Result<Vec<Version>, String> {
+    let revoked = revocations.fresh().await?;
     let body = get(RELEASES).await?;
     let releases: Vec<Release> = serde_json::from_slice(&body)
         .map_err(|e| format!("couldn't read the list of releases: {e}"))?;
-    Ok(published(releases, beta))
+    let mut versions = published(releases, beta);
+    versions.retain(|version| !revoked.os(version));
+    Ok(versions)
 }
 
 fn published(releases: Vec<Release>, beta: bool) -> Vec<Version> {
@@ -126,11 +131,21 @@ fn published(releases: Vec<Release>, beta: bool) -> Vec<Version> {
     versions
 }
 
-pub async fn choose(wanted: Option<&str>, beta: bool) -> Result<Version, String> {
-    let versions = versions(true).await?;
+pub async fn choose(
+    wanted: Option<&str>,
+    beta: bool,
+    revocations: &Revocations,
+) -> Result<Version, String> {
+    let versions = versions(true, revocations).await?;
     match wanted {
         Some(text) => {
             let wanted = Version::parse(text).ok_or_else(|| format!("{text} isn't a version"))?;
+            if revocations
+                .known()
+                .is_some_and(|revoked| revoked.os(&wanted))
+            {
+                return Err(format!("{wanted} was withdrawn and can't be installed"));
+            }
             versions
                 .into_iter()
                 .find(|version| *version == wanted)
@@ -161,7 +176,7 @@ pub async fn installer(version: &Version) -> Result<String, String> {
     Ok(script)
 }
 
-async fn get(url: &str) -> Result<Bytes, String> {
+pub(crate) async fn get(url: &str) -> Result<Bytes, String> {
     timeout(TIMEOUT, follow(url))
         .await
         .map_err(|_| format!("{url} took too long"))?

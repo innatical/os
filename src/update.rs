@@ -2,6 +2,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,6 +14,7 @@ use crate::{
     VERSION,
     error::{AppError, Result},
     release::{self, Version},
+    revoke::Revocations,
 };
 
 const FRESH: Duration = Duration::from_secs(10 * 60);
@@ -22,6 +24,7 @@ const INNOS: &str = "/usr/local/bin/innos";
 
 pub struct Updater {
     dir: PathBuf,
+    revocations: Arc<Revocations>,
     releases: Mutex<Option<(Instant, Vec<Version>)>>,
 }
 
@@ -44,6 +47,7 @@ pub struct View {
     version: &'static str,
     supported: bool,
     beta: bool,
+    revoked: bool,
     available: Option<String>,
     unreachable: bool,
     state: State,
@@ -72,9 +76,10 @@ fn newest(versions: &[Version], beta: bool) -> Option<&Version> {
 }
 
 impl Updater {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, revocations: Arc<Revocations>) -> Self {
         Self {
             dir: data_dir.join("update"),
+            revocations,
             releases: Mutex::default(),
         }
     }
@@ -105,7 +110,7 @@ impl Updater {
                 return Ok(versions.clone());
             }
         }
-        let versions = release::versions(true).await?;
+        let versions = release::versions(true, &self.revocations).await?;
         *cached = Some((Instant::now(), versions.clone()));
         Ok(versions)
     }
@@ -159,6 +164,11 @@ impl Updater {
             version: VERSION,
             supported,
             beta,
+            revoked: Version::parse(VERSION).is_some_and(|current| {
+                self.revocations
+                    .known()
+                    .is_some_and(|revoked| revoked.os(&current))
+            }),
             available: releases
                 .as_ref()
                 .ok()
@@ -258,7 +268,7 @@ mod tests {
     fn updater() -> (Updater, PathBuf) {
         let dir = env::temp_dir().join(format!("innos-update-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("update")).unwrap();
-        (Updater::new(&dir), dir)
+        (Updater::new(&dir, Revocations::new(None).unwrap()), dir)
     }
 
     fn pend(updater: &Updater, version: &str, started_at: u64) {

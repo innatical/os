@@ -33,6 +33,7 @@ pub mod pull;
 pub mod ratelimit;
 pub mod release;
 pub mod remote;
+pub mod revoke;
 pub mod sdk;
 pub mod seat;
 pub mod seats;

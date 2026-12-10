@@ -26,6 +26,10 @@ up api="real":
     echo "http://localhost:8090 on the {{api}} API"
     docker compose -p "innos-{{api}}" exec -T innos innos setup-code 2>/dev/null || true
 
+# Print the version for the next release, like 26.50.0. `just next-version beta` gives the next pre-release.
+next-version kind="":
+    packaging/next-version.sh {{kind}}
+
 # Build the apps that ship inside innos, like Notes, into builtin/.
 builtin:
     apps/build.sh

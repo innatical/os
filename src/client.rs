@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::{
     front,
     release::{self, Version},
+    revoke::Revocations,
 };
 
 pub const USAGE: &str = "usage: inn os connect <server>
@@ -90,7 +91,12 @@ impl Options {
         if self.archive.is_some() {
             return Ok(None);
         }
-        let version = block(release::choose(self.version.as_deref(), self.beta))?;
+        let revocations = Revocations::new(None)?;
+        let version = block(release::choose(
+            self.version.as_deref(),
+            self.beta,
+            &revocations,
+        ))?;
         let installer = block(release::installer(&version))?;
         Ok(Some((installer, version)))
     }
@@ -129,7 +135,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 fn versions(beta: bool) -> Result<()> {
-    let versions = block(release::versions(beta))?;
+    let versions = block(release::versions(beta, &*Revocations::new(None)?))?;
     if versions.is_empty() {
         println!("There are no releases yet.");
     }

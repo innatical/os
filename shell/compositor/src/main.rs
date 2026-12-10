@@ -13,6 +13,7 @@ mod picker;
 mod render;
 mod settings;
 mod state;
+mod ui;
 mod winit;
 mod wm;
 
@@ -98,7 +99,10 @@ fn start_x11(wayland: &std::ffi::OsStr) -> Option<String> {
 const VULKAN_ICDS: &str = "/usr/share/vulkan/icd.d";
 
 pub(crate) fn start_native(state: &mut State) {
-    let program = std::env::var_os("INNOS_SHELL_NATIVE").unwrap_or_else(|| "innos-shell-ui".into());
+    let bundled = std::env::var_os("INNOS_SHELL_NATIVE").unwrap_or_else(|| "innos-shell-ui".into());
+    let candidates = ui::candidates(std::path::Path::new(ui::UPDATES), bundled);
+    let program = ui::pick(&candidates, state.native_failures).as_os_str().to_owned();
+    let path = program.clone();
     let started = (|| -> io::Result<Child> {
         let (bridge, bridge_native) = UnixStream::pair()?;
         let (wayland, wayland_native) = UnixStream::pair()?;
@@ -112,7 +116,7 @@ pub(crate) fn start_native(state: &mut State) {
     })();
     match started {
         Ok(child) => {
-            tracing::info!(pid = child.id(), attempt = state.native_failures + 1, "started innos-shell-ui");
+            tracing::info!(pid = child.id(), attempt = state.native_failures + 1, program = ?path, "started innos-shell-ui");
             state.native_child = Some(child);
             state.native_runs += 1;
             let run = state.native_runs;
@@ -145,7 +149,8 @@ fn crash_marker() -> Option<std::path::PathBuf> {
 
 // After the desktop crashes once in a login, it draws in software from then on.
 fn spawn_view(url: &str, wayland: UnixStream, bridge: UnixStream, display: &std::ffi::OsStr) -> io::Result<Child> {
-    let program = std::env::var_os("INNOS_SHELL_VIEW").unwrap_or_else(|| "innos-shell-ui".into());
+    let bundled = std::env::var_os("INNOS_SHELL_VIEW").unwrap_or_else(|| "innos-shell-ui".into());
+    let program = ui::candidates(std::path::Path::new(ui::UPDATES), bundled).swap_remove(0).into_os_string();
     let crashed = crash_marker().is_some_and(|marker| marker.exists());
     let channel = innos::child_channel();
     let mut command = spawn_command(program, Some(url), &wayland, &bridge, channel.as_ref());

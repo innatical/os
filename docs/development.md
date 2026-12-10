@@ -11,7 +11,7 @@ cargo build --release --locked
 
 You get a single binary at `target/release/innos` with the UI built in.
 
-## Desktop
+## Desktop on a server
 
 On its own, without Cloud, the server downloads the innatical desktop from `desktop_url` and serves it once you've made your account. Every download must be signed by innatical's key, which is built into innatical OS, and every file must match the signed list, or the server keeps what it had. The desktop isn't open source and isn't part of this repository. Until one has been downloaded, and always at `/basic`, you get the basic page from this repository.
 
@@ -30,11 +30,14 @@ docker compose exec innos inn os setup-code
 
 Works on macOS and Linux. Open http://localhost:8090 and enter the code. It runs its own Docker inside, so test apps don't mix with your containers. Only ports 8080 to 8099 are published, so use those for apps. To wipe everything, run `docker compose down --volumes`.
 
-With [just](https://just.systems), `just up` runs it on the real API and `just up dev` on the one running on your machine at `https://api.innatical.test` (`just dev` in the backend repo). Each keeps its own data. `just reset real` or `just reset dev` wipes one.
+With [just](https://just.systems):
 
-The container downloads the signed desktop from innatical Cloud. If you work on the desktop, copy `.env.example` to `.env` to load it from the frontend's dev server instead (`bun run dev` in the frontend repo). `INNOS_DESKTOP_URL` uses the signed build it makes as you edit, picked up within a minute, and `INNOS_DESKTOP_DEV` loads its source with hot reload, at the server's own address and its Cloud address. The container resolves `innatical.test` and `api.innatical.test` to your machine, and `just up` copies portless's certificate authority into `dev/` so it trusts them (`dev_ca` in the config, or `INNOS_DEV_CA`). With `just up dev`, it also reaches your local relay (`just relay` in the backend repo) through `host.docker.internal:8443` (`relay_connect`, or `INNOS_RELAY_CONNECT`), and trusts the backend's dev certificate authority for it.
-
-See [Working on the desktop](#working-on-the-desktop).
+- `just up` runs it on the real API, and `just up dev` on the backend running on your machine at `https://api.innatical.test` (`just dev` in the backend repo). Each keeps its own data; `just reset real` or `just reset dev` wipes one.
+- The container downloads the signed desktop from innatical Cloud. To work on the desktop, copy `.env.example` to `.env` and run `bun run dev` in the frontend repo:
+  - `INNOS_DESKTOP_URL` uses the signed build it makes as you edit, picked up within a minute.
+  - `INNOS_DESKTOP_DEV` loads its source with hot reload, at the server's own address and its Cloud address. See [Working on the desktop](#working-on-the-desktop).
+- The container resolves `innatical.test` and `api.innatical.test` to your machine. `just up` copies portless's certificate authority into `dev/` so it trusts them (`dev_ca`, or `INNOS_DEV_CA`).
+- With `just up dev` it also reaches your local relay (`just relay` in the backend repo) at `host.docker.internal:8443` (`relay_connect`, or `INNOS_RELAY_CONNECT`), and trusts the backend's dev certificate authority for it.
 
 The container is privileged, so don't run a real server this way.
 
@@ -50,6 +53,19 @@ cargo run --locked -- --config dev/config.json
 To try this checkout on a real server, run `just deploy user@server`. It builds for the server's architecture in Docker, uploads the build over ssh and installs it, so it needs Docker and ssh access with sudo. Builds for the other architecture compile natively with Zig instead of under emulation. `inn version` on the server shows the commit it was built from. `inn os update` takes it back to a release.
 
 The tests build the example native app in `sdk/`, which needs `rustup target add wasm32-wasip2`. Native apps are loaded from `native/<id>/` in the data folder. See [`sdk/DESIGN.md`](../sdk/DESIGN.md) for how they work.
+
+## Desktop shell
+
+The desktop edition runs innos under the shell in [`shell/`](../shell): a Wayland compositor plus `innos-shell-ui`, which draws the desktop natively and lives in the frontend repo's `native/` folder. Run these from `shell/`:
+
+| Command | For |
+| --- | --- |
+| `just run` | The compositor on a test page in Docker, at `vnc://localhost:5900` (password `innos`) |
+| `just desktop` | The shell on the real desktop, with its own innos. Run `bun run dev` in the frontend first. |
+| `just iso-pc dev`, then `just usb` | A dev USB stick for a PC |
+| `just push` | Copies your checkout onto a PC booted from that stick |
+
+To work on the native UI, build it with `just linux` in the frontend's `native/` folder; `just shell` and `just desktop` there run it under the compositor. See [the shell's README](../shell/README.md) for the rest.
 
 ## Release
 

@@ -40,7 +40,9 @@ impl Protector {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("vault-key.json"),
-            systemd: Path::new("/run/systemd/system").is_dir() && which("systemd-creds"),
+            systemd: unsafe { libc::geteuid() } == 0
+                && Path::new("/run/systemd/system").is_dir()
+                && which("systemd-creds"),
         }
     }
 
@@ -66,7 +68,7 @@ impl Protector {
 
     pub async fn save(&self, secret: &[u8]) -> Result<Protection> {
         let (protection, sealed) = if !self.systemd {
-            tracing::warn!("systemd-creds isn't available, so the vault key is stored unprotected");
+            tracing::warn!("systemd-creds isn't available to this user, so the vault key is stored unprotected");
             (Protection::None, secret.to_vec())
         } else if self.creds(&["has-tpm2"], &[]).await.is_ok() {
             let args = [

@@ -761,6 +761,35 @@ impl Remote {
         self.visit_keys.visitor(token, &issuer?, host, link, secret)
     }
 
+    pub async fn linux_app(&self, id: &str) -> Result<Bytes> {
+        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
+        let uri = format!(
+            "{}/store/linux/app/{}",
+            self.api_url,
+            crate::linux::encode(id)
+        )
+        .parse()
+        .map_err(|e| failed(&e))?;
+        let fetch = async {
+            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
+            }
+            if !response.status().is_success() {
+                return Err(AppError::Api(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "store_unavailable",
+                ));
+            }
+            Limited::new(response.into_body(), MAX_STORE)
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .map_err(|e| failed(&e))
+        };
+        timeout(TIMEOUT, fetch).await.map_err(|e| failed(&e))?
+    }
+
     pub async fn linux_search(&self, query: &str) -> Result<Bytes> {
         let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
         let query: String = query.chars().take(80).collect();

@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::http::StatusCode;
@@ -19,6 +19,7 @@ use tokio::{
 use crate::error::{AppError, Result};
 
 const REMOTE: &str = "flathub";
+const RECHECK: Duration = Duration::from_secs(60 * 60);
 const TAIL: usize = 8192;
 const ICON_PREFIXES: [&str; 3] = [
     "data:image/png;base64,",
@@ -38,6 +39,13 @@ pub struct Installed {
 pub enum Action {
     Install,
     Remove,
+    Update,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Update {
+    pub id: String,
+    pub version: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -57,6 +65,8 @@ pub struct Status {
     pub arch: Option<String>,
     pub installed: Vec<Installed>,
     pub busy: Vec<Busy>,
+    pub updates: Vec<Update>,
+    pub checking: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -93,9 +103,19 @@ struct Job {
 }
 
 #[derive(Default)]
+struct Checked {
+    at: Option<Instant>,
+    running: bool,
+    updates: Vec<Update>,
+}
+
+type Updates = Arc<Mutex<Checked>>;
+
+#[derive(Default)]
 pub struct Linux {
     jobs: Jobs,
     generation: AtomicU64,
+    updates: Updates,
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -194,6 +214,47 @@ pub fn parse_list(text: &str) -> Vec<Installed> {
         .collect()
 }
 
+pub fn parse_updates(text: &str) -> Vec<Update> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next()?.trim();
+            valid_id(id).then(|| Update {
+                id: id.to_owned(),
+                version: fields.next().unwrap_or("").trim().to_owned(),
+            })
+        })
+        .collect()
+}
+
+async fn find_updates() -> std::result::Result<Vec<Update>, String> {
+    let args = ["remote-ls", "--system", "--updates", "--app", "--columns=application,version"];
+    let (child, _) = spawn_outside("innos-flatpak-updates", &args).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    finish(out).map(|text| parse_updates(&text))
+}
+
+fn check_updates(updates: &Updates) {
+    {
+        let mut checked = updates.lock().unwrap();
+        if checked.running {
+            return;
+        }
+        checked.running = true;
+    }
+    let updates = updates.clone();
+    tokio::spawn(async move {
+        let found = find_updates().await;
+        let mut checked = updates.lock().unwrap();
+        checked.running = false;
+        checked.at = Some(Instant::now());
+        match found {
+            Ok(found) => checked.updates = found,
+            Err(error) => tracing::warn!(error, "checking for flatpak updates"),
+        }
+    });
+}
+
 fn digits_before(bytes: &[u8], end: usize) -> Option<u32> {
     let start = bytes[..end]
         .iter()
@@ -277,6 +338,8 @@ impl Linux {
                 arch: None,
                 installed: Vec::new(),
                 busy: Vec::new(),
+                updates: Vec::new(),
+                checking: false,
             };
         };
         let installed = flatpak(&[
@@ -288,6 +351,23 @@ impl Linux {
         .await
         .map(|text| parse_list(&text))
         .unwrap_or_default();
+        let stale = {
+            let checked = self.updates.lock().unwrap();
+            !checked.running && checked.at.is_none_or(|at| at.elapsed() > RECHECK)
+        };
+        if stale {
+            check_updates(&self.updates);
+        }
+        let (updates, checking) = {
+            let checked = self.updates.lock().unwrap();
+            let updates = checked
+                .updates
+                .iter()
+                .filter(|u| installed.iter().any(|i| i.id == u.id))
+                .cloned()
+                .collect();
+            (updates, checked.running)
+        };
         Status {
             available: true,
             arch: Some(arch.trim().to_owned()),
@@ -299,7 +379,13 @@ impl Linux {
                 .values()
                 .map(|job| job.busy.clone())
                 .collect(),
+            updates,
+            checking,
         }
+    }
+
+    pub fn check(&self) {
+        check_updates(&self.updates);
     }
 
     pub fn start(&self, id: &str, action: Action, meta: Meta) -> Result<()> {
@@ -343,7 +429,7 @@ impl Linux {
                 stop: Some(stop),
             },
         );
-        tokio::spawn(run(self.jobs.clone(), id, action, generation, stopped));
+        tokio::spawn(run(self.jobs.clone(), self.updates.clone(), id, action, generation, stopped));
     }
 
     pub async fn pause(&self, id: &str) -> Result<()> {
@@ -385,7 +471,7 @@ impl Linux {
         let stop = {
             let mut jobs = self.jobs.lock().unwrap();
             let job = jobs.get(id).ok_or_else(not_found)?;
-            if !matches!(job.busy.action, Action::Install) || job.busy.error.is_some() {
+            if !matches!(job.busy.action, Action::Install | Action::Update) || job.busy.error.is_some() {
                 return Err(conflict("not_running"));
             }
             jobs.remove(id).and_then(|job| job.stop)
@@ -403,6 +489,7 @@ impl Linux {
 
 async fn run(
     jobs: Jobs,
+    updates: Updates,
     id: String,
     action: Action,
     generation: u64,
@@ -411,6 +498,7 @@ async fn run(
     let args = match action {
         Action::Install => vec!["install", "--system", "--noninteractive", "-y", REMOTE, &id],
         Action::Remove => vec!["uninstall", "--system", "--noninteractive", "-y", &id],
+        Action::Update => vec!["update", "--system", "--noninteractive", "-y", &id],
     };
     let (mut child, unit) = match spawn_outside(&unit_name(&id), &args) {
         Ok(spawned) => spawned,
@@ -431,6 +519,9 @@ async fn run(
                 Ok(_) => Err(last_line(&tail)),
                 Err(error) => Err(error.to_string()),
             };
+            if result.is_ok() && matches!(action, Action::Update | Action::Remove) {
+                updates.lock().unwrap().updates.retain(|u| u.id != id);
+            }
             settle(&jobs, &id, generation, result).await;
         }
         Ok(done) = &mut stop => {
@@ -554,6 +645,18 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].name, "Firefox");
         assert_eq!(found[1].version, "1.0.0.85");
+    }
+
+    #[test]
+    fn reads_flatpak_updates() {
+        let text = "org.mozilla.firefox\t148.0\nnot-an-id\t1\ncom.valvesoftware.Steam\t\n";
+        assert_eq!(
+            parse_updates(text),
+            vec![
+                Update { id: "org.mozilla.firefox".into(), version: "148.0".into() },
+                Update { id: "com.valvesoftware.Steam".into(), version: String::new() },
+            ]
+        );
     }
 
     #[test]

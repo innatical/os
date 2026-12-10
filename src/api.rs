@@ -111,6 +111,9 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/linux/{id}/pause", post(linux_pause))
         .route("/linux/{id}/resume", post(linux_resume))
         .route("/linux/{id}/cancel", post(linux_cancel))
+        .route("/linux/{id}/update", post(linux_update))
+        .route("/linux/check", post(linux_check))
+        .route("/linux/app/{id}", get(linux_app))
         .route("/remote", get(remote).delete(unlink))
         .route("/remote/pair", post(pair))
         .route("/remote/confirm", post(confirm_pairing))
@@ -1026,6 +1029,34 @@ async fn linux_remove(
         .linux
         .start(&id, crate::linux::Action::Remove, crate::linux::Meta::default())?;
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn linux_update(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    state
+        .linux
+        .start(&id, crate::linux::Action::Update, crate::linux::Meta::default())?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn linux_check(State(state): State<AppState>, _: Admin) -> StatusCode {
+    state.linux.check();
+    StatusCode::ACCEPTED
+}
+
+async fn linux_app(
+    State(state): State<AppState>,
+    _: SignedIn,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    if !crate::linux::valid_id(&id) {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+    }
+    let found = state.remote.linux_app(&id).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], found).into_response())
 }
 
 async fn linux_dismiss(

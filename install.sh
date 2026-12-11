@@ -2,6 +2,7 @@
 set -eu
 
 RELEASES=https://github.com/innatical/os/releases/latest/download
+CHECKSUMS=
 DOCKER_REPO=https://download.docker.com/linux
 DOCKER_PACKAGES="docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
 DOCKER_SOCKET=/var/run/docker.sock
@@ -61,14 +62,24 @@ get_innos() {
     tar -xzf "$tmp/$archive" -C "$tmp" innos innos.service || die "$archive isn't an innatical OS archive"
 }
 
+sha256() {
+    if has sha256sum; then
+        sha256sum "$1"
+    else
+        shasum -a 256 "$1"
+    fi | cut -d ' ' -f 1
+}
+
 download() {
     fetch "$RELEASES/$1" "$tmp/$1"
-    fetch "$RELEASES/$1.sha256" "$tmp/$1.sha256"
-    if has sha256sum; then
-        (cd "$tmp" && sha256sum -c "$1.sha256" >/dev/null)
+    if [ -n "$CHECKSUMS" ]; then
+        expected=$(printf '%s\n' $CHECKSUMS | awk -F : -v name="$1" '$1 == name { print $2 }')
+        [ -n "$expected" ] || die "this installer has no checksum for $1"
     else
-        (cd "$tmp" && shasum -a 256 -c "$1.sha256" >/dev/null)
-    fi || die "the download doesn't match its checksum"
+        fetch "$RELEASES/$1.sha256" "$tmp/$1.sha256"
+        expected=$(cut -d ' ' -f 1 "$tmp/$1.sha256")
+    fi
+    [ "$(sha256 "$tmp/$1")" = "$expected" ] || die "the download doesn't match its checksum"
 }
 
 install_client() {

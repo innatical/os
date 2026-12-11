@@ -1,5 +1,7 @@
 use std::{cmp::Ordering, fmt, time::Duration};
 
+use ::aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, Uri, body::Bytes, header};
 use hyper_rustls::HttpsConnectorBuilder;
@@ -12,6 +14,8 @@ use crate::revoke::Revocations;
 
 const RELEASES: &str = "https://api.github.com/repos/innatical/os/releases?per_page=100";
 pub const DOWNLOAD: &str = "https://github.com/innatical/os/releases/download";
+const CONTEXT: &[u8] = b"innatical os\n";
+const KEY: &str = include_str!("os.pub");
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -121,7 +125,7 @@ fn published(releases: Vec<Release>, beta: bool) -> Vec<Version> {
             release
                 .assets
                 .iter()
-                .any(|asset| asset.name == "install.sh")
+                .any(|asset| asset.name == "install.sh.sig")
         })
         .filter(|release| release.tag_name.starts_with('v'))
         .filter_map(|release| Version::parse(&release.tag_name))
@@ -166,6 +170,12 @@ pub async fn choose(
 
 pub async fn installer(version: &Version) -> Result<String, String> {
     let body = get(&format!("{DOWNLOAD}/v{version}/install.sh")).await?;
+    let signature = get(&format!("{DOWNLOAD}/v{version}/install.sh.sig")).await?;
+    if !signed(KEY, &body, &signature) {
+        return Err(format!(
+            "the installer for {version} isn't signed by innatical"
+        ));
+    }
     let script = String::from_utf8(body.to_vec())
         .map_err(|_| format!("the installer for {version} isn't a script"))?;
     if !script.contains(&format!("\nRELEASES={DOWNLOAD}/v{version}\n")) {
@@ -174,6 +184,17 @@ pub async fn installer(version: &Version) -> Result<String, String> {
         ));
     }
     Ok(script)
+}
+
+fn signed(key: &str, script: &[u8], signature: &[u8]) -> bool {
+    let Ok(key) = STANDARD.decode(key.trim()) else {
+        return false;
+    };
+    let mut message = CONTEXT.to_vec();
+    message.extend_from_slice(script);
+    UnparsedPublicKey::new(&ML_DSA_65, &key)
+        .verify(&message, signature)
+        .is_ok()
 }
 
 pub(crate) async fn get(url: &str) -> Result<Bytes, String> {
@@ -259,12 +280,16 @@ mod tests {
         let release = |tag: &str, draft: bool, built: bool| Release {
             tag_name: tag.into(),
             draft,
-            assets: built
-                .then(|| Asset {
-                    name: "install.sh".into(),
-                })
-                .into_iter()
-                .collect(),
+            assets: [
+                "install.sh",
+                if built {
+                    "install.sh.sig"
+                } else {
+                    "innos.tar.gz"
+                },
+            ]
+            .map(|name| Asset { name: name.into() })
+            .into(),
         };
         let releases = || {
             vec![
@@ -283,5 +308,24 @@ mod tests {
             names(published(releases(), true)),
             ["0.2.0", "0.2.0-beta.1", "0.1.0"]
         );
+    }
+
+    #[test]
+    fn trusts_only_installers_signed_with_the_os_key() {
+        use ::aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32]).unwrap();
+        let key = STANDARD.encode(pair.public_key().as_ref());
+        let script = b"#!/bin/sh\nRELEASES=x\n";
+        let mut message = CONTEXT.to_vec();
+        message.extend_from_slice(script);
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let len = pair.sign(&message, &mut signature).unwrap();
+        signature.truncate(len);
+
+        assert!(signed(&key, script, &signature));
+        assert!(!signed(&key, b"#!/bin/sh\nRELEASES=y\n", &signature));
+        assert!(!signed(KEY, script, &signature));
+        assert_eq!(STANDARD.decode(KEY.trim()).unwrap().len(), 1952);
     }
 }

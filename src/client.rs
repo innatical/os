@@ -36,7 +36,6 @@ Without a server, update changes the machine it runs on, so run it there with su
 update installs the newest release unless you pick one. --beta includes pre-releases.";
 
 const INSTALLER: &str = include_str!("../install.sh");
-const LATEST: &str = "RELEASES=https://github.com/innatical/os/releases/latest/download";
 const INNOS: &str = "/usr/local/bin/innos";
 const PORT: u16 = 8090;
 
@@ -121,7 +120,11 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 } else {
                     None
                 };
-                let installer = installer.unwrap_or_else(|| installer_for(archive.is_none()));
+                let installer = match installer {
+                    Some(installer) => installer,
+                    None if archive.is_none() => this_release()?,
+                    None => INSTALLER.into(),
+                };
                 install_with = Some((installer, archive));
             }
             let mut ssh = Ssh::open(server)?;
@@ -429,16 +432,11 @@ fn ask(prompt: &str) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
-fn installer_for(pinned: bool) -> String {
-    let release = format!(
-        "RELEASES=https://github.com/innatical/os/releases/download/v{}",
-        env!("CARGO_PKG_VERSION")
-    );
-    if pinned {
-        INSTALLER.replacen(LATEST, &release, 1)
-    } else {
-        INSTALLER.into()
-    }
+fn this_release() -> Result<String> {
+    let version = Version::parse(env!("CARGO_PKG_VERSION")).ok_or("this build has no version")?;
+    block(release::installer(&version)).map_err(|e| {
+        format!("{e}. Install a release with --version, or a build of your own with --archive.")
+    })
 }
 
 fn install(ssh: &Ssh, sudo: &Sudo, installer: &str, archive: Option<&[u8]>) -> Result<()> {
@@ -781,13 +779,5 @@ mod tests {
             Ok(true)
         );
         assert_eq!(should_install("s", installed(), None, false), Ok(true));
-    }
-
-    #[test]
-    fn pins_the_installer_to_this_release() {
-        assert!(INSTALLER.contains(LATEST));
-        let pinned = installer_for(true);
-        assert!(!pinned.contains(LATEST));
-        assert!(pinned.contains(&format!("/download/v{}", env!("CARGO_PKG_VERSION"))));
     }
 }

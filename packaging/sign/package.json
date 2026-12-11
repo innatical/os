@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1"
+  }
+}

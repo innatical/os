@@ -40,8 +40,8 @@ export function signed(manifest, secretKey) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [dir, build] = process.argv.slice(2);
   if (!dir || !build) throw new Error("usage: bun shell/ui/scripts/sign/sign.js <dir> <os commit>");
-  const seed = Buffer.from(process.env.DESKTOP_SIGNING_KEY ?? "", "base64url");
-  if (seed.length !== 32) throw new Error("DESKTOP_SIGNING_KEY isn't a desktop signing key");
+  const seed = Buffer.from(process.env.UI_SIGNING_KEY ?? "", "base64url");
+  if (seed.length !== 32) throw new Error("UI_SIGNING_KEY isn't a UI signing key");
   const manifest = shellManifest({
     dir: resolve(dir),
     build,

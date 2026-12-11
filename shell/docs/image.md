@@ -10,7 +10,7 @@ just iso
 
 Builds `image/out/innos-shell-arm64.iso`. It sets innos up and opens the installer. "Try innatical OS" in the boot menu starts the desktop instead, signed in as `demo` / `innatical-demo`.
 
-- The desktop comes from the frontend checkout next to this repo, signed with your desktop signing key. innos comes from the `innos-dev` image that `just up` builds.
+- The desktop comes from the frontend checkout next to this repo, signed with your UI signing key. innos comes from the `innos-dev` image that `just up` builds.
 - Store apps that need Docker don't work yet; the image has no Docker.
 - **UTM on Apple silicon:** new VM, Virtualize, Linux, Apple Virtualization off, the ISO as boot image, 4 GB of memory, default display.
 - **QEMU:** `just vm`, at `vnc://localhost:5901`.

@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use crate::release::{self, Version};
 
 const CONTEXT: &[u8] = b"innatical revocations\n";
-const PRIMARY: &str = include_str!("desktop.pub");
+const PRIMARY: &str = include_str!("ui.pub");
 const BACKUP: &str = include_str!("backup.pub");
 const URL: &str = "https://cloud.innatical.com/desktop/revoked";
 const RECHECK: Duration = Duration::from_secs(3600);

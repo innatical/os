@@ -2733,6 +2733,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "innatical-web"
+version = "0.1.0"
+dependencies = [
+ "api",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "gpui_platform_web",
+ "js-sys",
+ "serde_json",
+ "ui",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "innos-shell-protocol"
 version = "0.1.0"
 dependencies = [

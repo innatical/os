@@ -5,7 +5,7 @@
 | Program | Repo | Job |
 | --- | --- | --- |
 | `innos-shell` | this one | The compositor, built on Smithay. Owns every window. |
-| `innos-shell-ui` | frontend (closed) | Draws the desktop natively with GPUI: home screen, app windows like Files and Settings, dock, top bar, welcome flow and installer. |
+| `innos-shell-ui` | this one, `ui/` | Draws the desktop natively with GPUI: home screen, app windows like Files and Settings, dock, top bar, welcome flow and installer. |
 | `innos-shell-view` | this one | The same desktop in WPE WebKit. For development against a separate innos, and for sign-in flows on the image. |
 | `innos-installer` | this one | Root service behind the install flow. See [Installing](installer.md). |
 | `innos-portal` | this one | File pickers for Linux apps. |

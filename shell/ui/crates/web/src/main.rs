@@ -1,0 +1,505 @@
+#![cfg_attr(target_family = "wasm", no_main)]
+
+#[cfg(target_family = "wasm")]
+mod memory;
+
+#[cfg(target_family = "wasm")]
+mod web {
+    use std::{rc::Rc, sync::Arc};
+
+    use gpui::{App, AppContext, Application, WindowOptions, prelude::*};
+    use ui::{Assets, Desktop, Session};
+
+    const TOKEN: &str = "innos-token";
+
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.local_storage().ok()?
+    }
+
+    fn prefs() -> ui::prefs::Prefs {
+        let system_dark = web_sys::window()
+            .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
+            .is_some_and(|m| m.matches());
+        let read = |key: &str| storage().and_then(|s| s.get_item(key).ok().flatten());
+        let mode = read(ui::prefs::MODE_KEY)
+            .and_then(|m| ui::prefs::Mode::named(&m))
+            .unwrap_or(ui::prefs::Mode::Dark);
+        let look = read(ui::prefs::LOOK_KEY)
+            .and_then(|l| serde_json::from_str(&l).ok())
+            .unwrap_or_default();
+        ui::prefs::Prefs::new(
+            look,
+            mode,
+            system_dark,
+            false,
+            std::rc::Rc::new(|key: &str, value: Option<String>| {
+                if let Some(storage) = storage() {
+                    let _ = match value {
+                        Some(value) => storage.set_item(key, &value),
+                        None => storage.remove_item(key),
+                    };
+                }
+            }),
+        )
+    }
+
+    fn reauth() -> ui::session::Reauth {
+        Rc::new(|| {
+            use wasm_bindgen::{JsCast, closure::Closure};
+            let (send, receive) = futures::channel::oneshot::channel::<bool>();
+            let Some(window) = web_sys::window() else {
+                return Box::pin(async { false });
+            };
+            let (width, height) = (440.0, 600.0);
+            let left = window
+                .screen_x()
+                .ok()
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0)
+                + (window
+                    .outer_width()
+                    .ok()
+                    .and_then(|w| w.as_f64())
+                    .unwrap_or(width)
+                    - width)
+                    / 2.0;
+            let top = window
+                .screen_y()
+                .ok()
+                .and_then(|y| y.as_f64())
+                .unwrap_or(0.0)
+                + (window
+                    .outer_height()
+                    .ok()
+                    .and_then(|h| h.as_f64())
+                    .unwrap_or(height)
+                    - height)
+                    / 2.0;
+            let features = format!("popup,width={width},height={height},left={left},top={top}");
+            let Ok(Some(popup)) = window.open_with_url_and_target_and_features(
+                "/_innatical/confirm",
+                "innatical-confirm",
+                &features,
+            ) else {
+                return Box::pin(async { false });
+            };
+            let send = Rc::new(std::cell::RefCell::new(Some(send)));
+            let origin = window.location().origin().unwrap_or_default();
+            let heard = {
+                let send = send.clone();
+                Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+                    move |event: web_sys::MessageEvent| {
+                        if event.origin() == origin
+                            && event.data().as_string().as_deref() == Some("innatical-confirmed")
+                        {
+                            if let Some(send) = send.borrow_mut().take() {
+                                let _ = send.send(true);
+                            }
+                        }
+                    },
+                )
+            };
+            let _ =
+                window.add_event_listener_with_callback("message", heard.as_ref().unchecked_ref());
+            let watch = Rc::new(std::cell::Cell::new(0));
+            let check = {
+                let send = send.clone();
+                let watch = watch.clone();
+                Closure::<dyn FnMut()>::new(move || {
+                    if popup.closed().unwrap_or(true) {
+                        if let Some(window) = web_sys::window() {
+                            window.clear_interval_with_handle(watch.get());
+                        }
+                        let send = send.clone();
+                        let later = Closure::once_into_js(move || {
+                            if let Some(send) = send.borrow_mut().take() {
+                                let _ = send.send(false);
+                            }
+                        });
+                        if let Some(window) = web_sys::window() {
+                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                later.unchecked_ref(),
+                                300,
+                            );
+                        }
+                    }
+                })
+            };
+            if let Ok(handle) = window.set_interval_with_callback_and_timeout_and_arguments_0(
+                check.as_ref().unchecked_ref(),
+                500,
+            ) {
+                watch.set(handle);
+            }
+            Box::pin(async move {
+                let ok = receive.await.unwrap_or(false);
+                if let Some(window) = web_sys::window() {
+                    let _ = window.remove_event_listener_with_callback(
+                        "message",
+                        heard.as_ref().unchecked_ref(),
+                    );
+                }
+                drop(check);
+                ok
+            })
+        })
+    }
+
+    fn pick_file() -> ui::session::PickFile {
+        Rc::new(|accept, multiple| {
+            Box::pin(async move {
+                use wasm_bindgen::{JsCast, closure::Closure};
+                let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                    return Vec::new();
+                };
+                let Some(input) = document
+                    .create_element("input")
+                    .ok()
+                    .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok())
+                else {
+                    return Vec::new();
+                };
+                input.set_type("file");
+                input.set_accept(accept);
+                input.set_multiple(multiple);
+                let (send, receive) =
+                    futures::channel::oneshot::channel::<Option<web_sys::FileList>>();
+                let send = Rc::new(std::cell::RefCell::new(Some(send)));
+                let picked = {
+                    let send = send.clone();
+                    let input = input.clone();
+                    Closure::<dyn FnMut()>::new(move || {
+                        if let Some(send) = send.borrow_mut().take() {
+                            let _ = send.send(input.files());
+                        }
+                    })
+                };
+                let cancelled = {
+                    let send = send.clone();
+                    Closure::<dyn FnMut()>::new(move || {
+                        if let Some(send) = send.borrow_mut().take() {
+                            let _ = send.send(None);
+                        }
+                    })
+                };
+                let _ = input
+                    .add_event_listener_with_callback("change", picked.as_ref().unchecked_ref());
+                let _ = input
+                    .add_event_listener_with_callback("cancel", cancelled.as_ref().unchecked_ref());
+                input.click();
+                let files = receive.await.ok().flatten();
+                drop((picked, cancelled));
+                let mut out = Vec::new();
+                let Some(files) = files else { return out };
+                for i in 0..files.length() {
+                    let Some(file) = files.get(i) else { continue };
+                    if let Ok(buffer) =
+                        wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await
+                    {
+                        out.push((file.name(), js_sys::Uint8Array::new(&buffer).to_vec()));
+                    }
+                }
+                out
+            })
+        })
+    }
+
+    fn shell() -> Option<ui::session::ShellRequest> {
+        use wasm_bindgen::JsCast;
+        let get = |from: &wasm_bindgen::JsValue, key: &str| {
+            js_sys::Reflect::get(from, &key.into())
+                .ok()
+                .filter(|v| v.is_object() || v.is_function())
+        };
+        let bridge = get(&get(&js_sys::global(), "innos")?, "shell")?;
+        let request: js_sys::Function = get(&bridge, "request")?.dyn_into().ok()?;
+        Some(Rc::new(move |_view: Option<u32>, body: serde_json::Value| {
+            let (bridge, request) = (bridge.clone(), request.clone());
+            Box::pin(async move {
+                let text = |value: &wasm_bindgen::JsValue| {
+                    js_sys::JSON::stringify(value).ok().and_then(|t| t.as_string())
+                };
+                let reason = |error: wasm_bindgen::JsValue| {
+                    error
+                        .dyn_ref::<js_sys::Error>()
+                        .map(|e| String::from(e.message()))
+                        .or_else(|| error.as_string())
+                        .unwrap_or_else(|| "The shell didn't answer.".to_owned())
+                };
+                let argument = js_sys::JSON::parse(&body.to_string()).map_err(reason)?;
+                let promise: js_sys::Promise = request
+                    .call1(&bridge, &argument)
+                    .map_err(reason)?
+                    .dyn_into()
+                    .map_err(reason)?;
+                let value = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(reason)?;
+                Ok(text(&value)
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or(serde_json::Value::Null))
+            })
+        }))
+    }
+
+    fn shell_on() -> Option<ui::session::ShellListen> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let get = |from: &wasm_bindgen::JsValue, key: &str| {
+            js_sys::Reflect::get(from, &key.into())
+                .ok()
+                .filter(|v| v.is_object() || v.is_function())
+        };
+        let bridge = get(&get(&js_sys::global(), "innos")?, "shell")?;
+        let on: js_sys::Function = get(&bridge, "on")?.dyn_into().ok()?;
+        Some(Rc::new(move |_view: Option<u32>, listener: Box<dyn Fn(serde_json::Value)>| {
+            let closure = Closure::<dyn Fn(wasm_bindgen::JsValue)>::new(move |event: wasm_bindgen::JsValue| {
+                let parsed = js_sys::JSON::stringify(&event)
+                    .ok()
+                    .and_then(|t| t.as_string())
+                    .and_then(|t| serde_json::from_str(&t).ok());
+                if let Some(value) = parsed {
+                    listener(value);
+                }
+            });
+            let _ = on.call1(&bridge, closure.as_ref());
+            closure.forget();
+        }))
+    }
+
+    fn watch_visibility(cx: &mut App) {
+        use futures::StreamExt;
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        ui::poll::set_visible(!document.hidden(), cx);
+        let (send, mut receive) = futures::channel::mpsc::unbounded::<bool>();
+        let changed = Closure::<dyn FnMut()>::new({
+            let document = document.clone();
+            move || {
+                let _ = send.unbounded_send(!document.hidden());
+            }
+        });
+        let _ = document
+            .add_event_listener_with_callback("visibilitychange", changed.as_ref().unchecked_ref());
+        changed.forget();
+        cx.spawn(async move |cx| {
+            while let Some(visible) = receive.next().await {
+                cx.update(|cx| ui::poll::set_visible(visible, cx));
+            }
+        })
+        .detach();
+    }
+
+    type Listeners = Rc<std::cell::RefCell<Vec<Box<dyn Fn(f32, f32, ui::session::Picked)>>>>;
+
+    async fn read_file(file: web_sys::File) -> Option<Vec<u8>> {
+        let buffer = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await.ok()?;
+        Some(js_sys::Uint8Array::new(&buffer).to_vec())
+    }
+
+    async fn file_of(entry: &web_sys::FileSystemFileEntry) -> Option<web_sys::File> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let (send, receive) = futures::channel::oneshot::channel();
+        let send = Rc::new(std::cell::RefCell::new(Some(send)));
+        let (ok, fail) = (send.clone(), send);
+        let found = Closure::once(move |file: wasm_bindgen::JsValue| {
+            if let Some(send) = ok.borrow_mut().take() {
+                let _ = send.send(file.dyn_into::<web_sys::File>().ok());
+            }
+        });
+        let failed = Closure::once(move |_: wasm_bindgen::JsValue| {
+            if let Some(send) = fail.borrow_mut().take() {
+                let _ = send.send(None);
+            }
+        });
+        entry.file_with_callback_and_callback(found.as_ref().unchecked_ref(), failed.as_ref().unchecked_ref());
+        let file = receive.await.ok().flatten();
+        drop((found, failed));
+        file
+    }
+
+    async fn children_of(entry: &web_sys::FileSystemDirectoryEntry) -> Vec<web_sys::FileSystemEntry> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let reader = entry.create_reader();
+        let mut all = Vec::new();
+        loop {
+            let (send, receive) = futures::channel::oneshot::channel::<Vec<web_sys::FileSystemEntry>>();
+            let send = Rc::new(std::cell::RefCell::new(Some(send)));
+            let (ok, fail) = (send.clone(), send);
+            let found = Closure::once(move |list: wasm_bindgen::JsValue| {
+                let batch = js_sys::Array::from(&list).iter().filter_map(|e| e.dyn_into().ok()).collect();
+                if let Some(send) = ok.borrow_mut().take() {
+                    let _ = send.send(batch);
+                }
+            });
+            let failed = Closure::once(move |_: wasm_bindgen::JsValue| {
+                if let Some(send) = fail.borrow_mut().take() {
+                    let _ = send.send(Vec::new());
+                }
+            });
+            if reader
+                .read_entries_with_callback_and_callback(found.as_ref().unchecked_ref(), failed.as_ref().unchecked_ref())
+                .is_err()
+            {
+                return all;
+            }
+            let batch = receive.await.unwrap_or_default();
+            drop((found, failed));
+            if batch.is_empty() {
+                return all;
+            }
+            all.extend(batch);
+        }
+    }
+
+    async fn walk(roots: Vec<web_sys::FileSystemEntry>) -> ui::session::Picked {
+        use wasm_bindgen::JsCast;
+        let mut picked = Vec::new();
+        let mut queue: Vec<(String, web_sys::FileSystemEntry)> = roots.into_iter().map(|e| (String::new(), e)).collect();
+        while let Some((prefix, entry)) = queue.pop() {
+            let name = format!("{prefix}{}", entry.name());
+            if entry.is_directory() {
+                let Ok(dir) = entry.dyn_into::<web_sys::FileSystemDirectoryEntry>() else { continue };
+                for child in children_of(&dir).await {
+                    queue.push((format!("{name}/"), child));
+                }
+            } else if let Ok(file) = entry.dyn_into::<web_sys::FileSystemFileEntry>() {
+                if let Some(bytes) = match file_of(&file).await {
+                    Some(file) => read_file(file).await,
+                    None => None,
+                } {
+                    picked.push((name, bytes));
+                }
+            }
+        }
+        picked
+    }
+
+    fn drops() -> Option<ui::session::DropListen> {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let window = web_sys::window()?;
+        let listeners: Listeners = Rc::default();
+        let deliver = listeners.clone();
+        let on_drop = Closure::<dyn Fn(web_sys::DragEvent)>::new(move |event: web_sys::DragEvent| {
+            let Some(data) = event.data_transfer() else { return };
+            let (x, y) = (event.client_x() as f32, event.client_y() as f32);
+            let items = data.items();
+            let entries: Vec<web_sys::FileSystemEntry> = (0..items.length())
+                .filter_map(|i| items.get(i))
+                .filter(|item| item.kind() == "file")
+                .filter_map(|item| item.webkit_get_as_entry().ok().flatten())
+                .collect();
+            let files: Vec<web_sys::File> = data
+                .files()
+                .map(|list| (0..list.length()).filter_map(|i| list.get(i)).collect())
+                .unwrap_or_default();
+            if entries.is_empty() && files.is_empty() {
+                return;
+            }
+            let deliver = deliver.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let picked = if entries.is_empty() {
+                    let mut picked = Vec::new();
+                    for file in files {
+                        let name = file.name();
+                        if let Some(bytes) = read_file(file).await {
+                            picked.push((name, bytes));
+                        }
+                    }
+                    picked
+                } else {
+                    walk(entries).await
+                };
+                if picked.is_empty() {
+                    return;
+                }
+                for listener in deliver.borrow().iter() {
+                    listener(x, y, picked.clone());
+                }
+            });
+        });
+        window.add_event_listener_with_callback("drop", on_drop.as_ref().unchecked_ref()).ok()?;
+        on_drop.forget();
+        Some(Rc::new(move |listener| listeners.borrow_mut().push(listener)))
+    }
+
+    #[wasm_bindgen::prelude::wasm_bindgen(start)]
+    pub fn start() {
+        gpui_platform::web_init();
+        let location = web_sys::window().map(|w| w.location());
+        let agent = web_sys::window()
+            .and_then(|w| w.navigator().user_agent().ok())
+            .unwrap_or_default();
+        ui::set_apple(agent.contains("Mac") || agent.contains("iPhone") || agent.contains("iPad"));
+        let origin = location
+            .as_ref()
+            .and_then(|l| l.origin().ok())
+            .unwrap_or_default();
+        let view = ui::session::View::from_query(
+            &location.as_ref().and_then(|l| l.search().ok()).unwrap_or_default(),
+        );
+        let shell_scheme = location
+            .as_ref()
+            .and_then(|l| l.protocol().ok())
+            .is_some_and(|p| p == "innos:");
+        // The ISO serves the desktop as innos://desktop/ from this machine, so its apps are on localhost.
+        let host = if shell_scheme {
+            "localhost".to_owned()
+        } else {
+            location
+                .as_ref()
+                .and_then(|l| l.hostname().ok())
+                .unwrap_or_default()
+        };
+        let platform = Rc::new(gpui_platform_web::WebPlatform::new(false));
+        let http = Arc::new(platform.fetch_http_client());
+        Application::with_platform(platform)
+            .with_http_client(http)
+            .with_assets(Assets)
+            .run(move |cx: &mut App| {
+                ui::init(cx, prefs()).expect("fonts load");
+                watch_visibility(cx);
+                let api = api::Api::new(&origin, cx.http_client());
+                let shell = shell();
+                let in_shell = shell.is_some();
+                if in_shell && let Some(storage) = storage() {
+                    let _ = storage.remove_item(TOKEN);
+                }
+                api.set_token(storage().filter(|_| !in_shell).and_then(|s| s.get_item(TOKEN).ok().flatten()));
+                cx.set_global(Session {
+                    api,
+                    host: host.into(),
+                    reauth: Some(reauth()),
+                    pick_file: Some(pick_file()),
+                    reload: Some(Rc::new(|| {
+                        if let Some(window) = web_sys::window() {
+                            let _ = window.location().reload();
+                        }
+                    })),
+                    shell,
+                    shell_on: shell_on(),
+                    drops: drops(),
+                    view,
+                });
+                cx.open_window(WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        Desktop::new(
+                            move |token| {
+                                if let Some(storage) = storage() {
+                                    let _ = match token {
+                                        Some(token) if !in_shell => storage.set_item(TOKEN, &token),
+                                        _ => storage.remove_item(TOKEN),
+                                    };
+                                }
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .detach_and_log_err(cx);
+            });
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn main() {}

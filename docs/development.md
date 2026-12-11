@@ -34,8 +34,8 @@ With [just](https://just.systems):
 
 - `just up` runs it on the real API, and `just up dev` on the backend running on your machine at `https://api.innatical.test` (`just dev` in the backend repo). Each keeps its own data; `just reset real` or `just reset dev` wipes one.
 - The container downloads the signed desktop from innatical Cloud. To work on the desktop, copy `.env.example` to `.env` and run `bun run dev` in the frontend repo:
-  - `INNOS_DESKTOP_URL` uses the signed build it makes as you edit, picked up within a minute.
-  - `INNOS_DESKTOP_DEV` loads its source with hot reload, at the server's own address and its Cloud address. See [Working on the desktop](#working-on-the-desktop).
+  - `INNOS_DESKTOP_URL` uses the signed build from `just web-signed` in `shell/ui`, picked up within a minute.
+  - `INNOS_DESKTOP_DEV` loads the unsigned build from `just web` in `shell/ui`, at the server's own address and its Cloud address. See [Working on the desktop](#working-on-the-desktop).
 - The container resolves `innatical.test` and `api.innatical.test` to your machine. `just up` copies portless's certificate authority into `dev/` so it trusts them (`dev_ca`, or `INNOS_DEV_CA`).
 - With `just up dev` it also reaches your local relay (`just relay` in the backend repo) at `host.docker.internal:8443` (`relay_connect`, or `INNOS_RELAY_CONNECT`), and trusts the backend's dev certificate authority for it.
 

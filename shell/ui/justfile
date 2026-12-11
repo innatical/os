@@ -63,3 +63,16 @@ desktop *apps="foot weston-terminal": linux
 # Generate the icons listed in crates/ui/fa.txt: Font Awesome Pro with FONTAWESOME_PACKAGE_TOKEN set, Free without.
 icons:
     ./scripts/icons.sh
+
+# Build the web desktop into crates/web/dist. With INNOS_DESKTOP_DEV=https://innatical.test in os/.env, `bun run dev` in the frontend serves it to `just up dev`.
+web profile="web": gpui icons
+    ./scripts/web.sh {{profile}}
+
+# Same, unoptimised for quick rebuilds while working on it.
+web-dev: (web "web-dev")
+
+# Build and sign the web desktop into `out` with ~/.config/innatical/ui-signing.key.
+web-signed out="target/desktop": gpui icons
+    ./scripts/web.sh web "{{out}}"
+    cd scripts/sign && bun install --frozen-lockfile --silent
+    bun scripts/sign/web.js "{{out}}"

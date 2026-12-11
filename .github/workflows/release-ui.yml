@@ -1,0 +1,66 @@
+name: Release UI
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel
+        type: choice
+        options: [beta, ga]
+        default: beta
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    environment: publish
+    concurrency: release-ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Fetch the dev builds
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          r2=shell/ui/scripts/r2.sh
+          mkdir out
+          sh $r2 get innos-ci/desktop/channels/dev out/web-build
+          sh $r2 get innos-ci/shell/channels/dev out/shell-build
+          web=$(cat out/web-build)
+          shell=$(cat out/shell-build)
+          for file in manifest.json manifest.sig; do
+            sh $r2 get "innos/desktop/builds/$web/$file" "out/web.${file#manifest.}"
+            sh $r2 get "innos/shell/builds/$shell/$file" "out/shell.${file#manifest.}"
+          done
+          sh $r2 list innos-ci/desktop/releases/ > out/released
+          echo "WEB_BUILD=$web" >> "$GITHUB_ENV"
+      - name: Sign
+        env:
+          UI_SIGNING_KEY: ${{ secrets.UI_SIGNING_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          (cd shell/ui/scripts/sign && bun install --frozen-lockfile)
+          bun shell/ui/scripts/sign/release.js out "$WEB_BUILD" "$CHANNEL"
+      - name: Publish to R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          r2=shell/ui/scripts/r2.sh
+          version=$(cat out/version)
+          sh $r2 put "innos/shell/releases/$version/manifest.json" out/manifest.json application/json "public, max-age=31536000, immutable"
+          sh $r2 put "innos/shell/releases/$version/manifest.sig" out/manifest.sig application/octet-stream "public, max-age=31536000, immutable"
+          sh $r2 put "innos-ci/desktop/releases/$version.json" out/release.json application/json
+          echo "Released UI $version" >> "$GITHUB_STEP_SUMMARY"

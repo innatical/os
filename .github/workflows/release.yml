@@ -136,6 +136,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  desktop:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/release-ui.yml
+    with:
+      channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'ga' }}
+    secrets: inherit
+
   bump:
     needs: [prepare, publish]
     if: needs.prepare.outputs.prerelease == 'false'

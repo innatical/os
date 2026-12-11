@@ -58,18 +58,19 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           FONTAWESOME_PACKAGE_TOKEN: ${{ secrets.FONTAWESOME_PACKAGE_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           test -n "$FONTAWESOME_PACKAGE_TOKEN" || { echo "FONTAWESOME_PACKAGE_TOKEN isn't set" >&2; exit 1; }
           hash=$(cat shell/ui/crates/ui/fa.txt shell/ui/scripts/icons.mjs shell/ui/scripts/icons.sh | sha256sum | cut -c1-32)
           object="innos-ci/cache/fontawesome/$hash.rs"
           icons=shell/ui/crates/ui/src/fa_icons.rs
-          if npx --yes wrangler@4.168.0 r2 object get "$object" --file "$icons" --remote 2>/dev/null; then
+          if sh shell/ui/scripts/r2.sh get "$object" "$icons" 2>/dev/null; then
             echo "Pro icons from the cache"
           else
             sh shell/ui/scripts/icons.sh
-            npx --yes wrangler@4.168.0 r2 object put "$object" --file "$icons" --remote
+            sh shell/ui/scripts/r2.sh put "$object" "$icons" text/plain
           fi
       - name: Build on the same Debian as the OS image
         run: |
@@ -112,14 +113,14 @@ jobs:
           bun shell/ui/scripts/sign/sign.js out/shell "$GITHUB_SHA"
       - name: Upload to R2
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           for file in amd64/innos-shell-ui arm64/innos-shell-ui manifest.sig manifest.json; do
             type=application/octet-stream
             [ "$file" = manifest.json ] && type=application/json
-            bunx wrangler@4.168.0 r2 object put "innos/shell/builds/$GITHUB_SHA/$file" --file "out/shell/$file" --remote \
-              --content-type "$type" --cache-control "public, max-age=31536000, immutable"
+            sh shell/ui/scripts/r2.sh put "innos/shell/builds/$GITHUB_SHA/$file" "out/shell/$file" "$type" "public, max-age=31536000, immutable"
           done
           printf '%s' "$GITHUB_SHA" > current
-          bunx wrangler@4.168.0 r2 object put innos-ci/shell/channels/dev --file current --remote
+          sh shell/ui/scripts/r2.sh put innos-ci/shell/channels/dev current text/plain

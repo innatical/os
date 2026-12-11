@@ -1,0 +1,166 @@
+use std::rc::Rc;
+
+use api::LookPrefs;
+use gpui::App;
+
+use crate::{
+    session::Session,
+    theme::{Accent, IconPack, Theme, Wallpaper},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    System,
+    Light,
+    Dark,
+}
+
+impl Mode {
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+pub type Store = Rc<dyn Fn(&str, Option<String>)>;
+
+pub const LOOK_KEY: &str = "innatical-desktop-look";
+pub const MODE_KEY: &str = "inn-ui-theme";
+
+pub struct Prefs {
+    pub look: LookPrefs,
+    pub mode: Mode,
+    pub system_dark: bool,
+    pub shell: bool,
+    onboarding: Option<Theme>,
+    store: Store,
+}
+
+impl gpui::Global for Prefs {}
+
+impl Prefs {
+    pub fn new(look: LookPrefs, mode: Mode, system_dark: bool, shell: bool, store: Store) -> Self {
+        Self {
+            look,
+            mode,
+            system_dark,
+            shell,
+            onboarding: None,
+            store,
+        }
+    }
+
+    pub fn dark(&self) -> bool {
+        match self.mode {
+            Mode::Dark => true,
+            Mode::Light => false,
+            Mode::System => self.system_dark,
+        }
+    }
+
+    pub fn theme(&self) -> Theme {
+        if let Some(theme) = self.onboarding {
+            return theme;
+        }
+        look_theme(&self.look, self.dark())
+    }
+
+    pub fn person_theme(&self, look: &LookPrefs) -> Theme {
+        let dark = match look.mode.as_deref().and_then(Mode::named) {
+            Some(Mode::Light) => false,
+            Some(Mode::System) => self.system_dark,
+            Some(Mode::Dark) | None => true,
+        };
+        look_theme(look, dark)
+    }
+}
+
+fn look_theme(look: &LookPrefs, dark: bool) -> Theme {
+    Theme::new(Accent::named(&look.accent), dark)
+        .with_wallpaper(Wallpaper::named(&look.wallpaper))
+        .with_icons(IconPack::named(&look.icons))
+}
+
+pub fn install(prefs: Prefs, cx: &mut App) {
+    crate::format::set_clock24(prefs.look.clock24);
+    let theme = prefs.theme();
+    cx.set_global(prefs);
+    cx.set_global(theme);
+}
+
+fn apply(cx: &mut App) {
+    let theme = cx.global::<Prefs>().theme();
+    if *cx.global::<Theme>() != theme {
+        cx.set_global(theme);
+        cx.refresh_windows();
+    }
+}
+
+pub fn adopt_look(look: LookPrefs, cx: &mut App) {
+    let prefs = cx.global_mut::<Prefs>();
+    if let Ok(text) = serde_json::to_string(&look) {
+        (prefs.store)(LOOK_KEY, Some(text));
+    }
+    let clock = prefs.look.clock24 != look.clock24;
+    crate::format::set_clock24(look.clock24);
+    if let Some(mode) = look.mode.as_deref().and_then(Mode::named) {
+        prefs.mode = mode;
+        (prefs.store)(MODE_KEY, Some(mode.name().into()));
+    }
+    prefs.look = look;
+    apply(cx);
+    if clock {
+        cx.refresh_windows();
+    }
+}
+
+pub fn set_look(change: impl FnOnce(&mut LookPrefs), cx: &mut App) {
+    let mut look = cx.global::<Prefs>().look.clone();
+    change(&mut look);
+    adopt_look(look.clone(), cx);
+    if let Some(session) = cx.try_global::<Session>() {
+        let api = session.api.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = api.save_look(&look).await;
+            })
+            .detach();
+    }
+}
+
+pub fn set_onboarding(on: bool, cx: &mut App) {
+    cx.global_mut::<Prefs>().onboarding = on.then(|| Theme::new(Accent::INNDIGO, true));
+    apply(cx);
+}
+
+pub fn preview_onboarding(theme: Theme, cx: &mut App) {
+    cx.global_mut::<Prefs>().onboarding = Some(theme);
+    apply(cx);
+}
+
+pub fn set_mode(mode: Mode, cx: &mut App) {
+    let prefs = cx.global_mut::<Prefs>();
+    prefs.mode = mode;
+    (prefs.store)(MODE_KEY, Some(mode.name().into()));
+    set_look(|look| look.mode = Some(mode.name().into()), cx);
+}
+
+pub fn preview_person(look: Option<&LookPrefs>, cx: &mut App) {
+    let theme = match look {
+        Some(look) => cx.global::<Prefs>().person_theme(look),
+        None => Theme::new(Accent::INNDIGO, true),
+    };
+    preview_onboarding(theme, cx);
+}

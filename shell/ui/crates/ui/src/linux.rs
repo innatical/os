@@ -1,0 +1,230 @@
+//! Linux apps from Flathub: what's installed or installing, how they look, and acting on them.
+
+use std::collections::HashMap;
+
+use api::LinuxBusy;
+use gpui::{AnyElement, App, Global, IntoElement, ParentElement, SharedString, Styled, div, px};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    color::Color,
+    data,
+    dock::DockIcon,
+    jobs::spinner,
+    menu::{Item, item},
+    session::Session,
+    shell,
+    widgets::icon,
+};
+
+pub const KEY: &str = "linux/";
+
+#[derive(Deserialize, Clone)]
+struct Entry {
+    id: String,
+    name: String,
+    icon: Option<String>,
+}
+
+/// The compositor's desktop entries, for installed apps' names and icons, fetched again whenever
+/// the installed apps change.
+#[derive(Default)]
+struct Entries {
+    by_id: HashMap<String, Entry>,
+    for_installed: Option<Vec<String>>,
+}
+
+impl Global for Entries {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinuxApp {
+    pub id: String,
+    pub name: SharedString,
+    pub icon: DockIcon,
+    pub busy: Option<LinuxBusy>,
+}
+
+impl LinuxApp {
+    pub fn key(&self) -> SharedString {
+        format!("{KEY}{}", self.id).into()
+    }
+}
+
+/// Every app installed from Flathub or on its way, in the order they were installed.
+pub fn apps(cx: &mut App) -> Vec<LinuxApp> {
+    if !shell::present(cx) {
+        return Vec::new();
+    }
+    let Some(status) = data::query_ref::<data::Linux>(cx) else { return Vec::new() };
+    let installed: Vec<String> = status.installed.iter().map(|i| i.id.clone()).collect();
+    fetch_entries(&installed, cx);
+    let entries = cx.try_global::<Entries>();
+    let icon = |id: &str, name: &str, url: Option<&str>| DockIcon::App {
+        name: name.to_owned().into(),
+        image: entries
+            .and_then(|e| e.by_id.get(id))
+            .and_then(|e| e.icon.clone())
+            .or_else(|| url.map(str::to_owned))
+            .map(Into::into),
+        glyph: false,
+        hue: None,
+    };
+    let mut out: Vec<LinuxApp> = status
+        .installed
+        .iter()
+        .map(|app| {
+            let name = entries.and_then(|e| e.by_id.get(&app.id)).map_or(app.name.clone(), |e| e.name.clone());
+            LinuxApp {
+                id: app.id.clone(),
+                icon: icon(&app.id, &name, None),
+                name: name.into(),
+                busy: status.busy.iter().find(|b| b.id == app.id).cloned(),
+            }
+        })
+        .collect();
+    for busy in status.busy.iter().filter(|b| b.action == "install" && !installed.contains(&b.id)) {
+        let name = busy.name.clone().unwrap_or_else(|| busy.id.rsplit('.').next().unwrap_or(&busy.id).to_owned());
+        out.push(LinuxApp {
+            id: busy.id.clone(),
+            icon: icon(&busy.id, &name, busy.icon.as_deref()),
+            name: name.into(),
+            busy: Some(busy.clone()),
+        });
+    }
+    out
+}
+
+fn fetch_entries(installed: &[String], cx: &mut App) {
+    let current = cx.try_global::<Entries>().and_then(|e| e.for_installed.as_deref());
+    if current == Some(installed) {
+        return;
+    }
+    let mut entries = cx.try_global::<Entries>().map(|e| e.by_id.clone()).unwrap_or_default();
+    cx.set_global(Entries { by_id: std::mem::take(&mut entries), for_installed: Some(installed.to_vec()) });
+    let request = shell::request(json!({ "type": "apps" }), cx);
+    cx.spawn(async move |cx| {
+        let Ok(value) = request.await else { return };
+        let Ok(found) = serde_json::from_value::<Vec<Entry>>(value) else { return };
+        cx.update(|cx| {
+            let by_id = found
+                .into_iter()
+                .map(|mut e| {
+                    e.icon = e.icon.filter(|i| i.starts_with("data:image/"));
+                    (e.id.clone(), e)
+                })
+                .collect();
+            cx.global_mut::<Entries>().by_id = by_id;
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+#[derive(Clone, Copy)]
+pub enum Act {
+    Pause,
+    Resume,
+    Cancel,
+    Uninstall,
+    Retry,
+}
+
+pub fn act(app: &LinuxApp, act: Act, cx: &mut App) {
+    let api = cx.global::<Session>().api.clone();
+    let id = app.id.clone();
+    let busy = app.busy.clone();
+    cx.spawn(async move |cx| {
+        let result = match act {
+            Act::Pause => api.pause_linux(&id).await,
+            Act::Resume => api.resume_linux(&id).await,
+            Act::Cancel => api.cancel_linux(&id).await,
+            Act::Uninstall => api.remove_linux(&id).await,
+            Act::Retry => {
+                let _ = api.dismiss_linux(&id).await;
+                let (name, icon) = busy.map_or((None, None), |b| (b.name, b.icon));
+                api.install_linux(&id, name.as_deref(), icon.as_deref()).await
+            }
+        };
+        let _ = result;
+        cx.update(data::refresh::<data::Linux>);
+    })
+    .detach();
+}
+
+pub fn launch(id: &str, cx: &App) {
+    shell::send(json!({ "type": "launch", "id": id }), cx);
+}
+
+/// What goes over an app's icon while it installs or uninstalls: how far along it is, or that it's
+/// paused or went wrong.
+pub fn overlay(app: &LinuxApp, size: f32) -> Option<AnyElement> {
+    let busy = app.busy.as_ref()?;
+    let centre: AnyElement = if busy.error.is_some() {
+        icon("triangle-exclamation").size(px(size * 0.32)).text_color(Color::WHITE).into_any_element()
+    } else if busy.paused {
+        icon("pause").size(px(size * 0.32)).text_color(Color::WHITE).into_any_element()
+    } else {
+        spinner(SharedString::from(format!("install-{}", app.id)), size * 0.36, Color::WHITE).into_any_element()
+    };
+    let bar = (busy.action == "install" && busy.error.is_none()).then(|| {
+        let done = busy.progress.unwrap_or(0.0).clamp(0.0, 1.0);
+        div()
+            .absolute()
+            .left(px(size * 0.16))
+            .right(px(size * 0.16))
+            .bottom(px(size * 0.14))
+            .h(px((size * 0.06).max(3.0)))
+            .rounded_full()
+            .bg(Color::WHITE.alpha(0.3))
+            .child(div().h_full().w(gpui::relative(done)).rounded_full().bg(Color::WHITE))
+    });
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(size * 0.3))
+            .bg(Color::BLACK.alpha(0.5))
+            .child(centre)
+            .children(bar)
+            .into_any_element(),
+    )
+}
+
+/// What right-clicking an app offers while it's installing, after it failed, or once it's installed.
+pub fn menu(app: &LinuxApp) -> Vec<Item> {
+    let entry = |label: &'static str, act: Act, app: &LinuxApp| {
+        let app = app.clone();
+        item(label, move |_, cx| self::act(&app, act, cx))
+    };
+    match &app.busy {
+        Some(busy) if busy.error.is_some() && busy.action == "install" => {
+            vec![entry("Try again", Act::Retry, app), entry("Stop installing", Act::Cancel, app)]
+        }
+        Some(busy) if busy.action == "install" && busy.paused => {
+            vec![entry("Resume", Act::Resume, app), entry("Stop installing", Act::Cancel, app)]
+        }
+        Some(busy) if busy.action == "install" => {
+            vec![entry("Pause", Act::Pause, app), entry("Stop installing", Act::Cancel, app)]
+        }
+        Some(_) => Vec::new(),
+        None => {
+            let id = app.id.clone();
+            let mut uninstall = entry("Uninstall", Act::Uninstall, app);
+            if let Item::Action { destructive, .. } = &mut uninstall {
+                *destructive = true;
+            }
+            vec![item("Open", move |_, cx| launch(&id, cx)), Item::Separator, uninstall]
+        }
+    }
+}
+
+/// Keeps what's installed and installing fresh in a process with no view to watch it from, calling
+/// `changed` each time it moves on.
+pub fn keep(cx: &mut App, changed: impl Fn(&mut App) + 'static) {
+    let query = data::keep::<data::Linux>(cx);
+    cx.observe(&query, move |_, cx| changed(cx)).detach();
+}

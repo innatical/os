@@ -1,0 +1,95 @@
+mod deploy;
+pub(crate) mod files;
+pub(crate) mod native;
+mod secrets;
+pub(crate) mod settings;
+pub(crate) mod sidebar;
+mod stats;
+pub(crate) mod store;
+
+use gpui::{
+    AnyView, App, AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div,
+};
+
+use crate::{dock::DockIcon, icon::Builtin, theme::Theme, wm::Opened};
+
+pub use stats::Stats;
+
+struct Pending {
+    name: &'static str,
+}
+
+impl Render for Pending {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>();
+        div().text_color(theme.mist).child(format!(
+            "{} is moving over from the old desktop.",
+            self.name
+        ))
+    }
+}
+
+pub fn receive_files(view: &AnyView, picked: crate::session::Picked, cx: &mut App) -> bool {
+    files::receive(view, picked, cx)
+}
+
+pub fn open(key: &str, _: &mut Window, cx: &mut App) -> Option<Opened> {
+    if let Some(rest) = key.strip_prefix("app/") {
+        let (id, route) = rest.split_once('#').unwrap_or((rest, "/"));
+        let app = crate::data::query_ref::<crate::data::Native>(cx)?
+            .into_iter()
+            .find(|a| a.id == id)?;
+        let icon = DockIcon::App {
+            name: app.name.clone().into(),
+            image: app.icon.clone().map(Into::into),
+            glyph: app.icon_style == "glyph",
+            hue: app.hue.clone().map(Into::into),
+        };
+        let title = app.name.clone().into();
+        let route = route.to_owned();
+        let view = cx
+            .new(|cx| native::NativeWindow::new(app, route, cx))
+            .into();
+        return Some(Opened {
+            title,
+            icon,
+            view,
+            chrome: None,
+        });
+    }
+    if let Some(pick) = key.strip_prefix("picker#") {
+        let pick: crate::picker::Pick = serde_json::from_str(pick).ok()?;
+        let title = pick.title().into();
+        let (view, chrome) = files::open_picker(pick, cx);
+        return Some(Opened {
+            title,
+            icon: DockIcon::Builtin(Builtin::Files),
+            view,
+            chrome: Some(chrome),
+        });
+    }
+    let app = Builtin::ALL.into_iter().find(|b| b.key() == key)?;
+    if app == Builtin::Files {
+        let (view, chrome) = files::open(cx);
+        return Some(Opened {
+            title: app.name().into(),
+            icon: DockIcon::Builtin(app),
+            view,
+            chrome: Some(chrome),
+        });
+    }
+    let view: AnyView = match app {
+        Builtin::System => cx.new(Stats::new).into(),
+        Builtin::Settings => cx.new(settings::Settings::new).into(),
+        Builtin::Secrets => cx.new(secrets::Secrets::new).into(),
+        Builtin::Store => cx.new(store::Store::new).into(),
+        Builtin::Deploy => cx.new(deploy::Deploy::new).into(),
+        other => cx.new(|_| Pending { name: other.name() }).into(),
+    };
+    Some(Opened {
+        title: app.name().into(),
+        icon: DockIcon::Builtin(app),
+        view,
+        chrome: None,
+    })
+}

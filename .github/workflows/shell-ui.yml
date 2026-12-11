@@ -1,0 +1,125 @@
+name: Shell UI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - shell/ui/**
+      - shell/protocol/**
+      - shell/dev/Dockerfile
+      - .github/workflows/shell-ui.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - shell/ui/**
+      - shell/protocol/**
+      - shell/dev/Dockerfile
+      - .github/workflows/shell-ui.yml
+  workflow_dispatch:
+
+concurrency:
+  group: shell-ui-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: shell/ui/.gpui
+          key: gpui-${{ hashFiles('shell/ui/Cargo.toml', 'shell/ui/patches/gpui.patch') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo
+            ${{ runner.temp }}/target
+          key: shell-ui-${{ matrix.arch }}-${{ hashFiles('shell/ui/Cargo.lock', 'shell/ui/rust-toolchain.toml') }}
+          restore-keys: shell-ui-${{ matrix.arch }}-
+      - name: Free icons
+        if: github.event_name == 'pull_request'
+        run: sh shell/ui/scripts/icons.sh
+      # Pro icons can't be public, so they're cached in R2 behind the secrets instead of the Actions cache, which forks can read.
+      - name: Pro icons
+        if: github.event_name != 'pull_request'
+        env:
+          FONTAWESOME_PACKAGE_TOKEN: ${{ secrets.FONTAWESOME_PACKAGE_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$FONTAWESOME_PACKAGE_TOKEN" || { echo "FONTAWESOME_PACKAGE_TOKEN isn't set" >&2; exit 1; }
+          hash=$(cat shell/ui/crates/ui/fa.txt shell/ui/scripts/icons.mjs shell/ui/scripts/icons.sh | sha256sum | cut -c1-32)
+          object="innos-ci/cache/fontawesome/$hash.rs"
+          icons=shell/ui/crates/ui/src/fa_icons.rs
+          if npx --yes wrangler@4.168.0 r2 object get "$object" --file "$icons" --remote 2>/dev/null; then
+            echo "Pro icons from the cache"
+          else
+            sh shell/ui/scripts/icons.sh
+            npx --yes wrangler@4.168.0 r2 object put "$object" --file "$icons" --remote
+          fi
+      - name: Build on the same Debian as the OS image
+        run: |
+          base=$(sed -n 's/^FROM //p' shell/dev/Dockerfile | head -n 1)
+          docker build -q --build-arg BASE="$base" -t innatical-native-release shell/ui/dev
+          sh shell/ui/scripts/gpui.sh
+          mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
+          docker run --rm -v "$PWD/shell":/work/shell \
+            -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target -e CARGO_TARGET_DIR=/target \
+            -w /work/shell/ui --entrypoint cargo innatical-native-release build --release --locked -p innos-shell-ui
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
+          mkdir -p "out/${{ matrix.arch }}"
+          cp "$RUNNER_TEMP/target/release/innos-shell-ui" "out/${{ matrix.arch }}/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: shell-ui-${{ matrix.arch }}
+          path: out
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out/shell
+          pattern: shell-ui-*
+          merge-multiple: true
+      - name: Sign
+        env:
+          DESKTOP_SIGNING_KEY: ${{ secrets.DESKTOP_SIGNING_KEY }}
+        run: |
+          (cd shell/ui/scripts/sign && bun install --frozen-lockfile)
+          bun shell/ui/scripts/sign/sign.js out/shell "$GITHUB_SHA"
+      - name: Upload to R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for file in amd64/innos-shell-ui arm64/innos-shell-ui manifest.sig manifest.json; do
+            type=application/octet-stream
+            [ "$file" = manifest.json ] && type=application/json
+            bunx wrangler@4.168.0 r2 object put "innos/shell/builds/$GITHUB_SHA/$file" --file "out/shell/$file" --remote \
+              --content-type "$type" --cache-control "public, max-age=31536000, immutable"
+          done
+          printf '%s' "$GITHUB_SHA" > current
+          bunx wrangler@4.168.0 r2 object put innos-ci/shell/channels/dev --file current --remote

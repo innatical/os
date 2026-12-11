@@ -56,7 +56,7 @@ The tests build the example native app in `sdk/`, which needs `rustup target add
 
 ## Desktop shell
 
-The desktop edition runs innos under the shell in [`shell/`](../shell): a Wayland compositor plus `innos-shell-ui`, which draws the desktop natively and lives in the frontend repo's `native/` folder. Run these from `shell/`:
+The desktop edition runs innos under the shell in [`shell/`](../shell): a Wayland compositor plus `innos-shell-ui` in [`shell/ui/`](../shell/ui), which draws the desktop natively with GPUI. Run these from `shell/`:
 
 | Command | For |
 | --- | --- |
@@ -65,7 +65,7 @@ The desktop edition runs innos under the shell in [`shell/`](../shell): a Waylan
 | `just iso-pc dev`, then `just usb` | A dev USB stick for a PC |
 | `just push` | Copies your checkout onto a PC booted from that stick |
 
-To work on the native UI, build it with `just linux` in the frontend's `native/` folder; `just shell` and `just desktop` there run it under the compositor. See [the shell's README](../shell/README.md) for the rest.
+To work on the UI, build it with `just linux` in `shell/ui/`; `just shell` and `just desktop` there run it under the compositor, and `just preview` runs it on a Mac. Builds use Font Awesome Pro icons when `FONTAWESOME_PACKAGE_TOKEN` is set and Font Awesome Free otherwise. See [the shell's README](../shell/README.md) for the rest.
 
 ## Release
 

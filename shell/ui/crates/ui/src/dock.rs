@@ -1,0 +1,938 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use web_time::Instant;
+
+use gpui::{
+    AnimationExt, AnyElement, App, Bounds, Context, ElementId, FocusHandle, FontWeight,
+    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, img,
+    prelude::FluentBuilder, px, relative, svg,
+};
+
+use crate::{
+    color::Color,
+    icon::{BLEED, Builtin, Icons},
+    motion::{self, Change},
+    theme::Theme,
+};
+
+#[derive(Clone, Debug)]
+pub enum DockIcon {
+    Builtin(Builtin),
+    Letter(SharedString),
+    Image(Arc<Image>),
+    App {
+        name: SharedString,
+        image: Option<SharedString>,
+        glyph: bool,
+        hue: Option<SharedString>,
+    },
+}
+
+impl PartialEq for DockIcon {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Builtin(a), Self::Builtin(b)) => a == b,
+            (Self::Letter(a), Self::Letter(b)) => a == b,
+            (Self::Image(a), Self::Image(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::App { name: a, image: x, glyph: g, hue: h },
+                Self::App { name: b, image: y, glyph: k, hue: j },
+            ) => a == b && x == y && g == k && h == j,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockWindow {
+    pub key: SharedString,
+    pub name: SharedString,
+    pub icon: DockIcon,
+    pub minimized: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchItem {
+    pub key: SharedString,
+    pub name: SharedString,
+    pub icon: DockIcon,
+    /// Set for Linux apps from Flathub, which show their install progress and can be managed.
+    pub linux: Option<crate::linux::LinuxApp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DockState {
+    pub windows: Vec<DockWindow>,
+    pub items: Vec<SearchItem>,
+    pub front: Option<SharedString>,
+    pub hidden: bool,
+    pub live: bool,
+    pub searching: bool,
+    pub clipboard: bool,
+    pub clips: Vec<crate::clipboard::ClipItem>,
+    /// Whether the compositor keeps what's copied, so an empty history can say why.
+    pub clip_history: bool,
+    /// The shortcut that opens search, when it isn't ⌘K or Ctrl K.
+    pub search_key: Option<SharedString>,
+}
+
+pub enum DockEvent {
+    Activate { key: SharedString, front: bool },
+    Search,
+    CloseSearch,
+    Open { key: SharedString },
+    Install,
+    CloseClipboard,
+    UseClip { id: u64 },
+    PinClip { id: u64, pinned: bool },
+    RemoveClip { id: u64 },
+    ClearClips,
+}
+
+type Handler = Rc<dyn Fn(DockEvent, &mut Window, &mut App)>;
+type BoundsHandler = Rc<dyn Fn(Vec<Bounds<Pixels>>, &mut App)>;
+type SpotsHandler = Rc<dyn Fn(Vec<(SharedString, Bounds<Pixels>)>, &mut App)>;
+
+pub struct Dock {
+    state: DockState,
+    on: Handler,
+    hidden: Change<bool>,
+    front: Change<Option<usize>>,
+    previous_front: Option<usize>,
+    on_bounds: Option<BoundsHandler>,
+    on_spots: Option<SpotsHandler>,
+    /// The window buttons' bounds as last reported to `on_spots`.
+    reported_spots: Rc<RefCell<Vec<(SharedString, Bounds<Pixels>)>>>,
+    bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
+    /// The menu a right-click on a search result opened, and where.
+    menu: Option<(gpui::Point<Pixels>, Vec<crate::menu::Item>)>,
+    nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    focus: Option<FocusHandle>,
+    query: String,
+    active: usize,
+    was_active: bool,
+    opened: Change<bool>,
+    search_closed: Option<Instant>,
+    clip: crate::clipboard::ClipPanel,
+    clip_opened: Change<bool>,
+}
+
+const ICON: f32 = 32.0;
+const ITEM_ICON: f32 = 44.0;
+const HEIGHT: f32 = 54.0;
+const LIFT: f32 = 20.0;
+const COMPACT: f32 = 640.0;
+const COLUMNS: usize = 5;
+const PANEL_WIDTH: f32 = 544.0;
+const PANEL_HEIGHT: f32 = 480.0;
+
+pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> AnyElement {
+    match icon {
+        DockIcon::App { name, image, glyph, hue } => {
+            app_art(name, image.as_deref(), *glyph, hue.as_deref(), size, theme, cx)
+        }
+        DockIcon::Builtin(app) => {
+            let image = cx.global_mut::<Icons>().builtin(*app, theme, true);
+            let bleed = BLEED * size / 64.0;
+            div()
+                .relative()
+                .size(px(size))
+                .flex_none()
+                .child(
+                    img(image)
+                        .absolute()
+                        .top(px(-bleed))
+                        .left(px(-bleed))
+                        .size(px(size + bleed * 2.0)),
+                )
+                .into_any_element()
+        }
+        DockIcon::Image(image) => div()
+            .flex()
+            .size(px(size))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .child(img(image.clone()).size(px(size)))
+            .into_any_element(),
+        DockIcon::Letter(letter) => app_art(letter, None, false, None, size, theme, cx),
+    }
+}
+
+impl Dock {
+    pub fn new(state: DockState, on: impl Fn(DockEvent, &mut Window, &mut App) + 'static) -> Self {
+        Self {
+            state,
+            on: Rc::new(on),
+            hidden: Change::default(),
+            front: Change::default(),
+            previous_front: None,
+            on_bounds: None,
+            on_spots: None,
+            reported_spots: Rc::default(),
+            bounds: Rc::default(),
+            nav_bounds: Rc::default(),
+            focus: None,
+            query: String::new(),
+            active: 0,
+            was_active: false,
+            opened: Change::default(),
+            search_closed: None,
+            menu: None,
+            clip: Default::default(),
+            clip_opened: Change::default(),
+        }
+    }
+
+    pub fn on_bounds(&mut self, report: impl Fn(Vec<Bounds<Pixels>>, &mut App) + 'static) {
+        self.on_bounds = Some(Rc::new(report));
+    }
+
+    /// Reports where each window's button is whenever that changes, so windows can minimize into it.
+    pub fn on_spots(&mut self, report: impl Fn(Vec<(SharedString, Bounds<Pixels>)>, &mut App) + 'static) {
+        self.on_spots = Some(Rc::new(report));
+    }
+
+    pub fn state(&self) -> &DockState {
+        &self.state
+    }
+
+    pub fn set_state(&mut self, state: DockState, cx: &mut Context<Self>) {
+        if state != self.state {
+            if !state.searching {
+                self.query.clear();
+                self.active = 0;
+            }
+            if !state.clipboard {
+                self.clip.reset();
+            }
+            let count = self.clip.found(&state.clips).len();
+            self.clip.active = self.clip.active.min(count.saturating_sub(1));
+            self.state = state;
+            cx.notify();
+        }
+    }
+
+    fn found(&self) -> Vec<&SearchItem> {
+        let text = self.query.trim().to_lowercase();
+        self.state
+            .items
+            .iter()
+            .filter(|item| text.is_empty() || item.name.to_lowercase().contains(&text))
+            .collect()
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> Option<DockEvent> {
+        if self.state.clipboard {
+            let event = self.clip.key(event, &self.state.clips);
+            cx.notify();
+            return event;
+        }
+        if !self.state.searching {
+            return None;
+        }
+        let keystroke = &event.keystroke;
+        let grid = self.query.trim().is_empty();
+        let count = self.found().len();
+        let step: isize = match keystroke.key.as_str() {
+            "escape" => return Some(DockEvent::CloseSearch),
+            "enter" => {
+                return self.found().get(self.active).map(|item| DockEvent::Open {
+                    key: item.key.clone(),
+                });
+            }
+            "backspace" => {
+                self.query.pop();
+                self.active = 0;
+                cx.notify();
+                return None;
+            }
+            "down" => {
+                if grid {
+                    COLUMNS as isize
+                } else {
+                    1
+                }
+            }
+            "up" => {
+                if grid {
+                    -(COLUMNS as isize)
+                } else {
+                    -1
+                }
+            }
+            "right" => {
+                if grid {
+                    1
+                } else {
+                    0
+                }
+            }
+            "left" => {
+                if grid {
+                    -1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        if step != 0 {
+            if count > 0 {
+                self.active = (self.active as isize + step).clamp(0, count as isize - 1) as usize;
+                cx.notify();
+            }
+            return None;
+        }
+        let modified =
+            keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt;
+        if let (false, Some(text)) = (modified, keystroke.key_char.as_ref()) {
+            if text.chars().all(|c| !c.is_control()) {
+                self.query.push_str(text);
+                self.active = 0;
+                cx.notify();
+            }
+        }
+        None
+    }
+
+    fn report_bounds(&self) -> impl Fn(usize, Option<Bounds<Pixels>>, &mut App) + 'static {
+        let slots = self.bounds.clone();
+        let report = self.on_bounds.clone();
+        move |slot, bounds, cx| {
+            slots.borrow_mut()[slot] = bounds;
+            if let Some(report) = &report {
+                let all: Vec<_> = slots.borrow().iter().flatten().copied().collect();
+                report(all, cx);
+            }
+        }
+    }
+
+    fn search(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.on.clone();
+        let searching = self.state.searching;
+        let typed = !self.query.is_empty();
+        let key = self.state.search_key.clone().unwrap_or_else(|| crate::shortcut("K").into());
+        let text = if typed {
+            SharedString::from(self.query.clone())
+        } else {
+            "Search files or apps".into()
+        };
+        div().child(
+            div()
+                .id("search")
+                .flex()
+                .w(px(288.))
+                .items_center()
+                .gap_3()
+                .py(px(10.))
+                .pl_4()
+                .pr_3()
+                .rounded_full()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(theme.mist)
+                .cursor_text()
+                .on_click(move |_, window, cx| {
+                    if !searching {
+                        on(DockEvent::Search, window, cx)
+                    }
+                })
+                .child(
+                    svg()
+                        .path("icons/magnifying-glass.svg")
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(theme.mist),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .when(typed, |el| el.text_color(theme.foreground))
+                        .when(searching && !typed, |el| {
+                            el.child(div().mr(px(1.)).w(px(1.)).h(px(18.)).bg(theme.foreground))
+                        })
+                        .child(div().whitespace_nowrap().child(text))
+                        .when(searching && typed, |el| {
+                            el.child(div().ml(px(1.)).w(px(1.)).h(px(18.)).bg(theme.foreground))
+                        }),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded_md()
+                        .bg(theme.foreground.alpha(0.05))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .when(searching, |el| el.opacity(0.))
+                        .child(key),
+                ),
+        )
+    }
+
+    fn panel(
+        &self,
+        dock: WeakEntity<Self>,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let width = PANEL_WIDTH.min(f32::from(viewport.width) - 32.0);
+        let height = PANEL_HEIGHT.min(f32::from(viewport.height) * 0.7);
+        let found = self.found();
+        let grid = self.query.trim().is_empty();
+        let mut list = div()
+            .id("results")
+            .flex()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .pb_3();
+        list = if grid {
+            list.flex_wrap().gap_1()
+        } else {
+            list.flex_col()
+        };
+        let cell = ((width - 2.0 - 24.0 - 4.0 * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor();
+        for (n, item) in found.iter().enumerate() {
+            let on = self.on.clone();
+            let key = item.key.clone();
+            let this = n;
+            let bounds = Rc::new(Cell::new(None));
+            let icon = div()
+                .relative()
+                .flex_none()
+                .child(icon_element(&item.icon, ITEM_ICON, theme, cx))
+                .children(item.linux.as_ref().and_then(|app| crate::linux::overlay(app, ITEM_ICON)))
+                .child(crate::wm::track_bounds(bounds.clone()));
+            let linux = item.linux.clone();
+            let row = div()
+                .id(ElementId::NamedInteger("result".into(), n as u64))
+                .flex()
+                .rounded_2xl()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(n == self.active, |el| el.bg(theme.foreground.alpha(0.1)))
+                .on_hover({
+                    let dock = dock.clone();
+                    move |hovered, _, cx| {
+                        if *hovered {
+                            let _ = dock.update(cx, |dock, cx| {
+                                dock.active = this;
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .on_mouse_down(gpui::MouseButton::Right, {
+                    let dock = dock.clone();
+                    move |event, _, cx| {
+                        let Some(app) = &linux else { return };
+                        let items = crate::linux::menu(app);
+                        if items.is_empty() {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        let _ = dock.update(cx, |dock, cx| {
+                            dock.menu = Some((event.position, items));
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(bounds) = bounds.get() {
+                        crate::wm::launch_from(bounds, cx);
+                    }
+                    on(DockEvent::Open { key: key.clone() }, window, cx)
+                });
+            let row = if grid {
+                row.w(px(cell))
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .py_3()
+                    .text_size(px(14.))
+                    .child(icon)
+                    .child(div().max_w_full().truncate().child(item.name.clone()))
+            } else {
+                row.items_center()
+                    .gap_4()
+                    .px_3()
+                    .py_2()
+                    .child(icon)
+                    .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
+            };
+            list = list.child(row);
+        }
+        if found.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_color(theme.mist)
+                    .child("Nothing matches."),
+            );
+        }
+        let content = div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .px_6()
+                    .pt_5()
+                    .pb_2()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.mist)
+                    .child(if grid { "Apps" } else { "Results" }),
+            )
+            .child(list);
+        let open = self.state.searching;
+        self.sheet("search", width, height, open, &self.opened, || DockEvent::CloseSearch, content.into_any_element(), theme)
+    }
+
+    fn clip_panel(&self, dock: WeakEntity<Self>, theme: &Theme, window: &Window, cx: &mut App) -> AnyElement {
+        let viewport = window.viewport_size();
+        let width = crate::clipboard::WIDTH.min(f32::from(viewport.width) - 32.0);
+        let height = crate::clipboard::HEIGHT.min(f32::from(viewport.height) * 0.7);
+        let content = crate::clipboard::body(
+            crate::clipboard::Body {
+                panel: &self.clip,
+                clips: &self.state.clips,
+                history: self.state.clip_history,
+                on: self.on.clone(),
+                hover: Rc::new(move |n, cx| {
+                    let _ = dock.update(cx, |dock, cx| {
+                        if dock.clip.active != n {
+                            dock.clip.active = n;
+                            cx.notify();
+                        }
+                    });
+                }),
+            },
+            theme,
+            cx,
+        );
+        let open = self.state.clipboard;
+        self.sheet("clipboard", width, height, open, &self.clip_opened, || DockEvent::CloseClipboard, content, theme)
+    }
+
+    /// A card floating above the dock, which closes when something outside it is clicked.
+    fn sheet(
+        &self,
+        name: &'static str,
+        width: f32,
+        height: f32,
+        open: bool,
+        opened: &Change<bool>,
+        close: fn() -> DockEvent,
+        content: AnyElement,
+        theme: &Theme,
+    ) -> AnyElement {
+        let report = self.report_bounds();
+        let card = div()
+            .relative()
+            .w_full()
+            .max_h(px(height))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(28.))
+            .text_color(theme.foreground)
+            .child(div().absolute().inset_0().child(crate::widgets::backdrop_blur(40., 0., gpui::Corners::all(px(28.)))))
+            .child(div().absolute().inset_0().rounded(px(28.)).bg(theme.frost))
+            .child(content)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, _, cx| report(1, Some(bounds), cx),
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let panel = div()
+            .absolute()
+            .left(relative(0.5))
+            .ml(px(-width / 2.0))
+            .w(px(width))
+            .child(crate::widgets::icon_shadow(28., theme))
+            .child(card)
+            .child(crate::widgets::icon_outline(28., theme));
+        let nav_bounds = self.nav_bounds.clone();
+        let on = self.on.clone();
+        let panel = panel.on_mouse_down_out(move |event, window, cx| {
+            if !nav_bounds.get().is_some_and(|b| b.contains(&event.position)) {
+                on(close(), window, cx);
+            }
+        });
+        let place = |el: gpui::Div, t: f32| el.bottom(px(58.0 + 12.0 - 8.0 * (1.0 - t))).opacity(t);
+        if !open {
+            place(panel, 1.)
+                .with_animation(ElementId::NamedInteger(format!("{name}-close").into(), opened.generation as u64), motion::spring_quick(), move |el, t| {
+                    place(el, 1.0 - t)
+                })
+                .into_any_element()
+        } else if opened.moved() {
+            place(panel, 0.)
+                .with_animation(
+                    ElementId::NamedInteger(format!("{name}-open").into(), opened.generation as u64),
+                    motion::spring_quick(),
+                    move |el, t| place(el, t),
+                )
+                .into_any_element()
+        } else {
+            place(panel, 1.).into_any_element()
+        }
+    }
+
+    fn window_button(
+        &self,
+        index: usize,
+        win: &DockWindow,
+        bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        theme: &Theme,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let active = self.state.front.as_ref() == Some(&win.key);
+        let icon = icon_element(&win.icon, ICON, theme, cx);
+        let on = self.on.clone();
+        let key = win.key.clone();
+        let (from, to) = if active { (4., 12.) } else { (12., 4.) };
+        let changed = self.front.moved() && (active || self.previous_front == Some(index));
+        let indicator = div()
+            .absolute()
+            .bottom(px(-2.))
+            .h_1()
+            .rounded_full()
+            .bg(theme.foreground)
+            .when(win.minimized, |el| el.opacity(0.4));
+        let indicator = if changed {
+            indicator
+                .w(px(from))
+                .with_animation(
+                    ElementId::NamedInteger(win.key.clone(), self.front.generation as u64),
+                    motion::ease(),
+                    move |el, t| el.w(px(from + (to - from) * t)),
+                )
+                .into_any_element()
+        } else {
+            indicator.w(px(to)).into_any_element()
+        };
+        div()
+            .id(ElementId::Name(win.key.clone()))
+            .relative()
+            .flex()
+            .size_10()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.foreground.alpha(0.05)))
+            .on_click({
+                let bounds = bounds.clone();
+                move |_, window, cx| {
+                    if let Some(bounds) = bounds.get().filter(|_| !active) {
+                        crate::wm::launch_from(bounds, cx);
+                    }
+                    on(
+                        DockEvent::Activate {
+                            key: key.clone(),
+                            front: active,
+                        },
+                        window,
+                        cx,
+                    )
+                }
+            })
+            .child(icon)
+            .child(crate::wm::track_bounds(bounds))
+            .child(indicator)
+    }
+
+    fn install(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.on.clone();
+        let primary = theme.primary;
+        div()
+            .id("install")
+            .flex()
+            .h_10()
+            .items_center()
+            .px_4()
+            .rounded_full()
+            .bg(primary)
+            .hover(move |s| s.bg(primary.alpha(0.85)))
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(Color::WHITE)
+            .cursor_pointer()
+            .on_click(move |_, window, cx| on(DockEvent::Install, window, cx))
+            .child("Install innatical OS")
+    }
+}
+
+impl Render for Dock {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        let searching = self.state.searching;
+        if self.opened.track(searching) == Some(true) && !searching {
+            self.search_closed = Some(Instant::now());
+        }
+        let closing = !searching
+            && !cx.reduce_motion()
+            && self.search_closed.is_some_and(|at| at.elapsed() < Duration::from_millis(200));
+        if closing {
+            window.request_animation_frame();
+        }
+        let clipboard = self.state.clipboard;
+        self.clip_opened.track(clipboard);
+        if (searching || clipboard) && !focus.is_focused(window) {
+            window.focus(&focus, cx);
+        }
+        let active = window.is_window_active();
+        if (searching || clipboard) && self.was_active && !active {
+            let on = self.on.clone();
+            let close = if clipboard { DockEvent::CloseClipboard } else { DockEvent::CloseSearch };
+            window.defer(cx, move |window, cx| on(close, window, cx));
+        }
+        self.was_active = active;
+        if !searching && !clipboard {
+            self.bounds.borrow_mut()[1] = None;
+            self.bounds.borrow_mut()[2] = None;
+            self.menu = None;
+        }
+
+        let compact = self.state.front.is_some() && window.viewport_size().width < px(COMPACT);
+        let hidden = (self.state.hidden || compact) && !searching && !clipboard;
+        self.hidden.track(hidden);
+        let front = self
+            .state
+            .front
+            .as_ref()
+            .and_then(|key| self.state.windows.iter().position(|w| &w.key == key));
+        self.previous_front = self.front.track(front).flatten();
+
+        let weak = cx.entity().downgrade();
+        let panel = if clipboard {
+            Some(self.clip_panel(weak, &theme, window, cx))
+        } else {
+            (searching || closing).then(|| self.panel(weak, &theme, window, cx))
+        };
+        let mut nav = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p(px(7.))
+            .when(!self.state.windows.is_empty(), |el| el.pr(px(13.)))
+            .rounded_full()
+            .bg(theme.frost)
+            .relative()
+            .children(panel)
+            .child(self.search(&theme))
+            .when(self.state.live, |el| el.child(self.install(&theme)));
+        if !self.state.windows.is_empty() {
+            nav = nav.child(
+                div()
+                    .mx(px(6.))
+                    .h_6()
+                    .w(px(1.))
+                    .bg(theme.foreground.alpha(0.1)),
+            );
+        }
+        let windows: Vec<_> = self.state.windows.clone();
+        let mut spots = Vec::new();
+        for (index, win) in windows.iter().enumerate() {
+            let bounds = Rc::new(Cell::new(None));
+            spots.push((win.key.clone(), bounds.clone()));
+            nav = nav.child(self.window_button(index, win, bounds, &theme, cx));
+        }
+        if let Some(report) = self.on_spots.clone() {
+            let reported = self.reported_spots.clone();
+            // Painted after the buttons, so their bounds are known.
+            nav = nav.child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, cx| {
+                        let now: Vec<_> = spots.iter().filter_map(|(key, b)| b.get().map(|b| (key.clone(), b))).collect();
+                        if *reported.borrow() != now {
+                            *reported.borrow_mut() = now.clone();
+                            report(now, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
+        let nav_bounds = self.nav_bounds.clone();
+        nav = nav.child(canvas(|_, _, _| {}, move |bounds, _, _, _| nav_bounds.set(Some(bounds))).absolute().inset_0());
+        if self.on_bounds.is_some() {
+            let report = self.report_bounds();
+            nav = nav.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, _, cx| report(0, (!hidden).then_some(bounds), cx),
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let slide = HEIGHT + 32.0;
+        let place = move |el: gpui::Div, t: f32| el.bottom(px(LIFT - slide * t)).opacity(1.0 - t);
+        let row = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(crate::widgets::backdrop_blur(40., 0., gpui::Corners::all(px(HEIGHT)))),
+                    )
+                    .child(crate::widgets::icon_shadow(HEIGHT / 2., &theme))
+                    .child(nav)
+                    .child(crate::widgets::icon_outline(HEIGHT / 2., &theme)),
+            );
+        let row = if self.hidden.moved() {
+            let (from, to) = if hidden { (0., 1.) } else { (1., 0.) };
+            place(row, from)
+                .with_animation(
+                    ("dock-slide", self.hidden.generation),
+                    motion::spring(),
+                    move |el, t| place(el, from + (to - from) * t),
+                )
+                .into_any_element()
+        } else {
+            place(row, if hidden { 1. } else { 0. }).into_any_element()
+        };
+
+        let this = cx.entity().downgrade();
+        let on = self.on.clone();
+        div()
+            .size_full()
+            .relative()
+            .font_family(crate::FONT)
+            .track_focus(&focus)
+            .on_key_down(move |event, window, cx| {
+                if let Some(Some(event)) = this.update(cx, |dock, cx| dock.key(event, cx)).ok() {
+                    on(event, window, cx);
+                }
+            })
+            .child(row)
+            .children(self.menu.clone().map(|(at, items)| {
+                let report = self.report_bounds();
+                let report = Rc::new(report);
+                let (weak, closed) = (cx.entity().downgrade(), report.clone());
+                crate::menu::menu_reporting(
+                    at,
+                    items,
+                    &theme,
+                    move |_, cx| {
+                        closed(2, None, cx);
+                        let _ = weak.update(cx, |dock, cx| {
+                            dock.menu = None;
+                            cx.notify();
+                        });
+                    },
+                    Some(Rc::new(move |bounds, cx| report(2, Some(bounds), cx))),
+                )
+            }))
+    }
+}
+
+#[derive(Default)]
+struct Decoded(std::collections::HashMap<u64, Option<Arc<Image>>>);
+
+impl gpui::Global for Decoded {}
+
+pub fn decode_image(url: &str, cx: &mut App) -> Option<Arc<Image>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    cx.default_global::<Decoded>()
+        .0
+        .entry(hasher.finish())
+        .or_insert_with(|| image_from_data_url(url))
+        .clone()
+}
+
+/// Reads a `data:image/…` URL, without keeping it around like [`decode_image`] does.
+pub fn image_from_data_url(url: &str) -> Option<Arc<Image>> {
+    use base64::Engine;
+    let (head, body) = url.strip_prefix("data:")?.split_once(',')?;
+    let format = match head.split(';').next()? {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/svg+xml" => ImageFormat::Svg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        _ => return None,
+    };
+    let bytes = if head.ends_with(";base64") {
+        base64::engine::general_purpose::STANDARD.decode(body).ok()?
+    } else {
+        body.as_bytes().to_vec()
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+pub fn app_icon(name: &str, image: Option<&str>, size: f32, theme: &Theme, cx: &mut App) -> AnyElement {
+    app_art(name, image, false, None, size, theme, cx)
+}
+
+pub fn app_art(
+    name: &str,
+    image: Option<&str>,
+    glyph: bool,
+    hue: Option<&str>,
+    size: f32,
+    theme: &Theme,
+    cx: &mut App,
+) -> AnyElement {
+    let image = image.filter(|i| i.starts_with("data:image/"));
+    let art = cx.global_mut::<Icons>().app(image, glyph, hue, theme);
+    let bleed = BLEED * size / 64.0;
+    let ink = if theme.dark { theme.accent.soft } else { Color::hex(0x020a1b) };
+    let letter: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
+    div()
+        .relative()
+        .flex()
+        .size(px(size))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .child(img(art).absolute().top(px(-bleed)).left(px(-bleed)).size(px(size + bleed * 2.0)))
+        .when(image.is_none(), |el| {
+            el.child(
+                div()
+                    .relative()
+                    .font_family(crate::DISPLAY)
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_size(px(size * 0.44))
+                    .text_color(ink)
+                    .child(letter),
+            )
+        })
+        .into_any_element()
+}

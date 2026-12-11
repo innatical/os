@@ -1,0 +1,252 @@
+use serde_json::{Value, json};
+
+use crate::{
+    Api, Backup, Connection, ContainerStats, DatabaseAnswer, DatabaseReading, DatabaseTable,
+    DeployKey, Deployment, EntryStatus, LogLine, PlanReply, Result, RewindWindow, ops::encode,
+};
+
+impl Api {
+    pub async fn deployment(&self) -> Result<Deployment> {
+        self.get("/deploy").await
+    }
+
+    pub async fn plan_deploy(&self, source: &str) -> Result<PlanReply> {
+        self.post("/deploy/plan", json!({ "source": source })).await
+    }
+
+    pub async fn apply_deploy(&self, source: &str, name: &str) -> Result<Deployment> {
+        self.put("/deploy", json!({ "source": source, "name": name }))
+            .await
+    }
+
+    pub async fn connect_git(
+        &self,
+        url: &str,
+        branch: &str,
+        path: &str,
+        access: &str,
+        token: Option<&str>,
+    ) -> Result<Deployment> {
+        let mut body = json!({ "url": url, "branch": branch, "path": path, "access": access });
+        if let Some(token) = token {
+            body["token"] = json!(token);
+        }
+        self.put("/deploy/git", body).await
+    }
+
+    pub async fn disconnect_git(&self) -> Result<Value> {
+        self.delete("/deploy/git").await
+    }
+
+    pub async fn deploy_key(&self) -> Result<DeployKey> {
+        self.post("/deploy/key", json!({})).await
+    }
+
+    pub async fn pull_deploy(&self) -> Result<Deployment> {
+        self.post("/deploy/pull", json!({})).await
+    }
+
+    pub async fn stop_deploy(&self) -> Result<Value> {
+        self.delete("/deploy").await
+    }
+
+    pub async fn rollback_deploy(&self, id: i64) -> Result<Deployment> {
+        self.post("/deploy/rollback", json!({ "id": id })).await
+    }
+
+    pub async fn approve_deploy(&self) -> Result<Deployment> {
+        self.post("/deploy/approve", json!({})).await
+    }
+
+    pub async fn skip_deploy(&self) -> Result<Deployment> {
+        self.post("/deploy/skip", json!({})).await
+    }
+
+    pub async fn resume_deploy(&self) -> Result<Deployment> {
+        self.post("/deploy/resume", json!({})).await
+    }
+
+    pub async fn deploy_settings(&self, approve: bool) -> Result<Deployment> {
+        self.put("/deploy/settings", json!({ "approve": approve }))
+            .await
+    }
+
+    pub async fn set_service_secret(
+        &self,
+        app: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<Deployment> {
+        self.put(
+            &format!("/deploy/services/{}/secrets/{}", encode(app), encode(name)),
+            json!({ "value": value }),
+        )
+        .await
+    }
+
+    pub async fn delete_service_secret(&self, app: &str, name: &str) -> Result<Deployment> {
+        self.delete(&format!(
+            "/deploy/services/{}/secrets/{}",
+            encode(app),
+            encode(name)
+        ))
+        .await
+    }
+
+    pub async fn forget_service_vault(&self, app: &str) -> Result<Deployment> {
+        self.delete(&format!("/deploy/services/{}/vault", encode(app)))
+            .await
+    }
+
+    pub async fn set_entry(
+        &self,
+        server: &str,
+        entry: bool,
+        ports: bool,
+        only: bool,
+    ) -> Result<Deployment> {
+        self.put(
+            &format!("/cluster/servers/{server}/entry"),
+            json!({ "entry": entry, "ports": ports, "only": only }),
+        )
+        .await
+    }
+
+    pub async fn set_tunnel(&self, token: &str) -> Result<Deployment> {
+        self.put("/deploy/tunnel", json!({ "token": token })).await
+    }
+
+    pub async fn remove_tunnel(&self) -> Result<Deployment> {
+        self.delete("/deploy/tunnel").await
+    }
+
+    pub async fn retry_certificates(&self) -> Result<Value> {
+        self.post("/deploy/certificates/retry", json!({})).await
+    }
+
+    pub async fn entry_status(&self, server: &str) -> Result<EntryStatus> {
+        self.get(&self.on(Some(server), "/entry/status")).await
+    }
+
+    pub async fn move_now(&self, app: &str) -> Result<Deployment> {
+        self.post("/deploy/move-now", json!({ "app": app })).await
+    }
+
+    pub async fn app_stats(&self, name: &str, server: &str) -> Result<Vec<ContainerStats>> {
+        self.get(&self.on(Some(server), &format!("/apps/{}/stats", encode(name))))
+            .await
+    }
+
+    pub async fn restart_on(&self, name: &str, server: &str) -> Result<Value> {
+        self.post(
+            &self.on(Some(server), &format!("/apps/{}/restart", encode(name))),
+            json!({}),
+        )
+        .await
+    }
+
+    pub async fn app_logs(&self, name: &str, server: &str, tail: u32) -> Result<Vec<LogLine>> {
+        self.get(&self.on(
+            Some(server),
+            &format!("/apps/{}/logs?tail={tail}", encode(name)),
+        ))
+        .await
+    }
+
+    pub async fn database_reading(&self, name: &str, server: &str) -> Result<DatabaseReading> {
+        self.get(&self.on(Some(server), &format!("/apps/{}/database", encode(name))))
+            .await
+    }
+
+    pub async fn database_query(
+        &self,
+        name: &str,
+        server: &str,
+        inside: &str,
+        query: &str,
+        write: bool,
+    ) -> Result<DatabaseAnswer> {
+        self.post(
+            &self.on(
+                Some(server),
+                &format!("/apps/{}/database/query", encode(name)),
+            ),
+            json!({ "inside": inside, "query": query, "write": write }),
+        )
+        .await
+    }
+
+    pub async fn database_tables(
+        &self,
+        name: &str,
+        server: &str,
+        inside: &str,
+    ) -> Result<Vec<DatabaseTable>> {
+        self.get(&self.on(
+            Some(server),
+            &format!(
+                "/apps/{}/database/tables?inside={}",
+                encode(name),
+                encode(inside)
+            ),
+        ))
+        .await
+    }
+
+    pub async fn rewind_window(&self, name: &str, server: &str) -> Result<Option<RewindWindow>> {
+        self.get(&self.on(
+            Some(server),
+            &format!("/apps/{}/database/rewind", encode(name)),
+        ))
+        .await
+    }
+
+    pub async fn rewind(&self, name: &str, server: &str, at: i64) -> Result<Value> {
+        self.call(
+            http_client::Method::POST,
+            &self.on(
+                Some(server),
+                &format!("/apps/{}/database/rewind", encode(name)),
+            ),
+            Some(json!({ "at": at })),
+            true,
+        )
+        .await
+    }
+
+    pub async fn switch_writer(&self, name: &str, server: &str) -> Result<Deployment> {
+        self.post(
+            &format!("/deploy/databases/{}/switch", encode(name)),
+            json!({ "server": server }),
+        )
+        .await
+    }
+
+    pub async fn database_connection(&self, name: &str) -> Result<Connection> {
+        self.get(&format!("/deploy/databases/{}/connection", encode(name)))
+            .await
+    }
+
+    pub async fn back_up_on(&self, name: &str, server: &str) -> Result<Value> {
+        self.call(
+            http_client::Method::POST,
+            &self.on(Some(server), &format!("/apps/{name}/backups")),
+            Some(json!({})),
+            true,
+        )
+        .await
+    }
+
+    pub async fn restore_on(&self, backup: &Backup, server: &str) -> Result<Value> {
+        self.call(
+            http_client::Method::POST,
+            &self.on(
+                Some(server),
+                &format!("/apps/{}/backups/{}/restore", backup.app, backup.id),
+            ),
+            Some(json!({})),
+            true,
+        )
+        .await
+    }
+}

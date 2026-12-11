@@ -1,0 +1,5 @@
+/target
+/.gpui
+/.icons
+/crates/ui/src/fa_icons.rs
+/scripts/sign/node_modules

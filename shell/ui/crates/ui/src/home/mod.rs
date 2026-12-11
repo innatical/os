@@ -1,0 +1,1325 @@
+mod grid;
+
+use std::{collections::HashMap, rc::Rc, time::Duration};
+
+use web_time::Instant;
+
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+};
+
+use grid::{
+    Chosen, Layout, Placed, SIZES, Size, arrange, bottom, columns, first_free, put, reading_order,
+    span, spots_for, to_spots,
+};
+
+use crate::{
+    DISPLAY,
+    chart::{dial, sparkline},
+    color::Color,
+    data, dialog,
+    dock::icon_element,
+    format::{bytes, percent},
+    jobs::spinner,
+    launch::{self, Go, Launcher},
+    measure::Width,
+    context_menu::{self, ContextMenuExt},
+    menu::{Item, item},
+    motion::Tween,
+    parts::{meter, tabular},
+    session::Session,
+    theme::Theme,
+    widgets::{Size as ButtonSize, Variant, button, icon},
+    apps::native::{NativeWindow, WidgetSource},
+};
+
+const ROW: f32 = 136.;
+const GAP_X: f32 = 20.;
+const GAP_Y: f32 = 24.;
+pub(crate) const ICON: f32 = 80.;
+const KEEP: usize = 60;
+const SLOP: f32 = 6.;
+
+#[derive(Clone, PartialEq)]
+enum Widget {
+    Storage,
+    System,
+    Native { app: api::NativeApp, name: String },
+}
+
+#[derive(Clone)]
+struct Def {
+    id: String,
+    title: String,
+    from: String,
+    widget: Widget,
+    sizes: Vec<Size>,
+}
+
+fn size_name(size: Size) -> &'static str {
+    match size {
+        Size::Small => "small",
+        Size::Medium => "medium",
+        Size::Large => "large",
+    }
+}
+
+fn defs(cx: &App) -> Vec<Def> {
+    let mut found = vec![
+        Def { id: "widget/storage".into(), title: "Storage".into(), from: "Stats".into(), widget: Widget::Storage, sizes: SIZES.to_vec() },
+        Def { id: "widget/system".into(), title: "CPU and memory".into(), from: "Stats".into(), widget: Widget::System, sizes: SIZES.to_vec() },
+    ];
+    for app in data::query_ref::<data::Native>(cx).unwrap_or_default() {
+        for widget in &app.widgets {
+            let sizes: Vec<Size> = SIZES.into_iter().filter(|s| widget.sizes.iter().any(|w| w == size_name(*s))).collect();
+            if sizes.is_empty() {
+                continue;
+            }
+            found.push(Def {
+                id: format!("widget/native/{}/{}", app.id, widget.name),
+                title: widget.title.clone(),
+                from: app.name.clone(),
+                widget: Widget::Native { app: app.clone(), name: widget.name.clone() },
+                sizes,
+            });
+        }
+    }
+    found
+}
+
+fn def(id: &str, cx: &App) -> Option<Def> {
+    defs(cx).into_iter().find(|d| d.id == id)
+}
+
+fn kept(id: &str, cx: &App) -> bool {
+    def(id, cx).is_some() || (id.starts_with("widget/native/") && data::query_ref::<data::Native>(cx).is_none())
+}
+
+fn def_icon(def: &Def, theme: &Theme, cx: &mut App) -> AnyElement {
+    match &def.widget {
+        Widget::Storage => icon("hard-drive").size(px(16.)).text_color(theme.primary).into_any_element(),
+        Widget::System => icon("microchip").size(px(16.)).text_color(theme.primary).into_any_element(),
+        Widget::Native { app, .. } => crate::dock::app_art(&app.name, app.icon.as_deref(), app.icon_style == "glyph", app.hue.as_deref(), 20., theme, cx),
+    }
+}
+
+pub fn greeting(hour: i8) -> &'static str {
+    if !(5..18).contains(&hour) {
+        "Good evening"
+    } else if hour < 12 {
+        "Good morning"
+    } else {
+        "Good afternoon"
+    }
+}
+
+struct Drag {
+    id: String,
+    start: Point<Pixels>,
+    now: Point<Pixels>,
+    origin: Vec<Placed>,
+    me: Placed,
+    layout: Vec<Placed>,
+    moved: bool,
+}
+
+pub type OnGo = Rc<dyn Fn(Go, &mut Window, &mut App)>;
+
+/// Has a window opened from a launcher grow out of its icon.
+fn launching(go: &Go, key: &str, icons: &std::cell::RefCell<HashMap<String, gpui::Bounds<Pixels>>>, cx: &mut App) {
+    if let (Go::Window(_), Some(bounds)) = (go, icons.borrow().get(key)) {
+        crate::wm::launch_from(*bounds, cx);
+    }
+}
+
+pub struct HomeScreen {
+    on_go: OnGo,
+    width: Width,
+    editing: bool,
+    drag: Option<Drag>,
+    history: (Vec<f64>, Vec<f64>),
+    saved: Option<Layout>,
+    natives: HashMap<(String, Size), Entity<NativeWindow>>,
+    pending: Option<String>,
+    press: Option<(Point<Pixels>, web_time::Instant)>,
+    swallow_click: bool,
+    nvidia: bool,
+    /// Where each tile is drawn, easing toward its place as the layout changes.
+    tiles: HashMap<String, Tween<4>>,
+    landing: Option<Tween<4>>,
+    /// Where each launcher's icon is drawn, so the window it opens can grow out of it.
+    icons: Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<Pixels>>>>,
+}
+
+impl HomeScreen {
+    pub fn new(
+        on_go: impl Fn(Go, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        launch::watch(cx);
+        data::watch::<data::HomeLayout, _>(cx);
+        let system = data::watch::<data::System, _>(cx);
+        cx.observe(&system, |this: &mut Self, system, cx| {
+            if let Some(found) = system.read(cx).data.clone() {
+                this.history.0.push(found.cpu_percent as f64);
+                this.history
+                    .1
+                    .push(percent(found.memory.used, found.memory.total));
+                for list in [&mut this.history.0, &mut this.history.1] {
+                    if list.len() > KEEP {
+                        list.remove(0);
+                    }
+                }
+            }
+        })
+        .detach();
+        Self {
+            on_go: Rc::new(on_go),
+            width: Width::default(),
+            editing: false,
+            drag: None,
+            history: (Vec::new(), Vec::new()),
+            saved: None,
+            natives: HashMap::new(),
+            pending: None,
+            press: None,
+            swallow_click: false,
+            nvidia: false,
+            tiles: HashMap::new(),
+            landing: None,
+            icons: Rc::default(),
+        }
+    }
+
+    pub fn set_nvidia(&mut self, nvidia: bool, cx: &mut Context<Self>) {
+        self.nvidia = nvidia;
+        cx.notify();
+    }
+
+    pub fn editing(&self) -> bool {
+        self.editing
+    }
+
+    pub fn set_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
+        self.editing = editing;
+        cx.notify();
+    }
+
+    /// What the context menu offers for a tile, or for the home screen itself.
+    fn menu_items(&mut self, target: Option<String>, window: &Window, cx: &mut Context<Self>) -> Vec<Item> {
+        let this = cx.entity().downgrade();
+        let cols = columns(f32::from(window.viewport_size().width));
+        let launchers = launch::launchers(cx);
+        let settled = self.settled(&launchers, cols, cx);
+        let sizes: HashMap<String, Size> = self.chosen(cx).into_iter().map(|c| (c.id, c.size)).collect();
+        let by_key: HashMap<String, Launcher> =
+            launchers.iter().map(|l| (l.key.to_string(), l.clone())).collect();
+        let items = match target.as_deref() {
+                Some(id) if def(id, cx).is_some() => {
+                    let size = sizes.get(id).copied().unwrap_or(Size::Medium);
+                    self.widget_menu(id, size, settled.clone(), cols, cx)
+                }
+                Some(id) => {
+                    let mut items = Vec::new();
+                    if let Some(launch::Kind::Linux(app)) = by_key.get(id).map(|l| &l.kind) {
+                        items.extend(crate::linux::menu(app));
+                        items.push(Item::Separator);
+                    } else if let Some(launcher) = by_key.get(id).cloned() {
+                        let (on_go, opened, icons) = (self.on_go.clone(), launcher.clone(), self.icons.clone());
+                        items.push(item("Open", move |window, cx| {
+                            let go = launch::target(&opened, cx);
+                            launching(&go, &opened.key, &icons, cx);
+                            on_go(go, window, cx);
+                        }));
+                        if let launch::Kind::Native(app) = &launcher.kind {
+                            for action in app_actions(app) {
+                                let on_go = self.on_go.clone();
+                                let key = format!("app/{}#{}", app.id, action.1);
+                                items.push(item(action.0, move |window, cx| {
+                                    on_go(Go::Window(key.clone().into()), window, cx)
+                                }));
+                            }
+                        }
+                        items.push(Item::Separator);
+                    }
+                    let this = this.clone();
+                    items.push(item("Edit home screen", move |_, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_editing(true, cx));
+                    }));
+                    items
+                }
+                None => {
+                    let this = this.clone();
+                    vec![item("Edit home screen", move |_, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_editing(true, cx));
+                    })]
+                }
+            };
+        items
+    }
+
+
+    fn layout(&self, cx: &App) -> Layout {
+        self.saved.clone().unwrap_or_else(|| {
+            data::query_ref::<data::HomeLayout>(cx)
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    fn chosen(&self, cx: &App) -> Vec<Chosen> {
+        let mut seen = Vec::new();
+        self.layout(cx)
+            .widgets
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| {
+                kept(&c.id, cx) && !seen.contains(&c.id) && {
+                    seen.push(c.id.clone());
+                    true
+                }
+            })
+            .collect()
+    }
+
+    fn settled(&self, launchers: &[Launcher], cols: i32, cx: &App) -> Vec<Placed> {
+        let layout = self.layout(cx);
+        let mut boxes: Vec<(String, i32, i32)> = self
+            .chosen(cx)
+            .into_iter()
+            .map(|c| {
+                let (w, h) = span(Some(c.size), cols);
+                (c.id, w, h)
+            })
+            .collect();
+        boxes.extend(launchers.iter().map(|l| (l.key.to_string(), 1, 1)));
+        let (spots, exact) = spots_for(&layout, cols);
+        if exact {
+            arrange(&boxes, &spots, cols)
+        } else {
+            arrange(&reading_order(&boxes, &spots), &Default::default(), cols)
+        }
+    }
+
+    fn commit(
+        &mut self,
+        placed: Vec<Placed>,
+        widgets: Option<Vec<Chosen>>,
+        cols: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let mut layout = self.layout(cx);
+        layout.widgets = Some(widgets.unwrap_or_else(|| self.chosen(cx)));
+        layout.spots.insert(cols.to_string(), to_spots(&placed));
+        self.saved = Some(layout.clone());
+        let value = serde_json::to_value(&layout).unwrap_or_default();
+        data::set::<data::HomeLayout>(value.clone(), cx);
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = api.set_home(value).await;
+            let _ = this.update(cx, |this, cx| {
+                this.saved = None;
+                if result.is_err() {
+                    data::refresh::<data::HomeLayout>(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn pitch(&self, cols: i32) -> (f32, f32, f32) {
+        let width = self.width.get();
+        let col = ((width - GAP_X * (cols - 1) as f32) / cols as f32).max(1.);
+        (col, col + GAP_X, ROW + GAP_Y)
+    }
+
+    fn rect(&self, p: &Placed, cols: i32) -> (f32, f32, f32, f32) {
+        let (col, pitch_x, pitch_y) = self.pitch(cols);
+        (
+            p.x as f32 * pitch_x,
+            p.y as f32 * pitch_y,
+            p.w as f32 * col + (p.w - 1) as f32 * GAP_X,
+            p.h as f32 * ROW + (p.h - 1) as f32 * GAP_Y,
+        )
+    }
+
+    fn start_drag(
+        &mut self,
+        id: String,
+        event: &MouseDownEvent,
+        settled: Vec<Placed>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(me) = settled.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        self.drag = Some(Drag {
+            id,
+            start: event.position,
+            now: event.position,
+            layout: settled.clone(),
+            origin: settled,
+            me,
+            moved: false,
+        });
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cols: i32, cx: &mut Context<Self>) {
+        let (_, pitch_x, pitch_y) = self.pitch(cols);
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        let (dx, dy) = (
+            f32::from(position.x - drag.start.x),
+            f32::from(position.y - drag.start.y),
+        );
+        if !drag.moved && dx.hypot(dy) < SLOP {
+            return;
+        }
+        drag.moved = true;
+        drag.now = position;
+        let rest: Vec<Placed> = drag
+            .origin
+            .iter()
+            .filter(|p| p.id != drag.id)
+            .cloned()
+            .collect();
+        let x = (drag.me.x as f32 + dx / pitch_x).round() as i32;
+        let y = ((drag.me.y as f32 + dy / pitch_y).round() as i32).clamp(0, bottom(&rest));
+        drag.layout = put(
+            &drag.origin,
+            Placed {
+                x,
+                y,
+                ..drag.me.clone()
+            },
+            cols,
+        );
+        cx.notify();
+    }
+
+    fn hold(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.swallow_click = false;
+        if self.editing {
+            return;
+        }
+        self.press = Some((at, web_time::Instant::now()));
+        cx.notify();
+    }
+
+    fn check_hold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, since)) = self.press else { return };
+        if since.elapsed() >= std::time::Duration::from_millis(500) {
+            self.press = None;
+            self.swallow_click = true;
+            self.set_editing(true, cx);
+        } else {
+            let entity = cx.entity();
+            window.on_next_frame(move |_, cx| entity.update(cx, |_, cx| cx.notify()));
+            window.request_animation_frame();
+        }
+    }
+
+    fn moved_to(&mut self, at: Point<Pixels>, cols: i32, cx: &mut Context<Self>) {
+        if let Some((start, _)) = &self.press {
+            let (dx, dy) = (f32::from(at.x - start.x), f32::from(at.y - start.y));
+            if dx.hypot(dy) >= SLOP {
+                self.press = None;
+            }
+        }
+        if self.drag.is_some() {
+            self.drag_to(at, cols, cx);
+            if !self.editing && self.drag.as_ref().is_some_and(|d| d.moved) {
+                self.set_editing(true, cx);
+            }
+        }
+    }
+
+    fn take_click(&mut self) -> bool {
+        !std::mem::take(&mut self.swallow_click)
+    }
+
+    fn drop(&mut self, cols: i32, cx: &mut Context<Self>) {
+        self.press = None;
+        let Some(drag) = self.drag.take() else { return };
+        if drag.moved {
+            self.swallow_click = true;
+            self.commit(drag.layout, None, cols, cx);
+        }
+        cx.notify();
+    }
+
+    fn resize(
+        &mut self,
+        id: &str,
+        size: Size,
+        settled: Vec<Placed>,
+        cols: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(me) = settled.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let (w, h) = span(Some(size), cols);
+        let placed = put(&settled, Placed { w, h, ..me }, cols);
+        let widgets = self
+            .chosen(cx)
+            .into_iter()
+            .map(|c| if c.id == id { Chosen { size, ..c } } else { c })
+            .collect();
+        self.commit(placed, Some(widgets), cols, cx);
+    }
+
+    fn remove(&mut self, id: &str, settled: Vec<Placed>, cols: i32, cx: &mut Context<Self>) {
+        let placed = settled.into_iter().filter(|p| p.id != id).collect();
+        let widgets = self.chosen(cx).into_iter().filter(|c| c.id != id).collect();
+        self.commit(placed, Some(widgets), cols, cx);
+    }
+
+    pub fn add(&mut self, widget: &str, window: &Window, cx: &mut Context<Self>) {
+        let cols = columns(f32::from(window.viewport_size().width));
+        let launchers = launch::launchers(cx);
+        let settled = self.settled(&launchers, cols, cx);
+        let sizes = def(widget, cx).map(|d| d.sizes).unwrap_or_default();
+        let size = if sizes.contains(&Size::Medium) { Size::Medium } else { sizes.first().copied().unwrap_or(Size::Medium) };
+        let (w, h) = span(Some(size), cols);
+        let at = first_free(&settled, widget, w, h, cols);
+        let mut placed = settled;
+        placed.push(at);
+        let mut widgets = self.chosen(cx);
+        widgets.push(Chosen {
+            id: widget.into(),
+            size,
+        });
+        self.commit(placed, Some(widgets), cols, cx);
+    }
+
+    fn available(&self, cx: &App) -> Vec<Def> {
+        let chosen = self.chosen(cx);
+        defs(cx).into_iter().filter(|d| !chosen.iter().any(|c| c.id == d.id)).collect()
+    }
+
+    fn native(&mut self, id: &str, app: &api::NativeApp, name: &str, size: Size, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let entity = self
+            .natives
+            .entry((id.to_owned(), size))
+            .or_insert_with(|| {
+                let (app, name, this) = (app.clone(), name.to_owned(), cx.entity().downgrade());
+                let open_id = app.id.clone();
+                cx.new(|cx| {
+                    NativeWindow::widget(
+                        app,
+                        WidgetSource {
+                            name,
+                            size: size_name(size),
+                            open: Rc::new(move |route, cx| {
+                                let key = format!("app/{open_id}#{route}");
+                                let _ = this.update(cx, |this, cx| {
+                                    this.pending = Some(key);
+                                    cx.notify();
+                                });
+                            }),
+                        },
+                        cx,
+                    )
+                })
+            })
+            .clone();
+        let open_key = format!("app/{}", app.id);
+        let on_go = self.on_go.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .size_full()
+            .cursor_default()
+            .when(size != Size::Small, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-open")))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.mist)
+                        .cursor_pointer()
+                        .child(crate::dock::app_art(&app.name, app.icon.as_deref(), app.icon_style == "glyph", app.hue.as_deref(), 20., theme, cx))
+                        .child(def(id, cx).map(|d| d.title).unwrap_or_default())
+                        .on_click(move |_, window, cx| on_go(Go::Window(open_key.clone().into()), window, cx)),
+                )
+            })
+            .child(div().flex_1().min_h_0().overflow_hidden().child(entity))
+            .into_any_element()
+    }
+
+    fn launcher(&self, launcher: &Launcher, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (icons, key) = (self.icons.clone(), launcher.key.to_string());
+        let mut tile = div()
+            .relative()
+            .child(icon_element(&launcher.icon, ICON, theme, cx))
+            .child(
+                gpui::canvas(|_, _, _| {}, move |bounds, _, _, _| {
+                    icons.borrow_mut().insert(key.clone(), bounds);
+                })
+                .absolute()
+                .inset_0(),
+            )
+            .when(launcher.dim && launcher.job.is_none(), |el| el.opacity(0.5));
+        if launcher.job.is_some() {
+            tile = tile.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(ICON * 0.3))
+                    .bg(Color::BLACK.alpha(0.55))
+                    .child(spinner(
+                        SharedString::from(format!("job-{}", launcher.key)),
+                        ICON * 0.4,
+                        Color::WHITE,
+                    )),
+            );
+        }
+        if let launch::Kind::Linux(app) = &launcher.kind {
+            tile = tile.children(crate::linux::overlay(app, ICON));
+        }
+        if launcher.badge > 0 {
+            tile = tile.child(
+                div()
+                    .absolute()
+                    .top(px(-6.))
+                    .right(px(-6.))
+                    .flex()
+                    .h_7()
+                    .min_w_7()
+                    .px(px(6.))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(theme.primary)
+                    .border_3()
+                    .border_color(theme.background)
+                    .font_family(DISPLAY)
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_size(px(14.))
+                    .text_color(Color::WHITE)
+                    .child(launcher.badge.to_string()),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(tile)
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .px_2()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.chip_foreground)
+                    .child(launcher.name.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn label(glyph: &'static str, text: &'static str, theme: &Theme) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.mist)
+            .child(icon(glyph).size(px(14.)).text_color(theme.primary))
+            .child(text)
+            .into_any_element()
+    }
+
+    fn storage(&self, size: Size, theme: &Theme, cx: &App) -> AnyElement {
+        let Some(disk) = data::query_ref::<data::System>(cx).and_then(|s| s.disk) else {
+            return div().into_any_element();
+        };
+        let used = percent(disk.used, disk.total);
+        if size == Size::Small {
+            return div()
+                .flex()
+                .size_full()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(dial("disk-dial", used, 56., 14., theme))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.mist)
+                        .child("Storage"),
+                )
+                .into_any_element();
+        }
+        let large = size == Size::Large;
+        div()
+            .flex()
+            .size_full()
+            .flex_col()
+            .gap_3()
+            .child(Self::label("hard-drive", "Storage", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap_x_2()
+                    .child(
+                        div()
+                            .font_family(DISPLAY)
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_size(px(if large { 48. } else { 30. }))
+                            .font_features(tabular())
+                            .child(bytes(disk.used as f64)),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.mist)
+                            .child(format!("of {}", bytes(disk.total as f64))),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(meter("disk-meter", used, if large { 12. } else { 8. }, theme))
+                    .when(large, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(14.))
+                                .text_color(theme.mist)
+                                .font_features(tabular())
+                                .child(format!("{}% used", used.round()))
+                                .child(format!(
+                                    "{} free",
+                                    bytes(disk.total.saturating_sub(disk.used) as f64)
+                                )),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn system(&self, size: Size, theme: &Theme, cx: &App) -> AnyElement {
+        let Some(found) = data::query_ref::<data::System>(cx) else {
+            return div().into_any_element();
+        };
+        let cpu = found.cpu_percent as f64;
+        let memory = percent(found.memory.used, found.memory.total);
+        let memory_detail = format!(
+            "{} / {}",
+            bytes(found.memory.used as f64),
+            bytes(found.memory.total as f64)
+        );
+        let cores = format!("{} cores", found.cpu_cores);
+        match size {
+            Size::Small => div()
+                .flex()
+                .size_full()
+                .flex_col()
+                .justify_center()
+                .gap_2()
+                .children([("CPU", cpu), ("Memory", memory)].map(|(name, value)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(dial(name, value, 44., 11., theme))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.mist)
+                                .child(name),
+                        )
+                }))
+                .into_any_element(),
+            Size::Medium => div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_around()
+                .children(
+                    [("CPU", cpu, cores), ("Memory", memory, memory_detail)].map(
+                        |(name, value, detail)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(dial(name, value, 56., 14., theme))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .text_size(px(14.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(px(16.))
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div().truncate().text_color(theme.mist).child(detail),
+                                        ),
+                                )
+                        },
+                    ),
+                )
+                .into_any_element(),
+            Size::Large => {
+                let rows = [
+                    ("CPU", cpu, cores, self.history.0.clone()),
+                    ("Memory", memory, memory_detail, self.history.1.clone()),
+                ];
+                div()
+                    .flex()
+                    .size_full()
+                    .flex_col()
+                    .gap_4()
+                    .child(Self::label("microchip", "System", theme))
+                    .children(rows.map(|(name, value, detail, samples)| {
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_center()
+                            .gap_5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w(px(120.))
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.mist)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(DISPLAY)
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_size(px(30.))
+                                            .font_features(tabular())
+                                            .child(format!("{}%", value.round())),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(theme.mist)
+                                            .child(detail),
+                                    ),
+                            )
+                            .child(div().flex_1().h_full().child(sparkline(samples, theme)))
+                    }))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn widget_menu(
+        &self,
+        id: &str,
+        size: Size,
+        settled: Vec<Placed>,
+        cols: i32,
+        cx: &mut Context<Self>,
+    ) -> Vec<Item> {
+        let this = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let allowed = def(id, cx).map(|d| d.sizes).unwrap_or_else(|| SIZES.to_vec());
+        for (option, name) in SIZES.into_iter().zip(["Small", "Medium", "Large"]).filter(|(o, _)| allowed.contains(o)) {
+            let (this, id, settled) = (this.clone(), id.to_owned(), settled.clone());
+            items.push(
+                item(name, move |_, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.resize(&id, option, settled.clone(), cols, cx)
+                    });
+                })
+                .checked(option == size),
+            );
+        }
+        items.push(Item::Separator);
+        if !self.editing {
+            let this = this.clone();
+            items.push(item("Edit home screen", move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.set_editing(true, cx));
+            }));
+        }
+        let (id, settled) = (id.to_owned(), settled);
+        items.push(
+            item("Remove widget", move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.remove(&id, settled.clone(), cols, cx));
+            })
+            .destructive(),
+        );
+        items
+    }
+}
+
+impl Render for HomeScreen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        if let Some(key) = self.pending.take() {
+            let on_go = self.on_go.clone();
+            window.defer(cx, move |window, cx| on_go(Go::Window(key.into()), window, cx));
+        }
+        self.check_hold(window, cx);
+        let cols = columns(f32::from(window.viewport_size().width));
+        let launchers = launch::launchers(cx);
+        let ready = data::query::<data::HomeLayout>(cx).read(cx).data.is_some()
+            || data::query::<data::HomeLayout>(cx).read(cx).error.is_some();
+        let settled = self.settled(&launchers, cols, cx);
+        let placed = if !ready {
+            Vec::new()
+        } else {
+            self.drag
+                .as_ref()
+                .map(|d| d.layout.clone())
+                .unwrap_or_else(|| settled.clone())
+        };
+        let sizes: HashMap<String, Size> = self
+            .chosen(cx)
+            .into_iter()
+            .map(|c| (c.id, c.size))
+            .collect();
+        let by_key: HashMap<String, Launcher> = launchers
+            .iter()
+            .map(|l| (l.key.to_string(), l.clone()))
+            .collect();
+        let rows = bottom(&placed) + if self.editing { 1 } else { 0 };
+        let height = (rows as f32 * (ROW + GAP_Y) - GAP_Y).max(0.);
+        let editing = self.editing;
+        let mut area = div()
+            .id("home-grid")
+            .relative()
+            .w_full()
+            .h(px(height))
+            .child(self.width.probe(cx.entity_id()));
+        if editing {
+            for i in 0..rows * cols {
+                let (left, top, w, h) = self.rect(
+                    &Placed {
+                        id: String::new(),
+                        w: 1,
+                        h: 1,
+                        x: i % cols,
+                        y: i / cols,
+                    },
+                    cols,
+                );
+                area = area.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded_3xl()
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme.foreground.alpha(0.1)),
+                );
+            }
+        }
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        let ease = Duration::from_millis(200);
+        let mut moving = false;
+        let mut shown = HashMap::new();
+        for p in &placed {
+            let (mut left, mut top, w, h) = self.rect(p, cols);
+            let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
+            if let Some(drag) = self.drag.as_ref().filter(|_| dragging) {
+                let (fl, ft, _, _) = self.rect(&drag.me, cols);
+                left = fl + f32::from(drag.now.x - drag.start.x);
+                top = ft + f32::from(drag.now.y - drag.start.y);
+            }
+            let target = [left, top, w, h];
+            let tween = self.tiles.entry(p.id.clone()).or_insert_with(|| Tween::new(target));
+            if dragging || reduce_motion {
+                tween.jump(target);
+            } else {
+                tween.retarget(target, now, ease);
+            }
+            moving |= tween.moving(now);
+            shown.insert(p.id.clone(), tween.value(now));
+        }
+        self.tiles.retain(|id, _| shown.contains_key(id));
+        let landing_rect = self
+            .drag
+            .as_ref()
+            .filter(|d| d.moved)
+            .and_then(|drag| placed.iter().find(|p| p.id == drag.id))
+            .map(|landing| {
+                let (left, top, w, h) = self.rect(landing, cols);
+                [left, top, w, h]
+            });
+        match landing_rect {
+            Some(target) => {
+                let tween = self.landing.get_or_insert_with(|| Tween::new(target));
+                if reduce_motion {
+                    tween.jump(target);
+                } else {
+                    tween.retarget(target, now, ease);
+                }
+                moving |= tween.moving(now);
+            }
+            None => self.landing = None,
+        }
+        if moving {
+            window.request_animation_frame();
+        }
+        if let Some(tween) = self.landing.as_ref() {
+            {
+                let [left, top, w, h] = tween.value(now);
+                area = area.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(28.))
+                        .border_2()
+                        .border_dashed()
+                        .border_color(theme.primary.alpha(0.6))
+                        .bg(theme.primary.alpha(0.1)),
+                );
+            }
+        }
+        for p in &placed {
+            let [left, top, w, h] = shown[&p.id];
+            let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
+            let id = p.id.clone();
+            let mut piece = div()
+                .id(SharedString::from(format!("piece-{id}")))
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .h(px(h));
+            if let Some(launcher) = by_key.get(&p.id) {
+                let target = launcher.clone();
+                let on_go = self.on_go.clone();
+                piece = piece
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.launcher(launcher, &theme, cx));
+                if !editing {
+                    let icons = self.icons.clone();
+                    piece = piece.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.take_click() {
+                            return;
+                        }
+                        let go = launch::target(&target, cx);
+                        launching(&go, &target.key, &icons, cx);
+                        on_go(go, window, cx);
+                    }));
+                }
+            } else if let (Some(found), Some(size)) =
+                (def(&p.id, cx), sizes.get(&p.id).copied())
+            {
+                let native = matches!(found.widget, Widget::Native { .. });
+                let body = match &found.widget {
+                    Widget::Storage => self.storage(size, &theme, cx),
+                    Widget::System => self.system(size, &theme, cx),
+                    Widget::Native { app, name } => self.native(&p.id, app, name, size, &theme, cx),
+                };
+                let hover = theme.foreground.alpha(0.2);
+                let on_go = self.on_go.clone();
+                let admin = launch::admin(cx);
+                let radius = if size == Size::Small { 24. } else { 28. };
+                let group = SharedString::from(format!("widget-{id}"));
+                piece = piece
+                    .group(group.clone())
+                    .child(crate::widgets::icon_shadow(radius, &theme))
+                    .child(
+                        div()
+                            .size_full()
+                            .p_4()
+                            .overflow_hidden()
+                            .rounded(px(radius))
+                            .bg(theme.card_surface)
+                            .child(body),
+                    )
+                    .child(
+                        crate::widgets::icon_outline(radius, &theme)
+                            .when(!editing, |el| el.group_hover(group, move |s| s.border_color(hover))),
+                    );
+                if !editing && admin && !native {
+                    piece = piece.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                        if this.take_click() {
+                            on_go(Go::Window("system".into()), window, cx)
+                        }
+                    }));
+                }
+                if editing {
+                    let menu_id = id.clone();
+                    piece = piece.child(
+                        div()
+                            .id(SharedString::from(format!("options-{id}")))
+                            .absolute()
+                            .top(px(-8.))
+                            .left(px(-8.))
+                            .flex()
+                            .size_8()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.foreground.alpha(0.15))
+                            .bg(theme.panel)
+                            .shadow_md()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                let items = this.menu_items(Some(menu_id.clone()), window, cx);
+                                context_menu::show(event.position(), items, cx);
+                            }))
+                            .child(icon("ellipsis").size(px(14.)).text_color(theme.foreground)),
+                    );
+                }
+            }
+            {
+                let (settled, id) = (settled.clone(), id.clone());
+                piece = piece.when(editing, |el| el.cursor_grab()).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.start_drag(id.clone(), event, settled.clone(), cx)
+                    }),
+                );
+            }
+            if !editing {
+                let id = id.clone();
+                piece = piece.context_menu(context_menu::items(cx, move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.menu_items(Some(id.clone()), window, cx)
+                }));
+            }
+            if dragging {
+                piece = piece.opacity(0.9).shadow_2xl();
+            }
+            area = area.child(piece);
+        }
+        let hour = jiff::Zoned::now().hour();
+        let top = f32::from(window.viewport_size().height) * 0.12;
+        div()
+            .id("home-screen")
+            .size_full()
+            .overflow_y_scroll()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| this.hold(event.position, cx)),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                this.moved_to(event.position, cols, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.drop(cols, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.drop(cols, cx)),
+            )
+            .context_menu(context_menu::items(cx, |this, _, window, cx| this.menu_items(None, window, cx)))
+            .child(
+                div()
+                    .relative()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(px(1024.))
+                    .px_6()
+                    .pt(px(top))
+                    .pb(px(112.))
+                    .flex()
+                    .flex_col()
+                    .gap_10()
+                    .when(self.nvidia, |el| el.child(nvidia_setup(&theme)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .text_center()
+                            .font_family(DISPLAY)
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_size(px(60.))
+                            .line_height(px(60.))
+                            .text_color(theme.chip_foreground)
+                            .child(greeting(hour)),
+                    )
+                    .child(area),
+            )
+    }
+}
+
+fn app_actions(app: &api::NativeApp) -> Vec<(String, String)> {
+    app.actions
+        .iter()
+        .map(|a| (a.title.clone(), a.route.clone()))
+        .collect()
+}
+
+pub struct AddWidget {
+    home: Entity<HomeScreen>,
+}
+
+impl AddWidget {
+    pub fn new(home: Entity<HomeScreen>) -> Self {
+        Self { home }
+    }
+}
+
+impl Render for AddWidget {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let available = self.home.read(cx).available(cx);
+        let mut body = div().flex().flex_col().gap_2();
+        if available.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(theme.mist)
+                    .child("Every widget is already on your home screen."),
+            );
+        }
+        let hover = theme.foreground.alpha(0.2);
+        for found in available {
+            let home = self.home.clone();
+            let id = found.id.clone();
+            let glyph = def_icon(&found, &theme, cx);
+            body = body.child(
+                div()
+                    .id(SharedString::from(found.id.clone()))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(theme.foreground.alpha(0.1))
+                    .hover(move |s| s.border_color(hover))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        home.update(cx, |home, cx| home.add(&id, window, cx));
+                        dialog::close(cx);
+                    })
+                    .child(glyph)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(found.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .text_color(theme.mist)
+                                    .child(found.from.clone()),
+                            ),
+                    ),
+            );
+        }
+        dialog::card(448., &theme)
+            .child(dialog::header(
+                "Add a widget",
+                "It goes in the first open space. Drag it wherever you like.",
+                &theme,
+            ))
+            .child(body)
+    }
+}
+
+pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
+    let (add, done) = (home.clone(), home.clone());
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            button(
+                "add-widget",
+                "Add widget",
+                Variant::Outline,
+                ButtonSize::Default,
+                theme,
+            )
+            .bg(theme.surface)
+            .on_click(move |_, _, cx| {
+                let view = cx.new(|_| AddWidget::new(add.clone()));
+                dialog::show(view, cx);
+            }),
+        )
+        .child(
+            button(
+                "done-editing",
+                "Done",
+                Variant::Primary,
+                ButtonSize::Default,
+                theme,
+            )
+            .on_click(move |_, _, cx| done.update(cx, |home, cx| home.set_editing(false, cx))),
+        )
+        .into_any_element()
+}
+
+fn nvidia_setup(theme: &Theme) -> impl IntoElement {
+    let step = |n: usize, text: &'static str| {
+        div().flex().gap_2().child(div().flex_none().child(format!("{n}."))).child(div().flex_1().min_w_0().child(text))
+    };
+    div().flex().justify_center().child(
+        div()
+            .w(px(640.))
+            .max_w(gpui::relative(1.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_6()
+            .rounded(px(28.))
+            .bg(theme.surface)
+            .text_size(px(14.))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Finish setting up NVIDIA graphics"))
+            .child(div().text_color(theme.mist).child(
+                "Secure Boot is on, so your PC has to trust innatical's NVIDIA driver once. Until then you're on the open driver.",
+            ))
+            .child(step(1, "Restart your PC."))
+            .child(step(2, "On the blue \"Perform MOK management\" screen, choose Enroll MOK, then Continue, then Yes."))
+            .child(step(3, "Type the password innatical, then choose Reboot.")),
+    )
+}

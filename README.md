@@ -23,4 +23,4 @@ Then open `http://<your server>:8090` and enter the code from `sudo inn os setup
 
 ## License
 
-[AGPL-3.0](LICENSE), except [`sdk/`](sdk), which is [MIT](sdk/LICENSE) so apps built on it can use any license. Copyright Innatical, LLC. The innatical name and logo aren't covered. Allo and Inter are under the SIL Open Font License.
+[AGPL-3.0](LICENSE), except [`sdk/`](sdk), which is [MIT](sdk/LICENSE) so apps built on it can use any license. Copyright Innatical, LLC. The innatical name and logo aren't covered. Allo, Inter and IBM Plex Mono are under the SIL Open Font License. Builds made without a Font Awesome Pro token use Font Awesome Free icons, which are under CC BY 4.0.

@@ -614,8 +614,9 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
     let reply = world.ask(ADDRESS, "/", &cookie).await;
     let policy = reply.headers()[header::CONTENT_SECURITY_POLICY].to_str();
     let policy = policy.unwrap().to_owned();
-    assert!(policy.contains("script-src https://cloud.innatical.com 'wasm-unsafe-eval';"));
-    assert!(policy.contains("connect-src 'self' https://cloud.innatical.com;"));
+    let sources = "https://cloud.innatical.com https://cdn.os.innatical.com";
+    assert!(policy.contains(&format!("script-src {sources} 'wasm-unsafe-eval';")));
+    assert!(policy.contains(&format!("connect-src 'self' {sources};")));
     let page = body(reply).await.to_string();
     assert!(page.contains("https://cloud.innatical.com/desktop/boot.js"));
     let reply = world.ask(ADDRESS, "/index.html", &cookie).await;

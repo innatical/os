@@ -1,0 +1,206 @@
+use crate::color::Color;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Accent {
+    pub color: Color,
+    pub soft: Color,
+    pub dark: Color,
+    pub light: Color,
+}
+
+impl Accent {
+    pub const INNDIGO: Self = Self::of(0x1e6feb, 0x6aa8ff, 0x020a1b, 0xf4f8ff);
+    pub const EMBER: Self = Self::of(0xe8641f, 0xffb36b, 0x140804, 0xfff7f1);
+    pub const MOSS: Self = Self::of(0x1f9a5c, 0x7fd9a4, 0x03110a, 0xf2fbf5);
+    pub const PLUM: Self = Self::of(0x8b4ef0, 0xd0a6ff, 0x0f0619, 0xfaf5ff);
+    pub const GRAPHITE: Self = Self::of(0x6b7486, 0xd6dbe3, 0x0b0c0f, 0xf6f7f9);
+
+    const fn of(color: u32, soft: u32, dark: u32, light: u32) -> Self {
+        Self {
+            color: Color::hex(color),
+            soft: Color::hex(soft),
+            dark: Color::hex(dark),
+            light: Color::hex(light),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    pub accent: Accent,
+    pub dark: bool,
+    pub wallpaper: Wallpaper,
+    pub icons: IconPack,
+    pub foreground: Color,
+    pub mist: Color,
+    pub surface: Color,
+    pub frost: Color,
+    pub panel: Color,
+    pub sheet: Color,
+    pub background: Color,
+    pub raised: Color,
+    pub line: Color,
+    pub card_surface: Color,
+    /// The thin edge around app icons and the home screen's widgets.
+    pub outline: Color,
+    pub destructive: Color,
+    pub series_2: Color,
+    pub primary: Color,
+    pub wall: Color,
+    pub chip_foreground: Color,
+    pub chip_muted: Color,
+}
+
+impl Theme {
+    pub fn new(accent: Accent, dark: bool) -> Self {
+        let foreground = if dark {
+            Color::WHITE
+        } else {
+            Color::hex(0x020a1b)
+        };
+        let base = if dark { accent.dark } else { accent.light };
+        let mist = if dark {
+            accent.soft.mix_oklch(30.0, Color::hex(0xa7adb8))
+        } else {
+            accent.color.mix_oklch(25.0, Color::hex(0x555b66))
+        };
+        let surface = if dark {
+            accent.color.mix_oklch(6.0, accent.dark)
+        } else {
+            Color::WHITE
+        }
+        .alpha(0.6);
+        Self {
+            accent,
+            dark,
+            wallpaper: Wallpaper::Lines,
+            icons: IconPack::Paper,
+            foreground,
+            mist,
+            surface,
+            frost: if dark {
+                accent.color.mix_oklch(9.0, accent.dark).alpha(0.8)
+            } else {
+                Color::WHITE.alpha(0.86)
+            },
+            panel: if dark {
+                accent.color.mix_oklch(9.0, accent.dark)
+            } else {
+                Color::WHITE
+            },
+            sheet: if dark {
+                accent.color.mix_oklch(14.0, accent.dark)
+            } else {
+                accent.color.mix_oklch(5.0, Color::WHITE)
+            },
+            background: base,
+            raised: accent.color.mix_oklch(if dark { 22.0 } else { 10.0 }, base),
+            line: accent.color.mix_oklch(if dark { 30.0 } else { 18.0 }, base),
+            outline: if dark { foreground.alpha(0.12) } else { accent.dark.alpha(0.1) },
+            card_surface: if dark {
+                accent.color.mix_oklch(8.0, accent.dark)
+            } else {
+                Color::WHITE
+            },
+            destructive: Color::hex(0xef4444),
+            series_2: if dark {
+                Color::hex(0xe76624)
+            } else {
+                Color::hex(0xe05d1a)
+            },
+            primary: accent.color,
+            wall: if dark { accent.dark } else { accent.soft },
+            chip_foreground: if dark { foreground } else { accent.dark },
+            chip_muted: if dark { mist } else { accent.dark.alpha(0.9) },
+        }
+    }
+
+    pub fn sky(&self) -> (Color, Color) {
+        if self.dark {
+            (
+                self.accent.dark,
+                self.accent.color.mix_oklch(14.0, self.accent.dark),
+            )
+        } else {
+            (
+                self.accent.soft,
+                self.accent.soft.mix_oklab(55.0, self.accent.light),
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Wallpaper {
+    #[default]
+    Lines,
+    Edge,
+    Glow,
+    Aurora,
+    Contours,
+    Waves,
+    Halftone,
+    Grain,
+    Plain,
+    Custom,
+}
+
+impl Wallpaper {
+    pub fn named(name: &str) -> Self {
+        match name {
+            "edge" => Self::Edge,
+            "glow" => Self::Glow,
+            "aurora" => Self::Aurora,
+            "contours" => Self::Contours,
+            "waves" => Self::Waves,
+            "halftone" => Self::Halftone,
+            "grain" => Self::Grain,
+            "plain" => Self::Plain,
+            "custom" => Self::Custom,
+            _ => Self::Lines,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum IconPack {
+    #[default]
+    Paper,
+    Duo,
+}
+
+impl IconPack {
+    pub fn named(name: &str) -> Self {
+        if name == "duo" {
+            Self::Duo
+        } else {
+            Self::Paper
+        }
+    }
+}
+
+impl Theme {
+    pub fn with_icons(mut self, icons: IconPack) -> Self {
+        self.icons = icons;
+        self
+    }
+
+    pub fn with_wallpaper(mut self, wallpaper: Wallpaper) -> Self {
+        self.wallpaper = wallpaper;
+        self
+    }
+}
+
+impl Accent {
+    pub fn named(name: &str) -> Self {
+        match name {
+            "ember" => Self::EMBER,
+            "moss" => Self::MOSS,
+            "plum" => Self::PLUM,
+            "graphite" => Self::GRAPHITE,
+            _ => Self::INNDIGO,
+        }
+    }
+}
+
+impl gpui::Global for Theme {}

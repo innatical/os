@@ -1,0 +1,1450 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Status {
+    pub mode: String,
+    #[serde(default)]
+    pub cloud_url: Option<String>,
+    #[serde(default)]
+    pub setup_required: bool,
+    #[serde(default)]
+    pub cloud: bool,
+    pub user: Option<User>,
+    #[serde(default)]
+    pub media_key: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub used: u64,
+    pub total: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct System {
+    pub version: String,
+    pub hostname: Option<String>,
+    pub os: Option<String>,
+    pub arch: String,
+    pub uptime: u64,
+    pub cpu_cores: u32,
+    pub cpu_percent: f32,
+    pub memory: Usage,
+    pub disk: Option<Usage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StatsRange {
+    #[default]
+    Hour,
+    Day,
+}
+
+impl StatsRange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct StatsSample {
+    pub t: f64,
+    pub cpu: f32,
+    pub mem: f32,
+    #[serde(default)]
+    pub swap: f32,
+    pub rx: f64,
+    pub tx: f64,
+    #[serde(default)]
+    pub read: f64,
+    #[serde(default)]
+    pub write: f64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Cpu {
+    pub brand: String,
+    pub cores: Vec<f32>,
+    pub physical: Option<u32>,
+    pub frequency: u64,
+    pub load: [f32; 3],
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct Memory {
+    pub used: u64,
+    pub available: u64,
+    pub total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Disk {
+    pub name: String,
+    pub mount: String,
+    pub fs: String,
+    pub kind: String,
+    pub used: u64,
+    pub total: u64,
+    pub read: f64,
+    pub write: f64,
+    #[serde(default)]
+    pub data: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Network {
+    pub name: String,
+    pub rx: f64,
+    pub tx: f64,
+    pub total_rx: u64,
+    pub total_tx: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Stats {
+    pub hostname: Option<String>,
+    pub os: Option<String>,
+    pub arch: String,
+    pub version: String,
+    pub uptime: u64,
+    pub step: u64,
+    pub cpu: Cpu,
+    pub memory: Memory,
+    pub disks: Vec<Disk>,
+    pub networks: Vec<Network>,
+    pub history: Vec<StatsSample>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub name: String,
+    pub cpu: f64,
+    pub memory: u64,
+    pub read: f64,
+    pub write: f64,
+    pub runtime: u64,
+    pub app: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Processes {
+    pub processes: Vec<ProcessInfo>,
+    pub total: u64,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub struct LookPrefs {
+    #[serde(default)]
+    pub accent: String,
+    #[serde(default)]
+    pub wallpaper: String,
+    #[serde(default)]
+    pub icons: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<WallpaperImage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clock24: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub struct WallpaperImage {
+    #[serde(default)]
+    pub server: Option<String>,
+    pub path: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Update {
+    pub version: String,
+    pub supported: bool,
+    #[serde(default)]
+    pub beta: bool,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+    pub available: Option<String>,
+    #[serde(default)]
+    pub unreachable: bool,
+    pub state: String,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct EditionState {
+    pub edition: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Cluster {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub servers: Vec<ClusterServer>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct ClusterServer {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub role: String,
+    pub health: String,
+    #[serde(default)]
+    pub leader: bool,
+    #[serde(default)]
+    pub me: bool,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ClusterToken {
+    pub token: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ClusterState {
+    pub cluster: Option<Cluster>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Link {
+    pub account_email: String,
+    pub address: String,
+    pub linked_at: i64,
+    pub local: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Remote {
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub local_problem: Option<String>,
+    pub link: Option<Link>,
+    #[serde(default)]
+    pub pairing: Option<Pairing>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PairingAccount {
+    pub id: String,
+    pub email: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Pairing {
+    pub code: String,
+    pub url: String,
+    pub status: String,
+    #[serde(default)]
+    pub account: Option<PairingAccount>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub account: Option<String>,
+    #[serde(default)]
+    pub owner: bool,
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub me: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct People {
+    #[serde(default)]
+    pub cloud: bool,
+    pub people: Vec<Person>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum NewPerson {
+    Local {
+        role: String,
+        username: String,
+        password: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
+    Cloud {
+        role: String,
+        email: String,
+        account: String,
+    },
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Server {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub me: bool,
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Progress {
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Job {
+    pub name: String,
+    pub action: String,
+    pub step: String,
+    pub done: bool,
+    pub error: Option<String>,
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub progress: Option<Progress>,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(skip)]
+    pub server: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Port {
+    pub public: Option<u32>,
+    pub private: u32,
+    pub protocol: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Container {
+    #[serde(default)]
+    pub ports: Vec<Port>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct App {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub containers: Vec<Container>,
+    pub port: Option<u32>,
+    #[serde(default)]
+    pub public: bool,
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub embed: bool,
+    #[serde(default)]
+    pub screen: Option<String>,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub settings: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub service: bool,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(skip)]
+    pub server: Option<String>,
+    #[serde(skip)]
+    pub server_name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Backup {
+    pub id: String,
+    pub app: String,
+    pub kind: String,
+    pub created_at: i64,
+    pub version: Option<String>,
+    pub size: u64,
+    #[serde(skip)]
+    pub servers: Vec<Named>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct Schedule {
+    pub enabled: bool,
+    pub hour: u32,
+    #[serde(default, skip_serializing)]
+    pub chosen: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Copies {
+    pub copies: u32,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct NativeAction {
+    pub title: String,
+    pub route: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct NativeWidgetDef {
+    pub name: String,
+    pub title: String,
+    #[serde(default)]
+    pub sizes: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct NativeApp {
+    #[serde(default)]
+    pub actions: Vec<NativeAction>,
+    #[serde(default)]
+    pub widgets: Vec<NativeWidgetDef>,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_style: String,
+    pub hue: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DevToken {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct NewToken {
+    pub token: DevToken,
+    pub secret: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Access {
+    pub port: Option<u32>,
+    pub public: bool,
+    pub local: bool,
+    pub embed: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct FoundContainer {
+    #[serde(default)]
+    pub names: Vec<String>,
+    pub image: String,
+    pub state: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct FoundApp {
+    pub project: String,
+    pub from: String,
+    pub name: Option<String>,
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub containers: Vec<FoundContainer>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Found {
+    #[serde(default)]
+    pub found: Vec<FoundApp>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct VaultView {
+    pub which: String,
+    pub exists: bool,
+    pub unlocked: bool,
+    #[serde(default)]
+    pub secrets: u64,
+    pub recovering: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SecretsStatus {
+    pub protection: Option<String>,
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub vaults: Vec<VaultView>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SecretSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub note: String,
+    pub updated_at: i64,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub struct Secret {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Url {
+    pub url: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct StoreVersion {
+    pub version: String,
+    pub digest: String,
+    pub channel: String,
+    pub released: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Setting {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<Choice>,
+    #[serde(default)]
+    pub min: Option<i64>,
+    #[serde(default)]
+    pub max: Option<i64>,
+    #[serde(default)]
+    pub once: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct StoreApp {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    pub website: Option<String>,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub icon_style: Option<String>,
+    pub hue: Option<String>,
+    pub compose: String,
+    #[serde(default)]
+    pub home_network: bool,
+    pub web_port: Option<u32>,
+    #[serde(default)]
+    pub embed: bool,
+    #[serde(default)]
+    pub screen: Option<String>,
+    #[serde(default)]
+    pub settings: Vec<Setting>,
+    #[serde(default)]
+    pub versions: Vec<StoreVersion>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Store {
+    #[serde(default)]
+    pub apps: Vec<StoreApp>,
+    #[serde(default)]
+    pub linux: Vec<LinuxApp>,
+    #[serde(default)]
+    pub linux_discover: Option<LinuxDiscover>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxDiscover {
+    pub feature: Option<LinuxFeature>,
+    pub spotlights: Vec<LinuxSpotlight>,
+    pub collections: Vec<LinuxCollection>,
+    pub start: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxFeature {
+    pub flatpak: String,
+    pub kicker: String,
+    pub headline: String,
+    pub blurb: String,
+    pub screenshot: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxSpotlight {
+    pub flatpak: String,
+    pub kicker: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxCollection {
+    pub title: String,
+    pub flatpaks: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxApp {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub category: String,
+    pub developer: Option<String>,
+    pub icon: Option<String>,
+    pub verified: bool,
+    pub arches: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxFound {
+    pub apps: Vec<LinuxApp>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxInstalled {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxBusy {
+    pub id: String,
+    pub action: String,
+    pub error: Option<String>,
+    pub progress: Option<f32>,
+    pub paused: bool,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxStatus {
+    pub available: bool,
+    pub arch: Option<String>,
+    pub installed: Vec<LinuxInstalled>,
+    pub busy: Vec<LinuxBusy>,
+    pub updates: Vec<LinuxUpdate>,
+    pub checking: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxUpdate {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxDetail {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub description: String,
+    pub developer: Option<String>,
+    pub website: Option<String>,
+    pub help: Option<String>,
+    pub license: Option<String>,
+    pub icon: Option<String>,
+    pub verified: bool,
+    pub download_size: Option<u64>,
+    pub installed_size: Option<u64>,
+    pub screenshots: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct FileEntry {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified: i64,
+    #[serde(default, rename = "type")]
+    pub mime: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Listing {
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Trashed {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+    pub deleted_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct FilesUsage {
+    pub used: u64,
+    pub total: u64,
+    pub free: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PlaceDisk {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub used: u64,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Places {
+    pub home: Option<String>,
+    #[serde(default)]
+    pub disks: Vec<PlaceDisk>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DeployProblem {
+    pub app: Option<String>,
+    pub message: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployStep {
+    pub kind: String,
+    pub app: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployNote {
+    pub app: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DeployPlan {
+    #[serde(default)]
+    pub steps: Vec<DeployStep>,
+    #[serde(default)]
+    pub notes: Vec<DeployNote>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PlanReply {
+    pub plan: DeployPlan,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DeploySource {
+    Git {
+        url: String,
+        branch: String,
+        path: String,
+        access: String,
+        commit: Option<String>,
+        applied_at: Option<i64>,
+    },
+    Upload {
+        name: String,
+        applied_at: Option<i64>,
+        by: Option<String>,
+    },
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployedServer {
+    pub id: String,
+    pub name: String,
+    pub up: bool,
+    pub status: Option<String>,
+    pub version: Option<String>,
+    pub revision: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Writer {
+    pub server: String,
+    pub since: i64,
+    pub took_over_from: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployedDatabase {
+    pub engine: String,
+    pub version: String,
+    pub port: u32,
+    pub address: String,
+    #[serde(default)]
+    pub used_by: Vec<String>,
+    pub writer: Option<Writer>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Inside {
+    pub name: String,
+    pub size: u64,
+    pub owner: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DatabaseStats {
+    pub size: u64,
+    pub connections: u64,
+    pub max_connections: Option<u64>,
+    pub operations: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub memory: Option<u64>,
+    pub max_memory: Option<u64>,
+    pub keys: Option<u64>,
+    #[serde(default)]
+    pub inside: Vec<Inside>,
+    #[serde(default)]
+    pub standby: bool,
+    #[serde(default)]
+    pub following: bool,
+    pub lag: Option<f64>,
+    #[serde(default)]
+    pub standbys: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DatabaseReading {
+    pub engine: String,
+    pub version: String,
+    pub stats: DatabaseStats,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DatabaseAnswer {
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub rows: Vec<Vec<Option<String>>>,
+    #[serde(default)]
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DatabaseTable {
+    pub name: String,
+    pub rows: Option<u64>,
+    pub size: Option<u64>,
+    pub kind: Option<String>,
+    pub expires_in: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RewindWindow {
+    pub from: i64,
+    pub to: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Connection {
+    pub url: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployedItem {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub database: Option<DeployedDatabase>,
+    #[serde(default)]
+    pub databases: Vec<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub on: String,
+    #[serde(default)]
+    pub copies: u32,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub heal_after: Option<i64>,
+    #[serde(default)]
+    pub moving_now: bool,
+    #[serde(default)]
+    pub ports: Vec<u32>,
+    #[serde(default)]
+    pub servers: Vec<DeployedServer>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DeployOrigin {
+    Upload { name: String },
+    Git { commit: String },
+    Editor,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployRelease {
+    pub id: i64,
+    pub at: i64,
+    pub by: String,
+    pub origin: DeployOrigin,
+    pub title: String,
+    pub author: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    pub status: String,
+    pub finished_at: Option<i64>,
+    pub error: Option<String>,
+    pub rollback_of: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct VaultedSecret {
+    pub name: String,
+    pub updated_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Need {
+    pub name: String,
+    pub from: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct ServiceVault {
+    pub app: String,
+    #[serde(default)]
+    pub needs: Vec<Need>,
+    #[serde(default)]
+    pub own: Vec<VaultedSecret>,
+    #[serde(default)]
+    pub removed: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DeployVaults {
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub shared: Vec<VaultedSecret>,
+    #[serde(default)]
+    pub services: Vec<ServiceVault>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct TrafficEntry {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub up: bool,
+    pub entry: bool,
+    pub ports: bool,
+    pub only: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Certificate {
+    pub expires_at: i64,
+    pub issued_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct TrafficDomain {
+    pub domain: String,
+    pub app: String,
+    #[serde(default)]
+    pub ports: Vec<u32>,
+    pub certificate: Option<Certificate>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Tunnel {
+    pub set_at: i64,
+    pub by: String,
+}
+
+fn internal_port() -> u32 {
+    7180
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Traffic {
+    #[serde(default)]
+    pub entries: Vec<TrafficEntry>,
+    #[serde(default)]
+    pub domains: Vec<TrafficDomain>,
+    pub tunnel: Option<Tunnel>,
+    #[serde(default = "internal_port")]
+    pub internal_port: u32,
+}
+
+impl Default for Traffic {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            domains: Vec::new(),
+            tunnel: None,
+            internal_port: 7180,
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Issuing {
+    pub state: String,
+    pub error: Option<String>,
+    pub at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GitCheck {
+    pub checked_at: i64,
+    pub commit: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub working_on: Option<String>,
+    #[serde(default)]
+    pub failures: std::collections::BTreeMap<String, String>,
+    pub checked_at: Option<i64>,
+    pub git: Option<GitCheck>,
+    #[serde(default)]
+    pub issuing: std::collections::BTreeMap<String, Issuing>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub commit: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub at: i64,
+    #[serde(default)]
+    pub plan: DeployPlan,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Deployment {
+    pub source: Option<DeploySource>,
+    pub file: Option<String>,
+    #[serde(default)]
+    pub items: Vec<DeployedItem>,
+    #[serde(default)]
+    pub plan: DeployPlan,
+    pub key: Option<String>,
+    #[serde(default)]
+    pub history: Vec<DeployRelease>,
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub approve: bool,
+    #[serde(default)]
+    pub vaults: DeployVaults,
+    #[serde(default)]
+    pub traffic: Traffic,
+    #[serde(default)]
+    pub activity: Option<Activity>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct EntryStatus {
+    pub entry: bool,
+    pub listening: bool,
+    pub problem: Option<String>,
+    pub tunnel: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct LogLine {
+    pub service: String,
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct ContainerStats {
+    pub service: String,
+    pub state: String,
+    pub status: String,
+    pub cpu_percent: Option<f64>,
+    pub memory_bytes: Option<u64>,
+    pub memory_limit: Option<u64>,
+    pub restarts: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct DeployKey {
+    pub key: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum UiIcon {
+    Symbol { symbol: String },
+    Image { image: String },
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct UiMenuItem {
+    pub label: String,
+    pub icon: Option<UiIcon>,
+    pub action: String,
+    #[serde(default)]
+    pub tone: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct UiChoice {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum FieldKind {
+    Text,
+    Multiline,
+    Email,
+    Url,
+    Password,
+    Switch,
+    Number { min: Option<f64>, max: Option<f64> },
+    Choice { choices: Vec<UiChoice> },
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum UiNode {
+    Stack {
+        horizontal: bool,
+        gap: String,
+        children: Vec<usize>,
+    },
+    Heading {
+        text: String,
+    },
+    Text {
+        text: String,
+        tone: String,
+        size: String,
+        strong: bool,
+    },
+    Markdown {
+        text: String,
+    },
+    Button {
+        label: String,
+        icon: Option<UiIcon>,
+        icon_only: bool,
+        action: String,
+        tone: String,
+        disabled: bool,
+        shortcut: Option<String>,
+        #[serde(default)]
+        menu: Vec<UiMenuItem>,
+    },
+    Row {
+        title: String,
+        detail: Option<String>,
+        icon: Option<UiIcon>,
+        action: Option<String>,
+        selected: bool,
+        #[serde(default)]
+        trailing: Vec<usize>,
+        #[serde(default)]
+        menu: Vec<UiMenuItem>,
+    },
+    Stat {
+        label: String,
+        value: String,
+        fraction: Option<f64>,
+    },
+    Gauge {
+        label: String,
+        detail: Option<String>,
+        fraction: f64,
+    },
+    Sparkline {
+        points: Vec<f64>,
+    },
+    Image {
+        source: String,
+        alt: String,
+    },
+    Empty {
+        title: String,
+        detail: Option<String>,
+        action: Option<usize>,
+    },
+    Field {
+        name: String,
+        label: String,
+        description: Option<String>,
+        kind: FieldKind,
+        value: String,
+        required: bool,
+    },
+    Form {
+        fields: Vec<usize>,
+        submit: usize,
+    },
+    Editor {
+        name: String,
+        value: String,
+        placeholder: Option<String>,
+        action: String,
+    },
+    Section {
+        title: String,
+        children: Vec<usize>,
+    },
+    Search {
+        name: String,
+        value: String,
+        placeholder: Option<String>,
+        action: String,
+    },
+    Split {
+        items: usize,
+        detail: usize,
+        focus: String,
+        back: Option<String>,
+    },
+    Divider,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct UiTree {
+    pub title: Option<String>,
+    pub nodes: Vec<UiNode>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SidebarEntry {
+    pub label: String,
+    pub icon: Option<UiIcon>,
+    pub action: String,
+    pub current: bool,
+    pub count: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct UiChrome {
+    pub title_style: Option<String>,
+    pub tint: Option<String>,
+    pub accent: Option<String>,
+    #[serde(default)]
+    pub toolbar_start: Vec<usize>,
+    #[serde(default)]
+    pub toolbar_end: Vec<usize>,
+    #[serde(default)]
+    pub sidebar: Vec<SidebarEntry>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct NativeWidgetView {
+    pub tree: UiTree,
+    #[serde(default)]
+    pub refresh_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct NativeWidgetReply {
+    #[serde(default)]
+    pub route: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct NativeScreen {
+    pub tree: UiTree,
+    #[serde(default)]
+    pub chrome: UiChrome,
+    pub state: Option<String>,
+    pub route: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct MachineTerms {
+    pub version: String,
+    pub accepted_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Machine {
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub keyboard: String,
+    #[serde(default)]
+    pub timezones: Vec<String>,
+    #[serde(default)]
+    pub terms: Option<MachineTerms>,
+    #[serde(default)]
+    pub managed: bool,
+}
+
+#[derive(serde::Serialize, Clone, Debug, Default)]
+pub struct MachineChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct NetworkStatus {
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub wifi: Wifi,
+    #[serde(default)]
+    pub connection: Option<NetworkConnection>,
+    #[serde(default)]
+    pub wired: Vec<WiredDevice>,
+    #[serde(default)]
+    pub networks: Vec<WifiNetwork>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Wifi {
+    #[serde(default)]
+    pub present: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct NetworkConnection {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct WiredDevice {
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct WifiNetwork {
+    #[serde(default)]
+    pub ssid: String,
+    #[serde(default)]
+    pub signal: u8,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub known: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Power {
+    #[serde(default)]
+    pub batteries: Vec<Battery>,
+    #[serde(default)]
+    pub on_ac: Option<bool>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Battery {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub percent: u8,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub seconds_left: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct DesktopPerson {
+    pub username: String,
+    pub name: String,
+    #[serde(default)]
+    pub look: Option<LookPrefs>,
+}

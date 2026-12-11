@@ -43,7 +43,7 @@ arm-bins: image
         'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/'
     cd .. && cargo zigbuild --quiet --release --locked --target aarch64-unknown-linux-musl
     cp ../target/aarch64-unknown-linux-musl/release/innos image/bin/innos
-    just -f ../../frontend/native/justfile release "$PWD/image/bin" arm64
+    just -f ui/justfile release "$PWD/image/bin" arm64
 
 dev-keys:
     mkdir -p image/out
@@ -69,7 +69,7 @@ pc-bins:
         'cargo build --release --locked && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-shell-view target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/amd64/'
     cd .. && cargo zigbuild --quiet --release --locked --target x86_64-unknown-linux-musl
     cp ../target/x86_64-unknown-linux-musl/release/innos image/bin/amd64/innos
-    just -f ../../frontend/native/justfile release "$PWD/image/bin/amd64" amd64
+    just -f ui/justfile release "$PWD/image/bin/amd64" amd64
 
 ssh := "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
 

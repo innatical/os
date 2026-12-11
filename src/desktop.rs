@@ -23,8 +23,8 @@ use crate::{
     error::{AppError, Result},
     remote::{Http, allowed_url, http_client},
     revoke::Revocations,
-    update::{self, Channel},
     store::{Mode, Store},
+    update::{self, Channel},
 };
 
 const CONTEXT: &[u8] = b"innatical desktop\n";
@@ -37,6 +37,12 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(6 * 3600);
 const ENTRY: &str = "boot.js";
+const CDN: &str = "https://cdn.os.innatical.com";
+
+#[derive(Deserialize)]
+struct Build {
+    base: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,8 +187,9 @@ impl Desktop {
             *self.bundle.write().unwrap() = None;
         }
         let channel = update::channel(&self.data_dir);
-        let raw = self.fetch(channel, "manifest.json", MAX_MANIFEST).await?;
-        let signature = self.fetch(channel, "manifest.sig", MAX_SIGNATURE).await?;
+        let base = self.base(channel).await?;
+        let raw = self.fetch(&base, "manifest.json", MAX_MANIFEST).await?;
+        let signature = self.fetch(&base, "manifest.sig", MAX_SIGNATURE).await?;
         let manifest = open(&self.revocations.primary(), &raw, &signature)?;
         if revoked.desktop(manifest.built) {
             return Err(AppError::Innatical(
@@ -198,7 +205,7 @@ impl Desktop {
         let mut files = HashMap::new();
         let mut total = 0;
         for (name, hash) in &manifest.files {
-            let data = self.fetch(channel, name, MAX_FILE).await?;
+            let data = self.fetch(&base, name, MAX_FILE).await?;
             total += data.len();
             if total > MAX_TOTAL {
                 return Err(AppError::Innatical("desktop is too large".into()));
@@ -211,8 +218,8 @@ impl Desktop {
         tokio::task::spawn_blocking(move || {
             save(&dir, &raw_copy, &signature_copy, &saved, channel)
         })
-            .await
-            .map_err(AppError::internal)??;
+        .await
+        .map_err(AppError::internal)??;
         let built = manifest.built;
         *self.bundle.write().unwrap() = Some(Arc::new(Bundle {
             built,
@@ -223,15 +230,26 @@ impl Desktop {
         Ok(())
     }
 
-    async fn fetch(&self, channel: Channel, name: &str, limit: usize) -> Result<Bytes> {
-        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(format!("{name}: {e}"));
-        let base = match channel.segment() {
+    async fn base(&self, channel: Channel) -> Result<String> {
+        let url = match channel.segment() {
             "" => self.url.clone(),
             segment => format!("{}/{segment}", self.url),
         };
-        let uri: Uri = format!("{base}/{name}")
-            .parse()
-            .map_err(|e| failed(&e))?;
+        let raw = self.fetch(&url, "build", MAX_MANIFEST).await?;
+        let build: Build = serde_json::from_slice(&raw)
+            .map_err(|e| AppError::Innatical(format!("desktop build: {e}")))?;
+        let base = build.base.trim_end_matches('/').to_owned();
+        if !allowed_url(&base) {
+            return Err(AppError::Innatical(format!(
+                "desktop build: {base} must use https"
+            )));
+        }
+        Ok(base)
+    }
+
+    async fn fetch(&self, base: &str, name: &str, limit: usize) -> Result<Bytes> {
+        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(format!("{name}: {e}"));
+        let uri: Uri = format!("{base}/{name}").parse().map_err(|e| failed(&e))?;
         let fetch = async {
             let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
             if response.status() != StatusCode::OK {
@@ -291,7 +309,7 @@ pub fn page(origin: &str, sources: &str, frames: &str) -> Response {
     shell_page(
         "innatical",
         &format!("{origin}/desktop/{ENTRY}"),
-        sources,
+        &format!("{sources} {CDN}"),
         frames,
     )
 }

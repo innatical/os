@@ -614,22 +614,19 @@ async fn a_server_left_without_a_leader_still_reports_itself_and_can_recover() {
     drop(b);
     drop(c);
     a.restart().await;
-    eventually("the others show as down", || async {
-        a.view()
-            .await
-            .servers
-            .iter()
-            .filter(|s| !s.me)
-            .all(|s| s.health == Health::Down)
+    eventually("a is up and the others show as down", || async {
+        let servers = a.view().await.servers;
+        servers.len() == 3
+            && servers
+                .iter()
+                .all(|s| s.health == if s.me { Health::Up } else { Health::Down })
+            && servers.iter().any(|s| s.me)
     })
     .await;
-    let view = a.view().await;
     assert!(
-        view.servers.iter().all(|s| !s.leader),
+        a.view().await.servers.iter().all(|s| !s.leader),
         "no leader without a majority"
     );
-    let me = view.servers.iter().find(|s| s.me).unwrap();
-    assert_eq!(me.health, Health::Up);
     a.cluster.recover().await.unwrap();
     assert_eq!(a.view().await.servers.len(), 1);
 }

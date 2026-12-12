@@ -74,7 +74,9 @@ Builds use Font Awesome Pro when `FONTAWESOME_PACKAGE_TOKEN` is set. [The shell'
 cargo xwin clippy --tests --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-setup --target x86_64-pc-windows-msvc
 ```
 
-`.github/workflows/setup.yml` tests it on Windows, and running it by hand with a release tag attaches the exe to that release. The exe isn't signed yet, so Windows warns before opening it.
+`just setup-dmg` builds the Mac DMG and `just setup-appimage` the Linux AppImage. `.github/workflows/setup.yml` builds all three and tests the Windows code on a real Windows machine. Each OS release runs it and attaches the builds with `innos-setup.json`, a list of their hashes signed with the OS key. Builds from a release check that list when they start, and replace themselves with a newer release's build after you click Update. CI signs and notarizes the DMG with the secrets in the `publish` environment. To do it locally, set `INNOS_SIGN_IDENTITY` and `INNOS_NOTARY_PROFILE` (see `scripts/setup-dmg.sh`). The Windows exe isn't signed yet, so Windows warns before opening it.
+
+The icon is `crates/innos-setup/icons/AppIcon.icon`, which you can edit in Icon Composer, and Xcode compiles it so macOS 26 draws it in Liquid Glass. The DMG background is a page in `docs/marketing/dmg`. After changing either, run `just setup-icons` on a Mac to export the Windows and Linux icons and the background.
 
 ## Release
 

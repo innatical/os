@@ -1,12 +1,12 @@
 @font-face {
   font-family: "Allo";
-  src: url("../../ui/src/assets/fonts/allo-innatical.woff2") format("woff2");
+  src: url("../../web/src/assets/fonts/allo-innatical.woff2") format("woff2");
   font-weight: 800;
 }
 
 @font-face {
   font-family: "Allo";
-  src: url("../../ui/src/assets/fonts/allo-innatical-medium.woff2") format("woff2");
+  src: url("../../web/src/assets/fonts/allo-innatical-medium.woff2") format("woff2");
   font-weight: 500;
 }
 

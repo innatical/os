@@ -1,0 +1,24 @@
+<!doctype html>
+<html style="--w: 640px; --h: 400px">
+<head><meta charset="utf-8"><link rel="stylesheet" href="../base.css">
+<style>
+  .lines { -webkit-mask-image: linear-gradient(105deg, transparent 30%, black 85%); opacity: .8; }
+  .glow { position: absolute; left: 50%; top: 120px; width: 620px; height: 260px; transform: translateX(-50%);
+    background: radial-gradient(closest-side, color-mix(in oklch, var(--accent) 40%, transparent), transparent); filter: blur(24px); opacity: .45; }
+  .top { position: absolute; top: 30px; left: 0; right: 0; display: flex; justify-content: center; }
+  .top .wordmark { font-size: 20px; }
+  .top .wordmark .mark { width: 13px; height: 17px; margin-right: 5px; }
+  .top .wordmark .seam { height: 17px; margin: 0 7px; }
+  .arrow { position: absolute; left: 290px; top: 185px; width: 60px; height: 30px; color: var(--soft); opacity: .9; }
+  .arrow svg { width: 100%; height: 100%; }
+  .hint { position: absolute; left: 0; right: 0; top: 330px; text-align: center; color: var(--mist); font-size: 14px; }
+</style></head>
+<body><div class="canvas">
+  <div class="lines" data-lines='{"x": 300, "y": 40, "scale": 0.95, "count": 12, "width": 1.2}'></div>
+  <div class="glow"></div>
+  <div class="top"><div data-wordmark></div></div>
+  <div class="arrow"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><path fill="currentColor" fill="currentColor" d="M566.6 278.6c12.5-12.5 12.5-32.8 0-45.3l-128-128c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3L466.7 224 32 224c-17.7 0-32 14.3-32 32s14.3 32 32 32l434.7 0-73.4 73.4c-12.5 12.5-12.5 32.8 0 45.3s32.8 12.5 45.3 0l128-128z"/></svg></div>
+  <p class="hint">Drag to Applications to install</p>
+</div>
+<script src="../icons.js"></script><script src="../base.js"></script>
+</body></html>

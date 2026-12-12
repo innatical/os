@@ -132,6 +132,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  setup:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/setup.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ github.event.release.tag_name }}
+    secrets: inherit
+
   desktop:
     needs: [prepare, publish]
     uses: ./.github/workflows/release-ui.yml

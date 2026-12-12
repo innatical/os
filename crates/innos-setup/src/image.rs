@@ -38,23 +38,25 @@ pub struct Release {
 }
 
 #[derive(Deserialize)]
-struct Published {
-    tag_name: String,
+pub struct Published {
+    pub tag_name: String,
     #[serde(default)]
-    draft: bool,
+    pub draft: bool,
     #[serde(default)]
-    prerelease: bool,
-    assets: Vec<Asset>,
+    pub prerelease: bool,
+    #[serde(default)]
+    pub html_url: String,
+    pub assets: Vec<Asset>,
 }
 
 #[derive(Deserialize)]
-struct Asset {
-    name: String,
-    size: u64,
-    browser_download_url: String,
+pub struct Asset {
+    pub name: String,
+    pub size: u64,
+    pub browser_download_url: String,
 }
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .user_agent("innos-setup")
@@ -62,8 +64,7 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// The newest release with a USB image for `arch`, preferring full releases over betas.
-pub fn latest(arch: Arch) -> Result<Release> {
+pub fn releases() -> Result<Vec<Published>> {
     let body = agent()
         .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
@@ -71,7 +72,12 @@ pub fn latest(arch: Arch) -> Result<Release> {
         .context("Couldn't reach GitHub to find the latest version.")?
         .body_mut()
         .read_to_string()?;
-    pick(serde_json::from_str(&body)?, arch)
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// The newest release with a USB image for `arch`, preferring full releases over betas.
+pub fn latest(arch: Arch) -> Result<Release> {
+    pick(releases()?, arch)
 }
 
 fn pick(published: Vec<Published>, arch: Arch) -> Result<Release> {
@@ -95,7 +101,7 @@ fn pick(published: Vec<Published>, arch: Arch) -> Result<Release> {
     })
 }
 
-fn cache() -> Result<PathBuf> {
+pub fn cache() -> Result<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
         home().map(|h| h.join("Library/Caches"))
@@ -109,7 +115,7 @@ fn cache() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn hex(digest: impl AsRef<[u8]>) -> String {
+pub fn hex(digest: impl AsRef<[u8]>) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -179,6 +185,7 @@ mod tests {
             tag_name: tag.into(),
             draft: false,
             prerelease,
+            html_url: String::new(),
             assets: if isos { vec![asset("innos-shell-amd64.iso"), asset("innos-shell-amd64.iso.sha256")] } else { Vec::new() },
         }
     }

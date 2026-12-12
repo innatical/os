@@ -1,0 +1,43 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "display-p3:0.33,0.52,0.98,1.00000",
+      "display-p3:0.12,0.32,0.90,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "os.svg",
+          "name": "OS",
+          "glass": true
+        },
+        {
+          "image-name": "slash.svg",
+          "name": "slash",
+          "glass": true
+        },
+        {
+          "image-name": "mark.svg",
+          "name": "mark",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.4
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}

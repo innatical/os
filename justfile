@@ -26,6 +26,18 @@ icons:
 setup: gpui icons
     cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-setup
 
+# Build the setup app's macOS DMG
+setup-dmg: gpui icons
+    ./scripts/setup-dmg.sh
+
+# Build the setup app's Linux AppImage
+setup-appimage: gpui icons
+    ./scripts/setup-appimage.sh
+
+# Export the setup app's icons and DMG background
+setup-icons:
+    ./scripts/setup-icons.sh
+
 # Print the next release version
 next-version kind="":
     packaging/next-version.sh {{kind}}

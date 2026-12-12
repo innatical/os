@@ -4,9 +4,14 @@ mod app;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod computer;
 mod drives;
+#[cfg(target_os = "linux")]
+mod desktop;
+#[cfg(windows)]
+mod elevate;
 mod image;
 mod iso;
 mod job;
+mod update;
 mod write;
 
 use std::rc::Rc;
@@ -21,7 +26,16 @@ use ui::{
 };
 
 fn main() {
+    #[cfg(windows)]
+    if !elevate::elevated() {
+        elevate::relaunch();
+        return;
+    }
+    #[cfg(windows)]
+    update::tidy();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("innos_setup=info,warn")).init();
+    #[cfg(target_os = "linux")]
+    desktop::register();
     application().with_assets(Assets).run(|cx: &mut App| {
         let dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
         ui::init(cx, Prefs::new(Default::default(), Mode::System, dark, false, Rc::new(|_: &str, _: Option<String>| {})))

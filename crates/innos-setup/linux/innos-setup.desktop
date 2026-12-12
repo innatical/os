@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=innatical OS Setup
+Comment=Install innatical OS or make a USB installer
+Exec=innos-setup
+Icon=innos-setup
+Categories=System;
+Terminal=false
+StartupWMClass=innos-setup

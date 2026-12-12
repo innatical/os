@@ -9,6 +9,7 @@ on:
       - patches/**
       - scripts/gpui.sh
       - scripts/icons.*
+      - scripts/setup-*
       - rust-toolchain.toml
       - .github/workflows/setup.yml
   pull_request:
@@ -19,6 +20,11 @@ on:
       tag:
         description: Release to add the app to, or empty to only build it
         default: ""
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
 
 concurrency:
   group: setup-${{ github.ref }}
@@ -26,6 +32,9 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  INNOS_SETUP_VERSION: ${{ inputs.tag }}
 
 jobs:
   image:
@@ -84,20 +93,116 @@ jobs:
           path: crates/innos-ui/target/release/innos-setup.exe
           if-no-files-found: error
 
+  macos:
+    runs-on: macos-26
+    environment: ${{ github.event_name != 'pull_request' && 'publish' || '' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            crates/innos-ui/target
+          key: setup-macos-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: setup-macos-
+      - run: sh scripts/gpui.sh
+      - run: sh scripts/icons.sh
+      - name: Load the Developer ID certificate
+        if: github.event_name != 'pull_request'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 16)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          echo "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "INNOS_SIGN_IDENTITY=Developer ID Application: Innatical LLC (BB35NX5M25)"
+            echo "INNOS_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+          } >> "$GITHUB_ENV"
+      - run: ./scripts/setup-dmg.sh --universal
+        env:
+          INNOS_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          INNOS_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: innos-setup-macos
+          path: target/innos-setup-macos.dmg
+          if-no-files-found: error
+
+  linux:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            crates/innos-ui/target
+          key: setup-linux-${{ matrix.arch }}-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: setup-linux-${{ matrix.arch }}-
+      - run: sudo apt-get update -qq && sudo apt-get install -qq -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev
+      - run: sh scripts/gpui.sh
+      - run: sh scripts/icons.sh
+      - run: ./scripts/setup-appimage.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: innos-setup-linux-${{ matrix.arch }}
+          path: target/innos-setup-linux-${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+
   attach:
-    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
-    needs: windows
+    if: inputs.tag != ''
+    needs: [windows, macos, linux]
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: innos-setup-windows-x86_64
+          pattern: innos-setup-*
+          path: dist
+          merge-multiple: true
+      - name: Sign the list of builds
+        env:
+          OS_SIGNING_KEY: ${{ secrets.OS_SIGNING_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mv dist/innos-setup.exe dist/innos-setup-windows-x86_64.exe
+          files="innos-setup-windows-x86_64.exe innos-setup-macos.dmg innos-setup-linux-x86_64.AppImage innos-setup-linux-aarch64.AppImage"
+          for file in $files; do (cd dist && sha256sum "$file" > "$file.sha256"); done
+          for file in $files; do printf '%s\t%s\n' "$file" "$(cut -d ' ' -f 1 "dist/$file.sha256")"; done \
+            | jq -Rncj --arg version "${TAG#v}" '{version: $version, files: ([inputs | split("\t") | {(.[0]): .[1]}] | add)}' > dist/innos-setup.json
+          (cd packaging/sign && bun install --frozen-lockfile)
+          bun packaging/sign/sign.js dist/innos-setup.json
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: |
-          mv innos-setup.exe innos-setup-windows-x86_64.exe
-          sha256sum innos-setup-windows-x86_64.exe > innos-setup-windows-x86_64.exe.sha256
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber innos-setup-windows-x86_64.exe innos-setup-windows-x86_64.exe.sha256
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*

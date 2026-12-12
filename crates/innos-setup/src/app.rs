@@ -21,6 +21,7 @@ use crate::{
     drives::{self, Drive},
     image::{self, Arch, Release},
     job::{Job, Phase, Stopped},
+    update::{self, Update},
     write,
 };
 
@@ -48,6 +49,12 @@ impl Source {
     }
 }
 
+enum Updating {
+    Ready(Update),
+    Installing(Update),
+    Failed(Update, SharedString),
+}
+
 #[derive(Clone, PartialEq)]
 enum Step {
     Home,
@@ -71,6 +78,8 @@ pub struct Setup {
     drives: Option<Vec<Drive>>,
     job: Option<Arc<Job>>,
     problem: Option<SharedString>,
+    update: Option<Updating>,
+    _update: Option<Task<()>>,
     _lookup: Option<Task<()>>,
     _watch: Option<Task<()>>,
     _ticker: Option<Task<()>>,
@@ -87,11 +96,14 @@ impl Setup {
             drives: None,
             job: None,
             problem: None,
+            update: None,
+            _update: None,
             _lookup: None,
             _watch: None,
             _ticker: None,
         };
         this.look_up(cx);
+        this.check_for_update(cx);
         if computer::SUPPORTED {
             this.resume(cx);
         }
@@ -113,6 +125,85 @@ impl Setup {
             });
         }));
         cx.notify();
+    }
+
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if update::current().is_none() {
+            return;
+        }
+        let found = cx.background_executor().spawn(async move { update::check() });
+        self._update = Some(cx.spawn(async move |this, cx| {
+            match found.await {
+                Ok(Some(found)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update = Some(Updating::Ready(found));
+                        cx.notify();
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("checking for an update: {error:#}"),
+            }
+        }));
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(Updating::Ready(found) | Updating::Failed(found, _)) = self.update.take() else { return };
+        self.update = Some(Updating::Installing(found.clone()));
+        let job = found.clone();
+        let done = cx.background_executor().spawn(async move { update::install(&job) });
+        self._update = Some(cx.spawn(async move |this, cx| {
+            let done = done.await;
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    log::warn!("updating: {error:#}");
+                    this.update = Some(Updating::Failed(found, error.to_string().into()));
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn update_banner(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, action): (SharedString, Option<AnyElement>) = match self.update.as_ref()? {
+            Updating::Ready(found) => (
+                format!("Setup {} is out.", found.version).into(),
+                Some(
+                    button("setup-update", "Update", Variant::Primary, Size::Default, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                        .into_any_element(),
+                ),
+            ),
+            Updating::Installing(found) => (format!("Updating to Setup {}…", found.version).into(), None),
+            Updating::Failed(found, error) => {
+                let page = found.page.clone();
+                (
+                    format!("Couldn't update: {error}").into(),
+                    Some(
+                        button("setup-update-page", "Download it", Variant::Secondary, Size::Default, theme)
+                            .on_click(move |_, _, cx| cx.open_url(&page))
+                            .into_any_element(),
+                    ),
+                )
+            }
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .max_w(px(560.))
+                .px_4()
+                .py_3()
+                .rounded_xl()
+                .bg(theme.raised)
+                .child(div().text_sm().child(text))
+                .children(action)
+                .into_any_element(),
+        )
     }
 
     fn source(&self) -> Option<Source> {
@@ -544,6 +635,12 @@ impl Render for Setup {
             Step::Confirm(drive) => self.confirm_card(drive, &theme, cx),
             Step::Writing(drive) => self.writing_card(drive, &theme, cx),
             Step::Done => self.done_card(&theme, cx),
+        };
+        let content = match (&step, self.update_banner(&theme, cx)) {
+            (Step::Home | Step::Start, Some(banner)) => {
+                div().flex().flex_col().items_center().gap_4().child(banner).child(content).into_any_element()
+            }
+            _ => content,
         };
         let story = match step {
             Step::Home => Some((

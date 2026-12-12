@@ -1,0 +1,103 @@
+name: Setup app
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - crates/innos-setup/**
+      - crates/innos-ui/**
+      - patches/**
+      - scripts/gpui.sh
+      - scripts/icons.*
+      - rust-toolchain.toml
+      - .github/workflows/setup.yml
+  pull_request:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to add the app to, or empty to only build it
+        default: ""
+
+concurrency:
+  group: setup-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Make a small stand-in for the OS image
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -qq -y xorriso >/dev/null
+          mkdir -p tree/EFI/boot tree/boot/grub tree/live tree/.disk
+          echo loader > tree/EFI/boot/bootx64.efi
+          echo info > tree/.disk/info
+          for name in vmlinuz-1.0+test initrd.img-1.0+test filesystem.squashfs; do head -c 20000000 /dev/urandom > "tree/live/$name"; done
+          printf '# innos-setup 1\nmenuentry "Install" {\n\tlinux /live/vmlinuz-1.0+test boot=live\n\tinitrd /live/initrd.img-1.0+test\n}\n' > tree/boot/grub/grub.cfg
+          xorriso -as mkisofs -quiet -R -o test.iso tree
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-image
+          path: test.iso
+          if-no-files-found: error
+
+  windows:
+    needs: image
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            crates/innos-ui/target
+          key: setup-windows-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: setup-windows-
+      - run: sh scripts/gpui.sh
+      - run: sh scripts/icons.sh
+      - run: cargo test --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-image
+          path: image
+      - name: Get a real Windows disk ready, then undo it
+        run: |
+          INNOS_ISO="$(cygpath -w "$PWD/image/test.iso")" cargo test --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-setup \
+            prepares_this_pc -- --ignored --nocapture
+      - run: cargo build --release --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-setup
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: innos-setup-windows-x86_64
+          path: crates/innos-ui/target/release/innos-setup.exe
+          if-no-files-found: error
+
+  attach:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    needs: windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: innos-setup-windows-x86_64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mv innos-setup.exe innos-setup-windows-x86_64.exe
+          sha256sum innos-setup-windows-x86_64.exe > innos-setup-windows-x86_64.exe.sha256
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber innos-setup-windows-x86_64.exe innos-setup-windows-x86_64.exe.sha256

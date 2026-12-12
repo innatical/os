@@ -63,9 +63,9 @@ jobs:
           persist-credentials: false
       - name: Build the UI
         run: |
-          docker build --target ui --file docker/Dockerfile --tag innos-ui .
-          container=$(docker create innos-ui)
-          docker cp "$container:/ui/dist" ui-dist
+          docker build --target web --file docker/Dockerfile --tag innos-web .
+          container=$(docker create innos-web)
+          docker cp "$container:/web/dist" ui-dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ui
-          path: ui/dist
+          path: web/dist
       - run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default 1.100.0
       - run: packaging/set-version.sh "${TAG#v}"
       - run: packaging/release.sh
@@ -131,10 +131,6 @@ jobs:
       - run: gh release upload "$TAG" --clobber install.sh install.sh.sig dist/*
         env:
           GH_TOKEN: ${{ github.token }}
-      - if: needs.prepare.outputs.prerelease == 'false'
-        run: gh release edit "$TAG" --prerelease=false --latest
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   desktop:
     needs: [prepare, publish]
@@ -142,6 +138,116 @@ jobs:
     with:
       channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'ga' }}
     secrets: inherit
+
+  iso:
+    needs: [build, desktop]
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            linux: x86_64
+            bin: image/bin/amd64
+            base: image/out/base-amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            linux: aarch64
+            bin: image/bin
+            base: image/out/base
+    runs-on: ${{ matrix.runner }}
+    environment: publish
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    env:
+      ARCH: ${{ matrix.arch }}
+      BIN: ${{ matrix.bin }}
+      BASE: ${{ matrix.base }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Make room
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.runner }}
+          path: dist
+      - name: Gather innos and the released shell UI
+        env:
+          SHELL_BUILD: ${{ needs.desktop.outputs.shell_build }}
+        run: |
+          mkdir -p "$BIN" image/out
+          tar -xzf dist/innos-linux-${{ matrix.linux }}.tar.gz -C "$BIN" innos
+          cp packaging/innos.service image/bin/innos.service
+          cdn="https://cdn.os.innatical.com/shell/builds/$SHELL_BUILD"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/manifest.json" "$cdn/manifest.json"
+          curl -fsSL --retry 5 -o "$BIN/innos-shell-ui" "$cdn/$ARCH/innos-shell-ui"
+          want=$(jq -r --arg file "$ARCH/innos-shell-ui" '.files[$file]' "$RUNNER_TEMP/manifest.json")
+          echo "$want  $BIN/innos-shell-ui" | sha256sum -c -
+      - name: Build the shell
+        run: |
+          docker build -q -t innos-shell-dev docker/shell
+          mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
+          docker run --rm -v "$PWD":/os -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/os/target \
+            -e BIN --entrypoint sh innos-shell-dev -c \
+            'cargo build --release --locked -p innos-shell -p innos-keyring -p innos-portal -p innos-installer && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite "$BIN/"'
+      - name: Restore the base image
+        run: |
+          docker build -q -t innos-shell-image image
+          hash=$(docker run --rm -v "$PWD":/os:ro --entrypoint sh innos-shell-image -c \
+            'cd /os/image/base && find . -type f | sort | xargs sha256sum | sha256sum | cut -d" " -f1')
+          key=$(printf '%s %s %s' "$hash" "$(sha256sum image/Dockerfile | cut -d' ' -f1)" "$ARCH" | sha256sum | cut -d' ' -f1)
+          echo "BASE_OBJECT=innos-ci/cache/base/$ARCH/$key.iso" >> "$GITHUB_ENV"
+          mkdir -p "$BASE"
+          if sh scripts/r2.sh get "innos-ci/cache/base/$ARCH/$key.iso" "$BASE/base.iso" 2>/dev/null; then
+            echo "$hash" > "$BASE/hash"
+          else
+            rm -f "$BASE/base.iso"
+            echo "BASE_BUILT=1" >> "$GITHUB_ENV"
+          fi
+      - name: Build the ISO
+        env:
+          SECURE_BOOT_KEY: ${{ secrets.SECURE_BOOT_KEY }}
+        run: |
+          keys=""
+          if [ "$ARCH" = amd64 ] && [ -n "${BASE_BUILT:-}" ]; then
+            [ -n "$SECURE_BOOT_KEY" ] || { echo "SECURE_BOOT_KEY is needed to sign NVIDIA's modules" >&2; exit 1; }
+            mkdir -m 700 "$RUNNER_TEMP/keys"
+            printf '%s\n' "$SECURE_BOOT_KEY" > "$RUNNER_TEMP/keys/secure-boot.key"
+            keys="-v $RUNNER_TEMP/keys/secure-boot.key:/keys/secure-boot.key:ro"
+          fi
+          docker run --rm --privileged -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys innos-shell-image
+          sudo rm -rf "$RUNNER_TEMP/keys"
+          sudo chown -R "$(id -u):$(id -g)" image/out
+      - name: Cache the base image
+        if: env.BASE_BUILT
+        run: sh scripts/r2.sh put "$BASE_OBJECT" "$BASE/base.iso"
+      - name: Upload the ISO
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd image/out
+          iso="innos-shell-$ARCH.iso"
+          size=$(stat -c %s "$iso")
+          [ "$size" -lt 2147483648 ] || { echo "$iso is $size bytes, over GitHub's 2 GiB asset limit" >&2; exit 1; }
+          sha256sum "$iso" > "$iso.sha256"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$iso" "$iso.sha256"
+
+  latest:
+    needs: [prepare, iso]
+    if: needs.prepare.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   bump:
     needs: [prepare, publish]
@@ -156,7 +262,7 @@ jobs:
       - name: Update the version unless it's already newer
         run: |
           version=${TAG#v}
-          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/innos-core/Cargo.toml | head -n 1)
           newest=$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)
           if [ "$current" = "$newest" ]; then
             exit 0
@@ -164,5 +270,5 @@ jobs:
           packaging/set-version.sh "$version"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "release $TAG" Cargo.toml Cargo.lock
+          git commit -m "release $TAG" crates/innos-core/Cargo.toml Cargo.lock
           git push

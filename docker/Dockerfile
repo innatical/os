@@ -1,14 +1,14 @@
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS ui
-WORKDIR /ui
-COPY ui/package.json ui/bun.lock ui/bunfig.toml ./
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS web
+WORKDIR /web
+COPY web/package.json web/bun.lock web/bunfig.toml ./
 RUN bun install --frozen-lockfile
-COPY ui .
+COPY web .
 RUN bun run build
 
 FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builtin
 RUN rustup target add wasm32-wasip2
 WORKDIR /src
-COPY sdk/wit sdk/wit
+COPY crates/innos-sdk/wit crates/innos-sdk/wit
 COPY apps apps
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/apps-target,id=innos-apps-target \
@@ -20,15 +20,12 @@ ARG INNOS_VERSION
 WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
-COPY migrations migrations
-COPY src src
-COPY sdk/wit sdk/wit
-COPY sdk/template sdk/template
-COPY --from=ui /ui/dist ui/dist
+COPY crates crates
+COPY --from=web /web/dist web/dist
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-$TARGETARCH \
-    cargo build --release --locked && cp target/release/innos /innos
+    cargo build --release --locked -p innos-core && cp target/release/innos /innos
 
 FROM scratch AS zig-amd64
 ADD --checksum=sha256:70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 \
@@ -54,15 +51,12 @@ ARG INNOS_VERSION
 WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
-COPY migrations migrations
-COPY src src
-COPY sdk/wit sdk/wit
-COPY sdk/template sdk/template
-COPY --from=ui /ui/dist ui/dist
+COPY crates crates
+COPY --from=web /web/dist web/dist
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-cross \
-    cargo zigbuild --release --locked --target "$ARCH-unknown-linux-musl" && \
+    cargo zigbuild --release --locked -p innos-core --target "$ARCH-unknown-linux-musl" && \
     cp "target/$ARCH-unknown-linux-musl/release/innos" /innos
 
 FROM docker:29.10.0-dind-alpine3.24@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c AS runtime

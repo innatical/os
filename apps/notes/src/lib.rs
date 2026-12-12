@@ -1,5 +1,5 @@
 wit_bindgen::generate!({
-    path: "../../sdk/wit",
+    path: "../../crates/innos-sdk/wit",
     world: "native-app",
 });
 

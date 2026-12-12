@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 export const CONTEXT = new TextEncoder().encode("innatical os\n");
 
-const pinned = resolve(import.meta.dirname, "../../src/os.pub");
+const pinned = resolve(import.meta.dirname, "../../crates/innos-core/src/os.pub");
 
 export function signed(data, secretKey) {
   const message = new Uint8Array(CONTEXT.length + data.length);
@@ -25,7 +25,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!file) throw new Error("usage: bun packaging/sign/sign.js <file>");
   const { publicKey, secretKey } = keys(process.env.OS_SIGNING_KEY);
   if (Buffer.from(publicKey).toString("base64") !== readFileSync(pinned, "utf8").trim()) {
-    throw new Error("OS_SIGNING_KEY doesn't match src/os.pub");
+    throw new Error("OS_SIGNING_KEY doesn't match crates/innos-core/src/os.pub");
   }
   writeFileSync(`${file}.sig`, signed(readFileSync(file), secretKey));
   console.log(`signed ${file}`);

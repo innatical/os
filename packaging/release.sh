@@ -14,10 +14,10 @@ checksum() {
 
 target=${1:-}
 if [ -z "$target" ] && [ "$(uname -s)" = Darwin ]; then
-    [ -f ui/dist/index.html ] || { echo "build the UI into ui/dist first" >&2; exit 1; }
+    [ -f web/dist/index.html ] || { echo "build the UI into web/dist first" >&2; exit 1; }
     mkdir -p "$out"
     for arch in aarch64 x86_64; do
-        cargo build --release --locked --target "$arch-apple-darwin"
+        cargo build --release --locked -p innos-core --target "$arch-apple-darwin"
         tmp=$(mktemp -d)
         cp "target/$arch-apple-darwin/release/innos" LICENSE "$tmp/"
         archive=innos-macos-$arch.tar.gz

@@ -19,8 +19,8 @@ Then open `http://<your server>:8090` and enter the code from `sudo inn os setup
 - [Running it on a server](docs/server.md): install, update, configure, and open your files from other computers
 - [Security](docs/security.md)
 - [Developing innatical OS](docs/development.md)
-- [The desktop shell](shell/README.md)
+- [The desktop shell](docs/shell/README.md)
 
 ## License
 
-[AGPL-3.0](LICENSE), except [`sdk/`](sdk), which is [MIT](sdk/LICENSE) so apps built on it can use any license. Copyright Innatical, LLC. The innatical name and logo aren't covered. Allo, Inter and IBM Plex Mono are under the SIL Open Font License. Builds made without a Font Awesome Pro token use Font Awesome Free icons, which are under CC BY 4.0.
+[AGPL-3.0](LICENSE), except [`crates/innos-sdk`](crates/innos-sdk), which is [MIT](crates/innos-sdk/LICENSE) so apps built on it can use any license. Copyright Innatical, LLC. The innatical name and logo aren't covered. Allo, Inter and IBM Plex Mono are under the SIL Open Font License. Builds made without a Font Awesome Pro token use Font Awesome Free icons, which are under CC BY 4.0.

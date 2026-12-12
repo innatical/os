@@ -25,14 +25,14 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-            sdk/target
+            crates/innos-sdk/target
             apps/*/target
-          key: rust-${{ hashFiles('Cargo.lock', 'sdk/Cargo.lock', 'apps/*/Cargo.lock') }}
+          key: rust-${{ hashFiles('Cargo.lock', 'crates/innos-sdk/Cargo.lock', 'apps/*/Cargo.lock') }}
           restore-keys: rust-
       - run: apps/build.sh
       - run: cargo test --locked
       - run: cargo test --locked
-        working-directory: sdk
+        working-directory: crates/innos-sdk
       - run: cargo test --locked
         working-directory: apps/notes
 
@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build --target ui --file docker/Dockerfile .
+      - run: docker build --target web --file docker/Dockerfile .
 
   scripts:
     runs-on: ubuntu-24.04
@@ -52,4 +52,4 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile && bun test
-        working-directory: shell/ui/scripts/sign
+        working-directory: scripts/sign

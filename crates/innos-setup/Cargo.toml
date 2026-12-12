@@ -1,0 +1,43 @@
+[package]
+name = "innos-setup"
+version = "0.1.0"
+workspace = "../innos-ui"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+env_logger = "0.11"
+futures = "0.3"
+gpui.workspace = true
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ui.workspace = true
+ureq = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { workspace = true, features = ["font-kit"] }
+libc = "0.2"
+plist = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { workspace = true, features = ["wayland"] }
+gpui_platform = { workspace = true, features = ["wayland"] }
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui_platform.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[build-dependencies]
+embed-manifest = "1"

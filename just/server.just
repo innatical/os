@@ -1,0 +1,64 @@
+set working-directory := ".."
+set dotenv-load
+set dotenv-path := "../.env"
+
+dev_api := "https://api.innatical.test"
+dev_relay := "host.docker.internal:8443"
+
+# Start a test server (real or dev API)
+up api="real":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{api}}" in
+        real) other=dev; url= relay= build=--build ;;
+        dev) other=real; url={{dev_api}} relay={{dev_relay}} build= ;;
+        *) echo "use real or dev" >&2; exit 1 ;;
+    esac
+    docker compose -p "innos-$other" down
+    ca=
+    if [ -f ~/.portless/ca.pem ]; then
+        mkdir -p dev
+        cp ~/.portless/ca.pem dev/portless-ca.pem
+        ca=/etc/innos/dev/portless-ca.pem
+    fi
+    [ -n "$build" ] || docker/build-local.sh
+    INNOS_API_URL="$url" INNOS_DEV_CA="$ca" INNOS_RELAY_CONNECT="$relay" docker compose -p "innos-{{api}}" up $build --detach
+    until docker compose -p "innos-{{api}}" exec -T innos docker info >/dev/null 2>&1; do sleep 1; done
+    sleep 1
+    echo "http://localhost:8090 on the {{api}} API"
+    docker compose -p "innos-{{api}}" exec -T innos innos setup-code 2>/dev/null || true
+
+# Build the built-in apps
+builtin:
+    apps/build.sh
+
+# Print the setup code
+code api="real":
+    docker compose -p innos-{{api}} exec innos innos setup-code
+
+# Follow logs
+logs api="real":
+    docker compose -p innos-{{api}} logs --follow
+
+# Stop the test servers
+down:
+    docker compose -p innos-real down
+    docker compose -p innos-dev down
+
+# Run a test cluster
+cluster *args:
+    docker/cluster.sh {{args}}
+
+# Erase a test server
+reset api:
+    docker compose -p innos-{{api}} down --volumes
+
+# Install this checkout on a server over ssh
+deploy server:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arch=$(ssh "{{server}}" uname -m)
+    dirty=$(git diff --quiet HEAD -- || echo .dirty)
+    export INNOS_VERSION="$(cargo pkgid --offline -p innos-core | sed 's/.*[#@]//')-dev.$(git rev-parse --short HEAD)$dirty"
+    packaging/release.sh "linux-$arch"
+    cargo run --locked --quiet -- update --archive "target/dist/innos-linux-$arch.tar.gz" "{{server}}"

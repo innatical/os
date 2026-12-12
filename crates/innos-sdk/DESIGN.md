@@ -1,0 +1,121 @@
+# Native apps
+
+This is the plan the SDK follows, and it changes as apps find gaps in it.
+
+## How an app is built
+
+A native app is a WebAssembly component with a manifest (`innapp.toml`), and it can add a container called a daemon. The OS runs the component with wasmtime, which can only reach what the OS gives it, and calls into it to draw screens and widgets, handle input, answer searches and run timers. The daemon is for work a component can't do, like heavy processing or existing Linux software.
+
+The interface is written in WIT (`wit/`), so any language with component tooling works, and Rust gets the `innatical-sdk` crate on top. Store apps that are plain Docker apps keep working as they are.
+
+## Manifest
+
+```toml
+id = "notes"
+name = "Notes"
+version = "1.0.0"
+icon = "icon.png"
+icon_style = "glyph"
+hue = "#f59e0b"
+component = "notes.wasm"
+
+[permissions]
+notifications = true
+http = ["api.github.com"]
+files = "Notes"
+
+[[settings]]
+id = "SORT"
+name = "Sort notes by"
+kind = "choice"
+choices = [["edited", "Last edited"], ["title", "Title"]]
+default = "edited"
+
+[[widgets]]
+name = "recent"
+title = "Recent notes"
+sizes = ["small", "medium"]
+
+[[actions]]
+title = "New note"
+route = "/new"
+
+[daemon]
+image = "ghcr.io/example/notes-indexer:1.0.0"
+run = "on-demand"
+idle_stop_minutes = 10
+memory_mb = 512
+network = []
+```
+
+`icon` must be a square PNG or WebP of at least 256 pixels. With `icon_style = "full"`, the default, the desktop shows the artwork on a plain tile. With `"glyph"`, it uses only the icon's transparency to draw the symbol over the middle 60% of a system tile, tinted with the person's accent or `hue`, so the icon should have no background or padding.
+
+Actions, up to six, appear when someone right-clicks or long-presses the icon. Permissions are shown at install, and an update can't widen them without asking again.
+
+## What the OS gives an app
+
+| Interface | What it does |
+| --- | --- |
+| `storage` | A private SQLite database, backed up with the app |
+| `identity` | Who is using the app |
+| `settings` | Values from the manifest's settings |
+| `notify` | Notifications, if allowed |
+| `schedule` | Timers that call the app back |
+| `daemon` | Requests to the app's own daemon, starting it when needed |
+| `log` | Lines in the app's log |
+| `locale` | The person's time zone and clock format |
+| `files` | One folder in the person's home, like `~/Notes`, with writes that can check the version they expect |
+| `wasi:http` outgoing | Web requests to the sites listed under `permissions.http` |
+
+## What an app gives the OS
+
+| Interface | What it does |
+| --- | --- |
+| `app.view`, `app.handle` | Draw a screen for a route and answer input with the next one |
+| `app.upgrade` | Create or migrate tables after install and updates |
+| `widgets` | Draw home screen widgets and answer presses |
+| `search` | Results for the desktop search |
+| `events` | Timers and messages from the daemon |
+
+## UI
+
+Apps return a tree of nodes instead of HTML (see `wit/ui.wit`), and the desktop draws it with its own components, so every app looks like part of the OS and no app code runs on the desktop's address. Screens are stateless, because the OS sends the route and the app's last state and gets the next tree back. Widgets are smaller trees with a refresh interval.
+
+Some nodes are worth knowing about:
+
+- `split` shows a list beside the open item, and narrow windows show one pane at a time.
+- `editor` is a Markdown editor that sends text back after a pause in typing.
+- `search` sends what's typed after a pause, without blocking the window.
+- Rows can be `selected` and have a `menu`, and buttons can have a `shortcut` like `mod+alt+n`.
+- Icons are either an OS `symbol` from Font Awesome Free or an `image`.
+- `markdown` only opens web and mail links.
+
+Each screen also returns `chrome` for its window. `title-style` picks a large title that shrinks on scroll or a small one, `tint` colours the area behind the large title, `toolbar-start` and `toolbar-end` hold buttons, and `sidebar` lists items that turn into tabs on narrow windows. `accent` colours buttons, selection and focus rings.
+
+## Daemons
+
+The component calls its daemon with `daemon.call` over a private channel, and the daemon has no published ports. On the same channel, the daemon can message the component (`events.on-daemon`), refresh widgets and send notifications. With `run = "on-demand"` it stops after `idle_stop_minutes` without calls, while `"always"` keeps it running and needs approval at install. It has no network unless `network` lists sites or `["internet"]`, and its volumes are backed up with the app. The `innatical-daemon` crate helps in Rust, though anything that speaks HTTP over a Unix socket works.
+
+## Versions
+
+The WIT package is versioned (`innatical:os@0.1.0`), and the OS keeps running apps built against older versions it still supports.
+
+## Building and installing
+
+```sh
+inn os sdk setup
+inn os sdk new my-app
+cd my-app
+inn os sdk login https://adam.innatical.cloud
+inn os sdk push
+```
+
+`inn os sdk build` makes an `.inapp` file, which is a gzipped tar of `innapp.toml`, `app.wasm` and the icon. You can also install one from Settings > Developer, where you make the token the tool signs in with. A token can only install and remove native apps. A new version replaces the old one only once it loads, and the data in `native-data/` survives updates.
+
+## Built-in apps
+
+Apps that ship with innatical OS, like Notes, live in `apps/`. `apps/build.sh` builds them into `builtin/`, which is embedded in `innos`, and the OS installs any whose version changed at startup. They can't be removed.
+
+## Distribution
+
+The store will list native apps by URL with checksums, and pin daemon images by digest. Signing comes later.

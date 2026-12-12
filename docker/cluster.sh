@@ -189,7 +189,7 @@ up() {
     done
     echo
     if [ -n "$(shared_networks)" ]; then
-        echo "They share a network with your just up server, so add them from it by name, like server-1."
+        echo "They share a network with your `just server up` server, so add them from it by name, like server-1."
     else
         echo "Add servers 2 and up from server-1 by name, like server-2."
     fi

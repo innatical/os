@@ -4,16 +4,30 @@ on:
   push:
     branches: [main]
     paths:
-      - shell/ui/**
-      - shell/protocol/**
-      - shell/dev/Dockerfile
+      - crates/innos-api/**
+      - crates/innos-shell-protocol/**
+      - crates/innos-shell-ui/**
+      - crates/innos-ui/**
+      - crates/innos-web/**
+      - docker/native/**
+      - docker/shell/Dockerfile
+      - patches/**
+      - scripts/**
+      - rust-toolchain.toml
       - .github/workflows/shell-ui.yml
   pull_request:
     branches: [main]
     paths:
-      - shell/ui/**
-      - shell/protocol/**
-      - shell/dev/Dockerfile
+      - crates/innos-api/**
+      - crates/innos-shell-protocol/**
+      - crates/innos-shell-ui/**
+      - crates/innos-ui/**
+      - crates/innos-web/**
+      - docker/native/**
+      - docker/shell/Dockerfile
+      - patches/**
+      - scripts/**
+      - rust-toolchain.toml
       - .github/workflows/shell-ui.yml
   workflow_dispatch:
 
@@ -42,18 +56,18 @@ jobs:
           persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: shell/ui/.gpui
-          key: gpui-${{ hashFiles('shell/ui/Cargo.toml', 'shell/ui/patches/gpui.patch') }}
+          path: .gpui
+          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui.patch') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/cargo
             ${{ runner.temp }}/target
-          key: shell-ui-${{ matrix.arch }}-${{ hashFiles('shell/ui/Cargo.lock', 'shell/ui/rust-toolchain.toml') }}
+          key: shell-ui-${{ matrix.arch }}-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: shell-ui-${{ matrix.arch }}-
       - name: Free icons
         if: github.event_name == 'pull_request'
-        run: sh shell/ui/scripts/icons.sh
+        run: sh scripts/icons.sh
       - name: Pro icons
         if: github.event_name != 'pull_request'
         env:
@@ -61,16 +75,16 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: sh shell/ui/scripts/pro-icons.sh
+        run: sh scripts/pro-icons.sh
       - name: Build on the same Debian as the OS image
         run: |
-          base=$(sed -n 's/^FROM //p' shell/dev/Dockerfile | head -n 1)
-          docker build -q --build-arg BASE="$base" -t innatical-native-release shell/ui/dev
-          sh shell/ui/scripts/gpui.sh
+          base=$(sed -n 's/^FROM //p' docker/shell/Dockerfile | head -n 1)
+          docker build -q --build-arg BASE="$base" -t innatical-native-release docker/native
+          sh scripts/gpui.sh
           mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
-          docker run --rm -v "$PWD/shell":/work/shell \
+          docker run --rm -v "$PWD":/os \
             -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target -e CARGO_TARGET_DIR=/target \
-            -w /work/shell/ui --entrypoint cargo innatical-native-release build --release --locked -p innos-shell-ui
+            -w /os/crates/innos-ui --entrypoint cargo innatical-native-release build --release --locked -p innos-shell-ui
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
           mkdir -p "out/${{ matrix.arch }}"
           cp "$RUNNER_TEMP/target/release/innos-shell-ui" "out/${{ matrix.arch }}/"
@@ -91,18 +105,18 @@ jobs:
           persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: shell/ui/.gpui
-          key: gpui-${{ hashFiles('shell/ui/Cargo.toml', 'shell/ui/patches/gpui.patch') }}
+          path: .gpui
+          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui.patch') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
-            shell/ui/target
-          key: web-${{ hashFiles('shell/ui/Cargo.lock', 'shell/ui/rust-toolchain.toml') }}
+            crates/innos-ui/target
+          key: web-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: web-
       - name: Free icons
         if: github.event_name == 'pull_request'
-        run: sh shell/ui/scripts/icons.sh
+        run: sh scripts/icons.sh
       - name: Pro icons
         if: github.event_name != 'pull_request'
         env:
@@ -110,11 +124,11 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: sh shell/ui/scripts/pro-icons.sh
+        run: sh scripts/pro-icons.sh
       - name: Build
         run: |
-          sh shell/ui/scripts/gpui.sh
-          sh shell/ui/scripts/web.sh web "$PWD/out/web"
+          sh scripts/gpui.sh
+          sh scripts/web.sh web "$PWD/out/web"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
@@ -145,9 +159,9 @@ jobs:
         env:
           UI_SIGNING_KEY: ${{ secrets.UI_SIGNING_KEY }}
         run: |
-          (cd shell/ui/scripts/sign && bun install --frozen-lockfile)
-          bun shell/ui/scripts/sign/sign.js out/shell "$GITHUB_SHA"
-          bun shell/ui/scripts/sign/web.js out/web
+          (cd scripts/sign && bun install --frozen-lockfile)
+          bun scripts/sign/sign.js out/shell "$GITHUB_SHA"
+          bun scripts/sign/web.js out/web
       - name: Upload to R2
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -157,7 +171,7 @@ jobs:
           for file in amd64/innos-shell-ui arm64/innos-shell-ui manifest.sig manifest.json; do
             type=application/octet-stream
             [ "$file" = manifest.json ] && type=application/json
-            sh shell/ui/scripts/r2.sh put "innos/shell/builds/$GITHUB_SHA/$file" "out/shell/$file" "$type" "public, max-age=31536000, immutable"
+            sh scripts/r2.sh put "innos/shell/builds/$GITHUB_SHA/$file" "out/shell/$file" "$type" "public, max-age=31536000, immutable"
           done
           for file in boot.js innatical-web.js innatical-web_bg.wasm manifest.json manifest.sig; do
             case "$file" in
@@ -166,8 +180,8 @@ jobs:
               *.json) type=application/json ;;
               *) type=application/octet-stream ;;
             esac
-            sh shell/ui/scripts/r2.sh put "innos/desktop/builds/$GITHUB_SHA/$file" "out/web/$file" "$type" "public, max-age=31536000, immutable"
+            sh scripts/r2.sh put "innos/desktop/builds/$GITHUB_SHA/$file" "out/web/$file" "$type" "public, max-age=31536000, immutable"
           done
           printf '%s' "$GITHUB_SHA" > current
-          sh shell/ui/scripts/r2.sh put innos-ci/shell/channels/dev current text/plain
-          sh shell/ui/scripts/r2.sh put innos-ci/desktop/channels/dev current text/plain
+          sh scripts/r2.sh put innos-ci/shell/channels/dev current text/plain
+          sh scripts/r2.sh put innos-ci/desktop/channels/dev current text/plain

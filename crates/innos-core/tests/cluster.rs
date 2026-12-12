@@ -614,7 +614,15 @@ async fn a_server_left_without_a_leader_still_reports_itself_and_can_recover() {
     drop(b);
     drop(c);
     a.restart().await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    eventually("the others show as down", || async {
+        a.view()
+            .await
+            .servers
+            .iter()
+            .filter(|s| !s.me)
+            .all(|s| s.health == Health::Down)
+    })
+    .await;
     let view = a.view().await;
     assert!(
         view.servers.iter().all(|s| !s.leader),
@@ -622,12 +630,6 @@ async fn a_server_left_without_a_leader_still_reports_itself_and_can_recover() {
     );
     let me = view.servers.iter().find(|s| s.me).unwrap();
     assert_eq!(me.health, Health::Up);
-    assert!(
-        view.servers
-            .iter()
-            .filter(|s| !s.me)
-            .all(|s| s.health == Health::Down)
-    );
     a.cluster.recover().await.unwrap();
     assert_eq!(a.view().await.servers.len(), 1);
 }

@@ -21,6 +21,18 @@ pub const GIB: u64 = 1 << 30;
 /// innatical OS's own minimum, its boot partition, and an EFI partition if the disk has none.
 const SMALLEST: u64 = 22 * GIB;
 const KEEP_FREE: u64 = 10 * GIB;
+
+#[cfg(test)]
+thread_local! {
+    static KEEP: std::cell::Cell<u64> = const { std::cell::Cell::new(KEEP_FREE) };
+}
+
+fn keep_free() -> u64 {
+    #[cfg(test)]
+    return KEEP.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    KEEP_FREE
+}
 const MARK: &str = "# innos-setup 1";
 const GRUB: &str = "boot/grub/grub.cfg";
 
@@ -101,7 +113,7 @@ impl Computer {
         let mut rooms = Vec::new();
         let mut at = MIB;
         let last = Part { offset: self.disk_size.saturating_sub(MIB), size: 0 };
-        let shrink = down(self.windows.size.saturating_sub(self.windows_min + KEEP_FREE));
+        let shrink = down(self.windows.size.saturating_sub(self.windows_min + keep_free()));
         let mut behind_windows = false;
         for part in parts.iter().chain([&last]) {
             let (start, end) = (up(at), down(part.offset));
@@ -416,7 +428,11 @@ mod tests {
         let size = fs::metadata(&image).unwrap().len();
         let before = inspect().unwrap();
         println!("{before:#?}");
-        let space = before.space(size).map_or(GIB, |(low, _)| low);
+        let space = GIB;
+        let shrinkable = before.windows.size - before.windows_min;
+        assert!(shrinkable > space + setup_size(size) + GIB, "Windows can only shrink by {} here", gb(shrinkable));
+        // A CI machine's disk can be too full for the room the app leaves Windows, and that doesn't matter here.
+        KEEP.with(|keep| keep.set(0));
         let layout = before.layout(space, size).unwrap();
         println!("{layout:?}");
         match prepare(&image, "test", &before, space, size, &Job::default()) {

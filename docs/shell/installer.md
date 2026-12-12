@@ -13,15 +13,15 @@ It can erase a disk, use free space on a GPT disk, or shrink an NTFS, ext4 or bt
 
 ## Without a USB
 
-On Windows, the setup app installs next to Windows without a stick. It never erases anything.
+On Windows, the setup app installs next to Windows without a stick. Linux support is experimental. It never erases anything.
 
-1. Windows shrinks its partition, BitLocker or not.
+1. Windows shrinks its partition, BitLocker or not. On Linux, only a single-device btrfs root can shrink, encrypted with LUKS or not. Other layouts need free space already on the disk.
 2. A FAT32 partition, `INNOS_SETUP`, gets the ISO's files and `innos.setup=<partition GUID>` on its boot lines.
 3. A boot entry, "innatical OS setup", starts it once. If that fails, Windows starts as usual.
 4. The installer goes straight to that space and won't erase disks.
 5. On first start, `innos-reclaim.service` deletes the setup partition and grows into its space.
 
-Every change is saved to `%ProgramData%\innos-setup\prepared.json` first, so it can be undone. It needs UEFI, GPT and an ISO with `# innos-setup 1` in `grub.cfg`.
+Every change is saved to `%ProgramData%\innos-setup\prepared.json` (on Linux, `~/.local/state/innos-setup/prepared.json`) first, so it can be undone. On Linux, the app runs itself again through `pkexec` for the changes, so it asks for a password once. It needs UEFI, GPT and an ISO with `# innos-setup 1` in `grub.cfg`.
 
 ## Encryption
 
@@ -47,7 +47,7 @@ At boot, a dracut module (`95innatical`) mounts the layers read only with `@stat
 
 ## First start
 
-The welcome flow makes the first account, then offers to link Cloud.
+The welcome flow makes the first account, then offers to sign in to an innatical account. The person approves the sign-in on another device, so the computer never needs a browser. The image runs the desktop build of innos, which leaves out the server features and never joins a cluster. Once signed in, the computer keeps a copy of each vault key in that account, sealed to the account's own key so innatical can't read it. If the computer later can't open a vault, for example after a firmware change, the person can unlock it again by approving the request from their account.
 
 ## Updates
 

@@ -15,20 +15,33 @@ use crate::{
     errors::error_text,
     format::day,
     parts::problem,
+    place::pick,
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon, icon_button},
 };
 
-const VAULTS: [(&str, &str, &str, &str); 2] = [
-    ("mine", "Personal", "user", "Only you can see these."),
-    (
-        "server",
-        "Server",
-        "server",
-        "Shared with every admin. Apps on this server can use these.",
-    ),
-];
+fn vault_kinds() -> [(&'static str, &'static str, &'static str, &'static str); 2] {
+    let shared = if crate::place::desktop() {
+        (
+            "server",
+            "This computer",
+            "laptop",
+            "Shared with every admin on this computer.",
+        )
+    } else {
+        (
+            "server",
+            "Server",
+            "server",
+            "Shared with every admin. Apps on this server can use these.",
+        )
+    };
+    [
+        ("mine", "Personal", "user", "Only you can see these."),
+        shared,
+    ]
+}
 
 fn secret_text(error: &ApiError) -> SharedString {
     if error.code == "invalid_name" {
@@ -40,11 +53,18 @@ fn secret_text(error: &ApiError) -> SharedString {
 
 fn protection(kind: &str) -> &'static str {
     match kind {
-        "tpm" => "Encrypted, and locked to this server's TPM.",
-        "host" => {
-            "Encrypted, but this server has no TPM, so the key is protected by the system only."
-        }
-        _ => "Encrypted, but the key is stored without protection on this server.",
+        "tpm" => pick(
+            "Encrypted, and locked to this server's TPM.",
+            "Encrypted, and locked to this computer's TPM.",
+        ),
+        "host" => pick(
+            "Encrypted, but this server has no TPM, so the key is protected by the system only.",
+            "Encrypted, but this computer has no TPM, so the key is protected by the system only.",
+        ),
+        _ => pick(
+            "Encrypted, but the key is stored without protection on this server.",
+            "Encrypted, but the key is stored without protection on this computer.",
+        ),
     }
 }
 
@@ -174,10 +194,11 @@ impl Render for Editor {
                 } else {
                     "New secret"
                 },
-                if self.vault == "server" {
-                    "Apps can ask for it by name, like DB_PASSWORD."
-                } else {
-                    "Only you can open it, on any of your servers."
+                match (self.vault == "server", crate::place::desktop()) {
+                    (true, false) => "Apps can ask for it by name, like DB_PASSWORD.",
+                    (true, true) => "Every admin on this computer can open it.",
+                    (false, false) => "Only you can open it, on any of your servers.",
+                    (false, true) => "Only you can open it.",
                 },
                 &theme,
             ))
@@ -246,6 +267,7 @@ pub struct Secrets {
     search: Entity<TextInput>,
     pending: bool,
     problem: Option<SharedString>,
+    signed_in: bool,
     _watch: Task<()>,
 }
 
@@ -255,6 +277,7 @@ impl Secrets {
         crate::data::refresh::<crate::data::SecretsStatus>(cx);
         cx.observe(&status, |this, _, cx| {
             this.load(cx);
+            this.check_signed_in(cx);
             cx.notify();
         })
         .detach();
@@ -292,8 +315,26 @@ impl Secrets {
             search,
             pending: false,
             problem: None,
+            signed_in: false,
             _watch: watch,
         }
+    }
+
+    fn check_signed_in(&mut self, cx: &mut Context<Self>) {
+        if !crate::place::desktop() {
+            return;
+        }
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(view) = api.cloud_account().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.signed_in = view.account.is_some();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn vaults(&self, cx: &gpui::App) -> Vec<api::VaultView> {
@@ -311,7 +352,8 @@ impl Secrets {
             if vault.exists && !vault.unlocked {
                 continue;
             }
-            let Some((which, ..)) = VAULTS.iter().find(|(w, ..)| *w == vault.which) else {
+            let Some((which, ..)) = vault_kinds().into_iter().find(|(w, ..)| *w == vault.which)
+            else {
                 continue;
             };
             let which: &'static str = which;
@@ -397,11 +439,15 @@ impl Secrets {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cloud = crate::data::query::<crate::data::Status>(cx)
-            .read(cx)
-            .data
-            .as_ref()
-            .is_some_and(|s| s.cloud);
+        let cloud = if crate::place::desktop() {
+            self.signed_in
+        } else {
+            crate::data::query::<crate::data::Status>(cx)
+                .read(cx)
+                .data
+                .as_ref()
+                .is_some_and(|s| s.cloud)
+        };
         let mut card = div()
             .flex()
             .flex_col()
@@ -414,13 +460,31 @@ impl Secrets {
             .border_dashed()
             .border_color(theme.line)
             .child(icon("lock").size_6().text_color(theme.mist))
-            .child(div().font_weight(FontWeight::MEDIUM).child("These secrets are locked on this server"))
+            .child(div().font_weight(FontWeight::MEDIUM).child(pick(
+                "These secrets are locked on this server",
+                "These secrets are locked on this computer",
+            )))
             .child(hint(
-                "This server can't open its copy of the key, usually after a firmware, TPM or Secure Boot change. Another server in this cluster that still has them shares them automatically.",
+                pick(
+                    "This server can't open its copy of the key, usually after a firmware, TPM or Secure Boot change. Another server in this cluster that still has them shares them automatically.",
+                    "This computer can't open its copy of the key, usually after a firmware, TPM or Secure Boot change.",
+                ),
                 theme,
             ));
+        if crate::place::desktop() && !cloud {
+            card = card.child(hint(
+                "To unlock them with your innatical account, sign in to it in Settings first.",
+                theme,
+            ));
+        }
         if cloud {
-            card = card.child(hint("You can also unlock them with your innatical account. innatical Cloud only passes the key along, encrypted, and can't read it.", theme));
+            card = card.child(hint(
+                pick(
+                    "You can also unlock them with your innatical account. innatical Cloud only passes the key along, encrypted, and can't read it.",
+                    "You can also unlock them with your innatical account. innatical only passes the key along, encrypted, and can't read it.",
+                ),
+                theme,
+            ));
             card = match recovering {
                 Some(url) => card.child(
                     div()
@@ -530,7 +594,10 @@ impl Secrets {
                             format!("delete-{}", secret.id),
                             "Delete",
                             format!("Delete {}?", secret.name),
-                            "It's removed from every server in this cluster. This can't be undone.",
+                            pick(
+                                "It's removed from every server in this cluster. This can't be undone.",
+                                "This can't be undone.",
+                            ),
                             self.pending,
                             theme,
                             move |cx| {
@@ -594,11 +661,11 @@ impl Secrets {
         let Some(view) = status.vaults.iter().find(|v| v.which == self.open).cloned() else {
             return div().into_any_element();
         };
-        let (_, name, _, about) = VAULTS
-            .iter()
+        let kinds = vault_kinds();
+        let (_, name, _, about) = kinds
+            .into_iter()
             .find(|(w, ..)| *w == self.open)
-            .copied()
-            .unwrap_or(VAULTS[0]);
+            .unwrap_or(kinds[0]);
         let mut section = div().flex().flex_col().gap_5().child(
             div()
                 .flex()
@@ -677,7 +744,7 @@ impl Render for Secrets {
         let theme = *cx.global::<Theme>();
         let vaults = self.vaults(cx);
         let mut nav = Vec::new();
-        for (which, name, glyph, _) in VAULTS {
+        for (which, name, glyph, _) in vault_kinds() {
             if !vaults.iter().any(|v| v.which == which) {
                 continue;
             }

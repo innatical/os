@@ -25,7 +25,7 @@ You need stable Rust and Bun.
 cargo build --release --locked
 ```
 
-This makes a single binary at `target/release/innos` with the web pages built in.
+This makes a single binary at `target/release/innos` with the web pages built in. That's the server build. The desktop ISO uses `--no-default-features --features desktop`, which leaves out clustering, Docker apps, deploys, file sharing and the Cloud link, because a desktop never joins a cluster. The Mac release is only the `inn` client, so it builds with `--no-default-features`.
 
 ## Develop
 

@@ -75,7 +75,7 @@ arm-bins: dev-image
     mkdir -p image/bin
     docker run --rm {{shell_mounts}} --entrypoint sh innos-shell-dev -c \
         'cargo build --release --locked {{shell_crates}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/'
-    cargo zigbuild --quiet --release --locked -p innos-core --target aarch64-unknown-linux-musl
+    cargo zigbuild --quiet --release --locked -p innos-core --no-default-features --features desktop --target aarch64-unknown-linux-musl
     cp target/aarch64-unknown-linux-musl/release/innos image/bin/innos
     {{just_executable()}} shell ui-release "$PWD/image/bin" arm64
 
@@ -103,7 +103,7 @@ pc-bins:
     docker run --rm --platform linux/amd64 -v "$PWD":/os -v innos-shell-cargo:/cargo -v innos-shell-target-amd64:/os/target \
         --entrypoint sh innos-shell-dev-amd64 -c \
         'cargo build --release --locked {{shell_crates}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite image/bin/amd64/'
-    cargo zigbuild --quiet --release --locked -p innos-core --target x86_64-unknown-linux-musl
+    cargo zigbuild --quiet --release --locked -p innos-core --no-default-features --features desktop --target x86_64-unknown-linux-musl
     cp target/x86_64-unknown-linux-musl/release/innos image/bin/amd64/innos
     {{just_executable()}} shell ui-release "$PWD/image/bin/amd64" amd64
 

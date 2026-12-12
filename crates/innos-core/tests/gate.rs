@@ -21,6 +21,7 @@ use innos::{
     apps::Apps,
     docker::Docker,
     gate::{Gate, Via},
+    cloud::Cloud,
     remote::Remote,
     store::{AppAccess, Screen, Store},
 };
@@ -125,7 +126,7 @@ async fn world() -> World {
         .unwrap();
     store.set_access(true).await.unwrap();
     fs::write(dir.join("device.key"), "A".repeat(43)).unwrap();
-    let remote = Remote::new(&issuer, None, store.clone(), &dir).unwrap();
+    let remote = Remote::new(Cloud::new(&issuer, None, store.clone()).unwrap(), store.clone(), &dir);
     remote.ticket().await.unwrap();
     let docker = Arc::new(Docker { socket });
     let apps = Apps::new(dir.join("apps"), docker, store.clone(), "false".into());

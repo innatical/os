@@ -11,7 +11,7 @@ use ui::{
 
 use super::{Setup, Source, Step, choice, fetch, progress};
 use crate::{
-    computer::{self, Computer, GIB, Prepared},
+    computer::{self, Computer, EXPERIMENTAL, GIB, Prepared, name},
     job::{Phase, Stopped},
 };
 
@@ -119,19 +119,22 @@ impl Setup {
     }
 
     pub fn home_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let row = |id, glyph, title: &'static str, detail: &'static str| {
-            choice(id, false, false, theme).child(icon(glyph).size(px(22.)).flex_none().text_color(theme.mist)).child(words(title, detail, theme))
+        let row = |id, glyph, title: &'static str, detail: SharedString, tag: bool| {
+            choice(id, false, false, theme)
+                .child(icon(glyph).size(px(22.)).flex_none().text_color(theme.mist))
+                .child(words(title, detail, theme))
+                .when(tag, |el| el.child(experimental(theme)))
         };
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
             .child(
-                row("setup-here", "laptop", "Install on this computer", "No USB stick needed. Windows stays, next to it.")
+                row("setup-here", "laptop", "Install on this computer", format!("No USB stick needed. {} stays, next to it.", name()).into(), EXPERIMENTAL)
                     .on_click(cx.listener(|this, _, _, cx| this.inspect(cx))),
             )
             .child(
-                row("setup-usb", "hard-drive", "Make a USB installer", "For another computer, or to try it before installing.")
+                row("setup-usb", "hard-drive", "Make a USB installer", "For another computer, or to try it before installing.".into(), false)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Step::Start, cx))),
             );
         card("Get innatical OS", Some("Where do you want it?".into()), Vec::new(), body.into_any_element(), theme)
@@ -156,7 +159,7 @@ impl Setup {
                     .w_full()
                     .on_click(cx.listener(|this, _, _, cx| this.go(Step::Start, cx))),
             );
-            return card("This PC needs a USB stick", Some(why.into()), top, body.into_any_element(), theme);
+            return card("This computer needs a USB stick", Some(why.into()), top, body.into_any_element(), theme);
         }
         let Some(source) = self.source() else {
             body = match &self.release {
@@ -179,7 +182,7 @@ impl Setup {
         };
         let (low, high) = range;
         let size = self.space(range);
-        let windows = computer.layout(size, source.size()).and_then(|l| l.windows).unwrap_or(computer.windows.size);
+        let kept = computer.layout(size, source.size()).and_then(|l| l.system).unwrap_or(computer.system.size);
         let share = |name: &'static str, size: u64| {
             div()
                 .flex_1()
@@ -191,7 +194,7 @@ impl Setup {
         };
         let view = cx.entity().downgrade();
         let body = body
-            .child(div().flex().gap_3().child(share("innatical OS", size)).child(share("Windows", windows)))
+            .child(div().flex().gap_3().child(share("innatical OS", size)).child(share(name(), kept)))
             .when(high > low, |el| {
                 let value = (size - low) as f32 / (high - low) as f32;
                 el.child(slider("setup-space", value, false, theme, window, cx, move |at, _, _, cx| {
@@ -209,7 +212,8 @@ impl Setup {
             )
             .child(div().text_size(px(14.)).text_color(theme.mist).text_center().child(format!("{} · {} to copy", source.name(), bytes(source.size() as f64))))
             .child(self.file_button(theme, cx));
-        card(TITLE, Some("Windows and your files stay. You'll pick which one to start each time.".into()), top, body.into_any_element(), theme)
+        let subtitle = format!("{} and your files stay. You'll pick which one to start each time.", name());
+        card(TITLE, Some(subtitle.into()), top, body.into_any_element(), theme)
     }
 
     pub fn review_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -226,7 +230,7 @@ impl Setup {
                 .child(div().flex_1().min_w_0().child(text))
         };
         let asks_for_key = computer.bitlocker;
-        let kept = computer.layout(size, source.size()).and_then(|l| l.windows).unwrap_or(computer.windows.size);
+        let kept = computer.layout(size, source.size()).and_then(|l| l.system).unwrap_or(computer.system.size);
         let body = div()
             .flex()
             .flex_col()
@@ -237,9 +241,16 @@ impl Setup {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(line("hard-drive", format!("innatical OS gets {}. Windows keeps {}.", bytes(size as f64), bytes(kept as f64))))
+                    .child(line("hard-drive", format!("innatical OS gets {}. {} keeps {}.", bytes(size as f64), name(), bytes(kept as f64))))
                     .child(line("triangle-exclamation", "Back up anything important first, like before any change to a disk.".into()))
-                    .when(computer.on_battery, |el| el.child(line("triangle-exclamation", "This PC is on battery. Plug it in first.".into())))
+                    .when(EXPERIMENTAL, |el| {
+                        el.child(line(
+                            "triangle-exclamation",
+                            format!("Installing next to {} is still experimental. If something goes wrong, you may need your backup.", name()),
+                        ))
+                    })
+                    .when(computer.on_battery, |el| el.child(line("triangle-exclamation", "This computer is on battery. Plug it in first.".into())))
+                    .when(cfg!(target_os = "linux"), |el| el.child(line("lock", "You'll be asked for your password to make the changes.".into())))
                     .when(asks_for_key, |el| {
                         el.child(line("lock", "This PC uses BitLocker, so Windows may ask for your recovery key the next time it starts.".into()))
                     }),
@@ -277,8 +288,8 @@ impl Setup {
                     .when(!asks_for_key || self.install.has_key, |el| el.on_click(cx.listener(|this, _, _, cx| this.prepare(cx)))),
             );
         card(
-            "Install next to Windows",
-            Some("You can keep using this PC while it gets ready. It won't restart until you say so.".into()),
+            format!("Install next to {}", name()),
+            Some("You can keep using this computer while it gets ready. It won't restart until you say so.".into()),
             top,
             body.into_any_element(),
             theme,
@@ -293,7 +304,7 @@ impl Setup {
         };
         card(
             title,
-            Some("You can keep using this PC. If you stop, everything goes back to how it was.".into()),
+            Some("You can keep using this computer. If you stop, everything goes back to how it was.".into()),
             vec![steps(&STEPS, 2, theme)],
             progress(self.job.as_deref(), theme, cx),
             theme,
@@ -318,7 +329,7 @@ impl Setup {
             );
             return card(
                 "Setup didn't finish last time",
-                Some("Undo what it changed so Windows gets its space back. Then you can start again.".into()),
+                Some(format!("Undo what it changed so {} gets its space back. Then you can start again.", name()).into()),
                 Vec::new(),
                 body.into_any_element(),
                 theme,
@@ -336,24 +347,44 @@ impl Setup {
                 }),
             )
             .child(
-                text_button("setup-undo", if busy { "One moment…" } else { "Undo and keep only Windows" }, theme).disabled(busy).when(!busy, |el| {
+                text_button("setup-undo", if busy { "One moment…" } else { keep_only() }, theme).disabled(busy).when(!busy, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         let back = back.clone();
                         this.act(move || computer::undo(&back), Step::Home, cx);
                     }))
                 }),
             )
-            .child(div().text_size(px(14.)).text_color(theme.mist).child(
-                "If Windows starts again instead, hold Shift while you choose Restart, then pick \"Use a device\" and \"innatical OS setup\".",
-            ));
+            .child(div().text_size(px(14.)).text_color(theme.mist).child(if cfg!(windows) {
+                "If Windows starts again instead, hold Shift while you choose Restart, then pick \"Use a device\" and \"innatical OS setup\".".to_owned()
+            } else {
+                format!("If {} starts again instead, open the boot menu while the computer starts, often with F12, F8 or Esc, and pick \"innatical OS setup\".", name())
+            }));
         card(
             "Ready to install",
-            Some(format!("Save your work and close your apps. This PC restarts into the {} installer, which takes about ten minutes.", prepared.version).into()),
+            Some(format!("Save your work and close your apps. This computer restarts into the {} installer, which takes about ten minutes.", prepared.version).into()),
             vec![steps(&STEPS, STEPS.len(), theme)],
             body.into_any_element(),
             theme,
         )
     }
+}
+
+fn keep_only() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| format!("Undo and keep only {}", name()))
+}
+
+fn experimental(theme: &Theme) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .rounded_full()
+        .bg(theme.foreground.alpha(0.08))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.mist)
+        .child("Experimental")
 }
 
 fn words(title: &'static str, detail: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {

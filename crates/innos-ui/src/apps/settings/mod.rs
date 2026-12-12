@@ -1,6 +1,7 @@
 pub(crate) mod appearance;
 pub(crate) mod apps;
 pub(crate) mod backups;
+mod cloud;
 mod computer;
 mod defaults;
 mod developer;
@@ -112,6 +113,8 @@ const SECTIONS: [Entry; 18] = [
     (Section::Developer, "Developer", "code", Group::Advanced, true, false),
 ];
 
+const DESKTOP_ACCOUNT: Entry = (Section::Cloud, "innatical account", "cloud", Group::Personal, false, false);
+
 pub struct Settings {
     open: Option<Section>,
     shell: bool,
@@ -133,6 +136,7 @@ pub struct Settings {
     power: Option<Entity<Power>>,
     pointer: Option<Entity<Pointer>>,
     defaults: Option<Entity<Defaults>>,
+    account: Option<Entity<cloud::Account>>,
     width: Width,
 }
 
@@ -161,6 +165,9 @@ impl Settings {
         let api = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
             let status = api.status().await.ok();
+            if let Some(status) = &status {
+                crate::place::remember(status);
+            }
             let admin = status
                 .as_ref()
                 .and_then(|s| s.user.as_ref())
@@ -187,7 +194,7 @@ impl Settings {
         Self {
             open: None,
             shell: crate::shell::present(cx),
-            status: None,
+            status: crate::data::query_ref::<crate::data::Status>(cx),
             pro: false,
             remote: None,
             pending: false,
@@ -205,6 +212,7 @@ impl Settings {
             power: None,
             pointer: None,
             defaults: None,
+            account: None,
             width: Width::default(),
         }
     }
@@ -220,21 +228,30 @@ impl Settings {
         self.status.as_ref().is_some_and(|s| s.cloud)
     }
 
+    fn server(&self) -> bool {
+        self.status.as_ref().is_none_or(|s| s.server)
+    }
+
     fn shown(&self) -> Vec<&'static Entry> {
-        SECTIONS
+        let server = self.server();
+        let mut shown: Vec<&'static Entry> = SECTIONS
             .iter()
+            .map(|entry| if entry.0 == Section::Cloud && !server { &DESKTOP_ACCOUNT } else { entry })
             .filter(|(section, _, _, _, admin, shell_only)| {
                 if (*admin && !self.admin()) || (*shell_only && !self.shell) {
                     return false;
                 }
                 match section {
-                    Section::Servers => self.pro,
-                    Section::Cloud => self.cloud(),
+                    Section::Apps | Section::Backups if !server => false,
+                    Section::Servers => server && self.pro,
+                    Section::Cloud => self.cloud() || !server,
                     Section::Account => !self.cloud() || !self.admin(),
                     _ => true,
                 }
             })
-            .collect()
+            .collect();
+        shown.sort_by_key(|entry| entry.3 as u8);
+        shown
     }
 
     fn reopen(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -245,6 +262,7 @@ impl Settings {
             Section::Power => refresh(&self.power, cx, Power::refresh),
             Section::Pointer => refresh(&self.pointer, cx, Pointer::refresh),
             Section::Defaults => refresh(&self.defaults, cx, Defaults::refresh),
+            Section::Cloud => refresh(&self.account, cx, cloud::Account::refresh),
             _ => {}
         }
     }
@@ -504,6 +522,7 @@ impl Render for Settings {
             Some(Section::Defaults) => page(&mut self.defaults, cx, Defaults::new),
             Some(Section::Appearance) => appearance(self.width.get() + 40.0, &theme, cx),
             Some(Section::Account) => self.account(&theme, cx),
+            Some(Section::Cloud) if !self.server() => page(&mut self.account, cx, cloud::Account::new),
             Some(Section::Cloud) => self.cloud_page(&theme, cx),
             Some(Section::Updates) => self
                 .updates

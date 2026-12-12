@@ -603,6 +603,13 @@ fn progress(job: Option<&Job>, theme: &Theme, cx: &mut Context<Setup>) -> AnyEle
         .into_any_element()
 }
 
+fn home_story() -> &'static str {
+    static STORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STORY.get_or_init(|| {
+        format!("Install innatical OS right from here, next to {}. Or put it on a USB stick for another computer.", computer::name())
+    })
+}
+
 fn choice(id: impl Into<gpui::ElementId>, selected: bool, disabled: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let hover = theme.foreground.alpha(0.3);
     div()
@@ -643,16 +650,14 @@ impl Render for Setup {
             _ => content,
         };
         let story = match step {
-            Step::Home => Some((
-                "Your computer, minus the junk.",
-                "Install innatical OS right from here, next to Windows. Or put it on a USB stick for another computer.",
-            )),
+            Step::Home => Some(("Your computer, minus the junk.", home_story())),
             Step::Start => Some((
                 "Start with a USB stick.",
                 "This downloads the latest innatical OS and puts it on a USB stick for you. Then start your computer from it to try it out or install it.",
             )),
             _ => None,
         };
-        page_below(px(if cfg!(target_os = "macos") { 28. } else { 0. }), content, story, window, cx)
+        let page = page_below(px(if cfg!(target_os = "macos") { 28. } else { 0. }), content, story, window, cx);
+        crate::chrome::wrap(page, &theme, window)
     }
 }

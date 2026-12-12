@@ -399,7 +399,7 @@ struct Catalog(Vec<Value>);
 
 impl Catalog {
     async fn load(server: &Server) -> Result<Self> {
-        let bytes = server.remote.store().await?;
+        let bytes = server.cloud.store().await?;
         let parsed: Value = serde_json::from_slice(&bytes).map_err(AppError::internal)?;
         Ok(Self(parsed["apps"].as_array().cloned().unwrap_or_default()))
     }
@@ -746,7 +746,7 @@ pub async fn pull(server: &Server, force: bool) -> Result<Option<String>> {
                         title,
                         author,
                         source,
-                        at: crate::cluster::now(),
+                        at: crate::now(),
                     })))
                     .await?;
             }
@@ -774,7 +774,7 @@ pub async fn pull(server: &Server, force: bool) -> Result<Option<String>> {
     .await;
     let mut activity = server.deployer.activity.lock().unwrap();
     activity.git = Some(Pulled {
-        checked_at: crate::cluster::now(),
+        checked_at: crate::now(),
         commit: result.as_ref().ok().cloned(),
         error: result.as_ref().err().map(ToString::to_string),
     });
@@ -883,7 +883,7 @@ pub async fn round(server: &Arc<Server>) -> Result<()> {
     };
     {
         let mut activity = server.deployer.activity.lock().unwrap();
-        activity.checked_at = Some(crate::cluster::now());
+        activity.checked_at = Some(crate::now());
         activity
             .failures
             .retain(|app, _| now.plan.steps.iter().any(|s| s.app() == app));
@@ -1069,7 +1069,7 @@ async fn set_writer(server: &Server, app: &str, to: u64, from: Option<u64>) -> R
             app: app.to_owned(),
             writer: Some(crate::cluster::Writer {
                 server: to,
-                since: crate::cluster::now(),
+                since: crate::now(),
                 took_over_from: from,
             }),
         })

@@ -41,7 +41,8 @@ check_system() {
 get_innos() {
     case "$1" in
         "")
-            archive=innos-linux-$arch.tar.gz
+            archive=innos-$flavor-linux-$arch.tar.gz
+            [ "$flavor" = desktop ] || archive=innos-linux-$arch.tar.gz
             say "Downloading innatical OS"
             download "$archive"
             ;;
@@ -291,8 +292,10 @@ main() {
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     export PATH
     check_system
+    flavor=server
+    ! grep -Eqs '"desktop_user"[[:space:]]*:[[:space:]]*"' /etc/innos/config.json || flavor=desktop
     get_innos "${1:-}"
-    ensure_docker
+    [ "$flavor" = desktop ] || ensure_docker
     install_innos
     finish
 }

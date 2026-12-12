@@ -31,6 +31,8 @@ jobs:
           restore-keys: rust-
       - run: apps/build.sh
       - run: cargo test --locked
+      - run: cargo test --locked -p innos-core --no-default-features --features desktop
+      - run: cargo test --locked -p innos-core --no-default-features
       - run: cargo test --locked
         working-directory: crates/innos-sdk
       - run: cargo test --locked

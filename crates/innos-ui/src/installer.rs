@@ -12,9 +12,9 @@ use crate::{
     MONO,
     color::Color,
     format::bytes,
-    parts::problem,
+    parts::{problem, qr},
     theme::Theme,
-    welcome::{card, page, qr, steps, text_button},
+    welcome::{card, page, steps, text_button},
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon},
 };
 

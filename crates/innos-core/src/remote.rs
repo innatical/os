@@ -16,22 +16,15 @@ use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Uri, body::Bytes, header};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
-};
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
-use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use sysinfo::System;
 use tokio::{
     sync::watch,
     time::{interval, sleep, timeout},
 };
 
 use crate::{
+    cloud::{Cloud, allowed_url},
     auth::{new_setup_code, remove},
     error::{AppError, Result},
     store::{Link, Mode, Store},
@@ -42,35 +35,11 @@ use crate::{
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_secs(3);
 const MAX_BODY: usize = 64 * 1024;
-const MAX_STORE: usize = 16 * 1024 * 1024;
 
-pub(crate) type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-pub(crate) fn http_client(extra_ca: Option<&[u8]>) -> Result<Http, String> {
-    let mut roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-    };
-    for cert in CertificateDer::pem_slice_iter(extra_ca.unwrap_or_default()) {
-        let cert = cert.map_err(|e| format!("dev_ca: {e}"))?;
-        roots.add(cert).map_err(|e| format!("dev_ca: {e}"))?;
-    }
-    let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http1()
-        .build();
-    Ok(Client::builder(TokioExecutor::new()).build(connector))
-}
 
 pub struct Remote {
-    api_url: String,
-    dev: bool,
-    http: Http,
+    cloud: Arc<Cloud>,
     store: Store,
     key_path: PathBuf,
     data_dir: PathBuf,
@@ -129,29 +98,7 @@ pub struct View {
     fingerprint: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
-pub struct AccountKey {
-    pub account_id: String,
-    pub key_set_id: String,
-    #[serde(with = "crate::vault::hybrid::b64")]
-    pub xwing_public_key: Vec<u8>,
-}
-
-#[derive(Serialize)]
-pub struct VaultWrap {
-    pub vault_id: String,
-    pub account_id: String,
-    pub key_set_id: String,
-    #[serde(with = "crate::vault::hybrid::b64")]
-    pub sealed: Vec<u8>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct VaultGrant {
-    pub id: String,
-    pub url: String,
-    pub expires_at: u64,
-}
+pub use crate::cloud::{AccountKey, GrantedKeys, VaultGrant, VaultWrap};
 
 struct Key(PqdsaKeyPair);
 
@@ -225,16 +172,6 @@ fn now() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn server_name() -> String {
-    let name: String = System::host_name()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
-    let name = name.trim();
-    if name.is_empty() { "Server" } else { name }.to_owned()
-}
 
 fn origin(url: &str) -> Option<String> {
     let uri: Uri = url.parse().ok().filter(|_| allowed_url(url))?;
@@ -243,20 +180,6 @@ fn origin(url: &str) -> Option<String> {
     Some(format!("{}://{host}{port}", uri.scheme_str()?))
 }
 
-pub(crate) fn allowed_url(url: &str) -> bool {
-    let Ok(uri) = url.parse::<Uri>() else {
-        return false;
-    };
-    let local = matches!(
-        uri.host(),
-        Some("localhost" | "127.0.0.1" | "host.docker.internal")
-    );
-    match uri.scheme_str() {
-        Some("https") => uri.host().is_some(),
-        Some("http") => local,
-        _ => false,
-    }
-}
 
 fn no_pairing() -> AppError {
     AppError::Api(StatusCode::CONFLICT, "no_pairing")
@@ -267,20 +190,9 @@ fn is_api(error: &AppError, status: StatusCode) -> bool {
 }
 
 impl Remote {
-    pub fn new(
-        api_url: &str,
-        extra_ca: Option<&[u8]>,
-        store: Store,
-        data_dir: &Path,
-    ) -> Result<Arc<Self>, String> {
-        let api_url = api_url.trim_end_matches('/').to_owned();
-        if !allowed_url(&api_url) {
-            return Err(format!("api_url: {api_url} must use https"));
-        }
-        Ok(Arc::new(Self {
-            dev: extra_ca.is_some() || api_url.starts_with("http://"),
-            api_url,
-            http: http_client(extra_ca)?,
+    pub fn new(cloud: Arc<Cloud>, store: Store, data_dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            cloud,
             store,
             key_path: data_dir.join("device.key"),
             data_dir: data_dir.to_owned(),
@@ -293,20 +205,20 @@ impl Remote {
             local: watch::Sender::new(false),
             local_problem: watch::Sender::new(None),
             changing: tokio::sync::Mutex::default(),
-        }))
+        })
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<Bytes> {
         let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
         let request = Request::builder()
             .method(Method::POST)
-            .uri(format!("{}/os{path}", self.api_url))
+            .uri(format!("{}/os{path}", self.cloud.api_url()))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::USER_AGENT, "innatical-os")
             .body(Full::from(body.to_string()))
             .map_err(|e| failed(&e))?;
         let send = async {
-            let response = self.http.request(request).await.map_err(|e| failed(&e))?;
+            let response = self.cloud.http().request(request).await.map_err(|e| failed(&e))?;
             let status = response.status();
             let body = Limited::new(response.into_body(), MAX_BODY)
                 .collect()
@@ -388,7 +300,7 @@ impl Remote {
         }
 
         let key = Key::load_or_create(&self.key_path)?;
-        let (public, name) = (key.public(), server_name());
+        let (public, name) = (key.public(), crate::cloud::host_name("Server"));
         let mut body = key.proof("pair", &format!("{public}\n{name}"))?;
         body["public_key"] = json!(public);
         body["name"] = json!(name);
@@ -525,7 +437,7 @@ impl Remote {
     }
 
     pub fn dev_relay(&self) -> Option<String> {
-        let uri: Uri = self.api_url.parse().ok()?;
+        let uri: Uri = self.cloud.api_url().parse().ok()?;
         if uri.scheme_str() != Some("http") {
             return None;
         }
@@ -533,7 +445,7 @@ impl Remote {
     }
 
     pub fn dev_relay_ca<'a>(&self, ticket: &'a Ticket) -> Option<&'a str> {
-        ticket.ca.as_deref().filter(|_| self.dev)
+        ticket.ca.as_deref().filter(|_| self.cloud.dev())
     }
 
     pub fn access_changed(&self) -> watch::Receiver<()> {
@@ -700,35 +612,11 @@ impl Remote {
         Ok(grant)
     }
 
-    pub async fn vault_request_status(&self, id: &str) -> Result<Option<Vec<(String, Vec<u8>)>>> {
-        #[derive(Deserialize)]
-        struct Granted {
-            vault_id: String,
-            #[serde(with = "crate::vault::hybrid::b64")]
-            sealed: Vec<u8>,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            status: String,
-            #[serde(default)]
-            keys: Vec<Granted>,
-        }
+    pub async fn vault_request_status(&self, id: &str) -> Result<Option<GrantedKeys>> {
         let reply = self
             .vault_call("vault-request", json!({ "id": id }))
             .await?;
-        let reply: Reply =
-            serde_json::from_slice(&reply).map_err(|e| AppError::Innatical(e.to_string()))?;
-        Ok(match reply.status.as_str() {
-            "approved" => Some(
-                reply
-                    .keys
-                    .into_iter()
-                    .map(|k| (k.vault_id, k.sealed))
-                    .collect(),
-            ),
-            "pending" => None,
-            _ => Some(Vec::new()),
-        })
+        crate::cloud::granted(&reply)
     }
 
     pub fn cloud_url(&self) -> Option<String> {
@@ -761,94 +649,16 @@ impl Remote {
         self.visit_keys.visitor(token, &issuer?, host, link, secret)
     }
 
-    pub async fn linux_app(&self, id: &str) -> Result<Bytes> {
-        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
-        let uri = format!(
-            "{}/store/linux/app/{}",
-            self.api_url,
-            crate::linux::encode(id)
-        )
-        .parse()
-        .map_err(|e| failed(&e))?;
-        let fetch = async {
-            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
-            if response.status() == StatusCode::NOT_FOUND {
-                return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
-            }
-            if !response.status().is_success() {
-                return Err(AppError::Api(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "store_unavailable",
-                ));
-            }
-            Limited::new(response.into_body(), MAX_STORE)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|e| failed(&e))
-        };
-        timeout(TIMEOUT, fetch).await.map_err(|e| failed(&e))?
-    }
 
-    pub async fn linux_search(&self, query: &str) -> Result<Bytes> {
-        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
-        let query: String = query.chars().take(80).collect();
-        let uri = format!(
-            "{}/store/linux/search?q={}",
-            self.api_url,
-            crate::linux::encode(&query)
-        )
-        .parse()
-        .map_err(|e| failed(&e))?;
-        let fetch = async {
-            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
-            if !response.status().is_success() {
-                return Err(AppError::Api(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "store_unavailable",
-                ));
-            }
-            Limited::new(response.into_body(), MAX_STORE)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|e| failed(&e))
-        };
-        timeout(TIMEOUT, fetch).await.map_err(|e| failed(&e))?
-    }
 
-    pub async fn store(&self) -> Result<Bytes> {
-        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
-        let uri = format!("{}/store/apps", self.api_url)
-            .parse()
-            .map_err(|e| failed(&e))?;
-        let fetch = async {
-            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                return Err(AppError::Api(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "store_unavailable",
-                ));
-            }
-            if !response.status().is_success() {
-                return Err(failed(&response.status()));
-            }
-            Limited::new(response.into_body(), MAX_STORE)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|e| failed(&e))
-        };
-        timeout(TIMEOUT, fetch).await.map_err(|e| failed(&e))?
-    }
 
     async fn jwks(&self) -> Result<Value> {
         let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());
-        let uri = format!("{}/.well-known/jwks.json", self.api_url)
+        let uri = format!("{}/.well-known/jwks.json", self.cloud.api_url())
             .parse()
             .map_err(|e| failed(&e))?;
         let fetch = async {
-            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
+            let response = self.cloud.http().get(uri).await.map_err(|e| failed(&e))?;
             let body = Limited::new(response.into_body(), MAX_BODY)
                 .collect()
                 .await
@@ -865,7 +675,7 @@ impl Remote {
             .parse()
             .ok()?;
         let fetch = async {
-            let response = self.http.get(uri).await.ok()?;
+            let response = self.cloud.http().get(uri).await.ok()?;
             if !response.status().is_success() {
                 return None;
             }
@@ -886,26 +696,6 @@ impl Remote {
             if let Err(error) = self.check().await {
                 tracing::warn!(%error, "checking the link to innatical");
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_https_or_this_machine() {
-        for url in ["https://api.innatical.com", "http://localhost:3900"] {
-            assert!(allowed_url(url));
-        }
-        for url in [
-            "http://api.innatical.com",
-            "javascript:alert(1)",
-            "/pair",
-            "http://localhost.evil.example",
-        ] {
-            assert!(!allowed_url(url));
         }
     }
 }

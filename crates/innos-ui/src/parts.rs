@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnimationExt, AnyElement, App, ElementId, FontFeatures, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, relative,
+    AnimationExt, AnyElement, App, Bounds, ElementId, FontFeatures, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, fill, point, prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::{DISPLAY, color::Color, motion, theme::Theme, widgets::icon};
@@ -181,4 +181,44 @@ pub fn link(
         .text_color(primary)
         .cursor_pointer()
         .child(text.into())
+}
+
+pub fn qr(text: &str, side: f32, theme: &Theme) -> AnyElement {
+    let frame = div().flex_none().size(px(side)).rounded(px(16.)).overflow_hidden().bg(theme.raised);
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M) else {
+        return frame.into_any_element();
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    let border = 3;
+    let modules = (width + border * 2) as f32;
+    let (ink, ground) = (theme.foreground, theme.raised);
+    let in_eye = move |x: usize, y: usize| (x < 7 || x >= width - 7) && y < 7 || x < 7 && y >= width - 7;
+    frame
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let cell = bounds.size.width / modules;
+                    let at = |x: f32, y: f32| point(bounds.origin.x + cell * x, bounds.origin.y + cell * y);
+                    let square = |x: f32, y: f32, side: f32| Bounds::new(at(x, y), size(cell * side, cell * side));
+                    for (index, color) in colors.iter().enumerate() {
+                        let (x, y) = (index % width, index / width);
+                        if *color != qrcode::Color::Dark || in_eye(x, y) {
+                            continue;
+                        }
+                        let (x, y) = ((x + border) as f32 + 0.08, (y + border) as f32 + 0.08);
+                        window.paint_quad(fill(square(x, y, 0.84), ink).corner_radii(cell * 0.42));
+                    }
+                    for (x, y) in [(0, 0), (width - 7, 0), (0, width - 7)] {
+                        let (x, y) = ((x + border) as f32, (y + border) as f32);
+                        window.paint_quad(fill(square(x, y, 7.), ink).corner_radii(cell * 2.2));
+                        window.paint_quad(fill(square(x + 1., y + 1., 5.), ground).corner_radii(cell * 1.4));
+                        window.paint_quad(fill(square(x + 2., y + 2., 3.), ink).corner_radii(cell * 1.));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
 }

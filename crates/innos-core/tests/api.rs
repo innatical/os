@@ -26,6 +26,7 @@ use innos::{
     front::{self, Front},
     native::Native,
     ratelimit::Limiter,
+    cloud::Cloud,
     remote::Remote,
     seats::Seat,
     store::{AppAccess, Mode, Screen, Store},
@@ -220,7 +221,8 @@ async fn harness_with(api_url: &str) -> Harness {
 
     let store = Store::open(&dir.join("innos.db")).await.unwrap();
     let front_store = store.clone();
-    let remote = Remote::new(api_url, None, store.clone(), &dir).unwrap();
+    let cloud = Cloud::new(api_url, None, store.clone()).unwrap();
+    let remote = Remote::new(cloud.clone(), store.clone(), &dir);
     let docker = Arc::new(Docker { socket });
     let apps = Arc::new(
         Apps::new(
@@ -250,7 +252,8 @@ async fn harness_with(api_url: &str) -> Harness {
         innos::front::local_tls(&dir).unwrap(),
         "127.0.0.1:8090".parse().unwrap(),
     ));
-    let vaults = innos::vault::Vaults::new(store.clone(), &dir, remote.clone());
+    let vaults = innos::vault::Vaults::new(store.clone(), &dir);
+    vaults.use_remote(remote.clone());
     vaults.start().await.unwrap();
     let revocations = innos::revoke::Revocations::new(Some(&dir)).unwrap();
     let (seats, opened_seats) = innos::seats::Seats::new(&dir.join("seat"));
@@ -265,6 +268,7 @@ async fn harness_with(api_url: &str) -> Harness {
         auth: Auth::new(store.clone(), &dir, stub_accounts(&dir))
             .await
             .unwrap(),
+        cloud,
         remote: remote.clone(),
         apps: apps.clone(),
         docker,
@@ -866,11 +870,11 @@ async fn forgets_a_link_removed_elsewhere_but_not_when_offline() {
         .unwrap();
     fs::write(dir.join("device.key"), "A".repeat(43)).unwrap();
 
-    let offline = Remote::new("http://127.0.0.1:9", None, store.clone(), &dir).unwrap();
+    let offline = Remote::new(Cloud::new("http://127.0.0.1:9", None, store.clone()).unwrap(), store.clone(), &dir);
     assert!(offline.check().await.is_err());
     assert!(store.link().await.unwrap().is_some());
 
-    let remote = Remote::new(&url, None, store.clone(), &dir).unwrap();
+    let remote = Remote::new(Cloud::new(&url, None, store.clone()).unwrap(), store.clone(), &dir);
     remote.check().await.unwrap();
     assert!(store.link().await.unwrap().is_some());
     innatical.0.lock().unwrap().2 = true;
@@ -3783,7 +3787,8 @@ async fn keeps_secrets_encrypted_per_person_and_for_the_server() {
         assert!(!text.contains("ghp_") && !text.contains("GitHub") && !text.contains("sk_live"));
     }
 
-    let again = innos::vault::Vaults::new(server.store.clone(), &server.dir, server.remote.clone());
+    let again = innos::vault::Vaults::new(server.store.clone(), &server.dir);
+    again.use_remote(server.remote.clone());
     again.start().await.unwrap();
     assert_eq!(
         again.server_secret("STRIPE_KEY").await.unwrap().as_deref(),
@@ -3876,7 +3881,8 @@ async fn demoting_an_admin_changes_the_server_vault_key() {
     assert_eq!(listed.as_array().unwrap().len(), 3);
     assert_eq!(listed[0]["attributes"]["application"], "chrome");
 
-    let again = innos::vault::Vaults::new(server.store.clone(), &server.dir, server.remote.clone());
+    let again = innos::vault::Vaults::new(server.store.clone(), &server.dir);
+    again.use_remote(server.remote.clone());
     again.start().await.unwrap();
     assert_eq!(
         again.server_secret("DB_PASSWORD").await.unwrap().as_deref(),
@@ -4160,4 +4166,119 @@ async fn only_the_sign_in_screen_makes_the_first_account_without_a_code() {
         .seat_call_with("POST", "/api/setup", Some(Seat::Greeter), body)
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn signs_a_person_in_to_innatical_once_they_approve_elsewhere() {
+    use axum::{extract::State, routing::post};
+    type Calls = Arc<std::sync::Mutex<Vec<String>>>;
+
+    async fn device(State(calls): State<Calls>, body: String) -> Json<Value> {
+        assert!(body.contains("client_id=innos-desktop"));
+        assert!(body.contains("device_name=innatical%20OS%20on%20"));
+        calls.lock().unwrap().push("device".into());
+        Json(json!({
+            "device_code": "secret-device-code", "user_code": "WXYZ-2345",
+            "verification_uri": "https://id.innatical.com/device",
+            "verification_uri_complete": "https://id.innatical.com/device?code=WXYZ-2345",
+            "expires_in": 600, "interval": 1,
+        }))
+    }
+    async fn token(State(calls): State<Calls>, body: String) -> (StatusCode, Json<Value>) {
+        if body.contains("grant_type=refresh_token") {
+            calls.lock().unwrap().push("refresh".into());
+            if !body.contains("refresh_token=refresh&") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_grant" })),
+                );
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({ "access_token": "renamed", "refresh_token": "refresh2", "token_type": "Bearer" })),
+            );
+        }
+        assert!(body.contains("device_code=secret-device-code"));
+        let mut calls = calls.lock().unwrap();
+        calls.push("token".into());
+        if calls.iter().filter(|c| *c == "token").count() < 2 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "authorization_pending" })),
+            );
+        }
+        (
+            StatusCode::OK,
+            Json(json!({ "access_token": "access", "refresh_token": "refresh", "token_type": "Bearer" })),
+        )
+    }
+    async fn userinfo(headers: axum::http::HeaderMap) -> Json<Value> {
+        let email = match headers["authorization"].to_str().unwrap() {
+            "Bearer access" => "ada@example.com",
+            "Bearer renamed" => "ada@lovelace.example",
+            other => panic!("unexpected {other}"),
+        };
+        Json(json!({ "sub": "u1", "name": email, "email": email }))
+    }
+    async fn revoke(State(calls): State<Calls>, body: String) -> StatusCode {
+        assert!(body.contains("token=refresh"));
+        calls.lock().unwrap().push("revoke".into());
+        StatusCode::OK
+    }
+
+    let calls = Calls::default();
+    let fake = Router::new()
+        .route("/oauth2/device_authorization", post(device))
+        .route("/oauth2/token", post(token))
+        .route("/oauth2/userinfo", get(userinfo))
+        .route("/oauth2/revoke", post(revoke))
+        .with_state(calls.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fake).await });
+
+    let server = harness_with(&url).await;
+    let token = server.set_up().await;
+    let (status, _) = server.call("POST", "/api/cloud/sign-in", "", json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, view) = server.call("POST", "/api/cloud/sign-in", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["account"], Value::Null);
+    assert_eq!(view["sign_in"]["user_code"], "WXYZ-2345");
+    assert_eq!(view["sign_in"]["status"], "pending");
+    assert!(!view.to_string().contains("secret-device-code"));
+
+    let signed_in = signed_in_to_innatical(&server, &token).await;
+    assert_eq!(signed_in["account"]["email"], "ada@example.com");
+    assert_eq!(signed_in["sign_in"], Value::Null);
+    assert!(!signed_in.to_string().contains("refresh"));
+
+    let (status, _) = server.call("DELETE", "/api/cloud/account", &token, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, view) = server.get("/api/cloud/account", &token).await;
+    assert_eq!(view["account"], Value::Null);
+    assert_eq!(calls.lock().unwrap().last().unwrap(), "revoke");
+
+    server.call("POST", "/api/cloud/sign-in", &token, json!({})).await;
+    signed_in_to_innatical(&server, &token).await;
+    let later = innos::now() as i64 + 1;
+    server.server.cloud.refresh_due(later).await.unwrap();
+    let (_, view) = server.get("/api/cloud/account", &token).await;
+    assert_eq!(view["account"]["email"], "ada@lovelace.example");
+
+    server.server.cloud.refresh_due(innos::now() as i64 + 1).await.unwrap();
+    let (_, view) = server.get("/api/cloud/account", &token).await;
+    assert_eq!(view["account"], Value::Null, "innatical ended the sign-in");
+}
+
+async fn signed_in_to_innatical(server: &Harness, token: &str) -> Value {
+    for _ in 0..40 {
+        let (_, view) = server.get("/api/cloud/account", token).await;
+        if view["account"] != Value::Null {
+            return view;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("never signed in");
 }

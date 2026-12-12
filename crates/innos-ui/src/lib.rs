@@ -26,6 +26,7 @@ mod measure;
 mod menu;
 mod motion;
 mod parts;
+mod place;
 pub mod picker;
 pub mod prefs;
 pub mod poll;

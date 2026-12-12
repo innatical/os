@@ -1,38 +1,40 @@
+use std::process::ExitCode;
+
+#[cfg(feature = "desktop")]
 use std::{
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
 
+use innos::{client, inn::Route};
+#[cfg(feature = "desktop")]
 use innos::{
     api::{self, Server},
-    apps::Apps,
     auth::{self, Auth},
-    client,
-    cluster::Cluster,
+    cloud::Cloud,
     config::Config,
     desktop::Desktop,
-    docker::Docker,
     files::Files,
     front::{self, Front},
-    gate::Gate,
-    inn::Route,
-    local::Local,
     native::Native,
     ratelimit::Limiter,
-    remote::Remote,
     store::{Mode, Store},
-    tls::Tls,
-    tunnel::Tunnel,
 };
+#[cfg(feature = "server")]
+use innos::{
+    apps::Apps, cluster::Cluster, docker::Docker, gate::Gate, local::Local, remote::Remote,
+    tls::Tls, tunnel::Tunnel,
+};
+#[cfg(feature = "desktop")]
 use tokio::{
     net::{TcpListener, UnixListener},
     signal::unix::{SignalKind, signal},
 };
+#[cfg(feature = "desktop")]
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = innos::inn::OS_HELP;
@@ -86,6 +88,7 @@ async fn main() -> ExitCode {
                 }
             };
         }
+        #[cfg(feature = "desktop")]
         Some("secret") => {
             return match innos::vault::cli::run(args).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -101,6 +104,17 @@ async fn main() -> ExitCode {
         }
         _ => {}
     }
+    daemon(all).await
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn daemon(_: Vec<String>) -> ExitCode {
+    eprint!("{USAGE}");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "desktop")]
+async fn daemon(all: Vec<String>) -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_env_filter(
@@ -116,6 +130,7 @@ async fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "desktop")]
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut config_path = PathBuf::from("/etc/innos/config.json");
     let mut command = None;
@@ -126,6 +141,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "setup-code" | "fingerprint" | "use-local" | "use-cloud" | "connect-info" => {
                 command = Some(arg)
             }
+            #[cfg(feature = "server")]
             "join" => {
                 let token = args.next().ok_or(USAGE)?;
                 let config = Config::load(&config_path)?;
@@ -142,6 +158,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     serve(config).await
 }
 
+#[cfg(feature = "desktop")]
 async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = config.data_dir.canonicalize()?;
     let store = Store::open(&data_dir.join("innos.db")).await?;
@@ -173,6 +190,7 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
                 );
             }
         }
+        #[cfg(feature = "server")]
         "use-cloud" => {
             if let Some(link) = store.link().await? {
                 store.set_mode(Mode::Cloud).await?;
@@ -199,6 +217,7 @@ async fn run_command(command: &str, config: &Config) -> Result<(), Box<dyn std::
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn join(config: &Config, token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = config.data_dir.canonicalize()?;
     let cluster = Cluster::new(
@@ -237,6 +256,7 @@ async fn join(config: &Config, token: &str) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+#[cfg(feature = "server")]
 fn nudge(data_dir: &Path) {
     let Some(pid) = fs::read_to_string(data_dir.join("innos.pid"))
         .ok()
@@ -251,6 +271,7 @@ fn nudge(data_dir: &Path) {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn dial(listen: SocketAddr) -> SocketAddr {
     let ip = match listen.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
@@ -260,6 +281,7 @@ fn dial(listen: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, listen.port())
 }
 
+#[cfg(feature = "desktop")]
 fn private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -268,60 +290,35 @@ fn private_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
-    private_dir(&config.data_dir)?;
-    let data_dir = config.data_dir.canonicalize()?;
-    innos::stats::start(&data_dir);
-    let store = Store::open(&data_dir.join("innos.db")).await?;
-    let auth = Auth::new(
-        store.clone(),
-        &data_dir,
-        innos::accounts::Accounts::system(),
-    )
-    .await?;
+#[cfg(feature = "server")]
+struct Hosting {
+    docker: Arc<Docker>,
+    remote: Arc<Remote>,
+    apps: Arc<Apps>,
+    cluster: Arc<Cluster>,
+    embeds: Arc<innos::embeds::Embeds>,
+    sync: Arc<innos::sync::Syncer>,
+}
+
+#[cfg(feature = "server")]
+async fn host(
+    config: &Config,
+    data_dir: &Path,
+    store: &Store,
+    cloud: &Arc<Cloud>,
+) -> Result<Hosting, Box<dyn std::error::Error>> {
     let docker = Arc::new(Docker {
-        socket: config.docker_socket,
+        socket: config.docker_socket.clone(),
     });
     if let Err(error) = docker.ping().await {
         tracing::warn!(%error, "apps won't work until docker is reachable");
     }
-    if auth.setup_required().await? {
-        tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
-    }
-
-    if config.desktop_user.is_some() && store.mode().await? == Mode::Setup {
-        store.set_mode(Mode::Local).await?;
-    }
-    let tunnel_store = store.clone();
-    let dev_ca = config.dev_ca.as_ref().map(fs::read).transpose()?;
-    let remote = Remote::new(&config.api_url, dev_ca.as_deref(), store.clone(), &data_dir)?;
+    let remote = Remote::new(cloud.clone(), store.clone(), data_dir);
     tokio::spawn(remote.clone().keep_checking());
-    let revocations = innos::revoke::Revocations::new(Some(&data_dir))?;
-    let desktop = Desktop::new(
-        &config.desktop_url,
-        config.desktop_dev.as_deref(),
-        dev_ca.as_deref(),
-        store.clone(),
-        &data_dir,
-        revocations.clone(),
-    )?;
-    if config.listen.is_some() {
-        tokio::spawn(desktop.clone().keep_fresh());
-    }
-    tokio::spawn(async move {
-        let mut hourly = tokio::time::interval(Duration::from_secs(3600));
-        loop {
-            hourly.tick().await;
-            if let Err(error) = store.prune_sessions().await {
-                tracing::warn!(%error, "pruning sessions");
-            }
-        }
-    });
-
     let apps = Arc::new(Apps::new(
         data_dir.join("apps"),
         docker.clone(),
-        tunnel_store.clone(),
+        store.clone(),
         "docker".into(),
     ));
     if let Err(error) = apps.recover().await {
@@ -330,17 +327,8 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     apps.clean_partial_backups().await;
     tokio::spawn(apps.clone().keep_reconciled());
     tokio::spawn(apps.clone().keep_backed_up());
-    let tls = Arc::new(Tls::new(&data_dir));
-    let native = Arc::new(Native::new(
-        data_dir.join("native"),
-        data_dir.join("native-data"),
-    )?);
-    native.load_all().await;
-    native.install_builtin().await;
-    let files = Files::new(config.files_root.clone(), data_dir.join("trash"))?;
-    tokio::spawn(files.clone().keep_trash_tidy());
     let cluster = Cluster::new(
-        &data_dir,
+        data_dir,
         config.cluster_listen,
         config.cluster_advertise.clone(),
     );
@@ -349,73 +337,56 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let embeds = Arc::new(innos::embeds::Embeds::new(
         apps.clone(),
         cluster.clone(),
-        tunnel_store.clone(),
-        front::local_tls(&data_dir)?,
+        store.clone(),
+        front::local_tls(data_dir)?,
         config
             .listen
             .unwrap_or_else(|| ([127, 0, 0, 1], 8090).into()),
     ));
-    cluster.replicate(&tunnel_store, Some(innos::accounts::Accounts::system()));
-    let nudged_store = tunnel_store.clone();
+    cluster.replicate(store, Some(innos::accounts::Accounts::system()));
     cluster.resume().await;
-    let syncer = Arc::new(innos::sync::Syncer::new(
-        &data_dir,
+    let sync = Arc::new(innos::sync::Syncer::new(
+        data_dir,
         &config.files_root,
         apps.clone(),
     )?);
     tokio::spawn(innos::sync::keep_folders(
         cluster.clone(),
-        syncer.clone(),
+        sync.clone(),
         config.files_root.clone(),
         innos::accounts::Accounts::system(),
     ));
-    let vaults = innos::vault::Vaults::new(tunnel_store.clone(), &data_dir, remote.clone());
-    vaults.use_cluster(cluster.clone());
-    if let Err(error) = vaults.start().await {
-        tracing::error!(%error, "secrets won't work until the vault key can be loaded");
-    }
-    let (seats, opened_seats) = innos::seats::Seats::new(&config.seat_dir);
-    let seats = Arc::new(seats);
-    let server = Arc::new(Server {
-        seats: seats.clone(),
-        vaults,
-        linux: Default::default(),
-        deployer: Default::default(),
-        sync: syncer,
-        cluster: cluster.clone(),
-        embeds,
-        auth,
-        native,
-        apps: apps.clone(),
+    Ok(Hosting {
         docker,
-        limiter: Limiter::default(),
-        remote: remote.clone(),
-        files,
-        updater: innos::update::Updater::new(&data_dir, revocations),
-        data_dir: data_dir.clone(),
-    });
-    if let Err(error) = innos::vault::socket::listen(server.clone(), &config.control_socket) {
-        tracing::warn!(%error, "the inn os secret command and desktop keyring won't work");
-    }
-    let app = api::router(server.clone());
-    cluster.serve_api(app.clone());
+        remote,
+        apps,
+        cluster,
+        embeds,
+        sync,
+    })
+}
+
+#[cfg(feature = "server")]
+fn serve_hosting(
+    config: &Config,
+    data_dir: &Path,
+    store: &Store,
+    server: &Arc<Server>,
+    app: &axum::Router,
+    desktop_dev: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    server.cluster.serve_api(app.clone());
     tokio::spawn(innos::copies::keep_copies(server.clone()));
     tokio::spawn(innos::deploy::run::keep_deployed(server.clone()));
     tokio::spawn(innos::mesh::keep_meshed(server.clone()));
     tokio::spawn(innos::entry::keep_entry(server.clone()));
-    let desktop_dev = desktop.dev().map(str::to_owned);
-    let front = Arc::new(Front {
-        store: tunnel_store.clone(),
-        setup: api::setup_router(server),
-        dashboard: app.clone(),
-        desktop,
-        tls: front::local_tls(&data_dir)?,
-    });
+    let remote = server.remote.clone();
+    let tls = Arc::new(Tls::new(data_dir));
     let gate = Arc::new(Gate {
-        store: tunnel_store,
+        store: store.clone(),
         remote: remote.clone(),
-        apps,
-        cluster: cluster.clone(),
+        apps: server.apps.clone(),
+        cluster: server.cluster.clone(),
         dashboard: app.clone(),
         desktop_dev,
         tickets: Default::default(),
@@ -435,12 +406,13 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         remote,
         tls,
         gate,
-        relay_ca: config.relay_ca.map(fs::read).transpose()?,
-        relay_connect: config.relay_connect,
-        allowed: cluster.tunnel_gate(),
+        relay_ca: config.relay_ca.as_ref().map(fs::read).transpose()?,
+        relay_connect: config.relay_connect.clone(),
+        allowed: server.cluster.tunnel_gate(),
     };
     tokio::spawn(tunnel.run());
-    let nudged = cluster.clone();
+    let nudged = server.cluster.clone();
+    let nudged_store = store.clone();
     tokio::spawn(async move {
         let Ok(mut nudges) = signal(SignalKind::user_defined1()) else {
             return;
@@ -449,6 +421,121 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             nudged.resume().await;
             nudged_store.touch_everything();
         }
+    });
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    private_dir(&config.data_dir)?;
+    let data_dir = config.data_dir.canonicalize()?;
+    innos::stats::start(&data_dir);
+    let store = Store::open(&data_dir.join("innos.db")).await?;
+    let auth = Auth::new(
+        store.clone(),
+        &data_dir,
+        innos::accounts::Accounts::system(),
+    )
+    .await?;
+    if auth.setup_required().await? {
+        tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
+    }
+    if config.desktop_user.is_some() && store.mode().await? == Mode::Setup {
+        store.set_mode(Mode::Local).await?;
+    }
+    let dev_ca = config.dev_ca.as_ref().map(fs::read).transpose()?;
+    let cloud = Cloud::new(&config.api_url, dev_ca.as_deref(), store.clone())?;
+    tokio::spawn(cloud.clone().keep_signed_in());
+    #[cfg(feature = "server")]
+    let hosting = host(&config, &data_dir, &store, &cloud).await?;
+    let revocations = innos::revoke::Revocations::new(Some(&data_dir))?;
+    let desktop = Desktop::new(
+        &config.desktop_url,
+        config.desktop_dev.as_deref(),
+        dev_ca.as_deref(),
+        store.clone(),
+        &data_dir,
+        revocations.clone(),
+    )?;
+    if config.listen.is_some() {
+        tokio::spawn(desktop.clone().keep_fresh());
+    }
+    let pruned = store.clone();
+    tokio::spawn(async move {
+        let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            hourly.tick().await;
+            if let Err(error) = pruned.prune_sessions().await {
+                tracing::warn!(%error, "pruning sessions");
+            }
+        }
+    });
+    let native = Arc::new(Native::new(
+        data_dir.join("native"),
+        data_dir.join("native-data"),
+    )?);
+    native.load_all().await;
+    native.install_builtin().await;
+    let files = Files::new(config.files_root.clone(), data_dir.join("trash"))?;
+    tokio::spawn(files.clone().keep_trash_tidy());
+    let vaults = innos::vault::Vaults::new(store.clone(), &data_dir);
+    #[cfg(feature = "server")]
+    {
+        vaults.use_remote(hosting.remote.clone());
+        vaults.use_cluster(hosting.cluster.clone());
+    }
+    #[cfg(not(feature = "server"))]
+    vaults.use_cloud(cloud.clone());
+    if let Err(error) = vaults.start().await {
+        tracing::error!(%error, "secrets won't work until the vault key can be loaded");
+    }
+    let (seats, opened_seats) = innos::seats::Seats::new(&config.seat_dir);
+    let seats = Arc::new(seats);
+    let server = Arc::new(Server {
+        seats: seats.clone(),
+        vaults,
+        linux: Default::default(),
+        #[cfg(feature = "server")]
+        deployer: Default::default(),
+        #[cfg(feature = "server")]
+        sync: hosting.sync,
+        #[cfg(feature = "server")]
+        cluster: hosting.cluster,
+        #[cfg(feature = "server")]
+        embeds: hosting.embeds,
+        auth,
+        native,
+        #[cfg(feature = "server")]
+        apps: hosting.apps,
+        #[cfg(feature = "server")]
+        docker: hosting.docker,
+        limiter: Limiter::default(),
+        cloud,
+        #[cfg(feature = "server")]
+        remote: hosting.remote,
+        files,
+        updater: innos::update::Updater::new(&data_dir, revocations),
+        data_dir: data_dir.clone(),
+    });
+    if let Err(error) = innos::vault::socket::listen(server.clone(), &config.control_socket) {
+        tracing::warn!(%error, "the inn os secret command and desktop keyring won't work");
+    }
+    let app = api::router(server.clone());
+    #[cfg(feature = "server")]
+    serve_hosting(
+        &config,
+        &data_dir,
+        &store,
+        &server,
+        &app,
+        desktop.dev().map(str::to_owned),
+    )?;
+    let front = Arc::new(Front {
+        store,
+        setup: api::setup_router(server),
+        dashboard: app,
+        desktop,
+        tls: front::local_tls(&data_dir)?,
     });
     fs::write(data_dir.join("innos.pid"), std::process::id().to_string())?;
     if config.desktop_user.is_some() {
@@ -485,6 +572,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 fn admin_listener(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -498,6 +586,7 @@ fn admin_listener(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+#[cfg(feature = "desktop")]
 async fn shutdown() {
     let mut term = signal(SignalKind::terminate()).expect("signal handler");
     tokio::select! {

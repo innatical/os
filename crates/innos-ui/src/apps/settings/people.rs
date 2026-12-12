@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::{
+    place::pick,
     data::{self, Query},
     dialog,
     errors::error_text,
@@ -16,14 +17,23 @@ use crate::{
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
 };
 
-const ROLES: [(&str, &str, &str); 2] = [
-    (
-        "standard",
-        "Standard",
-        "Their own desktop and files, and the apps you've installed.",
-    ),
-    ("admin", "Admin", "Full control of this server, like you."),
-];
+fn roles() -> [(&'static str, &'static str, &'static str); 2] {
+    [
+        (
+            "standard",
+            "Standard",
+            "Their own desktop and files, and the apps you've installed.",
+        ),
+        ("admin", "Admin", full_control()),
+    ]
+}
+
+fn full_control() -> &'static str {
+    pick(
+        "Full control of this server, like you.",
+        "Full control of this computer, like you.",
+    )
+}
 
 pub fn suggest_name(email: &str) -> String {
     let name: String = email
@@ -80,7 +90,10 @@ fn admin_warning(
         .on_click(move |_, window, cx| on_toggle(window, cx))
         .child(checkbox("sure", sure, theme.destructive, theme).mt(px(2.)))
         .child(div().min_w_0().child(
-            "I understand admins can do anything on this server, including deleting apps, files and other people, and running commands as root.",
+            pick(
+                "I understand admins can do anything on this server, including deleting apps, files and other people, and running commands as root.",
+                "I understand admins can do anything on this computer, including deleting apps, files and other people, and running commands as root.",
+            ),
         ))
         .into_any_element()
 }
@@ -92,7 +105,7 @@ fn role_picker(
 ) -> AnyElement {
     let on_pick = std::rc::Rc::new(on_pick);
     let mut list = div().flex().flex_col().gap_2();
-    for (role, name, note) in ROLES {
+    for (role, name, note) in roles() {
         let on_pick = on_pick.clone();
         list = list.child(
             div()
@@ -379,7 +392,10 @@ impl Render for AddPerson {
                 if self.cloud {
                     "We'll email them an invite. They sign in with innatical ID using this email, or make one with it."
                 } else {
-                    "They sign in with this username and password. Their account on the server gets the same ones."
+                    pick(
+                        "They sign in with this username and password. Their account on the server gets the same ones.",
+                        "They sign in to this computer with this username and password.",
+                    )
                 },
                 &theme,
             ))
@@ -417,7 +433,10 @@ impl Render for MakeAdmin {
         dialog::card(448., &theme)
             .child(dialog::header(
                 format!("Make {} an admin?", self.person.name),
-                "They get full control of this server, like you.",
+                pick(
+                    "They get full control of this server, like you.",
+                    "They get full control of this computer, like you.",
+                ),
                 &theme,
             ))
             .child(admin_warning(
@@ -486,7 +505,13 @@ impl Render for RemovePerson {
         dialog::card(384., &theme)
             .child(dialog::header(
                 format!("Remove {}?", self.person.name),
-                format!("{lead} Their account and files on the server are kept."),
+                format!(
+                    "{lead} {}",
+                    pick(
+                        "Their account and files on the server are kept.",
+                        "Their files on this computer are kept.",
+                    )
+                ),
                 &theme,
             ))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
@@ -646,7 +671,10 @@ impl Render for People {
                                 if cloud {
                                     "Everyone who can open this server through innatical Cloud."
                                 } else {
-                                    "Everyone who can sign in to this server."
+                                    pick(
+                                        "Everyone who can sign in to this server.",
+                                        "Everyone who can sign in to this computer.",
+                                    )
                                 },
                                 &theme,
                             )),
@@ -707,7 +735,7 @@ impl Render for People {
                     let id = person.id.clone();
                     let mut select = Select::new(
                         SharedString::from(format!("role-{}", person.id)),
-                        ROLES
+                        roles()
                             .iter()
                             .map(|(r, n, _)| (SharedString::from(*r), SharedString::from(*n)))
                             .collect(),

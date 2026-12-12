@@ -21,7 +21,7 @@ use tokio::time::{interval, timeout};
 
 use crate::{
     error::{AppError, Result},
-    remote::{Http, allowed_url, http_client},
+    cloud::{Http, allowed_url, http_client},
     revoke::Revocations,
     store::{Mode, Store},
     update::{self, Channel},

@@ -180,7 +180,13 @@ key!(
         }
     ))
 );
-key!(Status, api::Status, |api| api.status());
+key!(Status, api::Status, |api| async move {
+    let status = api.status().await;
+    if let Ok(status) = &status {
+        crate::place::remember(status);
+    }
+    status
+});
 key!(SecretsStatus, api::SecretsStatus, |api| api
     .secrets_status());
 key!(Store, api::Store, |api| api.store());

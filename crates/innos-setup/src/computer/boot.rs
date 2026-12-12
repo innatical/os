@@ -30,6 +30,7 @@ pub fn guid(text: &str) -> Result<[u8; 16]> {
     Ok(out)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn find(disk: &mut (impl Read + Seek), sector: u64, guid: [u8; 16]) -> Result<Slot> {
     let mut header = vec![0; sector as usize];
     disk.seek(SeekFrom::Start(sector))?;
@@ -82,6 +83,55 @@ pub fn is_ours(entry: &[u8]) -> bool {
     entry.get(6..).is_some_and(|rest| rest.starts_with(&name))
 }
 
+/// Writing an empty value deletes the variable.
+pub trait Firmware {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>>;
+    fn write(&self, name: &str, value: &[u8]) -> Result<()>;
+}
+
+fn variable(number: u16) -> String {
+    format!("Boot{number:04X}")
+}
+
+pub fn add(firmware: &impl Firmware, slot: &Slot, loader: &str) -> Result<u16> {
+    forget(firmware, None)?;
+    let mut number = 0;
+    while firmware.read(&variable(number))?.is_some() {
+        number = number.checked_add(1).filter(|n| *n < 0x1000).context("This computer has no room for another boot entry.")?;
+    }
+    firmware.write(&variable(number), &entry(slot, loader))?;
+    let mut order = order(&firmware.read("BootOrder")?.unwrap_or_default());
+    order.push(number);
+    firmware.write("BootOrder", &order_bytes(&order))?;
+    Ok(number)
+}
+
+pub fn forget(firmware: &impl Firmware, number: Option<u16>) -> Result<()> {
+    let order = order(&firmware.read("BootOrder")?.unwrap_or_default());
+    let mut gone = Vec::new();
+    for number in order.iter().copied().chain(number) {
+        if !gone.contains(&number) && firmware.read(&variable(number))?.is_some_and(|e| is_ours(&e)) {
+            gone.push(number);
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let left: Vec<u16> = order.into_iter().filter(|n| !gone.contains(n)).collect();
+    firmware.write("BootOrder", &order_bytes(&left))?;
+    if firmware.read("BootNext")?.is_some_and(|next| self::order(&next).first().is_some_and(|n| gone.contains(n))) {
+        firmware.write("BootNext", &[])?;
+    }
+    gone.into_iter().try_for_each(|number| firmware.write(&variable(number), &[]))
+}
+
+pub fn once(firmware: &impl Firmware, number: u16) -> Result<()> {
+    if !firmware.read(&variable(number))?.is_some_and(|e| is_ours(&e)) {
+        bail!("This computer forgot the setup's boot entry. Undo this and start again.");
+    }
+    firmware.write("BootNext", &number.to_le_bytes())
+}
+
 pub fn order(bytes: &[u8]) -> Vec<u16> {
     bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()
 }
@@ -121,6 +171,44 @@ mod tests {
             assert_eq!((slot.number, slot.first, slot.last), (3, 2048, 4095));
             assert!(find(&mut Cursor::new(&disk), sector, [9; 16]).is_err());
         }
+    }
+
+    #[derive(Default)]
+    struct Fake(std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>);
+
+    impl Firmware for Fake {
+        fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.borrow().get(name).cloned())
+        }
+
+        fn write(&self, name: &str, value: &[u8]) -> Result<()> {
+            let mut vars = self.0.borrow_mut();
+            if value.is_empty() {
+                vars.remove(name);
+            } else {
+                vars.insert(name.to_owned(), value.to_vec());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn adds_starts_once_and_forgets_its_entry() {
+        let firmware = Fake::default();
+        firmware.write("Boot0000", b"\x01\0\0\0\0\0W\0").unwrap();
+        firmware.write("BootOrder", &order_bytes(&[0])).unwrap();
+        let slot = Slot { number: 5, first: 2048, last: 4095, guid: guid(ID).unwrap() };
+        let number = add(&firmware, &slot, LOADER_PC).unwrap();
+        assert_eq!(number, 1);
+        assert_eq!(add(&firmware, &slot, LOADER_PC).unwrap(), 1);
+        assert_eq!(order(&firmware.read("BootOrder").unwrap().unwrap()), [0, 1]);
+        once(&firmware, number).unwrap();
+        assert_eq!(firmware.read("BootNext").unwrap(), Some(vec![1, 0]));
+        forget(&firmware, Some(number)).unwrap();
+        assert_eq!(order(&firmware.read("BootOrder").unwrap().unwrap()), [0]);
+        assert_eq!(firmware.read("BootNext").unwrap(), None);
+        assert_eq!(firmware.read("Boot0001").unwrap(), None);
+        assert!(once(&firmware, number).is_err());
     }
 
     #[test]

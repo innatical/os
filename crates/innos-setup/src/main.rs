@@ -1,7 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
-#[cfg_attr(not(windows), allow(dead_code))]
+mod chrome;
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod computer;
 mod drives;
 #[cfg(target_os = "linux")]
@@ -26,6 +27,11 @@ use ui::{
 };
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if computer::is_helper() {
+        computer::serve();
+        return;
+    }
     #[cfg(windows)]
     if !elevate::elevated() {
         elevate::relaunch();

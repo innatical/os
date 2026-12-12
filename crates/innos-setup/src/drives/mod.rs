@@ -6,11 +6,11 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{finish, list, open, settle};
+pub use linux::{finish, flush, list, open, settle};
 #[cfg(target_os = "macos")]
-pub use macos::{finish, list, open, settle};
+pub use macos::{finish, flush, list, open, settle};
 #[cfg(windows)]
-pub use windows::{finish, list, open, settle};
+pub use windows::{finish, flush, list, open, settle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drive {

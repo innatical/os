@@ -60,6 +60,16 @@ pub fn open(drive: &Drive) -> Result<File> {
     authopen(&drive.id.replacen("/dev/disk", "/dev/rdisk", 1))
 }
 
+/// Rust's sync_all uses F_FULLFSYNC, which raw disks reject.
+pub fn flush(device: &File) -> io::Result<()> {
+    const DKIOCSYNCHRONIZECACHE: libc::c_ulong = 0x2000_6416;
+    let fd = device.as_raw_fd();
+    if unsafe { libc::fsync(fd) } < 0 || unsafe { libc::ioctl(fd, DKIOCSYNCHRONIZECACHE) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn settle(_: &File) {}
 
 pub fn finish(drive: &Drive) {

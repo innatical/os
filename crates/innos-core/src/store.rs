@@ -120,7 +120,19 @@ pub enum Mode {
     Cloud,
 }
 
-pub use crate::cluster::rows::{Cell, Touched};
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct CloudAccount {
+    #[serde(skip)]
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub picture: Option<String>,
+    pub signed_in_at: i64,
+}
+
+pub mod rows;
+
+pub use rows::{Cell, Touched};
 
 #[derive(Clone)]
 pub struct Store(
@@ -162,7 +174,7 @@ impl Store {
     }
 
     pub fn touch_everything(&self) {
-        for (table, _) in crate::cluster::rows::TABLES {
+        for (table, _) in rows::TABLES {
             self.touched_all(table);
         }
     }
@@ -759,6 +771,97 @@ impl Store {
         .await?;
         self.touched("windows", "user_id", user);
         Ok(())
+    }
+
+    pub async fn cloud_account(&self, user: &str) -> Result<Option<CloudAccount>> {
+        Ok(sqlx::query_as(
+            "SELECT id, name, email, picture, signed_in_at FROM cloud_accounts WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub async fn save_cloud_account(
+        &self,
+        user: &str,
+        account: &CloudAccount,
+        refresh_token: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO cloud_accounts
+             (user_id, id, name, email, picture, refresh_token, signed_in_at, refreshed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+        )
+        .bind(user)
+        .bind(&account.id)
+        .bind(&account.name)
+        .bind(&account.email)
+        .bind(&account.picture)
+        .bind(refresh_token)
+        .bind(account.signed_in_at)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cloud_accounts_refreshed_before(&self, at: i64) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_id, refresh_token FROM cloud_accounts WHERE refreshed_at < $1",
+        )
+        .bind(at)
+        .fetch_all(&self.0)
+        .await?)
+    }
+
+    pub async fn cloud_refresh_token(&self, user: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT refresh_token FROM cloud_accounts WHERE user_id = $1")
+                .bind(user)
+                .fetch_optional(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn replace_cloud_token(&self, user: &str, old: &str, new: &str) -> Result<bool> {
+        let replaced = sqlx::query(
+            "UPDATE cloud_accounts SET refresh_token = $3, refreshed_at = unixepoch()
+             WHERE user_id = $1 AND refresh_token = $2",
+        )
+        .bind(user)
+        .bind(old)
+        .bind(new)
+        .execute(&self.0)
+        .await?;
+        Ok(replaced.rows_affected() == 1)
+    }
+
+    pub async fn update_cloud_profile(&self, user: &str, name: &str, email: &str) -> Result<()> {
+        sqlx::query("UPDATE cloud_accounts SET name = $2, email = $3 WHERE user_id = $1")
+            .bind(user)
+            .bind(name)
+            .bind(email)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn forget_cloud_token(&self, user: &str, token: &str) -> Result<()> {
+        sqlx::query("DELETE FROM cloud_accounts WHERE user_id = $1 AND refresh_token = $2")
+            .bind(user)
+            .bind(token)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_cloud_account(&self, user: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "DELETE FROM cloud_accounts WHERE user_id = $1 RETURNING refresh_token",
+        )
+        .bind(user)
+        .fetch_optional(&self.0)
+        .await?)
     }
 
     pub async fn dev_tokens(&self) -> Result<Vec<DevToken>> {

@@ -63,6 +63,10 @@ pub fn open(drive: &Drive) -> Result<File> {
         .context("Windows didn't open the drive.")
 }
 
+pub fn flush(device: &File) -> std::io::Result<()> {
+    device.sync_all()
+}
+
 pub fn settle(_: &File) {}
 
 pub fn finish(_: &Drive) {}

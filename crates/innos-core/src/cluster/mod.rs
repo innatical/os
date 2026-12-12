@@ -12,7 +12,7 @@ pub use deploy::{
 };
 pub use reach::Elsewhere;
 pub use traffic::{Certificate, EntryRole, TrafficChange, TrafficState, Tunnel};
-pub mod rows;
+pub use crate::store::rows;
 mod storage;
 mod traffic;
 
@@ -236,9 +236,7 @@ impl Shared {
     }
 }
 
-pub fn now() -> u64 {
-    unix_now()
-}
+pub use crate::now;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -1193,7 +1191,7 @@ impl Cluster {
         let address = setup_address(address)
             .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_address"))?;
         let token = self.ticket().await?;
-        let http = crate::remote::http_client(None).map_err(AppError::internal)?;
+        let http = crate::cloud::http_client(None).map_err(AppError::internal)?;
         let request = hyper::Request::post(format!("http://{address}/api/setup/cluster/join"))
             .header(
                 hyper::header::AUTHORIZATION,

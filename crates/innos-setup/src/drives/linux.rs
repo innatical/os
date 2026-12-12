@@ -103,6 +103,10 @@ pub fn open(drive: &Drive) -> Result<File> {
     Ok(File::from(std::os::fd::OwnedFd::from(fd)))
 }
 
+pub fn flush(device: &File) -> std::io::Result<()> {
+    device.sync_all()
+}
+
 /// Drops what the kernel cached while writing, so checking reads back what's really on the drive.
 pub fn settle(device: &File) {
     unsafe { libc::posix_fadvise(device.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };

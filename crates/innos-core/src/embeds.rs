@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header, uri::Authority},
+    http::{Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
@@ -72,10 +72,7 @@ pub struct Embeds {
     visits: Passes,
 }
 
-pub fn host_name(authority: &str) -> Option<String> {
-    let authority: Authority = authority.parse().ok()?;
-    Some(authority.host().to_owned())
-}
+pub use crate::front::host_name;
 
 impl Embeds {
     pub fn new(

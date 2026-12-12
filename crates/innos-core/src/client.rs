@@ -21,8 +21,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    front,
     release::{self, Version},
+    sdk::http::fingerprint,
     revoke::Revocations,
 };
 
@@ -674,7 +674,7 @@ impl ServerCertVerifier for Pinned {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if front::fingerprint(end_entity) == self.fingerprint {
+        if fingerprint(end_entity) == self.fingerprint {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(

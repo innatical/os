@@ -19,6 +19,12 @@ pub struct Status {
     pub user: Option<User>,
     #[serde(default)]
     pub media_key: Option<String>,
+    #[serde(default = "yes")]
+    pub server: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default)]
@@ -259,6 +265,33 @@ pub struct Pairing {
     pub status: String,
     #[serde(default)]
     pub account: Option<PairingAccount>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct InnaticalAccount {
+    pub name: String,
+    pub email: String,
+    #[serde(default)]
+    pub picture: Option<String>,
+    pub signed_in_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct CloudSignIn {
+    pub user_code: String,
+    pub verification_uri: String,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    pub expires_at: i64,
+    pub status: String,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CloudAccount {
+    #[serde(default)]
+    pub account: Option<InnaticalAccount>,
+    #[serde(default)]
+    pub sign_in: Option<CloudSignIn>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]

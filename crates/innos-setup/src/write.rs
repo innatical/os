@@ -71,7 +71,7 @@ pub fn write(image: &Path, drive: &Drive, expect: Option<&str>, job: &Job) -> Re
     }
     device.seek(SeekFrom::Start(0)).map_err(lost)?;
     device.write_all(&first).map_err(lost)?;
-    device.sync_all().map_err(lost)?;
+    drives::flush(&device).map_err(lost)?;
     let written = format!("{:x}", hasher.finalize());
     if expect.is_some_and(|e| e != written) {
         crate::image::forget(image);

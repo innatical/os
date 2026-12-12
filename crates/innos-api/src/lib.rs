@@ -368,6 +368,22 @@ impl Api {
         self.post("/remote/cancel", serde_json::json!({})).await
     }
 
+    pub async fn cloud_account(&self) -> Result<CloudAccount> {
+        self.get("/cloud/account").await
+    }
+
+    pub async fn cloud_sign_in(&self) -> Result<CloudAccount> {
+        self.post("/cloud/sign-in", serde_json::json!({})).await
+    }
+
+    pub async fn cancel_cloud_sign_in(&self) -> Result<()> {
+        self.delete::<serde_json::Value>("/cloud/sign-in").await.map(drop)
+    }
+
+    pub async fn cloud_sign_out(&self) -> Result<()> {
+        self.delete::<serde_json::Value>("/cloud/account").await.map(drop)
+    }
+
     pub async fn desktop_people(&self) -> Result<Vec<DesktopPerson>> {
         self.get("/desktop/people").await
     }

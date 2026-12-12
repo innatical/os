@@ -98,7 +98,7 @@ impl Front {
             Issuing {
                 state,
                 error,
-                at: crate::cluster::now(),
+                at: crate::now(),
             },
         );
     }
@@ -657,7 +657,7 @@ fn directory() -> String {
 
 async fn certify(server: &Server, front: &Front, domains: &[String]) {
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
-    let now = crate::cluster::now();
+    let now = crate::now();
     for domain in domains {
         let fresh = traffic
             .certificates
@@ -810,12 +810,12 @@ async fn issue(server: &Server, domain: &str) -> Result<Certificate> {
         .next()
         .and_then(|first| first.ok())
         .and_then(|der| not_after(&der))
-        .unwrap_or(crate::cluster::now() + 45 * 24 * 60 * 60);
+        .unwrap_or(crate::now() + 45 * 24 * 60 * 60);
     Ok(Certificate {
         chain,
         key,
         expires_at,
-        issued_at: crate::cluster::now(),
+        issued_at: crate::now(),
     })
 }
 

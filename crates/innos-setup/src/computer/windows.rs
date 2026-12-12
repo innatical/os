@@ -23,6 +23,10 @@ use crate::image::Arch;
 
 pub const SUPPORTED: bool = true;
 
+pub fn name() -> &'static str {
+    "Windows"
+}
+
 const LABEL: &str = "INNOS_SETUP";
 const NO_WINDOW: u32 = 0x0800_0000;
 const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
@@ -102,16 +106,18 @@ ConvertTo-Json -Compress -Depth 3 @{
         uefi,
         secure_boot,
         gpt: found.style == "GPT",
-        basic: !found.dynamic && found.bus != "Spaces",
+        unsupported: (found.dynamic || found.bus == "Spaces")
+            .then(|| "Windows is on a storage pool or a dynamic disk, which can't be set up from here. Use a USB stick instead.".into()),
+        can_shrink: true,
         memory: found.memory,
         on_battery: found.battery,
         bitlocker: found.bitlocker,
-        disk: found.disk,
+        disk: found.disk.to_string(),
         disk_name: found.name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "this disk".into()),
         disk_size: found.size,
         sector: found.sector,
-        windows: found.windows,
-        windows_min: found.min,
+        system: found.windows,
+        system_min: found.min,
         parts: found.parts,
     })
 }
@@ -132,7 +138,7 @@ pub fn exists(partition: &str) -> Result<bool> {
     Ok(shell(&format!("[bool]@(Get-Partition | Where-Object Guid -eq '{}')", id(partition)?))? == "True")
 }
 
-pub fn installed(disk: u32, setup: Part) -> Result<bool> {
+pub fn installed(disk: &str, setup: Part) -> Result<bool> {
     let script = format!(
         "[bool]@(Get-Partition -DiskNumber {disk} | Where-Object {{ $_.GptType -eq '{{ca7d7ccb-63ed-4c53-861c-1742536059cc}}' -and [Math]::Abs([int64]($_.Offset + $_.Size) - {}) -le 2MB }})",
         setup.offset
@@ -154,7 +160,7 @@ if ($to -gt $now) {{ Resize-Partition -DriveLetter $c -Size $to }}"
     .map(drop)
 }
 
-pub fn create(disk: u32, part: Part) -> Result<(String, PathBuf)> {
+pub fn create(disk: &str, part: Part) -> Result<(String, PathBuf)> {
     let mount = folder()?.join("files");
     let _ = fs::remove_dir(&mount);
     fs::create_dir_all(&mount)?;
@@ -184,7 +190,7 @@ pub fn close(partition: &str, mount: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn remove(disk: u32, partition: Option<&str>, part: Part) -> Result<()> {
+pub fn remove(disk: &str, partition: Option<&str>, part: Part) -> Result<()> {
     let pick = match partition {
         Some(partition) => format!("$_.Guid -eq '{}'", id(partition)?),
         None => format!("$_.DiskNumber -eq {disk} -and $_.Offset -eq {} -and $_.Size -eq {}", part.offset, part.size),
@@ -210,53 +216,34 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
-pub fn add_entry(disk: u32, sector: u64, partition: &str, loader: &str) -> Result<u16> {
+pub fn add_entry(disk: &str, sector: u64, partition: &str, loader: &str) -> Result<u16> {
     let mut raw = OpenOptions::new()
         .read(true)
         .share_mode(SHARE_READ_WRITE)
         .open(format!(r"\\.\PhysicalDrive{disk}"))
         .context("Couldn't read the disk's partition table.")?;
     let slot = boot::find(&mut raw, sector, boot::guid(partition)?)?;
-    forget_entry(None)?;
-    let mut number = 0;
-    while read(&variable(number))?.is_some() {
-        number = number.checked_add(1).filter(|n| *n < 0x1000).context("This PC has no room for another boot entry.")?;
-    }
-    write(&variable(number), &boot::entry(&slot, loader))?;
-    let mut order = boot::order(&read("BootOrder")?.unwrap_or_default());
-    order.push(number);
-    write("BootOrder", &boot::order_bytes(&order))?;
-    Ok(number)
+    boot::add(&Vars, &slot, loader)
 }
 
 pub fn forget_entry(number: Option<u16>) -> Result<()> {
-    let order = boot::order(&read("BootOrder")?.unwrap_or_default());
-    let mut gone = Vec::new();
-    for number in order.iter().copied().chain(number) {
-        if !gone.contains(&number) && read(&variable(number))?.is_some_and(|e| boot::is_ours(&e)) {
-            gone.push(number);
-        }
-    }
-    if gone.is_empty() {
-        return Ok(());
-    }
-    let left: Vec<u16> = order.into_iter().filter(|n| !gone.contains(n)).collect();
-    write("BootOrder", &boot::order_bytes(&left))?;
-    if read("BootNext")?.is_some_and(|next| boot::order(&next).first().is_some_and(|n| gone.contains(n))) {
-        write("BootNext", &[])?;
-    }
-    gone.into_iter().try_for_each(|number| write(&variable(number), &[]))
+    boot::forget(&Vars, number)
 }
 
 pub fn boot_once(number: u16) -> Result<()> {
-    if !read(&variable(number))?.is_some_and(|e| boot::is_ours(&e)) {
-        bail!("This PC forgot the setup's boot entry. Undo this and start again.");
-    }
-    write("BootNext", &number.to_le_bytes())
+    boot::once(&Vars, number)
 }
 
-fn variable(number: u16) -> String {
-    format!("Boot{number:04X}")
+struct Vars;
+
+impl boot::Firmware for Vars {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        read(name)
+    }
+
+    fn write(&self, name: &str, value: &[u8]) -> Result<()> {
+        write(name, value)
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {

@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use aws_lc_rs::digest;
 use axum::{
     Router,
     body::Body,
@@ -35,7 +34,6 @@ use crate::{
     error::{AppError, Result},
     seats::{self, Opened, Seat},
     store::{Mode, Store},
-    tls::write_private,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -98,8 +96,8 @@ pub fn local_certificate(data_dir: &Path) -> Result<(Vec<u8>, String)> {
             params.distinguished_name = DistinguishedName::new();
             let cert = params.self_signed(&key).map_err(AppError::internal)?;
             fs::create_dir_all(&dir)?;
-            write_private(&key_path, &key.serialize_pem())?;
-            write_private(&cert_path, &cert.pem())?;
+            crate::write_private(&key_path, &key.serialize_pem())?;
+            crate::write_private(&cert_path, &cert.pem())?;
             (cert.pem(), key.serialize_pem())
         }
         Err(e) => return Err(e.into()),
@@ -108,10 +106,11 @@ pub fn local_certificate(data_dir: &Path) -> Result<(Vec<u8>, String)> {
     Ok((der.to_vec(), key))
 }
 
-pub fn fingerprint(cert: &[u8]) -> String {
-    let hash = digest::digest(&digest::SHA256, cert);
-    let bytes: Vec<_> = hash.as_ref().iter().map(|b| format!("{b:02X}")).collect();
-    bytes.join(":")
+pub use crate::sdk::http::fingerprint;
+
+pub fn host_name(authority: &str) -> Option<String> {
+    let authority: axum::http::uri::Authority = authority.parse().ok()?;
+    Some(authority.host().to_owned())
 }
 
 pub fn local_tls(data_dir: &Path) -> Result<Arc<ServerConfig>> {
@@ -223,7 +222,7 @@ impl Front {
                     .headers()
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(crate::embeds::host_name);
+                    .and_then(host_name);
                 if let Some(response) = self.desktop(get, &path, host.as_deref()).await {
                     return response;
                 }

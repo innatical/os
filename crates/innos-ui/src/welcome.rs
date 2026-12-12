@@ -1,18 +1,18 @@
 use std::{rc::Rc, time::Duration};
 
-use api::{Machine, MachineChange, Pairing};
+use api::{CloudSignIn, Machine, MachineChange};
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    AnyElement, App, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, canvas, div, fill, point, prelude::FluentBuilder, px, size,
+    Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
-    DISPLAY, MONO,
+    DISPLAY,
     backdrop::{backdrop, wordmark},
     color::Color,
     errors::error_text,
-    parts::problem,
+    parts::{problem, qr},
     apps::settings::appearance::ACCENTS,
     select::Select,
     session::Session,
@@ -21,7 +21,7 @@ use crate::{
     zonemap::{self, MapView, ZoneMap},
 };
 
-const STEPS: [&str; 5] = ["Terms", "Account", "Region", "Appearance", "innatical Cloud"];
+const STEPS: [&str; 5] = ["Terms", "Account", "Region", "Appearance", "innatical account"];
 const TERMS: &str = include_str!("terms.md");
 const TERMS_VERSION: &str = "2026-12-06";
 pub(crate) const KEYBOARDS: [(&str, &str); 24] = [
@@ -68,7 +68,7 @@ enum Step {
     Region,
     Appearance,
     Cloud,
-    Pairing,
+    SigningIn,
 }
 
 type Done = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -93,8 +93,7 @@ pub struct Welcome {
     accent: &'static str,
     pending: bool,
     problem: Option<SharedString>,
-    pairing: Option<Pairing>,
-    fingerprint: Option<String>,
+    sign_in: Option<CloudSignIn>,
     on_account: Account,
     on_done: Done,
     focused: bool,
@@ -151,8 +150,7 @@ impl Welcome {
             accent: "inndigo",
             pending: false,
             problem: None,
-            pairing: None,
-            fingerprint: None,
+            sign_in: None,
             on_account: Rc::new(on_account),
             on_done: Rc::new(on_done),
             focused: false,
@@ -166,10 +164,9 @@ impl Welcome {
         self.pending = false;
         self.focused = false;
         self._work = None;
-        if step == Step::Pairing {
-            self.pairing = None;
-            self.fingerprint = None;
-            self.pair(cx);
+        if step == Step::SigningIn {
+            self.sign_in = None;
+            self.sign_in(cx);
         }
         if step == Step::Region && self.machine.is_none() {
             self.load_machine(cx);
@@ -284,75 +281,45 @@ impl Welcome {
         }));
     }
 
-    fn pair(&mut self, cx: &mut Context<Self>) {
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
         let api = cx.global::<Session>().api.clone();
         self._work = Some(cx.spawn(async move |this, cx| {
-            match api.pair().await {
-                Ok(view) => {
-                    let pending = view.pairing.as_ref().is_some_and(|p| p.status == "pending");
-                    let _ = this.update(cx, |this, cx| {
-                        this.pairing = view.pairing;
-                        this.fingerprint = view.fingerprint;
-                        cx.notify();
-                    });
-                    if !pending {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.problem = Some(error_text(&error).into());
-                        cx.notify();
-                    });
-                    return;
-                }
+            if let Err(error) = api.cloud_sign_in().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(error_text(&error).into());
+                    cx.notify();
+                });
+                return;
             }
             loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                let Ok(view) = api.remote().await else { continue };
+                let Ok(view) = api.cloud_account().await else {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    continue;
+                };
                 let keep = this.update_in(cx, |this, window, cx| {
-                    if view.link.is_some() {
+                    if view.account.is_some() {
                         (this.on_done.clone())(window, cx);
                         return false;
                     }
-                    if let Some(pairing) = view.pairing {
-                        this.pairing = Some(pairing);
-                        cx.notify();
-                    }
-                    this.pairing.as_ref().is_some_and(|p| p.status == "pending")
+                    this.sign_in = view.sign_in;
+                    cx.notify();
+                    this.sign_in.as_ref().is_some_and(|s| s.status == "pending")
                 });
                 if !matches!(keep, Ok(true)) {
                     break;
                 }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
             }
         }));
     }
 
-    fn back_from_pairing(&mut self, cx: &mut Context<Self>) {
+    fn back_from_sign_in(&mut self, cx: &mut Context<Self>) {
         let api = cx.global::<Session>().api.clone();
         cx.background_spawn(async move {
-            let _ = api.cancel_pairing().await;
+            let _ = api.cancel_cloud_sign_in().await;
         })
         .detach();
         self.go(Step::Cloud, cx);
-    }
-
-    fn confirm(&mut self, account: String, window: &mut Window, cx: &mut Context<Self>) {
-        let api = cx.global::<Session>().api.clone();
-        self.pending = true;
-        self.problem = None;
-        cx.notify();
-        self._work = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = api.confirm_pairing(&account).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.pending = false;
-                match result {
-                    Ok(_) => (this.on_done.clone())(window, cx),
-                    Err(error) => this.problem = Some(error_text(&error).into()),
-                }
-                cx.notify();
-            });
-        }));
     }
 
     fn done(&self, window: &mut Window, cx: &mut App) {
@@ -663,67 +630,43 @@ impl Welcome {
             .into_any_element()
     }
 
-    fn pairing_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn sign_in_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let top = || vec![steps(&STEPS, 4, theme)];
-        let back = text_button("pairing-back", "Back", theme).on_click(cx.listener(|this, _, _, cx| this.back_from_pairing(cx)));
-        if let Some(account) = self.pairing.as_ref().filter(|p| p.status == "approved").and_then(|p| p.account.clone()) {
-            let id = account.id.clone();
-            let body = div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .text_color(theme.mist)
-                        .child("It'll be linked to ")
-                        .child(div().text_color(theme.foreground).font_weight(FontWeight::BOLD).child(account.email.clone())),
-                )
-                .children(self.problem.clone().map(|p| problem(p, theme)))
-                .child(
-                    button("pairing-link", "Link", Variant::Primary, Size::Large, theme)
-                        .w_full()
-                        .when(self.pending, |el| el.opacity(0.5).cursor_default())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if !this.pending {
-                                this.confirm(id.clone(), window, cx);
-                            }
-                        })),
-                )
-                .child(text_button("pairing-cancel", "Cancel", theme).on_click(cx.listener(|this, _, _, cx| this.back_from_pairing(cx))));
-            return card("Link this computer?", None, top(), body.into_any_element(), theme);
-        }
-        let ended = self.pairing.as_ref().is_some_and(|p| p.status != "pending");
-        let intro = self.pairing.as_ref().map(|_| "Scan the code, or open the address on your phone or computer, then approve this code.");
-        let body: AnyElement = if self.problem.is_some() || ended {
+        let back = text_button("sign-in-back", "Back", theme).on_click(cx.listener(|this, _, _, cx| this.back_from_sign_in(cx)));
+        let ended = self.sign_in.as_ref().filter(|s| s.status != "pending").map(|s| match s.status.as_str() {
+            "denied" => "The sign-in was declined. Go back to try again.",
+            "expired" => "That code expired. Go back to get a new one.",
+            _ => "Signing in didn't work. Go back to try again.",
+        });
+        let intro = self.sign_in.as_ref().map(|_| "Scan the code, or open the address on your phone or computer, then approve this code.");
+        let body: AnyElement = if self.problem.is_some() || ended.is_some() {
             div()
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(problem(self.problem.clone().unwrap_or_else(|| "That request ended. Go back and try again.".into()), theme))
-                .child(text_button("pairing-skip", "Skip for now", theme).on_click(cx.listener(|this, _, window, cx| this.done(window, cx))))
+                .child(problem(self.problem.clone().unwrap_or_else(|| ended.unwrap_or_default().into()), theme))
+                .child(text_button("sign-in-skip", "Skip for now", theme).on_click(cx.listener(|this, _, window, cx| this.done(window, cx))))
                 .into_any_element()
-        } else if let Some(pairing) = &self.pairing {
+        } else if let Some(sign_in) = &self.sign_in {
+            let url = sign_in.verification_uri_complete.as_deref().unwrap_or(&sign_in.verification_uri);
             let label = |text: &'static str| div().text_size(px(14.)).text_color(theme.mist).child(text);
             div()
                 .flex()
                 .items_center()
                 .gap_5()
-                .child(qr(&pairing.url, 144., theme))
+                .child(qr(url, 144., theme))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_3()
                         .min_w_0()
-                        .child(div().child(label("Code")).child(div().font_family(DISPLAY).text_size(px(30.)).child(pairing.code.clone())))
-                        .children(self.fingerprint.clone().map(|f| {
-                            div().child(label("Fingerprint")).child(div().font_family(MONO).text_size(px(14.)).child(f))
-                        }))
-                        .child(div().text_size(px(14.)).text_color(theme.mist).child(pairing.url.clone())),
+                        .child(div().child(label("Code")).child(div().font_family(DISPLAY).text_size(px(30.)).child(sign_in.user_code.clone())))
+                        .child(div().text_size(px(14.)).text_color(theme.mist).child(sign_in.verification_uri.clone())),
                 )
                 .into_any_element()
         } else {
-            div().text_color(theme.mist).child("Asking innatical Cloud for a code…").into_any_element()
+            div().text_color(theme.mist).child("Asking innatical for a code…").into_any_element()
         };
         card(
             "Approve on another device",
@@ -747,46 +690,6 @@ pub(crate) fn field(label: &'static str, input: Entity<TextInput>, note: Option<
 
 pub fn text_button(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     button(id, label, Variant::Ghost, Size::Default, theme).text_color(theme.mist).self_center()
-}
-
-pub(crate) fn qr(text: &str, side: f32, theme: &Theme) -> AnyElement {
-    let frame = div().flex_none().size(px(side)).rounded(px(16.)).overflow_hidden().bg(theme.raised);
-    let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M) else {
-        return frame.into_any_element();
-    };
-    let width = code.width();
-    let colors = code.to_colors();
-    let border = 3;
-    let modules = (width + border * 2) as f32;
-    let (ink, ground) = (theme.foreground, theme.raised);
-    let in_eye = move |x: usize, y: usize| (x < 7 || x >= width - 7) && y < 7 || x < 7 && y >= width - 7;
-    frame
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let cell = bounds.size.width / modules;
-                    let at = |x: f32, y: f32| point(bounds.origin.x + cell * x, bounds.origin.y + cell * y);
-                    let square = |x: f32, y: f32, side: f32| Bounds::new(at(x, y), size(cell * side, cell * side));
-                    for (index, color) in colors.iter().enumerate() {
-                        let (x, y) = (index % width, index / width);
-                        if *color != qrcode::Color::Dark || in_eye(x, y) {
-                            continue;
-                        }
-                        let (x, y) = ((x + border) as f32 + 0.08, (y + border) as f32 + 0.08);
-                        window.paint_quad(fill(square(x, y, 0.84), ink).corner_radii(cell * 0.42));
-                    }
-                    for (x, y) in [(0, 0), (width - 7, 0), (0, width - 7)] {
-                        let (x, y) = ((x + border) as f32, (y + border) as f32);
-                        window.paint_quad(fill(square(x, y, 7.), ink).corner_radii(cell * 2.2));
-                        window.paint_quad(fill(square(x + 1., y + 1., 5.), ground).corner_radii(cell * 1.4));
-                        window.paint_quad(fill(square(x + 2., y + 2., 3.), ink).corner_radii(cell * 1.));
-                    }
-                },
-            )
-            .size_full(),
-        )
-        .into_any_element()
 }
 
 pub fn steps(names: &[&'static str], current: usize, theme: &Theme) -> AnyElement {
@@ -954,23 +857,23 @@ impl Render for Welcome {
                 &theme,
             ),
             Step::Cloud => card(
-                "Link innatical Cloud?",
-                Some("Reach this computer from anywhere, and sign in with your innatical ID. You can skip this.".into()),
+                "Sign in to innatical?",
+                Some("Connect this computer to your innatical account. You can skip this.".into()),
                 vec![steps(&STEPS, 4, &theme)],
                 div()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .child(
-                        button("cloud-link", "Link innatical Cloud", Variant::Primary, Size::Large, &theme)
+                        button("cloud-sign-in", "Sign in", Variant::Primary, Size::Large, &theme)
                             .w_full()
-                            .on_click(cx.listener(|this, _, _, cx| this.go(Step::Pairing, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Step::SigningIn, cx))),
                     )
                     .child(text_button("cloud-skip", "Not now", &theme).on_click(cx.listener(|this, _, window, cx| this.done(window, cx))))
                     .into_any_element(),
                 &theme,
             ),
-            Step::Pairing => self.pairing_card(&theme, cx),
+            Step::SigningIn => self.sign_in_card(&theme, cx),
         };
         let story = (self.step == Step::Start).then_some((
             "Hello, new computer.",

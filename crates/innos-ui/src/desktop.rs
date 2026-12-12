@@ -118,6 +118,9 @@ impl Desktop {
                 save(Some(token));
             }
             let status = api.status().await.ok();
+            if let Some(status) = &status {
+                crate::place::remember(status);
+            }
             let signed_in = status.as_ref().is_some_and(|s| s.cloud || s.user.is_some());
             let setup = status.as_ref().is_some_and(|s| s.setup_required);
             let welcome = (system.welcome || system.setup_code.is_some())

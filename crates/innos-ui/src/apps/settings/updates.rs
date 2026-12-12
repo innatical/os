@@ -238,15 +238,22 @@ impl Updates {
         });
         if let Some(target) = updating {
             return format!(
-                "Updating to {target}. The server restarts, so it's away for a minute."
+                "Updating to {target}. {}",
+                crate::place::pick(
+                    "The server restarts, so it's away for a minute.",
+                    "This takes about a minute.",
+                )
             );
         }
         if let Some(done) = &self.done {
             return format!("Updated to {done}.");
         }
         if !data.supported {
-            return "This server can't update itself. Run the installer on it again to update it."
-                .into();
+            return crate::place::pick(
+                "This server can't update itself. Run the installer on it again to update it.",
+                "This computer can't update itself.",
+            )
+            .into();
         }
         if data.revoked {
             return match &data.available {
@@ -267,7 +274,7 @@ impl Updates {
     }
 
     fn editions(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(current) = self.edition.clone() else {
+        let Some(current) = self.edition.clone().filter(|_| !crate::place::desktop()) else {
             return div().into_any_element();
         };
         let mut grid = div().grid().grid_cols(3).gap_3();

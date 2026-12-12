@@ -14,10 +14,9 @@ checksum() {
 
 target=${1:-}
 if [ -z "$target" ] && [ "$(uname -s)" = Darwin ]; then
-    [ -f web/dist/index.html ] || { echo "build the UI into web/dist first" >&2; exit 1; }
     mkdir -p "$out"
     for arch in aarch64 x86_64; do
-        cargo build --release --locked -p innos-core --target "$arch-apple-darwin"
+        cargo build --release --locked -p innos-core --no-default-features --target "$arch-apple-darwin"
         tmp=$(mktemp -d)
         cp "target/$arch-apple-darwin/release/innos" LICENSE "$tmp/"
         archive=innos-macos-$arch.tar.gz
@@ -31,9 +30,13 @@ fi
 case "${target:-linux-$(uname -m)}" in
     linux-x86_64 | linux-amd64) platform=linux/amd64 arch=x86_64 ;;
     linux-aarch64 | linux-arm64) platform=linux/arm64 arch=aarch64 ;;
-    *) echo "usage: release.sh [linux-x86_64 | linux-aarch64]" >&2; exit 1 ;;
+    *) echo "usage: [INNOS_FLAVOR=desktop] release.sh [linux-x86_64 | linux-aarch64]" >&2; exit 1 ;;
 esac
-archive=innos-linux-$arch.tar.gz
+case "${INNOS_FLAVOR:-server}" in
+    server) archive=innos-linux-$arch.tar.gz flags= ;;
+    desktop) archive=innos-desktop-linux-$arch.tar.gz flags="--no-default-features --features desktop" ;;
+    *) echo "INNOS_FLAVOR is server or desktop" >&2; exit 1 ;;
+esac
 image=innos-release-build
 container=
 tmp=$(mktemp -d)
@@ -41,11 +44,11 @@ trap 'rm -rf "$tmp"; [ -z "$container" ] || docker rm "$container" >/dev/null' E
 
 if [ "$(docker info --format '{{.Architecture}}')" = "$arch" ]; then
     docker build --platform "$platform" --target build --file docker/Dockerfile \
-        --build-arg INNOS_VERSION="${INNOS_VERSION:-}" --tag "$image" .
+        --build-arg INNOS_VERSION="${INNOS_VERSION:-}" --build-arg CARGO_FLAGS="$flags" --tag "$image" .
     container=$(docker create --platform "$platform" "$image")
 else
     docker build --target cross --file docker/Dockerfile --build-arg ARCH="$arch" \
-        --build-arg INNOS_VERSION="${INNOS_VERSION:-}" --tag "$image" .
+        --build-arg INNOS_VERSION="${INNOS_VERSION:-}" --build-arg CARGO_FLAGS="$flags" --tag "$image" .
     container=$(docker create "$image")
 fi
 docker cp "$container:/innos" "$tmp/innos"

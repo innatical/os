@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-mod http;
+pub(crate) mod http;
 
 const TARGET: &str = "wasm32-wasip2";
 const MANIFEST: &str = "innapp.toml";

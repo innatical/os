@@ -998,7 +998,10 @@ impl Files {
         let this = cx.entity().downgrade();
         dialog::ask(
             "Open system files?",
-            "This is outside your home folder and drives. These files keep the server running, and changing or deleting them can break it.",
+            crate::place::pick(
+                "This is outside your home folder and drives. These files keep the server running, and changing or deleting them can break it.",
+                "This is outside your home folder and drives. These files keep this computer running, and changing or deleting them can break it.",
+            ),
             "Open system files",
             Variant::Destructive,
             move |_, cx| {

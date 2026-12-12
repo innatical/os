@@ -73,6 +73,10 @@ pub fn message(code: &str) -> Option<&'static str> {
         "yourself" => "You can't change your own access.",
         "owner" => "The owner always stays an admin.",
         "not_linked" => "This server isn't linked to innatical Cloud.",
+        "not_signed_in" => "Sign in to your innatical account in Settings first.",
+        "no_account_key" => {
+            "Finish setting up your innatical account on innatical.com, then try again."
+        }
         "invalid_token" => {
             "That join token isn't right. Copy a fresh one from a server in the cluster."
         }
@@ -149,7 +153,11 @@ pub fn message(code: &str) -> Option<&'static str> {
 
 pub fn error_text(error: &api::ApiError) -> String {
     match error.code.as_str() {
-        "network" => "Couldn't reach the server. Check your connection.".into(),
+        "network" => crate::place::pick(
+            "Couldn't reach the server. Check your connection.",
+            "Couldn't reach innatical OS. Try again in a moment.",
+        )
+        .into(),
         "compose_failed" => error
             .detail
             .clone()
@@ -164,8 +172,20 @@ pub fn error_text(error: &api::ApiError) -> String {
             }
             None => "Git couldn't do that.".into(),
         },
-        code => message(code)
-            .unwrap_or("Something went wrong. Try again.")
-            .into(),
+        code => {
+            let text = message(code).unwrap_or("Something went wrong. Try again.");
+            if crate::place::desktop() {
+                on_a_computer(text)
+            } else {
+                text.into()
+            }
+        }
     }
+}
+
+fn on_a_computer(text: &str) -> String {
+    text.replace("this server", "this computer")
+        .replace("This server", "This computer")
+        .replace("the server's", "this computer's")
+        .replace("on the server", "on this computer")
 }

@@ -100,7 +100,7 @@ impl Protector {
     pub fn set_aside(&self) -> Result<()> {
         let aside = self
             .path
-            .with_extension(format!("unreadable-{}.json", crate::cluster::now()));
+            .with_extension(format!("unreadable-{}.json", crate::now()));
         fs::rename(&self.path, aside)?;
         Ok(())
     }

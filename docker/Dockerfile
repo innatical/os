@@ -17,6 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
 ARG TARGETARCH
 ARG INNOS_VERSION
+ARG CARGO_FLAGS
 WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
@@ -25,7 +26,7 @@ COPY --from=web /web/dist web/dist
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-$TARGETARCH \
-    cargo build --release --locked -p innos-core && cp target/release/innos /innos
+    cargo build --release --locked -p innos-core $CARGO_FLAGS && cp target/release/innos /innos
 
 FROM scratch AS zig-amd64
 ADD --checksum=sha256:70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 \
@@ -48,6 +49,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM cross-tools AS cross
 ARG ARCH
 ARG INNOS_VERSION
+ARG CARGO_FLAGS
 WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
@@ -56,7 +58,7 @@ COPY --from=web /web/dist web/dist
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-cross \
-    cargo zigbuild --release --locked -p innos-core --target "$ARCH-unknown-linux-musl" && \
+    cargo zigbuild --release --locked -p innos-core $CARGO_FLAGS --target "$ARCH-unknown-linux-musl" && \
     cp "target/$ARCH-unknown-linux-musl/release/innos" /innos
 
 FROM docker:29.10.0-dind-alpine3.24@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c AS runtime

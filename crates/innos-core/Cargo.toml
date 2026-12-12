@@ -12,46 +12,94 @@ name = "innos"
 name = "innos"
 path = "src/main.rs"
 
+[features]
+default = ["server"]
+desktop = [
+    "dep:argon2",
+    "dep:axum",
+    "dep:libc",
+    "dep:libsqlite3-sys",
+    "dep:password-hash",
+    "dep:mime_guess",
+    "dep:rcgen",
+    "dep:rust-embed",
+    "dep:sha-crypt",
+    "dep:sqlx",
+    "dep:sysinfo",
+    "dep:thiserror",
+    "dep:tokio-rustls",
+    "dep:tokio-util",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:yescrypt",
+    "dep:wasmtime",
+    "dep:wasmtime-wasi",
+    "dep:tracing-subscriber",
+]
+server = [
+    "desktop",
+    "dep:instant-acme",
+    "dep:yamux",
+    "dep:openraft",
+    "dep:futures-util",
+]
+
 [dependencies]
-argon2 = "=0.6.0"
+argon2 = { version = "=0.6.0", optional = true }
 aws-lc-rs = "=1.19.0"
-axum = "=0.8.9"
+axum = { version = "=0.8.9", optional = true }
 base64 = "=0.23.1"
 http-body-util = { version = "=0.1.5", features = ["channel"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
-instant-acme = "=0.8.5"
+instant-acme = { version = "=0.8.5", optional = true }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
-libc = "=0.2.191"
-libsqlite3-sys = { version = "=0.40.0", default-features = false }
-password-hash = { version = "=0.6.1", default-features = false }
-mime_guess = { version = "=2.0.5", default-features = false }
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+libc = { version = "=0.2.191", optional = true }
+libsqlite3-sys = { version = "=0.40.0", default-features = false, optional = true }
+password-hash = { version = "=0.6.1", default-features = false, optional = true }
+mime_guess = { version = "=2.0.5", default-features = false, optional = true }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 rpassword = "=7.5.5"
-rust-embed = { version = "=8.14.0", features = ["mime-guess"] }
+rust-embed = { version = "=8.14.0", features = ["mime-guess"], optional = true }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "=1.16.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
-sha-crypt = "=0.6.0"
-sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }
-sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk", "network"] }
+sha-crypt = { version = "=0.6.0", optional = true }
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"], optional = true }
+sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk", "network"], optional = true }
 tar = { version = "=0.4.46", default-features = false }
-thiserror = "=2.0.21"
+thiserror = { version = "=2.0.21", optional = true }
 tokio = { version = "=1.54.1", features = ["full"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "display", "serde"] }
-tokio-util = { version = "=0.7.20", features = ["compat", "io"] }
-tower = { version = "=0.5.3", features = ["util"] }
-tower-http = { version = "=0.7.1", features = ["set-header", "trace"] }
+tokio-util = { version = "=0.7.20", features = ["compat", "io"], optional = true }
+tower = { version = "=0.5.3", features = ["util"], optional = true }
+tower-http = { version = "=0.7.1", features = ["set-header", "trace"], optional = true }
 tracing = "=0.1.44"
-yescrypt = { version = "=0.1.0", default-features = false, features = ["password-hash"] }
-wasmtime = { version = "=51.0.0", default-features = false, features = ["component-model", "async", "cranelift", "runtime", "std", "addr2line", "parallel-compilation"] }
-wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p2"] }
-tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+yescrypt = { version = "=0.1.0", default-features = false, features = ["password-hash"], optional = true }
+wasmtime = { version = "=51.0.0", default-features = false, features = ["component-model", "async", "cranelift", "runtime", "std", "addr2line", "parallel-compilation"], optional = true }
+wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p2"], optional = true }
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"], optional = true }
 webpki-roots = "=1.0.12"
-yamux = "=0.14.1"
+yamux = { version = "=0.14.1", optional = true }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
-openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"] }
-futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"], optional = true }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
+
+[[test]]
+name = "desktop"
+required-features = ["desktop"]
+
+[[test]]
+name = "api"
+required-features = ["server"]
+
+[[test]]
+name = "cluster"
+required-features = ["server"]
+
+[[test]]
+name = "gate"
+required-features = ["server"]

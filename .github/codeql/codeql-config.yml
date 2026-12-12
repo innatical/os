@@ -1,0 +1,7 @@
+name: innos
+
+paths-ignore:
+  - "**/tests/**"
+  - "**/testdata/**"
+  - "**/*.test.js"
+  - "**/*.test.ts"

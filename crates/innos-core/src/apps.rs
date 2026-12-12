@@ -416,6 +416,39 @@ impl Apps {
         .await
     }
 
+    pub async fn database_accounts(
+        &self,
+        name: &str,
+        wanted: &crate::databases::accounts::Wanted,
+    ) -> Result<Vec<String>> {
+        self.app_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        let Some(inventory) = database.inventory_script() else {
+            return Ok(Vec::new());
+        };
+        let _guard = self.lock(name).await;
+        let failed = |text: String| {
+            AppError::internal(format!("setting up database logins: {}", text.trim()))
+        };
+        let (ok, text) = self
+            .database_feed(name, &["sh", "-c", &inventory], "")
+            .await?;
+        if !ok {
+            return Err(failed(text));
+        }
+        let found = database.parse_inventory(&text);
+        if let Some((run, sql)) = database.accounts_script(wanted, &found) {
+            let (ok, text) = self.database_feed(name, &["sh", "-c", &run], &sql).await?;
+            if !ok {
+                return Err(failed(text));
+            }
+        }
+        Ok(wanted.unused(&found))
+    }
+
     pub async fn database_role(
         &self,
         name: &str,

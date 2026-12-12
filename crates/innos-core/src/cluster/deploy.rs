@@ -33,6 +33,8 @@ pub struct DeployState {
     pub ports: BTreeMap<String, Vec<u16>>,
     #[serde(default)]
     pub writers: BTreeMap<String, Writer>,
+    #[serde(default)]
+    pub scaled: BTreeMap<String, u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +152,10 @@ pub enum DeployChange {
         app: String,
         writer: Option<Writer>,
     },
+    Scale {
+        app: String,
+        copies: Option<u8>,
+    },
 }
 
 impl std::fmt::Display for DeployChange {
@@ -173,6 +179,10 @@ impl std::fmt::Display for DeployChange {
             DeployChange::Writer { app, writer } => match writer {
                 Some(writer) => write!(f, "send {app}'s writes to {}", writer.server),
                 None => write!(f, "forget where {app}'s writes go"),
+            },
+            DeployChange::Scale { app, copies } => match copies {
+                Some(copies) => write!(f, "run {copies} copies of {app}"),
+                None => write!(f, "stop scaling {app}"),
             },
         }
     }
@@ -205,6 +215,7 @@ impl DeployState {
         self.hurry.retain(|app| deployed.apps.contains(app));
         self.ports.retain(|app, _| deployed.apps.contains(app));
         self.writers.retain(|app, _| deployed.apps.contains(app));
+        self.scaled.retain(|app, _| deployed.apps.contains(app));
         self.deployed = Some(deployed.clone());
     }
 
@@ -278,6 +289,14 @@ impl DeployState {
                 }
                 None => {
                     self.writers.remove(app);
+                }
+            },
+            DeployChange::Scale { app, copies } => match copies {
+                Some(copies) => {
+                    self.scaled.insert(app.clone(), *copies);
+                }
+                None => {
+                    self.scaled.remove(app);
                 }
             },
             DeployChange::Hurry { app, on } => {

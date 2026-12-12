@@ -526,7 +526,7 @@ impl Deploy {
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(hint(detail, theme))
             };
-        let example = "[apps.immich]\nfrom = \"store:immich\"\non = \"primary\"\n\n[services.backend]\ncompose = \"deploy/backend.yaml\"   # built from your repository\ncopies = 2";
+        let example = "[apps.immich]\nfrom = \"store:immich\"\non = \"primary\"\n\n[services.backend]\nbuild = \"backend\"   # built from your repository\nport = 8080\ncopies = 2";
         div()
             .flex()
             .flex_col()

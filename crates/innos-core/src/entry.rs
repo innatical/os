@@ -234,7 +234,8 @@ async fn tick(server: &Arc<Server>, front: &Arc<Front>, listeners: &mut Listener
         .routes()
         .into_iter()
         .map(|(domain, app)| {
-            let port = port_for(state.ports.get(&app));
+            let declared = spec.apps.get(&app).and_then(|a| a.port());
+            let port = declared.or_else(|| port_for(state.ports.get(&app)));
             (domain, (app, port))
         })
         .collect();

@@ -144,6 +144,9 @@ pub fn message(code: &str) -> Option<&'static str> {
         "primary_online" => {
             "That's the primary server. Make another server primary first, or unset it."
         }
+        "server_temporary" => {
+            "The cluster made that server to handle extra load and removes it when it's idle, so it can't be the primary."
+        }
         "no_one_to_hand_over" => {
             "No other server is online to take over, so this one can't leave yet."
         }

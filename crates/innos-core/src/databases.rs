@@ -2,11 +2,25 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub mod accounts;
+
 pub const LABEL: &str = "innos.database";
 pub const SERVICE: &str = "db";
 pub const SCRATCH: &str = "/innos-backup";
 pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
 pub const KEEP_DAYS: u64 = 7;
+pub const ADMIN: &str = "app";
+pub const RESERVED: &[&str] = &[
+    "app",
+    "postgres",
+    "template0",
+    "template1",
+    "root",
+    "mysql",
+    "sys",
+    "information-schema",
+    "performance-schema",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -884,16 +898,35 @@ fn env_name(name: &str) -> String {
     name.to_ascii_uppercase().replace('-', "_")
 }
 
-pub fn env_for(uses: &[(String, Engine, String)]) -> BTreeMap<String, String> {
+pub fn login_secret(login: &str) -> String {
+    format!("USER_{}", env_name(login))
+}
+
+pub struct Use {
+    pub server: String,
+    pub engine: Engine,
+    pub user: String,
+    pub database: String,
+    pub password: String,
+}
+
+pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut first_sql = true;
     let mut first_redis = true;
-    for (name, engine, password) in uses {
+    for Use {
+        server: name,
+        engine,
+        user,
+        database,
+        password,
+    } in uses
+    {
         let host = address(name);
         let port = engine.port();
         let url = match engine {
-            Engine::Postgres => format!("postgres://app:{password}@{host}:{port}/app"),
-            Engine::Mysql => format!("mysql://app:{password}@{host}:{port}/app"),
+            Engine::Postgres => format!("postgres://{user}:{password}@{host}:{port}/{database}"),
+            Engine::Mysql => format!("mysql://{user}:{password}@{host}:{port}/{database}"),
             Engine::Redis => format!("redis://:{password}@{host}:{port}"),
         };
         env.insert(format!("{}_URL", env_name(name)), url.clone());
@@ -910,9 +943,9 @@ pub fn env_for(uses: &[(String, Engine, String)]) -> BTreeMap<String, String> {
                 let values = [
                     host.clone(),
                     port.to_string(),
-                    "app".into(),
+                    user.clone(),
                     password.clone(),
-                    "app".into(),
+                    database.clone(),
                 ];
                 for (key, value) in keys.iter().zip(values) {
                     env.insert(format!("{prefix}{key}"), value);
@@ -1074,14 +1107,26 @@ mod tests {
 
     #[test]
     fn services_get_urls_for_each_database_and_plain_names_for_the_first() {
+        let using = |server: &str, engine, database: &str, password: &str| Use {
+            server: server.into(),
+            engine,
+            user: "api".into(),
+            database: database.into(),
+            password: password.into(),
+        };
         let env = env_for(&[
-            ("main".into(), Engine::Postgres, "pw".into()),
-            ("old-db".into(), Engine::Mysql, "pw2".into()),
-            ("cache".into(), Engine::Redis, "pw3".into()),
+            using("main", Engine::Postgres, "shop", "pw"),
+            using("old-db", Engine::Mysql, "api", "pw2"),
+            using("cache", Engine::Redis, "api", "pw3"),
         ]);
-        assert_eq!(env["DATABASE_URL"], "postgres://app:pw@main.innos:5432/app");
-        assert_eq!(env["OLD_DB_URL"], "mysql://app:pw2@old-db.innos:3306/app");
+        assert_eq!(
+            env["DATABASE_URL"],
+            "postgres://api:pw@main.innos:5432/shop"
+        );
+        assert_eq!(env["OLD_DB_URL"], "mysql://api:pw2@old-db.innos:3306/api");
         assert_eq!(env["PGHOST"], "main.innos");
+        assert_eq!(env["PGUSER"], "api");
+        assert_eq!(env["PGDATABASE"], "shop");
         assert!(!env.contains_key("MYSQL_HOST"));
         assert_eq!(env["REDIS_URL"], "redis://:pw3@cache.innos:6379");
     }

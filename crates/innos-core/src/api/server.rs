@@ -81,6 +81,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             "/apps/{name}/database/rewind",
             get(app_rewind_window).post(app_rewind),
         )
+        .route(
+            "/apps/{name}/database/accounts",
+            post(app_database_accounts),
+        )
         .route("/apps/{name}/database/{action}", post(app_database_role))
         .route("/deploy/databases/{name}/switch", post(switch_writer))
         .route(
@@ -405,7 +409,17 @@ async fn change_version(
 struct RepoRef {
     repo: crate::deploy::git::Repo,
     commit: String,
-    compose: String,
+}
+
+#[derive(Deserialize)]
+struct Deployed {
+    repo: Option<RepoRef>,
+    container: Option<crate::deploy::Container>,
+    database: Option<crate::databases::Database>,
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -413,43 +427,8 @@ struct DeployInstall {
     #[serde(default)]
     service: bool,
     revision: Option<String>,
-    repo: Option<RepoRef>,
-    #[serde(default)]
-    secrets: BTreeMap<String, String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-}
-
-fn with_env(compose: &str, env: &BTreeMap<String, String>) -> Result<String> {
-    if env.is_empty() {
-        return Ok(compose.to_owned());
-    }
-    let mut config: Value = serde_json::from_str(compose).map_err(AppError::internal)?;
-    for service in config["services"]
-        .as_object_mut()
-        .into_iter()
-        .flat_map(|services| services.values_mut())
-    {
-        if !service["environment"].is_object() {
-            service["environment"] = json!({});
-        }
-        let environment = service["environment"].as_object_mut().expect("an object");
-        for (name, value) in env {
-            environment
-                .entry(name.clone())
-                .or_insert_with(|| json!(value.replace('$', "$$")));
-        }
-    }
-    serde_json::to_string(&config).map_err(AppError::internal)
-}
-
-fn render_vars(
-    secrets: &BTreeMap<String, String>,
-    env: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut vars = env.clone();
-    vars.extend(secrets.clone());
-    vars
+    #[serde(flatten)]
+    deployed: Deployed,
 }
 
 fn checked_secrets(secrets: &BTreeMap<String, String>) -> Result<()> {
@@ -486,26 +465,44 @@ async fn rendered_inline(
     rendered
 }
 
-async fn rendered(
+async fn deployed_compose(
     state: &Server,
     name: &str,
-    repo: &RepoRef,
-    secrets: &BTreeMap<String, String>,
-) -> Result<String> {
-    checked_secrets(secrets)?;
-    if !crate::deploy::git::valid_path(&repo.compose) {
-        return Err(files::invalid());
+    deployed: &Deployed,
+) -> Result<Option<String>> {
+    checked_secrets(&deployed.secrets)?;
+    if let Some(database) = &deployed.database {
+        if database.image().is_none() {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_database"));
+        }
+        let compose = database.compose();
+        return rendered_inline(state, name, &compose, &deployed.secrets)
+            .await
+            .map(Some);
     }
-    let git = crate::deploy::git::Git::new(&state.apps, &state.data_dir);
-    let checkout = git.checkout(&repo.repo, &repo.commit).await?;
-    let file = checkout.join(&repo.compose);
-    if !tokio::fs::try_exists(&file).await? {
-        return Err(AppError::Git(format!(
-            "there's no {} in the repository",
-            repo.compose
-        )));
+    let Some(container) = &deployed.container else {
+        return Ok(None);
+    };
+    if !container.problems().is_empty() {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_service"));
     }
-    state.apps.render(name, &file, secrets).await
+    let checkout = match (container.from_repo(), &deployed.repo) {
+        (false, _) => None,
+        (true, Some(repo)) => {
+            let git = crate::deploy::git::Git::new(&state.apps, &state.data_dir);
+            Some(git.checkout(&repo.repo, &repo.commit).await?)
+        }
+        (true, None) => {
+            return Err(AppError::Git(
+                "this service is built from the repository, but no repository was sent".into(),
+            ));
+        }
+    };
+    container
+        .compose(name, checkout.as_deref(), &deployed.secrets, &deployed.env)
+        .await
+        .map(Some)
+        .map_err(AppError::Git)
 }
 
 async fn install_app(
@@ -518,14 +515,10 @@ async fn install_app(
     if deploy.is_some() && !crate::apps::valid_name(&body.name) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
     }
-    if let Some(deploy) = &deploy {
-        let vars = render_vars(&deploy.secrets, &deploy.env);
-        if let Some(repo) = &deploy.repo {
-            body.compose = rendered(&state, &body.name, repo, &vars).await?;
-        } else if !vars.is_empty() {
-            body.compose = rendered_inline(&state, &body.name, &body.compose, &vars).await?;
-        }
-        body.compose = with_env(&body.compose, &deploy.env)?;
+    if let Some(deploy) = &deploy
+        && let Some(compose) = deployed_compose(&state, &body.name, &deploy.deployed).await?
+    {
+        body.compose = compose;
     }
     let from = from_store(&mut body)?;
     let opens = Opens {
@@ -568,15 +561,11 @@ async fn install_app(
 
 #[derive(Deserialize)]
 struct Redeploy {
-    compose: Option<String>,
-    repo: Option<RepoRef>,
     #[serde(default)]
     service: bool,
     revision: Option<String>,
-    #[serde(default)]
-    secrets: BTreeMap<String, String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
+    #[serde(flatten)]
+    deployed: Deployed,
 }
 
 async fn redeploy_app(
@@ -589,17 +578,7 @@ async fn redeploy_app(
     if !crate::apps::valid_name(&name) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
     }
-    let vars = render_vars(&body.secrets, &body.env);
-    let compose = match (&body.repo, body.compose) {
-        (Some(repo), _) => Some(rendered(&state, &name, repo, &vars).await?),
-        (None, Some(compose)) if !vars.is_empty() => {
-            Some(rendered_inline(&state, &name, &compose, &vars).await?)
-        }
-        (None, compose) => compose,
-    };
-    let compose = compose
-        .map(|compose| with_env(&compose, &body.env))
-        .transpose()?;
+    let compose = deployed_compose(&state, &name, &body.deployed).await?;
     let deployed = crate::store::DeployedApp {
         name: name.clone(),
         service: body.service,
@@ -1400,8 +1379,12 @@ fn items_json(now: &crate::deploy::run::Current) -> Vec<Value> {
         .map(|(name, app)| {
             let from = match &app.source {
                 Source::Store(id) => format!("store:{id}"),
-                Source::Compose(_) => "compose".to_owned(),
-                Source::ComposeFile(path) => path.clone(),
+                Source::Container(container) => container.describe(),
+                Source::Database => app
+                    .database
+                    .as_ref()
+                    .map(|db| format!("{} {}", db.engine.name(), db.version))
+                    .unwrap_or_default(),
             };
             let on = match &app.on {
                 Placement::Any => "any".to_owned(),
@@ -1423,6 +1406,7 @@ fn items_json(now: &crate::deploy::run::Current) -> Vec<Value> {
                         "status": installed.map(|a| a.status.clone()),
                         "version": installed.and_then(|a| a.version.clone()),
                         "revision": installed.and_then(|a| a.revision.clone()),
+                        "temporary": server.temporary,
                     })
                 })
                 .collect();
@@ -1431,7 +1415,7 @@ fn items_json(now: &crate::deploy::run::Current) -> Vec<Value> {
                     .spec
                     .apps
                     .iter()
-                    .filter(|(_, other)| other.databases.contains(name))
+                    .filter(|(_, other)| other.databases.contains_key(name))
                     .map(|(other, _)| other)
                     .collect();
                 json!({
@@ -1460,11 +1444,12 @@ fn items_json(now: &crate::deploy::run::Current) -> Vec<Value> {
                 "name": name,
                 "kind": kind,
                 "database": database,
-                "databases": app.databases,
+                "databases": app.databases.keys().collect::<Vec<_>>(),
                 "group": now.spec.group(name),
                 "from": from,
                 "on": on,
                 "copies": app.running(),
+                "scale": app.scale,
                 "secrets": app.secrets,
                 "heal_after": app.heal_after.map(|d| d.as_secs()),
                 "moving_now": now.state.hurry.contains(name),
@@ -1478,7 +1463,40 @@ fn items_json(now: &crate::deploy::run::Current) -> Vec<Value> {
 fn activity_json(state: &Server) -> Value {
     let mut activity = serde_json::to_value(state.deployer.activity()).unwrap_or_default();
     activity["issuing"] = serde_json::to_value(state.deployer.front.issuing()).unwrap_or_default();
+    activity["scaled"] = serde_json::to_value(state.deployer.scaler.last()).unwrap_or_default();
+    activity["autoscale"] =
+        serde_json::to_value(state.deployer.autoscaler.status()).unwrap_or_default();
     activity
+}
+
+async fn autoscale_json(state: &Server, spec: &crate::deploy::Spec, activity: &Value) -> Value {
+    let made = state.cluster.autoscale_state().await.unwrap_or_default();
+    if spec.servers.is_none() && made.servers.is_empty() {
+        return Value::Null;
+    }
+    let servers: Vec<Value> = made
+        .servers
+        .iter()
+        .map(|(name, m)| {
+            json!({
+                "name": name,
+                "cloud": m.cloud.name(),
+                "node": m.node.map(|id| id.to_string()),
+                "created_at": m.created_at,
+                "draining": m.draining,
+            })
+        })
+        .collect();
+    json!({
+        "cloud": spec.servers.as_ref().map(|s| s.cloud.name()),
+        "secrets": spec.servers.as_ref().map(|s| s.cloud.secrets()),
+        "min": spec.servers.as_ref().map(|s| s.min),
+        "max": spec.servers.as_ref().map(|s| s.max),
+        "idle_after": spec.servers.as_ref().map(|s| s.idle_after.as_secs()),
+        "servers": servers,
+        "problem": activity["autoscale"]["problem"],
+        "retry_at": activity["autoscale"]["retry_at"],
+    })
 }
 
 async fn leader_activity(state: &Server) -> Value {
@@ -1612,6 +1630,20 @@ async fn traffic_json(
     })
 }
 
+fn unused_note(names: &[&str]) -> String {
+    let (what, them) = match names {
+        [one] => (format!("the database {one}"), "it"),
+        [rest @ .., last] => (
+            format!("the databases {} and {last}", rest.join(", ")),
+            "them",
+        ),
+        [] => return String::new(),
+    };
+    format!(
+        "It still has {what}, which no service uses anymore. The data is kept, so open {them} as the admin and drop {them} once you're sure."
+    )
+}
+
 async fn deploy_view(state: &Server) -> Result<Value> {
     use crate::cluster::Origin;
     let deploy = state
@@ -1619,10 +1651,24 @@ async fn deploy_view(state: &Server) -> Result<Value> {
         .deploy_state()
         .await
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
-    let (plan, items) = match crate::deploy::run::current(state).await? {
+    let (mut plan, items) = match crate::deploy::run::current(state).await? {
         Some(now) => (plan_json(&now.world, &now.plan), items_json(&now)),
         None => (json!({ "steps": [], "notes": [] }), Vec::new()),
     };
+    let activity = leader_activity(state).await;
+    if let (Some(notes), Some(unused)) =
+        (plan["notes"].as_array_mut(), activity["unused"].as_object())
+    {
+        for (app, names) in unused {
+            let names: Vec<&str> = names
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            notes.push(json!({ "app": app, "text": unused_note(&names) }));
+        }
+    }
     let waiting = match &deploy.waiting {
         Some(waiting) => {
             let plan = match crate::deploy::parse_toml(&waiting.source) {
@@ -1652,6 +1698,7 @@ async fn deploy_view(state: &Server) -> Result<Value> {
         .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
         .unwrap_or_default();
     let vaults = service_vaults_json(state, &spec).await?;
+    let autoscale = autoscale_json(state, &spec, &activity).await;
     let traffic = traffic_json(state, &spec, &deploy).await;
     let history: Vec<Value> = deploy
         .history
@@ -1706,7 +1753,7 @@ async fn deploy_view(state: &Server) -> Result<Value> {
         "file": deployed.map(|d| d.source.clone()),
         "items": items,
         "plan": plan,
-        "activity": leader_activity(state).await,
+        "activity": activity,
         "key": deploy.key.map(|k| k.public),
         "history": history,
         "waiting": waiting,
@@ -1714,20 +1761,20 @@ async fn deploy_view(state: &Server) -> Result<Value> {
         "approve": deploy.approve,
         "vaults": vaults,
         "traffic": traffic,
+        "autoscale": autoscale,
     }))
 }
 
 fn uploadable(spec: &crate::deploy::Spec) -> Option<Response> {
-    let files = spec.files();
-    if files.is_empty() {
+    let apps = spec.from_repo();
+    if apps.is_empty() {
         return None;
     }
     Some(invalid_deploy(
-        files
-            .into_iter()
-            .map(|(app, _)| crate::deploy::Problem {
+        apps.into_iter()
+            .map(|app| crate::deploy::Problem {
                 app: Some(app.to_owned()),
-                message: "Compose files from a repository only work when deploying from git. Put the compose file inline instead.".into(),
+                message: "Building and mounting files from a repository only work when deploying from git. Use a published image instead.".into(),
             })
             .collect(),
     ))
@@ -2116,6 +2163,20 @@ async fn app_database_role(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn app_database_accounts(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(name): Path<String>,
+    Json(wanted): Json<crate::databases::accounts::Wanted>,
+) -> Result<Json<Value>> {
+    if !wanted.valid() {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_account"));
+    }
+    let unused =
+        to_completion(async move { state.apps.database_accounts(&name, &wanted).await }).await?;
+    Ok(Json(json!({ "unused": unused })))
+}
+
 #[derive(Deserialize)]
 struct SwitchTo {
     server: String,
@@ -2161,7 +2222,13 @@ async fn database_connection(
         .get("PASSWORD")
         .map(|(value, _)| value.clone())
         .ok_or(AppError::Api(StatusCode::CONFLICT, "database_not_ready"))?;
-    let env = crate::databases::env_for(&[(name.clone(), engine, password)]);
+    let env = crate::databases::env_for(&[crate::databases::Use {
+        server: name.clone(),
+        engine,
+        user: crate::databases::ADMIN.into(),
+        database: crate::databases::ADMIN.into(),
+        password,
+    }]);
     let url = env
         .get(&format!(
             "{}_URL",

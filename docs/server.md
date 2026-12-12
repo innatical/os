@@ -64,3 +64,53 @@ To open files from your computer, make a password in the Files app and connect o
 - On Linux, open `davs://<your address>/files` in your file manager.
 
 The password can change any file on the server, so guard it like the admin account. Over Cloud, transfers are slower and large videos don't open, so use `local.<your address>` at home.
+
+## Autoscaling
+
+A cluster can change how many copies of your own services run, and with a cloud account it can add and remove servers too. Both are set in the deploy file.
+
+### Copies
+
+Give `copies` a range instead of a number, and the cluster adds copies when they're busy and removes them when they're quiet:
+
+```toml
+[services.web]
+image = "ghcr.io/me/web:1.4"
+cpus = 1
+copies = { min = 2, max = 10, cpu = "70%" }
+```
+
+`cpu` is how busy each copy should be on average, measured against its `cpus` limit or one core if it has none. `memory` works the same way against its `memory` limit. With neither, the target is 70% CPU. The cluster adds copies after a minute over the target and removes them after five minutes under it. Store apps and databases keep a fixed number of copies.
+
+Without a `[servers]` section, copies only grow to the number of servers that can run them.
+
+### Servers
+
+A `[servers]` section lets the cluster make servers in your cloud account when copies don't fit, and delete them once they've been idle:
+
+```toml
+[servers]
+min = 0
+max = 5
+idle_after = "10m"
+
+[servers.digitalocean]
+region = "nyc3"
+size = "s-2vcpu-4gb"
+vpc = "5a4981aa-9653-4bd1-bef5-d6bff52042e4"
+```
+
+`min` and `max` count only servers the cluster made, so servers you added yourself are never counted or removed. The cluster keeps at least `min` of its own servers running even when they're idle, and makes up to `max` when copies don't fit.
+
+New servers run Debian 12, install innatical OS when they first start, and join the cluster on their own. They never vote in the cluster and never become the primary, so they can come and go safely. The cluster moves copies off a server before deleting it, and it never deletes a server it didn't make.
+
+The cluster reads your cloud keys from the server vault:
+
+| Cloud | Section | Secrets |
+| --- | --- | --- |
+| DigitalOcean | `[servers.digitalocean]` with `region`, `size`, and optionally `vpc`, `tags`, `ssh_keys`, `image` | `DIGITALOCEAN_TOKEN` |
+| AWS | `[servers.aws]` with `region`, `size`, and optionally `subnet`, `security_groups`, `key_name`, `disk`, `image` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| Google Cloud | `[servers.google]` with `zone`, `size`, and optionally `project`, `network`, `subnet`, `tags`, `disk`, `image` | `GOOGLE_CREDENTIALS` (a service account key) |
+| Azure | `[servers.azure]` with `subscription`, `resource_group`, `location`, `size`, `subnet`, and optionally `network_security_group`, `ssh_key`, `disk`, `image` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` |
+
+New servers have to reach the cluster at the addresses its servers advertise, so run the cluster in the same cloud network you give the new servers, and let that network's firewall allow traffic between them. If a server doesn't join within 30 minutes, the cluster deletes it and waits before trying again.

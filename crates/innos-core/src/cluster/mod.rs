@@ -1,3 +1,4 @@
+mod autoscale;
 mod cloud;
 mod deploy;
 pub mod identity;
@@ -10,6 +11,7 @@ pub use deploy::{
     About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus, Waiting,
     Writer,
 };
+pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use reach::Elsewhere;
 pub use traffic::{Certificate, EntryRole, TrafficChange, TrafficState, Tunnel};
 pub use crate::store::rows;
@@ -79,6 +81,8 @@ pub enum Command {
     AddTicket {
         hash: String,
         expires: u64,
+        #[serde(default)]
+        issued: Option<u64>,
     },
     UseTicket(String),
     SetHome(String),
@@ -107,6 +111,7 @@ pub enum Command {
     SetPrimary(Option<u64>),
     Deploy(deploy::DeployChange),
     Traffic(traffic::TrafficChange),
+    Autoscale(autoscale::AutoscaleChange),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +162,7 @@ impl std::fmt::Display for Command {
             Command::SetPrimary(None) => write!(f, "stop preferring a primary"),
             Command::Deploy(change) => write!(f, "{change}"),
             Command::Traffic(change) => write!(f, "{change}"),
+            Command::Autoscale(change) => write!(f, "{change}"),
         }
     }
 }
@@ -190,6 +196,8 @@ pub struct Shared {
     pub deploy: deploy::DeployState,
     #[serde(default)]
     pub traffic: traffic::TrafficState,
+    #[serde(default)]
+    pub autoscale: autoscale::AutoscaleState,
 }
 
 impl Shared {
@@ -197,8 +205,12 @@ impl Shared {
         match command {
             Command::SetSecret(secret) => self.secret = secret.clone(),
             Command::SetName(name) => self.name = name.clone(),
-            Command::AddTicket { hash, expires } => {
-                let now = expires.saturating_sub(TICKET_LIFE.as_secs());
+            Command::AddTicket {
+                hash,
+                expires,
+                issued,
+            } => {
+                let now = issued.unwrap_or(expires.saturating_sub(TICKET_LIFE.as_secs()));
                 self.tickets.retain(|_, until| *until > now);
                 self.tickets.insert(hash.clone(), *expires);
             }
@@ -232,6 +244,7 @@ impl Shared {
             Command::SetPrimary(primary) => self.primary = *primary,
             Command::Deploy(change) => self.deploy.apply(change),
             Command::Traffic(change) => self.traffic.apply(change),
+            Command::Autoscale(change) => self.autoscale.apply(change),
         }
     }
 }
@@ -852,6 +865,9 @@ impl Cluster {
         if !main && ticket.is_none() {
             return Err(AppError::Api(StatusCode::FORBIDDEN, "invalid_token"));
         }
+        let made = ticket
+            .clone()
+            .filter(|hash| running.shared.borrow().autoscale.made_with(hash));
         if let Some(hash) = ticket {
             running
                 .raft
@@ -879,6 +895,16 @@ impl Cluster {
             .add_learner(request.id, member, false)
             .await
             .map_err(write_error)?;
+        if let Some(ticket) = made {
+            running
+                .raft
+                .client_write(Command::Autoscale(autoscale::AutoscaleChange::Joined {
+                    ticket,
+                    node: request.id,
+                }))
+                .await
+                .map_err(write_error)?;
+        }
         Ok(JoinReply {
             identity: Identity {
                 node: request.id,
@@ -1181,6 +1207,7 @@ impl Cluster {
         self.write(Command::AddTicket {
             hash: identity::fingerprint(secret.as_bytes()),
             expires: unix_now() + TICKET_LIFE.as_secs(),
+            issued: None,
         })
         .await?;
         let running = self.current().await?;
@@ -1441,8 +1468,12 @@ impl Cluster {
             return Ok(());
         }
         let membership = metrics.membership_config.membership();
+        let temporary = running.shared.borrow().autoscale.temporary();
         let voters: BTreeSet<u64> = membership.voter_ids().collect();
-        let learners: Vec<u64> = membership.non_write_voter_ids().collect();
+        let learners: Vec<u64> = membership
+            .non_write_voter_ids()
+            .filter(|id| !temporary.contains(id))
+            .collect();
         let wanted = voter_target(voters.len() + learners.len());
         if voters.len() >= wanted || learners.is_empty() {
             return Ok(());

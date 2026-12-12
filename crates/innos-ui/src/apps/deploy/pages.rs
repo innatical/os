@@ -494,6 +494,80 @@ impl Pages {
         )
     }
 
+    fn made_servers(&self, view: &Deployment, theme: &Theme) -> Option<AnyElement> {
+        let autoscale = view.autoscale.as_ref()?;
+        let cloud = autoscale
+            .cloud
+            .clone()
+            .unwrap_or_else(|| "the cloud".into());
+        let about = match (autoscale.min, autoscale.max) {
+            (Some(0) | None, Some(max)) => format!(
+                "When copies don't fit, the cluster makes up to {max} servers on {cloud} and removes them once they're idle."
+            ),
+            (Some(min), Some(max)) => format!(
+                "The cluster keeps {min} to {max} servers on {cloud}, adding them when copies don't fit and removing them once they're idle."
+            ),
+            _ => {
+                "The deploy file no longer says where to make servers, so these are being removed."
+                    .into()
+            }
+        };
+        let mut rows = list(theme);
+        for (i, made) in autoscale.servers.iter().enumerate() {
+            let up = view
+                .items
+                .iter()
+                .flat_map(|item| &item.servers)
+                .find(|s| Some(&s.id) == made.node.as_ref())
+                .map(|s| s.up);
+            let (level, state) = match (made.draining, &made.node, up) {
+                (true, _, _) => (Level::Off, "Removing"),
+                (false, None, _) => (Level::Warn, "Setting up"),
+                (false, Some(_), Some(false)) => (Level::Warn, "Offline"),
+                (false, Some(_), _) => (Level::Ok, "Running"),
+            };
+            rows = rows.child(
+                row(i == 0, theme)
+                    .child(dot(level_dot(level, theme)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(made.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(level_text(level, theme))
+                                    .child(format!("· {state}")),
+                            ),
+                    )
+                    .child(hint(format!("Made {}", ago(Some(made.created_at))), theme)),
+            );
+        }
+        let problem_text = autoscale.problem.clone().map(|p| {
+            match autoscale.secrets.as_ref().filter(|_| p.contains("vault")) {
+                Some(names) => format!("{p} It needs {} in the server vault.", names.join(" and ")),
+                None => p,
+            }
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(heading(format!("Servers on {cloud}"), None))
+                .child(hint(about, theme))
+                .children(problem_text.map(|p| problem(p, theme)))
+                .when(!autoscale.servers.is_empty(), |el| el.child(rows))
+                .into_any_element(),
+        )
+    }
+
     fn overview(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let running: usize = view
             .items
@@ -592,7 +666,8 @@ impl Pages {
             .children(self.held(view, theme, cx))
             .children(self.waiting(view, theme, cx))
             .child(tiles)
-            .children(self.attention(view, theme, cx));
+            .children(self.attention(view, theme, cx))
+            .children(self.made_servers(view, theme));
         if working.is_some() || !view.plan.steps.is_empty() {
             let plan = DeployPlan {
                 steps: view.plan.steps.clone(),

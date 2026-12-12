@@ -26,11 +26,13 @@ use crate::{
 
 const EVERY: Duration = Duration::from_secs(15);
 const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
+const ACCOUNTS_EVERY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Activity {
     pub working_on: Option<String>,
     pub failures: BTreeMap<String, String>,
+    pub unused: BTreeMap<String, Vec<String>>,
     pub checked_at: Option<u64>,
     pub git: Option<Pulled>,
 }
@@ -52,6 +54,9 @@ pub struct Deployer {
     drifting: Mutex<BTreeMap<(String, u64), Instant>>,
     retry: Arc<Mutex<Retries>>,
     activity: Mutex<Activity>,
+    accounts: Mutex<BTreeMap<String, (String, Instant)>>,
+    pub scaler: super::scale::Scaler,
+    pub autoscaler: crate::autoscale::Autoscaler,
 }
 
 impl Deployer {
@@ -68,7 +73,7 @@ fn client() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-async fn ask(server: &Server, on: u64, path: &str) -> Result<Value> {
+pub(super) async fn ask(server: &Server, on: u64, path: &str) -> Result<Value> {
     relayed_json(relayed(server, on, &robot(), client(), "GET", path.to_owned(), None).await?).await
 }
 
@@ -97,6 +102,8 @@ pub async fn world(server: &Server) -> Result<World> {
     };
     let leading = server.cluster.leading().await;
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
+    let made = server.cluster.autoscale_state().await.unwrap_or_default();
+    let (temporary, draining) = (made.temporary(), made.draining());
     for listed in &view.servers {
         let Ok(id) = listed.id.parse::<u64>() else {
             continue;
@@ -122,6 +129,8 @@ pub async fn world(server: &Server) -> Result<World> {
             offline_for,
             primary: listed.primary,
             entry_only: traffic.entries.get(&id).is_some_and(|e| e.only),
+            temporary: temporary.contains(&id),
+            draining: draining.contains(&id),
         });
     }
     let asked = futures_util::future::join_all(world.servers.iter().filter(|s| s.up).map(|s| {
@@ -195,6 +204,7 @@ fn deployed_commit(state: &DeployState) -> Option<&str> {
 pub struct Secrets {
     pub values: BTreeMap<String, BTreeMap<String, (String, Place)>>,
     pub env: BTreeMap<String, BTreeMap<String, String>>,
+    pub accounts: BTreeMap<String, BTreeMap<String, String>>,
     pub locked: bool,
 }
 
@@ -215,6 +225,11 @@ impl Secrets {
             .iter()
             .map(|(app, found)| (app.clone(), found.keys().cloned().collect()))
             .collect();
+        world.accounts = self
+            .accounts
+            .iter()
+            .map(|(db, found)| (db.clone(), found.keys().cloned().collect()))
+            .collect();
     }
 }
 
@@ -234,14 +249,51 @@ pub async fn secrets(server: &Server, spec: &Spec) -> Secrets {
             }
         }
     }
+    for db in spec.apps.keys() {
+        let logins = spec.logins(db);
+        if logins.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = logins
+            .keys()
+            .map(|l| crate::databases::login_secret(l))
+            .collect();
+        match server.vaults.resolve(db, &names).await {
+            Ok(values) => {
+                let passwords = logins
+                    .into_keys()
+                    .filter_map(|login| {
+                        let secret = crate::databases::login_secret(&login);
+                        Some((login, values.get(&secret)?.0.clone()))
+                    })
+                    .collect();
+                found.accounts.insert(db.clone(), passwords);
+            }
+            Err(error) => {
+                tracing::debug!(%error, db, "reading database accounts");
+                found.locked = true;
+            }
+        }
+    }
     for (app, wanted) in &spec.apps {
         let uses: Option<Vec<_>> = wanted
             .databases
             .iter()
-            .map(|db| {
+            .map(|(db, grant)| {
                 let engine = spec.apps.get(db)?.database.as_ref()?.engine;
-                let password = found.values.get(db)?.get("PASSWORD")?.0.clone();
-                Some((db.clone(), engine, password))
+                let password = match engine {
+                    crate::databases::Engine::Redis => {
+                        found.values.get(db)?.get("PASSWORD")?.0.clone()
+                    }
+                    _ => found.accounts.get(db)?.get(app)?.clone(),
+                };
+                Some(crate::databases::Use {
+                    server: db.clone(),
+                    engine,
+                    user: app.clone(),
+                    database: grant.database.clone(),
+                    password,
+                })
             })
             .collect();
         if let Some(uses) = uses.filter(|u| !u.is_empty()) {
@@ -258,8 +310,14 @@ pub async fn set_up_databases(server: &Server, spec: &Spec) -> Result<()> {
         if wanted.database.is_none() {
             continue;
         }
-        let have = server.vaults.resolve(app, &wanted.secrets).await?;
-        for name in &wanted.secrets {
+        let mut names = wanted.secrets.clone();
+        names.extend(
+            spec.logins(app)
+                .keys()
+                .map(|l| crate::databases::login_secret(l)),
+        );
+        let have = server.vaults.resolve(app, &names).await?;
+        for name in &names {
             if !matches!(have.get(name), Some((_, Place::Service))) {
                 server
                     .vaults
@@ -285,8 +343,14 @@ pub fn revisions_at(
         .filter_map(|(name, app)| {
             let base = match &app.source {
                 Source::Store(_) => return None,
-                Source::Compose(text) => hex(text),
-                Source::ComposeFile(_) => commit?.to_owned(),
+                Source::Database => hex(&app.database.as_ref()?.compose()),
+                Source::Container(container) => {
+                    let text = serde_json::to_string(container).ok()?;
+                    match container.from_repo() {
+                        true => format!("{}-{}", commit?, hex(&text)),
+                        false => hex(&text),
+                    }
+                }
             };
             let env = secrets.env.get(name);
             if app.secrets.is_empty() && env.is_none() {
@@ -319,7 +383,7 @@ pub async fn preview(
     found.fill(&mut world);
     world.retired = state.retiring(&spec.apps.keys().cloned().collect());
     world.revisions = revisions_at(spec, commit, &found);
-    let plan = plan(spec, &world);
+    let plan = plan(&spec.clone().scaled(&state.scaled), &world);
     Ok((world, plan))
 }
 
@@ -377,7 +441,9 @@ pub async fn current(server: &Server) -> Result<Option<Current>> {
         return Ok(None);
     };
     let spec = match &state.deployed {
-        Some(deployed) => parse_toml(&deployed.source).unwrap_or_default(),
+        Some(deployed) => parse_toml(&deployed.source)
+            .unwrap_or_default()
+            .scaled(&state.scaled),
         None if state.retired.is_empty() => return Ok(None),
         None => Spec::default(),
     };
@@ -467,7 +533,7 @@ fn timezone() -> String {
         .unwrap_or_default()
 }
 
-fn repo_ref(state: &DeployState, path: &str) -> Result<Value> {
+fn repo_ref(state: &DeployState) -> Result<Value> {
     let repo = state
         .git
         .as_ref()
@@ -480,7 +546,7 @@ fn repo_ref(state: &DeployState, path: &str) -> Result<Value> {
             ));
         }
     };
-    Ok(json!({ "repo": repo, "commit": commit, "compose": path }))
+    Ok(json!({ "repo": repo, "commit": commit }))
 }
 
 async fn carry_out(server: &Server, now: &Current, step: &Step) -> Result<()> {
@@ -497,22 +563,23 @@ async fn carry_out(server: &Server, now: &Current, step: &Step) -> Result<()> {
     };
     let deploy_info = |revision: Option<&String>| -> Result<Value> {
         let wanted = wanted.ok_or_else(|| AppError::internal("not in the deploy"))?;
-        let repo = match &wanted.source {
-            Source::ComposeFile(path) => Some(repo_ref(state, path)?),
-            _ => None,
+        let repo = match wanted.from_repo() {
+            true => Some(repo_ref(state)?),
+            false => None,
         };
         Ok(json!({
             "service": wanted.kind == Kind::Service,
             "revision": revision,
             "repo": repo,
+            "container": wanted.container(),
+            "database": wanted.database,
             "secrets": now.secrets.for_app(app),
             "env": now.secrets.env.get(app).cloned().unwrap_or_default(),
         }))
     };
     let prepare = |on: u64| async move {
-        if let Some(Source::ComposeFile(path)) = wanted.map(|w| &w.source) {
-            let reference = repo_ref(state, path)?;
-            let body = json!({ "repo": reference["repo"], "commit": reference["commit"] });
+        if wanted.is_some_and(|w| w.from_repo()) {
+            let body = repo_ref(state)?;
             send(server, on, "POST", "/api/deploy/checkout".into(), body).await?;
         }
         Ok::<_, AppError>(())
@@ -544,14 +611,7 @@ async fn carry_out(server: &Server, now: &Current, step: &Step) -> Result<()> {
                         "deploy": deploy,
                     })
                 }
-                (Source::Compose(compose), _) => json!({
-                    "name": app,
-                    "compose": compose,
-                    "local": wanted.local,
-                    "embed": wanted.embed,
-                    "deploy": deploy,
-                }),
-                (Source::ComposeFile(_), _) => json!({
+                (Source::Container(_) | Source::Database, _) => json!({
                     "name": app,
                     "local": wanted.local,
                     "embed": wanted.embed,
@@ -564,13 +624,10 @@ async fn carry_out(server: &Server, now: &Current, step: &Step) -> Result<()> {
         }
         Step::Update { on, revision, .. } => {
             let mut body = deploy_info(world.revisions.get(app))?;
-            if revision.is_some()
-                && let Some(Source::Compose(compose)) = wanted.map(|w| &w.source)
-            {
-                body["compose"] = json!(compose);
-            }
             if revision.is_none() {
                 body["repo"] = Value::Null;
+                body["container"] = Value::Null;
+                body["database"] = Value::Null;
                 body["secrets"] = json!({});
                 body["env"] = json!({});
             }
@@ -704,11 +761,17 @@ async fn read_commit(
         });
         AppError::Git(format!("{} has problems. {first}", repo.path))
     })?;
-    for (app, file) in spec.files() {
-        if !tokio::fs::try_exists(checkout.join(file)).await? {
-            return Err(AppError::Git(format!(
-                "{app} uses {file}, which isn't in the repository"
-            )));
+    for (app, wanted) in &spec.apps {
+        for file in wanted
+            .container()
+            .map(|c| c.repo_paths())
+            .unwrap_or_default()
+        {
+            if !tokio::fs::try_exists(checkout.join(&file)).await? {
+                return Err(AppError::Git(format!(
+                    "{app} uses {file}, which isn't in the repository"
+                )));
+            }
         }
     }
     Ok((source, spec))
@@ -951,9 +1014,14 @@ pub async fn round(server: &Arc<Server>) -> Result<()> {
                 .await?;
         }
     }
+    if let Err(error) = super::scale::adjust(server, &now).await {
+        tracing::warn!(%error, "scaling apps");
+    }
+    crate::autoscale::adjust(server, &now).await;
     if let Err(error) = keep_writers(server, &now).await {
         tracing::debug!(%error, "keeping database writers");
     }
+    keep_accounts(server, &now).await;
     let blocked: Vec<String> = now
         .spec
         .apps
@@ -1074,6 +1142,96 @@ async fn set_writer(server: &Server, app: &str, to: u64, from: Option<u64>) -> R
             }),
         })
         .await
+}
+
+async fn keep_accounts(server: &Server, now: &Current) {
+    use crate::databases::{
+        Engine,
+        accounts::{Login, Wanted},
+    };
+    let empty = BTreeMap::new();
+    for (db, spec) in &now.spec.apps {
+        if spec
+            .database
+            .as_ref()
+            .is_none_or(|d| d.engine == Engine::Redis)
+        {
+            continue;
+        }
+        let Some(writer) = now.state.writers.get(db).map(|w| w.server) else {
+            continue;
+        };
+        let up = super::plan::holders(&now.world, db)
+            .iter()
+            .any(|s| s.id == writer && s.up);
+        if !up || now.secrets.locked {
+            continue;
+        }
+        let passwords = now.secrets.accounts.get(db).unwrap_or(&empty);
+        let grants = now.spec.logins(db);
+        let logins: Option<Vec<Login>> = grants
+            .iter()
+            .map(|(name, grant)| {
+                Some(Login {
+                    password: passwords.get(name)?.clone(),
+                    name: name.clone(),
+                    database: grant.database.clone(),
+                    access: grant.access,
+                })
+            })
+            .collect();
+        let Some(logins) = logins else {
+            continue;
+        };
+        let wanted = Wanted {
+            databases: grants.values().map(|g| g.database.clone()).collect(),
+            logins,
+        };
+        let key = format!(
+            "{writer}-{}",
+            hex(&serde_json::to_string(&wanted).unwrap_or_default())
+        );
+        let fresh = server
+            .deployer
+            .accounts
+            .lock()
+            .unwrap()
+            .get(db)
+            .is_some_and(|(done, at)| *done == key && at.elapsed() < ACCOUNTS_EVERY);
+        if fresh {
+            continue;
+        }
+        let path = format!("/api/apps/{db}/database/accounts");
+        let body = serde_json::to_value(&wanted).unwrap_or_default();
+        let asked = relayed(server, writer, &robot(), client(), "POST", path, Some(body)).await;
+        let answer = match asked {
+            Ok(response) => relayed_json(response).await,
+            Err(error) => Err(error),
+        };
+        match answer {
+            Ok(answer) => {
+                let unused: Vec<String> =
+                    serde_json::from_value(answer["unused"].clone()).unwrap_or_default();
+                server
+                    .deployer
+                    .accounts
+                    .lock()
+                    .unwrap()
+                    .insert(db.clone(), (key, Instant::now()));
+                let mut activity = server.deployer.activity.lock().unwrap();
+                if unused.is_empty() {
+                    activity.unused.remove(db);
+                } else {
+                    activity.unused.insert(db.clone(), unused);
+                }
+            }
+            Err(error) => tracing::warn!(%error, db, "setting up database logins"),
+        }
+    }
+    let mut activity = server.deployer.activity.lock().unwrap();
+    activity
+        .unused
+        .retain(|db, _| now.spec.apps.contains_key(db));
 }
 
 async fn keep_writers(server: &Arc<Server>, now: &Current) -> Result<()> {

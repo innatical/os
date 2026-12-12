@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnimationExt, AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Window, div, prelude::FluentBuilder,
+    ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
 };
 
 use crate::{
@@ -368,19 +368,7 @@ fn items(cx: &mut gpui::App) -> Vec<SearchItem> {
 impl Home {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let wm = cx.new(|_| WindowManager::new(Rc::new(apps::open)));
-        let host = cx.global::<Session>().host.clone();
-        let at_home =
-            host.starts_with("local.") || host.ends_with(".local") || host.as_ref() == "localhost";
-        let bar = cx.new(|cx| {
-            Bar::new(
-                BarState {
-                    host: Some(host),
-                    at_home,
-                    ..Default::default()
-                },
-                cx,
-            )
-        });
+        let bar = cx.new(|cx| Bar::new(BarState::default(), cx));
         let this = cx.entity().downgrade();
         let screen = cx.new(|cx| {
             HomeScreen::new(
@@ -632,6 +620,11 @@ impl Home {
             });
         let mut bar_state = self.bar.read(cx).state().clone();
         bar_state.under_bar = under_bar;
+        if let Some(status) = crate::data::query::<crate::data::Status>(cx).read(cx).data.as_ref() {
+            let (host, at_home) = bar_host(&cx.global::<Session>().host, status);
+            bar_state.host = Some(host);
+            bar_state.at_home = at_home;
+        }
         self.dock.update(cx, |dock, cx| dock.set_state(state, cx));
         self.bar.update(cx, |bar, cx| bar.set_state(bar_state, cx));
     }
@@ -648,6 +641,23 @@ impl Home {
             self.sync(cx);
         }
     }
+}
+
+fn bar_host(host: &SharedString, status: &api::Status) -> (SharedString, bool) {
+    if !status.server {
+        let at_home =
+            host.starts_with("local.") || host.ends_with(".local") || host.as_ref() == "localhost";
+        return (host.clone(), at_home);
+    }
+    if !status.cloud {
+        return (host.clone(), true);
+    }
+    let (rest, at_home) = match host.strip_prefix("local.") {
+        Some(rest) => (rest, true),
+        None => (host.as_ref(), false),
+    };
+    let name = rest.split('.').next().unwrap_or(rest);
+    (name.to_owned().into(), at_home)
 }
 
 impl Render for Home {

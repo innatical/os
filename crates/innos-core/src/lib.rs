@@ -15,6 +15,8 @@ pub mod api;
 pub mod apps;
 #[cfg(feature = "desktop")]
 pub mod auth;
+#[cfg(feature = "server")]
+pub mod autoscale;
 pub mod client;
 #[cfg(feature = "desktop")]
 pub mod cloud;

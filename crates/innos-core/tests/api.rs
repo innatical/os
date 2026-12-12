@@ -3309,7 +3309,7 @@ async fn databases_get_a_password_and_hand_their_address_to_services() {
         .await;
     a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
         .await;
-    let source = "[databases.main]\nengine = \"postgres\"\n\n[services.web]\ncompose = \"services: {x: {image: y}}\"\ndatabases = [\"main\"]\n";
+    let source = "[databases.main]\nengine = \"postgres\"\n\n[services.web]\nimage = \"y\"\ndatabases = [\"main\"]\n";
     let (status, reply) = a
         .call("PUT", "/api/deploy", &token, json!({ "source": source }))
         .await;
@@ -3346,10 +3346,14 @@ async fn databases_get_a_password_and_hand_their_address_to_services() {
 
     let compose = fs::read_to_string(a.dir.join("apps/web/compose.yaml")).unwrap();
     assert!(
-        compose.contains(&url),
-        "services get DATABASE_URL: {compose}"
+        !compose.contains(&url),
+        "services don't get the admin login: {compose}"
     );
-    assert!(compose.contains("\"PGHOST\":\"main.innos\""), "{compose}");
+    assert!(
+        compose.contains("postgres://web:") && compose.contains("@main.innos:5432/web"),
+        "services get their own database: {compose}"
+    );
+    assert!(compose.contains("\"PGHOST\": \"main.innos\""), "{compose}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3421,14 +3425,13 @@ async fn deploys_apps_across_the_cluster_from_a_file() {
             "POST",
             "/api/deploy/plan",
             &token,
-            json!({ "source": "[apps.Web]\ncompose = \"x\"" }),
+            json!({ "source": "[apps.Web]\nimage = \"x\"" }),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(reply["problems"][0]["app"], "Web");
 
-    let on =
-        |server: &str| format!("[apps.web]\ncompose = \"services: {{}}\"\non = \"{server}\"\n");
+    let on = |server: &str| format!("[apps.web]\nimage = \"x\"\non = \"{server}\"\n");
     let (status, reply) = a
         .call(
             "POST",
@@ -3464,8 +3467,7 @@ async fn deploys_apps_across_the_cluster_from_a_file() {
     let (_, apps) = a.get(&on_b, &token).await;
     assert!(apps[0]["revision"].is_string(), "{apps}");
 
-    let services =
-        format!("[services.web]\ncompose = \"services: {{x: {{image: y}}}}\"\non = \"{b_id}\"\n");
+    let services = format!("[services.web]\nimage = \"y\"\non = \"{b_id}\"\n");
     a.call("PUT", "/api/deploy", &token, json!({ "source": services }))
         .await;
     let (_, reply) = a.get("/api/deploy", &token).await;
@@ -3479,7 +3481,7 @@ async fn deploys_apps_across_the_cluster_from_a_file() {
     );
     let compose = fs::read_to_string(b.dir.join("apps/web/compose.yaml")).unwrap();
     assert!(
-        compose.contains("image: y"),
+        compose.contains("\"image\": \"y\""),
         "a new compose file is applied: {compose}"
     );
 
@@ -3490,9 +3492,8 @@ async fn deploys_apps_across_the_cluster_from_a_file() {
     assert_eq!(reply["history"][1]["status"], "replaced");
     let services_release = reply["history"][0]["id"].clone();
 
-    let secret = format!(
-        "[services.web]\ncompose = \"services: {{x: {{image: y}}}}\"\non = \"{b_id}\"\nsecrets = [\"DB_PASSWORD\"]\n"
-    );
+    let secret =
+        format!("[services.web]\nimage = \"y\"\non = \"{b_id}\"\nsecrets = [\"DB_PASSWORD\"]\n");
     a.call("PUT", "/api/deploy", &token, json!({ "source": secret }))
         .await;
     let (_, reply) = a.get("/api/deploy", &token).await;
@@ -3650,7 +3651,7 @@ async fn deploys_apps_across_the_cluster_from_a_file() {
             "PUT",
             "/api/deploy",
             &token,
-            json!({ "source": "[services.api]\ncompose = \"deploy/api.yaml\"" }),
+            json!({ "source": "[services.api]\nbuild = \"api\"" }),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -3926,7 +3927,7 @@ async fn marks_entry_servers_and_connects_a_tunnel() {
     a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
         .await;
     let me = a.cluster.me().await.unwrap().to_string();
-    let source = "[services.web]\ncompose = \"services: {x: {image: y}}\"\ndomains = [\"App.Example.com\"]\n";
+    let source = "[services.web]\nimage = \"y\"\nport = 8080\ndomains = [\"App.Example.com\"]\n";
     let (status, reply) = a
         .call("PUT", "/api/deploy", &token, json!({ "source": source }))
         .await;

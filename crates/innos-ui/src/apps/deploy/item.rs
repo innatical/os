@@ -10,8 +10,8 @@ use gpui::{
 use super::{
     secrets::ServiceSecrets,
     shared::{
-        Busy, Container, Done, Live, card, dot, facts, gather, heading, health, hint, kind_badge,
-        level_dot, level_text, red_text, server_state, short, steps, totals,
+        Busy, Container, Done, Live, ago, card, dot, facts, gather, heading, health, hint,
+        kind_badge, level_dot, level_text, red_text, server_state, short, steps, totals,
     },
 };
 use crate::{
@@ -49,6 +49,35 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .filter(|d| d.app == item.name)
         .map(|d| d.domain.clone())
         .collect();
+    let copies = match item.scale {
+        None => item.copies.to_string(),
+        Some(scale) => {
+            let targets: Vec<String> = [("CPU", scale.cpu), ("memory", scale.memory)]
+                .into_iter()
+                .filter_map(|(what, target)| Some(format!("{what} near {}%", target?)))
+                .collect();
+            format!(
+                "{} now, {} to {} to keep {}",
+                item.copies,
+                scale.min,
+                scale.max,
+                targets.join(" and ")
+            )
+        }
+    };
+    let scaled = view
+        .activity
+        .as_ref()
+        .and_then(|a| a.scaled.get(&item.name))
+        .map(|s| {
+            format!(
+                "From {} to {} copies {}, at {}% CPU",
+                s.from,
+                s.to,
+                ago(Some(s.at)),
+                (s.usage.cpu * 100.).round() as i64
+            )
+        });
     let reach = if item.ports.is_empty() {
         "No open ports yet".to_owned()
     } else {
@@ -66,7 +95,7 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .child(facts(
             vec![
                 ("Runs on".into(), on),
-                ("Copies".into(), item.copies.to_string()),
+                ("Copies".into(), copies),
                 ("If a server goes offline".into(), heal),
                 (
                     "Group".into(),
@@ -89,7 +118,10 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
                     },
                 ),
                 ("Other services reach it at".into(), reach),
-            ],
+            ]
+            .into_iter()
+            .chain(scaled.map(|s| ("Last scaled".into(), s)))
+            .collect(),
             0,
             theme,
         ))

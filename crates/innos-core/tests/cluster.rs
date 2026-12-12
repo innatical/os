@@ -1257,3 +1257,68 @@ async fn a_standby_primary_becomes_a_voter_and_leads() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_the_cluster_made_joins_itself_and_never_votes() {
+    use innos::{
+        autoscale::{Cloud, DigitalOcean},
+        cluster::{AutoscaleChange, Made},
+    };
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let made = Node::new().await;
+    fs::remove_file(made.dir.join("edition")).unwrap();
+    a.cluster.create("Docky").await.unwrap();
+    b.cluster
+        .join(&a.cluster.token().await.unwrap())
+        .await
+        .unwrap();
+    let (token, ticket) = a
+        .cluster
+        .ticket_lasting(Duration::from_secs(1800))
+        .await
+        .unwrap();
+    a.cluster
+        .autoscale_change(AutoscaleChange::Made {
+            name: "innos-test".into(),
+            made: Box::new(Made {
+                cloud: Cloud::DigitalOcean(DigitalOcean {
+                    region: "nyc3".into(),
+                    size: "s-1vcpu-1gb".into(),
+                    image: None,
+                    vpc: None,
+                    tags: Vec::new(),
+                    ssh_keys: Vec::new(),
+                }),
+                ticket,
+                created_at: 0,
+                node: None,
+                draining: false,
+            }),
+        })
+        .await
+        .unwrap();
+    fs::write(made.dir.join("join"), format!("{token}\n")).unwrap();
+    made.cluster.join_when_made();
+    eventually("the made server links to its record", || async {
+        let state = a.cluster.autoscale_state().await.unwrap_or_default();
+        state.servers["innos-test"].node.is_some()
+    })
+    .await;
+    eventually("the made server forgets its ticket", || async {
+        !made.dir.join("join").exists()
+    })
+    .await;
+    let node = a.cluster.autoscale_state().await.unwrap().servers["innos-test"]
+        .node
+        .unwrap()
+        .to_string();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let view = a.view().await;
+    assert_eq!(view.servers.len(), 3);
+    for server in &view.servers {
+        let voter = server.role == Role::Voter;
+        assert_eq!(voter, server.me, "{} voting: {voter}", server.name);
+    }
+    assert!(view.servers.iter().any(|s| s.id == node));
+}

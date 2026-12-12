@@ -345,6 +345,7 @@ async fn host(
     ));
     cluster.replicate(store, Some(innos::accounts::Accounts::system()));
     cluster.resume().await;
+    cluster.join_when_made();
     let sync = Arc::new(innos::sync::Syncer::new(
         data_dir,
         &config.files_root,

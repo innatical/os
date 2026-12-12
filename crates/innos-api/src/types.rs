@@ -853,6 +853,8 @@ pub struct DeployedServer {
     pub status: Option<String>,
     pub version: Option<String>,
     pub revision: Option<String>,
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -957,6 +959,8 @@ pub struct DeployedItem {
     #[serde(default)]
     pub copies: u32,
     #[serde(default)]
+    pub scale: Option<Scale>,
+    #[serde(default)]
     pub secrets: Vec<String>,
     #[serde(default)]
     pub heal_after: Option<i64>,
@@ -966,6 +970,51 @@ pub struct DeployedItem {
     pub ports: Vec<u32>,
     #[serde(default)]
     pub servers: Vec<DeployedServer>,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Scale {
+    pub min: u32,
+    pub max: u32,
+    pub cpu: Option<u32>,
+    pub memory: Option<u32>,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Scaled {
+    pub from: u32,
+    pub to: u32,
+    pub at: i64,
+    pub usage: ScaledUsage,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ScaledUsage {
+    pub cpu: f64,
+    pub memory: f64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Autoscale {
+    pub cloud: Option<String>,
+    #[serde(default)]
+    pub secrets: Option<Vec<String>>,
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+    pub idle_after: Option<i64>,
+    #[serde(default)]
+    pub servers: Vec<MadeServer>,
+    pub problem: Option<String>,
+    pub retry_at: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct MadeServer {
+    pub name: String,
+    pub cloud: String,
+    pub node: Option<String>,
+    pub created_at: i64,
+    pub draining: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1108,6 +1157,8 @@ pub struct Activity {
     pub git: Option<GitCheck>,
     #[serde(default)]
     pub issuing: std::collections::BTreeMap<String, Issuing>,
+    #[serde(default)]
+    pub scaled: std::collections::BTreeMap<String, Scaled>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1143,6 +1194,8 @@ pub struct Deployment {
     pub traffic: Traffic,
     #[serde(default)]
     pub activity: Option<Activity>,
+    #[serde(default)]
+    pub autoscale: Option<Autoscale>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]

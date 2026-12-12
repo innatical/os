@@ -30,6 +30,9 @@ impl Cluster {
             if membership.membership().get_node(&id).is_none() {
                 return Err(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"));
             }
+            if running.shared.borrow().autoscale.temporary().contains(&id) {
+                return Err(AppError::Api(StatusCode::CONFLICT, "server_temporary"));
+            }
         }
         self.write(Command::SetPrimary(server)).await
     }

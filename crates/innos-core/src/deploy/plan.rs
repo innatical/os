@@ -18,6 +18,7 @@ pub struct World {
     pub retired: BTreeSet<String>,
     pub revisions: BTreeMap<String, String>,
     pub secrets: BTreeMap<String, BTreeSet<String>>,
+    pub accounts: BTreeMap<String, BTreeSet<String>>,
     pub locked: bool,
     pub hurry: BTreeSet<String>,
     pub writers: BTreeMap<String, u64>,
@@ -31,6 +32,8 @@ pub struct Server {
     pub offline_for: Duration,
     pub primary: bool,
     pub entry_only: bool,
+    pub temporary: bool,
+    pub draining: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +180,7 @@ pub struct Note {
 pub struct Plan {
     pub steps: Vec<Step>,
     pub notes: Vec<Note>,
+    pub short: usize,
 }
 
 pub fn plan(spec: &Spec, world: &World) -> Plan {
@@ -282,13 +286,18 @@ fn plan_app(
     let unready: Vec<&str> = wanted
         .databases
         .iter()
-        .filter(|db| {
-            !world
+        .filter(|(db, _)| {
+            let password = world
                 .secrets
                 .get(*db)
-                .is_some_and(|have| have.contains("PASSWORD"))
+                .is_some_and(|have| have.contains("PASSWORD"));
+            let account = world
+                .accounts
+                .get(*db)
+                .is_none_or(|have| have.contains(app));
+            !(password && account)
         })
-        .map(String::as_str)
+        .map(|(db, _)| db.as_str())
         .collect();
     if !unready.is_empty() {
         let text = if world.locked {
@@ -310,7 +319,7 @@ fn plan_app(
         return;
     }
     let eligible = |server: &Server| match &wanted.on {
-        Placement::Any => !server.entry_only,
+        Placement::Any => !server.entry_only && !server.draining,
         Placement::Primary => server.primary,
         Placement::Servers(names) => names
             .iter()
@@ -337,6 +346,7 @@ fn plan_app(
             Some(s.id) != writer,
             !placed.is_some_and(|p| p.contains(&s.id)),
             !s.primary,
+            s.temporary,
             s.id,
         )
     });
@@ -374,6 +384,7 @@ fn plan_app(
             .min_by_key(|s| {
                 (
                     !s.primary,
+                    s.temporary,
                     load.get(&s.id).copied().unwrap_or(0),
                     sha256(&format!("{app}:{}", s.id)),
                 )
@@ -480,7 +491,7 @@ fn plan_app(
         note(out, text);
     }
 
-    for _ in 0..need {
+    for placed in 0..need {
         match pick(&mut taken, load) {
             Some(on) => out.steps.push(Step::Install {
                 app: app.to_owned(),
@@ -492,6 +503,9 @@ fn plan_app(
                     out,
                     "There aren't enough suitable servers online for every copy.".into(),
                 );
+                if wanted.on == Placement::Any {
+                    out.short = out.short.max(need - placed);
+                }
                 break;
             }
         }
@@ -564,6 +578,8 @@ mod tests {
             offline_for: Duration::ZERO,
             primary: false,
             entry_only: false,
+            temporary: false,
+            draining: false,
         }
     }
 
@@ -644,7 +660,7 @@ mod tests {
             from = "store:immich"
             on = "primary"
             [apps.whoami]
-            compose = "services: {}"
+            image = "traefik/whoami"
             copies = 2
             "#,
         )
@@ -835,10 +851,8 @@ mod tests {
 
     #[test]
     fn waits_for_missing_secrets() {
-        let spec = parse_toml(
-            "[services.api]\ncompose = \"services: {a: {image: x}}\"\nsecrets = [\"DB\", \"KEY\"]",
-        )
-        .unwrap();
+        let spec =
+            parse_toml("[services.api]\nimage = \"x\"\nsecrets = [\"DB\", \"KEY\"]").unwrap();
         let mut world = world();
         world
             .secrets
@@ -892,7 +906,7 @@ mod tests {
 
     #[test]
     fn updates_services_when_their_revision_or_kind_changes() {
-        let spec = parse_toml("[services.backend]\ncompose = \"deploy/backend.yaml\"").unwrap();
+        let spec = parse_toml("[services.backend]\nbuild = \".\"").unwrap();
         let mut world = world();
         let mut running = app("backend", "1.0");
         running.service = true;

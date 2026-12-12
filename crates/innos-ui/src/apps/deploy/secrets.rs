@@ -318,9 +318,7 @@ impl Render for ServiceSecrets {
                     .text_color(theme.mist)
                     .child("None. List names under")
                     .child(code("secrets", &theme))
-                    .child("in the deploy file and use them in its compose file as")
-                    .child(code("${NAME}", &theme))
-                    .child("."),
+                    .child("in the deploy file, and the service gets each one as an environment variable."),
             );
         } else {
             let mut rows = list(&theme);
@@ -512,9 +510,7 @@ impl SecretsPage {
                         .text_color(theme.mist)
                         .child("No service uses secrets yet. List names under")
                         .child(code("secrets", theme))
-                        .child("in the deploy file and use them in compose files as")
-                        .child(code("${NAME}", theme))
-                        .child("."),
+                        .child("in the deploy file, and the service gets each one as an environment variable."),
                 )
                 .into_any_element();
         }

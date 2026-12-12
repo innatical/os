@@ -103,11 +103,14 @@ pub fn channel(data_dir: &Path) -> Channel {
     }
 }
 
-fn newest(versions: &[Version], beta: bool) -> Option<&Version> {
+fn newest(versions: &[Version], channel: Channel) -> Option<&Version> {
     let current = Version::parse(VERSION)?;
+    if channel == Channel::Dev {
+        return None;
+    }
     versions
         .iter()
-        .filter(|version| beta || !version.is_beta())
+        .filter(|version| channel.betas() || !version.is_beta())
         .find(|version| **version > current)
 }
 
@@ -212,7 +215,7 @@ impl Updater {
             available: releases
                 .as_ref()
                 .ok()
-                .and_then(|versions| newest(versions, beta))
+                .and_then(|versions| newest(versions, self.channel()))
                 .map(ToString::to_string),
             unreachable: releases.is_err(),
             state,
@@ -376,11 +379,12 @@ mod tests {
             .into_iter()
             .map(|v| Version::parse(v).unwrap())
             .collect();
-        assert_eq!(newest(&versions, false).unwrap().to_string(), "998.0.0");
+        assert_eq!(newest(&versions, Channel::Ga).unwrap().to_string(), "998.0.0");
         assert_eq!(
-            newest(&versions, true).unwrap().to_string(),
+            newest(&versions, Channel::Beta).unwrap().to_string(),
             "999.0.0-beta.1"
         );
-        assert_eq!(newest(&versions[2..], true), None);
+        assert_eq!(newest(&versions[2..], Channel::Beta), None);
+        assert_eq!(newest(&versions, Channel::Dev), None);
     }
 }

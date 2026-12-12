@@ -267,6 +267,9 @@ impl Updates {
         if let Some(available) = &data.available {
             return format!("Version {available} is available.");
         }
+        if data.channel.as_deref() == Some("dev") {
+            return "Dev builds arrive when they're deployed.".into();
+        }
         if data.unreachable {
             return "Couldn't check for updates.".into();
         }
@@ -473,7 +476,7 @@ impl Render for Updates {
                     })),
                 );
             }
-            actions = actions.child(
+            actions = actions.when(data.channel.as_deref() != Some("dev"), |el| el.child(
                 button("check", "Check again", Variant::Ghost, Size::Large, &theme)
                     .border_1()
                     .border_color(theme.line)
@@ -481,7 +484,7 @@ impl Render for Updates {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.act(cx, async move |api| Ok(Some(api.update(true).await?)))
                     })),
-            );
+            ));
             page = page.child(
                 div()
                     .flex()

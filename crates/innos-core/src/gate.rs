@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -73,6 +74,7 @@ pub struct Gate {
     pub cluster: Arc<Cluster>,
     pub dashboard: Router,
     pub desktop_dev: Option<String>,
+    pub data_dir: PathBuf,
     pub tickets: Tickets,
 }
 
@@ -316,7 +318,11 @@ impl Gate {
                 }
                 Ok(self.remote.desktop().map_or_else(
                     || page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"),
-                    |origin| crate::desktop::page(&origin, &origin, &frames),
+                    |origin| {
+                        let channel = crate::update::channel(&self.data_dir);
+                        let base = crate::desktop::cloud_base(&origin, channel);
+                        crate::desktop::page(&base, &origin, &frames)
+                    },
                 ))
             }
             None => Ok(page(StatusCode::NOT_FOUND, "Not found")),

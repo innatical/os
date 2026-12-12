@@ -136,6 +136,7 @@ async fn world() -> World {
         apps: Arc::new(apps),
         cluster: innos::cluster::Cluster::new(&dir, "127.0.0.1:0".parse().unwrap(), None),
         desktop_dev: None,
+        data_dir: dir.clone(),
         tickets: Default::default(),
         dashboard: Router::new().fallback(async |user: Option<Extension<CloudUser>>| {
             user.map_or_else(
@@ -505,6 +506,7 @@ async fn websockets_pass_through() {
         cluster: world.gate.cluster.clone(),
         dashboard: Router::new(),
         desktop_dev: None,
+        data_dir: world.dir.clone(),
         tickets: Default::default(),
     });
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -620,6 +622,10 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
     assert!(policy.contains(&format!("connect-src 'self' {sources};")));
     let page = body(reply).await.to_string();
     assert!(page.contains("https://cloud.innatical.com/desktop/boot.js"));
+    fs::create_dir_all(world.dir.join("update")).unwrap();
+    fs::write(world.dir.join("update/channel"), "beta").unwrap();
+    let page = body(world.ask(ADDRESS, "/", &cookie).await).await.to_string();
+    assert!(page.contains("https://cloud.innatical.com/desktop/beta/boot.js"));
     let reply = world.ask(ADDRESS, "/index.html", &cookie).await;
     assert_eq!(reply.status(), StatusCode::NOT_FOUND);
 

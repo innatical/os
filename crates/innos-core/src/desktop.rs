@@ -128,7 +128,7 @@ impl Desktop {
         if let Some(origin) = &self.dev {
             return Some(dev_page(origin, frames));
         }
-        self.current().map(|_| page("", "'self'", frames))
+        self.current().map(|_| page("/desktop", "'self'", frames))
     }
 
     pub fn file(&self, path: &str) -> Option<Response> {
@@ -305,13 +305,20 @@ fn shell_page(title: &str, script: &str, sources: &str, frames: &str) -> Respons
     (headers, html).into_response()
 }
 
-pub fn page(origin: &str, sources: &str, frames: &str) -> Response {
+pub fn page(base: &str, sources: &str, frames: &str) -> Response {
     shell_page(
         "innatical",
-        &format!("{origin}/desktop/{ENTRY}"),
+        &format!("{base}/{ENTRY}"),
         &format!("{sources} {CDN}"),
         frames,
     )
+}
+
+pub fn cloud_base(origin: &str, channel: Channel) -> String {
+    match channel.segment() {
+        "" => format!("{origin}/desktop"),
+        segment => format!("{origin}/desktop/{segment}"),
+    }
 }
 
 pub fn dev_page(origin: &str, frames: &str) -> Response {

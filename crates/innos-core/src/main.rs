@@ -389,6 +389,7 @@ fn serve_hosting(
         cluster: server.cluster.clone(),
         dashboard: app.clone(),
         desktop_dev,
+        data_dir: data_dir.to_path_buf(),
         tickets: Default::default(),
     });
     let local = Local {

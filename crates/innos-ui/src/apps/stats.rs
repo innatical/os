@@ -339,7 +339,7 @@ impl Stats {
             .gap_3()
             .p_4()
             .rounded_2xl()
-            .bg(theme.foreground.alpha(0.035))
+            .bg(theme.card)
             .hover(move |s| s.bg(hover))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
@@ -997,7 +997,7 @@ impl Stats {
                         .gap_3()
                         .p_4()
                         .rounded_2xl()
-                        .bg(theme.foreground.alpha(0.035))
+                        .bg(theme.card)
                         .child(
                             div()
                                 .flex()

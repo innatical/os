@@ -273,7 +273,7 @@ fn color_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Di
             .gap_4()
             .p_4()
             .rounded_2xl()
-            .bg(theme.foreground.alpha(0.035))
+            .bg(theme.card)
             .when(!found.is_empty(), |el| {
                 el.child(
                     div()

@@ -1184,7 +1184,7 @@ impl Render for Apps {
                     .gap_3()
                     .pt_6()
                     .border_t_1()
-                    .border_color(theme.line)
+                    .border_color(theme.border)
                     .child(
                         div()
                             .flex()

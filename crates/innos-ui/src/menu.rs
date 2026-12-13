@@ -83,7 +83,7 @@ pub fn menu_reporting(
         .flex_col()
         .rounded(px(18.))
         .border_1()
-        .border_color(theme.line)
+        .border_color(theme.border)
         .bg(theme.panel)
         .shadow_lg()
         .text_color(theme.foreground)

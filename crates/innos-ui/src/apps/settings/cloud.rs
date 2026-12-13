@@ -137,7 +137,7 @@ impl Account {
     fn outline(&self, id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
         button(id, label, Variant::Ghost, Size::Default, theme)
             .border_1()
-            .border_color(theme.line)
+            .border_color(theme.border)
             .when(self.pending, |el| el.opacity(0.5))
     }
 

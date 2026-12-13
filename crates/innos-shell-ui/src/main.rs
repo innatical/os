@@ -52,6 +52,12 @@ fn preview() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("gallery") {
             let start = args.get(1).cloned();
+            let dark = args.iter().any(|a| a == "dark");
+            if let Some(accent) = args.iter().skip(2).find(|a| *a != "dark" && *a != "light") {
+                cx.set_global(ui::Theme::new(ui::Accent::named(accent), dark));
+            } else if dark {
+                cx.set_global(ui::Theme::new(ui::Accent::INNDIGO, true));
+            }
             cx.open_window(options, move |_, cx| cx.new(|cx| GalleryPreview::new(start.as_deref(), cx)))
                 .detach_and_log_err(cx);
         } else {

@@ -69,12 +69,8 @@ impl Select {
             .px_4()
             .rounded_full()
             .border_1()
-            .border_color(if open {
-                theme.primary
-            } else {
-                theme.foreground.alpha(0.1)
-            })
-            .bg(theme.background.alpha(0.6))
+            .border_color(if open { theme.primary } else { theme.primary.alpha(0.) })
+            .bg(theme.field)
             .text_size(px(if self.height >= 40. { 16. } else { 14. }))
             .disabled(self.disabled)
             .when(!self.disabled, |el| {
@@ -103,7 +99,7 @@ impl Select {
                 .flex_col()
                 .rounded(px(20.))
                 .border_1()
-                .border_color(theme.line)
+                .border_color(theme.border)
                 .bg(theme.panel)
                 .shadow_lg()
                 .text_color(theme.foreground)

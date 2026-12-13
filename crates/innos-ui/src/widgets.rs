@@ -137,7 +137,7 @@ pub fn button(
             .hover(move |s| s.bg(raised)),
         Variant::Outline => base
             .border_1()
-            .border_color(line)
+            .border_color(theme.border)
             .text_color(theme.foreground)
             .hover(move |s| s.bg(raised)),
         Variant::Destructive => {
@@ -166,7 +166,11 @@ pub fn switch(
     theme: &Theme,
 ) -> Stateful<gpui::Div> {
     let primary = theme.primary;
-    let knob = if theme.dark && on { Color::WHITE } else { theme.background };
+    let knob = match (theme.dark, on) {
+        (true, true) => Color::WHITE,
+        (true, false) => theme.mist,
+        (false, _) => theme.background,
+    };
     div()
         .id(id)
         .flex_none()
@@ -206,7 +210,7 @@ pub fn checkbox(
         })
         .when(!on, |el| {
             el.border_color(theme.foreground.alpha(0.3))
-                .bg(theme.background)
+                .bg(theme.field)
         })
 }
 

@@ -458,7 +458,7 @@ impl Secrets {
             .rounded_2xl()
             .border_1()
             .border_dashed()
-            .border_color(theme.line)
+            .border_color(theme.border)
             .child(icon("lock").size_6().text_color(theme.mist))
             .child(div().font_weight(FontWeight::MEDIUM).child(pick(
                 "These secrets are locked on this server",

@@ -176,7 +176,7 @@ impl Render for Power {
             actions = actions.child(
                 button(action, label, Variant::Ghost, Size::Default, &theme)
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(theme.border)
                     .on_click(move |_, _, cx| {
                         if title.is_empty() {
                             let _ = this.update(cx, |this, cx| this.act(action, cx));

@@ -52,6 +52,9 @@ pub struct Theme {
     pub raised: Color,
     pub line: Color,
     pub card_surface: Color,
+    pub card: Color,
+    pub field: Color,
+    pub border: Color,
     /// The thin edge around app icons and the home screen's widgets.
     pub outline: Color,
     pub destructive: Color,
@@ -70,10 +73,11 @@ impl Theme {
             Color::hex(0x020a1b)
         };
         let base = if dark { accent.dark } else { accent.light };
+        let (_, chroma, hue) = accent.color.oklch();
         let mist = if dark {
-            accent.soft.mix_oklch(30.0, Color::hex(0xa7adb8))
+            Color::from_oklch(0.77, (chroma * 0.16).min(0.035), hue)
         } else {
-            accent.color.mix_oklch(25.0, Color::hex(0x555b66))
+            Color::from_oklch(0.48, (chroma * 0.3).min(0.06), hue)
         };
         let surface = if dark {
             accent.color.mix_oklch(6.0, accent.dark)
@@ -113,6 +117,13 @@ impl Theme {
             } else {
                 Color::WHITE
             },
+            card: if dark {
+                accent.color.mix_oklch(20.0, accent.dark)
+            } else {
+                foreground.alpha(0.035)
+            },
+            border: foreground.alpha(if dark { 0.14 } else { 0.12 }),
+            field: if dark { foreground.alpha(0.07) } else { accent.dark.alpha(0.05) },
             destructive: Color::hex(0xef4444),
             series_2: if dark {
                 Color::hex(0xe76624)

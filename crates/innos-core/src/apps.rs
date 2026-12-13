@@ -861,11 +861,20 @@ impl Apps {
             success = &mut pulling => success,
             () = sizes => pulling.await,
         }?;
-        if success {
-            Ok(())
-        } else {
-            Err(AppError::Compose(pull.lock().unwrap().problem()))
+        if !success {
+            return Err(AppError::Compose(pull.lock().unwrap().problem()));
         }
+        let config = self.config(name).await?;
+        let builds = config["services"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, service)| service.get("build").is_some());
+        if builds {
+            job.step("building");
+            self.compose(name, &["build", "--pull"]).await?;
+        }
+        Ok(())
     }
 
     async fn layer_sizes(&self, name: &str) -> HashMap<String, u64> {
@@ -1253,7 +1262,11 @@ impl Apps {
             .compose_output(name, &["config", "--format", "json", "--no-env-resolution"])
             .await?;
         let config: Value = serde_json::from_slice(&config).map_err(AppError::internal)?;
-        contain::check(&config, &format!("{PREFIX}{name}")).map_err(|reason| {
+        let dir = self.app_dir(name)?;
+        let real = fs::canonicalize(&dir).await.unwrap_or_else(|_| dir.clone());
+        let dirs = [dir.to_string_lossy(), real.to_string_lossy()];
+        let dirs: Vec<&str> = dirs.iter().map(|d| d.trim_end_matches('/')).collect();
+        contain::check(&config, &format!("{PREFIX}{name}"), &dirs).map_err(|reason| {
             tracing::warn!(app = name, reason, "refused a store app");
             AppError::Compose(format!("This app isn't allowed to {reason}"))
         })

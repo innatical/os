@@ -108,6 +108,7 @@ impl Gallery {
             ("Secret", field(cx, |i| i.placeholder("Password").secret())),
             ("Multiline, 4 rows", field(cx, |i| i.placeholder("Write a few lines").rows(4))),
             ("Markdown", field(cx, |i| i.placeholder("**Bold** and _italic_").markdown().rows(3))),
+            ("Outlined", field(cx, |i| i.placeholder("Border, no fill").outlined())),
             ("Ringless", field(cx, |i| i.placeholder("Focus shows on the border").ringless())),
             ("Bare", field(cx, |i| i.placeholder("No chrome at all").bare())),
         ];
@@ -475,7 +476,7 @@ impl Gallery {
             .gap_2()
             .p_4()
             .rounded_2xl()
-            .bg(theme.foreground.alpha(0.035))
+            .bg(theme.card)
             .child(label("Card label", theme))
             .child(big("42%"))
             .child(div().h(px(40.)).child(sparkline(wave(1., 50.), theme)));
@@ -584,7 +585,7 @@ impl Gallery {
     }
 
     fn colors(&self, theme: &Theme) -> AnyElement {
-        let tokens: [(&str, Color); 21] = [
+        let tokens: [(&str, Color); 24] = [
             ("accent.color", theme.accent.color),
             ("accent.soft", theme.accent.soft),
             ("accent.dark", theme.accent.dark),
@@ -599,6 +600,9 @@ impl Gallery {
             ("raised", theme.raised),
             ("line", theme.line),
             ("card_surface", theme.card_surface),
+            ("card", theme.card),
+            ("field", theme.field),
+            ("border", theme.border),
             ("outline", theme.outline),
             ("destructive", theme.destructive),
             ("series_2", theme.series_2),

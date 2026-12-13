@@ -126,6 +126,7 @@ pub struct TextInput {
     mono: bool,
     bare: bool,
     ringless: bool,
+    outlined: bool,
     markdown: bool,
 }
 
@@ -155,6 +156,7 @@ impl TextInput {
             mono: false,
             bare: false,
             ringless: false,
+            outlined: false,
             markdown: false,
         }
     }
@@ -193,6 +195,11 @@ impl TextInput {
     /// Shows focus with the border alone, for fields inside something that clips them.
     pub fn ringless(mut self) -> Self {
         self.ringless = true;
+        self
+    }
+
+    pub fn outlined(mut self) -> Self {
+        self.outlined = true;
         self
     }
 
@@ -1242,8 +1249,12 @@ impl Render for TextInput {
             .gap_2()
             .px_4()
             .border_1()
-            .bg(theme.background)
-            .border_color(if focused { theme.primary } else { theme.line })
+            .when(!self.outlined, |el| el.bg(theme.field))
+            .border_color(match (focused, self.outlined) {
+                (true, _) => theme.primary,
+                (false, true) => theme.border,
+                (false, false) => theme.line.alpha(0.),
+            })
             .when(self.disabled, |el| el.opacity(0.5))
             .text_size(px(14.))
             .line_height(px(line))

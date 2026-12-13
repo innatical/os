@@ -455,7 +455,7 @@ impl Render for SystemPackages {
             .flex_col()
             .gap_6()
             .border_t_1()
-            .border_color(theme.line)
+            .border_color(theme.border)
             .pt_8()
             .child(
                 div()
@@ -522,7 +522,7 @@ impl Render for SystemPackages {
                                 &theme,
                             )
                             .border_1()
-                            .border_color(theme.line)
+                            .border_color(theme.border)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.act(cx, async move |api| {
                                     api.resume_system_updates().await.map(drop)
@@ -537,7 +537,7 @@ impl Render for SystemPackages {
             .flex_col()
             .rounded(px(16.))
             .border_1()
-            .border_color(theme.line);
+            .border_color(theme.border);
         for (i, server) in data.servers.iter().enumerate() {
             let (status, bad) = server_status(server, &data);
             let distro = server
@@ -558,7 +558,7 @@ impl Render for SystemPackages {
                     .gap_4()
                     .px_4()
                     .py_3()
-                    .when(i > 0, |el| el.border_t_1().border_color(theme.line))
+                    .when(i > 0, |el| el.border_t_1().border_color(theme.border))
                     .child(
                         div()
                             .flex()
@@ -621,7 +621,7 @@ impl Render for SystemPackages {
                     &theme,
                 )
                 .border_1()
-                .border_color(theme.line)
+                .border_color(theme.border)
                 .when(self.pending, |el| el.opacity(0.5))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.act(cx, async move |api| api.check_packages().await.map(drop))

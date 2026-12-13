@@ -7,6 +7,7 @@ static EMPTY: LazyLock<Map<String, Value>> = LazyLock::new(Map::new);
 const TOP: &[&str] = &["name", "services", "volumes", "networks"];
 
 const SERVICE: &[&str] = &[
+    "build",
     "cap_add",
     "cap_drop",
     "command",
@@ -162,7 +163,42 @@ fn deploy(value: &Value) -> Checked {
     Ok(())
 }
 
-fn service(name: &str, value: &Value, services: &Map<String, Value>) -> Checked {
+fn build(value: &Value, dirs: &[&str]) -> Checked {
+    let build = object(value, "build")?;
+    only(build, &["context", "dockerfile_inline", "args"], "build")?;
+    let context = build.get("context").and_then(Value::as_str);
+    if !context.is_some_and(|c| dirs.contains(&c.trim_end_matches('/'))) {
+        return Err("build from files on the server".into());
+    }
+    let Some(dockerfile) = build.get("dockerfile_inline").and_then(Value::as_str) else {
+        return Err("build without a dockerfile_inline".into());
+    };
+    for line in dockerfile.lines() {
+        let mut words = line.split_whitespace();
+        let instruction = words.next().unwrap_or_default().to_ascii_uppercase();
+        if line.contains("--mount") {
+            return Err("mount files while building".into());
+        }
+        match instruction.as_str() {
+            "COPY" | "ADD" => return Err("copy files from the server into an image".into()),
+            "FROM" => {
+                let image = words.find(|w| !w.starts_with("--")).unwrap_or_default();
+                if !image.contains("@sha256:") {
+                    return Err(format!("build from {image} without pinning it"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn service(
+    name: &str,
+    value: &Value,
+    services: &Map<String, Value>,
+    dirs: &[&str],
+) -> Checked {
     let service = object(value, name)?;
     let field = |key: &str| service.get(key).unwrap_or(&Value::Null);
     only(service, SERVICE, &format!("service {name}"))?;
@@ -184,6 +220,9 @@ fn service(name: &str, value: &Value, services: &Map<String, Value>) -> Checked 
     if let Some(value) = service.get("deploy") {
         deploy(value)?;
     }
+    if let Some(value) = service.get("build") {
+        build(value, dirs)?;
+    }
     for option in field("security_opt").as_array().into_iter().flatten() {
         let option = option.as_str().unwrap_or_default().replace('=', ":");
         if option != "no-new-privileges" && option != "no-new-privileges:true" {
@@ -203,7 +242,7 @@ fn service(name: &str, value: &Value, services: &Map<String, Value>) -> Checked 
     Ok(())
 }
 
-pub fn check(config: &Value, project: &str) -> Checked {
+pub fn check(config: &Value, project: &str, dirs: &[&str]) -> Checked {
     let top = object(config, "compose.yaml")?;
     only(top, TOP, "compose.yaml")?;
     if top.get("name").and_then(Value::as_str) != Some(project) {
@@ -213,7 +252,7 @@ pub fn check(config: &Value, project: &str) -> Checked {
     owned(object(&config["networks"], "networks")?, project, "network")?;
     let services = object(&config["services"], "services")?;
     for (name, value) in services {
-        service(name, value, services)?;
+        service(name, value, services, dirs)?;
     }
     Ok(())
 }
@@ -248,12 +287,14 @@ mod tests {
     fn refused(change: impl FnOnce(&mut Value)) -> String {
         let mut config = freshrss();
         change(&mut config);
-        check(&config, "innos-freshrss").unwrap_err()
+        check(&config, "innos-freshrss", DIRS).unwrap_err()
     }
+
+    const DIRS: &[&str] = &["/var/lib/innos/apps/freshrss"];
 
     #[test]
     fn allows_ordinary_apps() {
-        assert_eq!(check(&freshrss(), "innos-freshrss"), Ok(()));
+        assert_eq!(check(&freshrss(), "innos-freshrss", DIRS), Ok(()));
     }
 
     #[test]
@@ -289,7 +330,7 @@ mod tests {
         ] {
             let mut config = freshrss();
             config["services"]["freshrss"] = json!({ "image": "x:1", key: value });
-            assert!(check(&config, "innos-freshrss").is_err(), "{key}");
+            assert!(check(&config, "innos-freshrss", DIRS).is_err(), "{key}");
         }
         let bind = json!([{ "type": "bind", "source": "/", "target": "/host" }]);
         refused(|c| c["services"]["freshrss"]["volumes"] = bind);
@@ -306,5 +347,31 @@ mod tests {
         refused(|c| c["networks"]["default"]["name"] = json!("innos-other_default"));
         refused(|c| c["configs"] = json!({ "x": { "file": "/etc/shadow" } }));
         refused(|c| c["name"] = json!("innos-vaultwarden"));
+    }
+
+    #[test]
+    fn builds_only_from_a_pinned_inline_dockerfile() {
+        let pinned = format!("FROM alpine:3.25.0@sha256:{}\nARG VERSION\nRUN wget x\n", "0".repeat(64));
+        let built = |build: Value| {
+            let mut config = freshrss();
+            config["services"]["freshrss"]["build"] = build;
+            check(&config, "innos-freshrss", DIRS)
+        };
+        let context = DIRS[0];
+        assert_eq!(
+            built(json!({ "context": context, "dockerfile_inline": pinned, "args": { "VERSION": "1" } })),
+            Ok(())
+        );
+        for bad in [
+            json!({ "context": "/", "dockerfile_inline": pinned }),
+            json!({ "context": context, "dockerfile": "Dockerfile" }),
+            json!({ "context": context, "dockerfile_inline": pinned, "network": "host" }),
+            json!({ "context": context, "dockerfile_inline": "FROM alpine:3.25.0\n" }),
+            json!({ "context": context, "dockerfile_inline": format!("{pinned}COPY compose.yaml /x\n") }),
+            json!({ "context": context, "dockerfile_inline": format!("{pinned}add . /x\n") }),
+            json!({ "context": context, "dockerfile_inline": format!("{pinned}RUN --mount=type=bind,target=/x cat /x\n") }),
+        ] {
+            assert!(built(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

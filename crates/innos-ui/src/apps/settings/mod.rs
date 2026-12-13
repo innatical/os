@@ -359,7 +359,7 @@ impl Settings {
         let host = cx.global::<Session>().host.clone();
         let out = button("sign-out", "Sign out", Variant::Ghost, Size::Default, theme)
             .border_1()
-            .border_color(theme.line)
+            .border_color(theme.border)
             .when(self.pending, |el| el.opacity(0.5))
             .on_click(cx.listener(|this, _, window, cx| this.sign_out(false, window, cx)));
         div()
@@ -412,7 +412,7 @@ impl Settings {
             theme,
         )
         .border_1()
-        .border_color(theme.line)
+        .border_color(theme.border)
         .on_click(cx.listener(|this, _, window, cx| this.sign_out(false, window, cx)));
         let detail = if link.local {
             if remote.local {
@@ -438,7 +438,7 @@ impl Settings {
             theme,
         )
         .border_1()
-        .border_color(theme.line)
+        .border_color(theme.border)
         .when(self.pending, |el| el.opacity(0.5))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.run(cx, async move |api| {

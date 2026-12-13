@@ -156,7 +156,7 @@ pub fn card(width: f32, theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .p_6()
         .rounded(px(32.))
         .border_1()
-        .border_color(theme.line)
+        .border_color(theme.border)
         .bg(theme.background)
         .text_color(theme.foreground)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

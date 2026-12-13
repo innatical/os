@@ -176,7 +176,7 @@ pub fn markdown(text: &str, theme: &Theme) -> AnyElement {
             div()
                 .pl_3()
                 .border_l_2()
-                .border_color(theme.line)
+                .border_color(theme.border)
                 .text_color(theme.mist)
                 .child(row)
         } else {

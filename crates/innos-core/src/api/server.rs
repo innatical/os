@@ -346,13 +346,15 @@ fn checked(settings: BTreeMap<String, String>) -> Result<BTreeMap<String, String
     Ok(settings)
 }
 
-fn pinned(version: &str, digest: Option<String>) -> Result<String> {
+fn pinned(version: &str, digest: Option<String>, compose: &str) -> Result<String> {
     if !template::valid_version(version) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_version"));
     }
-    match digest.filter(|d| template::valid_digest(d)) {
-        Some(digest) => Ok(template::pinned(version, &digest)),
-        None => Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_digest")),
+    let digest = digest.filter(|d| !d.is_empty());
+    match digest {
+        None if compose.contains("dockerfile_inline") => Ok(version.to_owned()),
+        Some(digest) if template::valid_digest(&digest) => Ok(template::pinned(version, &digest)),
+        _ => Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_digest")),
     }
 }
 
@@ -360,7 +362,7 @@ fn from_store(body: &mut Install) -> Result<Option<FromStore>> {
     let Some(version) = body.version.take() else {
         return Ok(None);
     };
-    let version = pinned(&version, body.digest.take())?;
+    let version = pinned(&version, body.digest.take(), &body.compose)?;
     Ok(Some(FromStore {
         version,
         timezone: body.timezone.take().unwrap_or_default(),
@@ -414,7 +416,7 @@ async fn change_version(
     Json(body): Json<ChangeVersion>,
 ) -> Result<StatusCode> {
     let to = FromStore {
-        version: pinned(&body.version, body.digest)?,
+        version: pinned(&body.version, body.digest, &body.compose)?,
         timezone: body.timezone.unwrap_or_default(),
         web_port: None,
         settings: checked(body.settings)?,

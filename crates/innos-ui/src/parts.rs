@@ -153,7 +153,7 @@ pub fn pills<T: Copy + PartialEq + 'static>(
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(on, |el| {
-                    el.bg(theme.background)
+                    el.bg(if theme.dark { theme.line } else { theme.background })
                         .text_color(theme.foreground)
                         .shadow_sm()
                 })

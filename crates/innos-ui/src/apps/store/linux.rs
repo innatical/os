@@ -70,7 +70,7 @@ fn runs(app: &LinuxApp, arch: Option<&str>) -> bool {
 }
 
 fn card_bg(theme: &Theme) -> crate::color::Color {
-    theme.foreground.alpha(0.035)
+    theme.card
 }
 
 pub struct LinuxApps {

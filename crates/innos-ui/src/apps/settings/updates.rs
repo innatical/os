@@ -384,7 +384,7 @@ impl Updates {
             .flex_col()
             .gap_4()
             .border_t_1()
-            .border_color(theme.line)
+            .border_color(theme.border)
             .pt_8()
             .child(
                 div()
@@ -445,7 +445,7 @@ impl Render for Updates {
                         div().child(
                             button("dismiss", "Dismiss", Variant::Ghost, Size::Default, &theme)
                                 .border_1()
-                                .border_color(theme.line)
+                                .border_color(theme.border)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.act(cx, async move |api| {
                                         api.dismiss_update().await?;
@@ -482,7 +482,7 @@ impl Render for Updates {
             actions = actions.when(data.channel.as_deref() != Some("dev"), |el| el.child(
                 button("check", "Check again", Variant::Ghost, Size::Large, &theme)
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(theme.border)
                     .when(self.pending, |el| el.opacity(0.5))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.act(cx, async move |api| Ok(Some(api.update(true).await?)))

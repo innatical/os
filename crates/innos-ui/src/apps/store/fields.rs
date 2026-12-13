@@ -231,7 +231,7 @@ impl Fields {
                     .h(px(44.))
                     .rounded_full()
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(theme.border)
                     .child(
                         icon_button(SharedString::from(format!("less-{}", s.id)), "minus", theme)
                             .disabled(off || less)
@@ -259,7 +259,7 @@ impl Fields {
                     .h(px(44.))
                     .rounded_full()
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(theme.border)
                     .overflow_hidden();
                 for (i, choice) in s.choices.iter().enumerate() {
                     let on = choice.value == value;
@@ -272,7 +272,7 @@ impl Fields {
                             .px_4()
                             .text_size(px(14.))
                             .font_weight(FontWeight::MEDIUM)
-                            .when(i > 0, |el| el.border_l_1().border_color(theme.line))
+                            .when(i > 0, |el| el.border_l_1().border_color(theme.border))
                             .when(on, |el| el.bg(theme.raised))
                             .when(!off, |el| {
                                 el.cursor_pointer()

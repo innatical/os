@@ -134,7 +134,7 @@ impl Chart {
                 .py(px(6.))
                 .rounded_xl()
                 .border_1()
-                .border_color(theme.line)
+                .border_color(theme.border)
                 .bg(theme.background)
                 .shadow_sm()
                 .text_size(px(14.))

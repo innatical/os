@@ -209,8 +209,11 @@ impl From<AppendReply> for AppendResult<Types> {
     }
 }
 
+pub type Addresses = Arc<std::sync::RwLock<std::collections::HashMap<u64, String>>>;
+
 pub struct Network {
     pub tls: Arc<ClientConfig>,
+    pub addresses: Addresses,
 }
 
 impl RaftNetworkFactory<Types> for Network {
@@ -218,26 +221,44 @@ impl RaftNetworkFactory<Types> for Network {
 
     async fn new_client(&mut self, target: u64, node: &Member) -> Peer {
         Peer {
+            target,
             link: Link::new(
                 &node.address,
                 &identity::node_name(target),
                 self.tls.clone(),
             ),
+            tls: self.tls.clone(),
+            addresses: self.addresses.clone(),
         }
     }
 }
 
 pub struct Peer {
+    target: u64,
     link: Link,
+    tls: Arc<ClientConfig>,
+    addresses: Addresses,
 }
 
 impl Peer {
+    fn follow_address(&mut self) {
+        let current = self
+            .addresses
+            .read()
+            .ok()
+            .and_then(|addresses| addresses.get(&self.target).cloned());
+        if let Some(address) = current.filter(|address| *address != self.link.address) {
+            self.link = Link::new(&address, &identity::node_name(self.target), self.tls.clone());
+        }
+    }
+
     async fn rpc<B: Serialize, T: DeserializeOwned>(
         &mut self,
         path: &str,
         body: &B,
         option: &RPCOption,
     ) -> Result<T, RPCError<Types>> {
+        self.follow_address();
         let reply: Result<T, RaftError<Types>> = self
             .link
             .call(path, body, option.soft_ttl())

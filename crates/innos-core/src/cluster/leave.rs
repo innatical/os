@@ -213,8 +213,13 @@ impl Cluster {
         if Self::is_leader(&running) {
             return self.set_address(&mine.fingerprint, update).await;
         }
-        if metrics.current_leader.is_some() {
-            return self.forward(&running, "/forward/address", &update).await;
+        if metrics.current_leader.is_some()
+            && self
+                .forward::<_, ()>(&running, "/forward/address", &update)
+                .await
+                .is_ok()
+        {
+            return Ok(());
         }
         for (id, member) in membership.nodes().filter(|(id, _)| **id != me) {
             let mut link = Link::new(

@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
-use crate::{DISPLAY, FONT, MONO, prefs::Prefs, theme::Theme};
+use crate::{DISPLAY, FONT, MONO, color::Color, prefs::Prefs, theme::Theme};
 
 pub const TEXTS: [(&str, &str); 6] = [
     ("greeting", "Greeting"),
@@ -77,12 +77,16 @@ fn words(prefs: &GreetingPrefs, name: Option<&str>) -> Option<String> {
     })
 }
 
+fn ink(light_behind: bool) -> Color {
+    if light_behind { Color::hex(0x020a1b) } else { Color::WHITE }
+}
+
 fn first_name(name: &str) -> &str {
     let local = name.split('@').next().unwrap_or(name);
     local.split(['.', '_', '+']).next().unwrap_or(local)
 }
 
-pub fn view(prefs: &GreetingPrefs, name: Option<&str>, theme: &Theme, scale: f32) -> Option<Div> {
+pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool>, theme: &Theme, scale: f32) -> Option<Div> {
     let text = words(prefs, name)?;
     let (family, weight) = match chosen(&prefs.font, &FONTS) {
         "soft" => (DISPLAY, FontWeight::MEDIUM),
@@ -95,10 +99,16 @@ pub fn view(prefs: &GreetingPrefs, name: Option<&str>, theme: &Theme, scale: f32
         "large" => 84.,
         _ => 60.,
     } * scale;
-    let color = match chosen(&prefs.color, &COLORS) {
-        "accent" => theme.primary,
-        "soft" => theme.chip_foreground.alpha(0.6),
-        _ => theme.chip_foreground,
+    let color = match (chosen(&prefs.color, &COLORS), light_behind) {
+        ("accent", None) => theme.primary,
+        ("accent", Some(light)) => {
+            let (_, c, h) = theme.primary.oklch();
+            if light { Color::from_oklch(0.42, c, h) } else { Color::from_oklch(0.86, c * 0.7, h) }
+        }
+        ("soft", None) => theme.chip_foreground.alpha(0.6),
+        ("soft", Some(light)) => ink(light).alpha(0.75),
+        (_, None) => theme.chip_foreground,
+        (_, Some(light)) => ink(light),
     };
     let left = chosen(&prefs.align, &ALIGNS) == "left";
     Some(
@@ -144,7 +154,8 @@ impl Render for Greeting {
         let theme = *cx.global::<Theme>();
         let prefs = cx.global::<Prefs>().look.greeting.clone();
         let name = username(cx);
-        view(&prefs, name.as_deref(), &theme, 1.).unwrap_or_else(div)
+        let light = crate::palette::light_behind_greeting(cx);
+        view(&prefs, name.as_deref(), light, &theme, 1.).unwrap_or_else(div)
     }
 }
 

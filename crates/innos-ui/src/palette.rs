@@ -23,11 +23,37 @@ struct Bin {
     b: f32,
 }
 
-pub fn colors_of(bytes: &[u8]) -> Vec<Color> {
+#[cfg(test)]
+fn colors_of(bytes: &[u8]) -> Vec<Color> {
+    read(bytes).0
+}
+
+fn read(bytes: &[u8]) -> (Vec<Color>, Option<f32>) {
     let Ok(image) = image::load_from_memory(bytes) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let small = image.thumbnail(96, 96).to_rgb8();
+    (colors_in(&small), Some(top_luminance(&small)))
+}
+
+fn top_luminance(small: &image::RgbImage) -> f32 {
+    let (w, h) = small.dimensions();
+    let lin = |c: u8| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let (mut sum, mut count) = (0.0, 0.0);
+    for y in h / 20..(h * 9 / 20).max(1) {
+        for x in w / 5..(w * 4 / 5).max(1) {
+            let p = small.get_pixel(x, y);
+            sum += 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2]);
+            count += 1.0;
+        }
+    }
+    if count > 0.0 { sum / count } else { 0.0 }
+}
+
+fn colors_in(small: &image::RgbImage) -> Vec<Color> {
     let pixels = small.pixels().len().max(1) as f32;
     let mut bins = [Bin::default(); BINS];
     let mut gray = Bin::default();
@@ -93,6 +119,7 @@ pub fn colors_of(bytes: &[u8]) -> Vec<Color> {
 pub struct WallpaperColors {
     pub source: Option<WallpaperImage>,
     pub colors: Vec<Color>,
+    pub top_luminance: Option<f32>,
 }
 
 impl gpui::Global for WallpaperColors {}
@@ -105,15 +132,28 @@ pub fn wallpaper_colors(cx: &App) -> &[Color] {
     }
 }
 
+pub fn light_behind_greeting(cx: &App) -> Option<bool> {
+    let look = &cx.try_global::<Prefs>()?.look;
+    if look.wallpaper != "custom" {
+        return None;
+    }
+    let known = cx.try_global::<WallpaperColors>()?;
+    if known.source.as_ref() != look.image.as_ref() {
+        return None;
+    }
+    // WCAG crossover: above this, dark text out-contrasts white.
+    known.top_luminance.map(|l| l > 0.18)
+}
+
 pub fn learn(source: WallpaperImage, bytes: Vec<u8>, cx: &mut App) {
     if cx.try_global::<WallpaperColors>().is_some_and(|k| k.source.as_ref() == Some(&source)) {
         return;
     }
-    let colors = cx.background_executor().spawn(async move { colors_of(&bytes) });
+    let reading = cx.background_executor().spawn(async move { read(&bytes) });
     cx.spawn(async move |cx| {
-        let colors = colors.await;
+        let (colors, top_luminance) = reading.await;
         cx.update(|cx| {
-            cx.set_global(WallpaperColors { source: Some(source), colors });
+            cx.set_global(WallpaperColors { source: Some(source), colors, top_luminance });
             follow(cx);
             cx.refresh_windows();
         });
@@ -171,6 +211,14 @@ mod tests {
     fn dark_photos_keep_their_color() {
         let colors = colors_of(&png(|x, _| if x < 60 { [8, 8, 12] } else { [40, 160, 90] }));
         assert!((hue(colors[0]) - 155.0).abs() < 12.0, "{:?}", colors[0].oklch());
+    }
+
+    #[test]
+    fn measures_the_top_of_the_image() {
+        let light = image::RgbImage::from_fn(96, 60, |_, y| if y < 30 { image::Rgb([245, 170, 80]) } else { image::Rgb([20, 20, 30]) });
+        assert!(top_luminance(&light) > 0.18);
+        let dark = image::RgbImage::from_fn(96, 60, |_, y| if y < 30 { image::Rgb([30, 40, 60]) } else { image::Rgb([250, 250, 250]) });
+        assert!(top_luminance(&dark) < 0.18);
     }
 
     #[test]

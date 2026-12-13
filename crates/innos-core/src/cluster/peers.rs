@@ -217,7 +217,7 @@ pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
         if ticks.is_multiple_of(10)
             && let Err(error) = cluster.keep_address().await
         {
-            tracing::debug!(%error, "checking this server's address");
+            tracing::warn!(%error, "checking this server's address");
         }
     }
 }

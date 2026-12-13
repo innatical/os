@@ -7,7 +7,7 @@ mod live;
 
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
-use ui::{Assets, Preview};
+use ui::{Assets, GalleryPreview, Preview};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("innos_shell_ui=info,warn")).init();
@@ -45,14 +45,18 @@ fn preview() {
         )
         .expect("fonts load");
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Preview::new(None, window, cx)),
-        )
-        .detach_and_log_err(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some("gallery") {
+            let start = args.get(1).cloned();
+            cx.open_window(options, move |_, cx| cx.new(|cx| GalleryPreview::new(start.as_deref(), cx)))
+                .detach_and_log_err(cx);
+        } else {
+            cx.open_window(options, |window, cx| cx.new(|cx| Preview::new(None, window, cx))).detach_and_log_err(cx);
+        }
         cx.activate(true);
     });
 }

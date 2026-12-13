@@ -69,6 +69,7 @@ pub use dock::{
 };
 pub use icon::{Builtin, Icons};
 pub use launch::{builtins, keep_builtins};
+pub use apps::gallery::GalleryPreview;
 pub use preview::Preview;
 pub use session::Session;
 pub use theme::{Accent, Theme, Wallpaper};

@@ -1,4 +1,5 @@
 mod deploy;
+pub(crate) mod gallery;
 pub(crate) mod files;
 pub(crate) mod native;
 mod secrets;
@@ -66,6 +67,14 @@ pub fn open(key: &str, _: &mut Window, cx: &mut App) -> Option<Opened> {
             icon: DockIcon::Builtin(Builtin::Files),
             view,
             chrome: Some(chrome),
+        });
+    }
+    if key == gallery::KEY && gallery::enabled() {
+        return Some(Opened {
+            title: gallery::NAME.into(),
+            icon: gallery::dock_icon(),
+            view: cx.new(gallery::Gallery::new).into(),
+            chrome: None,
         });
     }
     let app = Builtin::ALL.into_iter().find(|b| b.key() == key)?;

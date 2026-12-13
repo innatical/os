@@ -6,6 +6,7 @@ use crate::{apps::store::update_for, data, dock::DockIcon, icon::Builtin, linux:
 #[derive(Clone)]
 pub enum Kind {
     Builtin(Builtin),
+    Gallery,
     Installed(Installed),
     Native(NativeApp),
     Linux(LinuxApp),
@@ -98,6 +99,17 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
             kind: Kind::Builtin(b),
         })
         .collect();
+    if crate::apps::gallery::enabled() && admin(cx) {
+        out.push(Launcher {
+            key: crate::apps::gallery::KEY.into(),
+            name: crate::apps::gallery::NAME.into(),
+            icon: crate::apps::gallery::dock_icon(),
+            dim: false,
+            badge: 0,
+            job: None,
+            kind: Kind::Gallery,
+        });
+    }
     for app in native {
         out.push(Launcher {
             key: format!("app/{}", app.id).into(),
@@ -117,11 +129,12 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
     for app in apps.into_iter().filter(|a| !a.service) {
         let listed = store.iter().find(|s| s.id == app.name);
         let up = app.status == "running" || app.status == "partial";
+        let name: SharedString = listed.map_or(&app.name, |l| &l.name).clone().into();
         out.push(Launcher {
             key: format!("installed/{}", app.name).into(),
-            name: app.name.clone().into(),
+            name: name.clone(),
             icon: DockIcon::App {
-                name: app.name.clone().into(),
+                name,
                 image: listed.map(|l| l.icon.clone().into()),
                 glyph: listed.is_some_and(|l| l.icon_style.as_deref() == Some("glyph")),
                 hue: listed.and_then(|l| l.hue.clone()).map(Into::into),
@@ -149,6 +162,7 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
 pub fn target(launcher: &Launcher, cx: &App) -> Go {
     match &launcher.kind {
         Kind::Builtin(b) => Go::Window(b.key().into()),
+        Kind::Gallery => Go::Window(crate::apps::gallery::KEY.into()),
         Kind::Native(app) => Go::Window(format!("app/{}", app.id).into()),
         Kind::Linux(app) if app.busy.is_some() => Go::Nothing,
         Kind::Linux(app) => Go::Launch(app.id.clone()),

@@ -398,6 +398,42 @@ pub fn host_name() -> String {
     if name.is_empty() { "Server" } else { name }.to_owned()
 }
 
+fn in_step(
+    shared: &BTreeMap<String, rows::Row>,
+    local: &BTreeMap<String, rows::Row>,
+) -> bool {
+    shared.len() == local.len()
+        && shared.iter().all(|(key, row)| {
+            local
+                .get(key)
+                .is_some_and(|mine| row.iter().all(|(column, cell)| mine.get(column) == Some(cell)))
+        })
+}
+
+async fn follow_addresses(
+    mut metrics: openraft::type_config::alias::WatchReceiverOf<Types, openraft::RaftMetrics<Types>>,
+    addresses: net::Addresses,
+) {
+    let mut seen = None;
+    loop {
+        let membership = metrics.borrow_watched().membership_config.clone();
+        if seen.as_ref() != Some(membership.log_id()) {
+            seen = Some(membership.log_id().clone());
+            let nodes = membership
+                .membership()
+                .nodes()
+                .map(|(id, member)| (*id, member.address.clone()))
+                .collect();
+            if let Ok(mut addresses) = addresses.write() {
+                *addresses = nodes;
+            }
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 fn outward_ip() -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
@@ -560,7 +596,11 @@ impl Cluster {
             StateMachine::load(pool.clone(), self.mirror.get().cloned(), identity.node).await?;
         let shared = state.shared();
         let tls = identity.client_config()?;
-        let network = net::Network { tls: tls.clone() };
+        let addresses = net::Addresses::default();
+        let network = net::Network {
+            tls: tls.clone(),
+            addresses: addresses.clone(),
+        };
         let raft = Raft::new(
             identity.node,
             raft_config(&identity.cluster)?,
@@ -570,6 +610,7 @@ impl Cluster {
         )
         .await
         .map_err(AppError::internal)?;
+        tokio::spawn(follow_addresses(raft.metrics(), addresses));
         let mut tries = 0;
         let listener = loop {
             match TcpListener::bind(self.listen).await {
@@ -753,11 +794,13 @@ impl Cluster {
         }
         let shared = running.shared.borrow().rows.clone();
         let local = rows::everything(&mirror.pool).await?;
-        let drifted = shared
+        let drifted: Vec<&str> = shared
             .iter()
-            .any(|(table, rows)| local.get(table).is_some_and(|mine| mine != rows));
-        if drifted && mirror.now() == self.sent.load(Ordering::SeqCst) {
-            tracing::info!("bringing this server's copy back in step with the cluster");
+            .filter(|(table, rows)| local.get(*table).is_some_and(|mine| !in_step(rows, mine)))
+            .map(|(table, _)| table.as_str())
+            .collect();
+        if !drifted.is_empty() && mirror.now() == self.sent.load(Ordering::SeqCst) {
+            tracing::info!(tables = ?drifted, "bringing this server's copy back in step with the cluster");
             mirror.reset(&shared).await?;
         }
         Ok(())
@@ -999,7 +1042,9 @@ impl Cluster {
                 };
                 self.write(Command::SetCloud(Some(renewed))).await
             }
-            (Some(theirs), _) if linked_there && theirs.origin != me && theirs.origin != 0 => {
+            (Some(theirs), _)
+                if linked_there && theirs.origin != 0 && (theirs.origin != me || mine.is_none()) =>
+            {
                 cloud::adopt(&self.data_dir, store, accounts, theirs).await
             }
             (None, Some(_)) if unlinked && !linked_here => {
@@ -1731,6 +1776,23 @@ pub async fn request_join(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn columns_the_cluster_lacks_are_in_step() {
+        use rows::Cell;
+        let row = |cells: &[(&str, Cell)]| {
+            cells.iter().map(|(c, v)| (c.to_string(), v.clone())).collect::<rows::Row>()
+        };
+        let shared = BTreeMap::from([("1".to_owned(), row(&[("hour", Cell::Int(3))]))]);
+        let newer = BTreeMap::from([(
+            "1".to_owned(),
+            row(&[("hour", Cell::Int(3)), ("copies", Cell::Int(2))]),
+        )]);
+        let changed = BTreeMap::from([("1".to_owned(), row(&[("hour", Cell::Int(4))]))]);
+        assert!(in_step(&shared, &newer));
+        assert!(!in_step(&shared, &changed));
+        assert!(!in_step(&shared, &BTreeMap::new()));
+    }
     use super::*;
 
     #[test]

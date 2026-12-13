@@ -345,6 +345,7 @@ fn send_chrome(cx: &gpui::App) {
 fn openable(key: &str, cx: &gpui::App) -> bool {
     key.starts_with("app/")
         || key.starts_with("web/")
+        || (key == crate::apps::gallery::KEY && crate::apps::gallery::enabled())
         || crate::icon::Builtin::ALL
             .into_iter()
             .any(|b| b.key() == key && launch::allowed(b, cx))

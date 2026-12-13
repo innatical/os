@@ -86,7 +86,7 @@ fn heading(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-fn chip(id: impl Into<ElementId>, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn chip(id: impl Into<ElementId>, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let hover = theme.foreground.alpha(0.3);
     div()
         .id(id)
@@ -183,7 +183,7 @@ fn pick_accent(accent: String, matching: bool, cx: &mut App) {
     );
 }
 
-fn swatch(id: impl Into<ElementId>, color: Color, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn swatch(id: impl Into<ElementId>, color: Color, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let hover = theme.foreground.alpha(0.3);
     div()
         .id(id)
@@ -340,7 +340,8 @@ fn greeting_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> impl 
         _ => Some(thumb(kind, theme, cx)),
     };
     let name = greeting::username(cx);
-    let words = greeting::view(&prefs, name.as_deref(), theme, 0.5);
+    let light = palette::light_behind_greeting(cx);
+    let words = greeting::view(&prefs, name.as_deref(), light, theme, 0.5);
     let preview = div()
         .w_full()
         .h(px(150.))

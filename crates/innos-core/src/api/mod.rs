@@ -43,6 +43,7 @@ use crate::{
 
 #[cfg(feature = "server")]
 mod backups;
+#[cfg(feature = "server")]
 mod packages;
 #[cfg(feature = "server")]
 mod server;

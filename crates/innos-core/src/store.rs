@@ -7,7 +7,9 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::{apps::policy::Policy, error::Result};
+#[cfg(feature = "server")]
+use crate::apps::policy::Policy;
+use crate::error::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UpdateSchedule {
@@ -714,6 +716,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(feature = "server")]
     pub async fn backup_schedule(&self) -> Result<Schedule> {
         let (policy, chosen) = self.saved_backup_policy().await?;
         Ok(Schedule {
@@ -723,6 +726,7 @@ impl Store {
         })
     }
 
+    #[cfg(feature = "server")]
     async fn saved_backup_policy(&self) -> Result<(Policy, bool)> {
         let saved: Option<(bool, i64, Option<String>)> =
             sqlx::query_as("SELECT enabled, hour, policy FROM backup_schedule")
@@ -748,10 +752,12 @@ impl Store {
         })
     }
 
+    #[cfg(feature = "server")]
     pub async fn backup_policy(&self) -> Result<Policy> {
         Ok(self.saved_backup_policy().await?.0)
     }
 
+    #[cfg(feature = "server")]
     pub async fn set_backup_policy(&self, policy: &Policy) -> Result<()> {
         let text = serde_json::to_string(policy).map_err(crate::error::AppError::internal)?;
         sqlx::query(
@@ -767,6 +773,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(feature = "server")]
     pub async fn app_backup_policies(&self) -> Result<std::collections::BTreeMap<String, Policy>> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT app, policy FROM backup_app_policies")
@@ -781,6 +788,7 @@ impl Store {
             .collect())
     }
 
+    #[cfg(feature = "server")]
     pub async fn set_app_backup_policy(&self, app: &str, policy: Option<&Policy>) -> Result<()> {
         match policy {
             Some(policy) => {
@@ -860,6 +868,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(feature = "server")]
     pub async fn set_backup_schedule(&self, schedule: Schedule) -> Result<()> {
         let policy = Policy {
             enabled: schedule.enabled,

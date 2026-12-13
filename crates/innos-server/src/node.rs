@@ -16,10 +16,10 @@ use innos::{
 };
 
 use crate::{
-    services::Services,
     cluster::Cluster,
     docker::Docker,
     remote::{AccountKey, Remote},
+    services::Services,
 };
 
 #[derive(Clone)]
@@ -35,6 +35,7 @@ pub struct Hosted {
     pub sync: Arc<crate::sync::Syncer>,
     pub deployer: crate::deploy::run::Deployer,
     pub packages: Arc<crate::packages::Packages>,
+    pub tailscale: Arc<crate::tailscale::Tailscale>,
 }
 
 impl Node {
@@ -111,7 +112,6 @@ impl Role for Hooks {
                 .collect()
         })
     }
-
 }
 
 pub struct VaultLink {

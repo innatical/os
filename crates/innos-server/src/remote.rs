@@ -24,7 +24,7 @@ use tokio::{
 };
 
 use crate::store::Hosting as _;
-use crate::{tunnel::State};
+use crate::tunnel::State;
 use innos::{
     auth::{new_setup_code, remove},
     cloud::{Cloud, allowed_url},
@@ -40,8 +40,6 @@ use crate::{
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_secs(3);
 const MAX_BODY: usize = 64 * 1024;
-
-
 
 pub struct Remote {
     cloud: Arc<Cloud>,
@@ -177,14 +175,12 @@ fn now() -> u64 {
         .as_secs()
 }
 
-
 fn origin(url: &str) -> Option<String> {
     let uri: Uri = url.parse().ok().filter(|_| allowed_url(url))?;
     let host = uri.host()?;
     let port = uri.port().map(|p| format!(":{p}")).unwrap_or_default();
     Some(format!("{}://{host}{port}", uri.scheme_str()?))
 }
-
 
 fn no_pairing() -> AppError {
     AppError::Api(StatusCode::CONFLICT, "no_pairing")
@@ -223,7 +219,12 @@ impl Remote {
             .body(Full::from(body.to_string()))
             .map_err(|e| failed(&e))?;
         let send = async {
-            let response = self.cloud.http().request(request).await.map_err(|e| failed(&e))?;
+            let response = self
+                .cloud
+                .http()
+                .request(request)
+                .await
+                .map_err(|e| failed(&e))?;
             let status = response.status();
             let body = Limited::new(response.into_body(), MAX_BODY)
                 .collect()
@@ -495,6 +496,17 @@ impl Remote {
         self.post(&path, &body).await.map(drop)
     }
 
+    pub fn vouch_for_host(&self, link: &Link, host: &str, nonce: &str) -> Result<(u64, String)> {
+        let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;
+        let proof = key.proof(
+            "visit-host",
+            &format!("{}\n{host}\n{nonce}", link.server_id),
+        )?;
+        let timestamp = proof["timestamp"].as_u64().unwrap_or_default();
+        let signature = proof["signature"].as_str().unwrap_or_default().to_owned();
+        Ok((timestamp, signature))
+    }
+
     pub async fn invite(&self, email: &str) -> Result<()> {
         self.membership("invite", "members", email).await
     }
@@ -657,9 +669,6 @@ impl Remote {
         };
         self.visit_keys.visitor(token, &issuer?, host, link, secret)
     }
-
-
-
 
     async fn jwks(&self) -> Result<Value> {
         let failed = |e: &dyn std::fmt::Display| AppError::Innatical(e.to_string());

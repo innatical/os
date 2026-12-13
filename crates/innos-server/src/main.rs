@@ -8,9 +8,8 @@ use innos::{
 };
 use innos_server::{
     api,
-    commands::{self, Command},
-    services::Services,
     cluster::Cluster,
+    commands::{self, Command},
     docker::Docker,
     gate::Gate,
     local::Local,
@@ -18,6 +17,7 @@ use innos_server::{
     port::{self, Port},
     remote::Remote,
     server_ui::{self, ServerUi},
+    services::Services,
     store::Hosting as _,
     tls::Tls,
     tunnel::Tunnel,
@@ -123,7 +123,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
     }
     let ui = ServerUi::new(
         &config.desktop_url,
-        config.desktop_dev.as_deref(),
+        config.desktop_local.as_deref(),
         config.dev_ca.as_ref().map(fs::read).transpose()?.as_deref(),
         store.clone(),
         &data_dir,
@@ -197,6 +197,13 @@ async fn serve(config: Config) -> Result<(), Failure> {
         remote: remote.clone(),
         cluster: cluster.clone(),
     }));
+    let tailscale = Arc::new(innos_server::tailscale::Tailscale::new(
+        &data_dir,
+        services.clone(),
+        cluster.clone(),
+        Arc::new(Tls::new(&data_dir)),
+        config.listen_tailnet,
+    )?);
     let core = base.server(Arc::new(Hooks {
         docker: docker.clone(),
         remote: remote.clone(),
@@ -216,14 +223,23 @@ async fn serve(config: Config) -> Result<(), Failure> {
         embeds,
         cluster,
         sync,
+        tailscale,
     });
-    let desktop_dev = ui.dev().map(str::to_owned);
+    let desktop_local = ui.local();
     let setup = api::setup_router(node.clone(), ui.clone());
     base.serve(
         node.core.clone(),
         api::extra(node.clone(), ui),
         |config, service| {
-            hosting(config, &data_dir, &store, &node, service, desktop_dev)?;
+            hosting(
+                config,
+                &data_dir,
+                &store,
+                &node,
+                service,
+                setup.clone(),
+                desktop_local,
+            )?;
             listen(config, &data_dir, &store, setup, service)
         },
     )
@@ -259,7 +275,8 @@ fn hosting(
     store: &Store,
     node: &Node,
     service: &axum::Router,
-    desktop_dev: Option<String>,
+    setup: axum::Router,
+    desktop_local: bool,
 ) -> Result<(), Failure> {
     node.cluster.serve_api(service.clone());
     tokio::spawn(innos_server::copies::keep_copies(node.clone()));
@@ -272,25 +289,44 @@ fn hosting(
     tokio::spawn(innos_server::mesh::keep_meshed(node.clone()));
     tokio::spawn(innos_server::entry::keep_entry(node.clone()));
     let remote = node.remote.clone();
-    let tls = Arc::new(Tls::new(data_dir));
+    let tls = node.tailscale.tls.clone();
+    tokio::spawn(node.tailscale.clone().run());
     let gate = Arc::new(Gate {
         store: store.clone(),
         remote: remote.clone(),
         services: node.services.clone(),
         cluster: node.cluster.clone(),
         dashboard: service.clone(),
-        desktop_dev,
+        desktop_local,
         data_dir: data_dir.to_path_buf(),
         tickets: Default::default(),
+        tailnet: node.tailscale.snapshot.subscribe(),
     });
+    tokio::spawn(innos_server::local::serve_tailnet_services(
+        innos_server::local::TailnetServices {
+            listen: config.listen_tailnet,
+            services: node.services.clone(),
+            cluster: node.cluster.clone(),
+            tailnet: node.tailscale.snapshot.subscribe(),
+        },
+    ));
     let local = Local {
         remote: remote.clone(),
         tls: tls.clone(),
         gate: gate.clone(),
+        port: Arc::new(Port {
+            store: store.clone(),
+            setup,
+            dashboard: service.clone(),
+            tls: port::local_tls(data_dir)?,
+        }),
+        store: store.clone(),
         listen: config.listen_local,
         lan_ip: config.lan_ip,
         ready: remote.local.clone(),
         problem: remote.local_problem.clone(),
+        tailnet: node.tailscale.snapshot.subscribe(),
+        tailnet_problem: node.tailscale.port_problem.clone(),
     };
     tokio::spawn(local.run());
     let tunnel = Tunnel {

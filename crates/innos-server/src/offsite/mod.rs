@@ -1,8 +1,8 @@
 pub mod s3;
 pub mod seal;
 
-use crate::store::BackupTarget;
 use crate::node::{Hosted, Node};
+use crate::store::BackupTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -11,10 +11,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{copies::robot};
-use innos::{
-    vault::{Item, Which},
-};
+use crate::copies::robot;
+use innos::vault::{Item, Which};
 
 pub const ACCESS_KEY: &str = "BACKUP_S3_ACCESS_KEY_ID";
 pub const SECRET_KEY: &str = "BACKUP_S3_SECRET_ACCESS_KEY";
@@ -354,13 +352,19 @@ pub async fn keep_offsite(server: Node) {
                 continue;
             }
             Err(problem) => {
-                server.services.offsite.update(|s| s.problem = Some(problem));
+                server
+                    .services
+                    .offsite
+                    .update(|s| s.problem = Some(problem));
                 continue;
             }
         };
         if checked.as_deref() != Some(&remote.fingerprint) {
             if let Err(problem) = remote.check().await {
-                server.services.offsite.update(|s| s.problem = Some(problem));
+                server
+                    .services
+                    .offsite
+                    .update(|s| s.problem = Some(problem));
                 continue;
             }
             checked = Some(remote.fingerprint.clone());
@@ -501,7 +505,10 @@ mod tests {
         assert_ne!(objects.lock().unwrap()[&key], b"data");
         assert_eq!(remote.get_opened(&key).await.unwrap().unwrap(), b"data");
         assert!(remote.bucket.has(&key).await.unwrap());
-        assert_eq!(remote.get_opened(&remote.chunk("nope")).await.unwrap(), None);
+        assert_eq!(
+            remote.get_opened(&remote.chunk("nope")).await.unwrap(),
+            None
+        );
         let listed = remote.bucket.list(&remote.path("chunks/")).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].key, key);

@@ -1,9 +1,9 @@
 use axum::{extract::FromRequestParts, http::request::Parts, routing::any};
 
 use super::*;
+use crate::node::Hosted;
 use crate::store::{DevToken, Hosting as _};
 use crate::vaults::ServiceVaults as _;
-use crate::node::Hosted;
 
 pub(super) fn setup_routes(api: Router<AppState>) -> Router<AppState> {
     api.route("/setup/check", post(setup_check))
@@ -22,7 +22,9 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/dev/check", get(dev_check))
         .route(
             "/dev/apps",
-            post(dev_install).layer(axum::extract::DefaultBodyLimit::max(innos::native::MAX_BUNDLE)),
+            post(dev_install).layer(axum::extract::DefaultBodyLimit::max(
+                innos::native::MAX_BUNDLE,
+            )),
         )
         .route("/dev/apps/{id}", delete(dev_uninstall))
         .route("/store/services", get(store))
@@ -31,6 +33,13 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/remote/confirm", post(confirm_pairing))
         .route("/remote/access", put(set_remote_access))
         .route("/remote/local", put(set_local))
+        .route("/tailscale", get(tailscale))
+        .route("/tailscale/connect", post(connect_tailscale))
+        .route("/tailscale/disconnect", post(disconnect_tailscale))
+        .route(
+            "/tailscale/automation",
+            put(automate_tailscale).delete(stop_automating_tailscale),
+        )
         .route("/remote/cancel", post(cancel_pairing))
         .route("/services", get(list_services).post(install_service))
         .route("/found", get(list_found))
@@ -40,7 +49,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/services/{name}/export", post(export_service))
         .route("/services/{name}/move-here", post(move_service_here))
         .route("/services/{name}/backups/{id}/files", get(backup_files))
-        .route("/services/{name}/backups/{id}/files/{file}", get(backup_file))
+        .route(
+            "/services/{name}/backups/{id}/files/{file}",
+            get(backup_file),
+        )
         .route("/backups/chunks/{chunk}", get(backup_chunk))
         .route("/backups/receive", post(receive_backup))
         .route("/backups/copies", get(backup_copies).put(set_backup_copies))
@@ -87,8 +99,14 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/services/{name}/logs", get(service_logs))
         .route("/services/{name}/mesh", get(service_mesh_ports))
         .route("/services/{name}/database", get(service_database))
-        .route("/services/{name}/database/query", post(service_database_query))
-        .route("/services/{name}/database/tables", get(service_database_tables))
+        .route(
+            "/services/{name}/database/query",
+            post(service_database_query),
+        )
+        .route(
+            "/services/{name}/database/tables",
+            get(service_database_tables),
+        )
         .route(
             "/services/{name}/database/rewind",
             get(service_rewind_window).post(service_rewind),
@@ -97,7 +115,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             "/services/{name}/database/accounts",
             post(service_database_accounts),
         )
-        .route("/services/{name}/database/{action}", post(service_database_role))
+        .route(
+            "/services/{name}/database/{action}",
+            post(service_database_role),
+        )
         .route("/deploy/databases/{name}/switch", post(switch_writer))
         .route(
             "/deploy/databases/{name}/connection",
@@ -112,7 +133,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             "/deploy/services/{service}/secrets/{name}",
             put(set_service_secret).delete(delete_service_secret),
         )
-        .route("/deploy/services/{service}/vault", delete(forget_service_vault))
+        .route(
+            "/deploy/services/{service}/vault",
+            delete(forget_service_vault),
+        )
         .route("/deploy/move-now", post(move_now))
         .route("/deploy/tunnel", put(set_tunnel).delete(remove_tunnel))
         .route("/deploy/certificates/retry", post(retry_certificates))
@@ -125,7 +149,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         )
         .route("/services/{name}/backups", post(back_up_service))
         .route("/services/{name}/backups/{id}", delete(delete_backup))
-        .route("/services/{name}/backups/{id}/restore", post(restore_backup))
+        .route(
+            "/services/{name}/backups/{id}/restore",
+            post(restore_backup),
+        )
         .route("/services/{name}/{action}", post(service_action))
         .route("/files/import", post(import_files))
         .route(
@@ -291,6 +318,43 @@ async fn set_local(
 ) -> Result<StatusCode> {
     state.remote.set_local(body.on).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn tailscale(State(state): State<AppState>, _: Admin) -> Json<crate::tailscale::Snapshot> {
+    Json(state.tailscale.view())
+}
+
+#[derive(Deserialize)]
+struct ConnectTailscale {
+    auth_key: Option<String>,
+}
+
+async fn connect_tailscale(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<ConnectTailscale>,
+) -> Result<Json<crate::tailscale::Snapshot>> {
+    Ok(Json(state.tailscale.connect(body.auth_key).await?))
+}
+
+async fn disconnect_tailscale(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+    state.tailscale.disconnect().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn automate_tailscale(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<crate::tailscale::Automation>,
+) -> Result<Json<crate::tailscale::Snapshot>> {
+    Ok(Json(state.tailscale.automate(Some(body)).await?))
+}
+
+async fn stop_automating_tailscale(
+    State(state): State<AppState>,
+    _: Admin,
+) -> Result<Json<crate::tailscale::Snapshot>> {
+    Ok(Json(state.tailscale.automate(None).await?))
 }
 
 #[derive(Deserialize)]
@@ -835,7 +899,10 @@ async fn remove_service(
 ) -> Result<StatusCode> {
     let job = state.services.begin(&name, "remove")?;
     let work = async move {
-        state.services.remove(job, &name, body.delete_volumes).await?;
+        state
+            .services
+            .remove(job, &name, body.delete_volumes)
+            .await?;
         crate::sites::release(&state, &name).await
     };
     respond(&headers, StatusCode::NO_CONTENT, work).await
@@ -940,7 +1007,8 @@ pub async fn pull_backup(
     id: &str,
 ) -> Result<()> {
     let get = |path: String| relayed(state, source, person, client, "GET", path, None);
-    let listed = relayed_json(get(format!("/api/services/{name}/backups/{id}/files")).await?).await?;
+    let listed =
+        relayed_json(get(format!("/api/services/{name}/backups/{id}/files")).await?).await?;
     let dir = state.services.incoming_backup(name, id).await?;
     for file in listed
         .as_array()
@@ -967,7 +1035,10 @@ pub async fn pull_backup(
             .await
             .map_err(AppError::internal)?
             .to_bytes();
-        state.services.receive_chunk(&chunk, packed.to_vec()).await?;
+        state
+            .services
+            .receive_chunk(&chunk, packed.to_vec())
+            .await?;
     }
     Ok(())
 }
@@ -1007,7 +1078,8 @@ async fn move_service_here(
         let result = async {
             job.step("copying");
             let exported =
-                relayed_json(call("POST", format!("/api/services/{name}/export"), None).await?).await?;
+                relayed_json(call("POST", format!("/api/services/{name}/export"), None).await?)
+                    .await?;
             was_running = exported["running"].as_bool().unwrap_or(false);
             let id = exported["id"]
                 .as_str()
@@ -2182,7 +2254,10 @@ async fn service_logs(
     Query(query): Query<LogsQuery>,
 ) -> Result<Json<Vec<Value>>> {
     Ok(Json(
-        state.services.logs(&name, query.tail.unwrap_or(200)).await?,
+        state
+            .services
+            .logs(&name, query.tail.unwrap_or(200))
+            .await?,
     ))
 }
 
@@ -2330,7 +2405,8 @@ async fn service_database_accounts(
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_account"));
     }
     let unused =
-        to_completion(async move { state.services.database_accounts(&name, &wanted).await }).await?;
+        to_completion(async move { state.services.database_accounts(&name, &wanted).await })
+            .await?;
     Ok(Json(json!({ "unused": unused })))
 }
 
@@ -2642,7 +2718,10 @@ async fn move_now(
         .deploy_state()
         .await
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
-    if !deploy.deployed.is_some_and(|d| d.services.contains(&body.service)) {
+    if !deploy
+        .deployed
+        .is_some_and(|d| d.services.contains(&body.service))
+    {
         return Err(AppError::Api(StatusCode::NOT_FOUND, "service_not_found"));
     }
     state
@@ -2982,7 +3061,8 @@ async fn create_file_password(
     if name.is_empty() || name.chars().count() > 60 {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
     }
-    let (saved, password) = crate::access::create_file_password(state.auth.store(), &person, name).await?;
+    let (saved, password) =
+        crate::access::create_file_password(state.auth.store(), &person, name).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "password": saved, "secret": password, "username": person.username })),
@@ -2995,7 +3075,12 @@ async fn delete_file_password(
     Person(person): Person,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    if !state.auth.store().delete_file_password(&person.id, &id).await? {
+    if !state
+        .auth
+        .store()
+        .delete_file_password(&person.id, &id)
+        .await?
+    {
         return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
     }
     Ok(StatusCode::NO_CONTENT)

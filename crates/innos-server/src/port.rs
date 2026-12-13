@@ -162,6 +162,19 @@ impl Port {
         self.http(tls, client, true).await
     }
 
+    pub async fn serve_tls(
+        self: Arc<Self>,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        client: SocketAddr,
+        config: Arc<ServerConfig>,
+    ) -> Result<(), String> {
+        let tls = timeout(PATIENCE, TlsAcceptor::from(config).accept(stream))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        self.http(tls, client, true).await
+    }
+
     async fn http(
         self: Arc<Self>,
         socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,

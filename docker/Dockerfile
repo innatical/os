@@ -62,6 +62,8 @@ ENTRYPOINT ["start"]
 
 FROM runtime AS local
 COPY --from=bin innos inn /usr/local/bin/
+COPY --from=ui . /usr/local/share/innos/server-ui-dev/
+ENV INNOS_DESKTOP_LOCAL=/usr/local/share/innos/server-ui-dev
 
 FROM runtime
 COPY --from=build /innos /inn /usr/local/bin/

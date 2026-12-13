@@ -1,5 +1,5 @@
 use crate::store::{Hosting as _, Install};
-use crate::store::{ServiceAccess, Screen};
+use crate::store::{Screen, ServiceAccess};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -20,11 +20,11 @@ use tokio::{
 };
 
 mod backups;
-pub mod policies;
-pub mod policy;
 pub mod chunks;
 mod contain;
 mod found;
+pub mod policies;
+pub mod policy;
 
 pub use backups::{Backup, Kind as BackupKind, RemoteBackup};
 pub use found::Others;
@@ -162,10 +162,7 @@ fn closed_ports(config: &Value) -> Result<String> {
 fn mesh_overlay(config: &Value) -> Option<String> {
     let mut parts = serde_json::Map::new();
     for (name, part) in config["services"].as_object().into_iter().flatten() {
-        if part
-            .get("network_mode")
-            .is_some_and(|mode| !mode.is_null())
-        {
+        if part.get("network_mode").is_some_and(|mode| !mode.is_null()) {
             continue;
         }
         let mut networks: serde_json::Map<String, Value> = part["networks"]
@@ -228,6 +225,14 @@ fn free_space(path: &Path) -> Option<u64> {
 impl Service {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    pub fn background(&self) -> bool {
+        self.background
     }
 
     fn is_up(&self) -> bool {
@@ -336,10 +341,15 @@ impl Services {
     }
 
     pub async fn web_target(&self, name: &str) -> Result<Option<u16>> {
-        let service = self.list().await?.into_iter().find(|service| service.name == name);
+        let service = self
+            .list()
+            .await?
+            .into_iter()
+            .find(|service| service.name == name);
         Ok(service.and_then(|service| {
             let port = service.port?;
-            service.containers
+            service
+                .containers
                 .iter()
                 .flat_map(|c| &c.ports)
                 .find(|p| p.protocol == "tcp" && p.public == Some(port))
@@ -348,7 +358,11 @@ impl Services {
     }
 
     pub async fn target(&self, name: &str) -> Result<Option<Target>> {
-        let service = self.list().await?.into_iter().find(|service| service.name == name);
+        let service = self
+            .list()
+            .await?
+            .into_iter()
+            .find(|service| service.name == name);
         Ok(service.and_then(|service| {
             Some(Target {
                 up: service.is_up() && ready(&service.containers),

@@ -1,4 +1,4 @@
-use innos_server::store::{Hosting as _, ServiceAccess, Screen};
+use innos_server::store::{Hosting as _, Screen, ServiceAccess};
 use std::{
     fs,
     net::SocketAddr,
@@ -17,21 +17,19 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
-use innos::{
-    api::CloudUser,
-    cloud::Cloud,
-    store::Store,
-};
+use innos::{api::CloudUser, cloud::Cloud, store::Store};
 use innos_server::{
-    services::Services,
     docker::Docker,
     gate::{Gate, Via},
     remote::Remote,
+    services::Services,
+    tailscale::{Named, Naming, Phase, Snapshot},
 };
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener},
+    sync::watch,
 };
 
 const SERVER: &str = "7f1f5d0e-58a4-4d6c-9c67-0d1b7f0f9a11";
@@ -44,6 +42,7 @@ fn signing_key() -> PqdsaKeyPair {
 
 struct World {
     via: Via,
+    tailnet: watch::Sender<Snapshot>,
     gate: Gate,
     store: Store,
     issuer: String,
@@ -122,25 +121,33 @@ async fn world() -> World {
         .route("/.well-known/jwks.json", get(async move || Json(jwks)));
     tokio::spawn(async move { axum::serve(api, service).await });
 
-    let store = innos_server::store::open(&dir.join("innos.db")).await.unwrap();
+    let store = innos_server::store::open(&dir.join("innos.db"))
+        .await
+        .unwrap();
     store
         .save_link(SERVER, "u1", "ada@example.com", ADDRESS)
         .await
         .unwrap();
     store.set_access(true).await.unwrap();
     fs::write(dir.join("device.key"), "A".repeat(43)).unwrap();
-    let remote = Remote::new(Cloud::new(&issuer, None, store.clone()).unwrap(), store.clone(), &dir);
+    let remote = Remote::new(
+        Cloud::new(&issuer, None, store.clone()).unwrap(),
+        store.clone(),
+        &dir,
+    );
     remote.ticket().await.unwrap();
     let docker = Arc::new(Docker { socket });
     let services = Services::new(dir.join("services"), docker, store.clone(), "false".into());
+    let tailnet = watch::Sender::new(Snapshot::default());
     let gate = Gate {
+        tailnet: tailnet.subscribe(),
         store: store.clone(),
         remote,
         services: Arc::new(services),
         cluster: innos_server::cluster::Cluster::new(&dir, "127.0.0.1:0".parse().unwrap(), None),
-        desktop_dev: None,
         data_dir: dir.clone(),
         tickets: Default::default(),
+        desktop_local: false,
         dashboard: Router::new().fallback(async |user: Option<Extension<CloudUser>>| {
             user.map_or_else(
                 || "nobody".into(),
@@ -150,6 +157,7 @@ async fn world() -> World {
     };
     World {
         via: Via::Relay,
+        tailnet,
         gate,
         store,
         issuer,
@@ -457,7 +465,11 @@ async fn other_sites_cannot_act_as_the_owner() {
 #[tokio::test]
 async fn public_services_open_to_anyone_but_the_dashboard_does_not() {
     let world = world().await;
-    world.store.set_service_access(&public("web")).await.unwrap();
+    world
+        .store
+        .set_service_access(&public("web"))
+        .await
+        .unwrap();
     let reply = world.ask(HOST, "/", &[]).await;
     assert_eq!(reply.status(), StatusCode::OK);
     let reply = world.ask(ADDRESS, "/", &[]).await;
@@ -496,7 +508,11 @@ async fn websockets_pass_through() {
     let listener = UnixListener::bind(&docker).unwrap();
     let service = Router::new().route("/containers/json", get(async move || Json(containers)));
     tokio::spawn(async move { axum::serve(listener, service).await });
-    world.store.set_service_access(&public("web")).await.unwrap();
+    world
+        .store
+        .set_service_access(&public("web"))
+        .await
+        .unwrap();
     let gate = Arc::new(Gate {
         store: world.store.clone(),
         remote: world.gate.remote.clone(),
@@ -508,9 +524,10 @@ async fn websockets_pass_through() {
         )),
         cluster: world.gate.cluster.clone(),
         dashboard: Router::new(),
-        desktop_dev: None,
+        desktop_local: false,
         data_dir: world.dir.clone(),
         tickets: Default::default(),
+        tailnet: world.tailnet.subscribe(),
     });
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = front.local_addr().unwrap();
@@ -576,7 +593,11 @@ async fn the_owner_is_admin_without_a_password_until_signing_out() {
 async fn video_is_for_home_only() {
     const AT_HOME: &str = "web.local.adam.innatical.cloud";
     let mut world = world().await;
-    world.store.set_service_access(&public("web")).await.unwrap();
+    world
+        .store
+        .set_service_access(&public("web"))
+        .await
+        .unwrap();
     let video = [("x-want-video", "1")];
     let reply = world.ask(HOST, "/", &video).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
@@ -627,7 +648,9 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
     assert!(page.contains("https://cloud.innatical.com/desktop/boot.js"));
     fs::create_dir_all(world.dir.join("update")).unwrap();
     fs::write(world.dir.join("update/channel"), "beta").unwrap();
-    let page = body(world.ask(ADDRESS, "/", &cookie).await).await.to_string();
+    let page = body(world.ask(ADDRESS, "/", &cookie).await)
+        .await
+        .to_string();
     assert!(page.contains("https://cloud.innatical.com/desktop/beta/boot.js"));
     let reply = world.ask(ADDRESS, "/index.html", &cookie).await;
     assert_eq!(reply.status(), StatusCode::NOT_FOUND);
@@ -822,4 +845,47 @@ async fn screen_services_open_only_at_home_and_windows_by_ticket() {
     let made_up = "/_innatical/socket?ticket=made-up";
     let reply = world.ask(&service_host, made_up, &upgrade).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn the_tailnet_name_reaches_only_the_dashboard() {
+    let mut world = world().await;
+    world.via = Via::Tailnet;
+    let html = [("accept", "text/html")];
+    let off = world.ask("adam.tail1.ts.net", "/", &html).await;
+    assert_eq!(off.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    world.tailnet.send_replace(Snapshot {
+        phase: Phase::Connected,
+        ip: Some("100.101.1.2".parse().unwrap()),
+        name: Some("adam.tail1.ts.net".into()),
+        https: true,
+        services: vec![Named {
+            service: "web".into(),
+            host: Some("web.tail1.ts.net".into()),
+            state: Naming::Ready,
+        }],
+        ..Snapshot::default()
+    });
+    let reply = world.ask("adam.tail1.ts.net", "/", &html).await;
+    let to = reply.headers()[header::LOCATION].to_str().unwrap();
+    assert!(to.contains("&host=adam.tail1.ts.net&host_at="), "{to}");
+    assert!(to.contains("&host_sig="), "{to}");
+
+    for wrong in [
+        ADDRESS,
+        "local.adam.innatical.cloud",
+        "web.tail1.ts.net",
+        "other.tail1.ts.net",
+        "tailnet.adam.innatical.cloud",
+    ] {
+        let reply = world.ask(wrong, "/", &html).await;
+        assert_eq!(reply.status(), StatusCode::MISDIRECTED_REQUEST, "{wrong}");
+    }
+
+    let visit = world.visit_at("adam.tail1.ts.net").await;
+    let reply = world
+        .ask("adam.tail1.ts.net", "/", &[("cookie", &visit)])
+        .await;
+    assert_eq!(body(reply).await, "ada@example.com admin");
 }

@@ -1,5 +1,5 @@
 use crate::store::Hosting as _;
-use crate::store::{Screen};
+use crate::store::Screen;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -21,17 +21,22 @@ use axum::{
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::json;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{net::TcpStream, sync::watch, time::timeout};
 use tower::ServiceExt;
 
-use crate::{services::{Services, Target}, cluster::Cluster, dav, remote::Remote};
+use crate::{
+    cluster::Cluster,
+    dav,
+    remote::Remote,
+    services::{Services, Target},
+};
 use innos::{
     api::CloudUser,
     error::{AppError, Result},
     store::{Store, User},
 };
 
-use crate::{people, store::Link, visits};
+use crate::{people, store::Link, tailscale::Snapshot, visits};
 
 const VISIT: &str = "__Host-innos_visit";
 const LOGIN: &str = "__Host-innos_login";
@@ -58,6 +63,7 @@ window.close();";
 pub enum Via {
     Relay,
     Local,
+    Tailnet,
 }
 
 struct Ask {
@@ -72,9 +78,10 @@ pub struct Gate {
     pub services: Arc<Services>,
     pub cluster: Arc<Cluster>,
     pub dashboard: Router,
-    pub desktop_dev: Option<String>,
+    pub desktop_local: bool,
     pub data_dir: PathBuf,
     pub tickets: Tickets,
+    pub tailnet: watch::Receiver<Snapshot>,
 }
 
 struct Ticket {
@@ -216,20 +223,10 @@ impl Gate {
         let Some(link) = self.remote.accessible().await else {
             return Ok(Self::misdirected());
         };
-        let base = match via {
-            Via::Relay => link.address.clone(),
-            Via::Local if link.local => format!("local.{}", link.address),
-            Via::Local => return Ok(Self::misdirected()),
+        let Some((base, service)) = self.place(host, via, &link) else {
+            return Ok(Self::misdirected());
         };
-        let service = if host == base {
-            None
-        } else {
-            let label = host.strip_suffix(&base).and_then(|h| h.strip_suffix('.'));
-            match label {
-                Some(label) if !label.contains('.') && label != "local" => Some(label),
-                _ => return Ok(Self::misdirected()),
-            }
-        };
+        let service = service.as_deref();
         if ask.uri.path() == CALLBACK {
             return self.callback(&ask, host, &link).await;
         }
@@ -244,7 +241,7 @@ impl Gate {
         }
         if service.is_none() && ask.method == Method::GET {
             match ask.uri.path() {
-                CONFIRM => return self.sign_in(&ask, &link, None, via),
+                CONFIRM => return self.sign_in(&ask, host, &link, None, via),
                 CONFIRMED => return Ok(served("text/html; charset=utf-8", CONFIRMED_PAGE)),
                 CLOSE => return Ok(served("text/javascript", CLOSE_SCRIPT)),
                 _ => {}
@@ -283,7 +280,7 @@ impl Gate {
             return Ok(no_video(response, via, &link));
         }
         let Some(user) = self.visitor(&ask.headers, host, &link).await? else {
-            return self.sign_in(&ask, &link, service, via);
+            return self.sign_in(&ask, host, &link, service, via);
         };
         let strict = port.is_none() && !ask.method.is_safe();
         if !same_origin(&ask, host) || (strict && !ask.headers.contains_key(header::ORIGIN)) {
@@ -306,14 +303,17 @@ impl Gate {
                 self.proxy(request, &upstream, embed, host, client, via, &link)
                     .await
             }
-            None if via == Via::Local || ask.uri.path().starts_with("/api/") => {
+            None if via != Via::Relay
+                || ask.uri.path().starts_with("/api/")
+                || (self.desktop_local && ask.uri.path().starts_with("/desktop/")) =>
+            {
                 let response = self.dashboard(request, client, user).await?;
                 Ok(no_video(response, via, &link))
             }
             None if ask.method == Method::GET && ask.uri.path() == "/" => {
                 let frames = format!("https://*.{}", link.address);
-                if let Some(origin) = &self.desktop_dev {
-                    return Ok(crate::server_ui::dev_page(origin, &frames));
+                if self.desktop_local {
+                    return Ok(crate::server_ui::page("/desktop", "'self'", &frames));
                 }
                 Ok(self.remote.desktop().map_or_else(
                     || page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"),
@@ -339,7 +339,25 @@ impl Gate {
         if self.visitor(&request.headers, host, link).await?.is_some() {
             return Ok(page(StatusCode::NOT_FOUND, "That service isn't running"));
         }
-        self.sign_in(request, link, service, via)
+        self.sign_in(request, host, link, service, via)
+    }
+
+    fn place(&self, host: &str, via: Via, link: &Link) -> Option<(String, Option<String>)> {
+        let base = match via {
+            Via::Relay => link.address.clone(),
+            Via::Local if link.local => format!("local.{}", link.address),
+            Via::Local => return None,
+            Via::Tailnet => {
+                let magic = self.tailnet.borrow().magic() == Some(host);
+                return magic.then(|| (host.to_owned(), None));
+            }
+        };
+        if host == base {
+            return Some((base, None));
+        }
+        let label = host.strip_suffix(&base)?.strip_suffix('.')?;
+        let fine = !label.contains('.') && label != "local";
+        fine.then(|| (base.clone(), Some(label.to_owned())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -373,14 +391,34 @@ impl Gate {
         };
         let windows = target.screen == Some(Screen::Windows);
         if !target.embed && !windows {
-            return Ok(page(StatusCode::FORBIDDEN, "That service opens in its own tab"));
+            return Ok(page(
+                StatusCode::FORBIDDEN,
+                "That service opens in its own tab",
+            ));
         }
-        if target.screen.is_some() && via == Via::Relay {
-            return Ok(page(StatusCode::FORBIDDEN, "That service only opens at home"));
+        if target.screen.is_some() && via != Via::Local {
+            return Ok(page(
+                StatusCode::FORBIDDEN,
+                "That service only opens at home",
+            ));
         }
         let Some((account_id, auth_at)) = self.account(&request.headers, host).await? else {
             return Ok(page(StatusCode::UNAUTHORIZED, "Sign in first"));
         };
+        if via == Via::Tailnet {
+            let held = self.tailnet.borrow().host_of(name).map(str::to_owned);
+            let Some(host) = held else {
+                return Ok(page(
+                    StatusCode::NOT_FOUND,
+                    "That service doesn't have a tailnet name yet",
+                ));
+            };
+            return Ok((
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({ "url": format!("https://{host}/") })),
+            )
+                .into_response());
+        }
         let service_host = format!("{name}.{base}");
         let ticket = self.tickets.issue(Ticket {
             host: service_host.clone(),
@@ -487,7 +525,14 @@ impl Gate {
         self.store.visit(&visits::sha256(&token), host).await
     }
 
-    fn sign_in(&self, request: &Ask, link: &Link, service: Option<&str>, via: Via) -> Result<Response> {
+    fn sign_in(
+        &self,
+        request: &Ask,
+        host: &str,
+        link: &Link,
+        service: Option<&str>,
+        via: Via,
+    ) -> Result<Response> {
         let wants_page = request.method == Method::GET
             && request
                 .headers
@@ -510,17 +555,19 @@ impl Gate {
         } else {
             "/"
         };
-        let mut url = format!(
-            "{cloud_url}/open?server={}&nonce={}",
-            link.server_id,
-            visits::nonce(&secret)
-        );
+        let nonce = visits::nonce(&secret);
+        let mut url = format!("{cloud_url}/open?server={}&nonce={nonce}", link.server_id);
         if let Some(service) = service {
             url.push_str("&app=");
             url.push_str(service);
         }
-        if via == Via::Local {
-            url.push_str("&local=1");
+        match via {
+            Via::Relay => {}
+            Via::Local => url.push_str("&local=1"),
+            Via::Tailnet => {
+                let (at, signature) = self.remote.vouch_for_host(link, host, &nonce)?;
+                url.push_str(&format!("&host={host}&host_at={at}&host_sig={signature}"));
+            }
         }
         if again {
             url.push_str("&reauth=1");
@@ -555,7 +602,9 @@ impl Gate {
             ));
         }
         let visit = visits::random()?;
-        let dashboard = host == link.address || host == format!("local.{}", link.address);
+        let dashboard = host == link.address
+            || host == format!("local.{}", link.address)
+            || self.tailnet.borrow().magic() == Some(host);
         let ttl = if dashboard {
             DASHBOARD_VISIT
         } else {

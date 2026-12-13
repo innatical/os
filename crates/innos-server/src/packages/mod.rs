@@ -20,10 +20,7 @@ use tokio::process::Command;
 pub use blocklist::{Blocklist, Entry, Flag, List as BlockedPackages};
 pub use roll::{keep_checked, keep_updated, overview, set_schedule};
 
-use innos::{
-    revoke::Revocations,
-    store::Store,
-};
+use innos::{revoke::Revocations, store::Store};
 
 const UNIT: &str = "innos-packages";
 const SPLIT: &str = "@@innos-security@@";

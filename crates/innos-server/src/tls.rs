@@ -19,11 +19,20 @@ use innos::error::{AppError, Result};
 const RENEW_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Debug, Default)]
-pub struct Current(RwLock<Option<Arc<CertifiedKey>>>);
+pub struct Current {
+    cloud: RwLock<Option<Arc<CertifiedKey>>>,
+    magic: RwLock<Option<(String, Arc<CertifiedKey>)>>,
+}
 
 impl ResolvesServerCert for Current {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.0.read().unwrap().clone()
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(name) = hello.server_name()
+            && let Some((magic, key)) = &*self.magic.read().unwrap()
+            && name.eq_ignore_ascii_case(magic)
+        {
+            return Some(key.clone());
+        }
+        self.cloud.read().unwrap().clone()
     }
 }
 
@@ -41,9 +50,32 @@ fn covered(address: &str) -> String {
     format!("{address} with local, P-384")
 }
 
+fn certified(chain_pem: &str, key_pem: &str) -> Result<CertifiedKey> {
+    let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::internal)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(AppError::internal)?;
+    let provider = aws_lc_rs::default_provider();
+    CertifiedKey::from_der(chain, key, &provider).map_err(AppError::internal)
+}
+
 impl Tls {
     pub fn ready(&self) -> bool {
-        self.current.0.read().unwrap().is_some()
+        self.current.cloud.read().unwrap().is_some()
+    }
+
+    pub fn has_magic(&self) -> bool {
+        self.current.magic.read().unwrap().is_some()
+    }
+
+    pub fn set_magic(&self, name: &str, chain_pem: &str, key_pem: &str) -> Result<()> {
+        let key = certified(chain_pem, key_pem)?;
+        *self.current.magic.write().unwrap() = Some((name.to_owned(), Arc::new(key)));
+        Ok(())
+    }
+
+    pub fn clear_magic(&self) {
+        *self.current.magic.write().unwrap() = None;
     }
 
     pub fn new(data_dir: &Path) -> Self {
@@ -65,13 +97,8 @@ impl Tls {
     }
 
     fn install(&self, chain_pem: &str, key_pem: &str) -> Result<()> {
-        let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(AppError::internal)?;
-        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(AppError::internal)?;
-        let provider = aws_lc_rs::default_provider();
-        let key = CertifiedKey::from_der(chain, key, &provider).map_err(AppError::internal)?;
-        *self.current.0.write().unwrap() = Some(Arc::new(key));
+        let key = certified(chain_pem, key_pem)?;
+        *self.current.cloud.write().unwrap() = Some(Arc::new(key));
         Ok(())
     }
 
@@ -127,7 +154,7 @@ impl Tls {
     }
 
     pub fn forget(&self) -> Result<()> {
-        *self.current.0.write().unwrap() = None;
+        *self.current.cloud.write().unwrap() = None;
         match fs::remove_dir_all(&self.dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),

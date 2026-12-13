@@ -16,6 +16,7 @@ mod power;
 mod servers;
 mod sound;
 mod system_updates;
+mod tailscale;
 mod updates;
 
 use api::{ApiError, Remote, Status};
@@ -68,6 +69,7 @@ enum Section {
     Updates,
     Appearance,
     Cloud,
+    Tailscale,
     Account,
     Developer,
 }
@@ -95,7 +97,7 @@ impl Group {
 
 type Entry = (Section, &'static str, &'static str, Group, bool, bool);
 
-const SECTIONS: [Entry; 18] = [
+const SECTIONS: [Entry; 19] = [
     (Section::About, "About", "laptop", Group::System, false, true),
     (Section::Network, "Wi-Fi and network", "wifi", Group::System, false, true),
     (Section::Sound, "Sound", "volume-high", Group::System, false, true),
@@ -113,6 +115,7 @@ const SECTIONS: [Entry; 18] = [
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
     (Section::Servers, "Servers", "server", Group::Advanced, true, false),
     (Section::Cloud, "innatical Cloud", "cloud", Group::Advanced, true, false),
+    (Section::Tailscale, "Tailscale", "link", Group::Advanced, true, false),
     (Section::Developer, "Developer", "code", Group::Advanced, true, false),
 ];
 
@@ -140,6 +143,7 @@ pub struct Settings {
     pointer: Option<Entity<Pointer>>,
     defaults: Option<Entity<Defaults>>,
     account: Option<Entity<cloud::Account>>,
+    tailscale: Option<Entity<tailscale::Tailscale>>,
     width: Width,
 }
 
@@ -216,6 +220,7 @@ impl Settings {
             pointer: None,
             defaults: None,
             account: None,
+            tailscale: None,
             width: Width::default(),
         }
     }
@@ -245,7 +250,7 @@ impl Settings {
                     return false;
                 }
                 match section {
-                    Section::Apps | Section::Backups if !server => false,
+                    Section::Apps | Section::Backups | Section::Tailscale if !server => false,
                     Section::Servers => server && self.pro,
                     Section::Cloud => self.cloud() || !server,
                     Section::Account => !self.cloud() || !self.admin(),
@@ -266,6 +271,7 @@ impl Settings {
             Section::Pointer => refresh(&self.pointer, cx, Pointer::refresh),
             Section::Defaults => refresh(&self.defaults, cx, Defaults::refresh),
             Section::Cloud => refresh(&self.account, cx, cloud::Account::refresh),
+            Section::Tailscale => refresh(&self.tailscale, cx, tailscale::Tailscale::refresh),
             _ => {}
         }
     }
@@ -371,7 +377,7 @@ impl Settings {
             .into_any_element()
     }
 
-    fn cloud_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn cloud_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut page = div().flex().flex_col().gap_5();
         let trouble = self.problem.clone().or_else(|| match &self.remote {
             Some(Err(error)) => Some(error_text(error).into()),
@@ -527,6 +533,7 @@ impl Render for Settings {
             Some(Section::Account) => self.account(&theme, cx),
             Some(Section::Cloud) if !self.server() => page(&mut self.account, cx, cloud::Account::new),
             Some(Section::Cloud) => self.cloud_page(&theme, cx),
+            Some(Section::Tailscale) => page(&mut self.tailscale, cx, tailscale::Tailscale::new),
             Some(Section::Updates) => self
                 .updates
                 .get_or_insert_with(|| cx.new(Updates::new))

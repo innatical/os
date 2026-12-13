@@ -77,6 +77,18 @@ To open files from your computer, make a password in the Files app and connect o
 
 The password can change any file on the server, so guard it like the admin account. Over Cloud, transfers are slower and large videos don't open, so use `local.<your address>` at home.
 
+## Tailscale
+
+You can reach your servers from your tailnet, whether or not they're linked to innatical Cloud. In Settings, open Tailscale and sign in with Tailscale, or paste an auth key. The server runs Tailscale in its own container, so you don't install anything on the host, and the traffic never goes through Cloud.
+
+The control panel opens at the server's MagicDNS name, such as `docky.your-tailnet.ts.net`, once HTTPS certificates are on in your tailnet's DNS settings. You sign in there the same way as at home: with your server account, or through Cloud on a linked server.
+
+To give each service its own MagicDNS name, create an OAuth client in Tailscale with write access to Services, Devices Core and Auth Keys, let it use a tag like `tag:innos`, and add it in Settings. The server then joins with that tag, creates a Tailscale service for each of your services and approves itself as the host. If the client can't approve hosts, approve them in the Tailscale admin console. Services open at these names without a sign-in, because only devices on your tailnet can reach them.
+
+In a cluster, the Tailscale settings are shared. Once you add an OAuth client, every server joins the tailnet with it, so you only set it up once. If you sign in with a link instead, each server needs its own sign-in, and its Tailscale settings show the link.
+
+Tailscale needs port 443 on the server's tailnet address, so it can't share a server whose entry already uses port 443 for public sites.
+
 ## Backups
 
 innatical OS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.

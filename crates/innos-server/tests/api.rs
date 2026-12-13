@@ -1,4 +1,4 @@
-use innos_server::store::{Hosting as _, ServiceAccess, Screen};
+use innos_server::store::{Hosting as _, Screen, ServiceAccess};
 use std::{
     fs,
     net::SocketAddr,
@@ -28,12 +28,12 @@ use innos::{
     store::{Mode, Store},
 };
 use innos_server::{
-    port::{self, Port},
-    services::{Services, Opens},
     docker::Docker,
     node::{Hooks, Hosted, Node},
+    port::{self, Port},
     remote::Remote,
     server_ui::ServerUi,
+    services::{Opens, Services},
 };
 use serde_json::{Value, json};
 
@@ -223,7 +223,9 @@ async fn harness_with(api_url: &str) -> Harness {
     let fake = Router::new().route("/containers/json", get(async move || Json(containers)));
     tokio::spawn(async move { axum::serve(listener, fake).await });
 
-    let store = innos_server::store::open(&dir.join("innos.db")).await.unwrap();
+    let store = innos_server::store::open(&dir.join("innos.db"))
+        .await
+        .unwrap();
     let front_store = store.clone();
     let cloud = Cloud::new(api_url, None, store.clone()).unwrap();
     let remote = Remote::new(cloud.clone(), store.clone(), &dir);
@@ -284,10 +286,23 @@ async fn harness_with(api_url: &str) -> Harness {
         data_dir: dir.clone(),
         seats: seats.clone(),
     });
+    let tailscale = Arc::new(
+        innos_server::tailscale::Tailscale::new(
+            &dir,
+            services.clone(),
+            cluster.clone(),
+            Arc::new(innos_server::tls::Tls::new(&dir)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap(),
+    );
     let server = Node::new(Hosted {
+        tailscale,
         core,
         deployer: Default::default(),
-        sync: Arc::new(innos_server::sync::Syncer::new(&dir, &dir.join("files"), services.clone()).unwrap()),
+        sync: Arc::new(
+            innos_server::sync::Syncer::new(&dir, &dir.join("files"), services.clone()).unwrap(),
+        ),
         cluster,
         embeds,
         remote: remote.clone(),
@@ -302,7 +317,16 @@ async fn harness_with(api_url: &str) -> Harness {
     let cluster = server.cluster.clone();
     let handle = server.clone();
     cluster.replicate(&store, Some(stub_accounts(&dir)));
-    let ui = ServerUi::new("https://desktop.invalid", None, None, store.clone(), &dir, None, revocations).unwrap();
+    let ui = ServerUi::new(
+        "https://desktop.invalid",
+        None,
+        None,
+        store.clone(),
+        &dir,
+        None,
+        revocations,
+    )
+    .unwrap();
     let setup = innos_server::api::setup_router(server.clone(), ui.clone());
     let extra = innos_server::api::extra(server.clone(), ui);
     let dashboard = api::router(server.core.clone(), extra);
@@ -503,7 +527,11 @@ async fn only_the_setup_code_claims_a_server_and_only_once() {
         assert_eq!(status, expected, "{from}");
     }
     let (status, _) = server.plain("192.168.1.20", "/", "").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "setup shows the interface, or waits for it");
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "setup shows the interface, or waits for it"
+    );
     let (status, _) = server.call("POST", "/api/setup", "", json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = server.plain("192.168.1.20", "/api/setup", &first).await;
@@ -660,7 +688,12 @@ async fn installs_runs_and_removes_services() {
 
     for bad in ["../x", "Web", "", "-a"] {
         let (status, _) = server
-            .call("POST", "/api/services", &token, install(bad, "services: {}"))
+            .call(
+                "POST",
+                "/api/services",
+                &token,
+                install(bad, "services: {}"),
+            )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
@@ -672,7 +705,12 @@ async fn installs_runs_and_removes_services() {
     assert!(!server.dir.join("services/bad").exists());
 
     let (status, _) = server
-        .call("POST", "/api/services", &token, install("web", "services: {}"))
+        .call(
+            "POST",
+            "/api/services",
+            &token,
+            install("web", "services: {}"),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let (status, reply) = server
@@ -709,7 +747,9 @@ async fn installs_runs_and_removes_services() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!server.dir.join("services/web").exists());
-    let (status, _) = server.call("DELETE", "/api/services/web", &token, body).await;
+    let (status, _) = server
+        .call("DELETE", "/api/services/web", &token, body)
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let calls = server.calls();
@@ -886,7 +926,9 @@ async fn forgets_a_link_removed_elsewhere_but_not_when_offline() {
     let innatical = Innatical::default();
     innatical.0.lock().unwrap().1 = "approved";
     let url = fake_innatical(innatical.clone()).await;
-    let store = innos_server::store::open(&dir.join("innos.db")).await.unwrap();
+    let store = innos_server::store::open(&dir.join("innos.db"))
+        .await
+        .unwrap();
     let id = "7f1f5d0e-58a4-4d6c-9c67-0d1b7f0f9a11";
     store
         .save_link(id, "u1", "ada@example.com", "adam.innatical.cloud")
@@ -894,11 +936,19 @@ async fn forgets_a_link_removed_elsewhere_but_not_when_offline() {
         .unwrap();
     fs::write(dir.join("device.key"), "A".repeat(43)).unwrap();
 
-    let offline = Remote::new(Cloud::new("http://127.0.0.1:9", None, store.clone()).unwrap(), store.clone(), &dir);
+    let offline = Remote::new(
+        Cloud::new("http://127.0.0.1:9", None, store.clone()).unwrap(),
+        store.clone(),
+        &dir,
+    );
     assert!(offline.check().await.is_err());
     assert!(store.link().await.unwrap().is_some());
 
-    let remote = Remote::new(Cloud::new(&url, None, store.clone()).unwrap(), store.clone(), &dir);
+    let remote = Remote::new(
+        Cloud::new(&url, None, store.clone()).unwrap(),
+        store.clone(),
+        &dir,
+    );
     remote.check().await.unwrap();
     assert!(store.link().await.unwrap().is_some());
     innatical.0.lock().unwrap().2 = true;
@@ -1039,7 +1089,11 @@ async fn cloud_closes_service_ports_and_going_local_opens_them() {
             .any(|a| a.name == "host" && a.local)
     );
 
-    server.services.set_access(access("web", true)).await.unwrap();
+    server
+        .services
+        .set_access(access("web", true))
+        .await
+        .unwrap();
     assert!(!closed.exists());
     assert!(
         !server
@@ -1051,7 +1105,11 @@ async fn cloud_closes_service_ports_and_going_local_opens_them() {
     );
     server.services.reconcile().await.unwrap();
     assert!(!closed.exists());
-    server.services.set_access(access("web", false)).await.unwrap();
+    server
+        .services
+        .set_access(access("web", false))
+        .await
+        .unwrap();
     assert!(closed.exists());
 
     store.set_mode(Mode::Local).await.unwrap();
@@ -1335,7 +1393,10 @@ async fn settings_are_asked_for_kept_and_changed() {
     assert_eq!(status, StatusCode::CREATED);
     assert!(compose().contains("ADMIN: \"ada@example.com\""));
     let (_, services) = server.get("/api/services", &token).await;
-    assert_eq!(services[0]["settings"], json!({ "ADMIN": "ada@example.com" }));
+    assert_eq!(
+        services[0]["settings"],
+        json!({ "ADMIN": "ada@example.com" })
+    );
 
     let change = json!({ "compose": template, "settings": { "ADMIN": "bob \"b\" $x" } });
     let (status, _) = server
@@ -1517,7 +1578,8 @@ async fn runs_a_native_app_with_its_own_storage() {
     let folder = server.dir.join("native/counter");
     fs::create_dir_all(&folder).unwrap();
     fs::copy(counter_app(), folder.join("app.wasm")).unwrap();
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../innos-sdk/examples/counter/innapp.toml");
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../innos-sdk/examples/counter/innapp.toml");
     fs::copy(example, folder.join("innapp.toml")).unwrap();
     server.native.load_all().await;
 
@@ -2599,11 +2661,19 @@ async fn reports_updates_and_refuses_them_outside_systemd() {
     assert_eq!(server.get("/api/update", &token).await.1["beta"], true);
     assert_eq!(server.get("/api/update", &token).await.1["channel"], "beta");
     let (status, _) = server
-        .call("PUT", "/api/update/channel", &token, json!({ "channel": "dev" }))
+        .call(
+            "PUT",
+            "/api/update/channel",
+            &token,
+            json!({ "channel": "dev" }),
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let view = server.get("/api/update", &token).await.1;
-    assert_eq!((view["channel"].as_str(), view["beta"].as_bool()), (Some("dev"), Some(true)));
+    assert_eq!(
+        (view["channel"].as_str(), view["beta"].as_bool()),
+        (Some("dev"), Some(true))
+    );
 
     let (status, body) = server
         .call(
@@ -2952,7 +3022,12 @@ async fn moves_an_service_and_its_data_to_another_server() {
     let template = "services:\n  web:\n    image: memos:{{version}}\n    ports: [\"{{port}}:5230\"]\n    volumes: [data:/data]\nvolumes:\n  data:\n";
     let body = json!({ "name": "web", "compose": template, "version": "1.0", "digest": DIGEST });
     let (status, reply) = a
-        .call("POST", &format!("/api/servers/{b_id}/services"), &token, body)
+        .call(
+            "POST",
+            &format!("/api/servers/{b_id}/services"),
+            &token,
+            body,
+        )
         .await;
     assert!(status.is_success(), "{status} {reply}");
     assert!(b.dir.join("services/web/compose.yaml").exists());
@@ -3492,8 +3567,13 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     assert!(services[0]["revision"].is_string(), "{services}");
 
     let background = format!("[services.web]\nbackground = true\nimage = \"y\"\non = \"{b_id}\"\n");
-    a.call("PUT", "/api/deploy", &token, json!({ "source": background }))
-        .await;
+    a.call(
+        "PUT",
+        "/api/deploy",
+        &token,
+        json!({ "source": background }),
+    )
+    .await;
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["plan"]["steps"][0]["kind"], "update", "{reply}");
     innos_server::deploy::run::round(&a.server).await.unwrap();
@@ -4040,9 +4120,13 @@ async fn only_the_sign_in_screen_lists_who_can_sign_in() {
         .seat_call("GET", "/api/desktop/people", "", Some(Seat::Greeter))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(people, json!([{ "username": "ada", "name": "ada", "look": null }]));
+    assert_eq!(
+        people,
+        json!([{ "username": "ada", "name": "ada", "look": null }])
+    );
 
-    let look = json!({ "accent": "moss", "mode": "light", "image": { "path": "/home/ada/me.png" } });
+    let look =
+        json!({ "accent": "moss", "mode": "light", "image": { "path": "/home/ada/me.png" } });
     let (status, _) = server.call("PUT", "/api/look", &token, look).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, people) = server
@@ -4226,7 +4310,9 @@ async fn signs_a_person_in_to_innatical_once_they_approve_elsewhere() {
             }
             return (
                 StatusCode::OK,
-                Json(json!({ "access_token": "renamed", "refresh_token": "refresh2", "token_type": "Bearer" })),
+                Json(
+                    json!({ "access_token": "renamed", "refresh_token": "refresh2", "token_type": "Bearer" }),
+                ),
             );
         }
         assert!(body.contains("device_code=secret-device-code"));
@@ -4240,7 +4326,9 @@ async fn signs_a_person_in_to_innatical_once_they_approve_elsewhere() {
         }
         (
             StatusCode::OK,
-            Json(json!({ "access_token": "access", "refresh_token": "refresh", "token_type": "Bearer" })),
+            Json(
+                json!({ "access_token": "access", "refresh_token": "refresh", "token_type": "Bearer" }),
+            ),
         )
     }
     async fn userinfo(headers: axum::http::HeaderMap) -> Json<Value> {
@@ -4270,10 +4358,14 @@ async fn signs_a_person_in_to_innatical_once_they_approve_elsewhere() {
 
     let server = harness_with(&url).await;
     let token = server.set_up().await;
-    let (status, _) = server.call("POST", "/api/cloud/sign-in", "", json!({})).await;
+    let (status, _) = server
+        .call("POST", "/api/cloud/sign-in", "", json!({}))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, view) = server.call("POST", "/api/cloud/sign-in", &token, json!({})).await;
+    let (status, view) = server
+        .call("POST", "/api/cloud/sign-in", &token, json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["account"], Value::Null);
     assert_eq!(view["sign_in"]["user_code"], "WXYZ-2345");
@@ -4285,20 +4377,29 @@ async fn signs_a_person_in_to_innatical_once_they_approve_elsewhere() {
     assert_eq!(signed_in["sign_in"], Value::Null);
     assert!(!signed_in.to_string().contains("refresh"));
 
-    let (status, _) = server.call("DELETE", "/api/cloud/account", &token, json!({})).await;
+    let (status, _) = server
+        .call("DELETE", "/api/cloud/account", &token, json!({}))
+        .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, view) = server.get("/api/cloud/account", &token).await;
     assert_eq!(view["account"], Value::Null);
     assert_eq!(calls.lock().unwrap().last().unwrap(), "revoke");
 
-    server.call("POST", "/api/cloud/sign-in", &token, json!({})).await;
+    server
+        .call("POST", "/api/cloud/sign-in", &token, json!({}))
+        .await;
     signed_in_to_innatical(&server, &token).await;
     let later = innos::now() as i64 + 1;
     server.server.cloud.refresh_due(later).await.unwrap();
     let (_, view) = server.get("/api/cloud/account", &token).await;
     assert_eq!(view["account"]["email"], "ada@lovelace.example");
 
-    server.server.cloud.refresh_due(innos::now() as i64 + 1).await.unwrap();
+    server
+        .server
+        .cloud
+        .refresh_due(innos::now() as i64 + 1)
+        .await
+        .unwrap();
     let (_, view) = server.get("/api/cloud/account", &token).await;
     assert_eq!(view["account"], Value::Null, "innatical ended the sign-in");
 }
@@ -4323,8 +4424,13 @@ async fn store_services_claim_domains_through_the_entry() {
         json!({ "name": "ghost", "compose": "services: {}\n", "version": "6.81.2",
                 "digest": digest, "domain": domain })
     };
-    let (status, reply) = a.call("POST", "/api/services", &token, install("blog.example.com")).await;
-    assert_eq!((status, reply["error"].as_str()), (StatusCode::CONFLICT, Some("no_entry")));
+    let (status, reply) = a
+        .call("POST", "/api/services", &token, install("blog.example.com"))
+        .await;
+    assert_eq!(
+        (status, reply["error"].as_str()),
+        (StatusCode::CONFLICT, Some("no_entry"))
+    );
 
     let (_, reply) = a.get("/api/sites/entry", &token).await;
     assert_eq!(reply, json!({ "cluster": false, "entry": false }));
@@ -4343,9 +4449,19 @@ async fn store_services_claim_domains_through_the_entry() {
         .await;
     for (domain, status, error) in [
         ("taken.example.com", StatusCode::CONFLICT, "domain_taken"),
-        ("ghost.adam.innatical.cloud", StatusCode::BAD_REQUEST, "invalid_domain"),
+        (
+            "ghost.adam.innatical.cloud",
+            StatusCode::BAD_REQUEST,
+            "invalid_domain",
+        ),
     ] {
-        let (got, reply) = a.call("POST", "/api/services", &token, install(domain)).await;
-        assert_eq!((got, reply["error"].as_str()), (status, Some(error)), "{domain}");
+        let (got, reply) = a
+            .call("POST", "/api/services", &token, install(domain))
+            .await;
+        assert_eq!(
+            (got, reply["error"].as_str()),
+            (status, Some(error)),
+            "{domain}"
+        );
     }
 }

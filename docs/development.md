@@ -54,7 +54,7 @@ Open http://localhost:8090 and enter the code. Only ports 8080 to 8099 are publi
 
 Servers show the same GPUI interface as the desktop, built for the browser from `crates/innos-server-ui`, including the setup screens. Each server release archive ships a signed build in `server-ui/`, which `install.sh` puts in `/usr/local/share/innos/server-ui`. The server also downloads newer signed builds for its update channel from `desktop_url` and serves whichever is newest. A server built from source has no bundled build, so it shows a waiting page until the first download finishes.
 
-To work on the desktop, copy `.env.example` to `.env`, run `bun run dev` in the frontend repo, and set `INNOS_DESKTOP_DEV` (`desktop_dev` in the config) to its address. The browser then loads the desktop from it with hot reload. Because this skips signing, it only accepts `http://localhost` and `https` addresses ending in `.test` or `.localhost`. To test a signed build from `just desktop web-signed` instead, set `INNOS_DESKTOP_URL`.
+`just server up dev` builds the desktop from your checkout and serves it unsigned, without checking for updates. The local image does this by setting `INNOS_DESKTOP_LOCAL` to the folder with the build. To test a signed build from `just desktop web-signed` instead, set `INNOS_DESKTOP_URL`.
 
 ## Desktop
 

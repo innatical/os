@@ -2,15 +2,15 @@ use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
 use serde::Deserialize;
 
-use super::*;
 use super::policy::Policy;
-use crate::services::policies::Policies as _;
+use super::*;
 use crate::offsite::Remote;
+use crate::services::policies::Policies as _;
 
 mod offsite;
 
-pub use offsite::RemoteBackup;
 use crate::store::Schedule;
+pub use offsite::RemoteBackup;
 
 const HELPER: &str =
     "busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4";
@@ -464,7 +464,9 @@ impl Services {
             let keep = self.policy_for(name).await?.keep;
             let times: Vec<u64> = same.iter().map(|b| b.created_at).collect();
             let kept = super::policy::keep(&times, keep);
-            same.iter().filter(|b| !kept.contains(&b.created_at)).collect()
+            same.iter()
+                .filter(|b| !kept.contains(&b.created_at))
+                .collect()
         } else {
             same.iter().skip(kind.keep()).collect()
         };
@@ -640,7 +642,10 @@ impl Services {
             _ => None,
         };
         let offsite = match remote {
-            Some(remote) => self.offsite_window(remote, name).await.map(|(start, _)| start),
+            Some(remote) => self
+                .offsite_window(remote, name)
+                .await
+                .map(|(start, _)| start),
             None => None,
         };
         Ok(local

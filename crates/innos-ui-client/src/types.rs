@@ -277,6 +277,34 @@ pub struct Link {
     pub local: bool,
 }
 
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Tailscale {
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub phase: String,
+    pub login_url: Option<String>,
+    pub ip: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub https: bool,
+    #[serde(default)]
+    pub tagged: bool,
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub automated: bool,
+    #[serde(default)]
+    pub services: Vec<TailnetService>,
+    pub problem: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct TailnetService {
+    pub service: String,
+    pub host: Option<String>,
+    pub state: String,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Remote {
     #[serde(default)]

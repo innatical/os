@@ -15,8 +15,9 @@ pub struct Config {
     pub docker_socket: PathBuf,
     pub api_url: String,
     pub desktop_url: String,
-    pub desktop_dev: Option<String>,
+    pub desktop_local: Option<PathBuf>,
     pub listen_local: SocketAddr,
+    pub listen_tailnet: SocketAddr,
     pub lan_ip: Option<Ipv4Addr>,
     pub relay_connect: Option<String>,
     pub relay_ca: Option<PathBuf>,
@@ -38,8 +39,9 @@ impl Default for Config {
             docker_socket: "/var/run/docker.sock".into(),
             api_url: "https://api.innatical.com".into(),
             desktop_url: "https://cloud.innatical.com/desktop".into(),
-            desktop_dev: None,
+            desktop_local: None,
             listen_local: ([0, 0, 0, 0], 443).into(),
+            listen_tailnet: ([127, 0, 0, 1], 8092).into(),
             lan_ip: None,
             relay_connect: None,
             relay_ca: None,
@@ -81,8 +83,8 @@ impl Config {
         if let Some(path) = env::var_os("INNOS_DEV_CA").filter(|path| !path.is_empty()) {
             config.dev_ca = Some(path.into());
         }
-        if let Ok(url) = env::var("INNOS_DESKTOP_DEV") {
-            config.desktop_dev = Some(url).filter(|url| !url.is_empty());
+        if let Some(dir) = env::var_os("INNOS_DESKTOP_LOCAL").filter(|dir| !dir.is_empty()) {
+            config.desktop_local = Some(dir.into());
         }
         if let Some(address) = env::var("INNOS_CLUSTER_ADVERTISE")
             .ok()

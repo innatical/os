@@ -109,7 +109,11 @@ pub trait Link: Send + Sync {
         vault: &'a str,
     ) -> Boxed<'a, Result<VaultGrant>>;
 
-    fn request_status<'a>(&'a self, user: &'a str, id: &'a str) -> Boxed<'a, Result<Option<GrantedKeys>>>;
+    fn request_status<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Boxed<'a, Result<Option<GrantedKeys>>>;
 
     fn tend<'a>(&'a self, vaults: &'a Vaults) -> Boxed<'a, Result<()>> {
         Box::pin(vaults.check_admins())
@@ -486,7 +490,13 @@ impl Vaults {
         )
     }
 
-    pub async fn set_secret_in(&self, kind: &'static str, owner: &str, name: &str, value: &str) -> Result<()> {
+    pub async fn set_secret_in(
+        &self,
+        kind: &'static str,
+        owner: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<()> {
         if value.len() > MAX_VALUE {
             return Err(bad("value_too_long"));
         }

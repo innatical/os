@@ -154,7 +154,7 @@ impl Render for SignIn {
             .p_8()
             .rounded(px(32.))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.line)
             .bg(theme.background)
             .child(
                 div()

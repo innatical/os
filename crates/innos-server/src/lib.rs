@@ -1,6 +1,5 @@
 pub mod access;
 pub mod api;
-pub mod services;
 pub mod autoscale;
 pub mod cluster;
 pub mod commands;
@@ -26,9 +25,11 @@ pub mod port;
 pub mod pull;
 pub mod remote;
 pub mod server_ui;
+pub mod services;
 pub mod sites;
 pub mod store;
 pub mod sync;
+pub mod tailscale;
 pub mod template;
 pub mod tls;
 pub mod tunnel;

@@ -392,6 +392,37 @@ impl Api {
             .await
     }
 
+    pub async fn tailscale(&self) -> Result<Tailscale> {
+        self.get("/tailscale").await
+    }
+
+    pub async fn connect_tailscale(&self, auth_key: Option<String>) -> Result<Tailscale> {
+        self.post("/tailscale/connect", serde_json::json!({ "auth_key": auth_key }))
+            .await
+    }
+
+    pub async fn disconnect_tailscale(&self) -> Result<serde_json::Value> {
+        self.post("/tailscale/disconnect", serde_json::json!({})).await
+    }
+
+    pub async fn automate_tailscale(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        tag: &str,
+    ) -> Result<Tailscale> {
+        let body = serde_json::json!({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "tag": tag,
+        });
+        self.put("/tailscale/automation", body).await
+    }
+
+    pub async fn stop_automating_tailscale(&self) -> Result<Tailscale> {
+        self.delete("/tailscale/automation").await
+    }
+
     pub async fn machine(&self) -> Result<Machine> {
         self.get("/machine").await
     }

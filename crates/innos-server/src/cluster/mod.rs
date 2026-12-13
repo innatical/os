@@ -9,11 +9,11 @@ mod net;
 mod peers;
 mod primary;
 mod reach;
+pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use deploy::{
     About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus, Waiting,
     Writer,
 };
-pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
 pub use reach::Elsewhere;
 pub use traffic::{Certificate, EntryRole, Site, TrafficChange, TrafficState, Tunnel};
@@ -46,11 +46,11 @@ use tokio::{
     time::{interval, sleep},
 };
 
+use identity::{Identity, Pinned, Token};
 use innos::{
     edition::{self, Edition},
     error::{AppError, Result},
 };
-use identity::{Identity, Pinned, Token};
 use net::Link;
 use storage::{LogStore, StateMachine};
 
@@ -116,6 +116,7 @@ pub enum Command {
     Traffic(traffic::TrafficChange),
     Autoscale(autoscale::AutoscaleChange),
     Maintenance(maintenance::MaintenanceChange),
+    SetTailscale(crate::tailscale::Settings),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +169,7 @@ impl std::fmt::Display for Command {
             Command::Traffic(change) => write!(f, "{change}"),
             Command::Autoscale(change) => write!(f, "{change}"),
             Command::Maintenance(change) => write!(f, "{change}"),
+            Command::SetTailscale(_) => write!(f, "change the Tailscale settings"),
         }
     }
 }
@@ -205,6 +207,8 @@ pub struct Shared {
     pub autoscale: autoscale::AutoscaleState,
     #[serde(default)]
     pub maintenance: maintenance::MaintenanceState,
+    #[serde(default)]
+    pub tailscale: Option<crate::tailscale::Settings>,
 }
 
 impl Shared {
@@ -253,6 +257,7 @@ impl Shared {
             Command::Traffic(change) => self.traffic.apply(change),
             Command::Autoscale(change) => self.autoscale.apply(change),
             Command::Maintenance(change) => self.maintenance.apply(change),
+            Command::SetTailscale(settings) => self.tailscale = Some(settings.clone()),
         }
     }
 }
@@ -399,15 +404,13 @@ pub fn host_name() -> String {
     if name.is_empty() { "Server" } else { name }.to_owned()
 }
 
-fn in_step(
-    shared: &BTreeMap<String, rows::Row>,
-    local: &BTreeMap<String, rows::Row>,
-) -> bool {
+fn in_step(shared: &BTreeMap<String, rows::Row>, local: &BTreeMap<String, rows::Row>) -> bool {
     shared.len() == local.len()
         && shared.iter().all(|(key, row)| {
-            local
-                .get(key)
-                .is_some_and(|mine| row.iter().all(|(column, cell)| mine.get(column) == Some(cell)))
+            local.get(key).is_some_and(|mine| {
+                row.iter()
+                    .all(|(column, cell)| mine.get(column) == Some(cell))
+            })
         })
 }
 
@@ -1044,7 +1047,9 @@ impl Cluster {
                 self.write(Command::SetCloud(Some(renewed))).await
             }
             (Some(theirs), _)
-                if linked_there && theirs.origin != 0 && (theirs.origin != me || mine.is_none()) =>
+                if linked_there
+                    && theirs.origin != 0
+                    && (theirs.origin != me || mine.is_none()) =>
             {
                 cloud::adopt(&self.data_dir, store, accounts, theirs).await
             }
@@ -1435,6 +1440,16 @@ impl Cluster {
         .await
     }
 
+    pub async fn tailscale(&self) -> Option<Option<crate::tailscale::Settings>> {
+        let running = self.running.read().await.clone()?;
+        let settings = running.shared.borrow().tailscale.clone();
+        Some(settings)
+    }
+
+    pub async fn set_tailscale(&self, settings: crate::tailscale::Settings) -> Result<()> {
+        self.write(Command::SetTailscale(settings)).await
+    }
+
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
         let running = self.current().await?;
         if running.shared.borrow().mode.as_deref() == Some(mode) {
@@ -1782,7 +1797,10 @@ mod tests {
     fn columns_the_cluster_lacks_are_in_step() {
         use rows::Cell;
         let row = |cells: &[(&str, Cell)]| {
-            cells.iter().map(|(c, v)| (c.to_string(), v.clone())).collect::<rows::Row>()
+            cells
+                .iter()
+                .map(|(c, v)| (c.to_string(), v.clone()))
+                .collect::<rows::Row>()
         };
         let shared = BTreeMap::from([("1".to_owned(), row(&[("hour", Cell::Int(3))]))]);
         let newer = BTreeMap::from([(

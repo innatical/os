@@ -10,3 +10,4 @@ With Cloud:
 - Remote services are private until you share them. The dashboard needs a recent sign-in.
 - The page at your Cloud address loads its code from Cloud, so you're trusting Cloud's code.
 - Cloud traffic is speed limited and carries no video. `local.<your address>` skips both limits at home, but puts your home address in public DNS, so it's off by default.
+- Tailscale works without Cloud, and Cloud never learns the server's tailnet address. Anyone on your tailnet can open services at their tailnet names without signing in, so only share your tailnet with people you trust. The control panel still asks you to sign in. On a linked server that sign-in goes through Cloud, which only returns you to a tailnet name the server has signed. The OAuth client is shared with the other servers in your cluster and only sent to Tailscale.

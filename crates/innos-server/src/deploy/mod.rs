@@ -120,7 +120,9 @@ impl Spec {
         self.services
             .iter()
             .filter(|_| sql)
-            .filter_map(|(name, service)| Some((name.clone(), service.databases.get(server)?.clone())))
+            .filter_map(|(name, service)| {
+                Some((name.clone(), service.databases.get(server)?.clone()))
+            })
             .collect()
     }
 
@@ -390,9 +392,10 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                         ));
                     }
                 }
-                Some(_) if service.database.is_some() => {
-                    problems.push(Problem::service(name, "A database can't use other databases."))
-                }
+                Some(_) if service.database.is_some() => problems.push(Problem::service(
+                    name,
+                    "A database can't use other databases.",
+                )),
                 Some(_) => problems.push(Problem::service(
                     name,
                     format!("{used} isn't a database. List databases from [databases]."),
@@ -470,7 +473,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         problem("That version isn't valid.");
     }
     if raw.version.is_some() && !matches!(source, Some(Source::Store(_))) {
-        problem("Versions only apply to store services. Put the tag in image, like \"nginx:1.27\".");
+        problem(
+            "Versions only apply to store services. Put the tag in image, like \"nginx:1.27\".",
+        );
     }
     if !raw.settings.is_empty() && !matches!(source, Some(Source::Store(_))) {
         problem("Settings only apply to store services. Use env for your own services.");
@@ -1053,7 +1058,8 @@ mod tests {
         );
         assert_eq!(spec.from_repo(), vec!["backend"]);
 
-        let clash = parse_toml("[services.x]\nfrom = \"store:x\"\n[databases.x]\nengine = \"redis\"");
+        let clash =
+            parse_toml("[services.x]\nfrom = \"store:x\"\n[databases.x]\nengine = \"redis\"");
         assert!(clash.is_err());
         assert!(parse_toml("[services.x]\nbuild = \"../outside\"").is_err());
         assert!(parse_toml("[services.x]\ncompose = \"a.yaml\"").is_err());

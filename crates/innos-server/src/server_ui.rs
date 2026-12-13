@@ -65,7 +65,7 @@ struct Bundle {
 
 pub struct ServerUi {
     url: String,
-    dev: Option<String>,
+    local: bool,
     dir: PathBuf,
     revocations: Arc<Revocations>,
     data_dir: PathBuf,
@@ -78,7 +78,7 @@ pub struct ServerUi {
 impl ServerUi {
     pub fn new(
         url: &str,
-        dev: Option<&str>,
+        local: Option<&Path>,
         extra_ca: Option<&[u8]>,
         store: Store,
         data_dir: &Path,
@@ -89,9 +89,12 @@ impl ServerUi {
         if !allowed_url(&url) {
             return Err(format!("desktop_url: {url} must use https"));
         }
-        let dev = dev.map(dev_origin).transpose()?;
-        if let Some(origin) = &dev {
-            tracing::warn!(%origin, "loading the desktop unsigned from a dev server");
+        let local = local
+            .map(unsigned)
+            .transpose()
+            .map_err(|e| format!("desktop_local: {e}"))?;
+        if local.is_some() {
+            tracing::warn!("loading the desktop unsigned from a local build");
         }
         let dir = data_dir.join("desktop");
         let withdrawn = |bundle: &Bundle| {
@@ -113,14 +116,18 @@ impl ServerUi {
                 channel: update::channel(data_dir),
                 ..bundle
             });
-        let bundle = [saved, shipped]
-            .into_iter()
-            .flatten()
-            .max_by_key(|bundle| bundle.built)
+        let pinned = local.is_some();
+        let bundle = local
+            .or_else(|| {
+                [saved, shipped]
+                    .into_iter()
+                    .flatten()
+                    .max_by_key(|bundle| bundle.built)
+            })
             .map(Arc::new);
         Ok(Arc::new(Self {
             url,
-            dev,
+            local: pinned,
             dir,
             revocations,
             data_dir: data_dir.to_owned(),
@@ -136,17 +143,14 @@ impl ServerUi {
     }
 
     pub fn ready(&self) -> bool {
-        self.dev.is_some() || self.current().is_some()
+        self.current().is_some()
     }
 
-    pub fn dev(&self) -> Option<&str> {
-        self.dev.as_deref()
+    pub fn local(&self) -> bool {
+        self.local
     }
 
     pub fn shell(&self, frames: &str) -> Option<Response> {
-        if let Some(origin) = &self.dev {
-            return Some(dev_page(origin, frames));
-        }
         self.current().map(|_| page("/desktop", "'self'", frames))
     }
 
@@ -166,7 +170,7 @@ impl ServerUi {
     }
 
     pub async fn keep_fresh(self: Arc<Self>) {
-        if self.dev.is_some() {
+        if self.local {
             return;
         }
         let mut every = interval(TICK);
@@ -380,36 +384,6 @@ pub fn cloud_base(origin: &str, channel: Channel) -> String {
     }
 }
 
-pub fn dev_page(origin: &str, frames: &str) -> Response {
-    shell_page(
-        "innatical (dev)",
-        &format!("{origin}/native/{ENTRY}"),
-        origin,
-        frames,
-    )
-}
-
-fn dev_origin(url: &str) -> Result<String, String> {
-    let invalid = || {
-        format!(
-            "desktop_dev: {url} must be http://localhost or an https .test or .localhost address"
-        )
-    };
-    let uri: Uri = url.parse().map_err(|_| invalid())?;
-    let host = uri.host().ok_or_else(invalid)?;
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    let dev_name = host.ends_with(".test") || host.ends_with(".localhost");
-    let allowed = match uri.scheme_str() {
-        Some("http") => loopback,
-        Some("https") => loopback || dev_name,
-        _ => false,
-    };
-    if !allowed || uri.path() != "/" || uri.query().is_some() {
-        return Err(invalid());
-    }
-    Ok(url.trim_end_matches('/').to_owned())
-}
-
 fn open(key: &[u8], raw: &[u8], signature: &[u8]) -> Result<Manifest> {
     let invalid = |why: &str| AppError::Innatical(format!("desktop manifest: {why}"));
     let mut message = CONTEXT.to_vec();
@@ -453,6 +427,29 @@ fn check(name: &str, hash: &str, data: &[u8]) -> Result<()> {
     } else {
         Err(AppError::Innatical(format!("desktop file {name} changed")))
     }
+}
+
+fn unsigned(dir: &Path) -> Result<Bundle> {
+    let mut files = HashMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            files.insert(name.to_owned(), Bytes::from(fs::read(entry.path())?));
+        }
+    }
+    if !files.contains_key(ENTRY) {
+        return Err(AppError::Innatical(format!(
+            "{} has no {ENTRY}",
+            dir.display()
+        )));
+    }
+    Ok(Bundle {
+        built: u64::MAX,
+        channel: Channel::Dev,
+        files,
+    })
 }
 
 fn load(key: &[u8], dir: &Path) -> Result<Option<Bundle>> {
@@ -568,32 +565,6 @@ mod tests {
         assert!(open(&key, &tampered, &signature).is_err());
         let pinned = Revocations::new(None).unwrap().primary();
         assert!(open(&pinned, &raw, &signature).is_err());
-    }
-
-    #[test]
-    fn dev_servers_must_be_local() {
-        for good in [
-            "http://localhost:3000",
-            "http://127.0.0.1:5173/",
-            "https://innatical.test",
-            "https://desktop.innatical.localhost:8443",
-        ] {
-            assert!(dev_origin(good).is_ok(), "{good}");
-        }
-        for bad in [
-            "http://innatical.test",
-            "https://cloud.innatical.com",
-            "http://192.168.1.5:3000",
-            "https://innatical.test/desktop",
-            "ftp://localhost",
-            "localhost:3000",
-        ] {
-            assert!(dev_origin(bad).is_err(), "{bad}");
-        }
-        assert_eq!(
-            dev_origin("https://innatical.test/").unwrap(),
-            "https://innatical.test"
-        );
     }
 
     #[test]

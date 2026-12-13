@@ -539,7 +539,7 @@ impl Welcome {
             .p_3()
             .rounded(px(20.))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.line)
             .bg(theme.primary.alpha(0.04))
             .child(picture)
             .child(caption)
@@ -743,7 +743,7 @@ pub fn card(
         .p_8()
         .rounded(px(32.))
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.line)
         .bg(theme.background)
         .children(top)
         .child(

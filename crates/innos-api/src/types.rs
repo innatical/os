@@ -166,6 +166,30 @@ pub struct LookPrefs {
     pub clock24: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "GreetingPrefs::is_default")]
+    pub greeting: GreetingPrefs,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub struct GreetingPrefs {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub font: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub align: String,
+}
+
+impl GreetingPrefs {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
@@ -403,6 +427,8 @@ pub struct App {
     pub service: bool,
     #[serde(default)]
     pub revision: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
     #[serde(skip)]
     pub server: Option<String>,
     #[serde(skip)]
@@ -433,6 +459,122 @@ pub struct Schedule {
     pub hour: u32,
     #[serde(default, skip_serializing)]
     pub chosen: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct UpdateSchedule {
+    pub enabled: bool,
+    #[serde(default = "tuesday")]
+    pub days: u8,
+    pub hour: u8,
+    #[serde(default)]
+    pub wait_days: u8,
+    #[serde(default = "a_week")]
+    pub rolling_wait_days: u8,
+    pub security_only: bool,
+    #[serde(default)]
+    pub security_daily: bool,
+    pub reboot: bool,
+}
+
+fn tuesday() -> u8 {
+    1 << 1
+}
+
+fn a_week() -> u8 {
+    7
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SystemUpdates {
+    pub schedule: UpdateSchedule,
+    #[serde(default)]
+    pub cluster: bool,
+    #[serde(default)]
+    pub servers: Vec<SystemServer>,
+    pub rollout: Option<SystemRollout>,
+    pub paused: Option<SystemPaused>,
+    #[serde(default)]
+    pub now: bool,
+    #[serde(default)]
+    pub in_window: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SystemServer {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub me: bool,
+    #[serde(default)]
+    pub up: bool,
+    pub report: Option<PackagesReport>,
+    #[serde(default)]
+    pub outcome: Option<PackagesOutcome>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PackagesReport {
+    pub supported: bool,
+    pub distro: Option<String>,
+    pub state: String,
+    pub pending: Option<PendingPackages>,
+    pub result: Option<PackagesOutcome>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PendingPackages {
+    #[serde(default)]
+    pub packages: Vec<PackageUpdate>,
+    #[serde(default)]
+    pub security_known: bool,
+    #[serde(default)]
+    pub reboot: bool,
+    pub checked_at: i64,
+    #[serde(default)]
+    pub rolling: bool,
+    #[serde(default)]
+    pub flagged: Vec<FlaggedPackage>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct FlaggedPackage {
+    pub name: String,
+    pub version: String,
+    pub id: String,
+    pub about: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PackageUpdate {
+    pub name: String,
+    pub from: Option<String>,
+    pub to: String,
+    #[serde(default)]
+    pub security: bool,
+    #[serde(default)]
+    pub blocked: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PackagesOutcome {
+    pub at: i64,
+    pub ok: bool,
+    pub text: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SystemRollout {
+    pub server: String,
+    pub stage: String,
+    pub since: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SystemPaused {
+    pub reason: String,
+    pub at: i64,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -592,6 +734,12 @@ pub struct Setting {
     pub once: bool,
 }
 
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct SiteEntries {
+    pub cluster: bool,
+    pub entry: bool,
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct StoreApp {
     pub id: String,
@@ -618,6 +766,10 @@ pub struct StoreApp {
     pub screen: Option<String>,
     #[serde(default)]
     pub settings: Vec<Setting>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub open_ports: Vec<u16>,
     #[serde(default)]
     pub versions: Vec<StoreVersion>,
 }
@@ -1533,4 +1685,108 @@ pub struct DesktopPerson {
     pub name: String,
     #[serde(default)]
     pub look: Option<LookPrefs>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupKeep {
+    pub hourly: u16,
+    pub daily: u16,
+    pub weekly: u16,
+    pub monthly: u16,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupPolicy {
+    pub enabled: bool,
+    pub every_hours: u16,
+    pub days: u8,
+    pub start: u8,
+    pub hours: u8,
+    pub keep: BackupKeep,
+    pub rewind_days: u8,
+    pub offsite: bool,
+    pub offsite_keep: BackupKeep,
+    pub offsite_rewind_days: u8,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct BackupPolicies {
+    pub policy: BackupPolicy,
+    #[serde(default)]
+    pub apps: std::collections::BTreeMap<String, BackupPolicy>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct BackupTarget {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub path_style: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct OffsiteStatus {
+    #[serde(default)]
+    pub uploading: bool,
+    pub last_upload: Option<i64>,
+    pub last_log: Option<i64>,
+    pub last_prune: Option<i64>,
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub waiting: usize,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Offsite {
+    pub target: Option<BackupTarget>,
+    #[serde(default)]
+    pub has_access_keys: bool,
+    #[serde(default)]
+    pub has_backup_key: bool,
+    #[serde(default)]
+    pub status: OffsiteStatus,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct ConnectBucket {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub path_style: bool,
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Connected {
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RemoteBackup {
+    pub app: String,
+    pub id: String,
+    pub kind: String,
+    pub created_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RemoteApp {
+    pub app: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub backups: Vec<RemoteBackup>,
+    pub rewind: Option<RewindWindow>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RemoteApps {
+    #[serde(default)]
+    pub apps: Vec<RemoteApp>,
 }

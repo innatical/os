@@ -224,6 +224,19 @@ key!(
 key!(Backups, Vec<api::Backup>, |api| api.backups());
 key!(Schedule, api::Schedule, |api| api.schedule());
 key!(Copies, api::Copies, |api| api.backup_copies());
+key!(BackupPolicies, api::BackupPolicies, |api| api.backup_policies());
+key!(
+    Offsite,
+    api::Offsite,
+    |api| api.offsite(),
+    every = |data| Some(Duration::from_secs(
+        if data.is_some_and(|o| o.status.uploading || o.status.waiting > 0) {
+            5
+        } else {
+            30
+        }
+    ))
+);
 key!(
     Servers,
     Vec<api::Server>,

@@ -1,4 +1,4 @@
-mod aws;
+pub(crate) mod aws;
 mod azure;
 mod digitalocean;
 mod google;

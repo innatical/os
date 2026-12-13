@@ -99,3 +99,45 @@ pub fn local_hour(utc_hour: u32) -> (String, u32) {
         local.hour() as u32 * 60 + local.minute() as u32,
     )
 }
+
+pub fn day_shift(utc_hour: u8) -> u32 {
+    let today = jiff::Zoned::now()
+        .with_time_zone(jiff::tz::TimeZone::UTC)
+        .date();
+    let Ok(at) = today
+        .at(utc_hour as i8, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+    else {
+        return 0;
+    };
+    let local = at.with_time_zone(jiff::tz::TimeZone::system());
+    let weekday = |date: jiff::civil::Date| date.weekday().to_monday_zero_offset() as u32;
+    (weekday(local.date()) + 7 - weekday(today)) % 7
+}
+
+pub fn rotate_days(days: u8, by: u32) -> u8 {
+    (0..7)
+        .filter(|i| days & (1 << i) != 0)
+        .fold(0, |out, i| out | 1 << ((i + by) % 7))
+}
+
+pub fn local_moment(seconds: i64) -> String {
+    jiff::Timestamp::from_second(seconds)
+        .map(|t| {
+            t.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_moment(text: &str) -> Option<i64> {
+    let civil: jiff::civil::DateTime = text.trim().replace(' ', "T").parse().ok()?;
+    Some(
+        civil
+            .to_zoned(jiff::tz::TimeZone::system())
+            .ok()?
+            .timestamp()
+            .as_second(),
+    )
+}

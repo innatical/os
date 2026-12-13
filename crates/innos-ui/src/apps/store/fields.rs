@@ -55,6 +55,19 @@ pub fn fits(setting: &Setting, value: &str) -> bool {
             (value.starts_with("http://") || value.starts_with("https://"))
                 && !value.contains(char::is_whitespace)
         }
+        "domain" => {
+            value.contains('.')
+                && value != "innatical.cloud"
+                && !value.ends_with(".innatical.cloud")
+                && value.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+        }
         "email" => {
             value
                 .split_once('@')

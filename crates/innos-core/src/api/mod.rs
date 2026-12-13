@@ -42,6 +42,9 @@ use crate::{
 };
 
 #[cfg(feature = "server")]
+mod backups;
+mod packages;
+#[cfg(feature = "server")]
 mod server;
 
 #[cfg(feature = "server")]
@@ -72,6 +75,8 @@ pub struct Server {
     pub sync: Arc<crate::sync::Syncer>,
     #[cfg(feature = "server")]
     pub deployer: crate::deploy::run::Deployer,
+    #[cfg(feature = "server")]
+    pub packages: Arc<crate::packages::Packages>,
     pub vaults: Arc<crate::vault::Vaults>,
     pub linux: crate::linux::Linux,
     pub seats: Arc<crate::seats::Seats>,
@@ -189,7 +194,7 @@ pub fn router(server: Arc<Server>) -> Router {
             get(read_secret).put(change_secret).delete(delete_secret),
         );
     #[cfg(feature = "server")]
-    let api = server::routes(api);
+    let api = backups::routes(packages::routes(server::routes(api)));
     #[cfg(not(feature = "server"))]
     let api = api.route("/edition", get(edition).put(set_edition));
     finish(api, server.clone(), true).layer(from_fn_with_state(server, seat_guard))

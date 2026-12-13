@@ -103,7 +103,15 @@ pub async fn world(server: &Server) -> Result<World> {
     let leading = server.cluster.leading().await;
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
     let made = server.cluster.autoscale_state().await.unwrap_or_default();
-    let (temporary, draining) = (made.temporary(), made.draining());
+    let (temporary, mut draining) = (made.temporary(), made.draining());
+    if let Some(node) = server
+        .cluster
+        .maintenance_state()
+        .await
+        .and_then(|m| m.draining())
+    {
+        draining.insert(node);
+    }
     for listed in &view.servers {
         let Ok(id) = listed.id.parse::<u64>() else {
             continue;

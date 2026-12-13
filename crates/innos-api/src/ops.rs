@@ -257,6 +257,14 @@ impl Api {
         .await
     }
 
+    pub async fn site_entries(&self, server: Option<&str>) -> Result<crate::SiteEntries> {
+        self.get(&self.on(server, "/sites/entry")).await
+    }
+
+    pub async fn set_up_entry(&self, server: Option<&str>) -> Result<crate::SiteEntries> {
+        self.post(&self.on(server, "/sites/entry"), json!({})).await
+    }
+
     pub async fn install(&self, body: Value, server: Option<&str>) -> Result<Value> {
         self.call(Method::POST, &self.on(server, "/apps"), Some(body), true)
             .await
@@ -322,6 +330,16 @@ impl Api {
         self.call(
             Method::PUT,
             &self.at(name, &format!("/apps/{name}/version")),
+            Some(body),
+            true,
+        )
+        .await
+    }
+
+    pub async fn change_domain(&self, name: &str, body: Value) -> Result<Value> {
+        self.call(
+            Method::PUT,
+            &self.at(name, &format!("/apps/{name}/domain")),
             Some(body),
             true,
         )

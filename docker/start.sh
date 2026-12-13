@@ -12,7 +12,8 @@ done
 done) &
 
 rm -f /var/run/docker.pid
-dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock --log-level=warn &
+dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock --log-level=warn \
+    --bip=10.200.0.1/24 --default-address-pool base=10.201.0.0/16,size=24 &
 until docker info >/dev/null 2>&1; do
     kill -0 $! || exit 1
     sleep 0.5

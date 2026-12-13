@@ -1,13 +1,16 @@
 use std::{collections::HashMap, sync::Arc};
 
+use api::GreetingPrefs;
 use gpui::{
-    AnyElement, App, ElementId, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div, img,
     prelude::FluentBuilder, px, relative,
 };
 
 use crate::{
+    greeting::{self, ALIGNS, COLORS, CUSTOM_LIMIT, FONTS, SIZES, TEXTS},
     icon::{Builtin, Icons},
+    input::TextInput,
     prefs::{self, Mode, Prefs},
     session::Session,
     theme::{Accent, IconPack, Theme, Wallpaper},
@@ -98,6 +101,113 @@ fn chip(id: impl Into<ElementId>, on: bool, theme: &Theme) -> gpui::Stateful<gpu
         .when(!on, |el| {
             el.border_color(theme.foreground.alpha(0.1))
                 .hover(move |s| s.border_color(hover))
+        })
+}
+
+struct CustomWords(Entity<TextInput>);
+
+impl gpui::Global for CustomWords {}
+
+fn custom_words(saved: &str, cx: &mut App) -> Entity<TextInput> {
+    if let Some(words) = cx.try_global::<CustomWords>() {
+        return words.0.clone();
+    }
+    let input = cx.new(|cx| {
+        let mut input = TextInput::new(cx).placeholder("Say anything");
+        input.set_value(saved, cx);
+        input
+    });
+    let typed = input.downgrade();
+    input.update(cx, |input, _| {
+        input.on_change(move |_, cx| {
+            let Some(text) = typed.upgrade().map(|t| t.read(cx).value().to_owned()) else { return };
+            let text: String = text.chars().take(CUSTOM_LIMIT).collect();
+            prefs::set_look(|look| look.greeting.custom = text, cx);
+        });
+    });
+    cx.set_global(CustomWords(input.clone()));
+    input
+}
+
+fn option_row(
+    label: &'static str,
+    options: &'static [(&'static str, &'static str)],
+    current: &str,
+    set: fn(&mut GreetingPrefs, String),
+    theme: &Theme,
+) -> impl IntoElement {
+    let current = greeting::chosen(current, options);
+    let mut chips = div().flex().flex_wrap().gap_2();
+    for (id, name) in options {
+        let id: &'static str = id;
+        chips = chips.child(
+            chip(ElementId::Name(format!("greeting-{label}-{id}").into()), current == id, theme)
+                .px_4()
+                .on_click(move |_, _, cx| prefs::set_look(|look| set(&mut look.greeting, id.into()), cx))
+                .child(*name),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_size(px(13.)).text_color(theme.mist).child(label))
+        .child(chips)
+}
+
+fn greeting_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> impl IntoElement {
+    let prefs = look.greeting.clone();
+    let kind = Wallpaper::named(&look.wallpaper);
+    let backdrop = match kind {
+        Wallpaper::Custom => wallpaper::custom_image(cx),
+        _ => Some(thumb(kind, theme, cx)),
+    };
+    let name = greeting::username(cx);
+    let words = greeting::view(&prefs, name.as_deref(), theme, 0.5);
+    let preview = div()
+        .w_full()
+        .h(px(150.))
+        .relative()
+        .rounded_2xl()
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.foreground.alpha(0.1))
+        .bg(theme.wall)
+        .children(backdrop.map(|image| {
+            img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)
+        }))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .px_6()
+                .child(match words {
+                    Some(words) => words.into_any_element(),
+                    None => div()
+                        .w_full()
+                        .text_center()
+                        .text_size(px(14.))
+                        .text_color(theme.chip_muted)
+                        .child("Nothing shows above your apps")
+                        .into_any_element(),
+                }),
+        );
+    let custom = (greeting::chosen(&prefs.text, &TEXTS) == "custom").then(|| custom_words(&prefs.custom, cx));
+    let styled = !greeting::hidden(&prefs);
+    div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(preview)
+        .child(option_row("Shows", &TEXTS, &prefs.text, |g, v| g.text = v, theme))
+        .children(custom)
+        .when(styled, |el| {
+            el.child(option_row("Font", &FONTS, &prefs.font, |g, v| g.font = v, theme))
+                .child(option_row("Size", &SIZES, &prefs.size, |g, v| g.size = v, theme))
+                .child(option_row("Color", &COLORS, &prefs.color, |g, v| g.color = v, theme))
+                .child(option_row("Position", &ALIGNS, &prefs.align, |g, v| g.align = v, theme))
         })
 }
 
@@ -332,6 +442,14 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                 .gap_4()
                 .child(heading("Wallpaper"))
                 .child(walls),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(heading("Home greeting"))
+                .child(greeting_section(&look, theme, cx)),
         )
         .child(
             div()

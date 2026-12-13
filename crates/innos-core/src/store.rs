@@ -7,7 +7,34 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::{apps::policy::Policy, error::Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct UpdateSchedule {
+    pub enabled: bool,
+    pub days: u8,
+    pub hour: u8,
+    pub wait_days: u8,
+    pub rolling_wait_days: u8,
+    pub security_only: bool,
+    pub security_daily: bool,
+    pub reboot: bool,
+}
+
+impl Default for UpdateSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            days: 1 << 1,
+            hour: 4,
+            wait_days: 2,
+            rolling_wait_days: 7,
+            security_only: false,
+            security_daily: true,
+            reboot: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct User {
@@ -70,6 +97,15 @@ pub struct Schedule {
     #[serde(default, skip_deserializing)]
     #[sqlx(skip)]
     pub chosen: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct BackupTarget {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub path_style: bool,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -679,22 +715,130 @@ impl Store {
     }
 
     pub async fn backup_schedule(&self) -> Result<Schedule> {
-        let saved: Option<(bool, i64)> =
-            sqlx::query_as("SELECT enabled, hour FROM backup_schedule")
+        let (policy, chosen) = self.saved_backup_policy().await?;
+        Ok(Schedule {
+            enabled: policy.enabled,
+            hour: policy.start,
+            chosen,
+        })
+    }
+
+    async fn saved_backup_policy(&self) -> Result<(Policy, bool)> {
+        let saved: Option<(bool, i64, Option<String>)> =
+            sqlx::query_as("SELECT enabled, hour, policy FROM backup_schedule")
                 .fetch_optional(&self.0)
                 .await?;
-        Ok(saved.map_or(
-            Schedule {
-                enabled: true,
-                hour: 3,
-                chosen: false,
-            },
-            |(enabled, hour)| Schedule {
-                enabled,
-                hour: hour.clamp(0, 23) as u8,
-                chosen: true,
-            },
-        ))
+        Ok(match saved {
+            None => (Policy::default(), false),
+            Some((_, _, Some(text))) => (
+                serde_json::from_str::<Policy>(&text)
+                    .ok()
+                    .filter(Policy::valid)
+                    .unwrap_or_default(),
+                true,
+            ),
+            Some((enabled, hour, None)) => (
+                Policy {
+                    enabled,
+                    start: hour.clamp(0, 23) as u8,
+                    ..Policy::default()
+                },
+                true,
+            ),
+        })
+    }
+
+    pub async fn backup_policy(&self) -> Result<Policy> {
+        Ok(self.saved_backup_policy().await?.0)
+    }
+
+    pub async fn set_backup_policy(&self, policy: &Policy) -> Result<()> {
+        let text = serde_json::to_string(policy).map_err(crate::error::AppError::internal)?;
+        sqlx::query(
+            "INSERT INTO backup_schedule (id, enabled, hour, policy) VALUES (1, $1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET enabled = $1, hour = $2, policy = $3",
+        )
+        .bind(policy.enabled)
+        .bind(i64::from(policy.start.min(23)))
+        .bind(text)
+        .execute(&self.0)
+        .await?;
+        self.touched("backup_schedule", "id", 1);
+        Ok(())
+    }
+
+    pub async fn app_backup_policies(&self) -> Result<std::collections::BTreeMap<String, Policy>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT app, policy FROM backup_app_policies")
+                .fetch_all(&self.0)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(app, text)| {
+                let policy = serde_json::from_str::<Policy>(&text).ok()?;
+                policy.valid().then_some((app, policy))
+            })
+            .collect())
+    }
+
+    pub async fn set_app_backup_policy(&self, app: &str, policy: Option<&Policy>) -> Result<()> {
+        match policy {
+            Some(policy) => {
+                let text =
+                    serde_json::to_string(policy).map_err(crate::error::AppError::internal)?;
+                sqlx::query(
+                    "INSERT INTO backup_app_policies (app, policy) VALUES ($1, $2)
+                     ON CONFLICT (app) DO UPDATE SET policy = $2",
+                )
+                .bind(app)
+                .bind(text)
+                .execute(&self.0)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM backup_app_policies WHERE app = $1")
+                    .bind(app)
+                    .execute(&self.0)
+                    .await?;
+            }
+        }
+        self.touched("backup_app_policies", "app", app);
+        Ok(())
+    }
+
+    pub async fn backup_target(&self) -> Result<Option<BackupTarget>> {
+        Ok(sqlx::query_as(
+            "SELECT endpoint, region, bucket, prefix, path_style FROM backup_target",
+        )
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub async fn set_backup_target(&self, target: Option<&BackupTarget>) -> Result<()> {
+        match target {
+            Some(target) => {
+                sqlx::query(
+                    "INSERT INTO backup_target (id, endpoint, region, bucket, prefix, path_style)
+                     VALUES (1, $1, $2, $3, $4, $5)
+                     ON CONFLICT (id) DO UPDATE SET endpoint = $1, region = $2, bucket = $3,
+                     prefix = $4, path_style = $5",
+                )
+                .bind(&target.endpoint)
+                .bind(&target.region)
+                .bind(&target.bucket)
+                .bind(&target.prefix)
+                .bind(target.path_style)
+                .execute(&self.0)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM backup_target")
+                    .execute(&self.0)
+                    .await?;
+            }
+        }
+        self.touched("backup_target", "id", 1);
+        Ok(())
     }
 
     pub async fn backup_copies(&self) -> Result<u8> {
@@ -717,15 +861,49 @@ impl Store {
     }
 
     pub async fn set_backup_schedule(&self, schedule: Schedule) -> Result<()> {
+        let policy = Policy {
+            enabled: schedule.enabled,
+            start: schedule.hour.min(23),
+            ..self.backup_policy().await?
+        };
+        self.set_backup_policy(&policy).await
+    }
+
+    pub async fn update_schedule(&self) -> Result<UpdateSchedule> {
+        let saved: Option<UpdateSchedule> = sqlx::query_as(
+            "SELECT enabled, days, hour, wait_days, rolling_wait_days, security_only, security_daily, reboot
+             FROM update_schedule",
+        )
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(saved.map_or_else(UpdateSchedule::default, |s| UpdateSchedule {
+            days: s.days & 0x7f,
+            hour: s.hour.min(23),
+            wait_days: s.wait_days.min(30),
+            rolling_wait_days: s.rolling_wait_days.min(30),
+            ..s
+        }))
+    }
+
+    pub async fn set_update_schedule(&self, schedule: UpdateSchedule) -> Result<()> {
         sqlx::query(
-            "INSERT INTO backup_schedule (id, enabled, hour) VALUES (1, $1, $2)
-             ON CONFLICT (id) DO UPDATE SET enabled = $1, hour = $2",
+            "INSERT INTO update_schedule
+             (id, enabled, days, hour, wait_days, rolling_wait_days, security_only, security_daily, reboot)
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (id) DO UPDATE SET enabled = $1, days = $2, hour = $3, wait_days = $4,
+             rolling_wait_days = $5, security_only = $6, security_daily = $7, reboot = $8",
         )
         .bind(schedule.enabled)
+        .bind(i64::from(schedule.days & 0x7f))
         .bind(i64::from(schedule.hour.min(23)))
+        .bind(i64::from(schedule.wait_days.min(30)))
+        .bind(i64::from(schedule.rolling_wait_days.min(30)))
+        .bind(schedule.security_only)
+        .bind(schedule.security_daily)
+        .bind(schedule.reboot)
         .execute(&self.0)
         .await?;
-        self.touched("backup_schedule", "id", 1);
+        self.touched("update_schedule", "id", 1);
         Ok(())
     }
 

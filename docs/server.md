@@ -34,6 +34,18 @@ inn os update user@server     # over ssh
 
 `--beta` includes pre-releases and `--version <version>` picks one. Going back to an older version needs `--force` and may not work, because the database may have changed. If an update doesn't start, the previous version comes back.
 
+## System updates
+
+innatical OS also keeps the system underneath it up to date, using apt, dnf, zypper or pacman, whichever the server has. It checks every six hours. By default, security fixes install every day and everything else once a week on Tuesday, in the three hours from 4am UTC. You can pick other days and another time in Settings. The server restarts afterwards if an update needs it.
+
+New versions wait before they install, so a broken or tampered release is usually pulled before it reaches your servers. The wait is two days on most systems. Arch Linux and openSUSE Tumbleweed wait a week, because they take new releases quickly and have to update everything together. Update now skips the wait and installs straight away. If you turn automatic updates off, servers still check and show what's waiting in Settings.
+
+innatical also publishes a signed list of package versions known to be unsafe, such as a release with a backdoor in it. Servers fetch it every hour. Listed versions never install, and on Arch Linux and Tumbleweed nothing installs until the distribution replaces them. If a server already has a listed version, Settings warns you, and the fix installs as soon as the distribution ships one, without waiting for your chosen days. A fix that touches the kernel, system libraries or Docker still moves apps off each server first.
+
+In a cluster, servers update one at a time. Before a server updates, its apps move to the other servers and its databases hand their writes to a standby, so services with more than one copy keep running. The cluster waits until every server is online and nothing else is moving, and it pauses if a server fails to update or doesn't come back. A single server is away for a few minutes while it restarts.
+
+You can limit the weekly updates to security fixes too. Systems with read-only roots, like Fedora CoreOS or openSUSE MicroOS, update themselves and are left alone.
+
 ## Configure
 
 Settings are optional and go in `/etc/innos/config.json`:
@@ -64,6 +76,22 @@ To open files from your computer, make a password in the Files app and connect o
 - On Linux, open `davs://<your address>/files` in your file manager.
 
 The password can change any file on the server, so guard it like the admin account. Over Cloud, transfers are slower and large videos don't open, so use `local.<your address>` at home.
+
+## Backups
+
+innatical OS backs up every app, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
+
+Postgres and MySQL databases can go back to any second in the last 7 days, not just to a backup. Redis databases restore to a backup only. Before any restore, innatical OS backs up the app as it is, so you can undo it.
+
+### Sending backups to a bucket
+
+You can also keep backups in an S3-compatible bucket, such as Amazon S3, Cloudflare R2, DigitalOcean Spaces or Backblaze B2. In Settings, open Backups, choose your provider and enter the bucket and its access keys. Backups go to the bucket after they're made, and databases send their changes every minute, so a database can still go back to any point in the last 14 days even if its server is lost. The bucket keeps more history by default: 30 days, 12 weeks and 12 months.
+
+Everything is encrypted on the server before it's sent, so the storage provider can't read it. The key lives in the server vault. When you connect a bucket, innatical OS shows a recovery key once. Keep it somewhere safe, outside the server. You can show it again in Settings while the vault is unlocked.
+
+### Restoring on a new server
+
+If you lose a server or a whole cluster, install innatical OS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's apps are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
 
 ## Autoscaling
 

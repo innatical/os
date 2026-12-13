@@ -286,6 +286,85 @@ impl Api {
             .await
     }
 
+    pub async fn system_updates(&self) -> Result<SystemUpdates> {
+        self.get("/system/updates").await
+    }
+
+    pub async fn set_update_schedule(&self, schedule: UpdateSchedule) -> Result<SystemUpdates> {
+        self.put("/system/updates/schedule", schedule).await
+    }
+
+    pub async fn update_system_now(&self) -> Result<SystemUpdates> {
+        self.post("/system/updates/now", serde_json::json!({}))
+            .await
+    }
+
+    pub async fn resume_system_updates(&self) -> Result<SystemUpdates> {
+        self.post("/system/updates/resume", serde_json::json!({}))
+            .await
+    }
+
+    pub async fn check_packages(&self) -> Result<serde_json::Value> {
+        self.post("/system/packages/check", serde_json::json!({}))
+            .await
+    }
+
+    pub async fn backup_policies(&self) -> Result<BackupPolicies> {
+        self.get("/backups/policy").await
+    }
+
+    pub async fn set_backup_policy(&self, policy: BackupPolicy) -> Result<BackupPolicies> {
+        self.put("/backups/policy", policy).await
+    }
+
+    pub async fn set_app_backup_policy(
+        &self,
+        app: &str,
+        policy: Option<BackupPolicy>,
+    ) -> Result<BackupPolicies> {
+        self.put(&format!("/apps/{}/backups/policy", ops::encode(app)), policy)
+            .await
+    }
+
+    pub async fn offsite(&self) -> Result<Offsite> {
+        self.get("/backups/offsite").await
+    }
+
+    pub async fn connect_bucket(&self, bucket: ConnectBucket) -> Result<Connected> {
+        self.put("/backups/offsite", bucket).await
+    }
+
+    pub async fn disconnect_bucket(&self) -> Result<serde_json::Value> {
+        self.delete("/backups/offsite").await
+    }
+
+    pub async fn backup_recovery_key(&self) -> Result<String> {
+        let found: serde_json::Value = self.get("/backups/offsite/recovery-key").await?;
+        Ok(found["recovery_key"].as_str().unwrap_or_default().to_owned())
+    }
+
+    pub async fn remote_backups(&self) -> Result<RemoteApps> {
+        self.get("/backups/offsite/backups").await
+    }
+
+    pub async fn restore_remote(
+        &self,
+        app: &str,
+        id: Option<&str>,
+        at: Option<i64>,
+    ) -> Result<serde_json::Value> {
+        self.post(
+            "/backups/offsite/restore",
+            serde_json::json!({ "app": app, "id": id, "at": at }),
+        )
+        .await
+    }
+
+    pub async fn restore_everything_remote(&self) -> Result<serde_json::Value> {
+        self.post("/backups/offsite/restore-all", serde_json::json!({}))
+            .await
+    }
+
     pub async fn edition(&self) -> Result<EditionState> {
         self.get("/edition").await
     }

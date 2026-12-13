@@ -30,6 +30,12 @@ services:
       - home:/home
       - accounts:/var/lib/innos-accounts
 
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${INNOS_SUBNET:-10.210.0.0/24}
+
 volumes:
   innos:
   docker:

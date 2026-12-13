@@ -378,7 +378,12 @@ fn serve_hosting(
 ) -> Result<(), Box<dyn std::error::Error>> {
     server.cluster.serve_api(app.clone());
     tokio::spawn(innos::copies::keep_copies(server.clone()));
+    tokio::spawn(innos::offsite::keep_offsite(server.clone()));
     tokio::spawn(innos::deploy::run::keep_deployed(server.clone()));
+    if config.desktop_user.is_none() {
+        tokio::spawn(innos::packages::keep_checked(server.clone()));
+        tokio::spawn(innos::packages::keep_updated(server.clone()));
+    }
     tokio::spawn(innos::mesh::keep_meshed(server.clone()));
     tokio::spawn(innos::entry::keep_entry(server.clone()));
     let remote = server.remote.clone();
@@ -499,6 +504,12 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         linux: Default::default(),
         #[cfg(feature = "server")]
         deployer: Default::default(),
+        #[cfg(feature = "server")]
+        packages: Arc::new(innos::packages::Packages::new(
+            &data_dir,
+            store.clone(),
+            revocations.clone(),
+        )),
         #[cfg(feature = "server")]
         sync: hosting.sync,
         #[cfg(feature = "server")]

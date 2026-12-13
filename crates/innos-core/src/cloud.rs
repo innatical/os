@@ -293,7 +293,7 @@ impl Cloud {
     }
 
     pub async fn store(&self) -> Result<Bytes> {
-        self.catalog("/store/apps").await
+        self.catalog("/store/apps?domains=1").await
     }
 
     async fn form(&self, path: &str, fields: &[(&str, &str)]) -> Result<(StatusCode, Bytes)> {

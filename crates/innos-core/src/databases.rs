@@ -8,7 +8,6 @@ pub const LABEL: &str = "innos.database";
 pub const SERVICE: &str = "db";
 pub const SCRATCH: &str = "/innos-backup";
 pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
-pub const KEEP_DAYS: u64 = 7;
 pub const ADMIN: &str = "app";
 pub const RESERVED: &[&str] = &[
     "app",
@@ -201,7 +200,7 @@ volumes:
         )
     }
 
-    pub fn dump_script(&self) -> String {
+    pub fn dump_script(&self, keep_days: u8) -> String {
         let now = format!("{SCRATCH}/now");
         match self.engine {
             Engine::Postgres => format!(
@@ -209,7 +208,7 @@ volumes:
                  gosu postgres pg_basebackup -h /var/run/postgresql -U app -D {now}/{major}/docker -X fetch -c fast && \
                  (find {ARCHIVE} -type f -mtime +{days} -delete 2>/dev/null; true)",
                 major = self.version,
-                days = KEEP_DAYS + 1
+                days = u64::from(keep_days) + 1
             ),
             Engine::Mysql => format!(
                 "rm -rf {now} && chown mysql:mysql {SCRATCH} && \
@@ -828,46 +827,109 @@ fn csv(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
+const MYSQL_DATA: &str = "/var/lib/mysql";
+
 impl Database {
     pub fn rewinds(&self) -> bool {
-        self.engine == Engine::Postgres
+        matches!(self.engine, Engine::Postgres | Engine::Mysql)
     }
 
     pub fn flush_script(&self) -> String {
-        format!(
-            "w=$({PSQL} -c 'select pg_walfile_name(pg_switch_wal())'); i=0; \
-             until [ \"$({PSQL} -c \"select coalesce(last_archived_wal >= '$w', false) from pg_stat_archiver\")\" = t ] || [ $i -ge 30 ]; \
-             do sleep 1; i=$((i+1)); done"
-        )
+        match self.engine {
+            Engine::Mysql => format!("{MYSQL} -e 'FLUSH BINARY LOGS'"),
+            _ => format!(
+                "w=$({PSQL} -c 'select pg_walfile_name(pg_switch_wal())'); i=0; \
+                 until [ \"$({PSQL} -c \"select coalesce(last_archived_wal >= '$w', false) from pg_stat_archiver\")\" = t ] || [ $i -ge 30 ]; \
+                 do sleep 1; i=$((i+1)); done"
+            ),
+        }
+    }
+
+    pub fn log_position_script(&self) -> Option<String> {
+        (self.engine == Engine::Mysql)
+            .then(|| format!("{MYSQL} -e 'SHOW BINARY LOG STATUS' | awk '{{print $1\":\"$2}}'"))
+    }
+
+    pub fn closed_logs_script(&self) -> String {
+        match self.engine {
+            Engine::Mysql => format!(
+                "cur=$({MYSQL} -e 'SHOW BINARY LOG STATUS' | awk '{{print $1}}'); [ -n \"$cur\" ] || exit 0; \
+                 cd {MYSQL_DATA} && for f in $(sed 's|^\\./||' binlog.index); do \
+                 [ \"$f\" = \"$cur\" ] && continue; [ -f \"$f\" ] && echo \"$f $(stat -c %Y \"$f\")\"; done; true"
+            ),
+            _ => format!(
+                "cd {ARCHIVE} 2>/dev/null || exit 0; now=$(date +%s); for f in *; do [ -f \"$f\" ] || continue; \
+                 m=$(stat -c %Y \"$f\"); [ $((now - m)) -ge 10 ] && echo \"$f $m\"; done; true"
+            ),
+        }
+    }
+
+    pub fn log_path(&self, file: &str) -> String {
+        match self.engine {
+            Engine::Mysql => format!("{MYSQL_DATA}/{file}"),
+            _ => format!("{ARCHIVE}/{file}"),
+        }
     }
 
     pub fn keep_archive_script(&self) -> String {
-        format!("rm -rf {SCRATCH}/keep && mkdir -p {ARCHIVE} && cp -a {ARCHIVE} {SCRATCH}/keep")
+        match self.engine {
+            Engine::Mysql => format!(
+                "rm -rf {SCRATCH}/keep && mkdir -p {SCRATCH}/keep && cd {MYSQL_DATA} && \
+                 for f in $(sed 's|^\\./||' binlog.index 2>/dev/null); do [ -f \"$f\" ] && cp \"$f\" {SCRATCH}/keep/; done; true"
+            ),
+            _ => format!(
+                "rm -rf {SCRATCH}/keep && mkdir -p {ARCHIVE} && cp -a {ARCHIVE} {SCRATCH}/keep"
+            ),
+        }
     }
 
     pub fn rewind_script(&self, at: u64) -> String {
-        let target = timestamp(at);
-        format!(
-            "mkdir -p {ARCHIVE} && cp -a {SCRATCH}/keep/. {ARCHIVE}/ && rm -rf {SCRATCH}/keep && \
-             touch \"$PGDATA/recovery.signal\" && \
-             printf \"restore_command = 'cp {ARCHIVE}/%%f %%p'\\nrecovery_target_time = '{target}'\\nrecovery_target_action = 'promote'\\n\" >> \"$PGDATA/postgresql.auto.conf\" && \
-             chown -R postgres:postgres /var/lib/postgresql"
-        )
+        match self.engine {
+            Engine::Mysql => format!("chown -R mysql:mysql {MYSQL_DATA}"),
+            _ => {
+                let target = timestamp(at);
+                format!(
+                    "mkdir -p {ARCHIVE} && cp -a {SCRATCH}/keep/. {ARCHIVE}/ && rm -rf {SCRATCH}/keep && \
+                     touch \"$PGDATA/recovery.signal\" && \
+                     printf \"restore_command = 'cp {ARCHIVE}/%%f %%p'\\nrecovery_target_time = '{target}'\\nrecovery_target_action = 'promote'\\nrecovery_target_timeline = 'latest'\\n\" >> \"$PGDATA/postgresql.auto.conf\" && \
+                     chown -R postgres:postgres /var/lib/postgresql"
+                )
+            }
+        }
     }
 
-    pub fn rewound_script(&self) -> String {
-        format!(
-            "until [ \"$({PSQL} -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do sleep 1; done; \
-             {PSQL} -c 'alter system reset restore_command' -c 'alter system reset recovery_target_time' \
-             -c 'alter system reset recovery_target_action' -c 'select pg_reload_conf()' >/dev/null"
-        )
+    pub fn rewound_script(&self, at: u64) -> String {
+        match self.engine {
+            Engine::Mysql => format!(
+                "until {MYSQL} -e 'select 1' >/dev/null 2>&1; do sleep 1; done; \
+                 cd {SCRATCH}/keep && files=$(ls | grep -E '^binlog\\.[0-9]+$' | sort -t. -k2 -n); \
+                 if [ -n \"$files\" ]; then mysqlbinlog --stop-datetime='{}' $files | mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" || exit 1; fi; \
+                 cd / && rm -rf {SCRATCH}/keep",
+                plain_time(at)
+            ),
+            _ => format!(
+                "until [ \"$({PSQL} -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do sleep 1; done; \
+                 {PSQL} -c 'alter system reset restore_command' -c 'alter system reset recovery_target_time' \
+                 -c 'alter system reset recovery_target_action' -c 'alter system reset recovery_target_timeline' \
+                 -c 'select pg_reload_conf()' >/dev/null"
+            ),
+        }
     }
 
     pub fn oldest_archive_script(&self) -> String {
-        format!(
-            "f=$(ls -tr {ARCHIVE} 2>/dev/null | head -1); [ -n \"$f\" ] && stat -c %Y \"{ARCHIVE}/$f\" || true"
-        )
+        match self.engine {
+            Engine::Mysql => format!(
+                "cd {MYSQL_DATA} && f=$(sed -n '1s|^\\./||p' binlog.index 2>/dev/null) && [ -n \"$f\" ] && stat -c %Y \"$f\" || true"
+            ),
+            _ => format!(
+                "f=$(ls -tr {ARCHIVE} 2>/dev/null | head -1); [ -n \"$f\" ] && stat -c %Y \"{ARCHIVE}/$f\" || true"
+            ),
+        }
     }
+}
+
+pub fn plain_time(at: u64) -> String {
+    timestamp(at).trim_end_matches("+00").to_owned()
 }
 
 pub fn timestamp(at: u64) -> String {

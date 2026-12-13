@@ -3,6 +3,7 @@ mod cloud;
 mod deploy;
 pub mod identity;
 mod leave;
+mod maintenance;
 mod net;
 mod peers;
 mod primary;
@@ -12,8 +13,9 @@ pub use deploy::{
     Writer,
 };
 pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
+pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
 pub use reach::Elsewhere;
-pub use traffic::{Certificate, EntryRole, TrafficChange, TrafficState, Tunnel};
+pub use traffic::{Certificate, EntryRole, Site, TrafficChange, TrafficState, Tunnel};
 pub use crate::store::rows;
 mod storage;
 mod traffic;
@@ -112,6 +114,7 @@ pub enum Command {
     Deploy(deploy::DeployChange),
     Traffic(traffic::TrafficChange),
     Autoscale(autoscale::AutoscaleChange),
+    Maintenance(maintenance::MaintenanceChange),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +166,7 @@ impl std::fmt::Display for Command {
             Command::Deploy(change) => write!(f, "{change}"),
             Command::Traffic(change) => write!(f, "{change}"),
             Command::Autoscale(change) => write!(f, "{change}"),
+            Command::Maintenance(change) => write!(f, "{change}"),
         }
     }
 }
@@ -198,6 +202,8 @@ pub struct Shared {
     pub traffic: traffic::TrafficState,
     #[serde(default)]
     pub autoscale: autoscale::AutoscaleState,
+    #[serde(default)]
+    pub maintenance: maintenance::MaintenanceState,
 }
 
 impl Shared {
@@ -245,6 +251,7 @@ impl Shared {
             Command::Deploy(change) => self.deploy.apply(change),
             Command::Traffic(change) => self.traffic.apply(change),
             Command::Autoscale(change) => self.autoscale.apply(change),
+            Command::Maintenance(change) => self.maintenance.apply(change),
         }
     }
 }
@@ -380,7 +387,7 @@ pub struct Cluster {
     gating: AtomicBool,
 }
 
-fn host_name() -> String {
+pub fn host_name() -> String {
     let name: String = sysinfo::System::host_name()
         .unwrap_or_default()
         .chars()

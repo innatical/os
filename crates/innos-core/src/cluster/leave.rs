@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use openraft::{ChangeMembers, async_runtime::WatchReceiver};
 use serde::{Deserialize, Serialize};
 
-use super::{Cluster, Health, Member, cloud, write_error};
+use super::{Cluster, Health, Member, cloud, net::Link, write_error};
 use crate::{
     error::{AppError, Result},
     store::Mode,
@@ -67,7 +67,7 @@ impl Cluster {
         self.depart(alone).await
     }
 
-    async fn hand_over(&self, running: &super::Running) -> Result<()> {
+    pub(super) async fn hand_over(&self, running: &super::Running) -> Result<()> {
         let me = running.identity.node;
         let metrics = running.raft.metrics().borrow_watched().clone();
         let membership = metrics.membership_config.membership().clone();
@@ -211,10 +211,25 @@ impl Cluster {
         );
         let update = NewAddress { id: me, address };
         if Self::is_leader(&running) {
-            self.set_address(&mine.fingerprint, update).await
-        } else {
-            self.forward(&running, "/forward/address", &update).await
+            return self.set_address(&mine.fingerprint, update).await;
         }
+        if metrics.current_leader.is_some() {
+            return self.forward(&running, "/forward/address", &update).await;
+        }
+        for (id, member) in membership.nodes().filter(|(id, _)| **id != me) {
+            let mut link = Link::new(
+                &member.address,
+                &super::identity::node_name(*id),
+                running.tls.clone(),
+            );
+            let sent: std::result::Result<(), _> = link
+                .call("/forward/address", &update, Duration::from_secs(5))
+                .await;
+            if sent.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"))
     }
 
     pub(super) async fn set_address(&self, peer: &str, update: NewAddress) -> Result<()> {

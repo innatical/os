@@ -113,7 +113,7 @@ pub fn adopt_look(look: LookPrefs, cx: &mut App) {
     if let Ok(text) = serde_json::to_string(&look) {
         (prefs.store)(LOOK_KEY, Some(text));
     }
-    let clock = prefs.look.clock24 != look.clock24;
+    let redraw = prefs.look.clock24 != look.clock24 || prefs.look.greeting != look.greeting;
     crate::format::set_clock24(look.clock24);
     if let Some(mode) = look.mode.as_deref().and_then(Mode::named) {
         prefs.mode = mode;
@@ -121,7 +121,7 @@ pub fn adopt_look(look: LookPrefs, cx: &mut App) {
     }
     prefs.look = look;
     apply(cx);
-    if clock {
+    if redraw {
         cx.refresh_windows();
     }
 }

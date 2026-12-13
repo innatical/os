@@ -65,6 +65,32 @@ fn timezone() -> String {
         .to_owned()
 }
 
+const DOMAIN: &str = "domain";
+
+fn domain_setting(app: &StoreApp, required: bool) -> api::Setting {
+    api::Setting {
+        id: DOMAIN.into(),
+        name: "Domain".into(),
+        description: format!(
+            "Where people reach {}, such as {}.example.com. Point its DNS at your entry.",
+            app.name, app.id
+        ),
+        kind: "domain".into(),
+        required,
+        default: None,
+        choices: Vec::new(),
+        min: None,
+        max: None,
+        once: false,
+    }
+}
+
+#[derive(Clone)]
+enum AfterEntry {
+    Install(String),
+    Domain,
+}
+
 fn have(installed: Option<&App>) -> Values {
     installed
         .and_then(|a| a.settings.clone())
@@ -267,6 +293,9 @@ impl Store {
     }
 
     fn url(&self, app: &StoreApp, installed: &App, cx: &mut gpui::App) -> Option<String> {
+        if let Some(domain) = &installed.domain {
+            return Some(format!("https://{domain}"));
+        }
         let cloud = data::query::<data::Status>(cx)
             .read(cx)
             .data
@@ -370,6 +399,138 @@ impl Store {
             .cloned()
     }
 
+    fn target_server(&self, app: &StoreApp, cx: &mut gpui::App) -> Option<String> {
+        self.detail
+            .as_ref()
+            .filter(|d| d.id == app.id)
+            .and_then(|d| d.server.clone())
+            .or_else(|| self.preferred(cx))
+    }
+
+    fn with_entry(&mut self, app: &StoreApp, then: AfterEntry, cx: &mut Context<Self>) {
+        let server = self.target_server(app, cx);
+        let api = cx.global::<Session>().api.clone();
+        let id = app.id.clone();
+        cx.spawn(async move |this, cx| {
+            let entries = api.site_entries(server.as_deref()).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(app) = this.find(&id, cx) else {
+                    return;
+                };
+                match entries {
+                    Ok(entries) if entries.entry => this.after_entry(&app, then, cx),
+                    Ok(_) => this.offer_entry(&app, then, server, cx),
+                    Err(error) => {
+                        this.problems.insert(id, error_text(&error).into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn offer_entry(
+        &mut self,
+        app: &StoreApp,
+        then: AfterEntry,
+        server: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let id = app.id.clone();
+        dialog::ask(
+            format!("{} needs an entry", app.name),
+            "People reach this app on a domain of your own, through an entry: a server in your cluster that answers on ports 80 and 443. Setting one up makes this server the entry. Then forward ports 80 and 443 on your router to it, or connect a Cloudflare Tunnel in Deploy.",
+            "Set up entry",
+            Variant::Primary,
+            move |_, cx| {
+                let (id, then, server) = (id.clone(), then.clone(), server.clone());
+                let _ = this.update(cx, |this, cx| {
+                    let api = cx.global::<Session>().api.clone();
+                    this.pending.insert(id.clone());
+                    this.problems.remove(&id);
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        let result = api.set_up_entry(server.as_deref()).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.pending.remove(&id);
+                            match result {
+                                Ok(_) => {
+                                    if let Some(app) = this.find(&id, cx) {
+                                        this.after_entry(&app, then, cx);
+                                    }
+                                }
+                                Err(error) => {
+                                    this.problems.insert(id, error_text(&error).into());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                });
+            },
+            cx,
+        );
+    }
+
+    fn after_entry(&mut self, app: &StoreApp, then: AfterEntry, cx: &mut Context<Self>) {
+        match then {
+            AfterEntry::Install(version) => {
+                let mut settings = to_ask(&app.settings, &Values::new(), true);
+                settings.insert(0, domain_setting(app, true));
+                self.ask(
+                    app,
+                    settings,
+                    defaults(&app.settings, &Values::new()),
+                    format!("Install {version}"),
+                    true,
+                    version,
+                    cx,
+                );
+            }
+            AfterEntry::Domain => self.ask_domain(app, cx),
+        }
+    }
+
+    fn ask_domain(&mut self, app: &StoreApp, cx: &mut Context<Self>) {
+        let installed = self.installed(&app.id, cx);
+        let current = installed.and_then(|i| i.domain);
+        let required = app.domain.as_deref() == Some("required");
+        let initial: Values = current
+            .map(|d| [(DOMAIN.to_owned(), d)].into_iter().collect())
+            .unwrap_or_default();
+        let this = cx.entity().downgrade();
+        let id = app.id.clone();
+        let view = cx.new(|cx| {
+            Setup::new(
+                app,
+                vec![domain_setting(app, required)],
+                initial,
+                "Save".into(),
+                move |mut values, cx| {
+                    let domain = values.remove(DOMAIN).filter(|d| !d.is_empty());
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(app) = this.find(&id, cx) {
+                            this.set_domain(&app, domain, cx);
+                        }
+                    });
+                },
+                cx,
+            )
+        });
+        dialog::show(view, cx);
+    }
+
+    fn set_domain(&mut self, app: &StoreApp, domain: Option<String>, cx: &mut Context<Self>) {
+        let body = json!({ "compose": app.compose, "timezone": timezone(), "domain": domain });
+        let name = app.id.clone();
+        self.run(app.id.clone(), cx, async move |api| {
+            api.change_domain(&name, body).await.map(drop)
+        });
+    }
+
     fn install(
         &mut self,
         app: &StoreApp,
@@ -377,6 +538,10 @@ impl Store {
         values: Option<Values>,
         cx: &mut Context<Self>,
     ) {
+        if values.is_none() && app.domain.as_deref() == Some("required") {
+            self.with_entry(app, AfterEntry::Install(version), cx);
+            return;
+        }
         if values.is_none() && !to_ask(&app.settings, &Values::new(), true).is_empty() {
             self.ask(
                 app,
@@ -389,23 +554,21 @@ impl Store {
             );
             return;
         }
-        let server = self
-            .detail
-            .as_ref()
-            .filter(|d| d.id == app.id)
-            .and_then(|d| d.server.clone())
-            .or_else(|| self.preferred(cx));
+        let server = self.target_server(app, cx);
+        let mut values = values.unwrap_or_else(|| defaults(&app.settings, &Values::new()));
+        let domain = values.remove(DOMAIN);
         let body = json!({
             "name": app.id,
             "compose": app.compose,
-            "local": app.home_network,
+            "local": app.home_network || !app.open_ports.is_empty(),
             "embed": app.embed,
             "screen": app.screen,
             "version": version,
             "digest": digest(app, &version),
             "timezone": timezone(),
             "web_port": app.web_port,
-            "settings": values.unwrap_or_else(|| defaults(&app.settings, &Values::new())),
+            "settings": values,
+            "domain": domain,
         });
         self.run(app.id.clone(), cx, async move |api| {
             api.install(body, server.as_deref()).await.map(drop)
@@ -1135,6 +1298,71 @@ impl Store {
         )
     }
 
+    fn domain(&self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        app.domain.as_ref()?;
+        let installed = self.installed(&app.id, cx)?;
+        installed.version.as_ref()?;
+        let busy = self.busy(&app.id, cx);
+        let current = installed.domain.clone();
+        let line = match &current {
+            Some(domain) => format!("People reach {} at {domain}.", app.name),
+            None => format!(
+                "Add a domain so people can reach {} away from home without going through innatical Cloud.",
+                app.name
+            ),
+        };
+        let (target, remove) = (app.clone(), app.clone());
+        let optional = app.domain.as_deref() == Some("optional");
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_8()
+                .border_t_1()
+                .border_color(theme.foreground.alpha(0.1))
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Domain"),
+                )
+                .child(div().text_color(theme.mist).child(line))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .pt_2()
+                        .child(
+                            button(
+                                "change-domain",
+                                if current.is_some() { "Change" } else { "Add a domain" },
+                                Variant::Secondary,
+                                Size::Large,
+                                theme,
+                            )
+                            .disabled(busy)
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.with_entry(&target, AfterEntry::Domain, cx);
+                                }))
+                            }),
+                        )
+                        .when(optional && current.is_some() && !busy, |el| {
+                            el.child(
+                                button("remove-domain", "Remove", Variant::Ghost, Size::Large, theme)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_domain(&remove, None, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn detail_page(&mut self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.installed(&app.id, cx);
         let address = data::query::<data::Remote>(cx)
@@ -1260,6 +1488,7 @@ impl Store {
         }
         let versions = self.versions(app, theme, cx);
         let settings = self.settings(app, theme, cx);
+        let domain = self.domain(app, theme, cx);
         let target = app.clone();
         div()
             .flex()
@@ -1275,9 +1504,19 @@ impl Store {
                     app.web_port.map(|p| p.to_string()).unwrap_or_default()
                 )))
             })
+            .when(!app.open_ports.is_empty(), |el| {
+                let ports = app.open_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                let one = app.open_ports.len() == 1;
+                el.child(notice(format!(
+                    "People's apps connect to it directly, so it opens {} {ports} on this server. Forward {} on your router to this server so they can reach it away from home.",
+                    if one { "port" } else { "ports" },
+                    if one { "that port" } else { "those ports" }
+                )))
+            })
             .when(app.screen.is_some(), |el| el.child(notice("Streams its screen from this server, so it only opens when you're on your home network.".into())))
             .when(!app.description.is_empty(), |el| el.child(div().text_size(px(18.)).line_height(px(29.)).child(app.description.clone())))
             .child(div().flex().gap_x_12().pt_8().border_t_1().border_color(theme.foreground.alpha(0.1)).child(facts_names).child(facts_values))
+            .children(domain)
             .children(settings)
             .when(installed.is_some() || has_backups, |el| el.child(div().pt_8().border_t_1().border_color(theme.foreground.alpha(0.1)).children(backups)))
             .when(installed.is_some(), |el| {

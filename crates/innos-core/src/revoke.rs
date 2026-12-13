@@ -187,6 +187,17 @@ impl Revocations {
         Ok(revocations)
     }
 
+    pub fn signed(&self, context: &[u8], raw: &[u8], signature: &[u8]) -> bool {
+        let keys = self.state.read().unwrap().keys.clone();
+        let mut message = context.to_vec();
+        message.extend_from_slice(raw);
+        [&keys.primary, &keys.backup].into_iter().any(|key| {
+            UnparsedPublicKey::new(&ML_DSA_65, key)
+                .verify(&message, signature)
+                .is_ok()
+        })
+    }
+
     pub fn primary(&self) -> Vec<u8> {
         self.state.read().unwrap().keys.primary.clone()
     }
@@ -497,6 +508,28 @@ mod tests {
             .collect();
         told.sort();
         assert_eq!(told, ["bad", "old"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn other_signed_lists_need_their_own_context() {
+        let dir = temp();
+        let (primary, backup, stranger) = (pair(1), pair(2), pair(3));
+        let revocations = revocations(&dir, &primary, &backup);
+        let raw = br#"{"kind":"packages","issued":1,"expires":2}"#;
+        let context = b"innatical packages\n";
+        let signed = |pair: &PqdsaKeyPair, context: &[u8]| {
+            let mut message = context.to_vec();
+            message.extend_from_slice(raw);
+            let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+            let len = pair.sign(&message, &mut signature).unwrap();
+            signature.truncate(len);
+            signature
+        };
+        assert!(revocations.signed(context, raw, &signed(&primary, context)));
+        assert!(revocations.signed(context, raw, &signed(&backup, context)));
+        assert!(!revocations.signed(context, raw, &signed(&stranger, context)));
+        assert!(!revocations.signed(context, raw, &sign(&primary, raw)));
         fs::remove_dir_all(dir).unwrap();
     }
 }

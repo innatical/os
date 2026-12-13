@@ -18,11 +18,12 @@ use tokio::{
 };
 
 mod backups;
+pub mod policy;
 pub mod chunks;
 mod contain;
 mod found;
 
-pub use backups::{Backup, Kind as BackupKind};
+pub use backups::{Backup, Kind as BackupKind, RemoteBackup};
 pub use found::Others;
 
 use crate::{
@@ -61,6 +62,7 @@ pub struct App {
     settings: Option<BTreeMap<String, String>>,
     service: bool,
     revision: Option<String>,
+    pub domain: Option<String>,
 }
 
 pub struct FromStore {
@@ -68,6 +70,7 @@ pub struct FromStore {
     pub timezone: String,
     pub web_port: Option<u16>,
     pub settings: BTreeMap<String, String>,
+    pub domain: Option<String>,
 }
 
 pub struct Opens {
@@ -101,6 +104,7 @@ pub struct Apps {
     settle_within: Duration,
     chunks: chunks::Chunks,
     pub backed_up: tokio::sync::watch::Sender<u64>,
+    pub offsite: crate::offsite::Tracker,
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -217,6 +221,10 @@ fn free_space(path: &Path) -> Option<u64> {
 }
 
 impl App {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn is_up(&self) -> bool {
         matches!(self.status, "running" | "partial")
     }
@@ -227,6 +235,7 @@ impl Apps {
         Self {
             chunks: chunks::Chunks::new(chunks::under(&dir.with_file_name("backups"))),
             backed_up: tokio::sync::watch::Sender::new(0),
+            offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             dir,
             docker,
             store,
@@ -313,11 +322,24 @@ impl Apps {
                     settings: install
                         .map(|i| serde_json::from_str(&i.settings).unwrap_or_default()),
                     status: status(&containers),
+                    domain: None,
                     name,
                     containers,
                 }
             })
             .collect())
+    }
+
+    pub async fn web_target(&self, name: &str) -> Result<Option<u16>> {
+        let app = self.list().await?.into_iter().find(|app| app.name == name);
+        Ok(app.and_then(|app| {
+            let port = app.port?;
+            app.containers
+                .iter()
+                .flat_map(|c| &c.ports)
+                .find(|p| p.protocol == "tcp" && p.public == Some(port))
+                .map(|p| p.private)
+        }))
     }
 
     pub async fn target(&self, name: &str) -> Result<Option<Target>> {
@@ -700,6 +722,10 @@ impl Apps {
             .ok_or(AppError::Api(StatusCode::CONFLICT, "no_free_port"))
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn begin(&self, name: &str, action: &'static str) -> Result<Running> {
         self.app_dir(name)?;
         self.jobs.start(name, action)
@@ -908,6 +934,7 @@ impl Apps {
             timezone: from.timezone,
             secrets: BTreeMap::new(),
             settings: from.settings,
+            domain: from.domain,
         };
         let compose = template::fill(template, &mut values)?;
         self.save(name, from.version, &values).await?;
@@ -1084,6 +1111,7 @@ impl Apps {
             timezone: to.timezone,
             secrets: serde_json::from_str(&saved.secrets).unwrap_or_default(),
             settings,
+            domain: to.domain,
         };
         let compose = template::fill(template, &mut values)?;
         let running = self

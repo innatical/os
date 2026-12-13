@@ -13,6 +13,7 @@ pub struct Values {
     pub timezone: String,
     pub secrets: BTreeMap<String, String>,
     pub settings: BTreeMap<String, String>,
+    pub domain: Option<String>,
 }
 
 fn safe_timezone(timezone: &str) -> &str {
@@ -86,6 +87,10 @@ pub fn fill(template: &str, values: &mut Values) -> Result<String> {
                 Some(values.version.clone())
             }
             None if inner == "timezone" => Some(safe_timezone(&values.timezone).to_owned()),
+            None if inner == "domain" => match &values.domain {
+                Some(domain) if crate::deploy::valid_domain(domain) => Some(domain.clone()),
+                _ => return Err(AppError::Api(StatusCode::BAD_REQUEST, "missing_domain")),
+            },
             Some(("secret", name)) if secret_name(name) => {
                 if !values.secrets.contains_key(name) {
                     values.secrets.insert(name.to_owned(), visits::random()?);
@@ -120,6 +125,7 @@ mod tests {
             timezone: "Europe/London".into(),
             secrets: BTreeMap::new(),
             settings: BTreeMap::new(),
+            domain: None,
         }
     }
 
@@ -170,6 +176,19 @@ mod tests {
             .insert("BAD".into(), "x\n  privileged: true".into());
         assert!(fill(r#""{{setting:BAD}}""#, &mut values).is_err());
         assert!(fill(r#""{{setting:MISSING}}""#, &mut values).is_err());
+    }
+
+    #[test]
+    fn domains_are_filled_only_when_given_and_valid() {
+        let mut values = values();
+        assert!(fill("url: https://{{domain}}", &mut values).is_err());
+        values.domain = Some("blog.example.com".into());
+        assert_eq!(
+            fill("url: https://{{domain}}", &mut values).unwrap(),
+            "url: https://blog.example.com"
+        );
+        values.domain = Some("x.com\n  privileged: true".into());
+        assert!(fill("{{domain}}", &mut values).is_err());
     }
 
     #[test]

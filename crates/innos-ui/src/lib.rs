@@ -35,6 +35,7 @@ mod select;
 pub mod session;
 mod shell;
 mod greeter;
+mod greeting;
 mod signin;
 mod standalone;
 mod sticky;

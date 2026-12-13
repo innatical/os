@@ -17,6 +17,10 @@ pub mod apps;
 pub mod auth;
 #[cfg(feature = "server")]
 pub mod autoscale;
+#[cfg(feature = "server")]
+pub mod packages;
+#[cfg(feature = "server")]
+pub mod offsite;
 pub mod client;
 #[cfg(feature = "desktop")]
 pub mod cloud;
@@ -88,6 +92,8 @@ pub mod sdk;
 pub mod seat;
 #[cfg(feature = "desktop")]
 pub mod seats;
+#[cfg(feature = "server")]
+pub mod sites;
 #[cfg(feature = "desktop")]
 pub mod stats;
 #[cfg(feature = "desktop")]

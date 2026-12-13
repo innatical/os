@@ -322,6 +322,9 @@ pub fn custom_image(cx: &mut App) -> Option<Arc<Image>> {
         if let (Some(source), Some(session)) = (wanted, cx.try_global::<Session>()) {
             let api = session.api.clone();
             cx.spawn(async move |cx| {
+                if source.server.is_some() && api.me().is_none() {
+                    let _ = api.servers().await;
+                }
                 let at = FilesAt { server: source.server.clone(), system: false };
                 let Ok(bytes) = api.file_bytes(&at, &source.path, None).await else {
                     return;

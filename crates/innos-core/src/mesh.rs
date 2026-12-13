@@ -282,6 +282,16 @@ pub async fn open(
     Err(AppError::internal(format!("no copy of {app} answered")))
 }
 
+pub async fn open_on_server(
+    server: &Server,
+    app: &str,
+    port: u16,
+    server_id: u64,
+) -> Result<Box<dyn Io>> {
+    let me = server.cluster.me().await;
+    open_on(server, app, port, server_id, me).await
+}
+
 async fn open_on(
     server: &Server,
     app: &str,

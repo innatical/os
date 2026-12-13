@@ -105,16 +105,6 @@ fn def_icon(def: &Def, theme: &Theme, cx: &mut App) -> AnyElement {
     }
 }
 
-pub fn greeting(hour: i8) -> &'static str {
-    if !(5..18).contains(&hour) {
-        "Good evening"
-    } else if hour < 12 {
-        "Good morning"
-    } else {
-        "Good afternoon"
-    }
-}
-
 struct Drag {
     id: String,
     start: Point<Pixels>,
@@ -151,6 +141,7 @@ pub struct HomeScreen {
     landing: Option<Tween<4>>,
     /// Where each launcher's icon is drawn, so the window it opens can grow out of it.
     icons: Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<Pixels>>>>,
+    greeting: Entity<crate::greeting::Greeting>,
 }
 
 impl HomeScreen {
@@ -190,6 +181,7 @@ impl HomeScreen {
             tiles: HashMap::new(),
             landing: None,
             icons: Rc::default(),
+            greeting: cx.new(crate::greeting::Greeting::new),
         }
     }
 
@@ -1131,7 +1123,6 @@ impl Render for HomeScreen {
             }
             area = area.child(piece);
         }
-        let hour = jiff::Zoned::now().hour();
         let top = f32::from(window.viewport_size().height) * 0.12;
         div()
             .id("home-screen")
@@ -1166,18 +1157,9 @@ impl Render for HomeScreen {
                     .flex_col()
                     .gap_10()
                     .when(self.nvidia, |el| el.child(nvidia_setup(&theme)))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_center()
-                            .text_center()
-                            .font_family(DISPLAY)
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_size(px(60.))
-                            .line_height(px(60.))
-                            .text_color(theme.chip_foreground)
-                            .child(greeting(hour)),
-                    )
+                    .when(!crate::greeting::hidden(&cx.global::<crate::prefs::Prefs>().look.greeting), |el| {
+                        el.child(self.greeting.clone())
+                    })
                     .child(area),
             )
     }

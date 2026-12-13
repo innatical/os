@@ -3,6 +3,12 @@ use std::{os::unix::fs::PermissionsExt, process::Stdio};
 use serde::Deserialize;
 
 use super::*;
+use super::policy::Policy;
+use crate::offsite::Remote;
+
+mod offsite;
+
+pub use offsite::RemoteBackup;
 use crate::store::Schedule;
 
 const HELPER: &str =
@@ -16,7 +22,8 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Manual,
-    Daily,
+    #[serde(rename = "daily")]
+    Scheduled,
     BeforeUpdate,
     BeforeRestore,
 }
@@ -25,7 +32,7 @@ impl Kind {
     fn keep(self) -> usize {
         match self {
             Kind::Manual => 5,
-            Kind::Daily => 7,
+            Kind::Scheduled => usize::MAX,
             Kind::BeforeUpdate => 3,
             Kind::BeforeRestore => 2,
         }
@@ -340,7 +347,8 @@ impl Apps {
             .map(|v| v.name.clone())
             .ok_or_else(|| AppError::Compose("the database has no backup volume".into()))?;
         let data: Vec<Volume> = volumes.into_iter().filter(|v| v.key == "data").collect();
-        let script = database.dump_script();
+        let rewind_days = self.policy_for(name).await?.rewind_days;
+        let script = database.dump_script(rewind_days);
         self.compose(
             name,
             &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
@@ -451,10 +459,25 @@ impl Apps {
             .into_iter()
             .filter(|b| b.app == name && b.kind == kind)
             .collect();
-        for old in same.into_iter().skip(kind.keep()) {
+        let old: Vec<&Backup> = if kind == Kind::Scheduled {
+            let keep = self.policy_for(name).await?.keep;
+            let times: Vec<u64> = same.iter().map(|b| b.created_at).collect();
+            let kept = super::policy::keep(&times, keep);
+            same.iter().filter(|b| !kept.contains(&b.created_at)).collect()
+        } else {
+            same.iter().skip(kind.keep()).collect()
+        };
+        for old in old {
             fs::remove_dir_all(self.backups_dir().join(name).join(&old.id)).await?;
         }
         self.collect_chunks().await
+    }
+
+    pub async fn policy_for(&self, name: &str) -> Result<Policy> {
+        if let Some(policy) = self.store.app_backup_policies().await?.remove(name) {
+            return Ok(policy);
+        }
+        self.store.backup_policy().await
     }
 
     pub async fn delete_backup(&self, name: &str, id: &str) -> Result<()> {
@@ -589,7 +612,11 @@ impl Apps {
         Ok(())
     }
 
-    pub async fn rewind_window(&self, name: &str) -> Result<Option<(u64, u64)>> {
+    pub async fn rewind_window(
+        &self,
+        name: &str,
+        remote: Option<&Remote>,
+    ) -> Result<Option<(u64, u64)>> {
         self.app_dir(name)?;
         let Some(database) = self.database(name).await.filter(|d| d.rewinds()) else {
             return Ok(None);
@@ -607,33 +634,97 @@ impl Apps {
             .ok()
             .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok());
         let now = now_ms() / 1000;
-        Ok(match (oldest_backup, oldest_change) {
-            (Some(backup), Some(change)) => Some((backup.max(change), now)),
+        let local = match (oldest_backup, oldest_change) {
+            (Some(backup), Some(change)) => Some(backup.max(change)),
             _ => None,
-        })
+        };
+        let offsite = match remote {
+            Some(remote) => self.offsite_window(remote, name).await.map(|(start, _)| start),
+            None => None,
+        };
+        Ok(local
+            .into_iter()
+            .chain(offsite)
+            .min()
+            .map(|start| (start.min(now), now)))
     }
 
-    pub async fn rewind(&self, job: Running, name: &str, at: u64) -> Result<()> {
-        let result = self.rewind_now(&job, name, at).await;
+    pub async fn rewind(
+        &self,
+        job: Running,
+        name: &str,
+        at: u64,
+        remote: Option<Remote>,
+    ) -> Result<()> {
+        let result = self.rewind_now(&job, name, at, remote.as_ref()).await;
         job.finish(&result);
         result
     }
 
-    async fn rewind_now(&self, job: &Running, name: &str, at: u64) -> Result<()> {
+    async fn rewind_now(
+        &self,
+        job: &Running,
+        name: &str,
+        at: u64,
+        remote: Option<&Remote>,
+    ) -> Result<()> {
         let _guard = self.lock(name).await;
         let database = self
             .database(name)
             .await
             .filter(|d| d.rewinds())
             .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "cant_rewind"))?;
-        let base = self
+        let too_early = || AppError::Api(StatusCode::BAD_REQUEST, "too_early");
+        let local_base = self
             .backups()
             .await?
             .into_iter()
             .filter(|b| b.app == name && b.created_at / 1000 <= at)
-            .max_by_key(|b| b.created_at)
-            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "too_early"))?;
-        let (_, meta) = self.read_meta(name, &base.id).await?;
+            .max_by_key(|b| b.created_at);
+        let oldest_change = self
+            .database_exec(name, &database.oldest_archive_script())
+            .await
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok());
+        let covered = local_base.as_ref().is_some_and(|base| {
+            oldest_change.is_some_and(|oldest| oldest <= base.created_at / 1000 + 600)
+        });
+        job.step("backing_up");
+        let (base_id, fetched) = match (covered, local_base, remote) {
+            (true, Some(base), _) => (base.id, None),
+            (_, _, Some(remote)) => {
+                let base = self
+                    .newest_offsite_base(remote, name, at)
+                    .await
+                    .ok_or_else(too_early)?;
+                self.fetch_offsite(remote, name, &base.id).await?;
+                let logs = self
+                    .download_logs(remote, name, database.engine, base.created_at / 1000, at)
+                    .await?;
+                (base.id, Some(logs))
+            }
+            (_, Some(base), None) => (base.id, None),
+            (_, None, None) => return Err(too_early()),
+        };
+        let result = self
+            .rewind_from(job, name, at, &database, &base_id, fetched.as_deref())
+            .await;
+        if let Some(dir) = fetched {
+            let _ = fs::remove_dir_all(dir).await;
+        }
+        result
+    }
+
+    async fn rewind_from(
+        &self,
+        job: &Running,
+        name: &str,
+        at: u64,
+        database: &crate::databases::Database,
+        base_id: &str,
+        fetched: Option<&Path>,
+    ) -> Result<()> {
+        let (_, meta) = self.read_meta(name, base_id).await?;
         let data = meta
             .volumes
             .iter()
@@ -643,8 +734,14 @@ impl Apps {
             .chunks
             .get("data")
             .ok_or_else(|| AppError::Compose("that backup has no data".into()))?;
+        let scratch = self
+            .volumes(name)
+            .await?
+            .into_iter()
+            .find(|v| v.key == "backup")
+            .ok_or_else(|| AppError::Compose("the database has no backup volume".into()))?;
         let compose = fs::read_to_string(self.app_dir(name)?.join(COMPOSE_FILE)).await?;
-        self.database_exec(name, &database.flush_script()).await?;
+        let _ = self.database_exec(name, &database.flush_script()).await;
         self.back_up_locked(job, name, &compose, Kind::BeforeRestore, false)
             .await?;
         job.step("restoring_backup");
@@ -668,6 +765,10 @@ impl Apps {
         };
         self.compose(name, &["stop", service]).await?;
         one_off(database.keep_archive_script()).await?;
+        if let Some(fetched) = fetched {
+            let replace = database.engine == crate::databases::Engine::Mysql;
+            self.copy_in_logs(&scratch.name, fetched, replace).await?;
+        }
         let command = self.helper(
             &data.name,
             false,
@@ -683,11 +784,27 @@ impl Apps {
         self.compose(name, &["up", "--detach"]).await?;
         timeout(
             COPY_TIMEOUT,
-            self.database_exec(name, &database.rewound_script()),
+            self.database_exec(name, &database.rewound_script(at)),
         )
         .await
         .map_err(|_| AppError::Compose("the database didn't finish going back".into()))??;
         Ok(())
+    }
+
+    async fn copy_in_logs(&self, scratch: &str, from: &Path, replace: bool) -> Result<()> {
+        let script = if replace {
+            "rm -rf /data/keep && mkdir -p /data/keep && cp -a /in/. /data/keep/"
+        } else {
+            "mkdir -p /data/keep && cp -a /in/. /data/keep/"
+        };
+        let mut command = Command::new(&self.program);
+        command
+            .args(["run", "--rm", "--network", "none", "-v"])
+            .arg(format!("{scratch}:/data"))
+            .arg("-v")
+            .arg(format!("{}:/in:ro", from.display()))
+            .args([HELPER, "sh", "-c", script]);
+        Self::run_helper(self.run(command)).await.map(drop)
     }
 
     pub async fn backup_schedule(&self) -> Result<Schedule> {
@@ -708,25 +825,25 @@ impl Apps {
     }
 
     async fn daily_backups(&self) -> Result<()> {
-        let schedule = self.store.backup_schedule().await?;
-        let hour = (now_ms() / 1000 / 3600 % 24) as u8;
-        if !schedule.enabled || hour != schedule.hour {
-            return Ok(());
-        }
+        let fallback = self.store.backup_policy().await?;
+        let overrides = self.store.app_backup_policies().await?;
         let backups = self.backups().await?;
-        let recent = now_ms().saturating_sub(20 * 60 * 60 * 1000);
+        let now = now_ms() / 1000;
         for app in self.list().await? {
-            let done = backups
+            let policy = overrides.get(&app.name).copied().unwrap_or(fallback);
+            let last = backups
                 .iter()
-                .any(|b| b.app == app.name && b.kind == Kind::Daily && b.created_at > recent);
-            if done {
+                .filter(|b| b.app == app.name && b.kind == Kind::Scheduled)
+                .map(|b| b.created_at / 1000)
+                .max();
+            if !policy.due(last, now) {
                 continue;
             }
             let Ok(job) = self.jobs.start(&app.name, "backup") else {
                 continue;
             };
-            if let Err(error) = self.back_up(job, &app.name, Kind::Daily).await {
-                tracing::warn!(%error, app = app.name, "daily backup");
+            if let Err(error) = self.back_up(job, &app.name, Kind::Scheduled).await {
+                tracing::warn!(%error, app = app.name, "scheduled backup");
             }
         }
         Ok(())

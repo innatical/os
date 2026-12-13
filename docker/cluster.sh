@@ -93,6 +93,9 @@ EOF
         done
         echo "networks:"
         echo "  default:"
+        if [ "$project" = innos-cluster ]; then
+            printf '    ipam:\n      config:\n        - subnet: 10.211.0.0/24\n'
+        fi
         for network in $networks; do
             printf '  %s:\n    external: true\n' "$network"
         done
@@ -189,7 +192,7 @@ up() {
     done
     echo
     if [ -n "$(shared_networks)" ]; then
-        echo "They share a network with your `just server up` server, so add them from it by name, like server-1."
+        echo "They share a network with your just server up server, so add them from it by name, like server-1."
     else
         echo "Add servers 2 and up from server-1 by name, like server-2."
     fi

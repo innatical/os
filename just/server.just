@@ -10,8 +10,8 @@ up api="real":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{api}}" in
-        real) other=dev; url= relay= build=--build ;;
-        dev) other=real; url={{dev_api}} relay={{dev_relay}} build= ;;
+        real) other=dev; url= relay= build=--build subnet=10.212.0.0/24 ;;
+        dev) other=real; url={{dev_api}} relay={{dev_relay}} build= subnet=10.210.0.0/24 ;;
         *) echo "use real or dev" >&2; exit 1 ;;
     esac
     docker compose -p "innos-$other" down
@@ -22,7 +22,7 @@ up api="real":
         ca=/etc/innos/dev/portless-ca.pem
     fi
     [ -n "$build" ] || docker/build-local.sh
-    INNOS_API_URL="$url" INNOS_DEV_CA="$ca" INNOS_RELAY_CONNECT="$relay" docker compose -p "innos-{{api}}" up $build --detach
+    INNOS_SUBNET="$subnet" INNOS_API_URL="$url" INNOS_DEV_CA="$ca" INNOS_RELAY_CONNECT="$relay" docker compose -p "innos-{{api}}" up $build --detach
     until docker compose -p "innos-{{api}}" exec -T innos docker info >/dev/null 2>&1; do sleep 1; done
     sleep 1
     echo "http://localhost:8090 on the {{api}} API"

@@ -8,7 +8,7 @@ use crate::{
     error::{AppError, Result},
 };
 
-pub const TABLES: [(&str, &str); 15] = [
+pub const TABLES: [(&str, &str); 18] = [
     ("link", "id"),
     ("users", "id"),
     ("members", "email"),
@@ -24,6 +24,9 @@ pub const TABLES: [(&str, &str); 15] = [
     ("vault_keys", "id"),
     ("secrets", "id"),
     ("vault_cloud", "id"),
+    ("update_schedule", "id"),
+    ("backup_app_policies", "app"),
+    ("backup_target", "id"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

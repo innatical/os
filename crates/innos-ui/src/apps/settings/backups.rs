@@ -6,6 +6,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use super::{backup_policy::PolicyEditor, offsite::Bucket};
 use crate::{
     data::{self, Query},
     dialog,
@@ -16,12 +17,12 @@ use crate::{
     select::Select,
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, Variant, button, icon_button, switch},
+    widgets::{Disable, Size, Variant, button, icon_button},
 };
 
 fn kind(kind: &str) -> &'static str {
     match kind {
-        "daily" => "Daily",
+        "daily" => "Scheduled",
         "manual" => "Made by you",
         "before_update" => "Before an update",
         "before_restore" => "Before a restore",
@@ -385,7 +386,8 @@ const COPIES: [(&str, &str); 3] = [
 pub struct Backups {
     apps: Entity<Query<data::Apps>>,
     backups: Entity<Query<data::Backups>>,
-    schedule: Entity<Query<data::Schedule>>,
+    policy: Entity<PolicyEditor>,
+    bucket: Entity<Bucket>,
     copies: Entity<Query<data::Copies>>,
     servers: Entity<Query<data::Servers>>,
     sections: HashMap<String, Entity<AppBackups>>,
@@ -397,11 +399,11 @@ pub struct Backups {
 impl Backups {
     pub fn new(cx: &mut Context<Self>) -> Self {
         data::refresh::<data::Backups>(cx);
-        data::refresh::<data::Schedule>(cx);
         Self {
             apps: data::watch::<data::Apps, _>(cx),
             backups: data::watch::<data::Backups, _>(cx),
-            schedule: data::watch::<data::Schedule, _>(cx),
+            policy: cx.new(PolicyEditor::new),
+            bucket: cx.new(Bucket::new),
             copies: data::watch::<data::Copies, _>(cx),
             servers: data::watch::<data::Servers, _>(cx),
             sections: HashMap::new(),
@@ -435,21 +437,6 @@ impl Backups {
         .detach();
     }
 
-    fn set_schedule(&mut self, next: api::Schedule, cx: &mut Context<Self>) {
-        data::set::<data::Schedule>(
-            api::Schedule {
-                chosen: true,
-                ..next
-            },
-            cx,
-        );
-        self.save(
-            cx,
-            async move |api| api.set_schedule(next).await.map(drop),
-            data::refresh::<data::Schedule>,
-        );
-    }
-
     fn set_copies(&mut self, copies: u32, cx: &mut Context<Self>) {
         data::set::<data::Copies>(api::Copies { copies }, cx);
         self.save(
@@ -468,69 +455,6 @@ impl Backups {
             self.menu
         };
         cx.notify();
-    }
-
-    fn schedule_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let schedule = self.schedule.read(cx).data?;
-        let mut hours: Vec<(u32, String, u32)> = (0..24)
-            .map(|h| {
-                let (label, order) = local_hour(h);
-                (h, label, order)
-            })
-            .collect();
-        hours.sort_by_key(|(_, _, order)| *order);
-        let mut select = Select::new(
-            "backup-hour",
-            hours
-                .into_iter()
-                .map(|(h, label, _)| (SharedString::from(h.to_string()), SharedString::from(label)))
-                .collect(),
-            schedule.hour.to_string(),
-        );
-        select.open = self.menu == Some("hour");
-        select.disabled = !schedule.enabled;
-        let this = cx.entity().downgrade();
-        let pick = this.clone();
-        let toggle = this.clone();
-        let pending = self.pending;
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_6()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .min_w_0()
-                                .flex_1()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Back up apps every day"))
-                                .child(hint("Each app pauses for a moment while its data is copied, then carries on where it left off. A quiet time is still best.", theme)),
-                        )
-                        .child(switch("daily-backups", schedule.enabled, pending, theme).mt_1().when(!pending, |el| {
-                            el.on_click(move |_, _, cx| {
-                                let _ = toggle.update(cx, |this, cx| this.set_schedule(api::Schedule { enabled: !schedule.enabled, ..schedule }, cx));
-                            })
-                        })),
-                )
-                .child(div().when(!schedule.enabled, |el| el.opacity(0.5)).child(select.render(
-                    theme,
-                    move |open, _, cx| {
-                        let _ = this.update(cx, |this, cx| this.toggle_menu("hour", open, cx));
-                    },
-                    move |value, _, cx| {
-                        let hour = value.parse().unwrap_or(schedule.hour);
-                        let _ = pick.update(cx, |this, cx| this.set_schedule(api::Schedule { hour, ..schedule }, cx));
-                    },
-                )))
-                .into_any_element(),
-        )
     }
 
     fn copies_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -617,17 +541,14 @@ impl Render for Backups {
         } else {
             " They don't help if that server's disk fails."
         };
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_8()
-            .children(self.schedule_settings(&theme, cx));
+        let mut page = div().flex().flex_col().gap_8().child(self.policy.clone());
         if clustered {
             page = page.children(self.copies_settings(&theme, cx));
         }
         page = page
             .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .child(div().text_color(theme.mist).child(format!("Backups are kept {where_}: the last 7 daily ones, 5 you make, and 3 from before updates.{fragile}")))
+            .child(self.bucket.clone())
+            .child(div().text_color(theme.mist).child(format!("Backups are kept {where_}. The 5 newest you make and 3 from before updates are kept too.{fragile}")))
             .children(backups_error.map(|p| problem(p, &theme)));
         for name in installed.iter().chain(gone.iter()) {
             let is_installed = installed.contains(name);

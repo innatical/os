@@ -276,6 +276,11 @@ async fn harness_with(api_url: &str) -> Harness {
         native: native.clone(),
         files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
         updater: innos::update::Updater::new(&dir, revocations.clone()),
+        packages: Arc::new(innos::packages::Packages::new(
+            &dir,
+            store.clone(),
+            revocations.clone(),
+        )),
         data_dir: dir.clone(),
         seats: seats.clone(),
     });
@@ -4282,4 +4287,40 @@ async fn signed_in_to_innatical(server: &Harness, token: &str) -> Value {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     panic!("never signed in");
+}
+
+#[tokio::test]
+async fn store_apps_claim_domains_through_the_entry() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    let digest = format!("sha256:{}", "0".repeat(64));
+    let install = |domain: &str| {
+        json!({ "name": "ghost", "compose": "services: {}\n", "version": "6.81.2",
+                "digest": digest, "domain": domain })
+    };
+    let (status, reply) = a.call("POST", "/api/apps", &token, install("blog.example.com")).await;
+    assert_eq!((status, reply["error"].as_str()), (StatusCode::CONFLICT, Some("no_entry")));
+
+    let (_, reply) = a.get("/api/sites/entry", &token).await;
+    assert_eq!(reply, json!({ "cluster": false, "entry": false }));
+    let (status, reply) = a.call("POST", "/api/sites/entry", &token, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["error"], "clustering_off");
+
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    let (status, reply) = a.call("POST", "/api/sites/entry", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply, json!({ "cluster": true, "entry": true }));
+
+    let source = "[services.web]\nimage = \"y\"\nport = 8080\ndomains = [\"taken.example.com\"]\n";
+    a.call("PUT", "/api/deploy", &token, json!({ "source": source }))
+        .await;
+    for (domain, status, error) in [
+        ("taken.example.com", StatusCode::CONFLICT, "domain_taken"),
+        ("ghost.adam.innatical.cloud", StatusCode::BAD_REQUEST, "invalid_domain"),
+    ] {
+        let (got, reply) = a.call("POST", "/api/apps", &token, install(domain)).await;
+        assert_eq!((got, reply["error"].as_str()), (status, Some(error)), "{domain}");
+    }
 }

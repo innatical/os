@@ -2,9 +2,9 @@ use std::time::Duration;
 
 use api::{ApiError, Update};
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathBuilder, Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    point, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, PathBuilder, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 
 use crate::{
@@ -26,6 +26,7 @@ pub struct Updates {
     pending: bool,
     problem: Option<SharedString>,
     channels_open: bool,
+    system: Option<Entity<super::system_updates::SystemPackages>>,
 }
 
 const CHANNELS: [(&str, &str); 3] = [("ga", "Stable"), ("beta", "Beta"), ("dev", "Dev")];
@@ -195,6 +196,8 @@ impl Updates {
             pending: false,
             problem: None,
             channels_open: false,
+            system: (!crate::place::desktop())
+                .then(|| cx.new(super::system_updates::SystemPackages::new)),
         }
     }
 
@@ -559,6 +562,7 @@ impl Render for Updates {
                 );
             }
         }
-        page.child(self.editions(&theme, cx))
+        page.children(self.system.clone())
+            .child(self.editions(&theme, cx))
     }
 }

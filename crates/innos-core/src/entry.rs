@@ -57,9 +57,16 @@ pub struct Issuing {
     pub at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Route {
+    app: String,
+    port: Option<u16>,
+    server: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Front {
-    routes: RwLock<BTreeMap<String, (String, Option<u16>)>>,
+    routes: RwLock<BTreeMap<String, Route>>,
     certs: RwLock<HashMap<String, (u64, Arc<CertifiedKey>)>>,
     turns: Mutex<HashMap<String, Arc<AtomicUsize>>>,
     problem: RwLock<Option<String>>,
@@ -230,15 +237,28 @@ async fn tick(server: &Arc<Server>, front: &Arc<Front>, listeners: &mut Listener
         .as_ref()
         .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
         .unwrap_or_default();
-    let routes: BTreeMap<String, (String, Option<u16>)> = spec
-        .routes()
-        .into_iter()
-        .map(|(domain, app)| {
-            let declared = spec.apps.get(&app).and_then(|a| a.port());
-            let port = declared.or_else(|| port_for(state.ports.get(&app)));
-            (domain, (app, port))
+    let mut routes: BTreeMap<String, Route> = traffic
+        .sites
+        .iter()
+        .map(|(domain, site)| {
+            let route = Route {
+                app: site.app.clone(),
+                port: Some(site.port),
+                server: Some(site.server),
+            };
+            (domain.clone(), route)
         })
         .collect();
+    routes.extend(spec.routes().into_iter().map(|(domain, app)| {
+        let declared = spec.apps.get(&app).and_then(|a| a.port());
+        let port = declared.or_else(|| port_for(state.ports.get(&app)));
+        let route = Route {
+            app,
+            port,
+            server: None,
+        };
+        (domain, route)
+    }));
     *front.routes.write().unwrap() = routes.clone();
     refresh_certs(front, &traffic);
 
@@ -433,7 +453,12 @@ async fn handle(
         return page(StatusCode::BAD_REQUEST, "No host");
     };
     let route = front.routes.read().unwrap().get(&host).cloned();
-    let Some((app, port)) = route else {
+    let Some(Route {
+        app,
+        port,
+        server: on,
+    }) = route
+    else {
         return page(
             StatusCode::NOT_FOUND,
             &format!("There's no service at {host}."),
@@ -467,7 +492,7 @@ async fn handle(
     };
     let secure = kind != Kind::Plain;
     match forward(
-        server, front, request, &app, port, visitor, &host, secure, upstreams,
+        server, front, request, &app, port, on, visitor, &host, secure, upstreams,
     )
     .await
     {
@@ -500,6 +525,7 @@ async fn forward(
     mut request: Request<Incoming>,
     app: &str,
     port: u16,
+    on: Option<u64>,
     visitor: IpAddr,
     host: &str,
     secure: bool,
@@ -544,14 +570,17 @@ async fn forward(
 
     let reused = if upgrade.is_none() {
         let mut cached = upstreams.lock().await;
-        cached.remove(app).filter(|sender| !sender.is_closed())
+        cached.remove(host).filter(|sender| !sender.is_closed())
     } else {
         None
     };
     let mut sender = match reused {
         Some(sender) => sender,
         None => {
-            let io = mesh::open(server, app, port, &front.turn(app), false).await?;
+            let io = match on {
+                Some(server_id) => mesh::open_on_server(server, app, port, server_id).await?,
+                None => mesh::open(server, app, port, &front.turn(app), false).await?,
+            };
             let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
                 .await
                 .map_err(AppError::internal)?;
@@ -565,7 +594,7 @@ async fn forward(
         .await
         .map_err(AppError::internal)?;
     if upgrade.is_none() {
-        upstreams.lock().await.insert(app.to_owned(), sender);
+        upstreams.lock().await.insert(host.to_owned(), sender);
     }
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(visitor_side) = visitor_side

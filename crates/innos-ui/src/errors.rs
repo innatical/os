@@ -38,6 +38,15 @@ pub fn message(code: &str) -> Option<&'static str> {
         "no_free_port" => "This server has no free port for another app.",
         "busy" => "Something is already happening with this app. Wait for it to finish.",
         "low_disk" => "There's less than 2 GB free on this server. Free up space, then try again.",
+        "no_entry" => {
+            "This app needs an entry, a server that answers for your domains. Set one up first."
+        }
+        "domain_taken" => "Another app already uses that domain.",
+        "invalid_domain" => {
+            "Use a domain of your own, like blog.example.com. innatical.cloud addresses can't be used."
+        }
+        "missing_domain" | "domain_required" => "This app needs a domain to work.",
+        "no_web_port" => "This app has no web page to send the domain to.",
         "not_found" => "This server needs an update to do that.",
         "stats_warming_up" => "Still gathering readings. Give it a few seconds.",
         "store_unavailable" => "Apps isn't available right now. Try again later.",
@@ -127,8 +136,14 @@ pub fn message(code: &str) -> Option<&'static str> {
         "standby_not_ready" => "The standby isn't caught up yet. Try again once it's following.",
         "no_standby" => "This database doesn't have a standby to switch to.",
         "too_early" => "There's no backup from before that moment. Pick a later one.",
+        "invalid_policy" => "Pick at least one day, and keep at least one backup.",
+        "invalid_endpoint" => "The endpoint needs to start with https://.",
+        "invalid_bucket" => "Fill in the bucket name and region.",
+        "missing_access_keys" => "Enter the bucket's access key and secret.",
+        "no_backup_key" => "There's no backup key yet. Connect a bucket to make one.",
+        "no_bucket" => "Connect a bucket first.",
         "cant_rewind" => {
-            "Only Postgres databases can go back to a moment. Restore a full copy instead."
+            "Only Postgres and MySQL databases can go back to a moment. Restore a full copy instead."
         }
         "query_timed_out" => "The query took too long, so it was stopped.",
         "query_too_long" => "That query is too long to run here.",

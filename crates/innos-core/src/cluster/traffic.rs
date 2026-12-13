@@ -17,6 +17,15 @@ pub struct TrafficState {
     pub acme: Option<String>,
     #[serde(default)]
     pub tunnel: Option<Tunnel>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, Site>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Site {
+    pub server: u64,
+    pub app: String,
+    pub port: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +65,10 @@ pub enum TrafficChange {
     },
     Acme(Option<String>),
     Tunnel(Option<Tunnel>),
+    Site {
+        domain: String,
+        site: Option<Site>,
+    },
 }
 
 impl std::fmt::Display for TrafficChange {
@@ -75,6 +88,11 @@ impl std::fmt::Display for TrafficChange {
             TrafficChange::Acme(_) => write!(f, "keep a certificate account"),
             TrafficChange::Tunnel(Some(_)) => write!(f, "connect a Cloudflare Tunnel"),
             TrafficChange::Tunnel(None) => write!(f, "disconnect the Cloudflare Tunnel"),
+            TrafficChange::Site {
+                domain,
+                site: Some(site),
+            } => write!(f, "send {domain} to {}", site.app),
+            TrafficChange::Site { domain, site: None } => write!(f, "stop serving {domain}"),
         }
     }
 }
@@ -112,6 +130,14 @@ impl TrafficState {
             },
             TrafficChange::Acme(credentials) => self.acme = credentials.clone(),
             TrafficChange::Tunnel(tunnel) => self.tunnel = tunnel.clone(),
+            TrafficChange::Site { domain, site } => match site {
+                Some(site) => {
+                    self.sites.insert(domain.clone(), site.clone());
+                }
+                None => {
+                    self.sites.remove(domain);
+                }
+            },
         }
     }
 }

@@ -1,6 +1,7 @@
 pub(crate) mod appearance;
 pub(crate) mod apps;
 pub(crate) mod backups;
+mod backup_policy;
 mod cloud;
 mod computer;
 mod defaults;
@@ -8,11 +9,13 @@ mod developer;
 mod displays;
 pub(crate) mod kit;
 mod network;
+mod offsite;
 mod people;
 mod pointer;
 mod power;
 mod servers;
 mod sound;
+mod system_updates;
 mod updates;
 
 use api::{ApiError, Remote, Status};

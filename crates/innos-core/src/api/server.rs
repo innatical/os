@@ -38,6 +38,8 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/apps/{name}/embed", post(embed_app))
         .route("/apps/{name}/version", put(change_version))
         .route("/apps/{name}/settings", put(change_settings))
+        .route("/apps/{name}/domain", put(change_domain))
+        .route("/sites/entry", get(site_entries).post(set_up_site_entry))
         .route("/apps/{name}/deploy", put(redeploy_app))
         .route("/deploy/checkout", post(deploy_checkout))
         .route("/edition", get(edition).put(set_edition))
@@ -295,7 +297,21 @@ async fn unlink(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
 }
 
 async fn list_apps(State(state): State<AppState>, _: SignedIn) -> Result<Json<Vec<App>>> {
-    Ok(Json(state.apps.list().await?))
+    let mut apps = state.apps.list().await?;
+    let me = state.cluster.me().await;
+    let sites = state
+        .cluster
+        .traffic_state()
+        .await
+        .map(|t| t.sites)
+        .unwrap_or_default();
+    for app in &mut apps {
+        app.domain = sites
+            .iter()
+            .find(|(_, site)| Some(site.server) == me && site.app == app.name())
+            .map(|(domain, _)| domain.clone());
+    }
+    Ok(Json(apps))
 }
 
 #[derive(Deserialize)]
@@ -316,6 +332,7 @@ struct Install {
     web_port: Option<u16>,
     #[serde(default)]
     settings: BTreeMap<String, String>,
+    domain: Option<String>,
 }
 
 fn checked(settings: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
@@ -349,6 +366,7 @@ fn from_store(body: &mut Install) -> Result<Option<FromStore>> {
         timezone: body.timezone.take().unwrap_or_default(),
         web_port: body.web_port.filter(|port| *port > 0),
         settings: checked(std::mem::take(&mut body.settings))?,
+        domain: body.domain.clone(),
     }))
 }
 
@@ -381,6 +399,7 @@ async fn change_settings(
         timezone: body.timezone.unwrap_or_default(),
         web_port: None,
         settings: checked(body.settings)?,
+        domain: crate::sites::domain_of(&state, &name).await,
     };
     let job = state.apps.begin(&name, "settings")?;
     let work = async move { state.apps.update(job, &name, &body.compose, to).await };
@@ -399,9 +418,80 @@ async fn change_version(
         timezone: body.timezone.unwrap_or_default(),
         web_port: None,
         settings: checked(body.settings)?,
+        domain: crate::sites::domain_of(&state, &name).await,
     };
     let job = state.apps.begin(&name, "update")?;
     let work = async move { state.apps.update(job, &name, &body.compose, to).await };
+    respond(&headers, StatusCode::NO_CONTENT, work).await
+}
+
+async fn site_entries(State(state): State<AppState>, _: Admin) -> Json<crate::sites::Entries> {
+    Json(crate::sites::entries(&state).await)
+}
+
+#[derive(Deserialize)]
+struct SetUpEntry {
+    server: Option<String>,
+}
+
+async fn set_up_site_entry(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<SetUpEntry>,
+) -> Result<Json<crate::sites::Entries>> {
+    let on = match body.server {
+        Some(id) => Some(
+            id.parse()
+                .map_err(|_| AppError::Api(StatusCode::NOT_FOUND, "server_not_found"))?,
+        ),
+        None => None,
+    };
+    let entries =
+        to_completion(async move { crate::sites::set_up_entry(&state, on).await }).await?;
+    Ok(Json(entries))
+}
+
+#[derive(Deserialize)]
+struct ChangeDomain {
+    compose: String,
+    timezone: Option<String>,
+    domain: Option<String>,
+}
+
+async fn change_domain(
+    State(state): State<AppState>,
+    _: Admin,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<ChangeDomain>,
+) -> Result<StatusCode> {
+    let uses_domain = body.compose.contains("{{domain}}");
+    match &body.domain {
+        Some(domain) => crate::sites::claim(&state, &name, domain).await?,
+        None if uses_domain => {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "domain_required"));
+        }
+        None => {}
+    }
+    let job = state.apps.begin(&name, "domain")?;
+    let work = async move {
+        if uses_domain {
+            let to = FromStore {
+                version: String::new(),
+                timezone: body.timezone.unwrap_or_default(),
+                web_port: None,
+                settings: BTreeMap::new(),
+                domain: body.domain.clone(),
+            };
+            state.apps.update(job, &name, &body.compose, to).await?;
+        } else {
+            job.finish(&Ok(()));
+        }
+        match &body.domain {
+            Some(domain) => crate::sites::register(&state, &name, domain).await,
+            None => crate::sites::release(&state, &name).await,
+        }
+    };
     respond(&headers, StatusCode::NO_CONTENT, work).await
 }
 
@@ -521,6 +611,9 @@ async fn install_app(
         body.compose = compose;
     }
     let from = from_store(&mut body)?;
+    if let Some(domain) = &body.domain {
+        crate::sites::claim(&state, &body.name, domain).await?;
+    }
     let opens = Opens {
         local: body.local,
         embed: body.embed,
@@ -544,6 +637,9 @@ async fn install_app(
             .apps
             .install(job, &body.name, &body.compose, opens, from)
             .await?;
+        if let Some(domain) = &body.domain {
+            crate::sites::register(&state, &body.name, domain).await?;
+        }
         if let Some(deploy) = deploy {
             state
                 .apps
@@ -693,7 +789,10 @@ async fn remove_app(
     Json(body): Json<Remove>,
 ) -> Result<StatusCode> {
     let job = state.apps.begin(&name, "remove")?;
-    let work = async move { state.apps.remove(job, &name, body.delete_volumes).await };
+    let work = async move {
+        state.apps.remove(job, &name, body.delete_volumes).await?;
+        crate::sites::release(&state, &name).await
+    };
     respond(&headers, StatusCode::NO_CONTENT, work).await
 }
 
@@ -1606,22 +1705,33 @@ async fn traffic_json(
             })
         })
         .collect();
-    let domains: Vec<Value> = spec
+    let certificate = |domain: &str| {
+        traffic
+            .certificates
+            .get(domain)
+            .map(|c| json!({ "expires_at": c.expires_at, "issued_at": c.issued_at }))
+    };
+    let mut domains: Vec<Value> = spec
         .routes()
         .into_iter()
         .map(|(domain, app)| {
-            let certificate = traffic
-                .certificates
-                .get(&domain)
-                .map(|c| json!({ "expires_at": c.expires_at, "issued_at": c.issued_at }));
             json!({
                 "domain": domain,
                 "app": app,
                 "ports": deploy.ports.get(&app).cloned().unwrap_or_default(),
-                "certificate": certificate,
+                "certificate": certificate(&domain),
             })
         })
         .collect();
+    domains.extend(traffic.sites.iter().map(|(domain, site)| {
+        json!({
+            "domain": domain,
+            "app": site.app,
+            "server": site.server.to_string(),
+            "ports": [site.port],
+            "certificate": certificate(domain),
+        })
+    }));
     json!({
         "entries": entries,
         "domains": domains,
@@ -2085,7 +2195,8 @@ async fn app_rewind_window(
     _: Admin,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
-    let window = state.apps.rewind_window(&name).await?;
+    let remote = crate::offsite::remote(&state).await.ok().flatten();
+    let window = state.apps.rewind_window(&name, remote.as_ref()).await?;
     Ok(Json(match window {
         Some((from, to)) => json!({ "from": from, "to": to }),
         None => Value::Null,
@@ -2105,7 +2216,8 @@ async fn app_rewind(
     Json(body): Json<RewindTo>,
 ) -> Result<StatusCode> {
     let job = state.apps.begin(&name, "restore")?;
-    let work = async move { state.apps.rewind(job, &name, body.at).await };
+    let remote = crate::offsite::remote(&state).await.ok().flatten();
+    let work = async move { state.apps.rewind(job, &name, body.at, remote).await };
     respond(&headers, StatusCode::NO_CONTENT, work).await
 }
 

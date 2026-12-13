@@ -25,7 +25,7 @@ use crate::{
     color::Color,
     data, dialog,
     errors::error_text,
-    format::{bytes, when},
+    format::{bytes, local_moment as local, parse_moment as parse_local, when},
     parts::{problem, tabular},
     session::Session,
     theme::Theme,
@@ -173,27 +173,6 @@ impl Busy for DatabasePage {
 
 fn now() -> f64 {
     jiff::Timestamp::now().as_millisecond() as f64 / 1000.
-}
-
-fn local(seconds: i64) -> String {
-    jiff::Timestamp::from_second(seconds)
-        .map(|t| {
-            t.to_zoned(jiff::tz::TimeZone::system())
-                .strftime("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_local(text: &str) -> Option<i64> {
-    let civil: jiff::civil::DateTime = text.trim().replace(' ', "T").parse().ok()?;
-    Some(
-        civil
-            .to_zoned(jiff::tz::TimeZone::system())
-            .ok()?
-            .timestamp()
-            .as_second(),
-    )
 }
 
 impl DatabasePage {
@@ -1829,7 +1808,7 @@ impl DatabasePage {
                     .join(", ");
                 let kind = match backup.kind.as_str() {
                     "manual" => "Backed up by hand",
-                    "daily" => "Nightly",
+                    "daily" => "Scheduled",
                     "before_update" => "Before an update",
                     "before_restore" => "Before a restore",
                     other => other,

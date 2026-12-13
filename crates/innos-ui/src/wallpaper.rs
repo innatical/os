@@ -10,6 +10,7 @@ use api::{FilesAt, WallpaperImage};
 use crate::{
     color::Color,
     errors::error_text,
+    palette,
     picker::{self, Pick, PickFilter},
     prefs::{self, Prefs},
     session::Session,
@@ -335,7 +336,8 @@ pub fn custom_image(cx: &mut App) -> Option<Arc<Image>> {
                 cx.update(|cx| {
                     let custom = cx.default_global::<Custom>();
                     if custom.source.as_ref() == Some(&source) {
-                        custom.image = Some(Arc::new(Image::from_bytes(format, bytes)));
+                        custom.image = Some(Arc::new(Image::from_bytes(format, bytes.clone())));
+                        palette::learn(source, bytes, cx);
                         cx.refresh_windows();
                     }
                 });
@@ -397,7 +399,8 @@ fn choose_local_image(cx: &mut App) {
             }
             let custom = cx.default_global::<Custom>();
             custom.source = Some(source.clone());
-            custom.image = Some(Arc::new(Image::from_bytes(format, bytes)));
+            custom.image = Some(Arc::new(Image::from_bytes(format, bytes.clone())));
+            palette::learn(source.clone(), bytes, cx);
             prefs::set_look(
                 |look| {
                     look.wallpaper = "custom".into();

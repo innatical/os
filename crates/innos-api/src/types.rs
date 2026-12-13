@@ -156,6 +156,8 @@ pub struct Processes {
 pub struct LookPrefs {
     #[serde(default)]
     pub accent: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub match_wallpaper: bool,
     #[serde(default)]
     pub wallpaper: String,
     #[serde(default)]

@@ -553,6 +553,7 @@ impl Dock {
             .overflow_hidden()
             .rounded(px(28.))
             .text_color(theme.foreground)
+            .occlude()
             .child(div().absolute().inset_0().child(crate::widgets::backdrop_blur(40., 0., gpui::Corners::all(px(28.)))))
             .child(div().absolute().inset_0().rounded(px(28.)).bg(theme.frost))
             .child(content)
@@ -833,7 +834,7 @@ impl Render for Dock {
             .size_full()
             .relative()
             .font_family(crate::FONT)
-            .track_focus(&focus)
+            .when(searching || clipboard, |el| el.track_focus(&focus))
             .on_key_down(move |event, window, cx| {
                 if let Some(Some(event)) = this.update(cx, |dock, cx| dock.key(event, cx)).ok() {
                     on(event, window, cx);

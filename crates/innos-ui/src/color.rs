@@ -18,6 +18,37 @@ impl Color {
         }
     }
 
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.trim().strip_prefix('#').filter(|d| d.len() == 6)?;
+        u32::from_str_radix(digits, 16).ok().map(Self::hex)
+    }
+
+    pub fn rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self::hex(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+    }
+
+    pub fn from_oklch(l: f32, c: f32, h: f32) -> Self {
+        let h = h.to_radians();
+        let fits = |c: f32| {
+            let (r, g, b) = linear_from_oklab(l, c * h.cos(), c * h.sin());
+            [r, g, b].iter().all(|v| (-1e-4..=1.0001).contains(v))
+        };
+        let mut c = c.max(0.0);
+        if !fits(c) {
+            let (mut low, mut high) = (0.0, c);
+            for _ in 0..16 {
+                let mid = (low + high) / 2.0;
+                if fits(mid) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            c = low;
+        }
+        Self::from_oklab(l, c * h.cos(), c * h.sin(), 1.0)
+    }
+
     pub const WHITE: Self = Self::hex(0xffffff);
     pub const BLACK: Self = Self::hex(0x000000);
 
@@ -83,7 +114,7 @@ impl Color {
         )
     }
 
-    fn oklch(self) -> (f32, f32, f32) {
+    pub fn oklch(self) -> (f32, f32, f32) {
         let (l, a, b) = self.oklab();
         (
             l,
@@ -92,7 +123,7 @@ impl Color {
         )
     }
 
-    fn oklab(self) -> (f32, f32, f32) {
+    pub fn oklab(self) -> (f32, f32, f32) {
         let lin = |c: f32| {
             if c <= 0.04045 {
                 c / 12.92
@@ -111,10 +142,8 @@ impl Color {
         )
     }
 
-    fn from_oklab(l: f32, a: f32, b: f32, alpha: f32) -> Self {
-        let l_ = (l + 0.3963377774 * a + 0.2158037573 * b).powi(3);
-        let m_ = (l - 0.1055613458 * a - 0.0638541728 * b).powi(3);
-        let s_ = (l - 0.0894841775 * a - 1.2914855480 * b).powi(3);
+    pub fn from_oklab(l: f32, a: f32, b: f32, alpha: f32) -> Self {
+        let (r, g, b) = linear_from_oklab(l, a, b);
         let gamma = |c: f32| {
             let c = if c <= 0.0031308 {
                 12.92 * c
@@ -124,12 +153,23 @@ impl Color {
             c.clamp(0.0, 1.0)
         };
         Self {
-            r: gamma(4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_),
-            g: gamma(-1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_),
-            b: gamma(-0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_),
+            r: gamma(r),
+            g: gamma(g),
+            b: gamma(b),
             a: alpha,
         }
     }
+}
+
+fn linear_from_oklab(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = (l + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let m_ = (l - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let s_ = (l - 0.0894841775 * a - 1.2914855480 * b).powi(3);
+    (
+        4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_,
+        -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_,
+        -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_,
+    )
 }
 
 impl From<Color> for Hsla {

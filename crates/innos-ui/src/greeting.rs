@@ -58,7 +58,7 @@ fn words(prefs: &GreetingPrefs, name: Option<&str>) -> Option<String> {
     let now = jiff::Zoned::now();
     let hello = greeting(now.hour());
     Some(match chosen(&prefs.text, &TEXTS) {
-        "name" => match name.filter(|n| !n.is_empty()) {
+        "name" => match name.map(first_name).filter(|n| !n.is_empty()) {
             Some(name) => {
                 let mut chars = name.chars();
                 let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
@@ -67,7 +67,7 @@ fn words(prefs: &GreetingPrefs, name: Option<&str>) -> Option<String> {
             None => hello.to_owned(),
         },
         "time" => now.strftime(crate::format::time()).to_string(),
-        "date" => now.strftime("%A, %B %-d").to_string(),
+        "date" => now.strftime("%a, %b %-d").to_string(),
         "custom" => match prefs.custom.trim() {
             "" => hello.to_owned(),
             text => text.to_owned(),
@@ -75,6 +75,11 @@ fn words(prefs: &GreetingPrefs, name: Option<&str>) -> Option<String> {
         "none" => return None,
         _ => hello.to_owned(),
     })
+}
+
+fn first_name(name: &str) -> &str {
+    let local = name.split('@').next().unwrap_or(name);
+    local.split(['.', '_', '+']).next().unwrap_or(local)
 }
 
 pub fn view(prefs: &GreetingPrefs, name: Option<&str>, theme: &Theme, scale: f32) -> Option<Div> {
@@ -140,5 +145,17 @@ impl Render for Greeting {
         let prefs = cx.global::<Prefs>().look.greeting.clone();
         let name = username(cx);
         view(&prefs, name.as_deref(), &theme, 1.).unwrap_or_else(div)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_name;
+
+    #[test]
+    fn emails_greet_by_first_name() {
+        assert_eq!(first_name("adam@innatical.com"), "adam");
+        assert_eq!(first_name("adam.smith@example.com"), "adam");
+        assert_eq!(first_name("ada"), "ada");
     }
 }

@@ -10,7 +10,9 @@ use gpui::{
 use crate::{
     greeting::{self, ALIGNS, COLORS, CUSTOM_LIMIT, FONTS, SIZES, TEXTS},
     icon::{Builtin, Icons},
+    color::Color,
     input::TextInput,
+    palette,
     prefs::{self, Mode, Prefs},
     session::Session,
     theme::{Accent, IconPack, Theme, Wallpaper},
@@ -129,6 +131,181 @@ fn custom_words(saved: &str, cx: &mut App) -> Entity<TextInput> {
     input
 }
 
+struct ColorsOpen(bool);
+
+impl gpui::Global for ColorsOpen {}
+
+struct HexField(Entity<TextInput>);
+
+impl gpui::Global for HexField {}
+
+fn hex_field(accent: &str, cx: &mut App) -> Entity<TextInput> {
+    if let Some(field) = cx.try_global::<HexField>() {
+        return field.0.clone();
+    }
+    let shown = Color::parse(accent).map(|c| c.css()).unwrap_or_default();
+    let input = cx.new(|cx| {
+        let mut input = TextInput::new(cx).placeholder("#1e6feb").mono().height(36.);
+        input.set_value(shown, cx);
+        input
+    });
+    let typed = input.downgrade();
+    input.update(cx, |input, _| {
+        input.on_change(move |_, cx| {
+            let Some(text) = typed.upgrade().map(|t| t.read(cx).value().to_owned()) else { return };
+            let text = if text.starts_with('#') { text } else { format!("#{text}") };
+            if let Some(color) = Color::parse(&text) {
+                prefs::set_look(
+                    |look| {
+                        look.accent = color.css();
+                        look.match_wallpaper = false;
+                    },
+                    cx,
+                );
+            }
+        });
+    });
+    cx.set_global(HexField(input.clone()));
+    input
+}
+
+fn pick_accent(accent: String, matching: bool, cx: &mut App) {
+    if let Some(field) = cx.try_global::<HexField>().map(|f| f.0.clone()) {
+        let shown = Color::parse(&accent).unwrap_or(Accent::named(&accent).color).css();
+        field.update(cx, |field, cx| field.set_value(shown, cx));
+    }
+    prefs::set_look(
+        |look| {
+            look.accent = accent;
+            look.match_wallpaper = matching;
+        },
+        cx,
+    );
+}
+
+fn swatch(id: impl Into<ElementId>, color: Color, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.foreground.alpha(0.3);
+    div()
+        .id(id)
+        .size(px(34.))
+        .p(px(3.))
+        .rounded_full()
+        .border_2()
+        .cursor_pointer()
+        .when(on, |el| el.border_color(theme.foreground))
+        .when(!on, |el| el.border_color(theme.foreground.alpha(0.)).hover(move |s| s.border_color(hover)))
+        .child(div().size_full().rounded_full().bg(color))
+}
+
+fn swatches(
+    group: &'static str,
+    colors: impl IntoIterator<Item = Color>,
+    current: Option<Color>,
+    theme: &Theme,
+) -> gpui::Div {
+    let mut row = div().flex().flex_wrap().gap_1();
+    for (i, color) in colors.into_iter().enumerate() {
+        let hex = color.css();
+        row = row.child(
+            swatch(ElementId::Name(format!("{group}-{i}").into()), color, current == Some(color), theme)
+                .on_click(move |_, _, cx| pick_accent(hex.clone(), false, cx)),
+        );
+    }
+    row
+}
+
+fn color_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Div {
+    let preset = ACCENTS
+        .iter()
+        .find(|(id, ..)| look.accent == *id || (look.accent.is_empty() && *id == "inndigo"))
+        .map(|(id, ..)| *id);
+    let custom = Color::parse(&look.accent).filter(|_| preset.is_none());
+    let walled = Wallpaper::named(&look.wallpaper) == Wallpaper::Custom && look.image.is_some();
+    let found: Vec<Color> = if walled { palette::wallpaper_colors(cx).to_vec() } else { Vec::new() };
+    let matching = look.match_wallpaper && walled;
+    let open = cx.try_global::<ColorsOpen>().is_some_and(|o| o.0);
+
+    let mut chips = div().flex().flex_wrap().gap_2();
+    for (id, name, accent) in ACCENTS {
+        chips = chips.child(
+            chip(id, preset == Some(id), theme)
+                .pl_2()
+                .pr_4()
+                .on_click(move |_, _, cx| pick_accent(id.into(), false, cx))
+                .child(div().size_5().rounded_full().bg(accent.color))
+                .child(name),
+        );
+    }
+    if let Some(first) = found.first().copied() {
+        let shown = if matching { custom.unwrap_or(first) } else { first };
+        chips = chips.child(
+            chip("accent-wallpaper", matching, theme)
+                .pl_2()
+                .pr_4()
+                .on_click(move |_, _, cx| pick_accent(first.css(), true, cx))
+                .child(div().size_5().rounded_full().bg(shown))
+                .child("Wallpaper"),
+        );
+    }
+    let picked = custom.filter(|_| !matching);
+    chips = chips.child(
+        chip("accent-more", picked.is_some(), theme)
+            .pl_2()
+            .pr_4()
+            .on_click(move |_, _, cx| {
+                let open = cx.try_global::<ColorsOpen>().is_some_and(|o| o.0);
+                cx.set_global(ColorsOpen(!open));
+                cx.refresh_windows();
+            })
+            .child(match picked {
+                Some(color) => div().size_5().rounded_full().bg(color).into_any_element(),
+                None => icon("palette").size_5().text_color(theme.mist).into_any_element(),
+            })
+            .child(if picked.is_some() { "Custom" } else { "More" }),
+    );
+
+    let label = |text: &'static str| div().text_size(px(13.)).text_color(theme.mist).child(text);
+    let more = open.then(|| {
+        let current = if matching { None } else { custom };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .rounded_2xl()
+            .bg(theme.foreground.alpha(0.035))
+            .when(!found.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(label("From your wallpaper"))
+                        .child(swatches("accent-found", found.iter().copied(), current, theme)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("More colors"))
+                    .child(swatches("accent-vivid", palette::vivid(), current, theme))
+                    .child(swatches("accent-muted", palette::muted(), current, theme)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Hex"))
+                    .child(div().w(px(160.)).child(hex_field(&look.accent, cx))),
+            )
+    });
+
+    div().flex().flex_col().gap_4().child(chips).children(more)
+}
+
 fn option_row(
     label: &'static str,
     options: &'static [(&'static str, &'static str)],
@@ -243,18 +420,7 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
         );
     }
 
-    let mut colors = div().flex().flex_wrap().gap_2();
-    for (id, name, accent) in ACCENTS {
-        let current = look.accent == id || (look.accent.is_empty() && id == "inndigo");
-        colors = colors.child(
-            chip(id, current, theme)
-                .pl_2()
-                .pr_4()
-                .on_click(move |_, _, cx| prefs::set_look(|look| look.accent = id.into(), cx))
-                .child(div().size_5().rounded_full().bg(accent.color))
-                .child(name),
-        );
-    }
+    let colors = color_section(&look, theme, cx);
 
     let columns = if panel >= 576.0 { 3 } else { 2 };
     let mut walls = div().grid().grid_cols(columns).gap_x_4().gap_y_5();
@@ -271,7 +437,15 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                 .text_size(px(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .on_click(move |_, _, cx| prefs::set_look(|look| look.wallpaper = id.into(), cx))
+                .on_click(move |_, _, cx| {
+                    prefs::set_look(
+                        |look| {
+                            look.wallpaper = id.into();
+                            look.match_wallpaper = false;
+                        },
+                        cx,
+                    )
+                })
                 .child(
                     div()
                         .w_full()

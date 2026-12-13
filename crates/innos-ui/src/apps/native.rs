@@ -90,11 +90,6 @@ fn gap(size: &str) -> Pixels {
     }
 }
 
-fn hex(text: &str) -> Option<Color> {
-    let digits = text.strip_prefix('#').filter(|d| d.len() == 6)?;
-    u32::from_str_radix(digits, 16).ok().map(Color::hex)
-}
-
 fn locale() -> serde_json::Value {
     let offset = jiff::Zoned::now().offset().seconds() / 60;
     json!({ "offset": offset, "hour12": false })
@@ -1337,7 +1332,7 @@ impl Render for NativeWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(cx);
         let base = *cx.global::<Theme>();
-        let theme = match self.chrome.accent.as_deref().and_then(hex) {
+        let theme = match self.chrome.accent.as_deref().and_then(Color::parse) {
             Some(accent) => Theme {
                 primary: accent,
                 ..base

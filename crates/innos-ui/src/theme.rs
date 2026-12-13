@@ -15,6 +15,17 @@ impl Accent {
     pub const PLUM: Self = Self::of(0x8b4ef0, 0xd0a6ff, 0x0f0619, 0xfaf5ff);
     pub const GRAPHITE: Self = Self::of(0x6b7486, 0xd6dbe3, 0x0b0c0f, 0xf6f7f9);
 
+    pub fn from_color(color: Color) -> Self {
+        let (l, c, h) = color.oklch();
+        let c = c.min(0.24);
+        Self {
+            color: Color::from_oklch(l.clamp(0.5, 0.68), c, h),
+            soft: Color::from_oklch((l + 0.17).clamp(0.74, 0.88), c * 0.62, h),
+            dark: Color::from_oklch(0.15, (c * 0.2).min(0.042), h),
+            light: Color::from_oklch(0.978, (c * 0.06).min(0.014), h),
+        }
+    }
+
     const fn of(color: u32, soft: u32, dark: u32, light: u32) -> Self {
         Self {
             color: Color::hex(color),
@@ -198,7 +209,7 @@ impl Accent {
             "moss" => Self::MOSS,
             "plum" => Self::PLUM,
             "graphite" => Self::GRAPHITE,
-            _ => Self::INNDIGO,
+            _ => Color::parse(name).map_or(Self::INNDIGO, Self::from_color),
         }
     }
 }

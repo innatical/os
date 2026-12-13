@@ -46,7 +46,7 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .traffic
         .domains
         .iter()
-        .filter(|d| d.app == item.name)
+        .filter(|d| d.service == item.name)
         .map(|d| d.domain.clone())
         .collect();
     let copies = match item.scale {
@@ -164,7 +164,7 @@ impl Logs {
                 if !paused {
                     let up: Vec<_> = item.servers.iter().filter(|s| s.up).cloned().collect();
                     let results = futures::future::join_all(
-                        up.iter().map(|s| api.app_logs(&item.name, &s.id, 200)),
+                        up.iter().map(|s| api.service_logs(&item.name, &s.id, 200)),
                     )
                     .await;
                     let found: HashMap<String, _> =
@@ -748,14 +748,14 @@ impl Render for ItemPage {
                 .plan
                 .steps
                 .iter()
-                .filter(|s| s.app == item.name)
+                .filter(|s| s.service == item.name)
                 .cloned()
                 .collect(),
             notes: view
                 .plan
                 .notes
                 .iter()
-                .filter(|n| n.app == item.name)
+                .filter(|n| n.service == item.name)
                 .cloned()
                 .collect(),
         };

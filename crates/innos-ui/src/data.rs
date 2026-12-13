@@ -164,8 +164,8 @@ macro_rules! key {
 
 key!(
     Apps,
-    Vec<api::App>,
-    |api| api.apps(),
+    Vec<api::Service>,
+    |api| api.services(),
     every = |_d| Some(Duration::from_secs(15))
 );
 key!(

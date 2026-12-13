@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use innos_shell_protocol::{PICKER_SOCKET, Pick, PickFilter, PickMode, Picked};
+use innos_desktop_protocol::{PICKER_SOCKET, Pick, PickFilter, PickMode, Picked};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{

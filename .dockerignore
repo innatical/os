@@ -8,7 +8,6 @@
 !docker/start.sh
 !web
 web/node_modules
-web/dist
 apps/*/target
 crates/*/target
-crates/innos-web/dist
+crates/innos-server-ui/dist

@@ -281,7 +281,7 @@ impl Servers {
                     format!("unset-{id}"),
                     "Unset primary",
                     format!("Stop preferring {}?", server.name),
-                    "Every server becomes equal. Leadership and the Cloud address stay where they are until the leader goes offline, new apps install on the server you pick, and this server can be removed.",
+                    "Every server becomes equal. Leadership and the Cloud address stay where they are until the leader goes offline, new services install on the server you pick, and this server can be removed.",
                     busy,
                     theme,
                     move |cx| {
@@ -305,9 +305,9 @@ impl Servers {
         if !guarded {
             row = row.child(if server.me {
                 let description = if alone {
-                    "This is the only server, so the cluster ends. This server keeps its apps, files, people and Cloud address."
+                    "This is the only server, so the cluster ends. This server keeps its services, files, people and Cloud address."
                 } else {
-                    "This server runs on its own again. It keeps its apps and files, but stops sharing settings and no longer answers the cluster's Cloud address."
+                    "This server runs on its own again. It keeps its services and files, but stops sharing settings and no longer answers the cluster's Cloud address."
                 };
                 dialog::confirm_button("leave", "Leave", "Leave the cluster?", description, busy, theme, move |cx| {
                     let _ = this.update(cx, |this, cx| {
@@ -320,7 +320,7 @@ impl Servers {
                 let description = if server.primary {
                     "This is your primary, and it's offline. The cluster picks a new leader and stops preferring one. It runs on its own if it comes back. To add it back, run the join command on it."
                 } else {
-                    "It stops sharing the cluster's settings and Cloud address, and runs on its own with its apps and files. To add it back, run the join command on it."
+                    "It stops sharing the cluster's settings and Cloud address, and runs on its own with its services and files. To add it back, run the join command on it."
                 };
                 dialog::confirm_button(format!("remove-{id}"), "Remove", format!("Remove {}?", server.name), description, busy, theme, move |cx| {
                     let id = id.clone();
@@ -430,7 +430,7 @@ impl Servers {
                         div()
                             .font_family(MONO)
                             .text_color(theme.foreground)
-                            .child("sudo innos setup-code"),
+                            .child("sudo inn os setup-code"),
                     )
                     .child(". The cluster sets it up from here."),
             ))
@@ -563,7 +563,7 @@ impl Servers {
                         "recover",
                         "Recover with only this server",
                         "Recover with only this server?",
-                        "Only do this if the offline servers are gone for good. If one comes back, it sees the cluster carried on without it and runs on its own, keeping its apps and files. You can add it again with the join command.",
+                        "Only do this if the offline servers are gone for good. If one comes back, it sees the cluster carried on without it and runs on its own, keeping its services and files. You can add it again with the join command.",
                         self.pending,
                         theme,
                         move |cx| {

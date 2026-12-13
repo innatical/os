@@ -69,7 +69,7 @@ fn server_status(server: &SystemServer, data: &SystemUpdates) -> (String, bool) 
         .filter(|r| server.id.as_deref() == Some(r.server.as_str()))
     {
         let text = match rollout.stage.as_str() {
-            "draining" => "Moving its apps to other servers",
+            "draining" => "Moving its services to other servers",
             "updating" => "Updating",
             _ => "Restarting",
         };
@@ -636,7 +636,7 @@ impl Render for SystemPackages {
                 .is_some_and(|p| p.rolling)
         });
         let restart_about = if data.cluster {
-            "Each server's apps move to the others first, one server at a time, so they keep running."
+            "Each server's services move to the others first, one server at a time, so they keep running."
         } else {
             "This server is away for a few minutes while it restarts."
         };

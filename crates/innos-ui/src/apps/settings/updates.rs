@@ -44,9 +44,9 @@ const EDITIONS: [(&str, &str, &str, &str, [&str; 3]); 3] = [
         "home",
         "Home",
         "Free",
-        "One server for your apps, files and desktop.",
+        "One server for your services, files and desktop.",
         [
-            "Installable apps",
+            "Installable services",
             "Files and backups",
             "innatical Cloud access",
         ],

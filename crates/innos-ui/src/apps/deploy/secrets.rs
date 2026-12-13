@@ -280,7 +280,7 @@ impl Render for ServiceSecrets {
             .vaults
             .services
             .iter()
-            .find(|v| v.app == self.app)
+            .find(|v| v.service == self.app)
             .cloned();
         let needs = vault.as_ref().map(|v| v.needs.clone()).unwrap_or_default();
         let own = vault.as_ref().map(|v| v.own.clone()).unwrap_or_default();
@@ -517,7 +517,7 @@ impl SecretsPage {
         let mut rows = list(theme);
         for (i, vault) in services.into_iter().enumerate() {
             let (text, tone) = summary(vault, theme);
-            let app = vault.app.clone();
+            let app = vault.service.clone();
             let action = if vault.removed {
                 let this = cx.entity().downgrade();
                 let count = vault.own.len();
@@ -528,7 +528,7 @@ impl SecretsPage {
                     } else {
                         format!("{count} secrets are")
                     },
-                    vault.app
+                    vault.service
                 );
                 dialog::confirm_button(
                     format!("forget-{app}"),
@@ -570,7 +570,7 @@ impl SecretsPage {
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(vault.app.clone()),
+                                    .child(vault.service.clone()),
                             )
                             .child(div().text_size(px(14.)).text_color(tone).child(text)),
                     )
@@ -620,7 +620,7 @@ impl Render for SecretsPage {
                             .iter()
                             .any(|n| n.name == secret.name && n.from.as_deref() == Some("server"))
                     })
-                    .map(|v| v.app.clone())
+                    .map(|v| v.service.clone())
                     .collect();
                 rows = rows.child(
                     row(i == 0, &theme)

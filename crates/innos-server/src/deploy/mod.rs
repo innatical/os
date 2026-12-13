@@ -1,0 +1,1241 @@
+pub mod container;
+pub mod git;
+pub mod plan;
+pub mod run;
+pub mod scale;
+
+use std::{collections::BTreeMap, time::Duration};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    databases::{Database, Engine},
+    template,
+};
+
+pub use crate::databases::accounts::Access;
+pub use container::Container;
+
+pub const MAX_COPIES: u8 = 5;
+pub const MAX_SCALE: u8 = 20;
+const DEFAULT_TARGET: u8 = 70;
+const DEFAULT_HEAL: Duration = Duration::from_secs(10 * 60);
+const DATABASE_TAKEOVER: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Spec {
+    pub services: BTreeMap<String, ServiceSpec>,
+    pub servers: Option<crate::autoscale::Servers>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServiceSpec {
+    pub kind: Kind,
+    pub source: Source,
+    pub version: Option<String>,
+    pub on: Placement,
+    pub copies: u8,
+    pub scale: Option<Scale>,
+    pub local: bool,
+    pub embed: bool,
+    pub settings: BTreeMap<String, String>,
+    pub heal_after: Option<Duration>,
+    pub group: Option<String>,
+    pub secrets: Vec<String>,
+    pub domains: Vec<String>,
+    pub database: Option<Database>,
+    pub databases: BTreeMap<String, Grant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scale {
+    pub min: u8,
+    pub max: u8,
+    pub cpu: Option<u8>,
+    pub memory: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub database: String,
+    pub access: Access,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Shown,
+    Background,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Source {
+    Store(String),
+    Container(Box<Container>),
+    Database,
+}
+
+impl ServiceSpec {
+    pub fn running(&self) -> usize {
+        usize::from(self.copies)
+    }
+
+    pub fn container(&self) -> Option<&Container> {
+        match &self.source {
+            Source::Container(container) => Some(container),
+            _ => None,
+        }
+    }
+
+    pub fn from_repo(&self) -> bool {
+        self.container().is_some_and(Container::from_repo)
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.container().and_then(|c| c.port)
+    }
+}
+
+impl Spec {
+    pub fn scaled(mut self, counts: &BTreeMap<String, u8>) -> Self {
+        for (name, service) in &mut self.services {
+            if let Some(scale) = service.scale {
+                let count = counts.get(name).copied().unwrap_or(scale.min);
+                service.copies = count.clamp(scale.min, scale.max);
+            }
+        }
+        self
+    }
+
+    pub fn group(&self, name: &str) -> Option<String> {
+        self.services.get(name)?.group.clone()
+    }
+
+    pub fn logins(&self, server: &str) -> BTreeMap<String, Grant> {
+        let sql = self
+            .services
+            .get(server)
+            .and_then(|db| db.database.as_ref())
+            .is_some_and(|db| db.engine != Engine::Redis);
+        self.services
+            .iter()
+            .filter(|_| sql)
+            .filter_map(|(name, service)| Some((name.clone(), service.databases.get(server)?.clone())))
+            .collect()
+    }
+
+    pub fn routes(&self) -> BTreeMap<String, String> {
+        self.services
+            .iter()
+            .flat_map(|(name, service)| service.domains.iter().map(|d| (d.clone(), name.clone())))
+            .collect()
+    }
+
+    pub fn from_repo(&self) -> Vec<&str> {
+        self.services
+            .iter()
+            .filter(|(_, service)| service.from_repo())
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Placement {
+    Any,
+    Primary,
+    Servers(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Problem {
+    pub service: Option<String>,
+    pub message: String,
+}
+
+impl Problem {
+    fn file(message: impl Into<String>) -> Self {
+        Self {
+            service: None,
+            message: message.into(),
+        }
+    }
+
+    fn service(service: &str, message: impl Into<String>) -> Self {
+        Self {
+            service: Some(service.to_owned()),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default)]
+    services: BTreeMap<String, RawService>,
+    #[serde(default)]
+    databases: BTreeMap<String, RawDatabase>,
+    servers: Option<crate::autoscale::RawServers>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDatabase {
+    engine: String,
+    version: Option<toml::Value>,
+    on: Option<RawPlacement>,
+    copies: Option<u8>,
+    heal_after: Option<String>,
+    group: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawService {
+    from: Option<String>,
+    #[serde(default)]
+    background: bool,
+    version: Option<String>,
+    on: Option<RawPlacement>,
+    copies: Option<RawCopies>,
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    embed: bool,
+    #[serde(default)]
+    settings: BTreeMap<String, toml::Value>,
+    heal_after: Option<String>,
+    group: Option<String>,
+    #[serde(default)]
+    secrets: Vec<String>,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    databases: RawUses,
+    image: Option<String>,
+    build: Option<container::RawBuild>,
+    command: Option<container::Command>,
+    entrypoint: Option<container::Command>,
+    workdir: Option<String>,
+    user: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, toml::Value>,
+    port: Option<u16>,
+    #[serde(default)]
+    ports: Vec<u16>,
+    #[serde(default)]
+    volumes: BTreeMap<String, String>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    tmpfs: Vec<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    init: bool,
+    health: Option<container::RawHealth>,
+    stop_signal: Option<String>,
+    stop_timeout: Option<String>,
+    memory: Option<toml::Value>,
+    cpus: Option<toml::Value>,
+    shm: Option<toml::Value>,
+}
+
+impl RawService {
+    fn split(self) -> (Self, container::Raw) {
+        let container = container::Raw {
+            image: self.image,
+            build: self.build,
+            command: self.command,
+            entrypoint: self.entrypoint,
+            workdir: self.workdir,
+            user: self.user,
+            env: self.env,
+            port: self.port,
+            ports: self.ports,
+            volumes: self.volumes,
+            files: self.files,
+            tmpfs: self.tmpfs,
+            read_only: self.read_only,
+            init: self.init,
+            health: self.health,
+            stop_signal: self.stop_signal,
+            stop_timeout: self.stop_timeout,
+            memory: self.memory,
+            cpus: self.cpus,
+            shm: self.shm,
+        };
+        let rest = Self {
+            from: self.from,
+            background: self.background,
+            version: self.version,
+            on: self.on,
+            copies: self.copies,
+            local: self.local,
+            embed: self.embed,
+            settings: self.settings,
+            heal_after: self.heal_after,
+            group: self.group,
+            secrets: self.secrets,
+            domains: self.domains,
+            databases: self.databases,
+            ..Self::default()
+        };
+        (rest, container)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawUses {
+    List(Vec<String>),
+    Named(BTreeMap<String, RawGrant>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawGrant {
+    Name(String),
+    Full(RawGrantFull),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGrantFull {
+    name: Option<String>,
+    access: Option<String>,
+}
+
+impl Default for RawUses {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCopies {
+    Fixed(u8),
+    Range(RawScale),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScale {
+    min: Option<u8>,
+    max: u8,
+    cpu: Option<toml::Value>,
+    memory: Option<toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPlacement {
+    One(String),
+    Many(Vec<String>),
+}
+
+pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
+    let file: File = toml::from_str(text).map_err(|error| vec![Problem::file(error.message())])?;
+    let mut problems = Vec::new();
+    let mut services = BTreeMap::new();
+    for (name, raw) in file.services {
+        match check(&name, raw) {
+            Ok(service) => {
+                services.insert(name, service);
+            }
+            Err(mut found) => problems.append(&mut found),
+        }
+    }
+    for (name, raw) in file.databases {
+        if services.contains_key(&name) {
+            problems.push(Problem::service(
+                &name,
+                "A database can't share a name with a service.",
+            ));
+            continue;
+        }
+        match check_database(&name, raw) {
+            Ok(service) => {
+                services.insert(name, service);
+            }
+            Err(mut found) => problems.append(&mut found),
+        }
+    }
+    for (name, service) in &services {
+        for (used, grant) in &service.databases {
+            match services.get(used) {
+                Some(other)
+                    if service.database.is_none()
+                        && let Some(db) = &other.database =>
+                {
+                    if let Some(message) = grant_problem(db.engine, name, grant) {
+                        problems.push(Problem::service(name, message));
+                    }
+                    let owner = services
+                        .get(&grant.database)
+                        .and_then(|o| o.databases.get(used))
+                        .filter(|_| grant.database != *name);
+                    if db.engine != Engine::Redis
+                        && let Some(theirs) = owner
+                        && (theirs.database != grant.database || theirs.access != Access::Full)
+                    {
+                        problems.push(Problem::service(
+                            &grant.database,
+                            format!(
+                                "{name} uses a database called {db} in {used}, which shares this service's name. Use it with full access, or give the database another name.",
+                                db = grant.database
+                            ),
+                        ));
+                    }
+                }
+                Some(_) if service.database.is_some() => {
+                    problems.push(Problem::service(name, "A database can't use other databases."))
+                }
+                Some(_) => problems.push(Problem::service(
+                    name,
+                    format!("{used} isn't a database. List databases from [databases]."),
+                )),
+                None => problems.push(Problem::service(
+                    name,
+                    format!("There's no database called {used} in the deploy file."),
+                )),
+            }
+        }
+    }
+    let mut claimed: BTreeMap<&String, &String> = BTreeMap::new();
+    for (name, service) in &services {
+        for domain in &service.domains {
+            if let Some(other) = claimed.insert(domain, name) {
+                problems.push(Problem::service(
+                    name,
+                    format!("{domain} is already used by {other}."),
+                ));
+            }
+        }
+    }
+    let servers = file
+        .servers
+        .and_then(|raw| match crate::autoscale::check(raw) {
+            Ok(servers) => Some(servers),
+            Err(found) => {
+                problems.extend(found.into_iter().map(Problem::file));
+                None
+            }
+        });
+    if problems.is_empty() {
+        Ok(Spec { services, servers })
+    } else {
+        Err(problems)
+    }
+}
+
+fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
+    let kind = if raw.background {
+        Kind::Background
+    } else {
+        Kind::Shown
+    };
+    let mut problems = Vec::new();
+    let mut problem = |message: &str| problems.push(Problem::service(name, message));
+    if !crate::services::valid_name(name) {
+        problem("Use lowercase letters, numbers and hyphens for the service's name.");
+    }
+    let (raw, container) = raw.split();
+    let mut secrets = raw.secrets.clone();
+    secrets.sort();
+    secrets.dedup();
+    let source = match raw.from {
+        Some(_) if !container.is_empty() => {
+            problem(
+                "Store services are set up by the store. Use settings to change them, or drop from to run your own image.",
+            );
+            None
+        }
+        Some(from) => match from.strip_prefix("store:") {
+            Some(id) if crate::services::valid_name(id) => Some(Source::Store(id.to_owned())),
+            _ => {
+                problem("Set from to a store service, like \"store:immich\".");
+                None
+            }
+        },
+        None => container
+            .check(&secrets, &mut problem)
+            .map(|c| Source::Container(Box::new(c))),
+    };
+    if let Some(version) = &raw.version
+        && !template::valid_version(version)
+    {
+        problem("That version isn't valid.");
+    }
+    if raw.version.is_some() && !matches!(source, Some(Source::Store(_))) {
+        problem("Versions only apply to store services. Put the tag in image, like \"nginx:1.27\".");
+    }
+    if !raw.settings.is_empty() && !matches!(source, Some(Source::Store(_))) {
+        problem("Settings only apply to store services. Use env for your own services.");
+    }
+    let on = match raw.on {
+        None => Placement::Any,
+        Some(RawPlacement::One(one)) if one == "any" => Placement::Any,
+        Some(RawPlacement::One(one)) if one == "primary" => Placement::Primary,
+        Some(RawPlacement::One(one)) => Placement::Servers(vec![one]),
+        Some(RawPlacement::Many(many)) if many.is_empty() => {
+            problem("List at least one server in on.");
+            Placement::Any
+        }
+        Some(RawPlacement::Many(many)) => Placement::Servers(many),
+    };
+    let (copies, scale) = match raw.copies {
+        None => (1, None),
+        Some(RawCopies::Fixed(copies)) => {
+            if !(1..=MAX_COPIES).contains(&copies) {
+                problem("Run between 1 and 5 copies.");
+            }
+            (copies, None)
+        }
+        Some(RawCopies::Range(range)) => {
+            let scale = scale(range, &mut problem);
+            if !matches!(source, Some(Source::Container(_))) {
+                problem("Only your own services can change their copies on their own.");
+            }
+            (scale.min, Some(scale))
+        }
+    };
+    if let Placement::Servers(servers) = &on
+        && servers.len() < usize::from(copies)
+    {
+        problem("List at least as many servers in on as copies.");
+    }
+    let mut settings = BTreeMap::new();
+    for (key, value) in raw.settings {
+        let value = match value {
+            toml::Value::String(text) => text,
+            toml::Value::Integer(n) => n.to_string(),
+            toml::Value::Float(n) => n.to_string(),
+            toml::Value::Boolean(b) => b.to_string(),
+            _ => {
+                problem("Settings are plain values, like text, numbers or true and false.");
+                continue;
+            }
+        };
+        if !template::valid_setting(&key, &value) {
+            problem(&format!("The setting {key} isn't valid."));
+        }
+        settings.insert(key, value);
+    }
+    let heal_after = match raw.heal_after.as_deref() {
+        None => Some(DEFAULT_HEAL),
+        Some("never") => None,
+        Some(text) => match duration(text) {
+            Some(after) if after >= Duration::from_secs(60) => Some(after),
+            _ => {
+                problem(
+                    "Set heal_after to a time like \"10m\" or \"1h\" (at least a minute), or \"never\".",
+                );
+                None
+            }
+        },
+    };
+    if let Some(group) = &raw.group
+        && !crate::services::valid_name(group)
+    {
+        problem("Use lowercase letters, numbers and hyphens for the group.");
+    }
+    if !raw.secrets.is_empty() && matches!(source, Some(Source::Store(_))) {
+        problem("Secrets only apply to your own services. Store services take settings instead.");
+    }
+    for secret in &raw.secrets {
+        if !valid_secret(secret) {
+            problem(&format!(
+                "The secret {secret} isn't a valid name. Use capital letters, numbers and underscores."
+            ));
+        }
+    }
+    let mut domains: Vec<String> = raw
+        .domains
+        .iter()
+        .map(|d| d.trim().to_lowercase())
+        .collect();
+    for domain in &domains {
+        if !valid_domain(domain) {
+            problem(&format!(
+                "{domain} isn't a domain name, like app.example.com."
+            ));
+        }
+    }
+    domains.sort();
+    domains.dedup();
+    let own = |database: Option<String>, access| Grant {
+        database: database.unwrap_or_else(|| name.to_owned()),
+        access,
+    };
+    let databases: BTreeMap<String, Grant> = match raw.databases {
+        RawUses::List(list) => list
+            .into_iter()
+            .map(|db| (db, own(None, Access::Full)))
+            .collect(),
+        RawUses::Named(named) => named
+            .into_iter()
+            .map(|(db, grant)| {
+                let grant = match grant {
+                    RawGrant::Name(database) => own(Some(database), Access::Full),
+                    RawGrant::Full(full) => {
+                        let access = match full.access.as_deref() {
+                            None | Some("full") => Access::Full,
+                            Some("read") => Access::Read,
+                            Some(_) => {
+                                problem("Set access to \"full\" or \"read\".");
+                                Access::Full
+                            }
+                        };
+                        own(full.name, access)
+                    }
+                };
+                (db, grant)
+            })
+            .collect(),
+    };
+    for used in databases.keys() {
+        if !crate::services::valid_name(used) {
+            problem(&format!("{used} isn't a valid database name."));
+        }
+    }
+    if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
+        problem("Only your own services can use databases.");
+    }
+    match source {
+        Some(source) if problems.is_empty() => Ok(ServiceSpec {
+            kind,
+            source,
+            version: raw.version,
+            on,
+            copies,
+            scale,
+            local: raw.local,
+            embed: raw.embed,
+            settings,
+            heal_after,
+            group: raw.group,
+            secrets,
+            domains,
+            database: None,
+            databases,
+        }),
+        _ => Err(problems),
+    }
+}
+
+fn scale(raw: RawScale, problem: &mut impl FnMut(&str)) -> Scale {
+    let min = raw.min.unwrap_or(1);
+    if min < 1 || raw.max > MAX_SCALE || min >= raw.max {
+        problem(
+            "Set copies to a range like { min = 1, max = 5 }, with max above min and at most 20.",
+        );
+    }
+    let mut target = |value: Option<toml::Value>, what: &str| {
+        let value = value?;
+        let percent = match &value {
+            toml::Value::Integer(n) => u8::try_from(*n).ok(),
+            toml::Value::String(text) => text
+                .trim()
+                .strip_suffix('%')
+                .and_then(|n| n.trim().parse().ok()),
+            _ => None,
+        };
+        match percent {
+            Some(percent @ 10..=95) => Some(percent),
+            _ => {
+                problem(&format!(
+                    "Set {what} to a percentage between 10% and 95%, like \"70%\"."
+                ));
+                None
+            }
+        }
+    };
+    let cpu = target(raw.cpu, "cpu");
+    let memory = target(raw.memory, "memory");
+    Scale {
+        min: min.max(1),
+        max: raw.max.max(min.max(1)),
+        cpu: cpu.or(memory.is_none().then_some(DEFAULT_TARGET)),
+        memory,
+    }
+}
+
+fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Problem>> {
+    let mut problems = Vec::new();
+    let Some(engine) = Engine::parse(&raw.engine) else {
+        return Err(vec![Problem::service(
+            name,
+            "Set engine to \"postgres\", \"mysql\" or \"redis\".",
+        )]);
+    };
+    let version = match raw.version {
+        None => engine.default_version().to_owned(),
+        Some(toml::Value::String(text)) => text,
+        Some(toml::Value::Integer(n)) => n.to_string(),
+        Some(toml::Value::Float(n)) => n.to_string(),
+        Some(_) => String::new(),
+    };
+    let database = Database { engine, version };
+    if database.image().is_none() {
+        problems.push(Problem::service(
+            name,
+            format!(
+                "{} {} isn't available. Use {}.",
+                engine.name(),
+                database.version,
+                engine.versions().join(" or ")
+            ),
+        ));
+    }
+    let copies = raw.copies.unwrap_or(1);
+    if !(1..=2).contains(&copies) {
+        problems.push(Problem::service(
+            name,
+            "Run 1 copy, or 2 for a standby that takes over.",
+        ));
+    }
+    let heal_after = match raw.heal_after.as_deref() {
+        None if copies > 1 => Some(DATABASE_TAKEOVER),
+        None | Some("never") => None,
+        Some(text) => match duration(text) {
+            Some(after) if after >= Duration::from_secs(10) => Some(after),
+            _ => {
+                problems.push(Problem::service(
+                    name,
+                    "Set heal_after to a time like \"30s\" or \"5m\" (at least 10 seconds), or \"never\".",
+                ));
+                None
+            }
+        },
+    };
+    let shell = RawService {
+        image: Some(database.image().unwrap_or("none").to_owned()),
+        on: raw.on,
+        copies: Some(RawCopies::Fixed(copies.clamp(1, MAX_COPIES))),
+        heal_after: Some("never".into()),
+        group: raw.group,
+        secrets: engine.secrets(),
+        background: true,
+        ..RawService::default()
+    };
+    match check(name, shell) {
+        Ok(service) if problems.is_empty() => Ok(ServiceSpec {
+            source: Source::Database,
+            heal_after,
+            database: Some(database),
+            ..service
+        }),
+        Ok(_) => Err(problems),
+        Err(mut found) => {
+            problems.append(&mut found);
+            Err(problems)
+        }
+    }
+}
+
+fn grant_problem(engine: Engine, service: &str, grant: &Grant) -> Option<String> {
+    let database = &grant.database;
+    if engine == Engine::Redis {
+        return (database != service || grant.access != Access::Full).then(|| {
+            "Redis is shared by every service that uses it, so list it without a name or access."
+                .into()
+        });
+    }
+    let longest = if engine == Engine::Mysql { 32 } else { 63 };
+    if !crate::services::valid_name(database) || database.len() > longest {
+        return Some(format!(
+            "{database} can't name a database. Use lowercase letters, numbers and hyphens, up to {longest}."
+        ));
+    }
+    if service.len() > longest {
+        return Some(format!(
+            "{} logins can be at most {longest} letters, so give this service a shorter name.",
+            engine.name()
+        ));
+    }
+    if crate::databases::RESERVED.contains(&service) {
+        return Some(format!(
+            "{} keeps the name {service} for itself, so rename this service to use it.",
+            engine.name()
+        ));
+    }
+    crate::databases::RESERVED.contains(&database.as_str()).then(|| {
+        format!(
+            "{} can't have a database called {database}. Pick another name, like databases = {{ db = \"{service}-data\" }}.",
+            engine.name()
+        )
+    })
+}
+
+pub fn valid_domain(domain: &str) -> bool {
+    let labels: Vec<&str> = domain.split('.').collect();
+    (4..=253).contains(&domain.len())
+        && labels.len() >= 2
+        && domain.parse::<std::net::IpAddr>().is_err()
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+pub fn valid_secret(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub(crate) fn duration(text: &str) -> Option<Duration> {
+    let split = text.find(|c: char| !c.is_ascii_digit())?;
+    let (number, unit) = text.split_at(split);
+    let number: u64 = number.parse().ok()?;
+    let seconds = match unit {
+        "s" => number,
+        "m" => number.checked_mul(60)?,
+        "h" => number.checked_mul(60 * 60)?,
+        "d" => number.checked_mul(24 * 60 * 60)?,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn databases_are_services_the_os_writes_itself() {
+        let spec = parse_toml(
+            r#"
+            [databases.main]
+            engine = "postgres"
+            copies = 2
+
+            [databases.cache]
+            engine = "redis"
+
+            [services.api]
+            background = true
+            image = "ghcr.io/acme/api:1"
+            databases = ["main", "cache"]
+            "#,
+        )
+        .unwrap();
+        let main = &spec.services["main"];
+        let db = main.database.as_ref().unwrap();
+        assert_eq!((db.engine, db.version.as_str()), (Engine::Postgres, "18"));
+        assert_eq!(main.secrets, vec!["PASSWORD".to_owned()]);
+        assert_eq!(main.heal_after, Some(DATABASE_TAKEOVER));
+        assert_eq!(main.source, Source::Database);
+        assert!(main.container().is_none());
+        assert_eq!(spec.services["cache"].heal_after, None);
+        let own = Grant {
+            database: "api".into(),
+            access: Access::Full,
+        };
+        assert_eq!(
+            spec.services["api"].databases,
+            BTreeMap::from([
+                ("cache".to_owned(), own.clone()),
+                ("main".to_owned(), own.clone())
+            ])
+        );
+        assert_eq!(
+            spec.logins("main"),
+            BTreeMap::from([("api".to_owned(), own)])
+        );
+        assert!(spec.logins("cache").is_empty());
+    }
+
+    #[test]
+    fn services_share_a_database_server_with_their_own_accounts() {
+        let spec = parse_toml(
+            r#"
+            [databases.main]
+            engine = "postgres"
+
+            [databases.cache]
+            engine = "redis"
+
+            [services.api]
+            background = true
+            image = "api"
+            databases = ["main", "cache"]
+
+            [services.worker]
+            background = true
+            image = "worker"
+            databases = { main = "shop" }
+
+            [services.reports]
+            background = true
+            image = "reports"
+            databases = { main = { name = "shop", access = "read" } }
+
+            [services.shop]
+            background = true
+            image = "shop"
+            databases = ["main"]
+
+            [services.billing]
+            background = true
+            image = "billing"
+            databases = ["main"]
+            "#,
+        )
+        .unwrap();
+        let logins = spec.logins("main");
+        assert_eq!(logins.len(), 5);
+        assert_eq!(logins["worker"].database, "shop");
+        assert_eq!(logins["worker"].access, Access::Full);
+        assert_eq!(logins["reports"].access, Access::Read);
+        assert_eq!(logins["billing"].database, "billing");
+
+        let clash = parse_toml(
+            r#"
+            [databases.main]
+            engine = "postgres"
+
+            [services.api]
+            background = true
+            image = "api"
+            databases = { main = "billing" }
+
+            [services.billing]
+            background = true
+            image = "billing"
+            databases = { main = { name = "billing", access = "read" } }
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            clash[0].message.contains("shares this service's name"),
+            "{clash:?}"
+        );
+        assert!(parse_toml(
+            "[databases.main]\nengine = \"postgres\"\n[services.a]\nbackground = true\nimage = \"a\"\ndatabases = { main = { access = \"write\" } }"
+        )
+        .is_err());
+
+        let problems = parse_toml(
+            r#"
+            [databases.main]
+            engine = "mysql"
+
+            [databases.cache]
+            engine = "redis"
+
+            [services.app]
+            background = true
+            image = "x"
+            databases = ["main"]
+
+            [services.long]
+            background = true
+            image = "x"
+            databases = { main = "a-name-that-is-far-too-long-for-mysql" }
+
+            [services.named]
+            background = true
+            image = "x"
+            databases = { cache = "mine" }
+            "#,
+        )
+        .unwrap_err();
+        let text: Vec<&str> = problems.iter().map(|p| p.message.as_str()).collect();
+        assert!(
+            text.iter()
+                .any(|t| t.starts_with("mysql keeps the name app for itself"))
+        );
+        assert!(text.iter().any(|t| t.contains("up to 32")));
+        assert!(text.iter().any(|t| t.starts_with("Redis is shared")));
+    }
+
+    #[test]
+    fn databases_must_exist_and_have_a_known_engine() {
+        let problems = parse_toml(
+            r#"
+            [databases.old]
+            engine = "mysql"
+            version = "5.7"
+
+            [databases.weird]
+            engine = "mongo"
+
+            [services.api]
+            background = true
+            image = "api"
+            databases = ["missing", "web"]
+
+            [services.web]
+            background = true
+            image = "web"
+            "#,
+        )
+        .unwrap_err();
+        let text: Vec<&str> = problems.iter().map(|p| p.message.as_str()).collect();
+        assert!(text.contains(&"mysql 5.7 isn't available. Use 8.4 or 9.7."));
+        assert!(text.contains(&"Set engine to \"postgres\", \"mysql\" or \"redis\"."));
+        assert!(text.contains(&"There's no database called missing in the deploy file."));
+        assert!(text.contains(&"web isn't a database. List databases from [databases]."));
+    }
+
+    #[test]
+    fn reads_a_deploy_file() {
+        let spec = parse_toml(
+            r#"
+            [services.immich]
+            from = "store:immich"
+            version = "1.122.0"
+            on = "primary"
+            embed = true
+            settings = { TZ = "Europe/London", WORKERS = 2, FAST = true }
+
+            [services.whoami]
+            image = "traefik/whoami"
+            port = 80
+            on = ["tower", "nas"]
+            copies = 2
+            heal_after = "never"
+            "#,
+        )
+        .unwrap();
+        let immich = &spec.services["immich"];
+        assert_eq!(immich.source, Source::Store("immich".into()));
+        assert_eq!(immich.on, Placement::Primary);
+        assert_eq!(immich.settings["WORKERS"], "2");
+        assert_eq!(immich.settings["FAST"], "true");
+        assert_eq!(immich.heal_after, Some(Duration::from_secs(600)));
+        let whoami = &spec.services["whoami"];
+        assert_eq!(whoami.port(), Some(80));
+        assert!(!whoami.from_repo());
+        assert_eq!(whoami.copies, 2);
+        assert_eq!(whoami.heal_after, None);
+        assert_eq!(
+            whoami.on,
+            Placement::Servers(vec!["tower".into(), "nas".into()])
+        );
+    }
+
+    #[test]
+    fn services_built_from_the_repository() {
+        let spec = parse_toml(
+            r#"
+            [services.immich]
+            from = "store:immich"
+
+            [services.backend]
+            background = true
+            build = { context = "backend", dockerfile = "Dockerfile.prod" }
+            files = { "/etc/backend.toml" = "deploy/backend.toml" }
+            on = "primary"
+            copies = 2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(spec.services["immich"].kind, Kind::Shown);
+        let backend = &spec.services["backend"];
+        assert_eq!(backend.kind, Kind::Background);
+        assert_eq!(
+            backend.container().unwrap().repo_paths(),
+            ["backend/Dockerfile.prod", "deploy/backend.toml"]
+        );
+        assert_eq!(spec.from_repo(), vec!["backend"]);
+
+        let clash = parse_toml("[services.x]\nfrom = \"store:x\"\n[databases.x]\nengine = \"redis\"");
+        assert!(clash.is_err());
+        assert!(parse_toml("[services.x]\nbuild = \"../outside\"").is_err());
+        assert!(parse_toml("[services.x]\ncompose = \"a.yaml\"").is_err());
+    }
+
+    #[test]
+    fn groups_and_secrets() {
+        let spec = parse_toml(
+            r#"
+            [services.gateway]
+            background = true
+            image = "gateway"
+            secrets = ["DB_PASSWORD", "API_KEY", "DB_PASSWORD"]
+            env = { DSN = "postgres://app:${DB_PASSWORD}@main.innos/app" }
+
+            [services.backend]
+            background = true
+            image = "backend"
+
+            [services.mailer]
+            background = true
+            image = "mailer"
+            group = "workers"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(spec.group("gateway"), None);
+        assert_eq!(spec.group("backend"), None);
+        assert_eq!(spec.group("mailer").as_deref(), Some("workers"));
+        assert_eq!(spec.services["gateway"].secrets, ["API_KEY", "DB_PASSWORD"]);
+        assert!(parse_toml("[services.x]\nfrom = \"store:x\"\nsecrets = [\"A\"]").is_err());
+        assert!(parse_toml("[services.x]\nimage = \"a\"\nsecrets = [\"lower\"]").is_err());
+        assert!(parse_toml("[services.x]\nimage = \"a\"\ngroup = \"Bad Group\"").is_err());
+        assert!(parse_toml("[services.x]\nimage = \"a\"\nenv = { A = \"${NOPE}\" }").is_err());
+        assert!(parse_toml("[services.x]\nfrom = \"store:x\"\nimage = \"a\"").is_err());
+        assert!(parse_toml("[services.x]\nimage = \"a\"\nsettings = { A = 1 }").is_err());
+    }
+
+    #[test]
+    fn domains_are_checked_and_unique() {
+        let spec = parse_toml(
+            "[services.web]\nimage = \"a\"\ndomains = [\"App.Example.com\", \"www.example.com\"]",
+        )
+        .unwrap();
+        assert_eq!(
+            spec.services["web"].domains,
+            ["app.example.com", "www.example.com"]
+        );
+        assert_eq!(spec.routes()["www.example.com"], "web");
+        assert!(parse_toml("[services.web]\nimage = \"a\"\ndomains = [\"localhost\"]").is_err());
+        assert!(parse_toml("[services.web]\nimage = \"a\"\ndomains = [\"10.0.0.1\"]").is_err());
+        assert!(
+            parse_toml(
+                "[services.a]\nimage = \"a\"\ndomains = [\"x.example.com\"]\n[services.b]\nimage = \"b\"\ndomains = [\"x.example.com\"]"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn explains_what_is_wrong() {
+        let problems = parse_toml(
+            r#"
+            [services.Bad_Name]
+            from = "store:x"
+
+            [services.both]
+            from = "store:a"
+            image = "nginx"
+
+            [services.many]
+            from = "store:many"
+            copies = 3
+            on = ["tower"]
+            heal_after = "soon"
+            "#,
+        )
+        .unwrap_err();
+        let about = |service: &str| {
+            problems
+                .iter()
+                .filter(|p| p.service.as_deref() == Some(service))
+                .count()
+        };
+        assert_eq!(about("Bad_Name"), 1);
+        assert_eq!(about("both"), 1);
+        assert_eq!(about("many"), 2);
+        assert!(parse_toml("[services.x]\nfrom = \"store:x\"\ncolour = \"red\"").is_err());
+        assert!(parse_toml("not toml at all [").is_err());
+    }
+
+    #[test]
+    fn copies_can_be_a_range_that_follows_load() {
+        let spec = parse_toml(
+            r#"
+            [services.web]
+            background = true
+            image = "nginx"
+            copies = { min = 2, max = 8, cpu = "60%" }
+
+            [services.worker]
+            background = true
+            image = "worker"
+            copies = { max = 4, memory = 80 }
+
+            [services.fixed]
+            background = true
+            image = "nginx"
+            copies = 3
+            "#,
+        )
+        .unwrap();
+        let web = &spec.services["web"];
+        assert_eq!(web.copies, 2);
+        assert_eq!(
+            web.scale,
+            Some(Scale {
+                min: 2,
+                max: 8,
+                cpu: Some(60),
+                memory: None
+            })
+        );
+        let worker = spec.services["worker"].scale.unwrap();
+        assert_eq!((worker.min, worker.cpu, worker.memory), (1, None, Some(80)));
+        assert_eq!(spec.services["fixed"].scale, None);
+        let scaled = spec.scaled(&BTreeMap::from([("web".into(), 12), ("worker".into(), 3)]));
+        assert_eq!(scaled.services["web"].copies, 8);
+        assert_eq!(scaled.services["worker"].copies, 3);
+        assert_eq!(scaled.services["fixed"].copies, 3);
+    }
+
+    #[test]
+    fn only_your_own_services_scale_and_ranges_must_make_sense() {
+        let problems = parse_toml(
+            r#"
+            [services.photos]
+            from = "store:immich"
+            copies = { max = 3 }
+
+            [services.upside]
+            background = true
+            image = "nginx"
+            copies = { min = 4, max = 2 }
+
+            [services.greedy]
+            background = true
+            image = "nginx"
+            copies = { max = 40, cpu = "100%" }
+            "#,
+        )
+        .unwrap_err();
+        let about = |service: &str| {
+            problems
+                .iter()
+                .filter(|p| p.service.as_deref() == Some(service))
+                .count()
+        };
+        assert_eq!(about("photos"), 1);
+        assert_eq!(about("upside"), 1);
+        assert_eq!(about("greedy"), 2);
+    }
+
+    #[test]
+    fn a_deploy_file_can_say_where_to_make_servers() {
+        let spec = parse_toml(
+            r#"
+            [services.web]
+            background = true
+            image = "nginx"
+            copies = { max = 10 }
+
+            [servers]
+            max = 5
+            [servers.digitalocean]
+            region = "nyc3"
+            size = "s-2vcpu-4gb"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(spec.servers.unwrap().max, 5);
+        let problems = parse_toml("[servers]\nmax = 5\n").unwrap_err();
+        assert_eq!(problems[0].service, None);
+    }
+}

@@ -19,7 +19,7 @@ use tokio::{sync::Semaphore, task::spawn_blocking};
 use crate::{
     accounts::Accounts,
     error::{AppError, Result},
-    store::{DevToken, FilePassword, Mode, Store, User},
+    store::{Mode, Store, User},
 };
 
 pub const ADMIN: &str = "admin";
@@ -30,7 +30,6 @@ const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 static HASHING: Semaphore = Semaphore::const_new(2);
 static DUMMY: LazyLock<String> = LazyLock::new(|| hash_sync("placeholder").expect("argon2"));
 
-pub const DEV_TOKEN_PREFIX: &str = "innd_";
 
 pub struct Auth {
     store: Store,
@@ -44,7 +43,7 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn sha256(value: &str) -> digest::Digest {
+pub fn sha256(value: &str) -> digest::Digest {
     digest::digest(&digest::SHA256, value.as_bytes())
 }
 
@@ -77,7 +76,7 @@ async fn verify(password: String, hash: Option<String>) -> Result<bool> {
     .map_err(AppError::internal)?
 }
 
-fn new_code() -> Result<String> {
+pub fn new_code() -> Result<String> {
     let bytes = random::<16>()?;
     let chars: Vec<u8> = bytes
         .iter()
@@ -90,7 +89,7 @@ fn new_code() -> Result<String> {
         .join("-"))
 }
 
-fn normalize(code: &str) -> String {
+pub fn normalize(code: &str) -> String {
     code.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| match c.to_ascii_uppercase() {
@@ -141,70 +140,12 @@ impl Auth {
         &self.accounts
     }
 
-    pub async fn linux_user(&self) -> Result<Option<String>> {
-        self.store.linux_user().await
-    }
-
     pub async fn set_linux_user(&self, name: &str) -> Result<()> {
         self.store.set_linux_user(name).await
     }
 
     pub fn store(&self) -> &Store {
         &self.store
-    }
-
-    pub async fn linux_name(&self, user: &User) -> Result<Option<String>> {
-        match self.store.mode().await? {
-            Mode::Local => Ok(Some(user.username.clone())),
-            Mode::Setup => Ok(None),
-            Mode::Cloud => {
-                let link = self.store.link().await?;
-                if link.is_some_and(|link| link.account_id == user.id) {
-                    self.store.linux_user().await
-                } else {
-                    Ok(self.store.member(&user.id).await?.map(|m| m.linux_user))
-                }
-            }
-        }
-    }
-
-    pub async fn owner(&self) -> Result<Option<User>> {
-        match self.store.mode().await? {
-            Mode::Setup => Ok(None),
-            Mode::Local => self.store.first_admin().await,
-            Mode::Cloud => Ok(self
-                .store
-                .link()
-                .await?
-                .map(|link| crate::people::owner(&link))),
-        }
-    }
-
-    pub async fn person_for_linux(&self, name: &str) -> Result<Option<User>> {
-        match self.store.mode().await? {
-            Mode::Setup => Ok(None),
-            Mode::Local => self.store.user_named(name).await,
-            Mode::Cloud => {
-                if let Some(link) = self.store.link().await?
-                    && self.store.linux_user().await?.as_deref() == Some(name)
-                {
-                    return Ok(Some(crate::people::owner(&link)));
-                }
-                Ok(self
-                    .store
-                    .members()
-                    .await?
-                    .into_iter()
-                    .find(|member| member.linux_user == name)
-                    .and_then(|member| {
-                        Some(User {
-                            id: member.account_id?,
-                            username: member.email,
-                            role: member.role,
-                        })
-                    }))
-            }
-        }
     }
 
     pub async fn add_local(&self, username: &str, password: &str, role: &str) -> Result<User> {
@@ -341,15 +282,6 @@ impl Auth {
         Ok(token)
     }
 
-    pub async fn create_dev_token(&self, name: &str) -> Result<(DevToken, String)> {
-        let secret = format!("{DEV_TOKEN_PREFIX}{}", crate::visits::random()?);
-        let token = self
-            .store
-            .add_dev_token(name, &crate::visits::sha256(&secret))
-            .await?;
-        Ok((token, secret))
-    }
-
     pub async fn home(&self, user: &str) -> Result<Option<String>> {
         self.store.home(user).await
     }
@@ -372,70 +304,6 @@ impl Auth {
 
     pub async fn set_windows(&self, user: &str, session: &str) -> Result<()> {
         self.store.set_windows(user, session).await
-    }
-
-    pub async fn dev_tokens(&self) -> Result<Vec<DevToken>> {
-        self.store.dev_tokens().await
-    }
-
-    pub async fn delete_dev_token(&self, id: &str) -> Result<bool> {
-        self.store.delete_dev_token(id).await
-    }
-
-    pub async fn is_dev_token(&self, token: &str) -> Result<bool> {
-        if !token.starts_with(DEV_TOKEN_PREFIX) {
-            return Ok(false);
-        }
-        self.store
-            .use_dev_token(&crate::visits::sha256(token))
-            .await
-    }
-
-    pub async fn file_passwords(&self, user: &User) -> Result<Vec<FilePassword>> {
-        self.store.file_passwords(&user.id).await
-    }
-
-    pub async fn create_file_password(
-        &self,
-        user: &User,
-        name: &str,
-    ) -> Result<(FilePassword, String)> {
-        let password = new_code()?;
-        let saved = self
-            .store
-            .add_file_password(user, name, sha256(&normalize(&password)).as_ref())
-            .await?;
-        Ok((saved, password))
-    }
-
-    pub async fn delete_file_password(&self, user: &User, id: &str) -> Result<bool> {
-        self.store.delete_file_password(&user.id, id).await
-    }
-
-    pub async fn file_user(&self, username: &str, password: &str) -> Result<Option<User>> {
-        let code = normalize(password);
-        if code.len() != 16 || username.chars().count() > 320 {
-            return Ok(None);
-        }
-        let Some(login) = self.store.file_login(sha256(&code).as_ref()).await? else {
-            return Ok(None);
-        };
-        if !login.username.trim().eq_ignore_ascii_case(username.trim()) {
-            return Ok(None);
-        }
-        let user = match self.store.mode().await? {
-            Mode::Cloud => match self.store.link().await? {
-                Some(link) => crate::people::cloud_user(&self.store, &link, &login.user_id).await?,
-                None => None,
-            },
-            Mode::Local => self.store.user(&login.user_id).await?,
-            Mode::Setup => None,
-        }
-        .filter(|user| user.role == ADMIN);
-        if user.is_some() {
-            self.store.used_file_password(&login.id).await?;
-        }
-        Ok(user)
     }
 
     pub async fn user(&self, token: &str) -> Result<Option<User>> {

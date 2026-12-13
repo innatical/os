@@ -28,14 +28,14 @@ fi
 
 layer=$(mktemp -d)
 cp -a /os/image/layer/. "$layer/"
-install -D -m 0755 "$bin/innos-shell" "$layer/usr/local/bin/innos-shell"
-install -D -m 0755 "$bin/innos-shell-ui" "$layer/usr/local/bin/innos-shell-ui"
+install -D -m 0755 "$bin/innos-desktop" "$layer/usr/local/bin/innos-desktop"
+install -D -m 0755 "$bin/innos-desktop-ui" "$layer/usr/local/bin/innos-desktop-ui"
 install -D -m 0755 "$bin/innos-keyring" "$layer/usr/local/bin/innos-keyring"
 install -D -m 0755 "$bin/innos-portal" "$layer/usr/local/bin/innos-portal"
-install -D -m 0755 "$bin/innos-installer" "$layer/usr/local/bin/innos-installer"
+install -D -m 0755 "$bin/innos-diskd" "$layer/usr/local/bin/innos-diskd"
 install -D -m 0755 "$bin/xwayland-satellite" "$layer/usr/local/bin/xwayland-satellite"
 install -D -m 0755 "$bin/innos" "$layer/usr/local/bin/innos"
-ln -s innos "$layer/usr/local/bin/inn"
+install -D -m 0755 "$bin/inn" "$layer/usr/local/bin/inn"
 install -D -m 0644 /os/image/bin/innos.service "$layer/etc/systemd/system/innos.service"
 install -d "$layer/usr/lib/innatical" "$layer/usr/share/innatical"
 date -u +%Y%m%d.%H%M%S > "$layer/usr/lib/innatical/version"
@@ -46,17 +46,17 @@ for unit in innos innos-first-boot innos-gpu innos-reclaim; do
     ln -sf "/etc/systemd/system/$unit.service" "$layer/etc/systemd/system/multi-user.target.wants/$unit.service"
 done
 install -d "$layer/etc/systemd/system/sockets.target.wants"
-ln -sf /etc/systemd/system/innos-installer.socket "$layer/etc/systemd/system/sockets.target.wants/innos-installer.socket"
+ln -sf /etc/systemd/system/innos-diskd.socket "$layer/etc/systemd/system/sockets.target.wants/innos-diskd.socket"
 install -d "$layer/etc/systemd/system/graphical.target.wants"
-ln -sf /etc/systemd/system/innos-shell.service "$layer/etc/systemd/system/graphical.target.wants/innos-shell.service"
+ln -sf /etc/systemd/system/innos-desktop.service "$layer/etc/systemd/system/graphical.target.wants/innos-desktop.service"
 install -d -m 0700 "$layer/var/lib/innos"
-iso="innos-shell-$arch.iso"
+iso="innos-desktop-$arch.iso"
 if [ -f /keys/authorized_keys ]; then
     cp -a /os/image/dev-layer/. "$layer/"
     install -d -m 0700 "$layer/root" "$layer/root/.ssh"
     install -m 0600 /keys/authorized_keys "$layer/root/.ssh/authorized_keys"
     ln -sf /usr/lib/systemd/system/ssh.service "$layer/etc/systemd/system/multi-user.target.wants/ssh.service"
-    iso="innos-shell-$arch-dev.iso"
+    iso="innos-desktop-$arch-dev.iso"
 fi
 
 mksquashfs "$layer" /tmp/zz-innos.squashfs -all-root -noappend -comp zstd -quiet
@@ -92,7 +92,7 @@ entries() {
 theme=/boot/grub/themes/innatical
 entry() { printf 'menuentry "%s" --class innatical-%s {\n\tlinux %s %s innos.gpu=%s %s\n\tinitrd %s\n}\n' "$1" "$2" "$kernel" "$args" "$3" "${4:-}" "$initrd"; }
 {
-    echo '# innos-setup 1'
+    echo '# innos-installer 1'
     cat <<GRUB
 if [ "\${grub_platform}" = "efi" ]; then
 	insmod efi_gop

@@ -1,4 +1,0 @@
-ALTER TABLE update_schedule ADD COLUMN days INTEGER NOT NULL DEFAULT 2;
-ALTER TABLE update_schedule ADD COLUMN wait_days INTEGER NOT NULL DEFAULT 2;
-ALTER TABLE update_schedule ADD COLUMN rolling_wait_days INTEGER NOT NULL DEFAULT 7;
-ALTER TABLE update_schedule ADD COLUMN security_daily INTEGER NOT NULL DEFAULT 1;

@@ -96,6 +96,13 @@ pub struct Session {
 
 impl gpui::Global for Session {}
 
+pub struct Browser {
+    pub go: std::rc::Rc<dyn Fn(&str)>,
+    pub code: Option<String>,
+}
+
+impl gpui::Global for Browser {}
+
 pub struct SignOut(pub std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>);
 
 impl gpui::Global for SignOut {}

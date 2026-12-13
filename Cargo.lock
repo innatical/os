@@ -1798,6 +1798,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "innos-cli"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "innos-core",
+ "libc",
+ "rpassword",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tar",
+ "tokio",
+ "toml",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
 name = "innos-core"
 version = "0.1.0"
 dependencies = [
@@ -1806,19 +1829,14 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "flate2",
- "futures-util",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "instant-acme",
  "libc",
  "libsqlite3-sys",
  "mime_guess",
- "openraft",
  "password-hash",
- "rcgen",
- "rpassword",
  "rust-embed",
  "rustls",
  "rustls-pki-types",
@@ -1841,12 +1859,42 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "webpki-roots",
- "yamux",
  "yescrypt",
 ]
 
 [[package]]
-name = "innos-installer"
+name = "innos-desktop"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "image",
+ "innos-core",
+ "innos-desktop-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "smithay",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "xcursor",
+]
+
+[[package]]
+name = "innos-desktop-protocol"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "innos-diskd"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1870,7 +1918,7 @@ dependencies = [
 name = "innos-portal"
 version = "0.1.0"
 dependencies = [
- "innos-shell-protocol",
+ "innos-desktop-protocol",
  "serde",
  "serde_json",
  "tokio",
@@ -1880,28 +1928,51 @@ dependencies = [
 ]
 
 [[package]]
-name = "innos-shell"
+name = "innos-server"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "image",
- "innos-shell-protocol",
+ "argon2",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "innos-cli",
+ "innos-core",
+ "instant-acme",
  "libc",
+ "libsqlite3-sys",
+ "mime_guess",
+ "openraft",
+ "password-hash",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
- "smithay",
+ "sha-crypt",
+ "sqlx",
+ "sysinfo",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
- "xcursor",
-]
-
-[[package]]
-name = "innos-shell-protocol"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
+ "uuid",
+ "wasmtime",
+ "wasmtime-wasi",
+ "webpki-roots",
+ "yamux",
+ "yescrypt",
 ]
 
 [[package]]

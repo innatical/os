@@ -1,0 +1,57 @@
+use crate::store::{FilePassword, ServiceAccess, Schedule, Screen};
+use std::{collections::BTreeMap, future::Future, net::SocketAddr, sync::Arc};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{ConnectInfo, Path, Query, RawQuery, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+pub use innos::api::*;
+use innos::{
+    accounts::{self},
+    auth::{self},
+    error::{AppError, Result},
+    files::{self},
+    store::{Mode, User},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    services::{Service, Backup, BackupKind, FromStore, Opens, Others},
+    dav,
+    docker::Container,
+    jobs::Job,
+    node::Node,
+    remote::{Remote, View},
+    template,
+};
+
+mod backups;
+mod packages;
+mod server;
+
+pub use server::{invite_person, relayed, relayed_json};
+
+pub type AppState = Node;
+
+pub fn setup_router(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Router {
+    status_router(
+        node.core.clone(),
+        server::setup_routes(Router::new()).with_state(node),
+        crate::server_ui::routes(ui),
+    )
+}
+
+pub fn extra(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Extra {
+    Extra {
+        api: backups::routes(packages::routes(server::routes(Router::new())))
+            .with_state(node.clone()),
+        root: server::dav(Router::new())
+            .with_state(node)
+            .merge(crate::server_ui::routes(ui)),
+    }
+}

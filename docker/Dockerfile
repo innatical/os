@@ -1,10 +1,3 @@
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS web
-WORKDIR /web
-COPY web/package.json web/bun.lock web/bunfig.toml ./
-RUN bun install --frozen-lockfile
-COPY web .
-RUN bun run build
-
 FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builtin
 RUN rustup target add wasm32-wasip2
 WORKDIR /src
@@ -22,11 +15,11 @@ WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
 COPY crates crates
-COPY --from=web /web/dist web/dist
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-$TARGETARCH \
-    cargo build --release --locked -p innos-core $CARGO_FLAGS && cp target/release/innos /innos
+    cargo build --release --locked $CARGO_FLAGS && cargo build --release --locked -p innos-cli && \
+    cp target/release/innos /innos && cp target/release/inn /inn
 
 FROM scratch AS zig-amd64
 ADD --checksum=sha256:70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 \
@@ -54,21 +47,21 @@ WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
 COPY crates crates
-COPY --from=web /web/dist web/dist
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-cross \
-    cargo zigbuild --release --locked -p innos-core $CARGO_FLAGS --target "$ARCH-unknown-linux-musl" && \
-    cp "target/$ARCH-unknown-linux-musl/release/innos" /innos
+    cargo zigbuild --release --locked $CARGO_FLAGS --target "$ARCH-unknown-linux-musl" && \
+    cargo zigbuild --release --locked -p innos-cli --target "$ARCH-unknown-linux-musl" && \
+    cp "target/$ARCH-unknown-linux-musl/release/innos" /innos && \
+    cp "target/$ARCH-unknown-linux-musl/release/inn" /inn
 
 FROM docker:29.10.0-dind-alpine3.24@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c AS runtime
 RUN apk add --no-cache bash=5.3.9-r1 shadow=4.20.4-r0
-RUN ln -s innos /usr/local/bin/inn
 COPY --chmod=755 docker/start.sh /usr/local/bin/start
 ENTRYPOINT ["start"]
 
 FROM runtime AS local
-COPY --from=bin innos /usr/local/bin/innos
+COPY --from=bin innos inn /usr/local/bin/
 
 FROM runtime
-COPY --from=build /innos /usr/local/bin/innos
+COPY --from=build /innos /inn /usr/local/bin/

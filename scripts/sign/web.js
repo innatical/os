@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { signed } from "./sign.js";
 
-export const FILES = ["boot.js", "innatical-web.js", "innatical-web_bg.wasm"];
+export const FILES = ["boot.js", "innos-server-ui.js", "innos-server-ui_bg.wasm"];
 
 export function webManifest(dir, built) {
   const files = Object.fromEntries(

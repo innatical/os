@@ -1,0 +1,1648 @@
+use crate::store::{Hosting as _, Install};
+use crate::store::{ServiceAccess, Screen};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io,
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::http::StatusCode;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    fs,
+    process::Command,
+    sync::OwnedMutexGuard,
+    time::{Instant, timeout},
+};
+
+mod backups;
+pub mod policies;
+pub mod policy;
+pub mod chunks;
+mod contain;
+mod found;
+
+pub use backups::{Backup, Kind as BackupKind, RemoteBackup};
+pub use found::Others;
+
+use crate::{
+    docker::{Container, Docker},
+    jobs::{Jobs, Running},
+    pull::{self, Pull},
+    template::{self, Values},
+};
+use innos::{
+    error::{AppError, Result},
+    store::{Mode, Store},
+};
+
+const PREFIX: &str = "innos-";
+const COMPOSE_FILE: &str = "compose.yaml";
+const CLOSED_FILE: &str = "innos.closed.yaml";
+const MESH_FILE: &str = "innos.mesh.yaml";
+pub const MESH_NETWORK: &str = "innos-mesh";
+const PREVIOUS_FILE: &str = "innos.previous.yaml";
+const MIN_FREE: u64 = 2_000_000_000;
+const SETTLE_POLL: Duration = Duration::from_secs(2);
+const PORTS: [std::ops::RangeInclusive<u16>; 2] = [8080..=8099, 20000..=29999];
+const PROJECT_LABEL: &str = "com.docker.compose.project";
+const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Serialize)]
+pub struct Service {
+    name: String,
+    status: &'static str,
+    containers: Vec<Container>,
+    port: Option<u16>,
+    public: bool,
+    local: bool,
+    embed: bool,
+    screen: Option<Screen>,
+    version: Option<String>,
+    settings: Option<BTreeMap<String, String>>,
+    background: bool,
+    revision: Option<String>,
+    pub domain: Option<String>,
+}
+
+pub struct FromStore {
+    pub version: String,
+    pub timezone: String,
+    pub web_port: Option<u16>,
+    pub settings: BTreeMap<String, String>,
+    pub domain: Option<String>,
+}
+
+pub struct Opens {
+    pub local: bool,
+    pub embed: bool,
+    pub screen: Option<Screen>,
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Target {
+    pub port: u16,
+    pub public: bool,
+    pub embed: bool,
+    pub screen: Option<Screen>,
+    #[serde(default = "up")]
+    pub up: bool,
+}
+
+fn up() -> bool {
+    true
+}
+
+pub struct Services {
+    dir: PathBuf,
+    docker: Arc<Docker>,
+    store: Store,
+    program: PathBuf,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub jobs: Arc<Jobs>,
+    steady_for: Duration,
+    settle_within: Duration,
+    chunks: chunks::Chunks,
+    pub backed_up: tokio::sync::watch::Sender<u64>,
+    pub offsite: crate::offsite::Tracker,
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    name != "local"
+        && (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn status(containers: &[Container]) -> &'static str {
+    let running = containers.iter().filter(|c| c.state == "running").count();
+    match running {
+        _ if containers.is_empty() => "not_created",
+        0 => "stopped",
+        n if n == containers.len() => "running",
+        _ => "partial",
+    }
+}
+
+fn closed_ports(config: &Value) -> Result<String> {
+    let mut parts = String::from("services:\n");
+    for (name, part) in config["services"].as_object().into_iter().flatten() {
+        if part["network_mode"] == "host" {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "host_network"));
+        }
+        let Some(ports) = part["ports"].as_array().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let ports: Vec<Value> = ports
+            .iter()
+            .cloned()
+            .map(|mut port| {
+                port["host_ip"] = json!("127.0.0.1");
+                port
+            })
+            .collect();
+        let name = serde_json::to_string(name).map_err(AppError::internal)?;
+        let ports = serde_json::to_string(&ports).map_err(AppError::internal)?;
+        parts.push_str(&format!("  {name}:\n    ports: !override {ports}\n"));
+    }
+    if parts == "services:\n" {
+        parts = "services: {}\n".into();
+    }
+    Ok(parts)
+}
+
+fn mesh_overlay(config: &Value) -> Option<String> {
+    let mut parts = serde_json::Map::new();
+    for (name, part) in config["services"].as_object().into_iter().flatten() {
+        if part
+            .get("network_mode")
+            .is_some_and(|mode| !mode.is_null())
+        {
+            continue;
+        }
+        let mut networks: serde_json::Map<String, Value> = part["networks"]
+            .as_object()
+            .map(|existing| existing.keys().map(|k| (k.clone(), json!({}))).collect())
+            .unwrap_or_else(|| [("default".to_owned(), json!({}))].into_iter().collect());
+        networks.insert(MESH_NETWORK.to_owned(), json!({}));
+        parts.insert(name.clone(), json!({ "networks": networks }));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let overlay = json!({
+        "services": parts,
+        "networks": { MESH_NETWORK: { "external": true, "name": MESH_NETWORK } },
+    });
+    serde_json::to_string(&overlay).ok()
+}
+
+fn published(containers: &[Container]) -> Vec<u16> {
+    let mut ports: Vec<_> = containers
+        .iter()
+        .flat_map(|c| &c.ports)
+        .filter(|p| p.protocol == "tcp")
+        .filter_map(|p| p.public)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn health(containers: &[Container]) -> bool {
+    let running = containers.iter().filter(|c| c.state == "running").count();
+    running > 0
+        && containers.iter().all(|c| match c.state.as_str() {
+            "running" => !c.status.contains("health: starting") && !c.status.contains("unhealthy"),
+            "exited" => c.status.starts_with("Exited (0)"),
+            _ => false,
+        })
+}
+
+fn ready(containers: &[Container]) -> bool {
+    containers
+        .iter()
+        .filter(|c| c.state == "running")
+        .all(|c| !c.status.contains("health: starting") && !c.status.contains("unhealthy"))
+}
+
+fn free_space(path: &Path) -> Option<u64> {
+    let docker = Path::new("/var/lib/docker");
+    let path = if docker.exists() { docker } else { path };
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .iter()
+        .filter(|d| path.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(sysinfo::Disk::available_space)
+}
+
+impl Service {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn is_up(&self) -> bool {
+        matches!(self.status, "running" | "partial")
+    }
+}
+
+impl Services {
+    pub fn new(dir: PathBuf, docker: Arc<Docker>, store: Store, program: PathBuf) -> Self {
+        Self {
+            chunks: chunks::Chunks::new(chunks::under(&dir.with_file_name("backups"))),
+            backed_up: tokio::sync::watch::Sender::new(0),
+            offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
+            dir,
+            docker,
+            store,
+            program,
+            locks: Mutex::default(),
+            jobs: Arc::default(),
+            steady_for: Duration::from_secs(10),
+            settle_within: Duration::from_secs(120),
+        }
+    }
+
+    pub fn settle_after(mut self, steady_for: Duration, within: Duration) -> Self {
+        self.steady_for = steady_for;
+        self.settle_within = within;
+        self
+    }
+
+    fn service_dir(&self, name: &str) -> Result<PathBuf> {
+        if !valid_name(name) {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+        }
+        Ok(self.dir.join(name))
+    }
+
+    async fn lock(&self, name: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .locks
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    pub async fn list(&self) -> Result<Vec<Service>> {
+        let mut names = Vec::new();
+        match fs::read_dir(&self.dir).await {
+            Ok(mut entries) => {
+                while let Some(entry) = entries.next_entry().await? {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if valid_name(&name) && fs::try_exists(entry.path().join(COMPOSE_FILE)).await? {
+                        names.push(name);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        names.sort();
+
+        let mut projects: HashMap<String, Vec<Container>> = HashMap::new();
+        for container in self.docker.containers().await? {
+            if let Some(project) = container.labels.get(PROJECT_LABEL) {
+                projects.entry(project.clone()).or_default().push(container);
+            }
+        }
+        let access = self.store.service_access().await?;
+        let installs = self.store.installs().await?;
+        let deployed = self.store.deployed().await?;
+        Ok(names
+            .into_iter()
+            .map(|name| {
+                let containers = projects
+                    .remove(&format!("{PREFIX}{name}"))
+                    .unwrap_or_default();
+                let chosen = access.iter().find(|a| a.name == name);
+                let open = published(&containers);
+                let port = chosen
+                    .and_then(|a| a.port)
+                    .filter(|port| open.contains(port) || open.is_empty())
+                    .or_else(|| open.first().copied());
+                let install = installs.iter().find(|i| i.name == name);
+                let deploy = deployed.iter().find(|d| d.name == name);
+                Service {
+                    background: deploy.is_some_and(|d| d.background),
+                    revision: deploy.and_then(|d| d.revision.clone()),
+                    port,
+                    public: chosen.is_some_and(|a| a.public),
+                    local: chosen.is_some_and(|a| a.local),
+                    embed: chosen.is_some_and(|a| a.embed),
+                    screen: chosen.and_then(|a| a.screen),
+                    version: install.map(|i| template::tag(&i.version).to_owned()),
+                    settings: install
+                        .map(|i| serde_json::from_str(&i.settings).unwrap_or_default()),
+                    status: status(&containers),
+                    domain: None,
+                    name,
+                    containers,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn web_target(&self, name: &str) -> Result<Option<u16>> {
+        let service = self.list().await?.into_iter().find(|service| service.name == name);
+        Ok(service.and_then(|service| {
+            let port = service.port?;
+            service.containers
+                .iter()
+                .flat_map(|c| &c.ports)
+                .find(|p| p.protocol == "tcp" && p.public == Some(port))
+                .map(|p| p.private)
+        }))
+    }
+
+    pub async fn target(&self, name: &str) -> Result<Option<Target>> {
+        let service = self.list().await?.into_iter().find(|service| service.name == name);
+        Ok(service.and_then(|service| {
+            Some(Target {
+                up: service.is_up() && ready(&service.containers),
+                port: service.port?,
+                public: service.public,
+                embed: service.embed,
+                screen: service.screen,
+            })
+        }))
+    }
+
+    pub async fn set_access(&self, mut new: ServiceAccess) -> Result<()> {
+        self.service_dir(&new.name)?;
+        let dir = self.installed(&new.name).await?;
+        let services = self.list().await?;
+        let service = services.iter().find(|service| service.name == new.name);
+        if let Some(port) = new.port {
+            let open = service
+                .map(|service| published(&service.containers))
+                .unwrap_or_default();
+            let allowed = if open.is_empty() {
+                port > 0 && self.host_network(&new.name).await?
+            } else {
+                open.contains(&port)
+            };
+            if !allowed {
+                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_port"));
+            }
+        }
+        let old = self.access(&new.name).await?;
+        new.screen = old.screen;
+        new.embed &= old.screen != Some(Screen::Windows);
+        new.public &= old.screen.is_none();
+        new.local &= old.screen.is_none();
+        self.store.set_service_access(&new).await?;
+        if old.local == new.local {
+            return Ok(());
+        }
+        let _guard = self.lock(&new.name).await;
+        let running = service.is_some_and(Service::is_up);
+        if let Err(error) = self.apply(&new.name, &dir, running).await {
+            self.store.set_service_access(&old).await?;
+            if let Err(error) = self.apply(&new.name, &dir, running).await {
+                tracing::warn!(%error, service = new.name, "restoring which ports are open");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn config(&self, name: &str) -> Result<Value> {
+        let config = self
+            .compose_output(name, &["config", "--format", "json"])
+            .await?;
+        serde_json::from_slice(&config).map_err(AppError::internal)
+    }
+
+    pub async fn database(&self, name: &str) -> Option<crate::databases::Database> {
+        let config = self.config(name).await.ok()?;
+        let label = config["services"][crate::databases::SERVICE]["labels"]
+            [crate::databases::LABEL]
+            .as_str()?;
+        crate::databases::Database::from_label(label)
+    }
+
+    pub async fn database_stats(
+        &self,
+        name: &str,
+    ) -> Result<Option<(crate::databases::Database, crate::databases::Stats)>> {
+        self.service_dir(name)?;
+        let Some(database) = self.database(name).await else {
+            return Ok(None);
+        };
+        let script = database.stats_script();
+        let output = self
+            .compose_output(
+                name,
+                &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
+            )
+            .await?;
+        let stats = database
+            .parse_stats(&String::from_utf8_lossy(&output))
+            .ok_or_else(|| crate::failed::compose("the database didn't answer".into()))?;
+        Ok(Some((database, stats)))
+    }
+
+    async fn database_exec(&self, name: &str, script: &str) -> Result<Vec<u8>> {
+        self.compose_output(
+            name,
+            &["exec", "-T", crate::databases::SERVICE, "sh", "-c", script],
+        )
+        .await
+    }
+
+    pub async fn database_accounts(
+        &self,
+        name: &str,
+        wanted: &crate::databases::accounts::Wanted,
+    ) -> Result<Vec<String>> {
+        self.service_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        let Some(inventory) = database.inventory_script() else {
+            return Ok(Vec::new());
+        };
+        let _guard = self.lock(name).await;
+        let failed = |text: String| {
+            AppError::internal(format!("setting up database logins: {}", text.trim()))
+        };
+        let (ok, text) = self
+            .database_feed(name, &["sh", "-c", &inventory], "")
+            .await?;
+        if !ok {
+            return Err(failed(text));
+        }
+        let found = database.parse_inventory(&text);
+        if let Some((run, sql)) = database.accounts_script(wanted, &found) {
+            let (ok, text) = self.database_feed(name, &["sh", "-c", &run], &sql).await?;
+            if !ok {
+                return Err(failed(text));
+            }
+        }
+        Ok(wanted.unused(&found))
+    }
+
+    pub async fn database_role(
+        &self,
+        name: &str,
+        action: &str,
+        host: &str,
+        server_id: u64,
+    ) -> Result<()> {
+        self.service_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        let _guard = self.lock(name).await;
+        match action {
+            "prepare" => {
+                if let Some(script) = database.prepare_script() {
+                    self.database_exec(name, &script).await?;
+                }
+            }
+            "promote" => {
+                self.database_exec(name, &database.promote_script()).await?;
+            }
+            "follow" => {
+                if self.writing(name, &database).await {
+                    let job = self.begin(name, "backup")?;
+                    let compose =
+                        fs::read_to_string(self.service_dir(name)?.join(COMPOSE_FILE)).await?;
+                    let saved = self
+                        .back_up_locked(&job, name, &compose, backups::Kind::BeforeRestore, false)
+                        .await
+                        .map(drop);
+                    job.finish(&saved);
+                    saved?;
+                }
+                self.follow_now(name, &database, host, server_id).await?;
+            }
+            _ => return Err(AppError::Api(StatusCode::NOT_FOUND, "unknown_action")),
+        }
+        Ok(())
+    }
+
+    async fn database_feed(
+        &self,
+        name: &str,
+        args: &[&str],
+        input: &str,
+    ) -> Result<(bool, String)> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let mut full = vec!["exec", "-T", crate::databases::SERVICE];
+        full.extend_from_slice(args);
+        let mut command = self.compose_command(name, &full).await?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        let output = timeout(Duration::from_secs(45), child.wait_with_output())
+            .await
+            .map_err(|_| AppError::Api(StatusCode::GATEWAY_TIMEOUT, "query_timed_out"))??;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.status.success() && text.trim().is_empty() {
+            text = String::from_utf8_lossy(&output.stderr).into_owned();
+        }
+        Ok((output.status.success(), text))
+    }
+
+    pub async fn database_query(
+        &self,
+        name: &str,
+        inside: &str,
+        query: &str,
+        write: bool,
+    ) -> Result<crate::databases::Answer> {
+        self.service_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        if query.len() > 100_000 {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "query_too_long"));
+        }
+        let (ok, text) = if database.engine == crate::databases::Engine::Redis {
+            let words = crate::databases::words(query);
+            if !database.redis_allowed(&words, write) {
+                return Ok(crate::databases::Answer {
+                    error: Some(
+                        "That command changes data. Turn on Allow changes to run it.".into(),
+                    ),
+                    ..Default::default()
+                });
+            }
+            let mut args = vec!["redis-cli", "--no-raw"];
+            args.extend(words.iter().map(String::as_str));
+            self.database_feed(name, &args, "").await?
+        } else {
+            if !crate::databases::valid_inside(inside) {
+                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+            }
+            let script = database.query_script(inside, write);
+            self.database_feed(name, &["sh", "-c", &script], query)
+                .await?
+        };
+        Ok(database.parse_answer(&text, !ok))
+    }
+
+    pub async fn database_tables(
+        &self,
+        name: &str,
+        inside: &str,
+    ) -> Result<Vec<crate::databases::Table>> {
+        self.service_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        let script = database.tables_script(inside);
+        let (ok, text) = if database.engine == crate::databases::Engine::Redis {
+            let pattern = if inside.is_empty() { "*" } else { inside };
+            self.database_feed(name, &["sh", "-c", &script, "sh", pattern], "")
+                .await?
+        } else {
+            if !crate::databases::valid_inside(inside) {
+                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+            }
+            self.database_feed(name, &["sh", "-c", &script], "").await?
+        };
+        if !ok {
+            return Err(crate::failed::compose(text.trim().to_owned()));
+        }
+        Ok(database.parse_tables(&text))
+    }
+
+    async fn writing(&self, name: &str, database: &crate::databases::Database) -> bool {
+        let Ok(output) = self.database_exec(name, &database.stats_script()).await else {
+            return false;
+        };
+        database
+            .parse_stats(&String::from_utf8_lossy(&output))
+            .is_some_and(|stats| !stats.standby)
+    }
+
+    async fn follow_now(
+        &self,
+        name: &str,
+        database: &crate::databases::Database,
+        host: &str,
+        server_id: u64,
+    ) -> Result<()> {
+        match database.follow_script(host, server_id) {
+            crate::databases::Seed::Running(script) => {
+                self.database_exec(name, &script).await?;
+            }
+            crate::databases::Seed::Restarting { first, then } => {
+                let _ = self.database_exec(name, &first).await;
+                let ready = database.ready_script();
+                let started = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if self.database_exec(name, &ready).await.is_ok() {
+                        break;
+                    }
+                    if started.elapsed() > Duration::from_secs(300) {
+                        return Err(crate::failed::compose(
+                            "the database didn't come back after copying".into(),
+                        ));
+                    }
+                }
+                self.database_exec(name, &then).await?;
+            }
+            crate::databases::Seed::Stopped(script) => {
+                self.compose(name, &["stop", crate::databases::SERVICE])
+                    .await?;
+                let seeded = self
+                    .compose_output(
+                        name,
+                        &[
+                            "run",
+                            "--rm",
+                            "--no-deps",
+                            "-T",
+                            "--entrypoint",
+                            "sh",
+                            crate::databases::SERVICE,
+                            "-c",
+                            &script,
+                        ],
+                    )
+                    .await;
+                self.compose(name, &["up", "--detach"]).await?;
+                seeded?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn host_network(&self, name: &str) -> Result<bool> {
+        let config = self.config(name).await?;
+        Ok(config["services"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, part)| part["network_mode"] == "host"))
+    }
+
+    async fn access(&self, name: &str) -> Result<ServiceAccess> {
+        let saved = self.store.service_access().await?;
+        Ok(saved
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| ServiceAccess {
+                name: name.to_owned(),
+                port: None,
+                public: false,
+                local: false,
+                embed: false,
+                screen: None,
+            }))
+    }
+
+    async fn closed(&self, name: &str) -> Result<bool> {
+        let access = self.access(name).await?;
+        Ok(access.screen.is_some() || (self.store.mode().await? != Mode::Local && !access.local))
+    }
+
+    async fn apply(&self, name: &str, dir: &Path, running: bool) -> Result<()> {
+        self.match_mode(name, dir).await?;
+        if running {
+            self.compose(name, &["up", "--detach"]).await?;
+        }
+        Ok(())
+    }
+
+    async fn free_port(&self) -> Result<u16> {
+        let mut used: HashSet<u16> = published(&self.docker.containers().await?)
+            .into_iter()
+            .collect();
+        used.extend(self.store.installs().await?.iter().map(|i| i.port));
+        PORTS
+            .into_iter()
+            .flatten()
+            .find(|port| {
+                !used.contains(port) && TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok()
+            })
+            .ok_or(AppError::Api(StatusCode::CONFLICT, "no_free_port"))
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn begin(&self, name: &str, action: &'static str) -> Result<Running> {
+        self.service_dir(name)?;
+        self.jobs.start(name, action)
+    }
+
+    pub async fn install(
+        &self,
+        job: Running,
+        name: &str,
+        compose: &str,
+        opens: Opens,
+        from: Option<FromStore>,
+    ) -> Result<()> {
+        let result = self.install_now(&job, name, compose, opens, from).await;
+        job.finish(&result);
+        result
+    }
+
+    async fn install_now(
+        &self,
+        job: &Running,
+        name: &str,
+        compose: &str,
+        Opens {
+            local,
+            embed,
+            screen,
+        }: Opens,
+        from: Option<FromStore>,
+    ) -> Result<()> {
+        let dir = self.service_dir(name)?;
+        let _guard = self.lock(name).await;
+        fs::create_dir_all(&self.dir).await?;
+        match fs::create_dir(&dir).await {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(AppError::Api(StatusCode::CONFLICT, "service_exists"));
+            }
+            result => result?,
+        }
+        let saved = self.access(name).await?;
+        let access = ServiceAccess {
+            local: local && screen.is_none(),
+            embed: embed && screen != Some(Screen::Windows),
+            screen,
+            port: from.as_ref().and_then(|f| f.web_port).or(saved.port),
+            ..saved
+        };
+        self.store.set_service_access(&access).await?;
+        let from_store = from.is_some();
+        let filled = match from {
+            None => Ok(compose.to_owned()),
+            Some(from) => self.record(name, compose, from).await,
+        };
+        let installed = match filled {
+            Ok(compose) => self.create(job, name, &dir, &compose, from_store).await,
+            Err(error) => Err(error),
+        };
+        if installed.is_err() {
+            fs::remove_dir_all(&dir).await?;
+            self.store.forget_service(name).await?;
+        }
+        installed
+    }
+
+    async fn create(
+        &self,
+        job: &Running,
+        name: &str,
+        dir: &Path,
+        compose: &str,
+        from_store: bool,
+    ) -> Result<()> {
+        write_private(&dir.join(COMPOSE_FILE), compose).await?;
+        self.compose(name, &["config", "--quiet"]).await?;
+        if from_store {
+            self.contained(name).await?;
+        }
+        self.match_mode(name, dir).await?;
+        let started = async {
+            self.download(job, name).await?;
+            job.step("starting");
+            self.compose(name, &["up", "--detach", "--remove-orphans"])
+                .await?;
+            self.settle(job, name).await
+        }
+        .await;
+        if started.is_err()
+            && let Err(error) = self.compose(name, &["down", "--remove-orphans"]).await
+        {
+            tracing::warn!(name, %error, "cleaning up a failed install");
+        }
+        started
+    }
+
+    async fn download(&self, job: &Running, name: &str) -> Result<()> {
+        if let Some(free) = free_space(&self.dir)
+            && free < MIN_FREE
+        {
+            return Err(AppError::Api(StatusCode::INSUFFICIENT_STORAGE, "low_disk"));
+        }
+        job.step("downloading");
+        let pull = Mutex::new(Pull::default());
+        let unpacking = Mutex::new(false);
+        let report = |pull: &Pull| {
+            let mut unpacking = unpacking.lock().unwrap();
+            if *unpacking {
+                return;
+            }
+            if pull.downloaded() {
+                *unpacking = true;
+                job.step("unpacking");
+            } else if let Some(progress) = pull.progress() {
+                job.progress(progress);
+            }
+        };
+        let pulling = self.compose_lines(
+            name,
+            &["--progress", "json", "pull", "--ignore-buildable"],
+            |line| {
+                let mut pull = pull.lock().unwrap();
+                pull.line(line);
+                report(&pull);
+            },
+        );
+        let sizes = async {
+            let sizes = self.layer_sizes(name).await;
+            let mut pull = pull.lock().unwrap();
+            pull.sizes(sizes);
+            report(&pull);
+        };
+        tokio::pin!(pulling);
+        let success = tokio::select! {
+            success = &mut pulling => success,
+            () = sizes => pulling.await,
+        }?;
+        if !success {
+            return Err(crate::failed::compose(pull.lock().unwrap().problem()));
+        }
+        let config = self.config(name).await?;
+        let builds = config["services"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, part)| part.get("build").is_some());
+        if builds {
+            job.step("building");
+            self.compose(name, &["build", "--pull"]).await?;
+        }
+        Ok(())
+    }
+
+    async fn layer_sizes(&self, name: &str) -> HashMap<String, u64> {
+        let Ok(arch) = self.docker.arch().await else {
+            return HashMap::new();
+        };
+        let Ok(images) = self.compose_output(name, &["config", "--images"]).await else {
+            return HashMap::new();
+        };
+        let images = String::from_utf8_lossy(&images);
+        let mut lookups = tokio::task::JoinSet::new();
+        for image in images.lines().map(str::trim).filter(|i| !i.is_empty()) {
+            let lookup = Lookup {
+                program: self.program.clone(),
+                socket: self.docker.socket.clone(),
+            };
+            let (image, arch) = (image.to_owned(), arch.clone());
+            lookups.spawn(async move { lookup.sizes(&image, &arch).await });
+        }
+        let mut sizes = HashMap::new();
+        while let Some(found) = lookups.join_next().await {
+            sizes.extend(found.unwrap_or_default());
+        }
+        sizes
+    }
+
+    async fn settle(&self, job: &Running, name: &str) -> Result<()> {
+        job.step("checking");
+        let project = format!("{PREFIX}{name}");
+        let started = Instant::now();
+        let mut steady: Option<Instant> = None;
+        loop {
+            let containers: Vec<_> = self
+                .docker
+                .containers()
+                .await?
+                .into_iter()
+                .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
+                .collect();
+            if health(&containers) {
+                let since = *steady.get_or_insert_with(Instant::now);
+                if since.elapsed() >= self.steady_for {
+                    return Ok(());
+                }
+            } else {
+                steady = None;
+            }
+            if started.elapsed() >= self.settle_within {
+                let logs = self
+                    .compose_output(name, &["logs", "--no-color", "--tail", "30"])
+                    .await
+                    .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+                    .unwrap_or_default();
+                return Err(crate::failed::compose(format!(
+                    "{name} didn't stay running.\n\n{logs}"
+                )));
+            }
+            tokio::time::sleep(SETTLE_POLL.min(self.settle_within)).await;
+        }
+    }
+
+    async fn record(&self, name: &str, template: &str, from: FromStore) -> Result<String> {
+        let mut values = Values {
+            version: from.version.clone(),
+            port: self.free_port().await?,
+            timezone: from.timezone,
+            secrets: BTreeMap::new(),
+            settings: from.settings,
+            domain: from.domain,
+        };
+        let compose = template::fill(template, &mut values)?;
+        self.save(name, from.version, &values).await?;
+        Ok(compose)
+    }
+
+    async fn save(&self, name: &str, version: String, values: &Values) -> Result<()> {
+        let install = Install {
+            name: name.to_owned(),
+            version,
+            port: values.port,
+            secrets: serde_json::to_string(&values.secrets).map_err(AppError::internal)?,
+            settings: serde_json::to_string(&values.settings).map_err(AppError::internal)?,
+        };
+        self.store.save_install(&install).await
+    }
+
+    pub async fn stats(&self, name: &str) -> Result<Vec<serde_json::Value>> {
+        self.service_dir(name)?;
+        let project = format!("{PREFIX}{name}");
+        let containers: Vec<Container> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
+            .collect();
+        let measured = futures_util::future::join_all(containers.iter().map(|container| async {
+            let running = container.state == "running";
+            let stats = if running {
+                self.docker.stats(&container.id).await.ok()
+            } else {
+                None
+            };
+            let inspected = self.docker.inspect(&container.id).await.ok();
+            let part = container
+                .labels
+                .get("com.docker.compose.service")
+                .cloned()
+                .unwrap_or_else(|| container.names.first().cloned().unwrap_or_default());
+            serde_json::json!({
+                "container": part,
+                "state": container.state,
+                "status": container.status,
+                "cpu_percent": stats.as_ref().and_then(cpu_percent),
+                "memory_bytes": stats.as_ref().and_then(memory_used),
+                "memory_limit": stats.as_ref().and_then(|s| s["memory_stats"]["limit"].as_u64()),
+                "restarts": inspected.as_ref().and_then(|i| i["RestartCount"].as_u64()),
+            })
+        }))
+        .await;
+        Ok(measured)
+    }
+
+    pub async fn logs(&self, name: &str, tail: u32) -> Result<Vec<serde_json::Value>> {
+        self.installed(name).await?;
+        let tail = tail.clamp(1, 1000).to_string();
+        let output = self
+            .compose_output(
+                name,
+                &["logs", "--no-color", "--timestamps", "--tail", &tail],
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&output)
+            .lines()
+            .filter_map(|line| {
+                let (part, rest) = line.split_once(" | ").unwrap_or(("", line));
+                let (at, text) = rest.split_once(' ').unwrap_or(("", rest));
+                (!text.is_empty() || !at.is_empty()).then(|| {
+                    serde_json::json!({
+                        "container": part.trim(),
+                        "at": at,
+                        "text": text.chars().take(2000).collect::<String>(),
+                    })
+                })
+            })
+            .collect())
+    }
+
+    pub async fn exists(&self, name: &str) -> bool {
+        match self.service_dir(name) {
+            Ok(dir) => fs::try_exists(dir.join(COMPOSE_FILE))
+                .await
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn is_deployed(&self, name: &str) -> Result<bool> {
+        Ok(self.store.deployed().await?.iter().any(|d| d.name == name))
+    }
+
+    pub async fn mark_deployed(&self, deployed: &crate::store::DeployedService) -> Result<()> {
+        self.service_dir(&deployed.name)?;
+        self.store.set_deployed(deployed).await
+    }
+
+    pub async fn redeploy(&self, job: Running, name: &str, compose: &str) -> Result<()> {
+        let result = self.redeploy_now(&job, name, compose).await;
+        job.finish(&result);
+        result
+    }
+
+    async fn redeploy_now(&self, job: &Running, name: &str, compose: &str) -> Result<()> {
+        let _guard = self.lock(name).await;
+        let dir = self.installed(name).await?;
+        let path = dir.join(COMPOSE_FILE);
+        let previous = fs::read_to_string(&path).await?;
+        fs::remove_file(&path).await?;
+        write_private(&path, compose).await?;
+        let applied = async {
+            self.compose(name, &["config", "--quiet"]).await?;
+            self.match_mode(name, &dir).await?;
+            self.download(job, name).await?;
+            job.step("starting");
+            self.compose(name, &["up", "--detach", "--build", "--remove-orphans"])
+                .await?;
+            self.settle(job, name).await
+        }
+        .await;
+        if applied.is_err() {
+            fs::remove_file(&path).await?;
+            write_private(&path, &previous).await?;
+            if let Err(error) = self
+                .compose(name, &["up", "--detach", "--remove-orphans"])
+                .await
+            {
+                tracing::warn!(%error, service = name, "putting the previous version back");
+            }
+        }
+        applied
+    }
+
+    pub async fn update(
+        &self,
+        job: Running,
+        name: &str,
+        template: &str,
+        to: FromStore,
+    ) -> Result<()> {
+        let result = self.update_now(&job, name, template, to).await;
+        job.finish(&result);
+        result
+    }
+
+    async fn update_now(
+        &self,
+        job: &Running,
+        name: &str,
+        template: &str,
+        to: FromStore,
+    ) -> Result<()> {
+        let _guard = self.lock(name).await;
+        let dir = self.installed(name).await?;
+        let saved = self
+            .store
+            .installs()
+            .await?
+            .into_iter()
+            .find(|i| i.name == name);
+        let saved = saved.ok_or(AppError::Api(StatusCode::CONFLICT, "not_from_store"))?;
+        let mut settings: BTreeMap<String, String> =
+            serde_json::from_str(&saved.settings).unwrap_or_default();
+        settings.extend(to.settings);
+        let changing_version = !to.version.is_empty() && to.version != saved.version;
+        let version = if to.version.is_empty() {
+            saved.version
+        } else {
+            to.version
+        };
+        let mut values = Values {
+            version: version.clone(),
+            port: saved.port,
+            timezone: to.timezone,
+            secrets: serde_json::from_str(&saved.secrets).unwrap_or_default(),
+            settings,
+            domain: to.domain,
+        };
+        let compose = template::fill(template, &mut values)?;
+        let running = self
+            .list()
+            .await?
+            .iter()
+            .any(|a| a.name == name && a.is_up());
+        let (current, previous) = (dir.join(COMPOSE_FILE), dir.join(PREVIOUS_FILE));
+        if fs::try_exists(&previous).await? {
+            fs::remove_file(&previous).await?;
+        }
+        fs::rename(&current, &previous).await?;
+        write_private(&current, &compose).await?;
+        let switched = async {
+            self.compose(name, &["config", "--quiet"]).await?;
+            self.contained(name).await?;
+            self.match_mode(name, &dir).await?;
+            self.download(job, name).await?;
+            if changing_version {
+                let before = fs::read_to_string(&previous).await?;
+                self.back_up_locked(job, name, &before, BackupKind::BeforeUpdate, true)
+                    .await?;
+            }
+            if running {
+                job.step("starting");
+                self.compose(name, &["up", "--detach", "--remove-orphans"])
+                    .await?;
+                self.settle(job, name).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = switched {
+            job.step("restoring");
+            fs::remove_file(&current).await?;
+            fs::rename(&previous, &current).await?;
+            if let Err(error) = self.restore(name, &dir, running).await {
+                tracing::warn!(%error, service = name, "going back to the previous version");
+            }
+            return Err(error);
+        }
+        fs::remove_file(&previous).await?;
+        self.save(name, version, &values).await
+    }
+
+    async fn restore(&self, name: &str, dir: &Path, running: bool) -> Result<()> {
+        self.match_mode(name, dir).await?;
+        if running {
+            self.compose(name, &["up", "--detach", "--remove-orphans"])
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn recover(&self) -> Result<()> {
+        let Ok(mut entries) = fs::read_dir(&self.dir).await else {
+            return Ok(());
+        };
+        let project_names: HashSet<String> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter_map(|c| c.labels.get(PROJECT_LABEL).cloned())
+            .collect();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let previous = entry.path().join(PREVIOUS_FILE);
+            if !valid_name(&name) || !fs::try_exists(&previous).await? {
+                continue;
+            }
+            let _guard = self.lock(&name).await;
+            tracing::warn!(service = name, "an update didn't finish, going back");
+            fs::rename(&previous, entry.path().join(COMPOSE_FILE)).await?;
+            let running = project_names.contains(&format!("{PREFIX}{name}"));
+            if let Err(error) = self.restore(&name, &entry.path(), running).await {
+                tracing::warn!(%error, service = name, "going back to the previous version");
+            }
+        }
+        Ok(())
+    }
+
+    async fn installed(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.service_dir(name)?;
+        if !fs::try_exists(dir.join(COMPOSE_FILE)).await? {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "service_not_found"));
+        }
+        Ok(dir)
+    }
+
+    pub async fn remove(&self, job: Running, name: &str, delete_volumes: bool) -> Result<()> {
+        let result = async {
+            let _guard = self.lock(name).await;
+            let dir = self.installed(name).await?;
+            job.step("removing");
+            let mut args = vec!["down", "--remove-orphans"];
+            if delete_volumes {
+                args.push("--volumes");
+            }
+            self.compose(name, &args).await?;
+            fs::remove_dir_all(&dir).await?;
+            if delete_volumes {
+                self.forget_backups(name).await?;
+            }
+            self.store.forget_service(name).await
+        }
+        .await;
+        job.finish(&result);
+        result
+    }
+
+    pub async fn action(&self, job: Running, name: &str, action: &str) -> Result<()> {
+        let result = async {
+            let args: &[&str] = match action {
+                "start" => &["up", "--detach"],
+                "stop" => &["stop"],
+                "restart" => &["restart"],
+                _ => return Err(AppError::Api(StatusCode::BAD_REQUEST, "unknown_action")),
+            };
+            let _guard = self.lock(name).await;
+            let dir = self.installed(name).await?;
+            if action == "start" {
+                self.match_mode(name, &dir).await?;
+            }
+            job.step(if action == "stop" {
+                "stopping"
+            } else {
+                "starting"
+            });
+            self.compose(name, args).await
+        }
+        .await;
+        job.finish(&result);
+        result
+    }
+
+    async fn contained(&self, name: &str) -> Result<()> {
+        let config = self
+            .compose_output(name, &["config", "--format", "json", "--no-env-resolution"])
+            .await?;
+        let config: Value = serde_json::from_slice(&config).map_err(AppError::internal)?;
+        let dir = self.service_dir(name)?;
+        let real = fs::canonicalize(&dir).await.unwrap_or_else(|_| dir.clone());
+        let dirs = [dir.to_string_lossy(), real.to_string_lossy()];
+        let dirs: Vec<&str> = dirs.iter().map(|d| d.trim_end_matches('/')).collect();
+        contain::check(&config, &format!("{PREFIX}{name}"), &dirs).map_err(|reason| {
+            tracing::warn!(service = name, reason, "refused a store service");
+            crate::failed::compose(format!("This service isn't allowed to {reason}"))
+        })
+    }
+
+    async fn match_mode(&self, name: &str, dir: &Path) -> Result<()> {
+        let path = dir.join(CLOSED_FILE);
+        let mesh = dir.join(MESH_FILE);
+        for file in [&path, &mesh] {
+            if fs::try_exists(file).await? {
+                fs::remove_file(file).await?;
+            }
+        }
+        let meshed = self.store.deployed().await?.iter().any(|d| d.name == name);
+        let closed = self.closed(name).await?;
+        if !closed && !meshed {
+            return Ok(());
+        }
+        let config = self
+            .compose_output(name, &["config", "--format", "json"])
+            .await?;
+        let config: Value = serde_json::from_slice(&config).map_err(AppError::internal)?;
+        if closed {
+            write_private(&path, &closed_ports(&config)?).await?;
+        }
+        if meshed && let Some(overlay) = mesh_overlay(&config) {
+            self.mesh_network().await?;
+            write_private(&mesh, &overlay).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn mesh_network(&self) -> Result<String> {
+        let gateway = |found: Vec<u8>| String::from_utf8_lossy(&found).trim().to_owned();
+        let format = "{{range .IPAM.Config}}{{.Gateway}}{{end}}";
+        if let Ok(found) = self
+            .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
+            .await
+        {
+            return Ok(gateway(found));
+        }
+        let _ = self
+            .docker(&["network", "create", "--driver", "bridge", MESH_NETWORK])
+            .await;
+        let found = self
+            .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
+            .await?;
+        Ok(gateway(found))
+    }
+
+    pub async fn mesh_ports(&self, name: &str) -> Result<Vec<u16>> {
+        self.service_dir(name)?;
+        let project = format!("{PREFIX}{name}");
+        let mut ports: Vec<u16> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")
+            .flat_map(|c| c.ports)
+            .filter(|p| p.protocol == "tcp")
+            .map(|p| p.private)
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        Ok(ports)
+    }
+
+    pub async fn mesh_address(
+        &self,
+        name: &str,
+        port: u16,
+    ) -> Result<Option<std::net::SocketAddr>> {
+        self.service_dir(name)?;
+        let project = format!("{PREFIX}{name}");
+        let offering: Vec<Container> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")
+            .filter(|c| ready(std::slice::from_ref(c)))
+            .filter(|c| {
+                c.ports
+                    .iter()
+                    .any(|p| p.private == port && p.protocol == "tcp")
+            })
+            .collect();
+        for container in offering {
+            let inspected = self.docker.inspect(&container.id).await?;
+            let networks = inspected["NetworkSettings"]["Networks"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let address = networks
+                .get(MESH_NETWORK)
+                .into_iter()
+                .chain(networks.values())
+                .filter_map(|n| n["IPAddress"].as_str())
+                .find_map(|ip| ip.parse::<std::net::IpAddr>().ok());
+            if let Some(ip) = address {
+                return Ok(Some(std::net::SocketAddr::new(ip, port)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn reconcile(&self) -> Result<()> {
+        for service in self.list().await? {
+            let dir = self.dir.join(&service.name);
+            let _guard = self.lock(&service.name).await;
+            if !fs::try_exists(dir.join(COMPOSE_FILE)).await? {
+                continue;
+            }
+            let closed = self.closed(&service.name).await?;
+            if fs::try_exists(dir.join(CLOSED_FILE)).await? == closed {
+                continue;
+            }
+            if let Err(error) = self.apply(&service.name, &dir, service.is_up()).await {
+                if fs::try_exists(dir.join(CLOSED_FILE)).await? == closed {
+                    self.undo(&dir, closed).await?;
+                }
+                tracing::warn!(%error, service = service.name, "changing which ports are open");
+            }
+        }
+        Ok(())
+    }
+
+    async fn undo(&self, dir: &Path, closed: bool) -> Result<()> {
+        let path = dir.join(CLOSED_FILE);
+        if closed {
+            fs::remove_file(&path).await?;
+        } else {
+            write_private(&path, "services: {}\n").await?;
+        }
+        Ok(())
+    }
+
+    pub async fn keep_reconciled(self: Arc<Self>) {
+        loop {
+            if let Err(error) = self.reconcile().await {
+                tracing::debug!(%error, "checking which ports are open");
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    }
+
+    async fn compose(&self, name: &str, args: &[&str]) -> Result<()> {
+        self.compose_output(name, args).await.map(drop)
+    }
+
+    async fn compose_lines(
+        &self,
+        name: &str,
+        args: &[&str],
+        mut each: impl FnMut(&str),
+    ) -> Result<bool> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut command = self.compose_command(name, args).await?;
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let work = async {
+            let mut child = command.spawn()?;
+            if let Some(stderr) = child.stderr.take() {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Some(line) = lines.next_line().await? {
+                    each(&line);
+                }
+            }
+            Ok::<_, AppError>(child.wait().await?.success())
+        };
+        timeout(TIMEOUT, work)
+            .await
+            .map_err(|_| crate::failed::compose("docker compose timed out".into()))?
+    }
+
+    async fn compose_output(&self, name: &str, args: &[&str]) -> Result<Vec<u8>> {
+        output(self.compose_command(name, args).await?).await
+    }
+
+    async fn compose_command(&self, name: &str, args: &[&str]) -> Result<Command> {
+        let dir = self.dir.join(name);
+        let closed = dir.join(CLOSED_FILE);
+        let mut command = Command::new(&self.program);
+        command
+            .arg("compose")
+            .args(["--project-name", &format!("{PREFIX}{name}")])
+            .arg("--project-directory")
+            .arg(&dir)
+            .arg("--file")
+            .arg(dir.join(COMPOSE_FILE));
+        if fs::try_exists(&closed).await? {
+            command.arg("--file").arg(&closed);
+        }
+        let mesh = dir.join(MESH_FILE);
+        if fs::try_exists(&mesh).await? {
+            command.arg("--file").arg(&mesh);
+        }
+        command.args(args);
+        Ok(self.run(command))
+    }
+
+    fn run(&self, command: Command) -> Command {
+        docker_env(command, &self.docker.socket)
+    }
+}
+
+async fn output(mut command: Command) -> Result<Vec<u8>> {
+    let output = timeout(TIMEOUT, command.output())
+        .await
+        .map_err(|_| crate::failed::compose("docker compose timed out".into()))??;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(crate::failed::compose(
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    ))
+}
+
+fn cpu_percent(stats: &serde_json::Value) -> Option<f64> {
+    let total = |key: &str| stats[key]["cpu_usage"]["total_usage"].as_f64();
+    let system = |key: &str| stats[key]["system_cpu_usage"].as_f64();
+    let cpu = total("cpu_stats")? - total("precpu_stats").unwrap_or(0.0);
+    let whole = system("cpu_stats")? - system("precpu_stats").unwrap_or(0.0);
+    let cores = stats["cpu_stats"]["online_cpus"].as_f64().unwrap_or(1.0);
+    (whole > 0.0 && cpu >= 0.0).then(|| cpu / whole * cores * 100.0)
+}
+
+fn memory_used(stats: &serde_json::Value) -> Option<u64> {
+    let memory = &stats["memory_stats"];
+    let usage = memory["usage"].as_u64()?;
+    let cache = memory["stats"]["inactive_file"]
+        .as_u64()
+        .or_else(|| memory["stats"]["total_inactive_file"].as_u64())
+        .unwrap_or(0);
+    Some(usage.saturating_sub(cache))
+}
+
+fn docker_env(mut command: Command, socket: &Path) -> Command {
+    command
+        .env_clear()
+        .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+        .kill_on_drop(true);
+    for key in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+struct Lookup {
+    program: PathBuf,
+    socket: PathBuf,
+}
+
+impl Lookup {
+    async fn sizes(&self, image: &str, arch: &str) -> HashMap<String, u64> {
+        let Some(manifest) = self.manifest(image).await else {
+            return HashMap::new();
+        };
+        if manifest.get("layers").is_some() {
+            return pull::manifest_sizes(&manifest);
+        }
+        let Some(digest) = pull::platform_digest(&manifest, arch) else {
+            return HashMap::new();
+        };
+        let reference = format!("{}@{digest}", pull::repository(image));
+        self.manifest(&reference)
+            .await
+            .map(|manifest| pull::manifest_sizes(&manifest))
+            .unwrap_or_default()
+    }
+
+    async fn manifest(&self, reference: &str) -> Option<Value> {
+        let mut command = Command::new(&self.program);
+        command.args(["manifest", "inspect", reference]);
+        let output = timeout(MANIFEST_TIMEOUT, docker_env(command, &self.socket).output())
+            .await
+            .ok()?
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| serde_json::from_slice(&output.stdout).ok())
+            .flatten()
+    }
+}
+
+async fn write_private(path: &Path, content: &str) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    file.write_all(content.as_bytes()).await?;
+    file.sync_all().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(state: &str, status: &str) -> Container {
+        serde_json::from_value(json!({
+            "Id": "c", "Names": ["/c"], "Image": "i", "State": state, "Status": status,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn healthy_means_running_and_not_failing_a_health_check() {
+        let up = container("running", "Up 5 seconds");
+        assert!(health(std::slice::from_ref(&up)));
+        assert!(health(&[
+            up.clone(),
+            container("running", "Up 1 minute (healthy)")
+        ]));
+        assert!(health(&[
+            up.clone(),
+            container("exited", "Exited (0) 3 seconds ago")
+        ]));
+        assert!(!health(&[]));
+        assert!(!health(&[container("exited", "Exited (0) 3 seconds ago")]));
+        assert!(!health(&[
+            up.clone(),
+            container("restarting", "Restarting (1) 2 seconds ago")
+        ]));
+        assert!(!health(&[
+            up.clone(),
+            container("exited", "Exited (137) 1 second ago")
+        ]));
+        assert!(!health(&[container(
+            "running",
+            "Up 3 seconds (health: starting)"
+        )]));
+        assert!(!health(&[container("running", "Up 2 minutes (unhealthy)")]));
+    }
+
+    #[test]
+    fn joins_every_service_to_the_mesh_and_keeps_its_networks() {
+        let config = json!({
+            "services": {
+                "api": { "networks": { "default": null, "backend": null } },
+                "db": {},
+                "host": { "network_mode": "host" },
+            }
+        });
+        let overlay: Value = serde_json::from_str(&mesh_overlay(&config).unwrap()).unwrap();
+        assert_eq!(
+            overlay["services"]["api"]["networks"],
+            json!({ "default": {}, "backend": {}, "innos-mesh": {} })
+        );
+        assert_eq!(
+            overlay["services"]["db"]["networks"],
+            json!({ "default": {}, "innos-mesh": {} })
+        );
+        assert!(overlay["services"].get("host").is_none());
+        assert_eq!(overlay["networks"]["innos-mesh"]["external"], true);
+        assert!(
+            mesh_overlay(&json!({ "services": { "h": { "network_mode": "host" } } })).is_none()
+        );
+    }
+
+    #[test]
+    fn names_cannot_leave_the_services_folder() {
+        assert!(valid_name("jellyfin-2"));
+        for bad in ["", "..", "a/b", "-x", "x-", "A", "a_b", &"a".repeat(64)] {
+            assert!(!valid_name(bad));
+        }
+    }
+}

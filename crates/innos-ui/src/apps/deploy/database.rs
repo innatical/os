@@ -425,7 +425,7 @@ impl DatabasePage {
             return;
         };
         let place = if Some(&target) != writer.as_ref() {
-            "Ran on the standby, so it doesn't slow down the app."
+            "Ran on the standby, so it doesn't slow down the service."
         } else if self.write {
             "Ran on the copy that takes writes."
         } else {
@@ -893,14 +893,14 @@ impl DatabasePage {
                 .plan
                 .steps
                 .iter()
-                .filter(|s| s.app == item.name)
+                .filter(|s| s.service == item.name)
                 .cloned()
                 .collect(),
             notes: view
                 .plan
                 .notes
                 .iter()
-                .filter(|n| n.app == item.name)
+                .filter(|n| n.service == item.name)
                 .cloned()
                 .collect(),
         };
@@ -1755,7 +1755,7 @@ impl DatabasePage {
         let mine: Vec<Backup> = backups
             .iter()
             .flatten()
-            .filter(|b| b.app == item.name)
+            .filter(|b| b.service == item.name)
             .cloned()
             .collect();
         let writer_name = writer

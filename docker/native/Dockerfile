@@ -1,4 +1,4 @@
-ARG BASE=innos-shell-dev
+ARG BASE=innos-desktop-dev
 FROM $BASE
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential pkg-config ca-certificates curl libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers libxkbcommon-dev libwayland-dev \

@@ -91,7 +91,7 @@ fn admin_warning(
         .child(checkbox("sure", sure, theme.destructive, theme).mt(px(2.)))
         .child(div().min_w_0().child(
             pick(
-                "I understand admins can do anything on this server, including deleting apps, files and other people, and running commands as root.",
+                "I understand admins can do anything on this server, including deleting services, files and other people, and running commands as root.",
                 "I understand admins can do anything on this computer, including deleting apps, files and other people, and running commands as root.",
             ),
         ))

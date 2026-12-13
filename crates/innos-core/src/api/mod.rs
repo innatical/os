@@ -4,7 +4,7 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, RawQuery, Request, State,
+        ConnectInfo, DefaultBodyLimit, FromRef, FromRequestParts, Path, Query, RawQuery, Request, State,
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     middleware::{Next, from_fn_with_state, map_response},
@@ -25,65 +25,100 @@ use crate::{
     people,
     ratelimit::Limiter,
     seats::Seat,
-    store::{DevToken, Mode, User},
+    store::{Mode, User},
     system,
     update::{self, Updater},
-    web,
 };
-#[cfg(feature = "server")]
-use crate::{
-    apps::{App, Apps, Backup, BackupKind, FromStore, Opens, Others},
-    dav,
-    docker::{Container, Docker},
-    jobs::Job,
-    remote::{Remote, View},
-    store::{AppAccess, FilePassword, Schedule, Screen},
-    template,
-};
-
-#[cfg(feature = "server")]
-mod backups;
-#[cfg(feature = "server")]
-mod packages;
-#[cfg(feature = "server")]
-mod server;
-
-#[cfg(feature = "server")]
-pub use server::{relayed, relayed_json};
+pub use crate::vault::Boxed;
 
 const CSP: &str = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; \
                    frame-ancestors 'none'; object-src 'none'";
 
 pub struct Server {
+    pub role: Arc<dyn Role>,
     pub auth: Auth,
-    #[cfg(feature = "server")]
-    pub apps: Arc<Apps>,
-    #[cfg(feature = "server")]
-    pub docker: Arc<Docker>,
     pub limiter: Limiter,
     pub cloud: Arc<Cloud>,
-    #[cfg(feature = "server")]
-    pub remote: Arc<Remote>,
     pub native: Arc<Native>,
     pub files: Files,
     pub updater: Updater,
     pub data_dir: PathBuf,
-    #[cfg(feature = "server")]
-    pub embeds: Arc<crate::embeds::Embeds>,
-    #[cfg(feature = "server")]
-    pub cluster: Arc<crate::cluster::Cluster>,
-    #[cfg(feature = "server")]
-    pub sync: Arc<crate::sync::Syncer>,
-    #[cfg(feature = "server")]
-    pub deployer: crate::deploy::run::Deployer,
-    #[cfg(feature = "server")]
-    pub packages: Arc<crate::packages::Packages>,
     pub vaults: Arc<crate::vault::Vaults>,
     pub linux: crate::linux::Linux,
     pub seats: Arc<crate::seats::Seats>,
 }
 
-type AppState = Arc<Server>;
+pub type AppState = Arc<Server>;
+
+pub struct Standing {
+    pub cloud_url: Option<String>,
+    pub edition: crate::edition::Edition,
+    pub cluster: Option<Value>,
+}
+
+pub trait Role: Send + Sync {
+    fn server(&self) -> bool;
+
+    fn standing<'a>(&'a self, server: &'a Server, cloud: bool) -> Boxed<'a, Standing>;
+
+    fn containers(&self) -> Boxed<'_, BTreeMap<String, String>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+
+    fn linked(&self) -> Option<&dyn Linked> {
+        None
+    }
+}
+
+/// A machine linked as a whole to one innatical account, whose people are its owner and the members they invite.
+pub trait Linked: Send + Sync {
+    fn linux_name<'a>(&'a self, user: &'a User) -> Boxed<'a, Result<Option<String>>>;
+    fn person_for_linux<'a>(&'a self, name: &'a str) -> Boxed<'a, Result<Option<User>>>;
+    fn is_owner<'a>(&'a self, user: &'a User) -> Boxed<'a, Result<bool>>;
+    fn set_owner_account<'a>(&'a self, name: &'a str) -> Boxed<'a, Result<()>>;
+    fn people<'a>(&'a self, me: &'a User) -> Boxed<'a, Result<Vec<PersonView>>>;
+    fn invite<'a>(&'a self, server: &'a Server, person: NewPerson) -> Boxed<'a, Result<StatusCode>>;
+    fn person_account<'a>(&'a self, me: &'a User, id: &'a str) -> Boxed<'a, Result<String>>;
+    fn set_role<'a>(&'a self, id: &'a str, role: &'a str) -> Boxed<'a, Result<bool>>;
+    fn remove<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<()>>;
+}
+
+impl Server {
+    pub async fn linked(&self) -> Result<Option<&dyn Linked>> {
+        Ok(match self.auth.mode().await? {
+            Mode::Cloud => self.role.linked(),
+            Mode::Local | Mode::Setup => None,
+        })
+    }
+
+    pub async fn linux_name(&self, user: &User) -> Result<Option<String>> {
+        match self.auth.mode().await? {
+            Mode::Local => Ok(Some(user.username.clone())),
+            Mode::Setup => Ok(None),
+            Mode::Cloud => match self.role.linked() {
+                Some(linked) => linked.linux_name(user).await,
+                None => Ok(None),
+            },
+        }
+    }
+
+    pub async fn person_for_linux(&self, name: &str) -> Result<Option<User>> {
+        match self.auth.mode().await? {
+            Mode::Local => self.auth.store().user_named(name).await,
+            Mode::Setup => Ok(None),
+            Mode::Cloud => match self.role.linked() {
+                Some(linked) => linked.person_for_linux(name).await,
+                None => Ok(None),
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Extra {
+    pub api: Router,
+    pub root: Router,
+}
 
 #[derive(Clone)]
 pub struct CloudUser(pub User, pub Option<i64>);
@@ -91,16 +126,12 @@ pub struct CloudUser(pub User, pub Option<i64>);
 #[derive(Clone)]
 pub struct Forwarded(pub User);
 
-pub fn setup_router(server: Arc<Server>) -> Router {
-    let api = Router::new()
-        .route("/status", get(status))
-        .route("/setup/check", post(setup_check));
-    #[cfg(feature = "server")]
-    let api = server::setup_routes(api);
-    finish(api, server, false)
+pub fn status_router(server: Arc<Server>, extra: Router, root: Router) -> Router {
+    let api = Router::new().route("/status", get(status));
+    finish(api, server, extra, root)
 }
 
-pub fn router(server: Arc<Server>) -> Router {
+pub fn router(server: Arc<Server>, extra: Extra) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/setup", post(setup))
@@ -134,6 +165,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/linux/{id}/update", post(linux_update))
         .route("/linux/check", post(linux_check))
         .route("/linux/app/{id}", get(linux_app))
+        .route("/store/desktop", get(desktop_store))
         .route(
             "/native",
             get(list_native)
@@ -152,14 +184,6 @@ pub fn router(server: Arc<Server>) -> Router {
         )
         .route("/people", get(people).post(add_person))
         .route("/people/{id}", put(change_person).delete(remove_person))
-        .route("/dev/tokens", get(list_dev_tokens).post(create_dev_token))
-        .route("/dev/tokens/{id}", delete(delete_dev_token))
-        .route("/dev/check", get(dev_check))
-        .route(
-            "/dev/apps",
-            post(dev_install).layer(DefaultBodyLimit::max(native::MAX_BUNDLE)),
-        )
-        .route("/dev/apps/{id}", delete(dev_uninstall))
         .route("/native/{id}/view", post(native_view))
         .route("/native/{id}/search", post(native_search))
         .route("/native/{id}/widgets/{name}", post(native_widget))
@@ -194,27 +218,22 @@ pub fn router(server: Arc<Server>) -> Router {
             "/secrets/{vault}/{id}",
             get(read_secret).put(change_secret).delete(delete_secret),
         );
-    #[cfg(feature = "server")]
-    let api = backups::routes(packages::routes(server::routes(api)));
-    #[cfg(not(feature = "server"))]
-    let api = api.route("/edition", get(edition).put(set_edition));
-    finish(api, server.clone(), true).layer(from_fn_with_state(server, seat_guard))
+    finish(api, server.clone(), extra.api, extra.root)
+        .layer(from_fn_with_state(server, seat_guard))
 }
 
-fn finish(api: Router<AppState>, server: Arc<Server>, files: bool) -> Router {
+fn finish(api: Router<AppState>, server: Arc<Server>, extra: Router, root: Router) -> Router {
     let api = api
+        .with_state(server)
+        .merge(extra)
         .fallback(async || AppError::Api(StatusCode::NOT_FOUND, "not_found"))
         .layer(map_response(no_store));
     let header = |name: HeaderName, value: &'static str| {
         SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
     };
-    let router = Router::new().nest("/api", api);
-    #[cfg(not(feature = "server"))]
-    let _ = files;
-    #[cfg(feature = "server")]
-    let router = if files { server::dav(router) } else { router };
-    router
-        .fallback_service(get(web::serve))
+    Router::new()
+        .nest("/api", api)
+        .merge(root)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(header(header::X_FRAME_OPTIONS, "DENY"))
@@ -228,7 +247,6 @@ fn finish(api: Router<AppState>, server: Arc<Server>, files: bool) -> Router {
                 tracing::info_span!("http", method = %request.method(), path = request.uri().path())
             }),
         )
-        .with_state(server)
 }
 
 async fn no_store(mut response: Response) -> Response {
@@ -239,7 +257,7 @@ async fn no_store(mut response: Response) -> Response {
     response
 }
 
-struct Token(String);
+pub struct Token(pub String);
 
 impl<S: Sync> FromRequestParts<S> for Token {
     type Rejection = AppError;
@@ -255,11 +273,11 @@ impl<S: Sync> FromRequestParts<S> for Token {
     }
 }
 
-struct SignedIn;
+pub struct SignedIn;
 
-struct Admin;
+pub struct Admin;
 
-async fn current_user(parts: &mut Parts, state: &AppState) -> Result<User> {
+pub async fn current_user(parts: &mut Parts, state: &AppState) -> Result<User> {
     if let Some(CloudUser(user, _)) = parts.extensions.get::<CloudUser>() {
         return Ok(user.clone());
     }
@@ -271,20 +289,28 @@ async fn current_user(parts: &mut Parts, state: &AppState) -> Result<User> {
     user.ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))
 }
 
-impl FromRequestParts<AppState> for SignedIn {
+impl<S: Send + Sync> FromRequestParts<S> for SignedIn
+where
+    AppState: FromRef<S>,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let state = &AppState::from_ref(state);
         current_user(parts, state).await.map(|_| Self)
     }
 }
 
-struct Reader(Files);
+pub struct Reader(pub Files);
 
-impl FromRequestParts<AppState> for Reader {
+impl<S: Send + Sync> FromRequestParts<S> for Reader
+where
+    AppState: FromRef<S>,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let state = &AppState::from_ref(state);
         let key = files::query_values(parts.uri.query().unwrap_or_default(), "key")
             .and_then(|keys| keys.into_iter().next());
         let user = match key {
@@ -296,18 +322,22 @@ impl FromRequestParts<AppState> for Reader {
     }
 }
 
-struct Drive(Files, User);
+pub struct Drive(pub Files, pub User);
 
-impl FromRequestParts<AppState> for Drive {
+impl<S: Send + Sync> FromRequestParts<S> for Drive
+where
+    AppState: FromRef<S>,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let state = &AppState::from_ref(state);
         let user = current_user(parts, state).await?;
         Ok(Self(drive(state, &user, system_files(parts)).await?, user))
     }
 }
 
-fn system_files(parts: &Parts) -> bool {
+pub fn system_files(parts: &Parts) -> bool {
     files::query_values(parts.uri.query().unwrap_or_default(), "system")
         .is_some_and(|values| values.iter().any(|value| value == "1"))
 }
@@ -329,34 +359,28 @@ pub async fn drive(state: &Server, user: &User, system: bool) -> Result<Files> {
     Files::scoped(account.home, account.uid, account.gid).await
 }
 
-struct Developer;
+pub struct Person(pub User);
 
-impl FromRequestParts<AppState> for Developer {
+impl<S: Send + Sync> FromRequestParts<S> for Person
+where
+    AppState: FromRef<S>,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
-        let Token(token) = Token::from_request_parts(parts, state).await?;
-        if state.auth.is_dev_token(&token).await? {
-            return Ok(Self);
-        }
-        Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))
-    }
-}
-
-struct Person(User);
-
-impl FromRequestParts<AppState> for Person {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let state = &AppState::from_ref(state);
         current_user(parts, state).await.map(Self)
     }
 }
 
-impl FromRequestParts<AppState> for Admin {
+impl<S: Send + Sync> FromRequestParts<S> for Admin
+where
+    AppState: FromRef<S>,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let state = &AppState::from_ref(state);
         if current_user(parts, state).await?.role != auth::ADMIN {
             return Err(AppError::Api(StatusCode::FORBIDDEN, "forbidden"));
         }
@@ -378,18 +402,11 @@ async fn status(
         }
         (None, Err(_)) => (None, None),
     };
-    #[cfg(feature = "server")]
-    let (cloud_url, edition, cluster) = (
-        cloud.as_ref().and_then(|_| state.remote.cloud_url()),
-        state.cluster.edition(),
-        state.cluster.summary().await,
-    );
-    #[cfg(not(feature = "server"))]
-    let (cloud_url, edition, cluster) = (
-        None::<String>,
-        crate::edition::load(&state.data_dir),
-        None::<Value>,
-    );
+    let Standing {
+        cloud_url,
+        edition,
+        cluster,
+    } = state.role.standing(&state, cloud.is_some()).await;
     Ok(Json(json!({
         "mode": state.auth.mode().await?,
         "setup_required": state.auth.setup_required().await?,
@@ -399,43 +416,10 @@ async fn status(
         "media_key": media_key,
         "edition": edition,
         "cluster": cluster,
-        "server": cfg!(feature = "server"),
+        "server": state.role.server(),
     })))
 }
 
-struct SetupCode;
-
-impl FromRequestParts<AppState> for SetupCode {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
-        let ConnectInfo(address) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
-            .await
-            .map_err(AppError::internal)?;
-        let code = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Setup "))
-            .unwrap_or_default()
-            .to_owned();
-        #[cfg(feature = "server")]
-        if state.cluster.settled().await {
-            return Err(AppError::Api(StatusCode::CONFLICT, "in_cluster"));
-        }
-        let key = format!("setup:{}", address.ip());
-        state.limiter.peek(&key, 10)?;
-        let checked = state.auth.check_code(&code).await;
-        if checked.is_err() {
-            state.limiter.check(key, 10)?;
-        }
-        checked.map(|()| Self)
-    }
-}
-
-async fn setup_check(_: SetupCode) -> StatusCode {
-    StatusCode::NO_CONTENT
-}
 
 #[derive(Serialize)]
 struct SignedInResponse {
@@ -700,13 +684,12 @@ async fn desktop_user(state: &AppState, token: &str) -> Result<String> {
         .await?
         .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
     state
-        .auth
         .linux_name(&user)
         .await?
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "account_not_found"))
 }
 
-fn forbidden() -> AppError {
+pub fn forbidden() -> AppError {
     AppError::Api(StatusCode::FORBIDDEN, "forbidden")
 }
 
@@ -850,7 +833,7 @@ async fn seat_guard(State(state): State<AppState>, request: Request, next: Next)
             state.auth.user(&credential).await
         };
         let owner = match user {
-            Ok(Some(user)) => state.auth.linux_name(&user).await.ok().flatten(),
+            Ok(Some(user)) => state.linux_name(&user).await.ok().flatten(),
             Ok(None) => continue,
             Err(error) => return error.into_response(),
         };
@@ -921,6 +904,11 @@ async fn linux_update(
 async fn linux_check(State(state): State<AppState>, _: Admin) -> StatusCode {
     state.linux.check();
     StatusCode::ACCEPTED
+}
+
+async fn desktop_store(State(state): State<AppState>, _: SignedIn) -> Result<Response> {
+    let listed = state.cloud.desktop().await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], listed).into_response())
 }
 
 async fn linux_app(
@@ -1055,42 +1043,6 @@ async fn set_windows(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_dev_tokens(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<DevToken>>> {
-    Ok(Json(state.auth.dev_tokens().await?))
-}
-
-#[derive(Deserialize)]
-struct NewDevToken {
-    name: String,
-}
-
-async fn create_dev_token(
-    State(state): State<AppState>,
-    _: Admin,
-    Json(body): Json<NewDevToken>,
-) -> Result<(StatusCode, Json<Value>)> {
-    let name = body.name.trim();
-    if name.is_empty() || name.chars().count() > 60 {
-        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
-    }
-    let (token, secret) = state.auth.create_dev_token(name).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "token": token, "secret": secret })),
-    ))
-}
-
-async fn delete_dev_token(
-    State(state): State<AppState>,
-    _: Admin,
-    Path(id): Path<String>,
-) -> Result<StatusCode> {
-    if !state.auth.delete_dev_token(&id).await? {
-        return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
 #[derive(Deserialize)]
 struct StatsQuery {
     range: Option<String>,
@@ -1119,23 +1071,7 @@ async fn stats_processes(
     _: Admin,
 ) -> Result<Json<crate::stats::Processes>> {
     let mut found = crate::stats::start(&state.data_dir).processes();
-    #[cfg(not(feature = "server"))]
-    let apps = BTreeMap::<String, String>::new();
-    #[cfg(feature = "server")]
-    let apps: BTreeMap<String, String> = state
-        .docker
-        .containers()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|c| {
-            let project = c.labels.get("com.docker.compose.project")?;
-            Some((
-                c.id,
-                project.strip_prefix("innos-").unwrap_or(project).to_owned(),
-            ))
-        })
-        .collect();
+    let apps = state.role.containers().await;
     for process in &mut found.processes {
         process.app = process
             .container
@@ -1143,28 +1079,6 @@ async fn stats_processes(
             .and_then(|id| apps.get(id).cloned());
     }
     Ok(Json(found))
-}
-
-async fn dev_check(_: Developer) -> StatusCode {
-    StatusCode::NO_CONTENT
-}
-
-async fn dev_install(
-    State(state): State<AppState>,
-    _: Developer,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<native::Listing>)> {
-    let work = async move { state.native.install(body.to_vec()).await };
-    Ok((StatusCode::CREATED, Json(to_completion(work).await?)))
-}
-
-async fn dev_uninstall(
-    State(state): State<AppState>,
-    _: Developer,
-    Path(id): Path<String>,
-) -> Result<StatusCode> {
-    state.native.uninstall(&id, false).await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -1320,7 +1234,7 @@ async fn download_file(
 }
 
 #[derive(Deserialize)]
-struct Upload {
+pub struct Upload {
     path: String,
     #[serde(default)]
     replace: bool,
@@ -1384,7 +1298,7 @@ struct Transfer {
     replace: bool,
 }
 
-fn replacing(replace: bool) -> Replace {
+pub fn replacing(replace: bool) -> Replace {
     if replace {
         Replace::ToTrash
     } else {
@@ -1439,7 +1353,6 @@ async fn native_home(state: &Server, user: &User) -> Option<native::Home> {
 
 async fn linux_account(state: &Server, user: &User) -> Result<Option<Account>> {
     Ok(state
-        .auth
         .linux_name(user)
         .await?
         .and_then(|name| state.auth.accounts().find(&name)))
@@ -1463,16 +1376,14 @@ struct AccountView {
     has_password: bool,
 }
 
-async fn cloud_owner(state: &Server, user: &User) -> Result<bool> {
-    let link = state.auth.store().link().await?;
-    Ok(link.is_some_and(|link| link.account_id == user.id))
-}
-
 async fn account(State(state): State<AppState>, Person(user): Person) -> Result<Json<AccountView>> {
-    let cloud = state.auth.mode().await? == Mode::Cloud;
-    let chooses = cloud && cloud_owner(&state, &user).await?;
-    let name = if cloud && !chooses {
-        state.auth.linux_name(&user).await?
+    let linked = state.linked().await?;
+    let chooses = match linked {
+        Some(linked) => linked.is_owner(&user).await?,
+        None => false,
+    };
+    let name = if linked.is_some() && !chooses {
+        state.linux_name(&user).await?
     } else {
         linux_account(&state, &user)
             .await?
@@ -1507,11 +1418,13 @@ async fn set_account(
     if linux_account(&state, &user).await?.is_some() {
         return Err(AppError::Api(StatusCode::CONFLICT, "account_chosen"));
     }
-    let cloud = state.auth.mode().await? == Mode::Cloud;
-    if cloud && !cloud_owner(&state, &user).await? {
+    let linked = state.linked().await?;
+    if let Some(linked) = linked
+        && !linked.is_owner(&user).await?
+    {
         return Err(AppError::Api(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let name = if cloud {
+    let name = if linked.is_some() {
         body.name.trim().to_ascii_lowercase()
     } else {
         user.username.clone()
@@ -1520,7 +1433,7 @@ async fn set_account(
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
     }
     let list = state.auth.accounts();
-    if cloud {
+    if linked.is_some() {
         if body.create {
             list.create(&name, &name, None).await?;
         } else if list.find(&name).is_none() {
@@ -1550,21 +1463,21 @@ async fn set_account(
             state.auth.set_password(&user, &password).await?;
         }
     }
-    if cloud {
-        state.auth.set_linux_user(&name).await?;
+    if let Some(linked) = linked {
+        linked.set_owner_account(&name).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
-struct PersonView {
-    id: String,
-    name: String,
-    role: String,
-    account: Option<String>,
-    owner: bool,
-    pending: bool,
-    me: bool,
+pub struct PersonView {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub account: Option<String>,
+    pub owner: bool,
+    pub pending: bool,
+    pub me: bool,
 }
 
 #[derive(Serialize)]
@@ -1580,30 +1493,10 @@ async fn people(
 ) -> Result<Json<PeopleView>> {
     let store = state.auth.store();
     let mut people = Vec::new();
-    let cloud = state.auth.mode().await? == Mode::Cloud;
-    if cloud {
-        if let Some(link) = store.link().await? {
-            people.push(PersonView {
-                me: me.id == link.account_id,
-                id: link.account_id,
-                name: link.account_email,
-                role: auth::ADMIN.into(),
-                account: store.linux_user().await?,
-                owner: true,
-                pending: false,
-            });
-        }
-        for member in store.members().await? {
-            people.push(PersonView {
-                me: member.account_id.as_deref() == Some(me.id.as_str()),
-                id: member.email.clone(),
-                name: member.email,
-                role: member.role,
-                account: Some(member.linux_user),
-                owner: false,
-                pending: member.account_id.is_none(),
-            });
-        }
+    let linked = state.linked().await?;
+    let cloud = linked.is_some();
+    if let Some(linked) = linked {
+        people = linked.people(&me).await?;
     } else {
         for local in store.locals().await? {
             people.push(PersonView {
@@ -1653,18 +1546,16 @@ async fn confirm_it(
 }
 
 #[derive(Deserialize)]
-struct NewPerson {
-    confirm: Option<String>,
-    role: String,
-    username: Option<String>,
-    password: Option<String>,
-    #[cfg(feature = "server")]
-    email: Option<String>,
-    #[cfg(feature = "server")]
-    account: Option<String>,
+pub struct NewPerson {
+    pub confirm: Option<String>,
+    pub role: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub email: Option<String>,
+    pub account: Option<String>,
 }
 
-fn invalid(code: &'static str) -> AppError {
+pub fn invalid(code: &'static str) -> AppError {
     AppError::Api(StatusCode::BAD_REQUEST, code)
 }
 
@@ -1688,7 +1579,10 @@ async fn add_person(
         address,
     )
     .await?;
-    if state.auth.mode().await? != Mode::Cloud {
+    if let Some(linked) = state.linked().await? {
+        return linked.invite(&state, body).await;
+    }
+    {
         let username = body
             .username
             .unwrap_or_default()
@@ -1703,12 +1597,8 @@ async fn add_person(
             .auth
             .add_local(&username, &password, &body.role)
             .await?;
-        return Ok(StatusCode::CREATED);
+        Ok(StatusCode::CREATED)
     }
-    #[cfg(feature = "server")]
-    return server::invite_person(&state, body).await;
-    #[cfg(not(feature = "server"))]
-    Err(AppError::Api(StatusCode::CONFLICT, "not_linked"))
 }
 
 #[derive(Deserialize)]
@@ -1742,11 +1632,9 @@ async fn change_person(
         )
         .await?;
     }
-    let store = state.auth.store();
-    let changed = if state.auth.mode().await? == Mode::Cloud {
-        store.set_member_role(&id, &body.role).await?
-    } else {
-        store.set_role(&id, &body.role).await?
+    let changed = match state.linked().await? {
+        Some(linked) => linked.set_role(&id, &body.role).await?,
+        None => state.auth.store().set_role(&id, &body.role).await?,
     };
     if !changed {
         return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
@@ -1764,24 +1652,8 @@ async fn change_person(
 async fn person_account(state: &Server, me: &User, id: &str) -> Result<(String, bool)> {
     let refused = |code| AppError::Api(StatusCode::CONFLICT, code);
     let store = state.auth.store();
-    if state.auth.mode().await? == Mode::Cloud {
-        if store
-            .link()
-            .await?
-            .is_some_and(|link| link.account_id == id)
-        {
-            return Err(refused("owner"));
-        }
-        let member = store
-            .members()
-            .await?
-            .into_iter()
-            .find(|m| m.email.eq_ignore_ascii_case(id))
-            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_found"))?;
-        if member.account_id.as_deref() == Some(me.id.as_str()) {
-            return Err(refused("yourself"));
-        }
-        return Ok((member.linux_user, true));
+    if let Some(linked) = state.linked().await? {
+        return Ok((linked.person_account(me, id).await?, true));
     }
     if id == me.id {
         return Err(refused("yourself"));
@@ -1800,17 +1672,11 @@ async fn remove_person(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let (name, _) = person_account(&state, &me, &id).await?;
-    let store = state.auth.store();
-    if state.auth.mode().await? == Mode::Cloud {
-        #[cfg(feature = "server")]
-        match state.remote.uninvite(&id).await {
-            Ok(()) => {}
-            Err(AppError::Api(StatusCode::NOT_FOUND, _)) => {}
-            Err(error) => return Err(error),
+    match state.linked().await? {
+        Some(linked) => linked.remove(&id).await?,
+        None => {
+            state.auth.store().delete_user(&id).await?;
         }
-        store.remove_member(&id).await?;
-    } else {
-        store.delete_user(&id).await?;
     }
     state.auth.accounts().revoke_admin(&name)?;
     state.vaults.nudge();
@@ -1914,32 +1780,12 @@ async fn unlock_vault(
     Ok(Json(json!({ "url": url })))
 }
 
-async fn to_completion<T: Send + 'static>(
+pub async fn to_completion<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(work).await.map_err(AppError::internal)?
 }
 
-#[cfg(not(feature = "server"))]
-async fn edition(State(state): State<AppState>, _: Admin) -> Json<Value> {
-    Json(json!({ "edition": crate::edition::load(&state.data_dir) }))
-}
-
-#[cfg(not(feature = "server"))]
-#[derive(Deserialize)]
-struct ChooseEdition {
-    edition: crate::edition::Edition,
-}
-
-#[cfg(not(feature = "server"))]
-async fn set_edition(
-    State(state): State<AppState>,
-    _: Admin,
-    Json(body): Json<ChooseEdition>,
-) -> Result<StatusCode> {
-    crate::edition::save(&state.data_dir, body.edition)?;
-    Ok(StatusCode::NO_CONTENT)
-}
 
 async fn cloud_account(
     State(state): State<AppState>,
@@ -1962,7 +1808,6 @@ async fn cloud_cancel_sign_in(State(state): State<AppState>, Person(user): Perso
 }
 
 async fn cloud_sign_out(State(state): State<AppState>, Person(user): Person) -> Result<StatusCode> {
-    #[cfg(not(feature = "server"))]
     state.vaults.forget_account(&user.id).await?;
     state.cloud.sign_out(&user.id).await?;
     Ok(StatusCode::NO_CONTENT)

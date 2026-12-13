@@ -1,6 +1,6 @@
 use std::{collections::HashMap, rc::Rc};
 
-use api::{Access, ApiError, App, FoundApp, Server};
+use api::{Access, ApiError, Service, FoundService, Server};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -33,7 +33,7 @@ fn status(status: &str) -> (&'static str, Option<Color>) {
     }
 }
 
-fn ports(app: &App) -> Vec<u32> {
+fn ports(app: &Service) -> Vec<u32> {
     let mut open: Vec<u32> = app
         .containers
         .iter()
@@ -189,7 +189,7 @@ impl Render for RemoveApp {
 }
 
 struct AccessDialog {
-    app: App,
+    app: Service,
     address: String,
     port: Option<u32>,
     port_input: Entity<TextInput>,
@@ -266,7 +266,7 @@ impl Render for AccessDialog {
         };
         if app.port.is_some() && app.screen.is_none() {
             let detail = if self.public {
-                "Only the app's own sign-in protects it."
+                "Only the service's own sign-in protects it."
             } else {
                 "Off: only you, signed in to innatical Cloud."
             };
@@ -298,7 +298,7 @@ impl Render for AccessDialog {
             body = body.child(choice(
                 "embed",
                 "Open in a window",
-                Some("Show it on the desktop instead of a new tab. Some apps don't work this way."),
+                Some("Show it on the desktop instead of a new tab. Some services don't work this way."),
                 self.embed,
                 &theme,
                 flip(cx, |this| &mut this.embed),
@@ -343,7 +343,7 @@ impl Render for AccessDialog {
 }
 
 struct MoveDialog {
-    app: App,
+    app: Service,
     choices: Vec<Server>,
     to: Option<String>,
     menu: bool,
@@ -417,7 +417,7 @@ impl Render for MoveDialog {
 }
 
 struct AppRow {
-    app: App,
+    app: Service,
     jobs: Entity<Query<data::Jobs>>,
     pending: bool,
     problem: Option<SharedString>,
@@ -494,7 +494,7 @@ impl AppRow {
                     let name = this.app.name.clone();
                     this.work(
                         cx,
-                        async move |api| api.move_app(&name, &from, &to).await.map(drop),
+                        async move |api| api.move_service(&name, &from, &to).await.map(drop),
                         |_, _| {},
                     );
                 });
@@ -511,7 +511,7 @@ impl AppRow {
                     let name = this.app.name.clone();
                     this.work(
                         cx,
-                        async move |api| api.remove_app(&name, volumes).await.map(drop),
+                        async move |api| api.remove_service(&name, volumes).await.map(drop),
                         |_, _| {},
                     );
                 });
@@ -794,7 +794,7 @@ impl Render for Install {
         let embed = local.clone();
         dialog::card(512., &theme)
             .child(dialog::header(
-                "Install app",
+                "Install service",
                 "From a Docker Compose file.",
                 &theme,
             ))
@@ -870,7 +870,7 @@ impl Render for Install {
 }
 
 struct BringIn {
-    found: FoundApp,
+    found: FoundService,
     name: Entity<TextInput>,
     embed: bool,
     pending: bool,
@@ -897,7 +897,7 @@ impl Render for BringIn {
             ))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .child(div().flex().flex_col().gap_2().child(label("Name")).child(self.name.clone()))
-            .child(choice("bring-embed", "Open in a window", Some("Show it on the desktop instead of a new tab. Some apps don't work this way."), self.embed, &theme, move |cx| {
+            .child(choice("bring-embed", "Open in a window", Some("Show it on the desktop instead of a new tab. Some services don't work this way."), self.embed, &theme, move |cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.embed = !this.embed;
                     cx.notify();
@@ -924,7 +924,7 @@ impl Render for BringIn {
     }
 }
 
-fn running(found: &FoundApp) -> String {
+fn running(found: &FoundService) -> String {
     let total = found.containers.len();
     let up = found
         .containers
@@ -966,7 +966,7 @@ impl Apps {
         }
     }
 
-    fn found_row(&self, found: &FoundApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn found_row(&self, found: &FoundService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let blocked = match found.problem.as_deref() {
             Some("compose_file_missing") => {
                 Some("Its Compose file isn't on this server, so it can't be brought in.")
@@ -1118,7 +1118,7 @@ impl Render for Apps {
         let theme = *cx.global::<Theme>();
         let query = self.apps.read(cx);
         let error = query.error.as_ref().map(error_text);
-        let apps: Option<Vec<App>> = query
+        let apps: Option<Vec<Service>> = query
             .data
             .as_ref()
             .map(|all| all.iter().filter(|a| !a.service).cloned().collect());
@@ -1130,7 +1130,7 @@ impl Render for Apps {
                 div().flex().child(
                     button("install-app", "", Variant::Primary, Size::Default, &theme)
                         .child(icon("plus").size(px(14.)).text_color(Color::WHITE))
-                        .child("Install app")
+                        .child("Install service")
                         .on_click(|_, _, cx| {
                             let view = cx.new(Install::new);
                             dialog::show(view, cx);
@@ -1140,7 +1140,7 @@ impl Render for Apps {
             .children(error.map(|e| problem(e, &theme)));
         if let Some(apps) = apps {
             if apps.is_empty() {
-                page = page.child(div().text_color(theme.mist).child("No apps installed yet."));
+                page = page.child(div().text_color(theme.mist).child("No services installed yet."));
             }
             let jobs = data::query::<data::Jobs>(cx);
             let mut list = div().flex().flex_col();

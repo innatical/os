@@ -139,7 +139,9 @@ impl Developer {
             });
         });
         data::refresh::<data::Native>(cx);
-        data::refresh::<data::DevTokens>(cx);
+        if !crate::place::desktop() {
+            data::refresh::<data::DevTokens>(cx);
+        }
         Self {
             native: data::watch::<data::Native, _>(cx),
             tokens: data::watch::<data::DevTokens, _>(cx),
@@ -552,7 +554,7 @@ impl Render for Developer {
             .flex_col()
             .gap_10()
             .child(self.native_section(&theme, cx))
-            .child(self.tokens_section(&theme, cx))
+            .when(!crate::place::desktop(), |el| el.child(self.tokens_section(&theme, cx)))
             .child(
                 div()
                     .flex()

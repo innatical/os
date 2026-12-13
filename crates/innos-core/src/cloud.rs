@@ -35,9 +35,9 @@ const SCOPE: &str = "openid profile email offline_access";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_AFTER: i64 = 12 * 3600;
 
-pub(crate) type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-pub(crate) fn http_client(extra_ca: Option<&[u8]>) -> Result<Http, String> {
+pub fn http_client(extra_ca: Option<&[u8]>) -> Result<Http, String> {
     let mut roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.into(),
     };
@@ -58,7 +58,7 @@ pub(crate) fn http_client(extra_ca: Option<&[u8]>) -> Result<Http, String> {
     Ok(Client::builder(TokioExecutor::new()).build(connector))
 }
 
-pub(crate) fn allowed_url(url: &str) -> bool {
+pub fn allowed_url(url: &str) -> bool {
     let Ok(uri) = url.parse::<Uri>() else {
         return false;
     };
@@ -73,7 +73,7 @@ pub(crate) fn allowed_url(url: &str) -> bool {
     }
 }
 
-pub(crate) fn host_name(fallback: &str) -> String {
+pub fn host_name(fallback: &str) -> String {
     let name: String = System::host_name()
         .unwrap_or_default()
         .chars()
@@ -118,7 +118,7 @@ pub struct VaultGrant {
 
 pub type GrantedKeys = Vec<(String, Vec<u8>)>;
 
-pub(crate) fn granted(reply: &[u8]) -> Result<Option<GrantedKeys>> {
+pub fn granted(reply: &[u8]) -> Result<Option<GrantedKeys>> {
     #[derive(Deserialize)]
     struct Granted {
         vault_id: String,
@@ -147,7 +147,6 @@ pub(crate) fn granted(reply: &[u8]) -> Result<Option<GrantedKeys>> {
 
 pub struct Cloud {
     api_url: String,
-    #[cfg(feature = "server")]
     dev: bool,
     http: Http,
     store: Store,
@@ -216,7 +215,6 @@ impl Cloud {
             return Err(format!("api_url: {api_url} must use https"));
         }
         Ok(Arc::new(Self {
-            #[cfg(feature = "server")]
             dev: extra_ca.is_some() || api_url.starts_with("http://"),
             api_url,
             http: http_client(extra_ca)?,
@@ -228,18 +226,15 @@ impl Cloud {
         }))
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn api_url(&self) -> &str {
+    pub fn api_url(&self) -> &str {
         &self.api_url
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn dev(&self) -> bool {
+    pub fn dev(&self) -> bool {
         self.dev
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn http(&self) -> &Http {
+    pub fn http(&self) -> &Http {
         &self.http
     }
 
@@ -292,8 +287,12 @@ impl Cloud {
             .await
     }
 
-    pub async fn store(&self) -> Result<Bytes> {
-        self.catalog("/store/apps?domains=1").await
+    pub async fn services(&self) -> Result<Bytes> {
+        self.catalog("/store/services?domains=1").await
+    }
+
+    pub async fn desktop(&self) -> Result<Bytes> {
+        self.catalog("/store/desktop").await
     }
 
     async fn form(&self, path: &str, fields: &[(&str, &str)]) -> Result<(StatusCode, Bytes)> {

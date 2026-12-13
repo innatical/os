@@ -1,1 +1,0 @@
-ALTER TABLE app_installs ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';

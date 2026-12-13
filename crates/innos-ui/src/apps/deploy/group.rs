@@ -151,7 +151,7 @@ impl Render for GroupPage {
         kinds.sort();
         kinds.dedup();
         let noun = match kinds.as_slice() {
-            ["app"] => "apps",
+            ["background"] => "background services",
             [_] => "services",
             _ => "entries",
         };

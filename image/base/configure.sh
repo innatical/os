@@ -33,7 +33,7 @@ lb config \
     --apt-recommends false \
     --security false \
     --updates false \
-    --iso-volume INNOS_SHELL \
+    --iso-volume INNOS_DESKTOP \
     --bootappend-live "boot=live quiet loglevel=3 $console"
 cp -r /os/image/base/config/. config/
 printf 'grub-efi-%s-bin\ngrub-efi-%s-signed\n' "$arch" "$arch" > config/package-lists/installer.list.chroot

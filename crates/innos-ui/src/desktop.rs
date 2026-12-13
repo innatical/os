@@ -17,6 +17,7 @@ use crate::{
     standalone::{FrameView, StandaloneWindow},
     installer::Installer,
     greeter::Greeter,
+    server_setup::{ServerSetup, Start},
     signin::SignIn,
     welcome::Welcome,
     theme::Theme,
@@ -30,6 +31,7 @@ enum Phase {
     SignIn(Entity<SignIn>),
     Greeter(Entity<Greeter>),
     Welcome(Entity<Welcome>),
+    ServerSetup(Entity<ServerSetup>),
     Installer(Entity<Installer>),
     Window(Entity<StandaloneWindow>),
     Frame(Entity<FrameView>),
@@ -126,12 +128,22 @@ impl Desktop {
             let welcome = (system.welcome || system.setup_code.is_some())
                 .then(|| system.setup_code.unwrap_or_default())
                 .filter(|_| !signed_in && setup);
+            let server_setup = status.as_ref().filter(|s| s.server && !signed_in).and_then(|s| {
+                match (s.mode.as_str(), &s.cluster) {
+                    ("setup", Some(cluster)) => Some(Start::Member { name: cluster.name.clone(), home: cluster.home.clone() }),
+                    ("setup", None) => Some(Start::Setup),
+                    ("local", _) if setup => Some(Start::Account),
+                    _ => None,
+                }
+                .map(|start| (start, s.edition.as_deref() == Some("pro")))
+            });
             let cookie = signed_in && api.token().is_none();
             let _ = this.update_in(cx, |this, window, cx| {
                 this.cookie = cookie;
                 this.greeter = system.greeter;
                 match welcome {
                     Some(code) => this.welcome(code, cx),
+                    None if let Some((start, pro)) = server_setup => this.server_setup(start, pro, window, cx),
                     None if signed_in => this.home(window, cx),
                     None => this.sign_in(window, cx),
                 }
@@ -163,6 +175,26 @@ impl Desktop {
             )
         });
         self.phase = Phase::Welcome(screen);
+        cx.notify();
+    }
+
+    fn server_setup(&mut self, start: Start, pro: bool, window: &mut Window, cx: &mut Context<Self>) {
+        crate::prefs::set_onboarding(true, cx);
+        let persist = self.persist.clone();
+        let this = cx.entity().downgrade();
+        let screen = cx.new(|cx| {
+            ServerSetup::new(
+                start,
+                pro,
+                move |token, window, cx| {
+                    persist(Some(token));
+                    let _ = this.update(cx, |this, cx| this.signed_in(window, cx));
+                },
+                window,
+                cx,
+            )
+        });
+        self.phase = Phase::ServerSetup(screen);
         cx.notify();
     }
 
@@ -298,6 +330,7 @@ impl Render for Desktop {
             Phase::SignIn(screen) => (1, screen.clone().into_any_element()),
             Phase::Greeter(screen) => (1, screen.clone().into_any_element()),
             Phase::Welcome(screen) => (2, screen.clone().into_any_element()),
+            Phase::ServerSetup(screen) => (2, screen.clone().into_any_element()),
             Phase::Installer(screen) => (3, screen.clone().into_any_element()),
             Phase::Window(screen) => (4, screen.clone().into_any_element()),
             Phase::Frame(screen) => (5, screen.clone().into_any_element()),

@@ -368,7 +368,7 @@ impl TrafficPage {
             for (i, domain) in view.traffic.domains.iter().enumerate() {
                 let (text, fine) = self.certificate(domain, view, needed);
                 let go = self.go.clone();
-                let app = domain.app.clone();
+                let app = domain.service.clone();
                 rows = rows.child(
                     super::shared::row(i == 0, theme)
                         .child(
@@ -398,7 +398,7 @@ impl TrafficPage {
                                 SharedString::from(format!("domain-{}", domain.domain)),
                                 format!(
                                     "{}{}",
-                                    domain.app,
+                                    domain.service,
                                     if domain.ports.is_empty() {
                                         " (not running yet)"
                                     } else {

@@ -1,4 +1,4 @@
-use api::{App as Installed, Job, NativeApp};
+use api::{Job, NativeApp, Service as Installed};
 use gpui::{App, SharedString};
 
 use crate::{apps::store::update_for, data, dock::DockIcon, icon::Builtin, linux::{self, LinuxApp}, session::Session};
@@ -75,7 +75,7 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
     let apps = data::query_ref::<data::Apps>(cx).unwrap_or_default();
     let native = data::query_ref::<data::Native>(cx).unwrap_or_default();
     let store = data::query_ref::<data::Store>(cx)
-        .map(|s| s.apps)
+        .map(|s| s.services)
         .unwrap_or_default();
     let jobs = data::query_ref::<data::Jobs>(cx).unwrap_or_default();
     let updates = store

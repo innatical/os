@@ -90,8 +90,12 @@ pub fn message(code: &str) -> Option<&'static str> {
             "That join token isn't right. Copy a fresh one from a server in the cluster."
         }
         "already_in_cluster" => "That server is already in a cluster.",
+        "already_linked" => "This server is still linked to an innatical account.",
+        "address_taken" => "That address was just taken. Start again with another one.",
+        "pairing_ended" | "no_pairing" => "That code has ended. Start again.",
+        "wrong_clock" => "This server's clock is wrong. Fix its time, then try again.",
         "wrong_setup_code" => {
-            "That setup code isn't right. Run sudo innos setup-code on the new server for a fresh one."
+            "That setup code isn't right. Run sudo inn os setup-code on the new server for a fresh one."
         }
         "invalid_address" => "Enter the server's address, like 192.168.1.20 or tower.local.",
         "already_set_up" => {

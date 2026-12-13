@@ -1,251 +1,205 @@
 use std::{
-    fs,
+    fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
-use crate::run::{Result, output, run};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-pub const SUBVOLUMES: [&str; 6] = ["@system", "@state", "@home", "@containers", "@flatpak", "@snapshots"];
-const KEEP: usize = 2;
+use crate::job::{Job, Phase};
 
-pub struct Image {
+const RELEASES: &str = "https://api.github.com/repos/innatical/os/releases?per_page=30";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    Pc,
+    Arm,
+}
+
+impl Arch {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pc => "amd64",
+            Self::Arm => "arm64",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Release {
     pub version: String,
-    pub layers: Vec<String>,
+    pub arch: Arch,
+    pub size: u64,
+    url: String,
+    sums: String,
 }
 
-pub struct Settings {
-    pub cmdline: String,
-    pub menu: bool,
+#[derive(Deserialize)]
+pub struct Published {
+    pub tag_name: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub html_url: String,
+    pub assets: Vec<Asset>,
 }
 
-impl Settings {
-    pub fn read(boot: &str) -> Result<Self> {
-        let text = fs::read_to_string(format!("{boot}/innatical/settings")).map_err(|e| format!("boot settings: {e}"))?;
-        let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).unwrap_or("").to_owned();
-        Ok(Self { cmdline: field("cmdline"), menu: field("menu") == "show" })
-    }
-
-    pub fn write(&self, boot: &str) -> Result<()> {
-        let menu = if self.menu { "show" } else { "hidden" };
-        write_file(&format!("{boot}/innatical/settings"), &format!("cmdline={}\nmenu={menu}\n", self.cmdline))
-    }
+#[derive(Deserialize)]
+pub struct Asset {
+    pub name: String,
+    pub size: u64,
+    pub browser_download_url: String,
 }
 
-pub fn write_file(path: &str, text: &str) -> Result<()> {
-    if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    fs::write(path, text).map_err(|e| format!("{path}: {e}"))
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .user_agent("innos-installer")
+        .build()
+        .into()
 }
 
-pub fn store(disk: &str, image: &Image, mut progress: impl FnMut(f32)) -> Result<()> {
-    let dir = format!("{disk}/@system/{}", image.version);
-    let partial = format!("{dir}.partial");
-    let _ = fs::remove_dir_all(&partial);
-    fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-    let total: u64 = image.layers.iter().map(|l| fs::metadata(l).map_or(0, |m| m.len())).sum::<u64>().max(1);
-    let mut done = 0u64;
-    let mut names = Vec::new();
-    for layer in &image.layers {
-        let name = Path::new(layer).file_name().ok_or("bad layer name")?.to_string_lossy().into_owned();
-        let mut from = fs::File::open(layer).map_err(|e| format!("{layer}: {e}"))?;
-        let mut to = fs::File::create(format!("{partial}/{name}")).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 4 << 20];
-        loop {
-            let n = from.read(&mut buf).map_err(|e| format!("{layer}: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            to.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            done += n as u64;
-            progress(done as f32 / total as f32);
-        }
-        to.sync_all().map_err(|e| e.to_string())?;
-        names.push(name);
-    }
-    write_file(&format!("{partial}/layers"), &(names.join("\n") + "\n"))?;
-    let _ = fs::remove_dir_all(&dir);
-    fs::rename(&partial, &dir).map_err(|e| e.to_string())
+pub fn releases() -> Result<Vec<Published>> {
+    let body = agent()
+        .get(RELEASES)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("Couldn't reach GitHub to find the latest version.")?
+        .body_mut()
+        .read_to_string()?;
+    Ok(serde_json::from_str(&body)?)
 }
 
-pub fn versions(disk: &str) -> Vec<String> {
-    let mut found: Vec<String> = fs::read_dir(format!("{disk}/@system"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.ends_with(".partial") && Path::new(&format!("{disk}/@system/{name}/layers")).exists())
-        .collect();
-    found.sort();
-    found.reverse();
-    found
+/// The newest release with a USB image for `arch`, preferring full releases over betas.
+pub fn latest(arch: Arch) -> Result<Release> {
+    pick(releases()?, arch)
 }
 
-pub fn assemble(disk: &str, version: &str, upper: &str, at: &str, layers_at: &str) -> Result<()> {
-    let dir = format!("{disk}/@system/{version}");
-    let list = fs::read_to_string(format!("{dir}/layers")).map_err(|e| format!("image {version}: {e}"))?;
-    let mut lower = Vec::new();
-    for (n, layer) in list.split_whitespace().enumerate() {
-        let point = format!("{layers_at}/{n}");
-        fs::create_dir_all(&point).map_err(|e| e.to_string())?;
-        run("mount", &["-t", "squashfs", "-o", "ro,loop", &format!("{dir}/{layer}"), &point])?;
-        lower.insert(0, point);
-    }
-    fs::create_dir_all(at).map_err(|e| e.to_string())?;
-    run(
-        "mount",
-        &["-t", "overlay", "overlay", "-o", &format!("lowerdir={},upperdir={upper}/upper,workdir={upper}/work", lower.join(":")), at],
-    )
+fn pick(published: Vec<Published>, arch: Arch) -> Result<Release> {
+    let name = format!("innos-desktop-{}.iso", arch.name());
+    let sums = format!("{name}.sha256");
+    let usable = published.iter().filter(|p| !p.draft).filter_map(|p| {
+        let find = |name: &str| p.assets.iter().find(|a| a.name == name);
+        Some((p, find(&name)?, find(&sums)?))
+    });
+    let (published, image, sums) = usable
+        .clone()
+        .find(|(p, ..)| !p.prerelease)
+        .or_else(|| usable.clone().next())
+        .ok_or_else(|| anyhow!("No release has a USB image for this kind of computer yet."))?;
+    Ok(Release {
+        version: published.tag_name.trim_start_matches('v').to_owned(),
+        arch,
+        size: image.size,
+        url: image.browser_download_url.clone(),
+        sums: sums.browser_download_url.clone(),
+    })
 }
 
-pub fn release(at: &str, layers_at: &str) {
-    let _ = run("umount", &["-R", at]);
-    let _ = run("umount", &["-R", "-l", at]);
-    if let Ok(entries) = fs::read_dir(layers_at) {
-        for entry in entries.flatten() {
-            let _ = run("umount", &[&entry.path().to_string_lossy()]);
-        }
-    }
-}
-
-pub fn bind_system(root: &str) -> Result<()> {
-    for (from, to) in [("/dev", "dev"), ("/proc", "proc"), ("/sys", "sys"), ("/run/udev", "run/udev")] {
-        let to = format!("{root}/{to}");
-        fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-        run("mount", &["--rbind", from, &to])?;
-        run("mount", &["--make-rslave", &to])?;
-    }
-    Ok(())
-}
-
-pub fn kernel(root: &str) -> Result<(String, String)> {
-    let mut found: Vec<String> = fs::read_dir(format!("{root}/boot"))
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("vmlinuz-"))
-        .collect();
-    found.sort();
-    let name = found.pop().ok_or("the image has no kernel")?;
-    let version = name.trim_start_matches("vmlinuz-").to_owned();
-    let copy = format!("/run/innos/vmlinuz-{version}");
-    fs::copy(format!("{root}/boot/{name}"), &copy).map_err(|e| e.to_string())?;
-    Ok((version, copy))
-}
-
-pub fn boot_files(root: &str, version: &str, kernel: &(String, String)) -> Result<()> {
-    let dir = format!("{root}/boot/innatical/{version}");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::copy(&kernel.1, format!("{dir}/vmlinuz")).map_err(|e| e.to_string())?;
-    crate::run::chroot(root, &format!("dracut --force /boot/innatical/{version}/initrd.img {}", kernel.0))?;
-    Ok(())
-}
-
-pub fn prune(disk: &str, boot: &str, keep: &[String]) {
-    for version in versions(disk) {
-        if !keep.contains(&version) {
-            let _ = fs::remove_dir_all(format!("{disk}/@system/{version}"));
-            let _ = fs::remove_dir_all(format!("{boot}/innatical/{version}"));
-        }
-    }
-}
-
-pub fn snapshot(disk: &str, name: &str) -> Result<()> {
-    run("btrfs", &["subvolume", "snapshot", "-r", &format!("{disk}/@state"), &format!("{disk}/@snapshots/{name}")])
-}
-
-pub fn menu(versions: &[String], settings: &Settings, windows: bool) -> String {
-    let theme = "/grub/themes/innatical";
-    let mut cfg = format!(
-        r##"if [ "${{grub_platform}}" = "efi" ]; then
-	insmod efi_gop
-fi
-insmod gfxterm
-insmod png
-set gfxmode=1920x1080,auto
-set gfxpayload=keep
-terminal_output gfxterm
-background_color "#f4f8ff"
-background_image -m center {theme}/splash.png
-set theme={theme}/theme.txt
-set default=0
-"##
-    );
-    if settings.menu || windows {
-        cfg.push_str("set timeout_style=menu\nset timeout=5\n");
+pub fn cache() -> Result<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Caches"))
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
-        cfg.push_str("set timeout_style=hidden\nset timeout=0\ninsmod keystatus\nif keystatus --shift; then\n\tset timeout_style=menu\n\tset timeout=-1\nfi\n");
-    }
-    let args = "quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 udev.log_level=3 vt.global_cursor_default=0";
-    for (index, version) in versions.iter().take(KEEP).enumerate() {
-        let (title, class) = if index == 0 { ("innatical OS", "os") } else { ("innatical OS, previous version", "previous") };
-        cfg.push_str(&format!(
-            "menuentry \"{title}\" --class innatical-{class} {{\n\tlinux /innatical/{version}/vmlinuz {} {args} innatical.image={version}\n\tinitrd /innatical/{version}/initrd.img\n}}\n",
-            settings.cmdline
-        ));
-    }
-    if windows {
-        cfg.push_str("menuentry \"Windows\" --class innatical-windows {\n\tinsmod chain\n\tsearch --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi\n\tchainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n");
-    }
-    cfg.push_str("if [ \"${grub_platform}\" = \"efi\" ]; then\n\tmenuentry \"Firmware settings\" --class innatical-firmware {\n\t\tfwsetup\n\t}\nfi\n");
-    cfg
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".cache")))
+    };
+    let dir = base.ok_or_else(|| anyhow!("There's nowhere to save the download."))?.join("innos-installer");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
-pub fn write_menu(boot: &str, versions: &[String]) -> Result<()> {
-    let settings = Settings::read(boot)?;
-    let windows = Path::new(&format!("{boot}/efi/EFI/Microsoft/Boot/bootmgfw.efi")).exists();
-    write_file(&format!("{boot}/grub/grub.cfg"), &menu(versions, &settings, windows))
+pub fn hex(digest: impl AsRef<[u8]>) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn image_version(layers: &[String]) -> Result<String> {
-    for layer in layers.iter().rev() {
-        if let Ok(text) = output("unsquashfs", &["-cat", layer, "usr/lib/innatical/version"]) {
-            let text = text.trim();
-            if !text.is_empty() {
-                return Ok(text.to_owned());
-            }
+/// Downloads the release into the cache, or reuses an earlier download, and returns it with its SHA-256.
+pub fn download(release: &Release, job: &Job) -> Result<(PathBuf, String)> {
+    let agent = agent();
+    let sums = agent.get(&release.sums).call().context("Couldn't download the image's checksum.")?.body_mut().read_to_string()?;
+    let want = sums.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("The image's checksum isn't readable.");
+    }
+    let dir = cache()?;
+    let name = format!("innos-desktop-{}-{}.iso", release.arch.name(), release.version);
+    let path = dir.join(&name);
+    let mark = dir.join(format!("{name}.sha256"));
+    if fs::read_to_string(&mark).is_ok_and(|seen| seen.trim() == want)
+        && fs::metadata(&path).is_ok_and(|m| m.len() == release.size)
+    {
+        return Ok((path, want));
+    }
+    for entry in fs::read_dir(&dir)?.flatten() {
+        let _ = fs::remove_file(entry.path());
+    }
+    job.start(Phase::Download, release.size);
+    let partial = dir.join(format!("{name}.part"));
+    let mut out = File::create(&partial)?;
+    let mut response = agent.get(&release.url).call().context("Couldn't start the download.")?;
+    let mut body = response.body_mut().as_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut done = 0;
+    loop {
+        let n = body.read(&mut buf).context("The download stopped partway. Check your connection and try again.")?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        done += n as u64;
+        job.advance(done)?;
     }
-    Err("the image has no version".into())
+    out.sync_all()?;
+    drop(out);
+    if hex(hasher.finalize()) != want {
+        let _ = fs::remove_file(&partial);
+        bail!("The download was damaged on the way. Try again.");
+    }
+    fs::rename(&partial, &path)?;
+    fs::write(&mark, &want)?;
+    Ok((path, want))
 }
 
-pub fn layers_in(dir: &str) -> Result<Vec<String>> {
-    if let Ok(module) = fs::read_to_string(format!("{dir}/filesystem.module")) {
-        let found: Vec<String> =
-            module.split_whitespace().map(|name| format!("{dir}/{name}")).filter(|p| Path::new(p).exists()).collect();
-        if !found.is_empty() {
-            return Ok(found);
-        }
+pub fn forget(image: &Path) {
+    let _ = fs::remove_file(image);
+    if let Some(name) = image.file_name() {
+        let _ = fs::remove_file(image.with_file_name(format!("{}.sha256", name.to_string_lossy())));
     }
-    let mut found: Vec<String> = fs::read_dir(dir)
-        .map_err(|e| format!("{dir}: {e}"))?
-        .flatten()
-        .map(|e| e.path().to_string_lossy().into_owned())
-        .filter(|p| p.ends_with(".squashfs"))
-        .collect();
-    found.sort();
-    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn release(tag: &str, prerelease: bool, isos: bool) -> Published {
+        let asset = |name: &str| Asset { name: name.into(), size: 1, browser_download_url: format!("https://x/{tag}/{name}") };
+        Published {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease,
+            html_url: String::new(),
+            assets: if isos { vec![asset("innos-desktop-amd64.iso"), asset("innos-desktop-amd64.iso.sha256")] } else { Vec::new() },
+        }
+    }
+
     #[test]
-    fn menu_lists_current_previous_and_windows() {
-        let settings = Settings { cmdline: "root=UUID=abc rw".into(), menu: false };
-        let versions = vec!["20261207.1".to_owned(), "20261206.1".to_owned(), "20261205.1".to_owned()];
-        let hidden = menu(&versions, &settings, false);
-        assert!(hidden.contains("timeout_style=hidden"));
-        assert!(hidden.contains("linux /innatical/20261207.1/vmlinuz root=UUID=abc rw quiet"));
-        assert!(hidden.contains("innatical.image=20261207.1\n"));
-        assert!(hidden.contains("previous version"));
-        assert!(!hidden.contains("20261205.1"));
-        assert!(!hidden.contains("Windows"));
-        let shown = menu(&versions[..1], &settings, true);
-        assert!(shown.contains("timeout=5"));
-        assert!(shown.contains("bootmgfw.efi"));
-        assert!(!shown.contains("previous version"));
+    fn prefers_the_newest_full_release_with_an_image() {
+        let found = pick(vec![release("v2-beta.1", true, true), release("v1", false, true)], Arch::Pc).unwrap();
+        assert_eq!(found.version, "1");
+    }
+
+    #[test]
+    fn falls_back_to_a_beta_and_skips_releases_without_images() {
+        let found = pick(vec![release("v3", false, false), release("v2-beta.1", true, true)], Arch::Pc).unwrap();
+        assert_eq!(found.version, "2-beta.1");
+        assert!(pick(vec![release("v3", false, false)], Arch::Arm).is_err());
     }
 }

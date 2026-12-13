@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use api::{ApiError, BackupKeep, BackupPolicy, ConnectBucket, RemoteApp, RemoteApps};
+use api::{ApiError, BackupKeep, BackupPolicy, ConnectBucket, RemoteService, RemoteServices};
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
@@ -209,7 +209,7 @@ impl Render for RestoreAt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let replaces = if self.installed {
-            " This replaces the app's current data."
+            " This replaces the service's current data."
         } else {
             ""
         };
@@ -268,7 +268,7 @@ pub struct Bucket {
     recovery: Entity<TextInput>,
     pending: bool,
     problem: Option<SharedString>,
-    remote: Option<Result<RemoteApps, SharedString>>,
+    remote: Option<Result<RemoteServices, SharedString>>,
     loading: bool,
     restoring: HashSet<String>,
     everything: bool,
@@ -468,8 +468,8 @@ impl Bucket {
         save_policy(policy, cx, |this, problem| this.problem = problem);
     }
 
-    fn restore(&mut self, app: &RemoteApp, cx: &mut Context<Self>) {
-        let name = app.app.clone();
+    fn restore(&mut self, app: &RemoteService, cx: &mut Context<Self>) {
+        let name = app.service.clone();
         let this = cx.entity().downgrade();
         let run = move |cx: &mut App| {
             let name = name.clone();
@@ -491,8 +491,8 @@ impl Bucket {
         };
         if app.installed {
             dialog::confirm(
-                format!("Restore {} from the bucket?", app.app),
-                "This replaces the app's current data with its newest backup in the bucket.",
+                format!("Restore {} from the bucket?", app.service),
+                "This replaces the service's current data with its newest backup in the bucket.",
                 "Restore",
                 move |_, cx| run(cx),
                 cx,
@@ -502,7 +502,7 @@ impl Bucket {
         }
     }
 
-    fn restore_at(&mut self, app: &RemoteApp, cx: &mut Context<Self>) {
+    fn restore_at(&mut self, app: &RemoteService, cx: &mut Context<Self>) {
         let Some(window) = app.rewind.as_ref() else {
             return;
         };
@@ -514,7 +514,7 @@ impl Bucket {
         });
         let bucket = cx.entity().downgrade();
         let view = cx.new(|_| RestoreAt {
-            app: app.app.clone(),
+            app: app.service.clone(),
             from,
             to,
             installed: app.installed,
@@ -568,7 +568,7 @@ impl Bucket {
             .flex_col()
             .gap_6()
             .child(hint(
-                "Send backups to an S3 bucket so apps can come back even if every server is lost. They're encrypted before they leave the server.",
+                "Send backups to an S3 bucket so services can come back even if every server is lost. They're encrypted before they leave the server.",
                 theme,
             ))
             .child(div().flex().child(provider))
@@ -768,7 +768,7 @@ impl Bucket {
             .gap_6()
             .child(row(
                 "Send backups to the bucket",
-                "Every app's backups are copied to the bucket after they're made.",
+                "Every service's backups are copied to the bucket after they're made.",
                 switch("offsite-enabled", policy.offsite, false, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.set_policy(
@@ -865,13 +865,13 @@ impl Bucket {
         let body: AnyElement = match &self.remote {
             None => hint("Looking in the bucket…", theme).into_any_element(),
             Some(Err(error)) => problem(error.clone(), theme).into_any_element(),
-            Some(Ok(remote)) if remote.apps.is_empty() => {
+            Some(Ok(remote)) if remote.services.is_empty() => {
                 hint("There are no backups in the bucket yet.", theme).into_any_element()
             }
             Some(Ok(remote)) => {
-                let missing = remote.apps.iter().any(|a| !a.installed);
+                let missing = remote.services.iter().any(|a| !a.installed);
                 let mut list = div().flex().flex_col().gap_4();
-                for app in &remote.apps {
+                for app in &remote.services {
                     list = list.child(self.remote_app(app, theme, cx));
                 }
                 div()
@@ -913,9 +913,9 @@ impl Bucket {
         section("Restore from the bucket", Some(refresh), body).into_any_element()
     }
 
-    fn remote_app(&self, app: &RemoteApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn remote_app(&self, app: &RemoteService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let newest = app.backups.iter().map(|b| b.created_at).max();
-        let started = self.restoring.contains(&app.app) || (self.everything && !app.installed);
+        let started = self.restoring.contains(&app.service) || (self.everything && !app.installed);
         let mut about = match newest {
             Some(ms) => format!("Newest backup {}.", when(ms).to_lowercase()),
             None => "Only database changes are in the bucket.".to_string(),
@@ -926,7 +926,7 @@ impl Bucket {
         let restore = {
             let app = app.clone();
             button(
-                SharedString::from(format!("restore-remote-{}", app.app)),
+                SharedString::from(format!("restore-remote-{}", app.service)),
                 if started { "Restoring…" } else { "Restore" },
                 Variant::Secondary,
                 Size::Small,
@@ -940,7 +940,7 @@ impl Bucket {
         let at = app.rewind.is_some().then(|| {
             let app = app.clone();
             button(
-                SharedString::from(format!("restore-at-{}", app.app)),
+                SharedString::from(format!("restore-at-{}", app.service)),
                 "Restore to a time…",
                 Variant::Ghost,
                 Size::Small,
@@ -965,7 +965,7 @@ impl Bucket {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(app.app.clone()),
+                            .child(app.service.clone()),
                     )
                     .child(hint(about, theme)),
             )

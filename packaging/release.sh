@@ -12,15 +12,49 @@ checksum() {
     fi
 }
 
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    else
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    fi
+}
+
+server_ui() {
+    base=${INNOS_SERVER_UI:-}
+    if [ -z "$base" ]; then
+        if ! base=$(curl -fsS --retry 3 https://cloud.innatical.com/desktop/build | jq -er .base); then
+            echo "warning: couldn't find the published server interface, so servers will download it" >&2
+            return 0
+        fi
+    fi
+    dir=$1/server-ui
+    mkdir -p "$dir/files"
+    curl -fsS --retry 3 -o "$dir/manifest.json" "$base/manifest.json"
+    curl -fsS --retry 3 -o "$dir/manifest.sig" "$base/manifest.sig"
+    jq -r '.files | to_entries[] | "\(.key) \(.value)"' "$dir/manifest.json" | while read -r name hash; do
+        case "$name" in
+            "" | /* | *..* | .*) echo "unsafe file in the server interface: $name" >&2; exit 1 ;;
+        esac
+        mkdir -p "$(dirname "$dir/files/$name")"
+        curl -fsS --retry 3 -o "$dir/files/$name" "$base/$name"
+        if [ "$(sha256 "$dir/files/$name")" != "$hash" ]; then
+            echo "$name doesn't match the server interface manifest" >&2
+            exit 1
+        fi
+    done
+}
+
 target=${1:-}
 if [ -z "$target" ] && [ "$(uname -s)" = Darwin ]; then
     mkdir -p "$out"
     for arch in aarch64 x86_64; do
-        cargo build --release --locked -p innos-core --no-default-features --target "$arch-apple-darwin"
+        cargo build --release --locked -p innos-cli --target "$arch-apple-darwin"
         tmp=$(mktemp -d)
-        cp "target/$arch-apple-darwin/release/innos" LICENSE "$tmp/"
+        cp "target/$arch-apple-darwin/release/inn" "$tmp/inn"
+        cp LICENSE "$tmp/"
         archive=innos-macos-$arch.tar.gz
-        COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" innos LICENSE
+        COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" inn LICENSE
         rm -rf "$tmp"
         checksum "$archive"
     done
@@ -33,8 +67,8 @@ case "${target:-linux-$(uname -m)}" in
     *) echo "usage: [INNOS_FLAVOR=desktop] release.sh [linux-x86_64 | linux-aarch64]" >&2; exit 1 ;;
 esac
 case "${INNOS_FLAVOR:-server}" in
-    server) archive=innos-linux-$arch.tar.gz flags= ;;
-    desktop) archive=innos-desktop-linux-$arch.tar.gz flags="--no-default-features --features desktop" ;;
+    server) archive=innos-linux-$arch.tar.gz flags="-p innos-server" ;;
+    desktop) archive=innos-desktop-linux-$arch.tar.gz flags="-p innos-desktop --no-default-features --features daemon --bin innos" ;;
     *) echo "INNOS_FLAVOR is server or desktop" >&2; exit 1 ;;
 esac
 image=innos-release-build
@@ -52,8 +86,14 @@ else
     container=$(docker create "$image")
 fi
 docker cp "$container:/innos" "$tmp/innos"
-chmod 755 "$tmp/innos"
+docker cp "$container:/inn" "$tmp/inn"
+chmod 755 "$tmp/innos" "$tmp/inn"
 cp packaging/innos.service LICENSE "$tmp/"
+files="innos inn innos.service LICENSE"
+if [ "${INNOS_FLAVOR:-server}" = server ]; then
+    server_ui "$tmp"
+    [ ! -d "$tmp/server-ui" ] || files="$files server-ui"
+fi
 mkdir -p "$out"
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" innos innos.service LICENSE
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" $files
 checksum "$archive"

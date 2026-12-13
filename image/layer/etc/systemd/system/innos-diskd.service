@@ -1,0 +1,9 @@
+[Unit]
+Description=innatical OS disk service
+ConditionKernelCommandLine=boot=live
+Requires=innos-diskd.socket
+
+[Service]
+ExecStart=/usr/local/bin/innos-diskd
+StandardOutput=journal
+StandardError=journal

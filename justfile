@@ -4,7 +4,7 @@ set dotenv-load
 mod server "just/server.just"
 
 # Desktop edition
-mod shell "just/shell.just"
+mod desktop "just/desktop.just"
 
 [private]
 default:
@@ -22,21 +22,21 @@ gpui-save:
 icons:
     ./scripts/icons.sh
 
-# Run the setup app
-setup: gpui icons
-    cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-setup
+# Run the installer app
+installer: gpui icons
+    cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-installer
 
-# Build the setup app's macOS DMG
-setup-dmg: gpui icons
-    ./scripts/setup-dmg.sh
+# Build the installer app's macOS DMG
+installer-dmg: gpui icons
+    ./scripts/installer-dmg.sh
 
-# Build the setup app's Linux AppImage
-setup-appimage: gpui icons
-    ./scripts/setup-appimage.sh
+# Build the installer app's Linux AppImage
+installer-appimage: gpui icons
+    ./scripts/installer-appimage.sh
 
-# Export the setup app's icons and DMG background
-setup-icons:
-    ./scripts/setup-icons.sh
+# Export the installer app's icons and DMG background
+installer-icons:
+    ./scripts/installer-icons.sh
 
 # Print the next release version
 next-version kind="":

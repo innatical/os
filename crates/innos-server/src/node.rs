@@ -1,0 +1,289 @@
+use crate::store::Hosting as _;
+use crate::vaults::ServiceVaults as _;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Deref,
+    sync::Arc,
+};
+
+use axum::extract::FromRef;
+use innos::{
+    api::{Boxed, Role, Server, Standing},
+    auth::ADMIN,
+    cloud::{GrantedKeys, VaultGrant, VaultWrap},
+    error::Result,
+    vault::{Link, PERSON, Vaults, hybrid::Public},
+};
+
+use crate::{
+    services::Services,
+    cluster::Cluster,
+    docker::Docker,
+    remote::{AccountKey, Remote},
+};
+
+#[derive(Clone)]
+pub struct Node(Arc<Hosted>);
+
+pub struct Hosted {
+    pub core: Arc<Server>,
+    pub services: Arc<Services>,
+    pub docker: Arc<Docker>,
+    pub remote: Arc<Remote>,
+    pub embeds: Arc<crate::embeds::Embeds>,
+    pub cluster: Arc<Cluster>,
+    pub sync: Arc<crate::sync::Syncer>,
+    pub deployer: crate::deploy::run::Deployer,
+    pub packages: Arc<crate::packages::Packages>,
+}
+
+impl Node {
+    pub fn new(hosted: Hosted) -> Self {
+        Self(Arc::new(hosted))
+    }
+}
+
+impl Deref for Node {
+    type Target = Hosted;
+
+    fn deref(&self) -> &Hosted {
+        &self.0
+    }
+}
+
+impl Deref for Hosted {
+    type Target = Server;
+
+    fn deref(&self) -> &Server {
+        &self.core
+    }
+}
+
+impl FromRef<Node> for Arc<Server> {
+    fn from_ref(node: &Node) -> Self {
+        node.core.clone()
+    }
+}
+
+pub struct Hooks {
+    pub docker: Arc<Docker>,
+    pub remote: Arc<Remote>,
+    pub cluster: Arc<Cluster>,
+}
+
+impl Role for Hooks {
+    fn server(&self) -> bool {
+        true
+    }
+
+    fn standing<'a>(&'a self, _: &'a Server, cloud: bool) -> Boxed<'a, Standing> {
+        Box::pin(async move {
+            Standing {
+                cloud_url: cloud.then(|| self.remote.cloud_url()).flatten(),
+                edition: self.cluster.edition(),
+                cluster: self
+                    .cluster
+                    .summary()
+                    .await
+                    .and_then(|summary| serde_json::to_value(summary).ok()),
+            }
+        })
+    }
+
+    fn linked(&self) -> Option<&dyn innos::api::Linked> {
+        Some(self)
+    }
+
+    fn containers(&self) -> Boxed<'_, BTreeMap<String, String>> {
+        Box::pin(async move {
+            self.docker
+                .containers()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| {
+                    let project = c.labels.get("com.docker.compose.project")?;
+                    Some((
+                        c.id,
+                        project.strip_prefix("innos-").unwrap_or(project).to_owned(),
+                    ))
+                })
+                .collect()
+        })
+    }
+
+}
+
+pub struct VaultLink {
+    pub remote: Arc<Remote>,
+    pub cluster: Arc<Cluster>,
+}
+
+enum Duty {
+    Alone,
+    Lead(BTreeSet<String>),
+    Follow,
+}
+
+impl VaultLink {
+    async fn duty(&self) -> Duty {
+        match self.cluster.view().await {
+            Ok(None) => Duty::Alone,
+            Ok(Some(view)) if view.servers.iter().any(|s| s.me && s.leader) => {
+                Duty::Lead(view.servers.into_iter().map(|s| s.id).collect())
+            }
+            _ => Duty::Follow,
+        }
+    }
+
+    async fn tended(&self, vaults: &Vaults) -> Result<()> {
+        if let Some(node) = self.cluster.me().await {
+            vaults.mark_node(&node.to_string()).await?;
+        }
+        match self.duty().await {
+            Duty::Alone => vaults.check_admins().await?,
+            Duty::Lead(members) => {
+                vaults.forget_departed(&members).await?;
+                vaults.check_admins().await?;
+            }
+            Duty::Follow => {}
+        }
+        Ok(())
+    }
+
+    async fn synced(&self, vaults: &Vaults) -> Result<()> {
+        let store = vaults.store();
+        let Some(link) = store.link().await? else {
+            return Ok(());
+        };
+        let admins: Vec<String> = std::iter::once(link.account_id.clone())
+            .chain(
+                store
+                    .members()
+                    .await?
+                    .into_iter()
+                    .filter(|member| member.role == ADMIN)
+                    .filter_map(|member| member.account_id),
+            )
+            .collect();
+        let mut wanted = Vec::new();
+        for row in vaults.rows().await? {
+            let Some(key) = vaults.opened(&row.id) else {
+                continue;
+            };
+            let accounts = match row.kind.as_str() {
+                PERSON => vec![row.owner.clone()],
+                _ => admins.clone(),
+            };
+            for account in accounts {
+                if !vaults.synced(&row.id, &account).await? {
+                    wanted.push((row.id.clone(), account, key.clone()));
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let mut accounts: Vec<String> = wanted.iter().map(|(_, a, _)| a.clone()).collect();
+        accounts.sort();
+        accounts.dedup();
+        let keys: HashMap<String, AccountKey> = self
+            .remote
+            .account_keys(&accounts)
+            .await?
+            .into_iter()
+            .map(|key| (key.account_id.clone(), key))
+            .collect();
+        let mut wraps = Vec::new();
+        let mut pins = Vec::new();
+        for (vault, account, key) in wanted {
+            let Some(account_key) = keys.get(&account) else {
+                continue;
+            };
+            let Ok(public) = Public::new(account_key.xwing_public_key.clone()) else {
+                continue;
+            };
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, public.bytes());
+            if !vaults.pinned(&account, hash.as_ref()).await? {
+                tracing::warn!(
+                    account,
+                    "account encryption key changed; not syncing vault keys to it"
+                );
+                continue;
+            }
+            wraps.push(VaultWrap {
+                vault_id: vault.clone(),
+                account_id: account.clone(),
+                key_set_id: account_key.key_set_id.clone(),
+                sealed: key.seal_for(&public, &vault, &account)?,
+            });
+            pins.push((vault, account, hash.as_ref().to_vec()));
+        }
+        if wraps.is_empty() {
+            return Ok(());
+        }
+        self.remote.put_vault_wraps(&wraps).await?;
+        for (vault, account, hash) in pins {
+            vaults.pin(&vault, &account, &hash).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Link for VaultLink {
+    fn admins(&self) -> Boxed<'_, Result<BTreeSet<String>>> {
+        Box::pin(async move {
+            let store = self.remote.store();
+            let mut ids = BTreeSet::new();
+            if let Some(link) = store.link().await? {
+                ids.insert(format!("account:{}", link.account_id));
+            }
+            for member in store.members().await? {
+                if member.role == ADMIN {
+                    ids.insert(format!("member:{}", member.email.to_lowercase()));
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    fn start_request<'a>(
+        &'a self,
+        user: &'a str,
+        holder: &'a Public,
+        vault: &'a str,
+    ) -> Boxed<'a, Result<VaultGrant>> {
+        Box::pin(async move {
+            self.remote
+                .start_vault_request(user, holder, &[vault.to_owned()])
+                .await
+        })
+    }
+
+    fn request_status<'a>(
+        &'a self,
+        _: &'a str,
+        id: &'a str,
+    ) -> Boxed<'a, Result<Option<GrantedKeys>>> {
+        Box::pin(self.remote.vault_request_status(id))
+    }
+
+    fn tend<'a>(&'a self, vaults: &'a Vaults) -> Boxed<'a, Result<()>> {
+        Box::pin(self.tended(vaults))
+    }
+
+    fn sync_cloud<'a>(&'a self, vaults: &'a Vaults) -> Boxed<'a, Result<()>> {
+        Box::pin(self.synced(vaults))
+    }
+
+    fn forget_wraps<'a>(&'a self, vaults: &'a Vaults, old: &'a [String]) -> Boxed<'a, Result<()>> {
+        Box::pin(async move {
+            if vaults.store().link().await?.is_some()
+                && let Err(error) = self.remote.forget_vault_wraps(old).await
+            {
+                tracing::warn!(%error, "couldn't remove the old vault key from innatical Cloud");
+            }
+            Ok(())
+        })
+    }
+}

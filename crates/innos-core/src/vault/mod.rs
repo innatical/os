@@ -1,4 +1,3 @@
-pub mod cli;
 pub mod hybrid;
 pub mod protect;
 pub mod socket;
@@ -21,18 +20,11 @@ use self::{
     hybrid::{Keys, Public},
     protect::{Protection, Protector},
 };
-#[cfg(not(feature = "server"))]
-use crate::cloud::Cloud;
-use crate::cloud::{GrantedKeys, VaultGrant, VaultWrap};
+use crate::cloud::{GrantedKeys, VaultGrant};
 use crate::{
     auth::ADMIN,
     error::{AppError, Result},
     store::{Store, User},
-};
-#[cfg(feature = "server")]
-use crate::{
-    cluster::Cluster,
-    remote::{AccountKey, Remote},
 };
 
 const TICK: Duration = Duration::from_secs(15);
@@ -41,9 +33,8 @@ const MAX_NAME: usize = 200;
 const MAX_VALUE: usize = 64 * 1024;
 const MAX_NOTE: usize = 4 * 1024;
 const MAX_ATTRIBUTES: usize = 8 * 1024;
-const PERSON: &str = "person";
-const SERVER: &str = "server";
-const SERVICE: &str = "service";
+pub const PERSON: &str = "person";
+pub const SERVER: &str = "server";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,13 +74,6 @@ pub struct Named {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Place {
-    Service,
-    Server,
-}
-
 #[derive(Serialize)]
 pub struct VaultView {
     pub which: &'static str,
@@ -107,15 +91,51 @@ pub struct Status {
 }
 
 #[derive(sqlx::FromRow)]
-struct VaultRow {
-    id: String,
-    kind: String,
-    owner: String,
+pub struct VaultRow {
+    pub id: String,
+    pub kind: String,
+    pub owner: String,
 }
 
-struct Key([u8; 32]);
+pub struct Key([u8; 32]);
+
+pub type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub trait Link: Send + Sync {
+    fn start_request<'a>(
+        &'a self,
+        user: &'a str,
+        holder: &'a Public,
+        vault: &'a str,
+    ) -> Boxed<'a, Result<VaultGrant>>;
+
+    fn request_status<'a>(&'a self, user: &'a str, id: &'a str) -> Boxed<'a, Result<Option<GrantedKeys>>>;
+
+    fn tend<'a>(&'a self, vaults: &'a Vaults) -> Boxed<'a, Result<()>> {
+        Box::pin(vaults.check_admins())
+    }
+
+    fn cloud_changed(&self) -> bool {
+        false
+    }
+
+    fn sync_cloud<'a>(&'a self, vaults: &'a Vaults) -> Boxed<'a, Result<()>>;
+
+    fn forget_wraps<'a>(&'a self, vaults: &'a Vaults, old: &'a [String]) -> Boxed<'a, Result<()>>;
+
+    fn forget_account<'a>(&'a self, _: &'a Vaults, _: &'a str) -> Boxed<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn admins(&self) -> Boxed<'_, Result<BTreeSet<String>>> {
+        Box::pin(async { Ok(BTreeSet::new()) })
+    }
+}
 
 impl Key {
+    pub fn seal_for(&self, public: &Public, vault: &str, account: &str) -> Result<Vec<u8>> {
+        hybrid::seal(public, &self.0, &account_context(vault, account))
+    }
+
     fn random() -> Result<Self> {
         let mut key = [0; 32];
         rand::fill(&mut key).map_err(AppError::internal)?;
@@ -173,19 +193,12 @@ fn bad(code: &'static str) -> AppError {
 pub struct Vaults {
     store: Store,
     pool: SqlitePool,
-    #[cfg(feature = "server")]
-    remote: std::sync::OnceLock<Arc<Remote>>,
     protector: Protector,
     me: RwLock<Option<(Arc<Keys>, Protection)>>,
     open: RwLock<HashMap<String, Arc<Key>>>,
     recovering: Mutex<BTreeMap<String, String>>,
     cloud_synced: Mutex<Option<Instant>>,
-    #[cfg(feature = "server")]
-    cluster: std::sync::OnceLock<Arc<Cluster>>,
-    #[cfg(not(feature = "server"))]
-    cloud: std::sync::OnceLock<Arc<Cloud>>,
-    #[cfg(not(feature = "server"))]
-    seen_sign_ins: std::sync::atomic::AtomicU64,
+    link: std::sync::OnceLock<Arc<dyn Link>>,
     rotating: tokio::sync::Mutex<()>,
     wake: Notify,
 }
@@ -195,19 +208,12 @@ impl Vaults {
         Arc::new(Self {
             pool: store.pool(),
             store,
-            #[cfg(feature = "server")]
-            remote: std::sync::OnceLock::new(),
             protector: Protector::new(data_dir),
             me: RwLock::default(),
             open: RwLock::default(),
             recovering: Mutex::default(),
             cloud_synced: Mutex::default(),
-            #[cfg(feature = "server")]
-            cluster: std::sync::OnceLock::new(),
-            #[cfg(not(feature = "server"))]
-            cloud: std::sync::OnceLock::new(),
-            #[cfg(not(feature = "server"))]
-            seen_sign_ins: Default::default(),
+            link: std::sync::OnceLock::new(),
             rotating: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
         })
@@ -249,7 +255,7 @@ impl Vaults {
         Ok((keys, protection))
     }
 
-    fn keys(&self) -> Result<Arc<Keys>> {
+    pub fn keys(&self) -> Result<Arc<Keys>> {
         self.me
             .read()
             .unwrap()
@@ -290,7 +296,7 @@ impl Vaults {
         .await?)
     }
 
-    fn opened(&self, vault: &str) -> Option<Arc<Key>> {
+    pub fn opened(&self, vault: &str) -> Option<Arc<Key>> {
         self.open.read().unwrap().get(vault).cloned()
     }
 
@@ -443,7 +449,7 @@ impl Vaults {
             .transpose()
     }
 
-    async fn names_in(&self, kind: &str, owner: &str) -> Result<Option<Vec<Named>>> {
+    pub async fn names_in(&self, kind: &str, owner: &str) -> Result<Option<Vec<Named>>> {
         let Some(row) = self.row_for(kind, owner).await? else {
             return Ok(None);
         };
@@ -467,28 +473,24 @@ impl Vaults {
         Ok(Some(named))
     }
 
-    pub async fn service_secrets(&self, service: &str) -> Result<Option<Vec<Named>>> {
-        self.names_in(SERVICE, service).await
-    }
-
     pub async fn shared_secrets(&self) -> Result<Option<Vec<Named>>> {
         self.names_in(SERVER, "").await
     }
 
-    pub async fn service_vaults(&self) -> Result<Vec<String>> {
+    pub async fn owners(&self, kind: &str) -> Result<Vec<String>> {
         Ok(
             sqlx::query_scalar("SELECT DISTINCT owner FROM vaults WHERE kind = $1 ORDER BY owner")
-                .bind(SERVICE)
+                .bind(kind)
                 .fetch_all(&self.pool)
                 .await?,
         )
     }
 
-    pub async fn set_service_secret(&self, service: &str, name: &str, value: &str) -> Result<()> {
+    pub async fn set_secret_in(&self, kind: &'static str, owner: &str, name: &str, value: &str) -> Result<()> {
         if value.len() > MAX_VALUE {
             return Err(bad("value_too_long"));
         }
-        let (vault, key) = self.vault_for(SERVICE, service.to_owned(), true).await?;
+        let (vault, key) = self.vault_for(kind, owner.to_owned(), true).await?;
         let id = match self.find(&vault, &key, name).await? {
             Some((id, _)) => id,
             None => Uuid::new_v4().to_string(),
@@ -515,8 +517,8 @@ impl Vaults {
         Ok(())
     }
 
-    pub async fn delete_service_secret(&self, service: &str, name: &str) -> Result<bool> {
-        let Some(row) = self.row_for(SERVICE, service).await? else {
+    pub async fn delete_secret_in(&self, kind: &str, owner: &str, name: &str) -> Result<bool> {
+        let Some(row) = self.row_for(kind, owner).await? else {
             return Ok(false);
         };
         let key = self.opened(&row.id).ok_or_else(locked)?;
@@ -531,11 +533,11 @@ impl Vaults {
         Ok(true)
     }
 
-    pub async fn forget_service(&self, service: &str) -> Result<()> {
+    pub async fn forget_owner(&self, kind: &str, owner: &str) -> Result<()> {
         let vaults: Vec<String> =
             sqlx::query_scalar("SELECT id FROM vaults WHERE kind = $1 AND owner = $2")
-                .bind(SERVICE)
-                .bind(service)
+                .bind(kind)
+                .bind(owner)
                 .fetch_all(&self.pool)
                 .await?;
         for vault in vaults {
@@ -575,19 +577,17 @@ impl Vaults {
         Ok(())
     }
 
+    /// Finds each name in the first of `sources` (vault kind and owner) that has it, with that source's index.
     pub async fn resolve(
         &self,
-        service: &str,
+        sources: &[(&str, &str)],
         names: &[String],
-    ) -> Result<BTreeMap<String, (String, Place)>> {
+    ) -> Result<BTreeMap<String, (String, usize)>> {
         let mut found = BTreeMap::new();
         if names.is_empty() {
             return Ok(found);
         }
-        for (kind, owner, from) in [
-            (SERVICE, service, Place::Service),
-            (SERVER, "", Place::Server),
-        ] {
+        for (from, &(kind, owner)) in sources.iter().enumerate() {
             let Some(row) = self.row_for(kind, owner).await? else {
                 continue;
             };
@@ -733,28 +733,12 @@ impl Vaults {
         Ok(url)
     }
 
-    #[cfg(feature = "server")]
     async fn start_request(&self, user: &str, holder: &Public, vault: &str) -> Result<VaultGrant> {
-        self.remote()?
-            .start_vault_request(user, holder, &[vault.to_owned()])
-            .await
+        self.link()?.start_request(user, holder, vault).await
     }
 
-    #[cfg(not(feature = "server"))]
-    async fn start_request(&self, user: &str, holder: &Public, vault: &str) -> Result<VaultGrant> {
-        self.cloud()?
-            .start_vault_request(user, holder, &[vault.to_owned()])
-            .await
-    }
-
-    #[cfg(feature = "server")]
-    async fn request_status(&self, _: &str, id: &str) -> Result<Option<GrantedKeys>> {
-        self.remote()?.vault_request_status(id).await
-    }
-
-    #[cfg(not(feature = "server"))]
     async fn request_status(&self, user: &str, id: &str) -> Result<Option<GrantedKeys>> {
-        self.cloud()?.vault_request_status(user, id).await
+        self.link()?.request_status(user, id).await
     }
 
     async fn await_grant(self: Arc<Self>, vault: String, user: String, grant: VaultGrant) {
@@ -836,102 +820,31 @@ impl Vaults {
         self.wake.notify_one();
     }
 
-    #[cfg(not(feature = "server"))]
-    pub fn use_cloud(&self, cloud: Arc<Cloud>) {
-        let _ = self.cloud.set(cloud);
+    pub fn use_link(&self, link: Arc<dyn Link>) {
+        let _ = self.link.set(link);
     }
 
-    #[cfg(not(feature = "server"))]
-    fn cloud(&self) -> Result<&Arc<Cloud>> {
-        self.cloud
+    fn link(&self) -> Result<&Arc<dyn Link>> {
+        self.link
             .get()
             .ok_or(AppError::Api(StatusCode::CONFLICT, "not_signed_in"))
     }
 
-    #[cfg(feature = "server")]
-    pub fn use_remote(&self, remote: Arc<Remote>) {
-        let _ = self.remote.set(remote);
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
-    #[cfg(feature = "server")]
-    pub fn use_cluster(&self, cluster: Arc<Cluster>) {
-        let _ = self.cluster.set(cluster);
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
-    #[cfg(feature = "server")]
-    fn remote(&self) -> Result<&Arc<Remote>> {
-        self.remote
-            .get()
-            .ok_or(AppError::Api(StatusCode::CONFLICT, "no_pairing"))
+    pub async fn rows(&self) -> Result<Vec<VaultRow>> {
+        Ok(sqlx::query_as("SELECT id, kind, owner FROM vaults")
+            .fetch_all(&self.pool)
+            .await?)
     }
 
-    #[cfg(feature = "server")]
-    async fn duty(&self) -> Duty {
-        let Some(cluster) = self.cluster.get() else {
-            return Duty::Alone;
-        };
-        match cluster.view().await {
-            Ok(None) => Duty::Alone,
-            Ok(Some(view)) if view.servers.iter().any(|s| s.me && s.leader) => {
-                Duty::Lead(view.servers.into_iter().map(|s| s.id).collect())
-            }
-            _ => Duty::Follow,
-        }
-    }
-
-    #[cfg(feature = "server")]
-    async fn mark_node(&self) -> Result<()> {
-        let Some(node) = futures_util::future::OptionFuture::from(
-            self.cluster.get().map(|cluster| cluster.me()),
-        )
-        .await
-        .flatten() else {
-            return Ok(());
-        };
-        let holder = self.keys()?.public.id();
-        let marked =
-            sqlx::query("UPDATE vault_holders SET node = $2 WHERE id = $1 AND node IS NOT $2")
-                .bind(&holder)
-                .bind(node.to_string())
-                .execute(&self.pool)
-                .await?;
-        if marked.rows_affected() > 0 {
-            self.store.touched("vault_holders", "id", holder.as_str());
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "server")]
-    async fn forget_departed(&self, members: &BTreeSet<String>) -> Result<()> {
-        let marked: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, node FROM vault_holders WHERE node IS NOT NULL")
-                .fetch_all(&self.pool)
-                .await?;
-        let gone: Vec<String> = marked
-            .into_iter()
-            .filter(|(_, node)| !members.contains(node))
-            .map(|(holder, _)| holder)
-            .collect();
-        if gone.is_empty() {
-            return Ok(());
-        }
-        for holder in &gone {
-            sqlx::query("DELETE FROM vault_keys WHERE holder_id = $1")
-                .bind(holder)
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("DELETE FROM vault_holders WHERE id = $1")
-                .bind(holder)
-                .execute(&self.pool)
-                .await?;
-            self.store
-                .touched("vault_keys", "holder_id", holder.as_str());
-            self.store.touched("vault_holders", "id", holder.as_str());
-        }
-        tracing::info!(
-            servers = gone.len(),
-            "a server left; changing every vault's key"
-        );
+    pub async fn rotate_open(&self) {
         let _rotating = self.rotating.lock().await;
         let open: Vec<String> = self.open.read().unwrap().keys().cloned().collect();
         for vault in open {
@@ -939,7 +852,6 @@ impl Vaults {
                 tracing::warn!(%error, vault, "couldn't change a vault's key");
             }
         }
-        Ok(())
     }
 
     async fn admin_ids(&self) -> Result<BTreeSet<String>> {
@@ -951,13 +863,8 @@ impl Vaults {
                 .into_iter()
                 .map(|id| format!("user:{id}"))
                 .collect();
-        if let Some(link) = self.store.link().await? {
-            ids.insert(format!("account:{}", link.account_id));
-        }
-        for member in self.store.members().await? {
-            if member.role == ADMIN {
-                ids.insert(format!("member:{}", member.email.to_lowercase()));
-            }
+        if let Some(link) = self.link.get() {
+            ids.extend(link.admins().await?);
         }
         Ok(ids)
     }
@@ -1076,14 +983,9 @@ impl Vaults {
         for (secret, _) in &secrets {
             self.store.touched("secrets", "id", secret.as_str());
         }
-        #[cfg(feature = "server")]
-        if self.store.link().await?.is_some()
-            && let Err(error) = self.remote()?.forget_vault_wraps(&[old.to_owned()]).await
-        {
-            tracing::warn!(%error, "couldn't remove the old vault key from innatical Cloud");
+        if let Some(link) = self.link.get() {
+            link.forget_wraps(self, &[old.to_owned()]).await?;
         }
-        #[cfg(not(feature = "server"))]
-        self.forget_in_accounts(&[old.to_owned()]).await?;
         self.sync_soon();
         Ok(id)
     }
@@ -1092,29 +994,13 @@ impl Vaults {
         let public = self.keys()?.public.clone();
         self.save_holder(&public).await?;
         self.unlock_shared().await?;
-        #[cfg(feature = "server")]
-        self.mark_node().await?;
-        #[cfg(not(feature = "server"))]
-        self.check_admins().await?;
-        #[cfg(feature = "server")]
-        match self.duty().await {
-            Duty::Alone => self.check_admins().await?,
-            Duty::Lead(members) => {
-                self.forget_departed(&members).await?;
-                self.check_admins().await?;
-            }
-            Duty::Follow => {}
+        match self.link.get() {
+            Some(link) => link.tend(self).await?,
+            None => self.check_admins().await?,
         }
         self.share_with_holders().await?;
-        #[cfg(not(feature = "server"))]
-        if let Some(cloud) = self.cloud.get() {
-            let sign_ins = cloud.sign_ins();
-            let seen = self
-                .seen_sign_ins
-                .swap(sign_ins, std::sync::atomic::Ordering::Relaxed);
-            if seen != sign_ins {
-                *self.cloud_synced.lock().unwrap() = None;
-            }
+        if self.link.get().is_some_and(|link| link.cloud_changed()) {
+            *self.cloud_synced.lock().unwrap() = None;
         }
         let due = self
             .cloud_synced
@@ -1171,199 +1057,21 @@ impl Vaults {
         Ok(())
     }
 
-    #[cfg(feature = "server")]
     async fn sync_cloud(&self) -> Result<()> {
-        let Some(link) = self.store.link().await? else {
-            return Ok(());
-        };
-        let rows: Vec<VaultRow> = sqlx::query_as("SELECT id, kind, owner FROM vaults")
-            .fetch_all(&self.pool)
-            .await?;
-        let admins: Vec<String> = std::iter::once(link.account_id.clone())
-            .chain(
-                self.store
-                    .members()
-                    .await?
-                    .into_iter()
-                    .filter(|member| member.role == ADMIN)
-                    .filter_map(|member| member.account_id),
-            )
-            .collect();
-        let mut wanted: Vec<(String, String, Arc<Key>)> = Vec::new();
-        for row in rows {
-            let Some(key) = self.opened(&row.id) else {
-                continue;
-            };
-            let accounts = match row.kind.as_str() {
-                PERSON => vec![row.owner.clone()],
-                _ => admins.clone(),
-            };
-            for account in accounts {
-                if !self.synced(&row.id, &account).await? {
-                    wanted.push((row.id.clone(), account, key.clone()));
-                }
-            }
+        match self.link.get() {
+            Some(link) => link.sync_cloud(self).await,
+            None => Ok(()),
         }
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        let mut accounts: Vec<String> = wanted.iter().map(|(_, a, _)| a.clone()).collect();
-        accounts.sort();
-        accounts.dedup();
-        let keys: HashMap<String, AccountKey> = self
-            .remote()?
-            .account_keys(&accounts)
-            .await?
-            .into_iter()
-            .map(|key| (key.account_id.clone(), key))
-            .collect();
-        let mut wraps = Vec::new();
-        let mut pins = Vec::new();
-        for (vault, account, key) in wanted {
-            let Some(account_key) = keys.get(&account) else {
-                continue;
-            };
-            let Ok(public) = Public::new(account_key.xwing_public_key.clone()) else {
-                continue;
-            };
-            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, public.bytes());
-            if !self.pinned(&account, hash.as_ref()).await? {
-                tracing::warn!(
-                    account,
-                    "account encryption key changed; not syncing vault keys to it"
-                );
-                continue;
-            }
-            wraps.push(VaultWrap {
-                vault_id: vault.clone(),
-                account_id: account.clone(),
-                key_set_id: account_key.key_set_id.clone(),
-                sealed: hybrid::seal(&public, &key.0, &account_context(&vault, &account))?,
-            });
-            pins.push((vault, account, hash.as_ref().to_vec()));
-        }
-        if wraps.is_empty() {
-            return Ok(());
-        }
-        self.remote()?.put_vault_wraps(&wraps).await?;
-        for (vault, account, hash) in pins {
-            self.pin(&vault, &account, &hash).await?;
-        }
-        Ok(())
     }
 
-    #[cfg(not(feature = "server"))]
-    async fn sync_cloud(&self) -> Result<()> {
-        let Some(cloud) = self.cloud.get() else {
-            return Ok(());
-        };
-        let people: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT c.user_id, c.id, u.role FROM cloud_accounts c JOIN users u ON u.id = c.user_id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let rows: Vec<VaultRow> = sqlx::query_as("SELECT id, kind, owner FROM vaults")
-            .fetch_all(&self.pool)
-            .await?;
-        let mut failed = None;
-        for (user, account, role) in people {
-            let mut wanted = Vec::new();
-            for row in &rows {
-                let theirs = match row.kind.as_str() {
-                    PERSON => row.owner == user,
-                    _ => role == ADMIN,
-                };
-                if let Some(key) = self.opened(&row.id).filter(|_| theirs)
-                    && !self.synced(&row.id, &account).await?
-                {
-                    wanted.push((row.id.clone(), key));
-                }
-            }
-            if wanted.is_empty() {
-                continue;
-            }
-            if let Err(error) = self.sync_account(cloud, &user, &account, &wanted).await {
-                failed = Some(error);
-            }
-        }
-        failed.map_or(Ok(()), Err)
-    }
-
-    #[cfg(not(feature = "server"))]
-    async fn sync_account(
-        &self,
-        cloud: &Cloud,
-        user: &str,
-        account: &str,
-        wanted: &[(String, Arc<Key>)],
-    ) -> Result<()> {
-        let account_key = cloud.account_key(user).await?;
-        if account_key.account_id != account {
-            return Err(AppError::Innatical("signed in to another account".into()));
-        }
-        let public = Public::new(account_key.xwing_public_key)?;
-        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, public.bytes());
-        if !self.pinned(account, hash.as_ref()).await? {
-            tracing::warn!("account encryption key changed; not syncing vault keys to it");
-            return Ok(());
-        }
-        let wraps = wanted
-            .iter()
-            .map(|(vault, key)| {
-                Ok(VaultWrap {
-                    vault_id: vault.clone(),
-                    account_id: account.to_owned(),
-                    key_set_id: account_key.key_set_id.clone(),
-                    sealed: hybrid::seal(&public, &key.0, &account_context(vault, account))?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        cloud.put_vault_wraps(user, &wraps, &[]).await?;
-        for (vault, _) in wanted {
-            self.pin(vault, account, hash.as_ref()).await?;
-        }
-        Ok(())
-    }
-
-    #[cfg(not(feature = "server"))]
-    async fn forget_in_accounts(&self, vaults: &[String]) -> Result<()> {
-        let Some(cloud) = self.cloud.get() else {
-            return Ok(());
-        };
-        let users: Vec<String> = sqlx::query_scalar("SELECT user_id FROM cloud_accounts")
-            .fetch_all(&self.pool)
-            .await?;
-        for user in users {
-            if let Err(error) = cloud.put_vault_wraps(&user, &[], vaults).await {
-                tracing::warn!(%error, "couldn't remove an old vault key from an innatical account");
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(feature = "server"))]
     pub async fn forget_account(&self, user: &str) -> Result<()> {
-        let Some(account) = self.store.cloud_account(user).await? else {
-            return Ok(());
-        };
-        let vaults: Vec<String> =
-            sqlx::query_scalar("SELECT vault_id FROM vault_cloud WHERE account_id = $1")
-                .bind(&account.id)
-                .fetch_all(&self.pool)
-                .await?;
-        if let (false, Some(cloud)) = (vaults.is_empty(), self.cloud.get())
-            && let Err(error) = cloud.put_vault_wraps(user, &[], &vaults).await
-        {
-            tracing::warn!(%error, "couldn't remove vault keys from the innatical account");
+        match self.link.get() {
+            Some(link) => link.forget_account(self, user).await,
+            None => Ok(()),
         }
-        sqlx::query("DELETE FROM vault_cloud WHERE account_id = $1")
-            .bind(&account.id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
-    async fn synced(&self, vault: &str, account: &str) -> Result<bool> {
+    pub async fn synced(&self, vault: &str, account: &str) -> Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM vault_cloud WHERE vault_id = $1 AND account_id = $2)",
         )
@@ -1373,7 +1081,7 @@ impl Vaults {
         .await?)
     }
 
-    async fn pin(&self, vault: &str, account: &str, hash: &[u8]) -> Result<()> {
+    pub async fn pin(&self, vault: &str, account: &str, hash: &[u8]) -> Result<()> {
         let id = format!("{vault}:{account}");
         sqlx::query(
             "INSERT INTO vault_cloud (id, vault_id, account_id, key_hash, synced_at)
@@ -1390,7 +1098,7 @@ impl Vaults {
         Ok(())
     }
 
-    async fn pinned(&self, account: &str, hash: &[u8]) -> Result<bool> {
+    pub async fn pinned(&self, account: &str, hash: &[u8]) -> Result<bool> {
         let known: Vec<Vec<u8>> =
             sqlx::query_scalar("SELECT DISTINCT key_hash FROM vault_cloud WHERE account_id = $1")
                 .bind(account)
@@ -1398,13 +1106,6 @@ impl Vaults {
                 .await?;
         Ok(known.iter().all(|known| known == hash))
     }
-}
-
-#[cfg(feature = "server")]
-enum Duty {
-    Alone,
-    Lead(BTreeSet<String>),
-    Follow,
 }
 
 fn admin_list(admins: &BTreeSet<String>) -> String {

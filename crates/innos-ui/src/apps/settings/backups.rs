@@ -182,7 +182,7 @@ impl Render for AppBackups {
             .data
             .iter()
             .flatten()
-            .filter(|b| *b.app == *self.name)
+            .filter(|b| *b.service == *self.name)
             .cloned()
             .collect();
         let job = self
@@ -487,7 +487,7 @@ impl Backups {
                         .flex_col()
                         .gap_1()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Keep copies on"))
-                        .child(hint("Copies on other servers mean an app can be brought back if its server dies. Only the parts that changed are sent, so copies stay quick.", theme)),
+                        .child(hint("Copies on other servers mean a service can be brought back if its server dies. Only the parts that changed are sent, so copies stay quick.", theme)),
                 )
                 .child(select.render(
                     theme,
@@ -526,15 +526,15 @@ impl Render for Backups {
         }
         let mut gone: Vec<String> = Vec::new();
         for backup in self.backups.read(cx).data.iter().flatten() {
-            if !installed.contains(&backup.app) && !gone.contains(&backup.app) {
-                gone.push(backup.app.clone());
+            if !installed.contains(&backup.service) && !gone.contains(&backup.service) {
+                gone.push(backup.service.clone());
             }
         }
         let backups_error = self.backups.read(cx).error.as_ref().map(error_text);
         let where_ = match (clustered, copies) {
-            (false, _) | (true, Some(1)) => "on the server running each app",
+            (false, _) | (true, Some(1)) => "on the server running each service",
             (true, Some(0)) => "on every server",
-            _ => "on the server running each app and one other",
+            _ => "on the server running each service and one other",
         };
         let fragile = if clustered && copies != Some(1) {
             ""

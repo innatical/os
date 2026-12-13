@@ -172,7 +172,7 @@ fn into_itself() -> AppError {
     AppError::Api(StatusCode::CONFLICT, "into_itself")
 }
 
-fn io_error(error: io::Error) -> AppError {
+pub fn io_error(error: io::Error) -> AppError {
     match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => missing(),
         io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => exists(),
@@ -281,7 +281,7 @@ fn pseudo(path: &Path) -> bool {
     matches!(path.to_str(), Some("/proc" | "/sys" | "/dev" | "/run"))
 }
 
-fn adopt(path: &Path, like: &Path, folder: bool) {
+pub fn adopt(path: &Path, like: &Path, folder: bool) {
     let Ok(owner) = fs::metadata(like) else {
         return;
     };
@@ -317,7 +317,7 @@ fn joined(parts: &[&str]) -> String {
     parts.join("/")
 }
 
-fn split_last<'a>(parts: &'a [&'a str]) -> Result<(&'a [&'a str], &'a str)> {
+pub fn split_last<'a>(parts: &'a [&'a str]) -> Result<(&'a [&'a str], &'a str)> {
     match parts.split_last() {
         Some((last, parent)) => Ok((parent, last)),
         None => Err(invalid()),
@@ -352,7 +352,7 @@ fn describe(name: String, meta: &Metadata) -> Entry {
     }
 }
 
-fn parent_folder(root: &Root, parent: &[&str], name: &str) -> Result<PathBuf> {
+pub fn parent_folder(root: &Root, parent: &[&str], name: &str) -> Result<PathBuf> {
     let dir = locate(root, &joined(parent), Access::Look)?;
     fenced(root, &dir.join(name), Access::Write)?;
     match follow(&dir)? {
@@ -540,7 +540,7 @@ impl Files {
         }
     }
 
-    async fn run<T: Send + 'static>(
+    pub async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Root, &Path) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -637,24 +637,6 @@ impl Files {
             fs::create_dir(dir.join(name)).map_err(io_error)?;
             adopt(&dir.join(name), &dir, true);
             Ok(())
-        })
-        .await
-    }
-
-    pub async fn create_file(&self, path: String) -> Result<bool> {
-        self.run(move |root, _| {
-            let parts = parts(&path)?;
-            let (parent, name) = split_last(&parts)?;
-            let dir = parent_folder(root, parent, name)?;
-            let at = dir.join(name);
-            match fs::File::options().write(true).create_new(true).open(&at) {
-                Ok(_) => {
-                    adopt(&at, &dir, false);
-                    Ok(true)
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(io_error(error)),
-            }
         })
         .await
     }

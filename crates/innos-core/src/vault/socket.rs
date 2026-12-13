@@ -19,7 +19,7 @@ use crate::{
     store::User,
 };
 
-pub const DEFAULT_PATH: &str = "/run/innos/control.sock";
+pub const DEFAULT_PATH: &str = crate::CONTROL_SOCKET;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Peer {
@@ -107,7 +107,6 @@ async fn caller(server: &Shared, peer: Peer, which: Which) -> Result<User> {
                 .find(|account| account.uid == uid)
                 .ok_or_else(no_person)?;
             server
-                .auth
                 .person_for_linux(&account.name)
                 .await?
                 .ok_or_else(no_person)

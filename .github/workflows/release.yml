@@ -20,6 +20,8 @@ jobs:
       contents: write
     outputs:
       prerelease: ${{ github.event.release.prerelease || contains(github.event.release.tag_name, '-') }}
+      ui_base: ${{ steps.ui.outputs.base }}
+      ui_build: ${{ steps.ui.outputs.build }}
     steps:
       - name: Check the tag
         run: printf '%s\n' "$TAG" | grep -qxE 'v[0-9]{2}\.([1-9]|[1-4][0-9]|5[0-3])\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?'
@@ -27,6 +29,12 @@ jobs:
         run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Pin the server interface to the current dev build
+        id: ui
+        run: |
+          base=$(curl -fsS --retry 5 https://cloud.innatical.com/desktop/dev/build | jq -er .base)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "build=${base##*/}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -41,6 +49,8 @@ jobs:
           persist-credentials: false
       - run: packaging/set-version.sh "${TAG#v}"
       - run: packaging/release.sh
+        env:
+          INNOS_SERVER_UI: ${{ needs.prepare.outputs.ui_base }}
       - run: INNOS_FLAVOR=desktop packaging/release.sh
       - name: Check the archive installs
         run: |
@@ -48,6 +58,7 @@ jobs:
           tar -xzf target/dist/innos-linux-*.tar.gz -C "$RUNNER_TEMP/innos"
           sudo sh install.sh "$RUNNER_TEMP/innos/innos"
           curl -fsS --retry 5 --retry-connrefused -o /dev/null http://localhost:8090
+          curl -fsS -o /dev/null http://localhost:8090/desktop/boot.js
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.runner }}
@@ -69,7 +80,7 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/innos"
           tar -xzf target/dist/innos-macos-aarch64.tar.gz -C "$RUNNER_TEMP/innos"
-          test "$("$RUNNER_TEMP/innos/innos" version)" = "${TAG#v}"
+          test "$("$RUNNER_TEMP/innos/inn" version)" = "${TAG#v}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
@@ -110,9 +121,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  setup:
+  installer:
     needs: [prepare, publish]
-    uses: ./.github/workflows/setup.yml
+    uses: ./.github/workflows/installer.yml
     permissions:
       contents: write
     with:
@@ -124,6 +135,7 @@ jobs:
     uses: ./.github/workflows/release-ui.yml
     with:
       channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'ga' }}
+      web_build: ${{ needs.prepare.outputs.ui_build }}
     secrets: inherit
 
   iso:
@@ -164,29 +176,29 @@ jobs:
         with:
           name: release-${{ matrix.runner }}
           path: dist
-      - name: Gather innos and the released shell UI
+      - name: Gather innos and the released desktop UI
         env:
           SHELL_BUILD: ${{ needs.desktop.outputs.shell_build }}
         run: |
           mkdir -p "$BIN" image/out
-          tar -xzf dist/innos-desktop-linux-${{ matrix.linux }}.tar.gz -C "$BIN" innos
-          cp packaging/innos.service image/bin/innos.service
+          tar -xzf dist/innos-desktop-linux-${{ matrix.linux }}.tar.gz -C "$BIN" innos inn
+          sed "s/ docker.service//g" packaging/innos.service > image/bin/innos.service
           cdn="https://cdn.os.innatical.com/shell/builds/$SHELL_BUILD"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/manifest.json" "$cdn/manifest.json"
-          curl -fsSL --retry 5 -o "$BIN/innos-shell-ui" "$cdn/$ARCH/innos-shell-ui"
-          want=$(jq -r --arg file "$ARCH/innos-shell-ui" '.files[$file]' "$RUNNER_TEMP/manifest.json")
-          echo "$want  $BIN/innos-shell-ui" | sha256sum -c -
-      - name: Build the shell
+          curl -fsSL --retry 5 -o "$BIN/innos-desktop-ui" "$cdn/$ARCH/innos-desktop-ui"
+          want=$(jq -r --arg file "$ARCH/innos-desktop-ui" '.files[$file]' "$RUNNER_TEMP/manifest.json")
+          echo "$want  $BIN/innos-desktop-ui" | sha256sum -c -
+      - name: Build the desktop
         run: |
-          docker build -q -t innos-shell-dev docker/shell
+          docker build -q -t innos-desktop-dev docker/desktop
           mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
           docker run --rm -v "$PWD":/os -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/os/target \
-            -e BIN --entrypoint sh innos-shell-dev -c \
-            'cargo build --release --locked -p innos-shell -p innos-keyring -p innos-portal -p innos-installer && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-shell target/release/innos-keyring target/release/innos-portal target/release/innos-installer target/tools/bin/xwayland-satellite "$BIN/"'
+            -e BIN --entrypoint sh innos-desktop-dev -c \
+            'cargo build --release --locked -p innos-desktop -p innos-keyring -p innos-portal -p innos-diskd && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite "$BIN/"'
       - name: Restore the base image
         run: |
-          docker build -q -t innos-shell-image image
-          hash=$(docker run --rm -v "$PWD":/os:ro --entrypoint sh innos-shell-image -c \
+          docker build -q -t innos-desktop-image image
+          hash=$(docker run --rm -v "$PWD":/os:ro --entrypoint sh innos-desktop-image -c \
             'cd /os/image/base && find . -type f | sort | xargs sha256sum | sha256sum | cut -d" " -f1')
           key=$(printf '%s %s %s' "$hash" "$(sha256sum image/Dockerfile | cut -d' ' -f1)" "$ARCH" | sha256sum | cut -d' ' -f1)
           echo "BASE_OBJECT=innos-ci/cache/base/$ARCH/$key.iso" >> "$GITHUB_ENV"
@@ -208,7 +220,7 @@ jobs:
             printf '%s\n' "$SECURE_BOOT_KEY" > "$RUNNER_TEMP/keys/secure-boot.key"
             keys="-v $RUNNER_TEMP/keys/secure-boot.key:/keys/secure-boot.key:ro"
           fi
-          docker run --rm --privileged -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys innos-shell-image
+          docker run --rm --privileged -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys innos-desktop-image
           sudo rm -rf "$RUNNER_TEMP/keys"
           sudo chown -R "$(id -u):$(id -g)" image/out
       - name: Cache the base image
@@ -219,7 +231,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd image/out
-          iso="innos-shell-$ARCH.iso"
+          iso="innos-desktop-$ARCH.iso"
           size=$(stat -c %s "$iso")
           [ "$size" -lt 2147483648 ] || { echo "$iso is $size bytes, over GitHub's 2 GiB asset limit" >&2; exit 1; }
           sha256sum "$iso" > "$iso.sha256"

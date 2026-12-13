@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ARCHES = ["amd64", "arm64"];
-export const BINARY = "innos-shell-ui";
+export const BINARY = "innos-desktop-ui";
 export const CONTEXT = new TextEncoder().encode("innatical desktop\n");
 
 const root = resolve(import.meta.dirname, "../..");
@@ -19,7 +19,7 @@ export function protocolVersion(source) {
 }
 
 export function shellManifest({ dir, build, minOs, protocol, built }) {
-  if (!VERSION.test(minOs)) throw new Error(`crates/innos-shell-ui/min-os: ${minOs} isn't a version like 0.2.0`);
+  if (!VERSION.test(minOs)) throw new Error(`crates/innos-desktop-ui/min-os: ${minOs} isn't a version like 0.2.0`);
   if (!COMMIT.test(build)) throw new Error("the build must be a full commit sha");
   const files = Object.fromEntries(
     ARCHES.map((arch) => {
@@ -45,8 +45,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const manifest = shellManifest({
     dir: resolve(dir),
     build,
-    minOs: readFileSync(resolve(root, "crates/innos-shell-ui/min-os"), "utf8").trim(),
-    protocol: protocolVersion(readFileSync(resolve(root, "crates/innos-shell-protocol/src/lib.rs"), "utf8")),
+    minOs: readFileSync(resolve(root, "crates/innos-desktop-ui/min-os"), "utf8").trim(),
+    protocol: protocolVersion(readFileSync(resolve(root, "crates/innos-desktop-protocol/src/lib.rs"), "utf8")),
     built: Math.floor(Date.now() / 1000),
   });
   const raw = Buffer.from(JSON.stringify(manifest));

@@ -5,7 +5,7 @@ use tokio::process::Command;
 
 use crate::error::{AppError, Result};
 
-const TEMPLATE: &str = "innos-shell@.service";
+const TEMPLATE: &str = "innos-desktop@.service";
 const UNIT_DIRS: [&str; 2] = ["/etc/systemd/system", "/usr/lib/systemd/system"];
 
 pub fn available() -> bool {
@@ -55,7 +55,7 @@ pub async fn start(linux: &str) -> Result<()> {
     systemctl(&[
         "start",
         "--no-block",
-        &format!("innos-shell@{linux}.service"),
+        &format!("innos-desktop@{linux}.service"),
     ])
     .await
 }
@@ -70,7 +70,7 @@ pub async fn stop(linux: &str) -> Result<()> {
     systemctl(&[
         "stop",
         "--no-block",
-        &format!("innos-shell@{linux}.service"),
+        &format!("innos-desktop@{linux}.service"),
     ])
     .await
 }

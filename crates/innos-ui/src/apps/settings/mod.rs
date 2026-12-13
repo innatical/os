@@ -108,7 +108,7 @@ const SECTIONS: [Entry; 18] = [
     (Section::Account, "Account", "circle-user", Group::Personal, false, false),
     (Section::Appearance, "Appearance", "palette", Group::Personal, false, false),
     (Section::People, "People", "users", Group::Personal, true, false),
-    (Section::Apps, "Apps", "grid-2", Group::Apps, true, false),
+    (Section::Apps, "Services", "cube", Group::Apps, true, false),
     (Section::Defaults, "Default apps", "browser", Group::Apps, false, true),
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
     (Section::Servers, "Servers", "server", Group::Advanced, true, false),

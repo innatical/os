@@ -31,20 +31,13 @@ jobs:
           restore-keys: rust-
       - run: apps/build.sh
       - run: cargo test --locked
-      - run: cargo test --locked -p innos-core --no-default-features --features desktop
+      - run: cargo test --locked -p innos-desktop --no-default-features --features daemon
       - run: cargo test --locked -p innos-core --no-default-features
+      - run: cargo build --locked -p innos-cli
       - run: cargo test --locked
         working-directory: crates/innos-sdk
       - run: cargo test --locked
         working-directory: apps/notes
-
-  ui:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: docker build --target web --file docker/Dockerfile .
 
   scripts:
     runs-on: ubuntu-24.04

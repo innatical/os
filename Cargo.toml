@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = [".gpui", "apps", "crates/innos-sdk", "crates/innos-ui", "crates/innos-api", "crates/innos-shell-ui", "crates/innos-web", "crates/innos-setup"]
-default-members = ["crates/innos-core"]
+exclude = [".gpui", "apps", "crates/innos-sdk", "crates/innos-ui", "crates/innos-ui-client", "crates/innos-desktop-ui", "crates/innos-server-ui", "crates/innos-installer"]
+default-members = ["crates/innos-core", "crates/innos-server"]
 
 [workspace.package]
 edition = "2024"
@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
-innos-shell-protocol = { path = "crates/innos-shell-protocol" }
+innos-desktop-protocol = { path = "crates/innos-desktop-protocol" }
 
 [profile.local]
 inherits = "dev"

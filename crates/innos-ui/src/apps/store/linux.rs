@@ -113,7 +113,7 @@ impl LinuxApps {
         }
     }
 
-    /// The categories of our picks that run here, in the order store.json lists them.
+    /// The categories of our picks that run here, in the order desktop.json lists them.
     pub fn categories(&self, cx: &gpui::App) -> Vec<String> {
         let mut categories: Vec<String> = Vec::new();
         for app in self.picks(cx) {

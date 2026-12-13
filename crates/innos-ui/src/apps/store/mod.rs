@@ -3,7 +3,7 @@ mod linux;
 
 use std::collections::{HashMap, HashSet};
 
-use api::{ApiError, App, StoreApp, StoreVersion};
+use api::{ApiError, Service, StoreService, StoreVersion};
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -67,7 +67,7 @@ fn timezone() -> String {
 
 const DOMAIN: &str = "domain";
 
-fn domain_setting(app: &StoreApp, required: bool) -> api::Setting {
+fn domain_setting(app: &StoreService, required: bool) -> api::Setting {
     api::Setting {
         id: DOMAIN.into(),
         name: "Domain".into(),
@@ -91,13 +91,13 @@ enum AfterEntry {
     Domain,
 }
 
-fn have(installed: Option<&App>) -> Values {
+fn have(installed: Option<&Service>) -> Values {
     installed
         .and_then(|a| a.settings.clone())
         .unwrap_or_default()
 }
 
-fn digest(app: &StoreApp, version: &str) -> String {
+fn digest(app: &StoreService, version: &str) -> String {
     app.versions
         .iter()
         .find(|v| v.version == version)
@@ -257,9 +257,9 @@ impl Store {
         }
         nav.push(sidebar_label("Servers", theme));
         nav.push(
-            nav_item(owner, "Server apps", "server", self.servers_tab, theme, cx)
+            nav_item(owner, "Services", "server", self.servers_tab, theme, cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    sidebar::show(owner, "Server apps", cx);
+                    sidebar::show(owner, "Services", cx);
                     this.servers_tab = true;
                     cx.notify();
                 }))
@@ -268,7 +268,7 @@ impl Store {
         nav
     }
 
-    fn installed(&self, id: &str, cx: &gpui::App) -> Option<App> {
+    fn installed(&self, id: &str, cx: &gpui::App) -> Option<Service> {
         self.apps
             .read(cx)
             .data
@@ -292,7 +292,7 @@ impl Store {
         self.pending.contains(id) || self.job(id, cx).is_some_and(|j| !j.done)
     }
 
-    fn url(&self, app: &StoreApp, installed: &App, cx: &mut gpui::App) -> Option<String> {
+    fn url(&self, app: &StoreService, installed: &Service, cx: &mut gpui::App) -> Option<String> {
         if let Some(domain) = &installed.domain {
             return Some(format!("https://{domain}"));
         }
@@ -353,7 +353,7 @@ impl Store {
 
     fn ask(
         &mut self,
-        app: &StoreApp,
+        app: &StoreService,
         settings: Vec<api::Setting>,
         initial: Values,
         action: String,
@@ -388,18 +388,18 @@ impl Store {
         dialog::show(view, cx);
     }
 
-    fn find(&self, id: &str, cx: &gpui::App) -> Option<StoreApp> {
+    fn find(&self, id: &str, cx: &gpui::App) -> Option<StoreService> {
         self.store
             .read(cx)
             .data
             .as_ref()?
-            .apps
+            .services
             .iter()
             .find(|a| a.id == id)
             .cloned()
     }
 
-    fn target_server(&self, app: &StoreApp, cx: &mut gpui::App) -> Option<String> {
+    fn target_server(&self, app: &StoreService, cx: &mut gpui::App) -> Option<String> {
         self.detail
             .as_ref()
             .filter(|d| d.id == app.id)
@@ -407,7 +407,7 @@ impl Store {
             .or_else(|| self.preferred(cx))
     }
 
-    fn with_entry(&mut self, app: &StoreApp, then: AfterEntry, cx: &mut Context<Self>) {
+    fn with_entry(&mut self, app: &StoreService, then: AfterEntry, cx: &mut Context<Self>) {
         let server = self.target_server(app, cx);
         let api = cx.global::<Session>().api.clone();
         let id = app.id.clone();
@@ -432,7 +432,7 @@ impl Store {
 
     fn offer_entry(
         &mut self,
-        app: &StoreApp,
+        app: &StoreService,
         then: AfterEntry,
         server: Option<String>,
         cx: &mut Context<Self>,
@@ -441,7 +441,7 @@ impl Store {
         let id = app.id.clone();
         dialog::ask(
             format!("{} needs an entry", app.name),
-            "People reach this app on a domain of your own, through an entry: a server in your cluster that answers on ports 80 and 443. Setting one up makes this server the entry. Then forward ports 80 and 443 on your router to it, or connect a Cloudflare Tunnel in Deploy.",
+            "People reach this service on a domain of your own, through an entry: a server in your cluster that answers on ports 80 and 443. Setting one up makes this server the entry. Then forward ports 80 and 443 on your router to it, or connect a Cloudflare Tunnel in Deploy.",
             "Set up entry",
             Variant::Primary,
             move |_, cx| {
@@ -475,7 +475,7 @@ impl Store {
         );
     }
 
-    fn after_entry(&mut self, app: &StoreApp, then: AfterEntry, cx: &mut Context<Self>) {
+    fn after_entry(&mut self, app: &StoreService, then: AfterEntry, cx: &mut Context<Self>) {
         match then {
             AfterEntry::Install(version) => {
                 let mut settings = to_ask(&app.settings, &Values::new(), true);
@@ -494,7 +494,7 @@ impl Store {
         }
     }
 
-    fn ask_domain(&mut self, app: &StoreApp, cx: &mut Context<Self>) {
+    fn ask_domain(&mut self, app: &StoreService, cx: &mut Context<Self>) {
         let installed = self.installed(&app.id, cx);
         let current = installed.and_then(|i| i.domain);
         let required = app.domain.as_deref() == Some("required");
@@ -523,7 +523,7 @@ impl Store {
         dialog::show(view, cx);
     }
 
-    fn set_domain(&mut self, app: &StoreApp, domain: Option<String>, cx: &mut Context<Self>) {
+    fn set_domain(&mut self, app: &StoreService, domain: Option<String>, cx: &mut Context<Self>) {
         let body = json!({ "compose": app.compose, "timezone": timezone(), "domain": domain });
         let name = app.id.clone();
         self.run(app.id.clone(), cx, async move |api| {
@@ -533,7 +533,7 @@ impl Store {
 
     fn install(
         &mut self,
-        app: &StoreApp,
+        app: &StoreService,
         version: String,
         values: Option<Values>,
         cx: &mut Context<Self>,
@@ -577,7 +577,7 @@ impl Store {
 
     fn switch_to(
         &mut self,
-        app: &StoreApp,
+        app: &StoreService,
         version: String,
         values: Option<Values>,
         cx: &mut Context<Self>,
@@ -605,7 +605,7 @@ impl Store {
         });
     }
 
-    fn save_settings(&mut self, app: &StoreApp, values: Values, cx: &mut Context<Self>) {
+    fn save_settings(&mut self, app: &StoreService, values: Values, cx: &mut Context<Self>) {
         let body = json!({ "compose": app.compose, "timezone": timezone(), "settings": values });
         let name = app.id.clone();
         self.run(app.id.clone(), cx, async move |api| {
@@ -613,7 +613,7 @@ impl Store {
         });
     }
 
-    fn uninstall(&mut self, app: &StoreApp, cx: &mut Context<Self>) {
+    fn uninstall(&mut self, app: &StoreService, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let id = app.id.clone();
         let view = cx.new(|_| {
@@ -621,7 +621,7 @@ impl Store {
                 let name = id.clone();
                 let _ = this.update(cx, |this, cx| {
                     this.run(name.clone(), cx, async move |api| {
-                        api.remove_app(&name, volumes).await.map(drop)
+                        api.remove_service(&name, volumes).await.map(drop)
                     })
                 });
             })
@@ -630,7 +630,7 @@ impl Store {
         dialog::show(view, cx);
     }
 
-    fn update_all(&mut self, updates: Vec<(StoreApp, StoreVersion)>, cx: &mut Context<Self>) {
+    fn update_all(&mut self, updates: Vec<(StoreService, StoreVersion)>, cx: &mut Context<Self>) {
         let mut queued = Vec::new();
         for (app, update) in updates {
             let have = have(self.installed(&app.id, cx).as_ref());
@@ -660,7 +660,7 @@ impl Store {
             .map(|s| s.id.clone())
     }
 
-    fn open(&mut self, app: &StoreApp, cx: &mut Context<Self>) {
+    fn open(&mut self, app: &StoreService, cx: &mut Context<Self>) {
         let installed = self.installed(&app.id, cx);
         let backups = cx.new(|cx| {
             AppBackups::new(
@@ -682,7 +682,7 @@ impl Store {
         cx.notify();
     }
 
-    fn action(&self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn action(&self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.installed(&app.id, cx);
         let busy = self.busy(&app.id, cx);
         let id = |what: &str| SharedString::from(format!("{what}-{}", app.id));
@@ -739,7 +739,7 @@ impl Store {
         .into_any_element()
     }
 
-    fn card(&self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn card(&self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.installed(&app.id, cx);
         let update = installed
             .as_ref()
@@ -788,7 +788,7 @@ impl Store {
 
     fn grid(
         &self,
-        apps: &[StoreApp],
+        apps: &[StoreService],
         width: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -809,13 +809,13 @@ impl Store {
         let apps = store
             .data
             .as_ref()
-            .map(|s| s.apps.clone())
+            .map(|s| s.services.clone())
             .unwrap_or_default();
         let mut categories: Vec<String> = apps.iter().map(|a| a.category.clone()).collect();
         categories.sort();
         categories.dedup();
         let text = self.search.read(cx).value().trim().to_lowercase();
-        let shown: Vec<StoreApp> = apps
+        let shown: Vec<StoreService> = apps
             .iter()
             .filter(|a| self.category.as_ref().is_none_or(|c| &a.category == c))
             .filter(|a| {
@@ -826,7 +826,7 @@ impl Store {
             })
             .cloned()
             .collect();
-        let updates: Vec<(StoreApp, StoreVersion)> = apps
+        let updates: Vec<(StoreService, StoreVersion)> = apps
             .iter()
             .filter_map(|a| {
                 let installed = self.installed(&a.id, cx)?;
@@ -876,7 +876,7 @@ impl Store {
                 format!("{} updates", updates.len())
             };
             let all = updates.clone();
-            let update_apps: Vec<StoreApp> = updates.iter().map(|(a, _)| a.clone()).collect();
+            let update_apps: Vec<StoreService> = updates.iter().map(|(a, _)| a.clone()).collect();
             page = page.child(
                 div()
                     .flex()
@@ -925,22 +925,22 @@ impl Store {
                             .pt_4()
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("All apps"),
+                            .child("All services"),
                     ),
             );
         }
         if loaded && shown.is_empty() {
             page = page.child(div().text_color(theme.mist).child(if apps.is_empty() {
-                "There are no apps to install yet."
+                "There are no services to install yet."
             } else {
-                "No apps match."
+                "No services match."
             }));
         }
         page.child(self.grid(&shown, width, theme, cx))
             .into_any_element()
     }
 
-    fn versions(&mut self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn versions(&mut self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.installed(&app.id, cx);
         let current = installed.as_ref().and_then(|i| i.version.clone());
         let update = installed
@@ -1153,13 +1153,13 @@ impl Store {
         }
         let note = if custom {
             Some(
-                "This was installed from your own compose file, so it isn't updated from Apps."
+                "This was installed from your own compose file, so it isn't updated from the store."
                     .to_owned(),
             )
         } else if busy {
             Some("This can take a few minutes. You can close this window, it keeps going.".into())
         } else if older {
-            Some("Going back to an older version can fail if the app has already changed its data. Back up first.".into())
+            Some("Going back to an older version can fail if the service has already changed its data. Back up first.".into())
         } else if app
             .versions
             .iter()
@@ -1195,7 +1195,7 @@ impl Store {
 
     fn settings(
         &mut self,
-        app: &StoreApp,
+        app: &StoreService,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1298,7 +1298,7 @@ impl Store {
         )
     }
 
-    fn domain(&self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn domain(&self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         app.domain.as_ref()?;
         let installed = self.installed(&app.id, cx)?;
         installed.version.as_ref()?;
@@ -1363,7 +1363,7 @@ impl Store {
         )
     }
 
-    fn detail_page(&mut self, app: &StoreApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn detail_page(&mut self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.installed(&app.id, cx);
         let address = data::query::<data::Remote>(cx)
             .read(cx)
@@ -1376,7 +1376,7 @@ impl Store {
             .data
             .iter()
             .flatten()
-            .any(|b| b.app == app.id);
+            .any(|b| b.service == app.id);
         let busy = self.busy(&app.id, cx);
         if let Some(detail) = &self.detail {
             let now = installed.is_some();
@@ -1568,7 +1568,7 @@ impl Render for Store {
         let owner = cx.entity_id();
         let page = self.linux.read(cx).page.clone();
         let title = if self.servers_tab {
-            SharedString::from("Server apps")
+            SharedString::from("Services")
         } else {
             self.linux.read(cx).title(cx)
         };

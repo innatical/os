@@ -19,7 +19,7 @@ Then open `http://<your server>:8090` and enter the code from `sudo inn os setup
 - [Running it on a server](docs/server.md): install, update, configure, and open your files from other computers
 - [Security](docs/security.md)
 - [Developing innatical OS](docs/development.md)
-- [The desktop shell](docs/shell/README.md)
+- [The desktop](docs/desktop/README.md)
 
 ## License
 

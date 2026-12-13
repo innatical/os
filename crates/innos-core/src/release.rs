@@ -197,7 +197,7 @@ fn signed(key: &str, script: &[u8], signature: &[u8]) -> bool {
         .is_ok()
 }
 
-pub(crate) async fn get(url: &str) -> Result<Bytes, String> {
+pub async fn get(url: &str) -> Result<Bytes, String> {
     timeout(TIMEOUT, follow(url))
         .await
         .map_err(|_| format!("{url} took too long"))?

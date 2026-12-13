@@ -19,7 +19,6 @@ const URL: &str = "https://cloud.innatical.com/desktop/revoked";
 const RECHECK: Duration = Duration::from_secs(3600);
 const RETRY: Duration = Duration::from_secs(60);
 const SKEW: u64 = 24 * 3600;
-const SHELL_UI: &str = "/var/lib/innatical/shell-ui";
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +66,10 @@ impl List {
     pub fn shell_ui(&self, build: &str, built: u64) -> bool {
         self.shell_ui.iter().any(|b| b == build)
             || self.floor.shell_ui.is_some_and(|floor| built < floor)
+    }
+
+    pub fn revoked_shell_ui(&self) -> &[String] {
+        &self.shell_ui
     }
 
     fn current(&self, now: u64) -> bool {
@@ -138,20 +141,22 @@ struct State {
     list: Option<List>,
 }
 
+type Watcher = Box<dyn Fn(&List) + Send + Sync>;
+
 pub struct Revocations {
     url: String,
     dir: Option<PathBuf>,
-    shell_ui: PathBuf,
     state: RwLock<State>,
     checked: Mutex<Option<Instant>>,
+    watchers: RwLock<Vec<Watcher>>,
 }
 
 impl Revocations {
     pub fn new(dir: Option<&Path>) -> Result<Arc<Self>, String> {
-        Self::with(URL, dir, Path::new(SHELL_UI))
+        Self::with(URL, dir)
     }
 
-    fn with(url: &str, dir: Option<&Path>, shell_ui: &Path) -> Result<Arc<Self>, String> {
+    fn with(url: &str, dir: Option<&Path>) -> Result<Arc<Self>, String> {
         let dir = dir.map(|dir| dir.join("revocations"));
         let mut keys = Keys {
             primary: decode(PRIMARY)?,
@@ -174,17 +179,20 @@ impl Revocations {
                 }
             }
         }
-        let revocations = Arc::new(Self {
+        Ok(Arc::new(Self {
             url: url.to_owned(),
             dir,
-            shell_ui: shell_ui.to_owned(),
             state: RwLock::new(State { keys, list }),
             checked: Mutex::default(),
-        });
-        if let Some(list) = revocations.known() {
-            revocations.tell_the_shell(&list);
+            watchers: RwLock::default(),
+        }))
+    }
+
+    pub fn watch(&self, watcher: impl Fn(&List) + Send + Sync + 'static) {
+        if let Some(list) = self.known() {
+            watcher(&list);
         }
-        Ok(revocations)
+        self.watchers.write().unwrap().push(Box::new(watcher));
     }
 
     pub fn signed(&self, context: &[u8], raw: &[u8], signature: &[u8]) -> bool {
@@ -257,42 +265,11 @@ impl Revocations {
         }
         state.list = Some(opened.list.clone());
         drop(state);
-        self.tell_the_shell(&opened.list);
+        for watcher in self.watchers.read().unwrap().iter() {
+            watcher(&opened.list);
+        }
         Ok(())
     }
-
-    fn tell_the_shell(&self, list: &List) {
-        if !self.shell_ui.is_dir() {
-            return;
-        }
-        let mut revoked = list.shell_ui.clone();
-        for build in installed_shell_ui(&self.shell_ui) {
-            if list.shell_ui(&build.build, build.built) && !revoked.contains(&build.build) {
-                revoked.push(build.build);
-            }
-        }
-        let text: String = revoked.iter().map(|build| format!("{build}\n")).collect();
-        if let Err(error) = write(&self.shell_ui, "revoked", text.as_bytes(), 0o644) {
-            tracing::warn!(%error, "telling the shell which builds are revoked");
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct ShellUiBuild {
-    build: String,
-    #[serde(default)]
-    built: u64,
-}
-
-fn installed_shell_ui(dir: &Path) -> Vec<ShellUiBuild> {
-    fs::read_dir(dir.join("builds"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| fs::read(entry.path().join("build.json")).ok())
-        .filter_map(|raw| serde_json::from_slice(&raw).ok())
-        .collect()
 }
 
 fn save(dir: &Path, raw: &[u8], signature: &[u8], primary: Option<&[u8]>) -> io::Result<()> {
@@ -354,9 +331,9 @@ mod tests {
         Arc::new(Revocations {
             url: String::new(),
             dir: Some(dir.join("revocations")),
-            shell_ui: dir.join("shell-ui"),
             state: RwLock::new(State { keys, list: None }),
             checked: Mutex::default(),
+            watchers: RwLock::default(),
         })
     }
 
@@ -442,7 +419,7 @@ mod tests {
         );
         assert_eq!(revocations.known().unwrap().issued, 100);
 
-        let reloaded = Revocations::with("", Some(&dir), &dir.join("shell-ui")).unwrap();
+        let reloaded = Revocations::with("", Some(&dir)).unwrap();
         assert_eq!(reloaded.known(), None);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -484,30 +461,18 @@ mod tests {
     }
 
     #[test]
-    fn tells_the_shell_which_installed_builds_are_revoked() {
+    fn tells_watchers_about_each_new_list() {
         let dir = temp();
         let (primary, backup) = (pair(1), pair(2));
         let revocations = revocations(&dir, &primary, &backup);
-        for (build, built) in [("old", 10), ("new", 500), ("bad", 600)] {
-            let path = dir.join("shell-ui/builds").join(build);
-            fs::create_dir_all(&path).unwrap();
-            fs::write(
-                path.join("build.json"),
-                format!(r#"{{"build":"{build}","protocol":1,"built":{built}}}"#),
-            )
-            .unwrap();
-        }
-        let raw = list(100, r#","shell_ui":["bad"],"floor":{"shell_ui":100}"#);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = seen.clone();
+        revocations.watch(move |list| heard.lock().unwrap().push(list.revoked_shell_ui().to_vec()));
+        let raw = list(100, r#","shell_ui":["bad"]"#);
         revocations
             .accept(&raw, &sign(&primary, &raw), 100)
             .unwrap();
-        let mut told: Vec<_> = fs::read_to_string(dir.join("shell-ui/revoked"))
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        told.sort();
-        assert_eq!(told, ["bad", "old"]);
+        assert_eq!(*seen.lock().unwrap(), [vec!["bad".to_owned()]]);
         fs::remove_dir_all(dir).unwrap();
     }
 

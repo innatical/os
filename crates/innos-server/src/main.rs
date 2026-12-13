@@ -1,0 +1,318 @@
+use std::{fs, net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
+
+use innos::{
+    auth,
+    config::Config,
+    daemon::{self, Base, Failure, Listening},
+    store::{Mode, Store},
+};
+use innos_server::{
+    api,
+    commands::{self, Command},
+    services::Services,
+    cluster::Cluster,
+    docker::Docker,
+    gate::Gate,
+    local::Local,
+    node::{Hooks, Hosted, Node, VaultLink},
+    port::{self, Port},
+    remote::Remote,
+    server_ui::{self, ServerUi},
+    store::Hosting as _,
+    tls::Tls,
+    tunnel::Tunnel,
+};
+use tokio::signal::unix::{SignalKind, signal};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    daemon::main(run).await
+}
+
+async fn run(args: Vec<String>) -> Result<(), Failure> {
+    match commands::parse(args)? {
+        (Command::Serve, config) => serve(config).await,
+        (Command::Run(command), config) if command == "use-cloud" => use_cloud(&config).await,
+        (Command::Run(command), config) => commands::run(&command, &config).await,
+        (Command::Join(token), config) => join(&config, &token).await,
+    }
+}
+
+async fn use_cloud(config: &Config) -> Result<(), Failure> {
+    let data_dir = config.data_dir.canonicalize()?;
+    let store = innos_server::store::open(&data_dir.join("innos.db")).await?;
+    if let Some(link) = store.link().await? {
+        store.set_mode(Mode::Cloud).await?;
+        store.set_access(true).await?;
+        nudge(&data_dir);
+        println!("Open https://{}", link.address);
+    } else {
+        let code = auth::new_setup_code(&data_dir)?;
+        store.set_mode(Mode::Setup).await?;
+        println!("Setup code:  {code}");
+        if let Some(listen) = config.listen {
+            println!(
+                "Open http://<this server>:{} on your network and choose innatical Cloud.",
+                listen.port()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn join(config: &Config, token: &str) -> Result<(), Failure> {
+    let data_dir = config.data_dir.canonicalize()?;
+    let cluster = Cluster::new(
+        &data_dir,
+        config.cluster_listen,
+        config.cluster_advertise.clone(),
+    );
+    if cluster.view().await?.is_some() || data_dir.join("cluster/identity.json").exists() {
+        return Err("this server is already in a cluster".into());
+    }
+    let identity = innos_server::cluster::request_join(token, |ip| {
+        let ip = ip
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            .unwrap_or(config.cluster_listen.ip());
+        config
+            .cluster_advertise
+            .clone()
+            .unwrap_or_else(|| SocketAddr::new(ip, config.cluster_listen.port()).to_string())
+    })
+    .await
+    .map_err(|error| match error {
+        innos::error::AppError::Api(_, "invalid_token") => {
+            "that join token isn't right; copy a fresh one from Settings > Servers".to_owned()
+        }
+        innos::error::AppError::Api(_, "server_unreachable") => {
+            "couldn't reach the cluster; check that port 8091 is open between the servers"
+                .to_owned()
+        }
+        innos::error::AppError::Api(_, code) => code.replace('_', " "),
+        error => error.to_string(),
+    })?;
+    identity.save(&data_dir.join("cluster"))?;
+    innos::edition::save(&data_dir, innos::edition::Edition::Pro)?;
+    nudge(&data_dir);
+    println!("Joined. This server connects to the cluster within a few seconds.");
+    Ok(())
+}
+
+fn nudge(data_dir: &Path) {
+    let Some(pid) = fs::read_to_string(data_dir.join("innos.pid"))
+        .ok()
+        .and_then(|pid| pid.trim().parse::<i32>().ok())
+    else {
+        return;
+    };
+    let ours =
+        fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "innos");
+    if ours {
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
+}
+
+async fn serve(config: Config) -> Result<(), Failure> {
+    let mut base = Base::start(config).await?;
+    let config = &base.config;
+    let data_dir = base.data_dir.clone();
+    let store = base.store.clone();
+    innos_server::store::migrate(&store).await?;
+    if auth::setup_code(&data_dir)?.is_some() {
+        tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
+    }
+    let ui = ServerUi::new(
+        &config.desktop_url,
+        config.desktop_dev.as_deref(),
+        config.dev_ca.as_ref().map(fs::read).transpose()?.as_deref(),
+        store.clone(),
+        &data_dir,
+        Some(Path::new(server_ui::BUNDLED)),
+        base.revocations.clone(),
+    )?;
+    if config.listen.is_some() {
+        tokio::spawn(ui.clone().keep_fresh());
+    }
+    let docker = Arc::new(Docker {
+        socket: config.docker_socket.clone(),
+    });
+    if let Err(error) = docker.ping().await {
+        tracing::warn!(%error, "services won't work until docker is reachable");
+    }
+    let remote = Remote::new(base.cloud.clone(), store.clone(), &data_dir);
+    tokio::spawn(remote.clone().keep_checking());
+    let pruned = store.clone();
+    tokio::spawn(async move {
+        let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            hourly.tick().await;
+            if let Err(error) = pruned.prune_visits().await {
+                tracing::warn!(%error, "pruning visits");
+            }
+        }
+    });
+    let services = Arc::new(Services::new(
+        data_dir.join("services"),
+        docker.clone(),
+        store.clone(),
+        "docker".into(),
+    ));
+    if let Err(error) = services.recover().await {
+        tracing::warn!(%error, "finishing interrupted updates");
+    }
+    services.clean_partial_backups().await;
+    tokio::spawn(services.clone().keep_reconciled());
+    tokio::spawn(services.clone().keep_backed_up());
+    let cluster = Cluster::new(
+        &data_dir,
+        config.cluster_listen,
+        config.cluster_advertise.clone(),
+    );
+    cluster.serve_services(services.clone());
+    cluster.watch_cloud(remote.clone());
+    let embeds = Arc::new(innos_server::embeds::Embeds::new(
+        services.clone(),
+        cluster.clone(),
+        store.clone(),
+        port::local_tls(&data_dir)?,
+        config
+            .listen
+            .unwrap_or_else(|| ([127, 0, 0, 1], 8090).into()),
+    ));
+    cluster.replicate(&store, Some(innos::accounts::Accounts::system()));
+    cluster.resume().await;
+    cluster.join_when_made();
+    let sync = Arc::new(innos_server::sync::Syncer::new(
+        &data_dir,
+        &config.files_root,
+        services.clone(),
+    )?);
+    tokio::spawn(innos_server::sync::keep_folders(
+        cluster.clone(),
+        sync.clone(),
+        config.files_root.clone(),
+        innos::accounts::Accounts::system(),
+    ));
+    base.vaults.use_link(Arc::new(VaultLink {
+        remote: remote.clone(),
+        cluster: cluster.clone(),
+    }));
+    let core = base.server(Arc::new(Hooks {
+        docker: docker.clone(),
+        remote: remote.clone(),
+        cluster: cluster.clone(),
+    }));
+    let node = Node::new(Hosted {
+        core,
+        packages: Arc::new(innos_server::packages::Packages::new(
+            &data_dir,
+            store.clone(),
+            base.revocations.clone(),
+        )),
+        deployer: Default::default(),
+        services,
+        docker,
+        remote,
+        embeds,
+        cluster,
+        sync,
+    });
+    let desktop_dev = ui.dev().map(str::to_owned);
+    let setup = api::setup_router(node.clone(), ui.clone());
+    base.serve(
+        node.core.clone(),
+        api::extra(node.clone(), ui),
+        |config, service| {
+            hosting(config, &data_dir, &store, &node, service, desktop_dev)?;
+            listen(config, &data_dir, &store, setup, service)
+        },
+    )
+    .await
+}
+
+fn listen(
+    config: &Config,
+    data_dir: &Path,
+    store: &Store,
+    setup: axum::Router,
+    service: &axum::Router,
+) -> Result<Option<Listening>, Failure> {
+    let Some(address) = config.listen else {
+        return Ok(None);
+    };
+    let listener = std::net::TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    tracing::info!(%address, "listening");
+    let port = Arc::new(Port {
+        store: store.clone(),
+        setup,
+        dashboard: service.clone(),
+        tls: port::local_tls(data_dir)?,
+    });
+    Ok(Some(Box::pin(port.serve(listener))))
+}
+
+fn hosting(
+    config: &Config,
+    data_dir: &Path,
+    store: &Store,
+    node: &Node,
+    service: &axum::Router,
+    desktop_dev: Option<String>,
+) -> Result<(), Failure> {
+    node.cluster.serve_api(service.clone());
+    tokio::spawn(innos_server::copies::keep_copies(node.clone()));
+    tokio::spawn(innos_server::offsite::keep_offsite(node.clone()));
+    tokio::spawn(innos_server::deploy::run::keep_deployed(node.clone()));
+    if config.desktop_user.is_none() {
+        tokio::spawn(innos_server::packages::keep_checked(node.clone()));
+        tokio::spawn(innos_server::packages::keep_updated(node.clone()));
+    }
+    tokio::spawn(innos_server::mesh::keep_meshed(node.clone()));
+    tokio::spawn(innos_server::entry::keep_entry(node.clone()));
+    let remote = node.remote.clone();
+    let tls = Arc::new(Tls::new(data_dir));
+    let gate = Arc::new(Gate {
+        store: store.clone(),
+        remote: remote.clone(),
+        services: node.services.clone(),
+        cluster: node.cluster.clone(),
+        dashboard: service.clone(),
+        desktop_dev,
+        data_dir: data_dir.to_path_buf(),
+        tickets: Default::default(),
+    });
+    let local = Local {
+        remote: remote.clone(),
+        tls: tls.clone(),
+        gate: gate.clone(),
+        listen: config.listen_local,
+        lan_ip: config.lan_ip,
+        ready: remote.local.clone(),
+        problem: remote.local_problem.clone(),
+    };
+    tokio::spawn(local.run());
+    let tunnel = Tunnel {
+        state: remote.tunnel.clone(),
+        remote,
+        tls,
+        gate,
+        relay_ca: config.relay_ca.as_ref().map(fs::read).transpose()?,
+        relay_connect: config.relay_connect.clone(),
+        allowed: node.cluster.tunnel_gate(),
+    };
+    tokio::spawn(tunnel.run());
+    let nudged = node.cluster.clone();
+    let nudged_store = store.clone();
+    tokio::spawn(async move {
+        let Ok(mut nudges) = signal(SignalKind::user_defined1()) else {
+            return;
+        };
+        while nudges.recv().await.is_some() {
+            nudged.resume().await;
+            innos_server::cluster::rows::touch_everything(&nudged_store);
+        }
+    });
+    Ok(())
+}

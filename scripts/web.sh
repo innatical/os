@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the web desktop into crates/innos-web/dist. With an output folder, also copies the files that ship there.
+# Builds the web desktop into crates/innos-server-ui/dist. With an output folder, also copies the files that ship there.
 # Needs .gpui and the icons in place first: scripts/gpui.sh and scripts/icons.sh.
 set -eu
 cd "$(dirname "$0")/.."
@@ -25,15 +25,15 @@ if ! wasm-bindgen --version 2>/dev/null | grep -q " $version$"; then
     fi
 fi
 
-cargo build --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-web --target wasm32-unknown-unknown --profile "$profile"
-dist=crates/innos-web/dist
-"$bindgen" --target web --out-dir "$dist" --out-name innatical-web "crates/innos-ui/target/wasm32-unknown-unknown/$profile/innos-web.wasm"
-./scripts/release-glue.sh "$dist/innatical-web.js"
-cp crates/innos-web/index.html crates/innos-web/boot.js "$dist/"
+cargo build --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-server-ui --target wasm32-unknown-unknown --profile "$profile"
+dist=crates/innos-server-ui/dist
+"$bindgen" --target web --out-dir "$dist" --out-name innos-server-ui "crates/innos-ui/target/wasm32-unknown-unknown/$profile/innos-server-ui.wasm"
+./scripts/release-glue.sh "$dist/innos-server-ui.js"
+cp crates/innos-server-ui/index.html crates/innos-server-ui/boot.js "$dist/"
 
 if [ -n "$out" ]; then
     rm -rf "$out"
     mkdir -p "$out"
-    cp "$dist/boot.js" "$dist/innatical-web.js" "$dist/innatical-web_bg.wasm" "$out/"
+    cp "$dist/boot.js" "$dist/innos-server-ui.js" "$dist/innos-server-ui_bg.wasm" "$out/"
 fi
 echo "Built the web desktop into ${out:-$dist}"

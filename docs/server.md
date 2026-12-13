@@ -42,7 +42,7 @@ New versions wait before they install, so a broken or tampered release is usuall
 
 innatical also publishes a signed list of package versions known to be unsafe, such as a release with a backdoor in it. Servers fetch it every hour. Listed versions never install, and on Arch Linux and Tumbleweed nothing installs until the distribution replaces them. If a server already has a listed version, Settings warns you, and the fix installs as soon as the distribution ships one, without waiting for your chosen days. A fix that touches the kernel, system libraries or Docker still moves apps off each server first.
 
-In a cluster, servers update one at a time. Before a server updates, its apps move to the other servers and its databases hand their writes to a standby, so services with more than one copy keep running. The cluster waits until every server is online and nothing else is moving, and it pauses if a server fails to update or doesn't come back. A single server is away for a few minutes while it restarts.
+In a cluster, servers update one at a time. Before a server updates, its services move to the other servers and its databases hand their writes to a standby, so services with more than one copy keep running. The cluster waits until every server is online and nothing else is moving, and it pauses if a server fails to update or doesn't come back. A single server is away for a few minutes while it restarts.
 
 You can limit the weekly updates to security fixes too. Systems with read-only roots, like Fedora CoreOS or openSUSE MicroOS, update themselves and are left alone.
 
@@ -79,9 +79,9 @@ The password can change any file on the server, so guard it like the admin accou
 
 ## Backups
 
-innatical OS backs up every app, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
+innatical OS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
 
-Postgres and MySQL databases can go back to any second in the last 7 days, not just to a backup. Redis databases restore to a backup only. Before any restore, innatical OS backs up the app as it is, so you can undo it.
+Postgres and MySQL databases can go back to any second in the last 7 days, not just to a backup. Redis databases restore to a backup only. Before any restore, innatical OS backs up the service as it is, so you can undo it.
 
 ### Sending backups to a bucket
 
@@ -91,7 +91,7 @@ Everything is encrypted on the server before it's sent, so the storage provider 
 
 ### Restoring on a new server
 
-If you lose a server or a whole cluster, install innatical OS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's apps are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
+If you lose a server or a whole cluster, install innatical OS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
 
 ## Autoscaling
 
@@ -103,12 +103,13 @@ Give `copies` a range instead of a number, and the cluster adds copies when they
 
 ```toml
 [services.web]
+background = true
 image = "ghcr.io/me/web:1.4"
 cpus = 1
 copies = { min = 2, max = 10, cpu = "70%" }
 ```
 
-`cpu` is how busy each copy should be on average, measured against its `cpus` limit or one core if it has none. `memory` works the same way against its `memory` limit. With neither, the target is 70% CPU. The cluster adds copies after a minute over the target and removes them after five minutes under it. Store apps and databases keep a fixed number of copies.
+`cpu` is how busy each copy should be on average, measured against its `cpus` limit or one core if it has none. `memory` works the same way against its `memory` limit. With neither, the target is 70% CPU. The cluster adds copies after a minute over the target and removes them after five minutes under it. Store services and databases keep a fixed number of copies.
 
 Without a `[servers]` section, copies only grow to the number of servers that can run them.
 

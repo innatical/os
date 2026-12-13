@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use api::{Setting, StoreApp};
+use api::{Setting, StoreService};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -456,7 +456,7 @@ pub struct Setup {
 
 impl Setup {
     pub fn new(
-        app: &StoreApp,
+        app: &StoreService,
         settings: Vec<Setting>,
         initial: Values,
         action: String,
@@ -490,9 +490,9 @@ impl Render for Setup {
             .child(dialog::header(
                 format!("Set up {}", self.app_name),
                 if self.once {
-                    "Some of these can only be set now. The rest can be changed later on its page in Apps."
+                    "Some of these can only be set now. The rest can be changed later on its page in Services."
                 } else {
-                    "You can change these later on its page in Apps."
+                    "You can change these later on its page in Services."
                 },
                 &theme,
             ))

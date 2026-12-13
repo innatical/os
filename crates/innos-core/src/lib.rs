@@ -1,5 +1,5 @@
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 use std::{
     fs,
     io::{self, Write},
@@ -7,120 +7,72 @@ use std::{
     path::Path,
 };
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod accounts;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod api;
-#[cfg(feature = "server")]
-pub mod apps;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod auth;
-#[cfg(feature = "server")]
-pub mod autoscale;
-#[cfg(feature = "server")]
-pub mod packages;
-#[cfg(feature = "server")]
-pub mod offsite;
-pub mod client;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod cloud;
-#[cfg(feature = "server")]
-pub mod cluster;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod config;
-#[cfg(feature = "server")]
-pub mod copies;
-#[cfg(feature = "server")]
-pub mod databases;
-#[cfg(feature = "server")]
-pub mod dav;
-#[cfg(feature = "server")]
-pub mod deploy;
-#[cfg(not(feature = "server"))]
-pub mod deploy {
-    pub mod cli;
-}
-#[cfg(feature = "desktop")]
-pub mod desktop;
-#[cfg(feature = "server")]
-pub mod docker;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
+pub mod daemon;
+#[cfg(feature = "daemon")]
 pub mod edition;
-#[cfg(feature = "server")]
-pub mod embeds;
-#[cfg(feature = "server")]
-pub mod entry;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod error;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod files;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod front;
-#[cfg(feature = "server")]
-pub mod gate;
-pub mod inn;
-#[cfg(feature = "server")]
-pub mod jobs;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod linux;
-#[cfg(feature = "server")]
-pub mod local;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod machine;
-#[cfg(feature = "server")]
-pub mod mesh;
-#[cfg(feature = "server")]
-pub mod mux;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod native;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod network;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod people;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod power;
-#[cfg(feature = "server")]
-pub mod pull;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod ratelimit;
 pub mod release;
-#[cfg(feature = "server")]
-pub mod remote;
 pub mod revoke;
-pub mod sdk;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod seat;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod seats;
-#[cfg(feature = "server")]
-pub mod sites;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod stats;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod store;
-#[cfg(feature = "server")]
-pub mod sync;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod system;
-#[cfg(feature = "server")]
-pub mod template;
-#[cfg(feature = "server")]
-pub mod tls;
-#[cfg(feature = "server")]
-pub mod tunnel;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod update;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub mod vault;
-#[cfg(feature = "desktop")]
-pub mod visits;
-#[cfg(feature = "desktop")]
-pub mod web;
 
 pub const VERSION: &str = match option_env!("INNOS_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
 };
+
+pub const CONTROL_SOCKET: &str = "/run/innos/control.sock";
+
+pub fn fingerprint(cert: &[u8]) -> String {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert);
+    hash.as_ref()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -128,7 +80,7 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "daemon")]
 pub fn write_private(path: &Path, content: &str) -> io::Result<()> {
     let temporary = path.with_extension("new");
     let mut file = fs::OpenOptions::new()

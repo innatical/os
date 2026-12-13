@@ -143,7 +143,7 @@ pub fn group_of(item: &DeployedItem) -> String {
     item.group
         .clone()
         .unwrap_or_else(|| match item.kind.as_str() {
-            "app" => "apps".into(),
+            "background" => "background".into(),
             "database" => "databases".into(),
             _ => "services".into(),
         })
@@ -151,8 +151,8 @@ pub fn group_of(item: &DeployedItem) -> String {
 
 pub fn group_name(group: &str) -> String {
     match group {
-        "apps" => "Apps".into(),
         "services" => "Services".into(),
+        "background" => "Background".into(),
         "databases" => "Databases".into(),
         other => other.to_owned(),
     }
@@ -169,8 +169,8 @@ pub fn grouped(items: &[DeployedItem]) -> Vec<(String, Vec<DeployedItem>)> {
     }
     let rank = |g: &str| match g {
         "databases" => -1,
-        "services" => 1,
-        "apps" => 2,
+        "background" => 1,
+        "services" => 2,
         _ => 0,
     };
     groups.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
@@ -260,12 +260,12 @@ pub fn health(item: &DeployedItem, view: &Deployment) -> (Level, String) {
         .plan
         .notes
         .iter()
-        .any(|n| n.app == item.name && n.text.starts_with("It needs the secret"))
+        .any(|n| n.service == item.name && n.text.starts_with("It needs the secret"))
     {
         return (Level::Bad, "Needs a secret".into());
     }
     if item.servers.is_empty() {
-        let starting = view.plan.steps.iter().any(|s| s.app == item.name);
+        let starting = view.plan.steps.iter().any(|s| s.service == item.name);
         return (
             Level::Warn,
             if starting {
@@ -313,22 +313,22 @@ pub fn dot(color: Color) -> impl IntoElement {
 
 pub fn kind_badge(kind: &str, theme: &Theme) -> impl IntoElement {
     let label = match kind {
-        "service" => "Service",
+        "background" => "Background",
         "database" => "Database",
-        _ => "App",
+        _ => "Service",
     };
-    let app = kind == "app";
+    let shown = kind == "service";
     div()
         .flex_none()
         .px_2()
         .rounded_full()
         .text_size(px(12.))
-        .bg(if app {
+        .bg(if shown {
             theme.foreground.alpha(0.05)
         } else {
             theme.primary.alpha(0.1)
         })
-        .text_color(if app { theme.mist } else { theme.primary })
+        .text_color(if shown { theme.mist } else { theme.primary })
         .child(label)
 }
 
@@ -476,7 +476,7 @@ pub fn steps(plan: &DeployPlan, empty: Option<&str>, theme: &Theme) -> Option<An
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(format!("{}:", note.app)),
+                        .child(format!("{}:", note.service)),
                 )
                 .child(div().text_color(theme.mist).child(note.text.clone())),
         );
@@ -497,7 +497,7 @@ pub fn problems(list: &[DeployProblem], theme: &Theme) -> AnyElement {
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .children(problem.app.clone().map(|app| {
+                .children(problem.service.clone().map(|app| {
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .child(format!("{app}:"))
@@ -551,7 +551,7 @@ pub async fn gather(api: &api::Api, items: &[DeployedItem]) -> HashMap<String, V
     let results = futures::future::join_all(
         targets
             .iter()
-            .map(|(name, server)| api.app_stats(name, &server.id)),
+            .map(|(name, server)| api.service_stats(name, &server.id)),
     )
     .await;
     let mut found: HashMap<String, Vec<Container>> = HashMap::new();

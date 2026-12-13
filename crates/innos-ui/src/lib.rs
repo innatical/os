@@ -34,6 +34,7 @@ pub mod poll;
 mod preview;
 mod select;
 pub mod session;
+mod server_setup;
 mod shell;
 mod greeter;
 mod greeting;

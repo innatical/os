@@ -55,12 +55,28 @@ get_innos() {
             [ -f "$1" ] || die "$1 doesn't exist"
             unit=$(dirname "$0")/packaging/innos.service
             [ -f "$unit" ] || die "run install.sh from a checkout to install a local binary"
+            [ -f "$(dirname "$1")/inn" ] || die "put inn next to $1 to install a local binary"
             cp "$1" "$tmp/innos"
+            cp "$(dirname "$1")/inn" "$tmp/inn"
             cp "$unit" "$tmp/innos.service"
+            [ ! -d "$(dirname "$1")/server-ui" ] || cp -R "$(dirname "$1")/server-ui" "$tmp/server-ui"
             return
             ;;
     esac
-    tar -xzf "$tmp/$archive" -C "$tmp" innos innos.service || die "$archive isn't an innatical OS archive"
+    tar -xzf "$tmp/$archive" -C "$tmp" innos inn innos.service || die "$archive isn't an innatical OS archive"
+    if tar -tzf "$tmp/$archive" | grep -q '^server-ui/'; then
+        tar -xzf "$tmp/$archive" -C "$tmp" server-ui || die "$archive isn't an innatical OS archive"
+    fi
+}
+
+SERVER_UI=/usr/local/share/innos/server-ui
+
+put_server_ui() {
+    rm -rf "$SERVER_UI.new"
+    mkdir -p "$(dirname "$SERVER_UI")"
+    cp -R "$1" "$SERVER_UI.new"
+    rm -rf "$SERVER_UI"
+    mv "$SERVER_UI.new" "$SERVER_UI"
 }
 
 sha256() {
@@ -92,15 +108,15 @@ install_client() {
     esac
     say "Downloading innatical OS"
     download "$archive"
-    tar -xzf "$tmp/$archive" -C "$tmp" innos || die "$archive isn't an innatical OS archive"
+    tar -xzf "$tmp/$archive" -C "$tmp" inn || die "$archive isn't an innatical OS archive"
     if [ "$(id -u)" = 0 ] || [ -w /usr/local/bin ]; then
         dir=/usr/local/bin
     else
         dir=$HOME/.local/bin
     fi
     mkdir -p "$dir"
-    install -m 0755 "$tmp/innos" "$dir/inn"
-    [ ! -e "$dir/innos" ] || ln -sf inn "$dir/innos"
+    rm -f "$dir/inn"
+    install -m 0755 "$tmp/inn" "$dir/inn"
     say ""
     say "Installed inn to $dir."
     case ":$PATH:" in
@@ -245,16 +261,20 @@ install_innos() {
     if [ -f /usr/local/bin/innos ] && [ -f /etc/systemd/system/innos.service ]; then
         mkdir "$tmp/previous"
         cp -p /usr/local/bin/innos /etc/systemd/system/innos.service "$tmp/previous/"
+        [ ! -d "$SERVER_UI" ] || cp -Rp "$SERVER_UI" "$tmp/previous/server-ui"
         previous=$tmp/previous
     fi
+    [ ! -d "$tmp/server-ui" ] || put_server_ui "$tmp/server-ui"
     install -m 0755 "$tmp/innos" /usr/local/bin/innos
     install -m 0644 "$tmp/innos.service" /etc/systemd/system/innos.service
-    ln -sf innos /usr/local/bin/inn
+    rm -f /usr/local/bin/inn
+    install -m 0755 "$tmp/inn" /usr/local/bin/inn
     start_innos && return
     [ -n "$previous" ] || die "innatical OS didn't start. Check: journalctl -u innos"
     say "The new version didn't start. Going back to the previous one."
     install -m 0755 "$previous/innos" /usr/local/bin/innos
     install -m 0644 "$previous/innos.service" /etc/systemd/system/innos.service
+    [ ! -d "$previous/server-ui" ] || put_server_ui "$previous/server-ui"
     start_innos || die "the previous version didn't start either. Check: journalctl -u innos"
     die "the new version didn't start, so the previous one is running again. Check: journalctl -u innos"
 }

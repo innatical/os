@@ -413,7 +413,7 @@ impl Pages {
                 .plan
                 .notes
                 .iter()
-                .find(|n| n.app == item.name)
+                .find(|n| n.service == item.name)
                 .map(|n| n.text.clone());
             let detail = failure.or(note).or_else(|| {
                 (!offline.is_empty()).then(|| {
@@ -704,7 +704,7 @@ impl Pages {
             .child(heading("Everything deployed", None));
         if view.items.is_empty() {
             everything = everything.child(hint(
-                "The deploy file doesn't list any apps or services yet.",
+                "The deploy file doesn't list any services yet.",
                 theme,
             ));
         } else {
@@ -1171,7 +1171,7 @@ impl Pages {
                     .gap_4()
                     .child(
                         div().min_w_0().flex_1().child(div().font_weight(FontWeight::MEDIUM).child("Stop deploying")).child(hint(
-                            "Your apps and services keep running where they are, but the cluster stops installing, moving and restoring them. History and secrets are kept.",
+                            "Your services keep running where they are, but the cluster stops installing, moving and restoring them. History and secrets are kept.",
                             theme,
                         )),
                     )
@@ -1179,7 +1179,7 @@ impl Pages {
                         "stop-deploying",
                         "Stop deploying",
                         "Stop deploying?",
-                        "Your apps and services keep running where they are. The cluster stops installing, moving and restoring them for you.",
+                        "Your services keep running where they are. The cluster stops installing, moving and restoring them for you.",
                         self.pending,
                         theme,
                         move |cx| {

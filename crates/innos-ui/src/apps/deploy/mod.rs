@@ -526,7 +526,7 @@ impl Deploy {
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(hint(detail, theme))
             };
-        let example = "[apps.immich]\nfrom = \"store:immich\"\non = \"primary\"\n\n[services.backend]\nbuild = \"backend\"   # built from your repository\nport = 8080\ncopies = 2";
+        let example = "[services.immich]\nfrom = \"store:immich\"\non = \"primary\"\n\n[services.backend]\nbuild = \"backend\"   # built from your repository\nport = 8080\ncopies = 2";
         div()
             .flex()
             .flex_col()
@@ -539,7 +539,7 @@ impl Deploy {
                     .gap_2()
                     .max_w(px(576.))
                     .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Run your stack across the cluster"))
-                    .child(div().text_color(theme.mist).child("A deploy file lists your apps and services and where they run. The cluster keeps it that way, moves them when a server goes down, and shows everything here. Services stay off the desktop.")),
+                    .child(div().text_color(theme.mist).child("A deploy file lists your services and where they run. The cluster keeps it that way, moves them when a server goes down, and shows everything here. Background services stay off the desktop.")),
             )
             .child(
                 div()
@@ -564,7 +564,7 @@ impl Deploy {
             item.kind.as_str(),
             item.database.as_ref().map(|d| d.engine.as_str()),
         ) {
-            ("app", _) => "grid-2",
+            ("service", _) => "grid-2",
             (_, Some("redis")) => "bolt",
             ("database", _) => "database",
             _ => "cube",

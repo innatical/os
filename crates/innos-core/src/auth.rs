@@ -28,7 +28,10 @@ const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 static HASHING: Semaphore = Semaphore::const_new(2);
-static DUMMY: LazyLock<String> = LazyLock::new(|| hash_sync("placeholder").expect("argon2"));
+static DUMMY: LazyLock<String> = LazyLock::new(|| {
+    let secret = URL_SAFE_NO_PAD.encode(random::<32>().expect("random"));
+    hash_sync(&secret).expect("argon2")
+});
 
 
 pub struct Auth {

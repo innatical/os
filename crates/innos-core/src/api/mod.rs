@@ -673,6 +673,9 @@ async fn set_update_channel(
         (None, Some(false)) => update::Channel::Ga,
         (None, None) => return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_body")),
     };
+    if channel == update::Channel::Dev && !update::dev_build() {
+        return Err(AppError::Api(StatusCode::CONFLICT, "not_a_dev_build"));
+    }
     state.updater.set_channel(channel)?;
     Ok(StatusCode::NO_CONTENT)
 }

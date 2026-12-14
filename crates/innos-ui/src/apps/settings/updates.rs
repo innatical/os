@@ -516,7 +516,11 @@ impl Render for Updates {
                 let locked = self.pending || updating;
                 let mut picker = Select::new(
                     "channel",
-                    CHANNELS.iter().map(|(id, name)| (SharedString::from(*id), SharedString::from(*name))).collect(),
+                    CHANNELS
+                        .iter()
+                        .filter(|(id, _)| data.dev || *id != "dev")
+                        .map(|(id, name)| (SharedString::from(*id), SharedString::from(*name)))
+                        .collect(),
                     channel.clone(),
                 );
                 picker.open = self.channels_open;
@@ -556,7 +560,11 @@ impl Render for Updates {
                                 .min_w_0()
                                 .gap_1()
                                 .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Update channel"))
-                                .child(div().text_size(px(14.)).text_color(theme.mist).child("Beta gets new versions before they're finished, and Dev gets every change as it's made. A server that has run a beta may not start on an older version.")),
+                                .child(div().text_size(px(14.)).text_color(theme.mist).child(if data.dev {
+                                    "Beta gets new versions before they're finished, and Dev follows the build deployed here. A server that has run a beta may not start on an older version."
+                                } else {
+                                    "Beta gets new versions before they're finished. A server that has run a beta may not start on an older version."
+                                })),
                         )
                         .child(picker),
                 );

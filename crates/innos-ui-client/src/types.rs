@@ -222,6 +222,8 @@ pub struct Update {
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
+    pub dev: bool,
+    #[serde(default)]
     pub revoked: bool,
     pub available: Option<String>,
     #[serde(default)]

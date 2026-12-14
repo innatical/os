@@ -391,7 +391,9 @@ impl Tailscale {
                     div()
                         .text_size(px(14.))
                         .text_color(theme.mist)
-                        .child(format!("Named with {tag} through your OAuth client.")),
+                        .child(format!(
+                            "Named with {tag} through your OAuth client. If your tailnet has its own access rules, add a grant that lets people reach {tag}."
+                        )),
                 )
                 .child(list),
         )

@@ -85,6 +85,8 @@ The control panel opens at the server's MagicDNS name, such as `docky.your-tailn
 
 To give each service its own MagicDNS name, create an OAuth client in Tailscale with write access to Services, Devices Core and Auth Keys, let it use a tag like `tag:innos`, and add it in Settings. The server then joins with that tag, creates a Tailscale service for each of your services and approves itself as the host. If the client can't approve hosts, approve them in the Tailscale admin console. Services open at these names without a sign-in, because only devices on your tailnet can reach them.
 
+Tailscale's default policy lets everyone on your tailnet reach these services. If you've written your own access rules, add a grant whose destination is your tag. Linux devices on Tailscale 1.93 or older also need `sudo tailscale set --accept-routes` before they can open service names.
+
 In a cluster, the Tailscale settings are shared. Once you add an OAuth client, every server joins the tailnet with it, so you only set it up once. If you sign in with a link instead, each server needs its own sign-in, and its Tailscale settings show the link.
 
 Tailscale needs port 443 on the server's tailnet address, so it can't share a server whose entry already uses port 443 for public sites.

@@ -582,7 +582,7 @@ impl Tailscale {
         };
         let me = self.status().await.ok().and_then(|s| s.me).map(|me| me.id);
         for service in served.values() {
-            let _ = self.cli(&["serve", "clear", service]).await;
+            self.retire(service).await;
             self.release(&token, service, owner, me.as_deref()).await;
         }
     }
@@ -662,14 +662,9 @@ impl Tailscale {
                     state.problem = Some("not_tagged");
                 }
                 None => {
-                    if state
-                        .served
-                        .as_ref()
-                        .is_some_and(|served| !served.is_empty())
-                    {
-                        let _ = self.cli(&["serve", "reset"]).await;
+                    for service in state.served.take().unwrap_or_default().values() {
+                        self.retire(service).await;
                     }
-                    state.served = None;
                     state.named.clear();
                 }
             }
@@ -779,8 +774,7 @@ impl Tailscale {
             }
         };
         if state.served.is_none() {
-            let _ = self.cli(&["serve", "reset"]).await;
-            state.served = Some(BTreeMap::new());
+            state.served = Some(self.hosting().await);
         }
         let mut served = state.served.take().unwrap_or_default();
         let target = format!("http://{}", self.serve_to);
@@ -853,12 +847,35 @@ impl Tailscale {
             .collect();
         for service in gone {
             if let Some(svc) = served.remove(&service) {
-                let _ = self.cli(&["serve", "clear", &svc]).await;
+                self.retire(&svc).await;
                 self.release(&token, &svc, owner, Some(me)).await;
             }
         }
         state.served = Some(served);
         state.named = named;
+    }
+
+    async fn hosting(&self) -> BTreeMap<String, String> {
+        let Ok(out) = self.cli(&["serve", "status", "--json"]).await else {
+            return BTreeMap::new();
+        };
+        let config: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        let suffix = format!("-{}", host_label());
+        ["Services", "services"]
+            .iter()
+            .filter_map(|key| config[key].as_object())
+            .flat_map(|services| services.keys())
+            .filter_map(|svc| {
+                let name = svc.strip_prefix("svc:")?;
+                let service = name.strip_suffix(&suffix).unwrap_or(name);
+                Some((service.to_owned(), svc.clone()))
+            })
+            .collect()
+    }
+
+    async fn retire(&self, svc: &str) {
+        let _ = self.cli(&["serve", "drain", svc]).await;
+        let _ = self.cli(&["serve", "clear", svc]).await;
     }
 
     async fn claim(

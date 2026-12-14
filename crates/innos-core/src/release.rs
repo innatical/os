@@ -70,6 +70,10 @@ impl Version {
         !self.pre.is_empty()
     }
 
+    pub fn is_dev(&self) -> bool {
+        self.pre.first().is_some_and(|id| id == "dev")
+    }
+
     pub fn is_for(&self, flavor: Flavor) -> bool {
         self.targets.is_empty() || self.targets.iter().any(|target| target == flavor.name())
     }

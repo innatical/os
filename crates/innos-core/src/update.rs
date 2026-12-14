@@ -50,6 +50,7 @@ pub struct View {
     supported: bool,
     beta: bool,
     channel: Channel,
+    dev: bool,
     revoked: bool,
     available: Option<String>,
     unreachable: bool,
@@ -93,11 +94,16 @@ impl Channel {
     }
 }
 
+pub fn dev_build() -> bool {
+    Version::parse(VERSION).is_some_and(|version| version.is_dev())
+}
+
 pub fn channel(data_dir: &Path) -> Channel {
     let dir = data_dir.join("update");
     match fs::read_to_string(dir.join("channel")).as_deref().map(str::trim) {
         Ok("beta") => Channel::Beta,
-        Ok("dev") => Channel::Dev,
+        Ok("dev") if dev_build() => Channel::Dev,
+        Ok("dev") => Channel::Beta,
         Ok(_) => Channel::Ga,
         Err(_) if dir.join("beta").exists() => Channel::Beta,
         Err(_) => Channel::Ga,
@@ -209,6 +215,7 @@ impl Updater {
             supported,
             beta,
             channel: self.channel(),
+            dev: dev_build(),
             revoked: Version::parse(VERSION).is_some_and(|current| {
                 self.revocations
                     .known()
@@ -370,7 +377,8 @@ mod tests {
         fs::write(updater.path("beta"), b"").unwrap();
         assert_eq!(updater.channel(), Channel::Beta);
         updater.set_channel(Channel::Dev).unwrap();
-        assert_eq!(updater.channel(), Channel::Dev);
+        let dev = if dev_build() { Channel::Dev } else { Channel::Beta };
+        assert_eq!(updater.channel(), dev);
         assert!(updater.beta() && !updater.path("beta").exists());
         updater.set_channel(Channel::Ga).unwrap();
         assert!(!updater.beta());

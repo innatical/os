@@ -99,7 +99,7 @@ pub(crate) fn chip(id: impl Into<ElementId>, on: bool, theme: &Theme) -> gpui::S
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .when(on, |el| el.border_color(theme.foreground))
+        .when(on, |el| el.border_color(theme.primary))
         .when(!on, |el| {
             el.border_color(theme.foreground.alpha(0.1))
                 .hover(move |s| s.border_color(hover))
@@ -192,7 +192,7 @@ pub(crate) fn swatch(id: impl Into<ElementId>, color: Color, on: bool, theme: &T
         .rounded_full()
         .border_2()
         .cursor_pointer()
-        .when(on, |el| el.border_color(theme.foreground))
+        .when(on, |el| el.border_color(theme.primary))
         .when(!on, |el| el.border_color(theme.foreground.alpha(0.)).hover(move |s| s.border_color(hover)))
         .child(div().size_full().rounded_full().bg(color))
 }

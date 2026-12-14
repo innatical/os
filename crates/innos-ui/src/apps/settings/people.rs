@@ -386,7 +386,7 @@ impl Render for AddPerson {
         form = form
             .child(self.confirm.element(&theme))
             .children(self.problem.clone().map(|p| problem(p, &theme)));
-        dialog::card(448., &theme)
+        dialog::card(528., &theme)
             .child(dialog::header(
                 if self.cloud { "Invite a person" } else { "Add a person" },
                 if self.cloud {
@@ -430,7 +430,7 @@ impl Render for MakeAdmin {
         let theme = *cx.global::<Theme>();
         let ready = self.sure && self.confirm.ready(cx) && !self.pending;
         let this = cx.entity().downgrade();
-        dialog::card(448., &theme)
+        dialog::card(528., &theme)
             .child(dialog::header(
                 format!("Make {} an admin?", self.person.name),
                 pick(
@@ -502,7 +502,7 @@ impl Render for RemovePerson {
         } else {
             "They can't sign in anymore."
         };
-        dialog::card(384., &theme)
+        dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Remove {}?", self.person.name),
                 format!(

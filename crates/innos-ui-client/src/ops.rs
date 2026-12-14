@@ -274,6 +274,23 @@ impl Api {
         self.get("/home").await
     }
 
+    pub async fn account(&self) -> Result<crate::AccountView> {
+        self.get("/account").await
+    }
+
+    pub async fn set_account(
+        &self,
+        name: &str,
+        create: bool,
+        password: Option<&str>,
+    ) -> Result<Value> {
+        self.put(
+            "/account",
+            json!({ "name": name, "create": create, "password": password }),
+        )
+        .await
+    }
+
     pub async fn set_home(&self, home: Value) -> Result<Value> {
         self.put("/home", home).await
     }

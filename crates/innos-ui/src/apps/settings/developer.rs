@@ -63,7 +63,7 @@ struct RemoveNative {
 impl Render for RemoveNative {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        dialog::card(384., &theme)
+        dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Remove {}?", self.app.name),
                 "Its data is kept unless you choose to delete it.",

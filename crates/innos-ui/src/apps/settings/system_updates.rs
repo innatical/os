@@ -2,9 +2,8 @@ use std::time::Duration;
 
 use api::{ApiError, SystemServer, SystemUpdates, UpdateSchedule};
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
-    px,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
@@ -14,14 +13,15 @@ use crate::{
     select::Select,
     session::Session,
     theme::Theme,
-    widgets::{Size, Variant, button, switch},
+    widgets::{Size, Variant, button, icon, switch},
 };
 
 pub struct SystemPackages {
     data: Option<Result<SystemUpdates, ApiError>>,
     pending: bool,
     problem: Option<SharedString>,
-    hours_open: bool,
+    menu: Option<&'static str>,
+    more: bool,
 }
 
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
@@ -32,6 +32,15 @@ fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
 }
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const EVERY: [&str; 7] = [
+    "Mondays",
+    "Tuesdays",
+    "Wednesdays",
+    "Thursdays",
+    "Fridays",
+    "Saturdays",
+    "Sundays",
+];
 const ROLLING_WAITS: [(u8, &str); 4] = [
     (2, "2 days"),
     (7, "1 week"),
@@ -51,6 +60,31 @@ fn local_days(schedule: UpdateSchedule) -> u8 {
 
 fn utc_days(local: u8, hour: u8) -> u8 {
     rotate_days(local, 7 - day_shift(hour))
+}
+
+fn day_options(local: u8) -> Vec<(SharedString, SharedString)> {
+    let mut options: Vec<(u8, String)> = vec![
+        (127, "Every day".into()),
+        (31, "Weekdays".into()),
+        (96, "Weekends".into()),
+    ];
+    options.extend(
+        EVERY
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (1 << i, (*name).into())),
+    );
+    if !options.iter().any(|(v, _)| *v == local) {
+        let picked: Vec<&str> = (0..7)
+            .filter(|i| local & (1 << i) != 0)
+            .map(|i| DAYS[i])
+            .collect();
+        options.push((local, picked.join(", ")));
+    }
+    options
+        .into_iter()
+        .map(|(v, l)| (SharedString::from(v.to_string()), SharedString::from(l)))
+        .collect()
 }
 
 fn busy(data: &SystemUpdates) -> bool {
@@ -170,7 +204,8 @@ impl SystemPackages {
             data: None,
             pending: false,
             problem: None,
-            hours_open: false,
+            menu: None,
+            more: false,
         }
     }
 
@@ -237,7 +272,21 @@ impl SystemPackages {
             }))
     }
 
-    fn hours(&self, schedule: UpdateSchedule, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn toggle_menu(&mut self, menu: &'static str, open: bool, cx: &mut Context<Self>) {
+        self.menu = open.then_some(menu);
+        cx.notify();
+    }
+
+    fn schedule_row(
+        &self,
+        schedule: UpdateSchedule,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let local = local_days(schedule);
+        let mut days = Select::new("update-days", day_options(local), local.to_string());
+        days.open = self.menu == Some("days");
+        days.disabled = self.pending;
         let mut hours: Vec<(u32, String, u32)> = (0..24)
             .map(|h| {
                 let (label, order) = local_hour(h);
@@ -245,7 +294,7 @@ impl SystemPackages {
             })
             .collect();
         hours.sort_by_key(|(_, _, order)| *order);
-        let mut select = Select::new(
+        let mut hour = Select::new(
             "update-hour",
             hours
                 .into_iter()
@@ -253,14 +302,14 @@ impl SystemPackages {
                 .collect(),
             schedule.hour.to_string(),
         );
-        select.open = self.hours_open;
-        select.disabled = !schedule.enabled || self.pending;
-        let (toggle, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
+        hour.open = self.menu == Some("hour");
+        hour.disabled = self.pending;
+        let entity = cx.entity().downgrade();
+        let (a, b, c, d) = (entity.clone(), entity.clone(), entity.clone(), entity);
         div()
             .flex()
-            .items_start()
+            .items_center()
             .gap_6()
-            .when(!schedule.enabled, |el| el.opacity(0.5))
             .child(
                 div()
                     .flex()
@@ -268,37 +317,52 @@ impl SystemPackages {
                     .gap_1()
                     .min_w_0()
                     .flex_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Time"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("When"))
                     .child(hint(
-                        "Updates start in the three hours from this time.",
+                        "Updates start within three hours of this time.",
                         theme,
                     )),
             )
-            .child(select.render(
-                theme,
-                move |open, _, cx| {
-                    let _ = toggle.update(cx, |this, cx| {
-                        this.hours_open = open;
-                        cx.notify();
-                    });
-                },
-                move |value, _, cx| {
-                    let hour = value.parse().unwrap_or(schedule.hour);
-                    let days = utc_days(local_days(schedule), hour);
-                    let _ = pick.update(cx, |this, cx| {
-                        this.hours_open = false;
-                        this.set_schedule(
-                            UpdateSchedule {
-                                hour,
-                                days,
-                                ..schedule
-                            },
-                            cx,
-                        );
-                    });
-                },
-            ))
-            .into_any_element()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(days.render(
+                        theme,
+                        move |open, _, cx| {
+                            let _ = a.update(cx, |this, cx| this.toggle_menu("days", open, cx));
+                        },
+                        move |value, _, cx| {
+                            let local = value.parse().unwrap_or(local);
+                            let days = utc_days(local, schedule.hour);
+                            let _ = b.update(cx, |this, cx| {
+                                this.menu = None;
+                                this.set_schedule(UpdateSchedule { days, ..schedule }, cx);
+                            });
+                        },
+                    ))
+                    .child(hour.render(
+                        theme,
+                        move |open, _, cx| {
+                            let _ = c.update(cx, |this, cx| this.toggle_menu("hour", open, cx));
+                        },
+                        move |value, _, cx| {
+                            let hour = value.parse().unwrap_or(schedule.hour);
+                            let days = utc_days(local, hour);
+                            let _ = d.update(cx, |this, cx| {
+                                this.menu = None;
+                                this.set_schedule(
+                                    UpdateSchedule {
+                                        hour,
+                                        days,
+                                        ..schedule
+                                    },
+                                    cx,
+                                );
+                            });
+                        },
+                    )),
+            )
     }
 
     fn stacked(
@@ -316,58 +380,6 @@ impl SystemPackages {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(hint(about, theme))
             .child(div().flex().mt_2().child(control))
-    }
-
-    fn days(
-        &self,
-        schedule: UpdateSchedule,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let local = local_days(schedule);
-        let pending = self.pending || !schedule.enabled;
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded_full()
-            .bg(theme.foreground.alpha(0.05));
-        for (i, name) in DAYS.iter().enumerate() {
-            let on = local & (1 << i) != 0;
-            let foreground = theme.foreground;
-            row = row.child(
-                div()
-                    .id(ElementId::Name(format!("update-day-{i}").into()))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(on, |el| {
-                        el.bg(theme.background)
-                            .text_color(theme.foreground)
-                            .shadow_sm()
-                    })
-                    .when(!on, |el| el.text_color(theme.mist))
-                    .when(!pending, |el| {
-                        el.cursor_pointer()
-                            .when(!on, |el| el.hover(move |s| s.text_color(foreground)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let days = utc_days(local ^ (1 << i), schedule.hour);
-                                this.set_schedule(UpdateSchedule { days, ..schedule }, cx);
-                            }))
-                    })
-                    .child(*name),
-            );
-        }
-        Self::stacked(
-            "Days",
-            "Updates install on the days you pick.",
-            row,
-            !schedule.enabled,
-            theme,
-        )
     }
 
     fn wait(
@@ -400,7 +412,7 @@ impl SystemPackages {
         );
         Self::stacked(
             "Wait before installing",
-            "New versions are held back this long after they come out, so a bad release can be pulled before it reaches your servers. Update now skips the wait.",
+            "New versions wait this long, so a bad release can be pulled first.",
             control,
             !schedule.enabled,
             theme,
@@ -439,7 +451,7 @@ impl SystemPackages {
         );
         Self::stacked(
             "Wait on Arch Linux and Tumbleweed",
-            "These systems take new releases quickly and have to update everything at once, so they wait longer.",
+            "These update everything at once, so they wait longer.",
             control,
             !schedule.enabled,
             theme,
@@ -640,12 +652,13 @@ impl Render for SystemPackages {
         } else {
             "This server is away for a few minutes while it restarts."
         };
+        let more = self.more;
         page.child(servers)
             .child(actions)
             .child(self.setting(
                 "auto-updates",
                 "Install updates automatically",
-                "When this is off, servers still check for updates and show what's waiting here.",
+                "Servers still check for updates when this is off.",
                 schedule.enabled,
                 |s| UpdateSchedule {
                     enabled: !s.enabled,
@@ -655,48 +668,79 @@ impl Render for SystemPackages {
                 &theme,
                 cx,
             ))
-            .child(self.days(schedule, &theme, cx))
-            .child(self.hours(schedule, &theme, cx))
-            .child(self.wait(schedule, &theme, cx))
-            .when(rolling, |el| el.child(self.rolling_wait(schedule, &theme, cx)))
-            .child(self.setting(
-                "security-only",
-                "Only security updates",
-                "Leave other updates for you to install. Arch Linux and Tumbleweed always update everything together.",
-                schedule.security_only,
-                |s| UpdateSchedule {
-                    security_only: !s.security_only,
-                    ..s
-                },
-                schedule,
-                &theme,
-                cx,
-            ))
-            .child(self.setting(
-                "security-daily",
-                "Security updates every day",
-                "Security fixes also install at this time on the other days, after the same wait. Not on Arch Linux or Tumbleweed.",
-                schedule.security_daily,
-                |s| UpdateSchedule {
-                    security_daily: !s.security_daily,
-                    ..s
-                },
-                schedule,
-                &theme,
-                cx,
-            ))
-            .child(self.setting(
-                "restart-for-updates",
-                "Restart when an update needs it",
-                restart_about,
-                schedule.reboot,
-                |s| UpdateSchedule {
-                    reboot: !s.reboot,
-                    ..s
-                },
-                schedule,
-                &theme,
-                cx,
-            ))
+            .when(schedule.enabled, |el| {
+                el.child(self.schedule_row(schedule, &theme, cx))
+                    .child(self.setting(
+                        "restart-for-updates",
+                        "Restart when an update needs it",
+                        restart_about,
+                        schedule.reboot,
+                        |s| UpdateSchedule {
+                            reboot: !s.reboot,
+                            ..s
+                        },
+                        schedule,
+                        &theme,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("update-more")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.mist)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.more = !this.more;
+                                cx.notify();
+                            }))
+                            .child("More options")
+                            .child(
+                                icon(if more {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                })
+                                .size(px(12.))
+                                .text_color(theme.mist),
+                            ),
+                    )
+            })
+            .when(schedule.enabled && more, |el| {
+                el.child(self.wait(schedule, &theme, cx))
+                    .when(rolling, |el| {
+                        el.child(self.rolling_wait(schedule, &theme, cx))
+                    })
+                    .child(self.setting(
+                        "security-only",
+                        "Only security updates",
+                        "Other updates wait for you. Not on Arch Linux or Tumbleweed.",
+                        schedule.security_only,
+                        |s| UpdateSchedule {
+                            security_only: !s.security_only,
+                            ..s
+                        },
+                        schedule,
+                        &theme,
+                        cx,
+                    ))
+                    .child(self.setting(
+                        "security-daily",
+                        "Security updates every day",
+                        "Security fixes also install on the other days.",
+                        schedule.security_daily,
+                        |s| UpdateSchedule {
+                            security_daily: !s.security_daily,
+                            ..s
+                        },
+                        schedule,
+                        &theme,
+                        cx,
+                    ))
+            })
     }
 }

@@ -1836,3 +1836,21 @@ pub struct RemoteServices {
     #[serde(default)]
     pub services: Vec<RemoteService>,
 }
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct LinuxAccount {
+    pub name: String,
+    #[serde(default)]
+    pub full_name: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct AccountView {
+    pub user: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<LinuxAccount>,
+    #[serde(default)]
+    pub suggested: String,
+    #[serde(default)]
+    pub has_password: bool,
+}

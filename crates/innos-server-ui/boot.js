@@ -26,7 +26,13 @@ for (const Canvas of [globalThis.HTMLCanvasElement, globalThis.OffscreenCanvas])
     };
 }
 
-init();
+const failed = () => document.getElementById("loading")?.classList.add("failed");
+addEventListener("error", failed);
+addEventListener("unhandledrejection", failed);
+init().catch((error) => {
+    failed();
+    throw error;
+});
 globalThis.innatical = { memoryStats };
 
 addEventListener("pagehide", (event) => {

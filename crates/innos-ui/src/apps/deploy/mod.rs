@@ -199,7 +199,7 @@ impl Render for GitDialog {
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .when(on, |el| el.bg(theme.background).shadow_sm())
+                    .when(on, |el| el.bg(theme.primary).text_color(Color::WHITE))
                     .when(!on, |el| {
                         el.text_color(mist).hover(move |s| s.text_color(foreground))
                     })
@@ -263,7 +263,7 @@ impl Render for GitDialog {
                     .child(hint("A token that can read this repository.", &theme)),
             );
         }
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 "Deploy from a git repository",
                 "The cluster checks the branch every 5 minutes and deploys each new commit, or holds it for approval if you turn that on in Settings. Services with a build: section are built from the repository.",
@@ -367,7 +367,7 @@ impl Render for UploadDialog {
             Some(Err(error)) => body = body.child(problem(error_text(error), &theme)),
             None => body = body.child(hint("Checking what changes…", &theme)),
         }
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 format!("Deploy {}?", self.name),
                 "These are the changes the cluster makes to match the file.",

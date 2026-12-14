@@ -32,11 +32,12 @@ fn lines_svg(background: Color, accent: Color, width: f32) -> Arc<Image> {
 #[derive(Default)]
 pub struct Backdrops {
     cached: Option<((u32, u32), f32, Arc<Image>)>,
+    shown: Option<Arc<Image>>,
 }
 
 impl gpui::Global for Backdrops {}
 
-pub fn backdrop(window: &Window, cx: &mut App) -> impl IntoElement {
+pub fn backdrop(window: &mut Window, cx: &mut App) -> impl IntoElement {
     let theme = *cx.global::<Theme>();
     let (background, accent) = (theme.background, theme.accent.color);
     let pack = |c: Color| ((c.r * 255.0) as u32) << 16 | ((c.g * 255.0) as u32) << 8 | (c.b * 255.0) as u32;
@@ -46,15 +47,27 @@ pub fn backdrop(window: &Window, cx: &mut App) -> impl IntoElement {
         Some((k, w, image)) if *k == key && *w == width => image.clone(),
         _ => {
             let image = lines_svg(background, accent, width);
-            let old = cx
-                .global_mut::<Backdrops>()
-                .cached
-                .replace((key, width, image.clone()));
-            if let Some((_, _, old)) = old {
+            let backdrops = cx.global_mut::<Backdrops>();
+            let old = backdrops.cached.replace((key, width, image.clone()));
+            let shown = backdrops.shown.as_ref().map(|shown| shown.id());
+            if let Some((_, _, old)) = old
+                && Some(old.id()) != shown
+            {
                 old.remove_asset(cx);
             }
             image
         }
+    };
+    let image = if image.clone().use_render_image(window, cx).is_some() {
+        let old = cx.global_mut::<Backdrops>().shown.replace(image.clone());
+        if let Some(old) = old
+            && old.id() != image.id()
+        {
+            old.remove_asset(cx);
+        }
+        image
+    } else {
+        cx.global::<Backdrops>().shown.clone().unwrap_or(image)
     };
     div()
         .absolute()
@@ -64,8 +77,14 @@ pub fn backdrop(window: &Window, cx: &mut App) -> impl IntoElement {
 }
 
 pub fn release(cx: &mut App) {
-    let cached = cx.default_global::<Backdrops>().cached.take();
-    if let Some((_, _, image)) = cached {
+    let Backdrops { cached, shown } = std::mem::take(cx.default_global::<Backdrops>());
+    let shown_id = shown.as_ref().map(|shown| shown.id());
+    if let Some((_, _, image)) = cached
+        && Some(image.id()) != shown_id
+    {
+        image.remove_asset(cx);
+    }
+    if let Some(image) = shown {
         image.remove_asset(cx);
     }
 }

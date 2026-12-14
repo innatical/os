@@ -108,7 +108,7 @@ impl RecoveryKey {
 impl Render for RecoveryKey {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 "Recovery key",
                 "Save this recovery key somewhere safe. With it and the bucket's access keys you can restore on any server, even if every server is lost.",
@@ -213,7 +213,7 @@ impl Render for RestoreAt {
         } else {
             ""
         };
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 format!("Restore {} to a time", self.app),
                 format!(

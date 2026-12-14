@@ -459,6 +459,7 @@ impl Home {
         if home.shell {
             home.start_shell(cx);
         }
+        crate::account_prompt::check(cx);
         listen_drops(cx, |home: &mut Self, x, y, picked, window, cx| {
             let viewport = window.viewport_size();
             let viewport = (f32::from(viewport.width), f32::from(viewport.height));

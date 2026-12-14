@@ -486,7 +486,7 @@ impl Render for Setup {
         let theme = *cx.global::<Theme>();
         let values = self.fields.read(cx).values();
         let ready = all_fit(&self.settings, &values);
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 format!("Set up {}", self.app_name),
                 if self.once {

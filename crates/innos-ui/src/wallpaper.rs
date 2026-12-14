@@ -270,6 +270,7 @@ pub fn wallpaper_svg(theme: &Theme, width: f32) -> String {
 #[derive(Default)]
 struct Wallpapers {
     cached: Option<(Theme, f32, Arc<Image>)>,
+    shown: Option<Arc<Image>>,
 }
 
 impl gpui::Global for Wallpapers {}
@@ -472,7 +473,7 @@ pub fn choose_image(cx: &mut App) {
     .detach();
 }
 
-pub fn wallpaper(window: &Window, cx: &mut App) -> impl IntoElement {
+pub fn wallpaper(window: &mut Window, cx: &mut App) -> impl IntoElement {
     let theme = *cx.global::<Theme>();
     if theme.wallpaper == Wallpaper::Custom {
         if let Some(image) = custom_image(cx) {
@@ -491,15 +492,27 @@ pub fn wallpaper(window: &Window, cx: &mut App) -> impl IntoElement {
                 ImageFormat::Svg,
                 wallpaper_svg(&theme, width).into_bytes(),
             ));
-            let old = cx
-                .global_mut::<Wallpapers>()
-                .cached
-                .replace((theme, width, image.clone()));
-            if let Some((_, _, old)) = old {
+            let wallpapers = cx.global_mut::<Wallpapers>();
+            let old = wallpapers.cached.replace((theme, width, image.clone()));
+            let shown = wallpapers.shown.as_ref().map(|shown| shown.id());
+            if let Some((_, _, old)) = old
+                && Some(old.id()) != shown
+            {
                 old.remove_asset(cx);
             }
             image
         }
+    };
+    let image = if image.clone().use_render_image(window, cx).is_some() {
+        let old = cx.global_mut::<Wallpapers>().shown.replace(image.clone());
+        if let Some(old) = old
+            && old.id() != image.id()
+        {
+            old.remove_asset(cx);
+        }
+        image
+    } else {
+        cx.global::<Wallpapers>().shown.clone().unwrap_or(image)
     };
     div()
         .absolute()

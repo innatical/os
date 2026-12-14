@@ -249,7 +249,7 @@ impl Render for Dialogs {
         let theme = *cx.global::<Theme>();
         let confirm = open.confirm.clone();
         shown(
-                card(384., &theme)
+                card(480., &theme)
                     .child(header(open.title.clone(), open.description.clone(), &theme))
                     .child(footer([
                         button("cancel", "Cancel", Variant::Outline, Size::Default, &theme)

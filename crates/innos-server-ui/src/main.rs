@@ -7,7 +7,7 @@ mod memory;
 mod web {
     use std::{rc::Rc, sync::Arc};
 
-    use gpui::{App, AppContext, Application, WindowOptions, prelude::*};
+    use gpui::{App, AppContext, Application, WindowOptions};
     use ui::{Assets, Desktop, Session};
 
     const TOKEN: &str = "innos-token";
@@ -422,6 +422,31 @@ mod web {
         Some(Rc::new(move |listener| listeners.borrow_mut().push(listener)))
     }
 
+    fn loading() -> Option<web_sys::Element> {
+        web_sys::window()?.document()?.get_element_by_id("loading")
+    }
+
+    fn reveal(window: &mut gpui::Window) {
+        let started = js_sys::Date::now();
+        settle(window, started, started, None);
+    }
+
+    // The first frames can stall the GPU for most of a second while shaders compile, showing black.
+    fn settle(window: &mut gpui::Window, started: f64, last: f64, steady: Option<f64>) {
+        window.on_next_frame(move |window, _| {
+            let now = js_sys::Date::now();
+            let sized = window.viewport_size().width > gpui::px(0.);
+            let steady = (sized && now - last < 100.).then(|| steady.unwrap_or(now));
+            if steady.is_some_and(|since| now - since >= 200.) || now - started > 10_000. {
+                if let Some(loading) = loading() {
+                    loading.remove();
+                }
+            } else {
+                settle(window, started, now, steady);
+            }
+        });
+    }
+
     fn connect_code() -> Option<String> {
         let window = web_sys::window()?;
         let hash = window.location().hash().ok()?;
@@ -509,7 +534,8 @@ mod web {
                     drops: drops(),
                     view,
                 });
-                cx.open_window(WindowOptions::default(), move |window, cx| {
+                let opened = cx.open_window(WindowOptions::default(), move |window, cx| {
+                    reveal(window);
                     cx.new(|cx| {
                         Desktop::new(
                             move |token| {
@@ -524,8 +550,16 @@ mod web {
                             cx,
                         )
                     })
+                });
+                cx.spawn(async move |_| {
+                    if let Err(error) = opened.await {
+                        web_sys::console::error_1(&format!("{error:?}").into());
+                        if let Some(loading) = loading() {
+                            loading.set_class_name("failed");
+                        }
+                    }
                 })
-                .detach_and_log_err(cx);
+                .detach();
             });
     }
 }

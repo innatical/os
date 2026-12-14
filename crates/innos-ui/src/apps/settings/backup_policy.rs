@@ -1,22 +1,20 @@
 use api::{ApiError, BackupKeep, BackupPolicy};
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
     data::{self, Query},
     errors::error_text,
     format::{day_shift, local_hour, rotate_days},
-    parts::{pills, problem, section},
+    parts::{day_picker, pills, problem, section},
     select::Select,
     session::Session,
     theme::Theme,
     widgets::switch,
 };
 
-const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const EVERY: [(u16, &str); 7] = [
     (1, "Every hour"),
     (2, "Every 2 hours"),
@@ -185,41 +183,11 @@ impl PolicyEditor {
         let shift = day_shift(policy.start);
         let local = rotate_days(policy.days, shift);
         let off = self.pending || !policy.enabled;
-        let mut chips = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded_full()
-            .bg(theme.foreground.alpha(0.05));
-        for (i, name) in DAYS.iter().enumerate() {
-            let on = local & (1 << i) != 0;
-            let foreground = theme.foreground;
-            chips = chips.child(
-                div()
-                    .id(ElementId::Name(format!("backup-day-{i}").into()))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(on, |el| {
-                        el.bg(theme.background)
-                            .text_color(theme.foreground)
-                            .shadow_sm()
-                    })
-                    .when(!on, |el| el.text_color(theme.mist))
-                    .when(!off, |el| {
-                        el.cursor_pointer()
-                            .when(!on, |el| el.hover(move |s| s.text_color(foreground)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let days = rotate_days(local ^ (1 << i), 7 - shift);
-                                this.set(BackupPolicy { days, ..policy }, cx);
-                            }))
-                    })
-                    .child(*name),
-            );
-        }
+        let entity = cx.entity().downgrade();
+        let chips = day_picker("backup-days", local, !off, theme, move |picked, _, cx| {
+            let days = rotate_days(picked, 7 - shift);
+            let _ = entity.update(cx, |this, cx| this.set(BackupPolicy { days, ..policy }, cx));
+        });
         stacked(
             "Days",
             "Backups only start on the days you pick.",

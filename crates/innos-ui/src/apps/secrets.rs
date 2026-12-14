@@ -187,7 +187,7 @@ impl Render for Editor {
                 .text_color(theme.mist)
                 .child(text)
         };
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 if self.editing.is_some() {
                     "Edit secret"

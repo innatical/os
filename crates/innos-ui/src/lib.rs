@@ -1,3 +1,4 @@
+mod account_prompt;
 mod apps;
 mod backdrop;
 mod bar;

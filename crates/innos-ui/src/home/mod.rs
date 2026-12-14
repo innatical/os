@@ -127,6 +127,7 @@ fn launching(go: &Go, key: &str, icons: &std::cell::RefCell<HashMap<String, gpui
 pub struct HomeScreen {
     on_go: OnGo,
     width: Width,
+    laid_out: (f32, i32),
     editing: bool,
     drag: Option<Drag>,
     history: (Vec<f64>, Vec<f64>),
@@ -169,6 +170,7 @@ impl HomeScreen {
         Self {
             on_go: Rc::new(on_go),
             width: Width::default(),
+            laid_out: (0., 0),
             editing: false,
             drag: None,
             history: (Vec::new(), Vec::new()),
@@ -945,6 +947,7 @@ impl Render for HomeScreen {
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
         let ease = Duration::from_millis(200);
+        let resized = std::mem::replace(&mut self.laid_out, (self.width.get(), cols)) != (self.width.get(), cols);
         let mut moving = false;
         let mut shown = HashMap::new();
         for p in &placed {
@@ -957,7 +960,7 @@ impl Render for HomeScreen {
             }
             let target = [left, top, w, h];
             let tween = self.tiles.entry(p.id.clone()).or_insert_with(|| Tween::new(target));
-            if dragging || reduce_motion {
+            if dragging || reduce_motion || resized {
                 tween.jump(target);
             } else {
                 tween.retarget(target, now, ease);
@@ -978,7 +981,7 @@ impl Render for HomeScreen {
         match landing_rect {
             Some(target) => {
                 let tween = self.landing.get_or_insert_with(|| Tween::new(target));
-                if reduce_motion {
+                if reduce_motion || resized {
                     tween.jump(target);
                 } else {
                     tween.retarget(target, now, ease);
@@ -1238,7 +1241,7 @@ impl Render for AddWidget {
                     ),
             );
         }
-        dialog::card(448., &theme)
+        dialog::card(528., &theme)
             .child(dialog::header(
                 "Add a widget",
                 "It goes in the first open space. Drag it wherever you like.",

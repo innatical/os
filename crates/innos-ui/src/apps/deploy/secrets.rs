@@ -153,7 +153,7 @@ impl Render for SecretDialog {
                 .font_weight(FontWeight::MEDIUM)
                 .child(text)
         };
-        dialog::card(448., &theme)
+        dialog::card(528., &theme)
             .child(dialog::header(title, description, &theme))
             .when(self.name.is_none(), |el| {
                 el.child(

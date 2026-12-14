@@ -61,6 +61,11 @@ struct Bundle {
     built: u64,
     channel: Channel,
     files: HashMap<String, Bytes>,
+    tag: String,
+}
+
+fn tag(stamp: impl std::fmt::Display) -> String {
+    format!("\"{stamp}\"")
 }
 
 pub struct ServerUi {
@@ -154,7 +159,7 @@ impl ServerUi {
         self.current().map(|_| page("/desktop", "'self'", frames))
     }
 
-    pub fn file(&self, path: &str) -> Option<Response> {
+    pub fn file(&self, path: &str, seen: Option<&str>) -> Option<Response> {
         let bundle = self.current()?;
         let data = bundle.files.get(path)?.clone();
         let cache = if path.starts_with("assets/") {
@@ -162,10 +167,15 @@ impl ServerUi {
         } else {
             "no-cache"
         };
+        let tag = &bundle.tag;
         let headers = [
-            (header::CONTENT_TYPE, kind(path)),
-            (header::CACHE_CONTROL, cache),
+            (header::CONTENT_TYPE, kind(path).to_owned()),
+            (header::CACHE_CONTROL, cache.to_owned()),
+            (header::ETAG, tag.clone()),
         ];
+        if seen.is_some_and(|seen| seen.split(',').any(|t| t.trim() == tag)) {
+            return Some((StatusCode::NOT_MODIFIED, headers).into_response());
+        }
         Some((headers, data).into_response())
     }
 
@@ -248,6 +258,7 @@ impl ServerUi {
             built,
             channel,
             files,
+            tag: tag(built),
         }));
         tracing::info!(built, ?channel, "desktop updated");
         Ok(())
@@ -309,8 +320,15 @@ async fn welcome(State(ui): State<Arc<ServerUi>>) -> Response {
     ui.shell("'none'").unwrap_or_else(waiting)
 }
 
-async fn file(State(ui): State<Arc<ServerUi>>, UrlPath(file): UrlPath<String>) -> Response {
-    ui.file(&file)
+async fn file(
+    State(ui): State<Arc<ServerUi>>,
+    UrlPath(file): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let seen = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    ui.file(&file, seen)
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
@@ -328,10 +346,19 @@ fn waiting() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, headers, html).into_response()
 }
 
-const CANVAS: &str = "html, body { margin: 0; height: 100%; overflow: hidden; } \
-    canvas { display: block; width: 100%; height: 100%; outline: none; user-select: none; touch-action: none; }";
+const CANVAS: &str = "html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0d12; } \
+    canvas { display: block; width: 100%; height: 100%; outline: none; user-select: none; touch-action: none; } \
+    #loading { position: fixed; inset: 0; z-index: 1; display: grid; place-items: center; background: #0b0d12; \
+      color: #e6e8ee; font: 15px system-ui, sans-serif; transition: opacity .2s; } \
+    #loading.done { opacity: 0; pointer-events: none; } \
+    #loading i { width: 28px; height: 28px; border-radius: 50%; border: 3px solid #ffffff22; \
+      border-top-color: #e6e8ee; animation: spin .8s linear infinite; } \
+    #loading p { display: none; margin: 0; padding: 24px; text-align: center; } \
+    #loading.failed i { display: none; } #loading.failed p { display: block; } \
+    @keyframes spin { to { transform: rotate(360deg); } } \
+    @media (prefers-reduced-motion: reduce) { #loading i { animation-duration: 3s; } }";
 
-fn shell_page(title: &str, script: &str, sources: &str, frames: &str) -> Response {
+fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response {
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -341,9 +368,9 @@ fn shell_page(title: &str, script: &str, sources: &str, frames: &str) -> Respons
 <meta name="color-scheme" content="light dark">
 <title>{title}</title>
 <style>{CANVAS}</style>
-<script type="module" src="{script}"></script>
+<script type="module" src="{base}/{ENTRY}"></script>
 </head>
-<body></body>
+<body><div id="loading" role="status" aria-label="Loading"><i></i><p>innatical couldn't start. Reload the page to try again.</p></div></body>
 </html>
 "#
     );
@@ -369,12 +396,7 @@ fn shell_page(title: &str, script: &str, sources: &str, frames: &str) -> Respons
 }
 
 pub fn page(base: &str, sources: &str, frames: &str) -> Response {
-    shell_page(
-        "innatical",
-        &format!("{base}/{ENTRY}"),
-        &format!("{sources} {CDN}"),
-        frames,
-    )
+    shell_page("innatical", base, &format!("{sources} {CDN}"), frames)
 }
 
 pub fn cloud_base(origin: &str, channel: Channel) -> String {
@@ -445,10 +467,15 @@ fn unsigned(dir: &Path) -> Result<Bundle> {
             dir.display()
         )));
     }
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     Ok(Bundle {
         built: u64::MAX,
         channel: Channel::Dev,
         files,
+        tag: tag(started),
     })
 }
 
@@ -475,6 +502,7 @@ fn load(key: &[u8], dir: &Path) -> Result<Option<Bundle>> {
         built: manifest.built,
         channel,
         files,
+        tag: tag(manifest.built),
     }))
 }
 

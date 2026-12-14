@@ -70,7 +70,12 @@ pub fn facts(rows: Vec<(&'static str, String)>, theme: &Theme) -> impl IntoEleme
     div().flex().gap_x_10().child(names).child(values)
 }
 
-pub fn meter(id: impl Into<ElementId>, percent: f64, height: f32, theme: &Theme) -> impl IntoElement {
+pub fn meter(
+    id: impl Into<ElementId>,
+    percent: f64,
+    height: f32,
+    theme: &Theme,
+) -> impl IntoElement {
     let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
     div()
         .id(id)
@@ -79,17 +84,19 @@ pub fn meter(id: impl Into<ElementId>, percent: f64, height: f32, theme: &Theme)
         .rounded_full()
         .overflow_hidden()
         .bg(theme.foreground.alpha(0.1))
-        .child(
-            div()
-                .h_full()
-                .rounded_full()
-                .bg(theme.primary)
-                .with_spring("fill", motion::smooth().to(fraction), |el, f| el.w(relative(f.clamp(0.0, 1.0)))),
-        )
+        .child(div().h_full().rounded_full().bg(theme.primary).with_spring(
+            "fill",
+            motion::smooth().to(fraction),
+            |el, f| el.w(relative(f.clamp(0.0, 1.0))),
+        ))
 }
 
 /// Text standing in for something that is still loading.
-pub fn pending(id: impl Into<ElementId>, text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
+pub fn pending(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    theme: &Theme,
+) -> AnyElement {
     div()
         .id(id)
         .text_color(theme.mist)
@@ -123,6 +130,89 @@ pub fn problem(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement
         .child(div().min_w_0().child(text.into()))
 }
 
+pub fn segments(theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded_full()
+        .bg(theme.foreground.alpha(0.05))
+}
+
+pub fn segment(
+    id: impl Into<ElementId>,
+    on: bool,
+    enabled: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let foreground = theme.foreground;
+    let primary = theme.primary;
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .when(on, |el| el.bg(primary).text_color(Color::WHITE))
+        .when(!on, |el| el.text_color(theme.mist))
+        .when(enabled, |el| {
+            el.cursor_pointer().hover(move |s| {
+                if on {
+                    s.bg(primary.alpha(0.85))
+                } else {
+                    s.text_color(foreground).bg(foreground.alpha(0.05))
+                }
+            })
+        })
+}
+
+pub fn day_picker(
+    id: &'static str,
+    days: u8,
+    enabled: bool,
+    theme: &Theme,
+    on_change: impl Fn(u8, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let foreground = theme.foreground;
+    let primary = theme.primary;
+    let mut row = div().id(id).flex().flex_wrap().gap_2();
+    for (i, name) in NAMES.iter().enumerate() {
+        let on = days & (1 << i) != 0;
+        let on_change = on_change.clone();
+        row = row.child(
+            div()
+                .id(ElementId::Name(format!("{id}-{i}").into()))
+                .size(px(44.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(on, |el| el.bg(primary).text_color(Color::WHITE))
+                .when(!on, |el| {
+                    el.bg(foreground.alpha(0.05)).text_color(theme.mist)
+                })
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| {
+                            if on {
+                                s.bg(primary.alpha(0.85))
+                            } else {
+                                s.bg(foreground.alpha(0.1)).text_color(foreground)
+                            }
+                        })
+                        .on_click(move |_, window, cx| on_change(days ^ (1 << i), window, cx))
+                })
+                .child(*name),
+        );
+    }
+    row
+}
+
 pub fn pills<T: Copy + PartialEq + 'static>(
     id: &'static str,
     value: T,
@@ -130,37 +220,11 @@ pub fn pills<T: Copy + PartialEq + 'static>(
     theme: &Theme,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let mut row = div()
-        .id(id)
-        .flex()
-        .w_auto()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded_full()
-        .bg(theme.foreground.alpha(0.05));
+    let mut row = segments(theme).id(id).w_auto();
     for (option, text) in options.iter().copied() {
-        let on = option == value;
-        let foreground = theme.foreground;
         let on_change = on_change.clone();
         row = row.child(
-            div()
-                .id(ElementId::Name(text.into()))
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .text_size(px(14.))
-                .font_weight(FontWeight::MEDIUM)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(on, |el| {
-                    el.bg(if theme.dark { theme.line } else { theme.background })
-                        .text_color(theme.foreground)
-                        .shadow_sm()
-                })
-                .when(!on, |el| {
-                    el.text_color(theme.mist)
-                        .hover(move |s| s.text_color(foreground))
-                })
+            segment(ElementId::Name(text.into()), option == value, true, theme)
                 .on_click(move |_, window, cx| on_change(option, window, cx))
                 .child(text),
         );
@@ -184,7 +248,12 @@ pub fn link(
 }
 
 pub fn qr(text: &str, side: f32, theme: &Theme) -> AnyElement {
-    let frame = div().flex_none().size(px(side)).rounded(px(16.)).overflow_hidden().bg(theme.raised);
+    let frame = div()
+        .flex_none()
+        .size(px(side))
+        .rounded(px(16.))
+        .overflow_hidden()
+        .bg(theme.raised);
     let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M) else {
         return frame.into_any_element();
     };
@@ -193,15 +262,20 @@ pub fn qr(text: &str, side: f32, theme: &Theme) -> AnyElement {
     let border = 3;
     let modules = (width + border * 2) as f32;
     let (ink, ground) = (theme.foreground, theme.raised);
-    let in_eye = move |x: usize, y: usize| (x < 7 || x >= width - 7) && y < 7 || x < 7 && y >= width - 7;
+    let in_eye =
+        move |x: usize, y: usize| (x < 7 || x >= width - 7) && y < 7 || x < 7 && y >= width - 7;
     frame
         .child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let cell = bounds.size.width / modules;
-                    let at = |x: f32, y: f32| point(bounds.origin.x + cell * x, bounds.origin.y + cell * y);
-                    let square = |x: f32, y: f32, side: f32| Bounds::new(at(x, y), size(cell * side, cell * side));
+                    let at = |x: f32, y: f32| {
+                        point(bounds.origin.x + cell * x, bounds.origin.y + cell * y)
+                    };
+                    let square = |x: f32, y: f32, side: f32| {
+                        Bounds::new(at(x, y), size(cell * side, cell * side))
+                    };
                     for (index, color) in colors.iter().enumerate() {
                         let (x, y) = (index % width, index / width);
                         if *color != qrcode::Color::Dark || in_eye(x, y) {
@@ -213,8 +287,12 @@ pub fn qr(text: &str, side: f32, theme: &Theme) -> AnyElement {
                     for (x, y) in [(0, 0), (width - 7, 0), (0, width - 7)] {
                         let (x, y) = ((x + border) as f32, (y + border) as f32);
                         window.paint_quad(fill(square(x, y, 7.), ink).corner_radii(cell * 2.2));
-                        window.paint_quad(fill(square(x + 1., y + 1., 5.), ground).corner_radii(cell * 1.4));
-                        window.paint_quad(fill(square(x + 2., y + 2., 3.), ink).corner_radii(cell * 1.));
+                        window.paint_quad(
+                            fill(square(x + 1., y + 1., 5.), ground).corner_radii(cell * 1.4),
+                        );
+                        window.paint_quad(
+                            fill(square(x + 2., y + 2., 3.), ink).corner_radii(cell * 1.),
+                        );
                     }
                 },
             )

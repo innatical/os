@@ -113,7 +113,7 @@ const SECTIONS: [Entry; 19] = [
     (Section::Apps, "Services", "cube", Group::Apps, true, false),
     (Section::Defaults, "Default apps", "browser", Group::Apps, false, true),
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
-    (Section::Servers, "Servers", "server", Group::Advanced, true, false),
+    (Section::Servers, "Servers", "server", Group::System, true, false),
     (Section::Cloud, "innatical Cloud", "cloud", Group::Advanced, true, false),
     (Section::Tailscale, "Tailscale", "link", Group::Advanced, true, false),
     (Section::Developer, "Developer", "code", Group::Advanced, true, false),
@@ -258,7 +258,11 @@ impl Settings {
                 }
             })
             .collect();
-        shown.sort_by_key(|entry| entry.3 as u8);
+        shown.sort_by_key(|entry| match entry.3 {
+            Group::Personal if server => 0,
+            Group::Apps if server => 1,
+            group => group as u8 + 2,
+        });
         shown
     }
 

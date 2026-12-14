@@ -278,7 +278,7 @@ impl Drop for Conflict {
 impl Render for Conflict {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        dialog::card(448., &theme)
+        dialog::card(528., &theme)
             .child(dialog::header(
                 format!("\u{201c}{}\u{201d} is already here", self.name),
                 "Replace it, keep both, or skip this one.",

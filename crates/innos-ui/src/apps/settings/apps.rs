@@ -167,7 +167,7 @@ impl Render for RemoveApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let this = cx.entity().downgrade();
-        dialog::card(384., &theme)
+        dialog::card(480., &theme)
             .child(dialog::header(format!("{} {}?", self.verb, self.name), "Its containers are deleted. Its data and backups are kept unless you choose to delete them.", &theme))
             .child(choice("volumes", "Delete its data and backups too", None, self.volumes, &theme, move |cx| {
                 let _ = this.update(cx, |this, cx| {
@@ -309,7 +309,7 @@ impl Render for AccessDialog {
         } else {
             "No web address".into()
         };
-        dialog::card(384., &theme)
+        dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Access to {}", app.name),
                 address,
@@ -380,7 +380,7 @@ impl Render for MoveDialog {
         let toggle = cx.entity().downgrade();
         let pick = toggle.clone();
         let go = target.clone();
-        dialog::card(384., &theme)
+        dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Move {}", self.app.name),
                 "It stops while its data is copied, then starts on the other server. The copy here is removed once it's running there.",
@@ -792,7 +792,7 @@ impl Render for Install {
         let ready = self.ready(cx);
         let local = cx.entity().downgrade();
         let embed = local.clone();
-        dialog::card(512., &theme)
+        dialog::card(576., &theme)
             .child(dialog::header(
                 "Install service",
                 "From a Docker Compose file.",
@@ -889,7 +889,7 @@ impl Render for BringIn {
         let theme = *cx.global::<Theme>();
         let ready = valid_name(self.name.read(cx).value()) && !self.pending;
         let this = cx.entity().downgrade();
-        dialog::card(384., &theme)
+        dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Bring in {}?", self.found.project),
                 "Its containers stop and start again under innatical OS, usually within seconds. Its data stays where it is. If it doesn't start, the original comes back.",

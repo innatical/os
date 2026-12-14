@@ -13,7 +13,7 @@ use tokio::{process::Command, sync::Mutex};
 use crate::{
     VERSION,
     error::{AppError, Result},
-    release::{self, Version},
+    release::{self, Flavor, Version},
     revoke::Revocations,
 };
 
@@ -25,6 +25,7 @@ const INNOS: &str = "/usr/local/bin/innos";
 pub struct Updater {
     data_dir: PathBuf,
     dir: PathBuf,
+    flavor: Flavor,
     revocations: Arc<Revocations>,
     releases: Mutex<Option<(Instant, Vec<Version>)>>,
 }
@@ -115,10 +116,11 @@ fn newest(versions: &[Version], channel: Channel) -> Option<&Version> {
 }
 
 impl Updater {
-    pub fn new(data_dir: &Path, revocations: Arc<Revocations>) -> Self {
+    pub fn new(data_dir: &Path, flavor: Flavor, revocations: Arc<Revocations>) -> Self {
         Self {
             data_dir: data_dir.to_owned(),
             dir: data_dir.join("update"),
+            flavor,
             revocations,
             releases: Mutex::default(),
         }
@@ -152,7 +154,7 @@ impl Updater {
                 return Ok(versions.clone());
             }
         }
-        let versions = release::versions(true, &self.revocations).await?;
+        let versions = release::versions(self.flavor, true, &self.revocations).await?;
         *cached = Some((Instant::now(), versions.clone()));
         Ok(versions)
     }
@@ -311,7 +313,10 @@ mod tests {
     fn updater() -> (Updater, PathBuf) {
         let dir = env::temp_dir().join(format!("innos-update-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("update")).unwrap();
-        (Updater::new(&dir, Revocations::new(None).unwrap()), dir)
+        (
+            Updater::new(&dir, Flavor::Server, Revocations::new(None).unwrap()),
+            dir,
+        )
     }
 
     fn pend(updater: &Updater, version: &str, started_at: u64) {

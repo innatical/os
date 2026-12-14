@@ -208,7 +208,7 @@ jobs:
           files="innos-installer-windows-x86_64.exe innos-installer-macos.dmg innos-installer-linux-x86_64.AppImage innos-installer-linux-aarch64.AppImage"
           for file in $files; do (cd dist && sha256sum "$file" > "$file.sha256"); done
           for file in $files; do printf '%s\t%s\n' "$file" "$(cut -d ' ' -f 1 "dist/$file.sha256")"; done \
-            | jq -Rncj --arg version "${TAG#v}" '{version: $version, files: ([inputs | split("\t") | {(.[0]): .[1]}] | add)}' > dist/innos-installer.json
+            | jq -Rncj --arg version "$(printf '%s' "${TAG#v}" | cut -d + -f 1)" '{version: $version, files: ([inputs | split("\t") | {(.[0]): .[1]}] | add)}' > dist/innos-installer.json
           (cd packaging/sign && bun install --frozen-lockfile)
           bun packaging/sign/sign.js dist/innos-installer.json
       - env:

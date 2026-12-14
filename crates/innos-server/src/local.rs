@@ -8,7 +8,12 @@ use std::{
 use axum::{body::Body, http::header};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::{io::BufReader, net::TcpListener, sync::watch, time::sleep};
+use tokio::{
+    io::BufReader,
+    net::{TcpListener, TcpSocket},
+    sync::watch,
+    time::sleep,
+};
 
 use crate::port::{Port, private};
 use crate::{
@@ -41,6 +46,34 @@ pub struct Local {
 fn tailnet_ip(tailnet: &watch::Receiver<Snapshot>) -> Option<Ipv4Addr> {
     let snapshot = tailnet.borrow();
     snapshot.ip.filter(|_| snapshot.connected())
+}
+
+fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match listen {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    #[cfg(target_os = "linux")]
+    if !listen.ip().is_unspecified() {
+        use std::os::fd::AsRawFd;
+        let on: libc::c_int = 1;
+        // Lets us bind the tailnet address before tailscaled puts it on tailscale0.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_FREEBIND,
+                (&raw const on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    socket.bind(listen)?;
+    socket.listen(1024)
 }
 
 fn lan_ip() -> Option<Ipv4Addr> {
@@ -86,13 +119,16 @@ impl Local {
             if !wanted {
                 self.problem.send_replace(None);
             }
+            if serving_tailnet.is_none() {
+                self.tailnet_problem.send_replace(None);
+            }
             if link.is_some()
                 && !wanted
                 && let Err(error) = self.remote.set_local_ip(None).await
             {
                 tracing::debug!(%error, "removing the local address");
             }
-            let wait = if wanted {
+            let wait = if wanted || serving_tailnet.is_some() {
                 Duration::from_secs(10)
             } else {
                 CHECK
@@ -111,7 +147,7 @@ impl Local {
             Some(ip) if !local => SocketAddr::new(ip.into(), self.listen.port()),
             _ => self.listen,
         };
-        let listener = match TcpListener::bind(listen).await {
+        let listener = match bind(listen) {
             Ok(listener) => {
                 self.tailnet_problem.send_replace(None);
                 listener

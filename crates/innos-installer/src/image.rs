@@ -93,7 +93,7 @@ fn pick(published: Vec<Published>, arch: Arch) -> Result<Release> {
         .or_else(|| usable.clone().next())
         .ok_or_else(|| anyhow!("No release has a USB image for this kind of computer yet."))?;
     Ok(Release {
-        version: published.tag_name.trim_start_matches('v').to_owned(),
+        version: published.tag_name.trim_start_matches('v').split('+').next().unwrap_or_default().to_owned(),
         arch,
         size: image.size,
         url: image.browser_download_url.clone(),

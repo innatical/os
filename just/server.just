@@ -62,5 +62,5 @@ deploy server:
     export INNOS_VERSION="$(cargo pkgid --offline -p innos-core | sed 's/.*[#@]//')-dev.$(git rev-parse --short HEAD)$dirty"
     export INNOS_SERVER_UI="${INNOS_SERVER_UI:-$(curl -fsS --retry 3 https://cloud.innatical.com/desktop/dev/build | jq -er .base)}"
     packaging/release.sh "linux-$arch"
-    cargo run --locked --quiet -p innos-cli -- os update --archive "target/dist/innos-linux-$arch.tar.gz" "{{server}}"
+    cargo run --locked --quiet -p innos-cli -- os update --archive "target/dist/innos-server-linux-$arch.tar.gz" "{{server}}"
     ssh -t "{{server}}" 'sudo sh -c "mkdir -p /var/lib/innos/update && echo dev > /var/lib/innos/update/channel && rm -f /var/lib/innos/update/beta"'

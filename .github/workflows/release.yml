@@ -20,24 +20,50 @@ jobs:
       contents: write
     outputs:
       prerelease: ${{ github.event.release.prerelease || contains(github.event.release.tag_name, '-') }}
+      server: ${{ steps.scope.outputs.server }}
+      desktop: ${{ steps.scope.outputs.desktop }}
+      client: ${{ steps.scope.outputs.client }}
+      installer: ${{ steps.scope.outputs.installer }}
+      archives: ${{ steps.scope.outputs.server == 'true' || steps.scope.outputs.desktop == 'true' }}
+      client_from: ${{ steps.scope.outputs.client_from }}
       ui_base: ${{ steps.ui.outputs.base }}
       ui_build: ${{ steps.ui.outputs.build }}
     steps:
       - name: Check the tag
-        run: printf '%s\n' "$TAG" | grep -qxE 'v[0-9]{2}\.([1-9]|[1-4][0-9]|5[0-3])\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?'
+        run: printf '%s\n' "$TAG" | grep -qxE 'v[0-9]{2}\.([1-9]|[1-4][0-9]|5[0-3])\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?(\+(server|desktop|installer)(\.(server|desktop|installer))*)?'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Work out what changed for servers and desktops
+        id: scope
+        run: packaging/release-scope.sh "$TAG" | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Name the release after what it's for
+        if: contains(github.event.release.tag_name, '+') && (github.event.release.name == '' || github.event.release.name == github.event.release.tag_name)
+        run: |
+          version=${TAG#v}
+          targets=$(printf '%s' "${version#*+}" | sed -e 's/\./ + /g' -e 's/\b\(.\)/\u\1/g')
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "${version%%+*} · $targets"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Keep the previous release as latest until this one is built
         run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Pin the server interface to the current dev build
+      - name: Pin the server interface to the dev build the desktop release promotes, or else the released one
         id: ui
+        env:
+          CHANNEL: ${{ steps.scope.outputs.desktop == 'true' && 'dev/' || (github.event.release.prerelease || contains(github.event.release.tag_name, '-')) && 'beta/' || '' }}
         run: |
-          base=$(curl -fsS --retry 5 https://cloud.innatical.com/desktop/dev/build | jq -er .base)
+          base=$(curl -fsS --retry 5 "https://cloud.innatical.com/desktop/${CHANNEL}build" | jq -er .base)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "build=${base##*/}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.archives == 'true'
     strategy:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
@@ -47,15 +73,18 @@ jobs:
         with:
           ref: refs/tags/${{ github.event.release.tag_name }}
           persist-credentials: false
-      - run: packaging/set-version.sh "${TAG#v}"
-      - run: packaging/release.sh
+      - run: version=${TAG#v} && packaging/set-version.sh "${version%%+*}"
+      - if: needs.prepare.outputs.server == 'true'
+        run: packaging/release.sh
         env:
           INNOS_SERVER_UI: ${{ needs.prepare.outputs.ui_base }}
-      - run: INNOS_FLAVOR=desktop packaging/release.sh
+      - if: needs.prepare.outputs.desktop == 'true'
+        run: INNOS_FLAVOR=desktop packaging/release.sh
       - name: Check the archive installs
+        if: needs.prepare.outputs.server == 'true'
         run: |
           mkdir "$RUNNER_TEMP/innos"
-          tar -xzf target/dist/innos-linux-*.tar.gz -C "$RUNNER_TEMP/innos"
+          tar -xzf target/dist/innos-server-linux-*.tar.gz -C "$RUNNER_TEMP/innos"
           sudo sh install.sh "$RUNNER_TEMP/innos/innos"
           curl -fsS --retry 5 --retry-connrefused -o /dev/null http://localhost:8090
           curl -fsS -o /dev/null http://localhost:8090/desktop/boot.js
@@ -67,6 +96,7 @@ jobs:
 
   macos:
     needs: prepare
+    if: needs.prepare.outputs.client == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,13 +104,14 @@ jobs:
           ref: refs/tags/${{ github.event.release.tag_name }}
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default 1.100.0
-      - run: packaging/set-version.sh "${TAG#v}"
+      - run: version=${TAG#v} && packaging/set-version.sh "${version%%+*}"
       - run: packaging/release.sh
       - name: Check the client runs
         run: |
           mkdir "$RUNNER_TEMP/innos"
           tar -xzf target/dist/innos-macos-aarch64.tar.gz -C "$RUNNER_TEMP/innos"
-          test "$("$RUNNER_TEMP/innos/inn" version)" = "${TAG#v}"
+          version=${TAG#v}
+          test "$("$RUNNER_TEMP/innos/inn" version)" = "${version%%+*}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
@@ -89,6 +120,7 @@ jobs:
 
   publish:
     needs: [prepare, build, macos]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.macos.result == 'success' || needs.prepare.outputs.client != 'true') }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -104,6 +136,12 @@ jobs:
           path: dist
           pattern: release-*
           merge-multiple: true
+      - name: Reuse the unchanged macOS client
+        if: needs.prepare.outputs.client_from
+        run: gh release download "$CLIENT_FROM" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'innos-macos-*'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIENT_FROM: ${{ needs.prepare.outputs.client_from }}
       - name: Make install.sh install this release
         run: |
           sed -i "s|^RELEASES=.*|RELEASES=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG|" install.sh
@@ -123,6 +161,7 @@ jobs:
 
   installer:
     needs: [prepare, publish]
+    if: ${{ !cancelled() && needs.prepare.outputs.installer == 'true' && (needs.publish.result == 'success' || needs.prepare.outputs.archives != 'true') }}
     uses: ./.github/workflows/installer.yml
     permissions:
       contents: write
@@ -132,6 +171,7 @@ jobs:
 
   desktop:
     needs: [prepare, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.desktop == 'true' }}
     uses: ./.github/workflows/release-ui.yml
     with:
       channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'ga' }}
@@ -139,7 +179,8 @@ jobs:
     secrets: inherit
 
   iso:
-    needs: [build, desktop]
+    needs: [prepare, build, desktop]
+    if: ${{ !cancelled() && needs.desktop.result == 'success' }}
     strategy:
       matrix:
         include:
@@ -238,19 +279,24 @@ jobs:
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$iso" "$iso.sha256"
 
   latest:
-    needs: [prepare, iso]
-    if: needs.prepare.outputs.prerelease == 'false'
+    needs: [prepare, publish, iso, installer]
+    if: >-
+      ${{ !cancelled() && needs.prepare.outputs.prerelease == 'false'
+      && (needs.publish.result == 'success' || needs.prepare.outputs.archives != 'true')
+      && (needs.iso.result == 'success' || needs.prepare.outputs.desktop != 'true')
+      && (needs.installer.result == 'success' || needs.prepare.outputs.installer != 'true') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+      - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest="$SERVER"
         env:
           GH_TOKEN: ${{ github.token }}
+          SERVER: ${{ needs.prepare.outputs.server }}
 
   bump:
     needs: [prepare, publish]
-    if: needs.prepare.outputs.prerelease == 'false'
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -261,6 +307,7 @@ jobs:
       - name: Update the version unless it's already newer
         run: |
           version=${TAG#v}
+          version=${version%%+*}
           current=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/innos-core/Cargo.toml | head -n 1)
           newest=$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)
           if [ "$current" = "$newest" ]; then

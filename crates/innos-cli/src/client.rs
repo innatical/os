@@ -21,15 +21,15 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use innos::{
-    release::{self, Version},
+    release::{self, Flavor, Version},
     revoke::Revocations,
 };
 
 use crate::sdk::http::fingerprint;
 
 pub const USAGE: &str = "usage: inn os connect <server>
-       inn os install [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] <server>
-       inn os update [--beta | --version <version> | --archive <innos-linux-*.tar.gz>] [--force] [<server>]
+       inn os install [--beta | --version <version> | --archive <innos-server-linux-*.tar.gz>] <server>
+       inn os update [--beta | --version <version> | --archive <innos-server-linux-*.tar.gz>] [--force] [<server>]
        inn os versions [--beta]
 
 <server> is anything ssh accepts, like user@host or a Host from ~/.ssh/config.
@@ -93,6 +93,7 @@ impl Options {
         }
         let revocations = Revocations::new(None)?;
         let version = block(release::choose(
+            Flavor::Server,
             self.version.as_deref(),
             self.beta,
             &revocations,
@@ -123,7 +124,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 };
                 let installer = match installer {
                     Some(installer) => installer,
-                    None if archive.is_none() => this_release()?,
+                    None if archive.is_none() => newest_release()?,
                     None => INSTALLER.into(),
                 };
                 install_with = Some((installer, archive));
@@ -139,7 +140,11 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 fn versions(beta: bool) -> Result<()> {
-    let versions = block(release::versions(beta, &*Revocations::new(None)?))?;
+    let versions = block(release::versions(
+        Flavor::Server,
+        beta,
+        &*Revocations::new(None)?,
+    ))?;
     if versions.is_empty() {
         println!("There are no releases yet.");
     }
@@ -433,8 +438,10 @@ fn ask(prompt: &str) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
-fn this_release() -> Result<String> {
-    let version = Version::parse(env!("CARGO_PKG_VERSION")).ok_or("this build has no version")?;
+fn newest_release() -> Result<String> {
+    let beta = Version::parse(env!("CARGO_PKG_VERSION")).is_some_and(|version| version.is_beta());
+    let revocations = Revocations::new(None)?;
+    let version = block(release::choose(Flavor::Server, None, beta, &revocations))?;
     block(release::installer(&version)).map_err(|e| {
         format!("{e}. Install a release with --version, or a build of your own with --archive.")
     })

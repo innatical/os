@@ -43,6 +43,7 @@ struct Version {
 impl Version {
     fn parse(text: &str) -> Option<Self> {
         let text = text.trim().trim_start_matches('v');
+        let text = text.split_once('+').map_or(text, |(text, _)| text);
         let (core, pre) = match text.split_once('-') {
             Some((core, pre)) => (core, Some(pre.to_owned())),
             None => (text, None),
@@ -79,6 +80,7 @@ impl PartialOrd for Version {
 pub fn current() -> Option<&'static str> {
     option_env!("INNOS_INSTALLER_VERSION")
         .map(|v| v.trim_start_matches('v'))
+        .map(|v| v.split('+').next().unwrap_or_default())
         .filter(|v| !v.is_empty())
 }
 
@@ -370,6 +372,7 @@ mod tests {
         assert!(v("26.50.0") > v("26.50.0-beta.2"));
         assert!(v("26.50.0-beta.10") > v("26.50.0-beta.9"));
         assert_eq!(Version::parse("26.50"), None);
+        assert_eq!(Version::parse("v26.50.1+installer"), Version::parse("26.50.1"));
     }
 
     #[test]

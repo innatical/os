@@ -19,15 +19,36 @@ const KEY: &str = include_str!("os.pub");
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavor {
+    Server,
+    Desktop,
+}
+
+impl Flavor {
+    fn name(self) -> &'static str {
+        match self {
+            Flavor::Server => "server",
+            Flavor::Desktop => "desktop",
+        }
+    }
+}
+
+/// A release version. `+targets` (like `26.50.0+server`) limits which machines it's for and doesn't affect ordering.
+#[derive(Clone, Debug)]
 pub struct Version {
     core: [u64; 3],
     pre: Vec<String>,
+    targets: Vec<String>,
 }
 
 impl Version {
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim().strip_prefix('v').unwrap_or(text.trim());
+        let (text, targets) = match text.split_once('+') {
+            Some((text, targets)) => (text, targets.split('.').map(str::to_owned).collect()),
+            None => (text, Vec::new()),
+        };
         let (core, pre) = match text.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
             None => (text, None),
@@ -42,13 +63,33 @@ impl Version {
             None => Vec::new(),
         };
         let valid = |id: &String| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric());
-        pre.iter().all(valid).then_some(Self { core, pre })
+        (pre.iter().all(valid) && targets.iter().all(valid)).then_some(Self { core, pre, targets })
     }
 
     pub fn is_beta(&self) -> bool {
         !self.pre.is_empty()
     }
+
+    pub fn is_for(&self, flavor: Flavor) -> bool {
+        self.targets.is_empty() || self.targets.iter().any(|target| target == flavor.name())
+    }
+
+    pub fn tag(&self) -> String {
+        if self.targets.is_empty() {
+            format!("v{self}")
+        } else {
+            format!("v{self}+{}", self.targets.join("."))
+        }
+    }
 }
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Version {}
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -107,17 +148,21 @@ struct Asset {
     name: String,
 }
 
-pub async fn versions(beta: bool, revocations: &Revocations) -> Result<Vec<Version>, String> {
+pub async fn versions(
+    flavor: Flavor,
+    beta: bool,
+    revocations: &Revocations,
+) -> Result<Vec<Version>, String> {
     let revoked = revocations.fresh().await?;
     let body = get(RELEASES).await?;
     let releases: Vec<Release> = serde_json::from_slice(&body)
         .map_err(|e| format!("couldn't read the list of releases: {e}"))?;
-    let mut versions = published(releases, beta);
+    let mut versions = published(releases, flavor, beta);
     versions.retain(|version| !revoked.os(version));
     Ok(versions)
 }
 
-fn published(releases: Vec<Release>, beta: bool) -> Vec<Version> {
+fn published(releases: Vec<Release>, flavor: Flavor, beta: bool) -> Vec<Version> {
     let mut versions: Vec<_> = releases
         .into_iter()
         .filter(|release| !release.draft)
@@ -129,6 +174,7 @@ fn published(releases: Vec<Release>, beta: bool) -> Vec<Version> {
         })
         .filter(|release| release.tag_name.starts_with('v'))
         .filter_map(|release| Version::parse(&release.tag_name))
+        .filter(|version| version.is_for(flavor))
         .filter(|version| beta || !version.is_beta())
         .collect();
     versions.sort_by(|a, b| b.cmp(a));
@@ -136,11 +182,12 @@ fn published(releases: Vec<Release>, beta: bool) -> Vec<Version> {
 }
 
 pub async fn choose(
+    flavor: Flavor,
     wanted: Option<&str>,
     beta: bool,
     revocations: &Revocations,
 ) -> Result<Version, String> {
-    let versions = versions(true, revocations).await?;
+    let versions = versions(flavor, true, revocations).await?;
     match wanted {
         Some(text) => {
             let wanted = Version::parse(text).ok_or_else(|| format!("{text} isn't a version"))?;
@@ -169,8 +216,9 @@ pub async fn choose(
 }
 
 pub async fn installer(version: &Version) -> Result<String, String> {
-    let body = get(&format!("{DOWNLOAD}/v{version}/install.sh")).await?;
-    let signature = get(&format!("{DOWNLOAD}/v{version}/install.sh.sig")).await?;
+    let tag = version.tag();
+    let body = get(&format!("{DOWNLOAD}/{tag}/install.sh")).await?;
+    let signature = get(&format!("{DOWNLOAD}/{tag}/install.sh.sig")).await?;
     if !signed(KEY, &body, &signature) {
         return Err(format!(
             "the installer for {version} isn't signed by innatical"
@@ -178,7 +226,7 @@ pub async fn installer(version: &Version) -> Result<String, String> {
     }
     let script = String::from_utf8(body.to_vec())
         .map_err(|_| format!("the installer for {version} isn't a script"))?;
-    if !script.contains(&format!("\nRELEASES={DOWNLOAD}/v{version}\n")) {
+    if !script.contains(&format!("\nRELEASES={DOWNLOAD}/{tag}\n")) {
         return Err(format!(
             "the installer for {version} isn't for that release"
         ));
@@ -303,11 +351,54 @@ mod tests {
         };
         let names =
             |versions: Vec<Version>| versions.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(names(published(releases(), false)), ["0.2.0", "0.1.0"]);
         assert_eq!(
-            names(published(releases(), true)),
+            names(published(releases(), Flavor::Server, false)),
+            ["0.2.0", "0.1.0"]
+        );
+        assert_eq!(
+            names(published(releases(), Flavor::Desktop, true)),
             ["0.2.0", "0.2.0-beta.1", "0.1.0"]
         );
+    }
+
+    #[test]
+    fn lists_only_releases_for_this_flavor() {
+        let release = |tag: &str| Release {
+            tag_name: tag.into(),
+            draft: false,
+            assets: ["install.sh", "install.sh.sig"]
+                .map(|name| Asset { name: name.into() })
+                .into(),
+        };
+        let releases = || {
+            vec![
+                release("v0.4.0+installer"),
+                release("v0.3.0+desktop"),
+                release("v0.2.0+server.installer"),
+                release("v0.1.0"),
+            ]
+        };
+        let names =
+            |versions: Vec<Version>| versions.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            names(published(releases(), Flavor::Server, false)),
+            ["0.2.0", "0.1.0"]
+        );
+        assert_eq!(
+            names(published(releases(), Flavor::Desktop, false)),
+            ["0.3.0", "0.1.0"]
+        );
+    }
+
+    #[test]
+    fn keeps_targets_out_of_ordering_but_in_the_tag() {
+        assert_eq!(v("26.50.0-beta.3+server"), v("26.50.0-beta.3"));
+        assert!(v("26.50.0+desktop") > v("26.50.0-beta.3+server"));
+        assert_eq!(v("26.50.0-beta.3+server").to_string(), "26.50.0-beta.3");
+        assert_eq!(v("26.50.0-beta.3+server.installer").tag(), "v26.50.0-beta.3+server.installer");
+        assert_eq!(v("26.50.0").tag(), "v26.50.0");
+        assert!(Version::parse("26.50.0+").is_none());
+        assert!(Version::parse("26.50.0+ser-ver").is_none());
     }
 
     #[test]

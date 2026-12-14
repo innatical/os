@@ -282,7 +282,11 @@ async fn harness_with(api_url: &str) -> Harness {
         limiter: Limiter::default(),
         native: native.clone(),
         files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
-        updater: innos::update::Updater::new(&dir, revocations.clone()),
+        updater: innos::update::Updater::new(
+            &dir,
+            innos::release::Flavor::Server,
+            revocations.clone(),
+        ),
         data_dir: dir.clone(),
         seats: seats.clone(),
     });

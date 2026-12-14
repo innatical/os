@@ -42,7 +42,6 @@ get_innos() {
     case "$1" in
         "")
             archive=innos-$flavor-linux-$arch.tar.gz
-            [ "$flavor" = desktop ] || archive=innos-linux-$arch.tar.gz
             say "Downloading innatical OS"
             download "$archive"
             ;;
@@ -103,7 +102,7 @@ install_client() {
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) archive=innos-macos-aarch64.tar.gz ;;
         Darwin-x86_64) archive=innos-macos-x86_64.tar.gz ;;
-        Linux-x86_64 | Linux-aarch64) archive=innos-linux-$(uname -m).tar.gz ;;
+        Linux-x86_64 | Linux-aarch64) archive=innos-server-linux-$(uname -m).tar.gz ;;
         *) die "innatical OS doesn't run on $(uname -s) $(uname -m)" ;;
     esac
     say "Downloading innatical OS"

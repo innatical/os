@@ -23,6 +23,7 @@ use crate::{
     files::Files,
     front::Front,
     native::Native,
+    release::Flavor,
     seats::{Opened, Seats},
     store::{Mode, Store},
     vault::Vaults,
@@ -148,6 +149,11 @@ impl Base {
     }
 
     pub fn server(&mut self, role: Arc<dyn api::Role>) -> Arc<Server> {
+        let flavor = if role.server() {
+            Flavor::Server
+        } else {
+            Flavor::Desktop
+        };
         Arc::new(Server {
             role,
             seats: self.seats.clone(),
@@ -158,7 +164,7 @@ impl Base {
             limiter: Default::default(),
             cloud: self.cloud.clone(),
             files: self.files.clone(),
-            updater: crate::update::Updater::new(&self.data_dir, self.revocations.clone()),
+            updater: crate::update::Updater::new(&self.data_dir, flavor, self.revocations.clone()),
             data_dir: self.data_dir.clone(),
         })
     }

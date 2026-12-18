@@ -349,6 +349,7 @@ impl Services {
             .await
             .map_err(|e| e.to_string())?;
         let mut shipped_any = false;
+        let mut failed = None;
         for service in self.list().await.map_err(|e| e.to_string())? {
             if !service.is_up() || !overrides.get(&service.name).unwrap_or(&fallback).offsite {
                 continue;
@@ -384,6 +385,11 @@ impl Services {
                 state
                     .shipped
                     .retain(|k| !k.starts_with(&prefix) || wanted.contains(k));
+                let sent_prefix = format!("{}/", service.name);
+                state.sent.retain(|k| {
+                    k.strip_prefix(&sent_prefix)
+                        .is_none_or(|file| files.iter().any(|f| f == file))
+                });
                 files
                     .into_iter()
                     .filter(|f| !state.shipped.contains(&remote.log(&service.name, f)))
@@ -391,14 +397,22 @@ impl Services {
             };
             for file in fresh {
                 let key = remote.log(&service.name, &file);
-                let raw = self
-                    .database_exec(&service.name, &format!("cat '{}'", database.log_path(&file)))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let packed = gz(&raw).map_err(|e| e.to_string())?;
-                remote.put_sealed(&key, &packed).await?;
+                let sent = async {
+                    let raw = self
+                        .database_exec(&service.name, &format!("cat '{}'", database.log_path(&file)))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let packed = gz(&raw).map_err(|e| e.to_string())?;
+                    remote.put_sealed(&key, &packed).await
+                }
+                .await;
+                if let Err(error) = sent {
+                    failed.get_or_insert(format!("{}: {error}", service.name));
+                    break;
+                }
                 let mut state = self.offsite.state.lock().await;
                 state.shipped.insert(key);
+                state.sent.insert(format!("{}/{file}", service.name));
                 self.offsite.save(&state).await;
                 shipped_any = true;
             }
@@ -406,7 +420,7 @@ impl Services {
         if shipped_any {
             self.offsite.update(|s| s.last_log = Some(innos::now()));
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     async fn flush_when_written(

@@ -107,6 +107,43 @@ Everything is encrypted on the server before it's sent, so the storage provider 
 
 If you lose a server or a whole cluster, install innatical OS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
 
+## Running services in a cluster
+
+Your own services run with no extra privileges. innatical OS turns on `no-new-privileges`, drops the `NET_RAW`, `MKNOD` and `AUDIT_WRITE` capabilities, and keeps each copy's logs to 100 MB. To drop every capability and add back only the ones a service needs, list them:
+
+```toml
+[services.api]
+background = true
+image = "ghcr.io/acme/api:1.4"
+secrets = ["GHCR_TOKEN"]
+registry = { username = "acme-bot", password = "${GHCR_TOKEN}" }
+capabilities = ["NET_BIND_SERVICE"]
+reached_by = ["web"]
+```
+
+`registry` signs in to a private registry before pulling, using one of the service's secrets as the password. `reached_by` limits which services can connect to this one. Without it, every service can, except for databases, which only the services that list them in `databases` can reach. Each service sits on its own network, so it can't reach another service's containers directly either. A service picks up these rules the next time it's deployed.
+
+A copy that fails its health check for a minute is restarted. When a server goes offline, a service without volumes gets a fresh copy on another server after a minute, and a service with volumes is restored from its latest backup after `heal_after`, which is ten minutes by default.
+
+### Databases
+
+Postgres can wait for its standby before a write counts, so a takeover never loses a saved change. Set `synchronous = true` on a database with two copies. If the standby falls behind or goes offline, writes stop waiting so the database stays available, and they wait again once it catches up.
+
+```toml
+[databases.main]
+engine = "postgres"
+version = "18"
+copies = 2
+synchronous = true
+settings = { shared_buffers = "1GB", work_mem = "16MB" }
+```
+
+Connections to Postgres use TLS, and the server's certificate is checked. Each service that lists a Postgres database gets a `DATABASE_URL` with `sslmode=verify-full` and the cluster's certificate authority at `/etc/innos/ca.crt`, plus `PGSSLMODE` and `PGSSLROOTCERT` for clients that read those instead, so most drivers connect securely without any changes. The cluster makes its certificate authority and each database's certificate on its own. Set `tls = false` on a database if one of its clients can't use TLS.
+
+`settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innatical OS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
+
+A server that loses touch with the rest of the cluster makes its databases read-only after eight seconds and stops passing connections to them. If that doesn't work, it pauses the database until the cluster is back. A standby only takes over after 25 seconds, so the old writer has always stopped first. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
+
 ## Autoscaling
 
 A cluster can change how many copies of your own services run, and with a cloud account it can add and remove servers too. Both are set in the deploy file.

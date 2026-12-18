@@ -27,3 +27,12 @@ pub fn git(detail: String) -> AppError {
         shown: true,
     }
 }
+
+pub fn database_change(detail: String) -> AppError {
+    AppError::Failed {
+        status: StatusCode::CONFLICT,
+        code: "database_change_refused",
+        detail,
+        shown: true,
+    }
+}

@@ -339,6 +339,15 @@ impl Services {
         Ok(running)
     }
 
+    pub(super) async fn saved_lately(&self, name: &str) -> bool {
+        let since = now_ms().saturating_sub(6 * 60 * 60 * 1000);
+        self.backups().await.is_ok_and(|backups| {
+            backups.iter().any(|b| {
+                b.service == name && b.kind == Kind::BeforeRestore && b.created_at >= since
+            })
+        })
+    }
+
     async fn write_database_backup(
         &self,
         name: &str,
@@ -846,6 +855,42 @@ impl Services {
         }
     }
 
+    async fn prune_logs(&self, name: &str, policy: &crate::services::policy::Policy) -> Result<()> {
+        let Some(database) = self.database(name).await else {
+            return Ok(());
+        };
+        if database.engine != crate::databases::Engine::Postgres {
+            return Ok(());
+        }
+        let listing = self
+            .database_exec(name, &database.closed_logs_script())
+            .await?;
+        let listing = String::from_utf8_lossy(&listing);
+        let standby = self
+            .database_stats(name)
+            .await?
+            .is_some_and(|(_, stats)| stats.standby);
+        let offsite = !standby && policy.offsite && self.backup_target().await?.is_some();
+        let sent = if offsite {
+            Some(self.offsite.state.lock().await.sent.clone())
+        } else {
+            None
+        };
+        let check = sent
+            .as_ref()
+            .map(|sent| move |file: &str| sent.contains(&format!("{name}/{file}")));
+        let script = database.prune_archive_script(
+            policy.rewind_days,
+            &listing,
+            innos::now(),
+            check.as_ref().map(|c| c as &dyn Fn(&str) -> bool),
+        );
+        if let Some(script) = script {
+            self.database_exec(name, &script).await?;
+        }
+        Ok(())
+    }
+
     async fn daily_backups(&self) -> Result<()> {
         let fallback = self.store.backup_policy().await?;
         let overrides = self.store.service_backup_policies().await?;
@@ -854,11 +899,7 @@ impl Services {
         for service in self.list().await? {
             let policy = overrides.get(&service.name).copied().unwrap_or(fallback);
             if service.is_up()
-                && let Some(script) = self
-                    .database(&service.name)
-                    .await
-                    .and_then(|d| d.prune_archive_script(policy.rewind_days))
-                && let Err(error) = self.database_exec(&service.name, &script).await
+                && let Err(error) = self.prune_logs(&service.name, &policy).await
             {
                 tracing::warn!(%error, service = service.name, "pruning the database change log");
             }

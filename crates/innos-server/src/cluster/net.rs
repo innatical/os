@@ -37,6 +37,7 @@ use innos::error::{AppError, Result};
 pub(super) const CONNECT: Duration = Duration::from_secs(3);
 const REQUEST: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT: usize = 1024 * 1024 * 1024;
 
 pub struct Link {
     address: String,
@@ -126,14 +127,25 @@ impl Link {
         body: &B,
         wait: Duration,
     ) -> Result<T, CallError> {
+        let json = serde_json::to_vec(body).map_err(|e| CallError::Failed(e.to_string()))?;
+        self.send(path, "application/json", Bytes::from(json), wait)
+            .await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &mut self,
+        path: &str,
+        kind: &'static str,
+        body: Bytes,
+        wait: Duration,
+    ) -> Result<T, CallError> {
         if self.sender.as_ref().is_none_or(|s| s.is_closed()) {
             self.connect().await?;
         }
-        let json = serde_json::to_vec(body).map_err(|e| CallError::Failed(e.to_string()))?;
         let request = Request::post(path)
             .header(header::HOST, &self.name)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(json)))
+            .header(header::CONTENT_TYPE, kind)
+            .body(Full::new(body))
             .map_err(|e| CallError::Failed(e.to_string()))?;
         let sender = self.sender.as_mut().expect("connected");
         let sent = async {
@@ -248,7 +260,11 @@ impl Peer {
             .ok()
             .and_then(|addresses| addresses.get(&self.target).cloned());
         if let Some(address) = current.filter(|address| *address != self.link.address) {
-            self.link = Link::new(&address, &identity::node_name(self.target), self.tls.clone());
+            self.link = Link::new(
+                &address,
+                &identity::node_name(self.target),
+                self.tls.clone(),
+            );
         }
     }
 
@@ -259,16 +275,70 @@ impl Peer {
         option: &RPCOption,
     ) -> Result<T, RPCError<Types>> {
         self.follow_address();
-        let reply: Result<T, RaftError<Types>> = self
-            .link
-            .call(path, body, option.soft_ttl())
-            .await
-            .map_err(|error| match error {
-                CallError::Unreachable(_) => RPCError::Unreachable(Unreachable::new(&error)),
-                _ => RPCError::Network(NetworkError::new(&error)),
-            })?;
-        reply.map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))
+        let reply: Result<Result<T, RaftError<Types>>, _> =
+            self.link.call(path, body, option.soft_ttl()).await;
+        settle(reply)
     }
+
+    async fn snapshot(
+        &mut self,
+        vote: VoteOf<Types>,
+        meta: SnapshotMetaOf<Types>,
+        data: Vec<u8>,
+        option: &RPCOption,
+    ) -> Result<SnapshotResponse<Types>, RPCError<Types>> {
+        self.follow_address();
+        let body =
+            pack(&vote, &meta, &data).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let reply: Result<Result<SnapshotResponse<Types>, RaftError<Types>>, _> = self
+            .link
+            .send(
+                SNAPSHOT,
+                "application/octet-stream",
+                body,
+                option.soft_ttl(),
+            )
+            .await;
+        match reply {
+            Err(CallError::Status(StatusCode::NOT_FOUND, _)) => {
+                let request = (vote, meta, data);
+                self.rpc("/raft/snapshot", &request, option).await
+            }
+            reply => settle(reply),
+        }
+    }
+}
+
+const SNAPSHOT: &str = "/raft/snapshot-data";
+
+type Received = (VoteOf<Types>, SnapshotMetaOf<Types>, Vec<u8>);
+
+fn settle<T>(reply: Result<Result<T, RaftError<Types>>, CallError>) -> Result<T, RPCError<Types>> {
+    let reply = reply.map_err(|error| match error {
+        CallError::Unreachable(_) => RPCError::Unreachable(Unreachable::new(&error)),
+        _ => RPCError::Network(NetworkError::new(&error)),
+    })?;
+    reply.map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))
+}
+
+pub(super) fn pack(
+    vote: &VoteOf<Types>,
+    meta: &SnapshotMetaOf<Types>,
+    data: &[u8],
+) -> Result<Bytes, serde_json::Error> {
+    let head = serde_json::to_vec(&(vote, meta))?;
+    let mut body = Vec::with_capacity(4 + head.len() + data.len());
+    body.extend_from_slice(&(head.len() as u32).to_be_bytes());
+    body.extend_from_slice(&head);
+    body.extend_from_slice(data);
+    Ok(Bytes::from(body))
+}
+
+pub(super) fn unpack(body: &[u8]) -> Option<Received> {
+    let size = u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize;
+    let head = body.get(4..4usize.checked_add(size)?)?;
+    let (vote, meta) = serde_json::from_slice(head).ok()?;
+    Some((vote, meta, body[4 + size..].to_vec()))
 }
 
 impl RaftNetworkV2<Types> for Peer {
@@ -306,10 +376,10 @@ impl RaftNetworkV2<Types> for Peer {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let request = (vote, snapshot.meta, snapshot.snapshot.into_inner());
+        let data = snapshot.snapshot.into_inner();
         tokio::select! {
             closed = cancel => Err(StreamingError::Closed(closed)),
-            reply = self.rpc("/raft/snapshot", &request, &option) => Ok(reply?),
+            reply = self.snapshot(vote, snapshot.meta, data, &option) => Ok(reply?),
         }
     }
 
@@ -526,7 +596,16 @@ async fn handle(
         return refuse(StatusCode::NOT_FOUND, "not_found");
     }
     let path = request.uri().path().to_owned();
-    let Ok(body) = Limited::new(request.into_body(), MAX_BODY).collect().await else {
+    let limit = match &peer {
+        Some(peer)
+            if path.starts_with("/raft/snapshot")
+                && (cluster.is_member(peer).await || !cluster.knows_members().await) =>
+        {
+            MAX_SNAPSHOT
+        }
+        _ => MAX_BODY,
+    };
+    let Ok(body) = Limited::new(request.into_body(), limit).collect().await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
     };
     let body = body.to_bytes();
@@ -569,7 +648,7 @@ async fn handle(
             Ok(request) => return json(StatusCode::OK, &raft.pre_vote(request).await),
             Err(response) => return *response,
         },
-        "/raft/snapshot" => match parse::<(VoteOf<Types>, SnapshotMetaOf<Types>, Vec<u8>)>(&body) {
+        "/raft/snapshot" | SNAPSHOT => match read_snapshot(&path, &body) {
             Ok((vote, meta, data)) => {
                 let snapshot = Snapshot {
                     meta,
@@ -632,6 +711,14 @@ async fn handle(
         _ => return refuse(StatusCode::NOT_FOUND, "not_found"),
     };
     result.unwrap_or_else(failed)
+}
+
+fn read_snapshot(path: &str, body: &[u8]) -> Result<Received, Box<Response<Full<Bytes>>>> {
+    if path == SNAPSHOT {
+        return unpack(body)
+            .ok_or_else(|| Box::new(refuse(StatusCode::BAD_REQUEST, "invalid_request")));
+    }
+    parse(body)
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Box<Response<Full<Bytes>>>> {

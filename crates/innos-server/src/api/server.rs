@@ -616,6 +616,10 @@ struct Deployed {
     container: Option<crate::deploy::Container>,
     database: Option<crate::databases::Database>,
     #[serde(default)]
+    database_settings: BTreeMap<String, String>,
+    #[serde(default)]
+    database_tls: bool,
+    #[serde(default)]
     secrets: BTreeMap<String, String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -674,7 +678,14 @@ async fn deployed_compose(
         if database.image().is_none() {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_database"));
         }
-        let compose = database.compose();
+        if deployed
+            .database_settings
+            .iter()
+            .any(|(key, value)| crate::databases::setting_problem(key, value).is_some())
+        {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_database"));
+        }
+        let compose = database.compose_with(&deployed.database_settings, deployed.database_tls);
         return rendered_inline(state, name, &compose, &deployed.secrets)
             .await
             .map(Some);
@@ -1503,9 +1514,20 @@ async fn add_cluster_server(
     Ok(Json(json!({ "cluster": state.cluster.view().await? })))
 }
 
-async fn recover_cluster(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+struct Recover {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn recover_cluster(
+    State(state): State<AppState>,
+    _: Admin,
+    body: Option<Json<Recover>>,
+) -> Result<Json<Value>> {
+    let force = body.is_some_and(|Json(body)| body.force);
     let cluster = state.cluster.clone();
-    to_completion(async move { cluster.recover().await }).await?;
+    to_completion(async move { cluster.recover(force).await }).await?;
     Ok(Json(json!({ "cluster": state.cluster.view().await? })))
 }
 
@@ -2463,6 +2485,7 @@ async fn database_connection(
         user: crate::databases::ADMIN.into(),
         database: crate::databases::ADMIN.into(),
         password,
+        ca: None,
     }]);
     let url = env
         .get(&format!(
@@ -2660,7 +2683,7 @@ async fn set_tunnel(
         .cluster
         .traffic_change(crate::cluster::TrafficChange::Tunnel(Some(
             crate::cluster::Tunnel {
-                token,
+                token: crate::entry::seal_tunnel(&state, token).await,
                 set_at: innos::now(),
                 by: person.username,
             },

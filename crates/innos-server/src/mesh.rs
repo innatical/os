@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
     sync::{
         Arc,
@@ -16,7 +16,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{services::MESH_NETWORK};
+use crate::services::MESH_NETWORK;
 use innos::error::{AppError, Result};
 
 pub const IMAGE: &str =
@@ -24,6 +24,12 @@ pub const IMAGE: &str =
 const EVERY: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 const STUB: &str = "innos-mesh-";
+const LOCKED: [&str; 4] = [
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges:true",
+    "--read-only",
+    "--log-opt=max-size=1m",
+];
 pub(crate) const SPEC_LABEL: &str = "innos.mesh";
 const SERVICE_LABEL: &str = "innos.mesh.service";
 
@@ -39,9 +45,12 @@ impl Drop for Listening {
     }
 }
 
+type Stubs = Arc<std::sync::Mutex<HashMap<String, IpAddr>>>;
+
 #[derive(Default)]
 struct Mesh {
     listening: HashMap<(String, u16), Listening>,
+    stub_ips: Stubs,
 }
 
 pub async fn keep_meshed(server: Node) {
@@ -67,12 +76,12 @@ pub fn script(gateway: IpAddr, forwards: &[(u16, u16)]) -> String {
 
 impl Mesh {
     async fn tick(&mut self, server: &Node) -> Result<()> {
-        let wanted: BTreeMap<String, Vec<u16>> = server
-            .cluster
-            .deploy_state()
-            .await
-            .map(|state| state.ports)
-            .unwrap_or_default();
+        let state = server.cluster.deploy_state().await.unwrap_or_default();
+        let spec = state
+            .deployed
+            .as_ref()
+            .and_then(|deployed| crate::deploy::parse_toml(&deployed.source).ok());
+        let wanted: BTreeMap<String, Vec<u16>> = state.ports;
         let stubs = self.stubs(server).await.unwrap_or_default();
         if wanted.is_empty() && stubs.is_empty() && self.listening.is_empty() {
             return Ok(());
@@ -106,6 +115,7 @@ impl Mesh {
                     service.clone(),
                     *port,
                     Arc::new(AtomicUsize::new(0)),
+                    self.stub_ips.clone(),
                 ));
                 self.listening.insert(
                     key,
@@ -124,7 +134,10 @@ impl Mesh {
                 .filter_map(|port| Some((*port, self.listening.get(&(service.clone(), *port))?.local)))
                 .collect();
             let script = script(gateway, &forwards);
-            let spec = hex(&crate::visits::sha256(&format!("{IMAGE}\n{script}")));
+            let spec = hex(&crate::visits::sha256(&format!(
+                "{IMAGE}\n{}\n{script}",
+                LOCKED.join(" ")
+            )));
             let name = format!("{STUB}{service}");
             match stubs.get(service) {
                 Some((have, running)) if *have == spec && *running => continue,
@@ -148,6 +161,10 @@ impl Mesh {
                     &format!("{service}.innos"),
                     "--restart",
                     "unless-stopped",
+                    LOCKED[0],
+                    LOCKED[1],
+                    LOCKED[2],
+                    LOCKED[3],
                     "--label",
                     &format!("{SPEC_LABEL}={spec}"),
                     "--label",
@@ -160,6 +177,19 @@ impl Mesh {
                 ])
                 .await?;
         }
+        let networks = server.services.service_networks().await?;
+        let mut ips = HashMap::new();
+        for service in wanted.keys() {
+            let reachers = spec.as_ref().and_then(|spec| spec.reachers(service));
+            match self.join(server, service, &networks, reachers).await {
+                Ok(Some(ip)) => {
+                    ips.insert(service.clone(), ip);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, service, "connecting a service to who may reach it"),
+            }
+        }
+        *self.stub_ips.lock().unwrap() = ips;
         for service in stubs.keys().filter(|service| !wanted.contains_key(*service)) {
             let _ = server
                 .services
@@ -167,6 +197,48 @@ impl Mesh {
                 .await;
         }
         Ok(())
+    }
+
+    async fn join(
+        &self,
+        server: &Hosted,
+        service: &str,
+        networks: &BTreeSet<String>,
+        reachers: Option<BTreeSet<String>>,
+    ) -> Result<Option<IpAddr>> {
+        let stub = format!("{STUB}{service}");
+        let have = server.services.networks_of(&stub).await?;
+        let allowed: BTreeSet<String> = networks
+            .iter()
+            .filter(|name| {
+                *name == service || reachers.as_ref().is_none_or(|r| r.contains(*name))
+            })
+            .map(|name| crate::services::service_network(name))
+            .collect();
+        for network in allowed.iter().filter(|n| !have.contains_key(*n)) {
+            server
+                .services
+                .docker(&[
+                    "network",
+                    "connect",
+                    "--alias",
+                    service,
+                    "--alias",
+                    &format!("{service}.innos"),
+                    network,
+                    &stub,
+                ])
+                .await?;
+        }
+        for network in have.keys().filter(|n| {
+            n.starts_with(crate::services::SERVICE_NETWORK) && !allowed.contains(*n)
+        }) {
+            server
+                .services
+                .docker(&["network", "disconnect", "--force", network, &stub])
+                .await?;
+        }
+        Ok(have.get(MESH_NETWORK).copied().flatten())
     }
 
     async fn stubs(&self, server: &Hosted) -> Result<HashMap<String, (String, bool)>> {
@@ -204,11 +276,16 @@ async fn accept(
     service: String,
     port: u16,
     turn: Arc<AtomicUsize>,
+    stubs: Stubs,
 ) {
     loop {
-        let Ok((socket, _)) = listener.accept().await else {
+        let Ok((socket, peer)) = listener.accept().await else {
             continue;
         };
+        if stubs.lock().unwrap().get(&service) != Some(&peer.ip()) {
+            tracing::debug!(service, %peer, "refused a connection that didn't come from the service's stub");
+            continue;
+        }
         let server = server.clone();
         let service = service.clone();
         let turn = turn.clone();
@@ -319,9 +396,12 @@ async fn carry(
     mut socket: TcpStream,
     turn: &AtomicUsize,
 ) -> Result<()> {
+    let round = server.services.round(service);
     let mut upstream = open(server, service, port, turn, true).await?;
-    tokio::io::copy_bidirectional(&mut socket, &mut upstream).await?;
-    Ok(())
+    server
+        .services
+        .carry(service, round, &mut socket, &mut upstream)
+        .await
 }
 
 #[cfg(test)]

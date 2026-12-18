@@ -38,7 +38,22 @@ pub struct Container {
     pub memory: Option<u64>,
     pub cpus: Option<f64>,
     pub shm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Registry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    pub username: String,
+    pub password: String,
+}
+
+const DROPPED_CAPS: &[&str] = &["AUDIT_WRITE", "MKNOD", "NET_RAW"];
+const LOG_SIZE: &str = "20m";
+const LOG_FILES: &str = "5";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +111,8 @@ pub(super) struct Raw {
     pub memory: Option<toml::Value>,
     pub cpus: Option<toml::Value>,
     pub shm: Option<toml::Value>,
+    pub registry: Option<Registry>,
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +163,8 @@ impl Raw {
             && self.memory.is_none()
             && self.cpus.is_none()
             && self.shm.is_none()
+            && self.registry.is_none()
+            && self.capabilities.is_none()
     }
 
     pub fn check(self, secrets: &[String], problem: &mut impl FnMut(&str)) -> Option<Container> {
@@ -162,6 +181,22 @@ impl Raw {
                 if !secrets.iter().any(|s| s == used) {
                     problems.push(format!(
                         "{key} uses ${{{used}}}, but {used} isn't one of this service's secrets."
+                    ));
+                }
+            }
+        }
+        if let Some(registry) = &container.registry {
+            let used = references(&registry.password);
+            if used.is_empty() {
+                problems.push(
+                    "Keep the registry password in a secret, like password = \"${REGISTRY_TOKEN}\"."
+                        .into(),
+                );
+            }
+            for used in used {
+                if !secrets.iter().any(|s| s == used) {
+                    problems.push(format!(
+                        "The registry password uses ${{{used}}}, but {used} isn't one of this service's secrets."
                     ));
                 }
             }
@@ -291,6 +326,15 @@ impl Raw {
             memory,
             cpus,
             shm,
+            registry: self.registry,
+            capabilities: self.capabilities.map(|mut caps| {
+                caps.iter_mut().for_each(|cap| {
+                    *cap = cap.trim_start_matches("CAP_").to_ascii_uppercase();
+                });
+                caps.sort_unstable();
+                caps.dedup();
+                caps
+            }),
         }
     }
 }
@@ -310,6 +354,24 @@ impl Container {
             note(format!(
                 "{image} isn't an image name, like ghcr.io/acme/api:1.4."
             ));
+        }
+        if let Some(registry) = &self.registry {
+            if self.image.is_none() {
+                note("A registry login only helps with image, so take it out.".into());
+            }
+            if registry.username.is_empty() || !valid_value(&registry.username) {
+                note("Set the registry username.".into());
+            }
+            if !valid_value(&registry.password) {
+                note("Set the registry password to a secret, like \"${REGISTRY_TOKEN}\".".into());
+            }
+        }
+        for cap in self.capabilities.iter().flatten() {
+            if !crate::services::contain::DEFAULT_CAPS.contains(&cap.as_str()) {
+                note(format!(
+                    "{cap} isn't a capability services can have. Use ones like NET_BIND_SERVICE, CHOWN or SETUID."
+                ));
+            }
         }
         if let Some(build) = &self.build {
             if build.context != "." && !git::valid_path(&build.context) {
@@ -508,8 +570,10 @@ impl Container {
         if let Some(user) = &self.user {
             entry.insert("user".into(), json!(user));
         }
+        let ca = env.get(crate::databases::tls::CA_ENV);
         let mut environment: Map<String, Value> = env
             .iter()
+            .filter(|(key, _)| *key != crate::databases::tls::CA_ENV)
             .chain(secrets)
             .map(|(key, value)| (key.clone(), json!(value)))
             .collect();
@@ -555,6 +619,10 @@ impl Container {
             let key = format!("file{index}");
             configs.insert(key.clone(), json!({ "content": content }));
             mounted.push(json!({ "source": key, "target": target }));
+        }
+        if let Some(ca) = ca {
+            configs.insert("innos_ca".into(), json!({ "content": ca }));
+            mounted.push(json!({ "source": "innos_ca", "target": crate::databases::tls::CA_PATH }));
         }
         if !mounted.is_empty() {
             entry.insert("configs".into(), json!(mounted));
@@ -605,8 +673,31 @@ impl Container {
         if let Some(bytes) = self.shm {
             entry.insert("shm_size".into(), json!(bytes));
         }
+        entry.insert("security_opt".into(), json!(["no-new-privileges:true"]));
+        match &self.capabilities {
+            Some(caps) => {
+                entry.insert("cap_drop".into(), json!(["ALL"]));
+                if !caps.is_empty() {
+                    entry.insert("cap_add".into(), json!(caps));
+                }
+            }
+            None => {
+                entry.insert("cap_drop".into(), json!(DROPPED_CAPS));
+            }
+        }
+        entry.insert(
+            "logging".into(),
+            json!({ "driver": "local", "options": { "max-size": LOG_SIZE, "max-file": LOG_FILES } }),
+        );
         let mut compose = Map::new();
         compose.insert("services".into(), json!({ name: entry }));
+        if let (Some(registry), Some(image)) = (&self.registry, &self.image) {
+            let auth = format!("{}:{}", registry.username, fill(&registry.password, secrets));
+            compose.insert(
+                REGISTRY_KEY.into(),
+                json!({ "server": registry_host(image), "auth": base64(auth.as_bytes()) }),
+            );
+        }
         if !self.volumes.is_empty() {
             let volumes: Map<String, Value> = self
                 .volumes
@@ -684,6 +775,22 @@ fn size(value: &toml::Value) -> Option<u64> {
         _ => return None,
     };
     number.checked_mul(scale)
+}
+
+pub const REGISTRY_KEY: &str = "x-innos-registry";
+
+fn registry_host(image: &str) -> String {
+    match image.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            first.to_owned()
+        }
+        _ => "https://index.docker.io/v1/".into(),
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn references(value: &str) -> Vec<&str> {
@@ -879,6 +986,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn locks_containers_down_and_logs_in_to_private_registries() {
+        let container = checked(
+            r#"
+            image = "ghcr.io/acme/api:1.4"
+            registry = { username = "acme-bot", password = "${GHCR_TOKEN}" }
+            capabilities = ["net_bind_service", "CAP_CHOWN"]
+            "#,
+            &["GHCR_TOKEN"],
+        )
+        .unwrap();
+        let secrets = BTreeMap::from([("GHCR_TOKEN".to_owned(), "t$ken".to_owned())]);
+        let text = container
+            .compose("api", None, &secrets, &BTreeMap::new())
+            .await
+            .unwrap();
+        let compose: Value = serde_json::from_str(&text).unwrap();
+        let api = &compose["services"]["api"];
+        assert_eq!(api["security_opt"], json!(["no-new-privileges:true"]));
+        assert_eq!(api["cap_drop"], json!(["ALL"]));
+        assert_eq!(api["cap_add"], json!(["CHOWN", "NET_BIND_SERVICE"]));
+        assert_eq!(api["logging"]["options"]["max-size"], LOG_SIZE);
+        let login = &compose[REGISTRY_KEY];
+        assert_eq!(login["server"], "ghcr.io");
+        assert_eq!(login["auth"], base64(b"acme-bot:t$ken"));
+
+        let plain = checked("image = \"nginx\"", &[]).unwrap();
+        let text = plain
+            .compose("web", None, &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .unwrap();
+        let compose: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(compose["services"]["web"]["cap_drop"], json!(DROPPED_CAPS));
+        assert!(compose.get(REGISTRY_KEY).is_none());
+        assert_eq!(registry_host("nginx"), "https://index.docker.io/v1/");
+        assert_eq!(registry_host("registry.local:5000/x"), "registry.local:5000");
+
+        let problems = checked(
+            "image = \"x\"\nregistry = { username = \"u\", password = \"plain\" }\ncapabilities = [\"SYS_ADMIN\"]",
+            &[],
+        )
+        .unwrap_err();
+        assert!(problems.iter().any(|p| p.contains("Keep the registry password in a secret")));
+        assert!(problems.iter().any(|p| p.contains("SYS_ADMIN isn't a capability")));
+    }
+
+    #[tokio::test]
     async fn writes_a_compose_file_with_nothing_left_to_interpolate() {
         let dir =
             std::env::temp_dir().join(format!("innos-container-{}", uuid::Uuid::new_v4().simple()));
@@ -916,6 +1069,25 @@ mod tests {
         assert_eq!(compose["configs"]["file0"]["content"], "price = \"$$5\"\n");
         assert_eq!(web["configs"][0]["target"], "/etc/app.toml");
         assert_eq!(compose["volumes"]["data"], json!({}));
+        let with_ca = BTreeMap::from([(
+            crate::databases::tls::CA_ENV.to_owned(),
+            "-----BEGIN CERTIFICATE-----".to_owned(),
+        )]);
+        let text = container
+            .compose("web", Some(&dir), &secrets, &with_ca)
+            .await
+            .unwrap();
+        let compose: Value = serde_json::from_str(&text).unwrap();
+        let web = &compose["services"]["web"];
+        assert!(web["environment"].get(crate::databases::tls::CA_ENV).is_none());
+        assert_eq!(compose["configs"]["innos_ca"]["content"], "-----BEGIN CERTIFICATE-----");
+        assert!(
+            web["configs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["target"] == crate::databases::tls::CA_PATH)
+        );
         assert!(
             container
                 .compose("web", None, &secrets, &env)

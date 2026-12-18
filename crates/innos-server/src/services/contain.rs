@@ -52,7 +52,7 @@ const SERVICE: &[&str] = &[
     "working_dir",
 ];
 
-const DEFAULT_CAPS: &[&str] = &[
+pub(crate) const DEFAULT_CAPS: &[&str] = &[
     "AUDIT_WRITE",
     "CHOWN",
     "DAC_OVERRIDE",

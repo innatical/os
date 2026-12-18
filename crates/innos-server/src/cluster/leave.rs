@@ -11,13 +11,17 @@ use openraft::{ChangeMembers, async_runtime::WatchReceiver};
 use serde::{Deserialize, Serialize};
 
 use super::{Cluster, Health, Member, cloud, net::Link, write_error};
+use crate::store::Hosting as _;
 use innos::{
     error::{AppError, Result},
     store::Mode,
 };
-use crate::store::Hosting as _;
 
-pub(super) const REMOVED_AFTER: Duration = Duration::from_secs(10);
+pub(super) const REMOVED_AFTER: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(60)
+};
 const HANDOVER: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
@@ -25,6 +29,8 @@ pub(super) struct Refusal {
     pub error: String,
     #[serde(default)]
     pub epoch: String,
+    #[serde(default)]
+    pub quorum: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,14 +127,12 @@ impl Cluster {
         if let Some(running) = self.running.write().await.take() {
             let _ = running.raft.shutdown().await;
         }
-        for name in [
+        self.set_aside(&[
             "identity.json",
             "cluster.db",
             "cluster.db-wal",
             "cluster.db-shm",
-        ] {
-            innos::auth::remove(&self.dir.join(name))?;
-        }
+        ])?;
         self.heard.0.lock().unwrap().clear();
         self.found.0.lock().unwrap().clear();
         *self.standby.lock().unwrap() = super::peers::Standby::default();
@@ -145,6 +149,35 @@ impl Cluster {
         Ok(())
     }
 
+    pub(super) fn set_aside(&self, names: &[&str]) -> Result<()> {
+        let departed = self.dir.join("departed");
+        let mut stamp = super::unix_now();
+        let aside = loop {
+            let aside = departed.join(stamp.to_string());
+            if !aside.exists() {
+                break aside;
+            }
+            stamp += 1;
+        };
+        for name in names {
+            let from = self.dir.join(name);
+            if !from.exists() {
+                continue;
+            }
+            std::fs::create_dir_all(&aside)?;
+            match std::fs::rename(from, aside.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        if aside.exists() {
+            tracing::warn!(to = %aside.display(), "set aside this server's old cluster state");
+        }
+        Ok(())
+    }
+
     pub(super) async fn refusal(&self) -> Refusal {
         let epoch = match self.running.read().await.as_ref() {
             Some(running) => running.shared.borrow().epoch.clone(),
@@ -153,6 +186,7 @@ impl Cluster {
         Refusal {
             error: "not_a_member".into(),
             epoch,
+            quorum: Some(self.reaches_quorum().await),
         }
     }
 

@@ -461,6 +461,7 @@ fn plan_service(
                 });
                 need -= 1;
             }
+            None if wanted.stateless() => {}
             None => {
                 note(
                     out,
@@ -624,7 +625,7 @@ mod tests {
         world.placed.insert("main".into(), [1, 2].into());
         world
             .secrets
-            .insert("main".into(), ["PASSWORD".to_owned()].into());
+            .insert("main".into(), ["PASSWORD", "TLS_CERT", "TLS_KEY"].map(str::to_owned).into());
         world.writers.insert("main".into(), 2);
         world.backups.insert(
             "main".into(),
@@ -902,6 +903,30 @@ mod tests {
         let plan = plan(&spec, &world);
         assert!(plan.steps.is_empty(), "{plan:?}");
         assert!(plan.notes[0].text.contains("tower is offline"));
+    }
+
+    #[test]
+    fn a_stateless_service_gets_a_fresh_copy_when_its_server_is_lost() {
+        let spec = parse_toml("[services.api]\nbackground = true\nimage = \"api\"").unwrap();
+        let mut world = world();
+        world.listed.remove(&1);
+        world.servers[0].up = false;
+        world.servers[0].offline_for = Duration::from_secs(30);
+        world.placed.insert("api".into(), BTreeSet::from([1]));
+        assert!(plan(&spec, &world).steps.is_empty());
+        world.servers[0].offline_for = Duration::from_secs(61);
+        let steps = plan(&spec, &world).steps;
+        assert!(
+            matches!(steps.as_slice(), [Step::Install { on, .. }] if *on != 1),
+            "{steps:?}"
+        );
+
+        let spec = parse_toml(
+            "[services.api]\nbackground = true\nimage = \"api\"\nvolumes = { data = \"/data\" }",
+        )
+        .unwrap();
+        world.servers[0].offline_for = Duration::from_secs(11 * 60);
+        assert!(plan(&spec, &world).steps.is_empty());
     }
 
     #[test]

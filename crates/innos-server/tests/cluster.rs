@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 
-use innos_server::services::policies::Policies as _;
 use innos::{
     edition::Edition,
     error::AppError,
     store::{Mode, Store},
 };
 use innos_server::cluster::{Cluster, Health, Role, View};
+use innos_server::services::policies::Policies as _;
 
 struct Node {
     dir: PathBuf,
@@ -32,7 +32,9 @@ impl Node {
             .unwrap()
             .port();
         fs::write(dir.join("edition"), "pro").unwrap();
-        let store = innos_server::store::open(&dir.join("innos.db")).await.unwrap();
+        let store = innos_server::store::open(&dir.join("innos.db"))
+            .await
+            .unwrap();
         let cluster = Self::open(&dir, port, &store);
         Self {
             dir,
@@ -58,7 +60,9 @@ impl Node {
 
     async fn restart(&mut self) {
         self.cluster.stop().await;
-        self.store = innos_server::store::open(&self.dir.join("innos.db")).await.unwrap();
+        self.store = innos_server::store::open(&self.dir.join("innos.db"))
+            .await
+            .unwrap();
         self.cluster = Self::open(&self.dir, self.port, &self.store);
         self.cluster.start().await.unwrap();
     }
@@ -569,7 +573,7 @@ async fn a_lone_survivor_recovers_the_cluster_after_the_others_are_gone() {
     drop(b);
     drop(c);
 
-    a.cluster.recover().await.unwrap();
+    a.cluster.recover(true).await.unwrap();
     let view = a.view().await;
     assert_eq!(view.name, "Docky");
     assert_eq!(view.servers.len(), 1);
@@ -629,7 +633,7 @@ async fn a_server_left_without_a_leader_still_reports_itself_and_can_recover() {
         a.view().await.servers.iter().all(|s| !s.leader),
         "no leader without a majority"
     );
-    a.cluster.recover().await.unwrap();
+    a.cluster.recover(false).await.unwrap();
     assert_eq!(a.view().await.servers.len(), 1);
 }
 
@@ -1075,11 +1079,47 @@ async fn a_removed_server_notices_and_leaves() {
     let (a, _b, c) = three().await;
     let id: u64 = c.cluster.me().await.unwrap();
     a.cluster.remove(id).await.unwrap();
-    patiently("the removed server leaves", || async {
+    slowly("the removed server leaves", || async {
         !c.cluster.in_cluster()
     })
     .await;
     assert!(c.cluster.view().await.unwrap().is_none());
+    let departed = fs::read_dir(c.dir.join("cluster/departed"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(
+        departed.join("identity.json").exists() && departed.join("cluster.db").exists(),
+        "the old state is set aside, not deleted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovering_is_refused_while_the_others_still_answer() {
+    let (a, _b, _c) = three().await;
+    match a.cluster.recover(false).await {
+        Err(AppError::Api(_, code)) => assert_eq!(code, "others_online"),
+        other => panic!("recovering next to live servers should be refused, got {other:?}"),
+    }
+    let view = a.view().await;
+    assert_eq!(view.servers.len(), 3);
+    assert!(view.servers.iter().all(|s| s.health == Health::Up));
+}
+
+async fn slowly<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..1200 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting until {what}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1096,10 +1136,10 @@ async fn servers_that_return_after_a_recovery_leave_instead_of_splitting() {
             == 2
     })
     .await;
-    a.cluster.recover().await.unwrap();
+    a.cluster.recover(true).await.unwrap();
     b.restart().await;
     c.restart().await;
-    patiently("the returning servers leave", || async {
+    slowly("the returning servers leave", || async {
         !b.cluster.in_cluster() && !c.cluster.in_cluster()
     })
     .await;
@@ -1147,7 +1187,9 @@ async fn a_server_whose_address_changes_tells_the_cluster() {
         .unwrap();
     let id = b.cluster.me().await.unwrap().to_string();
     b.cluster.stop().await;
-    b.store = innos_server::store::open(&b.dir.join("innos.db")).await.unwrap();
+    b.store = innos_server::store::open(&b.dir.join("innos.db"))
+        .await
+        .unwrap();
     b.cluster = Cluster::new(
         &b.dir,
         ([127, 0, 0, 1], b.port).into(),

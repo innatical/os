@@ -24,12 +24,15 @@ pub(crate) const ALIVE: Duration = Duration::from_secs(4);
 const DOWN: Duration = Duration::from_secs(2);
 pub(super) const STANDBY_AFTER: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(15);
+const RECENT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
     pub node: u64,
     pub leader: Option<u64>,
     pub holding: bool,
+    #[serde(default)]
+    pub seals: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +58,7 @@ impl Cluster {
             node: running.identity.node,
             leader,
             holding: *self.gate.borrow(),
+            seals: true,
         })
     }
 
@@ -74,6 +78,55 @@ impl Cluster {
             .get(&node)
             .and_then(|peer| peer.hello.as_ref())
             .is_some_and(|(_, at)| at.elapsed() < ALIVE)
+    }
+
+    pub(super) fn all_seal(&self, members: &[u64]) -> Option<bool> {
+        let heard = self.heard.0.lock().unwrap();
+        let mut all = true;
+        for id in members {
+            match heard.get(id).and_then(|peer| peer.hello.as_ref()) {
+                Some((hello, at)) if at.elapsed() < ALIVE => {
+                    if !hello.seals {
+                        return Some(false);
+                    }
+                }
+                _ => all = false,
+            }
+        }
+        all.then_some(true)
+    }
+
+    pub(super) async fn others_answer(&self, running: &super::Running) -> bool {
+        let me = running.identity.node;
+        let others: Vec<(u64, String)> = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .nodes()
+            .filter(|(id, _)| **id != me)
+            .map(|(id, member)| (*id, member.address.clone()))
+            .collect();
+        let recent = {
+            let heard = self.heard.0.lock().unwrap();
+            others.iter().any(|(id, _)| {
+                heard
+                    .get(id)
+                    .and_then(|peer| peer.hello.as_ref())
+                    .is_some_and(|(_, at)| at.elapsed() < RECENT)
+            })
+        };
+        if recent {
+            return true;
+        }
+        let asked = join_all(others.iter().map(|(id, address)| async move {
+            let mut link = Link::new(address, &identity::node_name(*id), running.tls.clone());
+            let reply = timeout(PATIENCE, link.call::<_, Hello>("/hello", &(), PATIENCE)).await;
+            matches!(reply, Ok(Ok(hello)) if hello.node == *id)
+        }))
+        .await;
+        asked.into_iter().any(|answered| answered)
     }
 
     pub fn unreachable(&self, node: u64) -> bool {
@@ -210,7 +263,7 @@ pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
                             && refusal.error == "not_a_member"
                         {
                             refused += 1;
-                            overtaken |= refusal.epoch != epoch;
+                            overtaken |= refusal.epoch != epoch && refusal.quorum != Some(false);
                         }
                         peer.failing.get_or_insert_with(Instant::now);
                     }
@@ -220,7 +273,7 @@ pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
                 }
             }
         }
-        if (refused > 0 && accepted == 0) || overtaken {
+        if removed(refused, accepted, members.len()) || overtaken {
             let since = *refused_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= REMOVED_AFTER {
                 tracing::warn!(
@@ -241,4 +294,8 @@ pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
             tracing::warn!(%error, "checking this server's address");
         }
     }
+}
+
+pub(super) fn removed(refused: usize, accepted: usize, peers: usize) -> bool {
+    accepted == 0 && refused * 2 > peers
 }

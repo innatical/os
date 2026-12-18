@@ -43,6 +43,7 @@ pub async fn keep_fenced(server: Node) {
     let mut writers: BTreeMap<String, u64> = BTreeMap::new();
     let mut taken_over: BTreeSet<String> = BTreeSet::new();
     let renew = crate::databases::REDIS_FENCE / 3;
+    let mut paused_check = true;
     loop {
         tick.tick().await;
         let frozen = last.elapsed() >= FROZEN;
@@ -83,8 +84,21 @@ pub async fn keep_fenced(server: Node) {
         if server.cluster.reaches_quorum().await {
             if cut_off.take().is_some() && fenced.values().any(Option::is_some) {
                 tracing::info!("the cluster is back; the writer will lift read-only mode");
+                paused_check = true;
             }
             fenced.clear();
+            server.services.reconnect();
+            if paused_check {
+                match server.services.unpause_databases().await {
+                    Ok(names) => {
+                        paused_check = false;
+                        for name in names {
+                            tracing::info!(service = name, "the cluster is back; unpaused the database");
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "unpausing databases"),
+                }
+            }
             continue;
         }
         let since = *cut_off.get_or_insert_with(Instant::now);
@@ -129,7 +143,8 @@ async fn local_databases(server: &Node) -> Vec<String> {
 }
 
 async fn fence(server: &Node, name: &str, first: bool, why: Why) -> Option<bool> {
-    match server.services.fence_database(name, first).await {
+    let hard = matches!(why, Why::CutOff);
+    match server.services.fence_database(name, first, hard).await {
         Ok(done) => {
             if done && first {
                 tracing::warn!(service = name, "{}", why.text());

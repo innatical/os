@@ -35,12 +35,17 @@ use serde::Serialize;
 use tokio::{net::TcpListener, task::JoinHandle, time::sleep};
 use tokio_rustls::TlsAcceptor;
 
-use crate::{cluster::{Certificate, TrafficChange, TrafficState}, mesh};
+use crate::{
+    cluster::{Certificate, Keys, TRAFFIC_KEY, TrafficChange, TrafficState, certificate_context},
+    mesh,
+};
 use innos::error::{AppError, Result};
 
 pub const INTERNAL: u16 = 7180;
 pub const CLOUDFLARED: &str = "cloudflare/cloudflared:2025.11.1@sha256:89ee50efb1e9cb2ae30281a8a404fed95eb8f02f0a972617526f8c5b417acae2";
 const TUNNEL: &str = "innos-cloudflared";
+const TOKEN_PATH: &str = "/etc/cloudflared/token";
+const NONROOT: u32 = 65532;
 pub(crate) const TUNNEL_LABEL: &str = "innos.tunnel";
 const EVERY: Duration = Duration::from_secs(5);
 const CHALLENGE: &str = "/.well-known/acme-challenge/";
@@ -168,11 +173,11 @@ pub fn tls_config(front: Arc<Front>) -> Arc<ServerConfig> {
     Arc::new(config)
 }
 
-fn certified(certificate: &Certificate) -> Option<Arc<CertifiedKey>> {
-    let chain = CertificateDer::pem_slice_iter(certificate.chain.as_bytes())
+fn certified(chain: &str, key: &str) -> Option<Arc<CertifiedKey>> {
+    let chain = CertificateDer::pem_slice_iter(chain.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()?;
-    let key = PrivateKeyDer::from_pem_slice(certificate.key.as_bytes()).ok()?;
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).ok()?;
     CertifiedKey::from_der(chain, key, &aws_lc_rs::default_provider())
         .ok()
         .map(Arc::new)
@@ -229,6 +234,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     let Some(traffic) = server.cluster.traffic_state().await else {
         return Ok(());
     };
+    let keys = traffic_keys(server).await.unwrap_or_default();
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let spec = state
         .deployed
@@ -258,7 +264,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
         (domain, route)
     }));
     *front.routes.write().unwrap() = routes.clone();
-    refresh_certs(front, &traffic);
+    refresh_certs(front, &traffic, &keys);
 
     let me = server.cluster.me().await;
     let role = me.and_then(|me| traffic.entries.get(&me).copied());
@@ -321,24 +327,76 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     {
         task.abort();
     }
-    keep_tunnel(server, tunnel.as_ref().map(|t| t.token.as_str())).await;
+    match &tunnel {
+        None => keep_tunnel(server, None).await,
+        Some(tunnel) => match keys.open("tunnel", &tunnel.token) {
+            Some(token) => keep_tunnel(server, Some(&token)).await,
+            None => tracing::debug!("waiting for the server vault to open the tunnel token"),
+        },
+    }
 
-    if server.cluster.leading().await
-        && traffic.entries.values().any(|e| e.ports)
-        && !front.busy.swap(true, Ordering::SeqCst)
-    {
+    if server.cluster.leading().await && !front.busy.swap(true, Ordering::SeqCst) {
         let server = server.clone();
         let front = front.clone();
+        let certifying = traffic.entries.values().any(|e| e.ports);
         let domains: Vec<String> = routes.keys().cloned().collect();
         tokio::spawn(async move {
-            certify(&server, &front, &domains).await;
+            if let Err(error) = reseal(&server).await {
+                tracing::warn!(%error, "sealing the cluster's traffic secrets");
+            }
+            if certifying {
+                certify(&server, &front, &domains).await;
+            }
             front.busy.store(false, Ordering::SeqCst);
         });
     }
     Ok(())
 }
 
-fn refresh_certs(front: &Front, traffic: &TrafficState) {
+pub(crate) async fn traffic_keys(server: &Hosted) -> Option<Keys> {
+    match server.vaults.server_secrets(TRAFFIC_KEY).await {
+        Ok(found) => {
+            let mut values = Vec::new();
+            for (id, value) in found {
+                if server.cluster.committed("secrets", &id).await {
+                    values.push(value);
+                }
+            }
+            Some(Keys::new(&values))
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the traffic key isn't available yet");
+            None
+        }
+    }
+}
+
+pub(crate) async fn seal_tunnel(server: &Hosted, token: String) -> String {
+    let keys = traffic_keys(server).await.unwrap_or_default();
+    keys.seal_if(server.cluster.seal_traffic().await, "tunnel", token)
+}
+
+async fn reseal(server: &Hosted) -> Result<()> {
+    let Some(keys) = traffic_keys(server).await else {
+        return Ok(());
+    };
+    let seal = server.cluster.seal_traffic().await;
+    let traffic = server.cluster.traffic_state().await.unwrap_or_default();
+    let missing = server.vaults.server_secrets(TRAFFIC_KEY).await?.is_empty();
+    if seal && missing && traffic.has_secrets() && !traffic.is_sealed() {
+        server
+            .vaults
+            .set_secret_in(innos::vault::SERVER, "", TRAFFIC_KEY, &Keys::random())
+            .await?;
+        return Ok(());
+    }
+    for change in traffic.resealed(&keys, seal) {
+        server.cluster.traffic_change(change).await?;
+    }
+    Ok(())
+}
+
+fn refresh_certs(front: &Front, traffic: &TrafficState, keys: &Keys) {
     let mut certs = front.certs.write().unwrap();
     certs.retain(|domain, _| traffic.certificates.contains_key(domain));
     for (domain, certificate) in &traffic.certificates {
@@ -348,7 +406,8 @@ fn refresh_certs(front: &Front, traffic: &TrafficState) {
         {
             continue;
         }
-        if let Some(key) = certified(certificate) {
+        let opened = keys.open(&certificate_context(domain), &certificate.key);
+        if let Some(key) = opened.and_then(|key| certified(&certificate.chain, &key)) {
             certs.insert(domain.clone(), (certificate.issued_at, key));
         }
     }
@@ -633,15 +692,49 @@ async fn tunnel_container(server: &Hosted) -> Option<(String, bool)> {
     Some((spec.to_owned(), state == "running"))
 }
 
+fn write_token(file: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    if std::fs::read_to_string(file).is_ok_and(|have| have == token) {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let part = file.with_extension("part");
+    let _ = std::fs::remove_file(&part);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&part)?
+        .write_all(token.as_bytes())?;
+    if let Err(error) = std::os::unix::fs::chown(&part, Some(NONROOT), Some(NONROOT)) {
+        tracing::warn!(%error, "handing the tunnel token to cloudflared's user");
+    }
+    std::fs::rename(part, file)
+}
+
 async fn keep_tunnel(server: &Hosted, token: Option<&str>) {
     let have = tunnel_container(server).await;
+    let file = server.data_dir.join("cloudflared").join("token");
     let Some(token) = token else {
         if have.is_some() {
             let _ = server.services.docker(&["rm", "--force", TUNNEL]).await;
         }
+        let _ = std::fs::remove_file(&file);
         return;
     };
-    let spec: String = crate::visits::sha256(&format!("{CLOUDFLARED}\n{token}"))
+    if let Err(error) = write_token(&file, token) {
+        tracing::warn!(%error, "saving the Cloudflare Tunnel token");
+        return;
+    }
+    let spec: String = crate::visits::sha256(&format!("{CLOUDFLARED}\nfile\n{token}"))
         .iter()
         .take(8)
         .map(|b| format!("{b:02x}"))
@@ -666,8 +759,10 @@ async fn keep_tunnel(server: &Hosted, token: Option<&str>) {
             "unless-stopped",
             "--label",
             &format!("{TUNNEL_LABEL}={spec}"),
+            "--volume",
+            &format!("{}:{TOKEN_PATH}:ro", file.display()),
             "--env",
-            &format!("TUNNEL_TOKEN={token}"),
+            &format!("TUNNEL_TOKEN_FILE={TOKEN_PATH}"),
             CLOUDFLARED,
             "tunnel",
             "run",
@@ -685,12 +780,16 @@ fn directory() -> String {
 
 async fn certify(server: &Hosted, front: &Front, domains: &[String]) {
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
+    let keys = traffic_keys(server).await;
+    let seal = server.cluster.seal_traffic().await;
     let now = innos::now();
     for domain in domains {
-        let fresh = traffic
-            .certificates
-            .get(domain)
-            .is_some_and(|c| c.expires_at > now + RENEW_WITHIN);
+        let fresh = traffic.certificates.get(domain).is_some_and(|c| {
+            let lost = keys.as_ref().is_some_and(|keys| {
+                !keys.is_empty() && keys.open(&certificate_context(domain), &c.key).is_none()
+            });
+            c.expires_at > now + RENEW_WITHIN && !lost
+        });
         if fresh {
             front.note(domain, "issued", None);
             continue;
@@ -706,7 +805,11 @@ async fn certify(server: &Hosted, front: &Front, domains: &[String]) {
         }
         front.note(domain, "issuing", None);
         match issue(server, domain).await {
-            Ok(certificate) => {
+            Ok(mut certificate) => {
+                if let Some(keys) = &keys {
+                    let context = certificate_context(domain);
+                    certificate.key = keys.seal_if(seal, &context, certificate.key);
+                }
                 let written = server
                     .cluster
                     .traffic_change(TrafficChange::Certificate {
@@ -743,13 +846,25 @@ fn acme(error: instant_acme::Error) -> AppError {
 
 async fn account(server: &Hosted) -> Result<Account> {
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
+    let keys = traffic_keys(server).await;
     if let Some(credentials) = traffic.acme {
-        let credentials = serde_json::from_str(&credentials).map_err(AppError::internal)?;
-        return Account::builder()
-            .map_err(acme)?
-            .from_credentials(credentials)
-            .await
-            .map_err(acme);
+        match keys.clone().unwrap_or_default().open("acme", &credentials) {
+            Some(credentials) => {
+                let credentials =
+                    serde_json::from_str(&credentials).map_err(AppError::internal)?;
+                return Account::builder()
+                    .map_err(acme)?
+                    .from_credentials(credentials)
+                    .await
+                    .map_err(acme);
+            }
+            None if keys.as_ref().is_none_or(Keys::is_empty) => {
+                return Err(AppError::internal(
+                    "The traffic key isn't open here yet, so the certificate account can't be used.",
+                ));
+            }
+            None => tracing::warn!("the certificate account's key is gone; making a new account"),
+        }
     }
     let (account, credentials) = Account::builder()
         .map_err(acme)?
@@ -765,6 +880,8 @@ async fn account(server: &Hosted) -> Result<Account> {
         .await
         .map_err(acme)?;
     let credentials = serde_json::to_string(&credentials).map_err(AppError::internal)?;
+    let seal = server.cluster.seal_traffic().await;
+    let credentials = keys.unwrap_or_default().seal_if(seal, "acme", credentials);
     server
         .cluster
         .traffic_change(TrafficChange::Acme(Some(credentials)))
@@ -932,6 +1049,32 @@ mod tests {
     }
 
     #[test]
+    fn keeps_serving_while_the_traffic_key_is_locked() {
+        let front = Front::default();
+        let keys = Keys::new(&[Keys::random()]);
+        let mut traffic = TrafficState::default();
+        traffic
+            .certificates
+            .insert("app.example.com".into(), self_signed("app.example.com"));
+        refresh_certs(&front, &traffic, &Keys::default());
+        assert!(front.has_cert("app.example.com"));
+        let certificate = traffic.certificates.get_mut("app.example.com").unwrap();
+        let context = certificate_context("app.example.com");
+        certificate.key = keys.seal(&context, &certificate.key).unwrap();
+        certificate.issued_at = 2;
+        refresh_certs(&front, &traffic, &Keys::default());
+        let issued = |front: &Front| front.certs.read().unwrap()["app.example.com"].0;
+        assert_eq!(issued(&front), 1);
+        refresh_certs(&front, &traffic, &keys);
+        assert_eq!(issued(&front), 2);
+        let restarted = Front::default();
+        refresh_certs(&restarted, &traffic, &Keys::default());
+        assert!(!restarted.has_cert("app.example.com"));
+        refresh_certs(&restarted, &traffic, &keys);
+        assert!(restarted.has_cert("app.example.com"));
+    }
+
+    #[test]
     fn reads_when_a_certificate_expires() {
         let certificate = self_signed("app.example.com");
         let der = CertificateDer::pem_slice_iter(certificate.chain.as_bytes())
@@ -957,7 +1100,7 @@ mod tests {
         traffic
             .certificates
             .insert("app.example.com".into(), self_signed("app.example.com"));
-        refresh_certs(&front, &traffic);
+        refresh_certs(&front, &traffic, &Keys::default());
         let acceptor = TlsAcceptor::from(tls_config(front.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -996,7 +1139,7 @@ mod tests {
         assert!(connect("app.example.com").await.is_ok());
         assert!(connect("other.example.com").await.is_err());
         traffic.certificates.clear();
-        refresh_certs(&front, &traffic);
+        refresh_certs(&front, &traffic, &Keys::default());
         assert!(!front.has_cert("app.example.com"));
     }
 }

@@ -4,7 +4,10 @@ pub mod plan;
 pub mod run;
 pub mod scale;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,7 @@ pub const MAX_COPIES: u8 = 5;
 pub const MAX_SCALE: u8 = 20;
 const DEFAULT_TARGET: u8 = 70;
 const DEFAULT_HEAL: Duration = Duration::from_secs(10 * 60);
+const STATELESS_HEAL: Duration = Duration::from_secs(60);
 const DATABASE_TAKEOVER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -45,6 +49,12 @@ pub struct ServiceSpec {
     pub domains: Vec<String>,
     pub database: Option<Database>,
     pub databases: BTreeMap<String, Grant>,
+    #[serde(default)]
+    pub synchronous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached_by: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub tls: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +90,10 @@ impl ServiceSpec {
         usize::from(self.copies)
     }
 
+    pub fn stateless(&self) -> bool {
+        self.container().is_some_and(|c| c.volumes.is_empty())
+    }
+
     pub fn container(&self) -> Option<&Container> {
         match &self.source {
             Source::Container(container) => Some(container),
@@ -97,6 +111,20 @@ impl ServiceSpec {
 }
 
 impl Spec {
+    pub fn reachers(&self, target: &str) -> Option<BTreeSet<String>> {
+        let service = self.services.get(target)?;
+        if service.database.is_some() {
+            return Some(
+                self.services
+                    .iter()
+                    .filter(|(_, s)| s.databases.contains_key(target))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            );
+        }
+        service.reached_by.clone()
+    }
+
     pub fn scaled(mut self, counts: &BTreeMap<String, u8>) -> Self {
         for (name, service) in &mut self.services {
             if let Some(scale) = service.scale {
@@ -190,6 +218,10 @@ struct RawDatabase {
     copies: Option<u8>,
     heal_after: Option<String>,
     group: Option<String>,
+    synchronous: Option<bool>,
+    #[serde(default)]
+    settings: BTreeMap<String, toml::Value>,
+    tls: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -242,6 +274,9 @@ struct RawService {
     memory: Option<toml::Value>,
     cpus: Option<toml::Value>,
     shm: Option<toml::Value>,
+    registry: Option<container::Registry>,
+    capabilities: Option<Vec<String>>,
+    reached_by: Option<Vec<String>>,
 }
 
 impl RawService {
@@ -267,6 +302,8 @@ impl RawService {
             memory: self.memory,
             cpus: self.cpus,
             shm: self.shm,
+            registry: self.registry,
+            capabilities: self.capabilities,
         };
         let rest = Self {
             from: self.from,
@@ -282,6 +319,7 @@ impl RawService {
             secrets: self.secrets,
             domains: self.domains,
             databases: self.databases,
+            reached_by: self.reached_by,
             ..Self::default()
         };
         (rest, container)
@@ -404,6 +442,16 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                     name,
                     format!("There's no database called {used} in the deploy file."),
                 )),
+            }
+        }
+    }
+    for (name, service) in &services {
+        for reacher in service.reached_by.iter().flatten() {
+            if !services.contains_key(reacher) {
+                problems.push(Problem::service(
+                    name,
+                    format!("There's no service called {reacher} in the deploy file."),
+                ));
             }
         }
     }
@@ -530,6 +578,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         settings.insert(key, value);
     }
     let heal_after = match raw.heal_after.as_deref() {
+        None if matches!(&source, Some(Source::Container(c)) if c.volumes.is_empty()) => {
+            Some(STATELESS_HEAL)
+        }
         None => Some(DEFAULT_HEAL),
         Some("never") => None,
         Some(text) => match duration(text) {
@@ -626,6 +677,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             domains,
             database: None,
             databases,
+            synchronous: false,
+            reached_by: raw.reached_by.map(|names| names.into_iter().collect()),
+            tls: false,
         }),
         _ => Err(problems),
     }
@@ -716,13 +770,60 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             }
         },
     };
+    let mut tuned = BTreeMap::new();
+    for (key, value) in raw.settings {
+        if engine != Engine::Postgres {
+            problems.push(Problem::service(name, "Only Postgres takes settings."));
+            break;
+        }
+        let value = match value {
+            toml::Value::String(text) => text,
+            toml::Value::Integer(n) => n.to_string(),
+            toml::Value::Float(n) => n.to_string(),
+            toml::Value::Boolean(b) => if b { "on" } else { "off" }.to_owned(),
+            _ => String::new(),
+        };
+        match crate::databases::setting_problem(&key, &value) {
+            Some(problem) => problems.push(Problem::service(name, problem)),
+            None => {
+                tuned.insert(key, value);
+            }
+        }
+    }
+    let tls = raw.tls.unwrap_or(engine == Engine::Postgres);
+    if tls && engine != Engine::Postgres {
+        problems.push(Problem::service(
+            name,
+            "Only Postgres connections use TLS so far. Remove tls.",
+        ));
+    }
+    let mut secrets = engine.secrets();
+    if tls {
+        secrets.extend([
+            crate::databases::tls::CERT.to_owned(),
+            crate::databases::tls::KEY.to_owned(),
+        ]);
+    }
+    let synchronous = raw.synchronous.unwrap_or(false);
+    if synchronous && engine != Engine::Postgres {
+        problems.push(Problem::service(
+            name,
+            "Only Postgres can wait for its standby. Remove synchronous.",
+        ));
+    }
+    if synchronous && copies < 2 {
+        problems.push(Problem::service(
+            name,
+            "Set copies = 2 so there's a standby to wait for.",
+        ));
+    }
     let shell = RawService {
         image: Some(database.image().unwrap_or("none").to_owned()),
         on: raw.on,
         copies: Some(RawCopies::Fixed(copies.clamp(1, MAX_COPIES))),
         heal_after: Some("never".into()),
         group: raw.group,
-        secrets: engine.secrets(),
+        secrets,
         background: true,
         ..RawService::default()
     };
@@ -731,6 +832,9 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             source: Source::Database,
             heal_after,
             database: Some(database),
+            synchronous,
+            settings: tuned,
+            tls,
             ..service
         }),
         Ok(_) => Err(problems),
@@ -840,7 +944,9 @@ mod tests {
         let main = &spec.services["main"];
         let db = main.database.as_ref().unwrap();
         assert_eq!((db.engine, db.version.as_str()), (Engine::Postgres, "18"));
-        assert_eq!(main.secrets, vec!["PASSWORD".to_owned()]);
+        assert_eq!(main.secrets, ["PASSWORD", "TLS_CERT", "TLS_KEY"].map(str::to_owned));
+        assert!(main.tls);
+        assert!(!spec.services["cache"].tls);
         assert_eq!(main.heal_after, Some(DATABASE_TAKEOVER));
         assert_eq!(main.source, Source::Database);
         assert!(main.container().is_none());
@@ -965,6 +1071,58 @@ mod tests {
         );
         assert!(text.iter().any(|t| t.contains("up to 32")));
         assert!(text.iter().any(|t| t.starts_with("Redis is shared")));
+    }
+
+    #[test]
+    fn databases_are_reached_only_by_services_that_use_them() {
+        let spec = parse_toml(
+            r#"
+            [databases.main]
+            engine = "postgres"
+
+            [services.api]
+            background = true
+            image = "api"
+            databases = ["main"]
+
+            [services.admin]
+            background = true
+            image = "admin"
+            reached_by = ["api"]
+
+            [services.web]
+            background = true
+            image = "web"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(spec.reachers("main"), Some(BTreeSet::from(["api".to_owned()])));
+        assert_eq!(spec.reachers("admin"), Some(BTreeSet::from(["api".to_owned()])));
+        assert_eq!(spec.reachers("web"), None);
+        let problems = parse_toml(
+            "[services.a]\nbackground = true\nimage = \"a\"\nreached_by = [\"ghost\"]",
+        )
+        .unwrap_err();
+        assert_eq!(
+            problems[0].message,
+            "There's no service called ghost in the deploy file."
+        );
+    }
+
+    #[test]
+    fn only_postgres_with_a_standby_can_wait_for_it() {
+        let spec = parse_toml(
+            "[databases.main]\nengine = \"postgres\"\ncopies = 2\nsynchronous = true",
+        )
+        .unwrap();
+        assert!(spec.services["main"].synchronous);
+        let problems = parse_toml(
+            "[databases.main]\nengine = \"postgres\"\nsynchronous = true\n[databases.cache]\nengine = \"redis\"\ncopies = 2\nsynchronous = true",
+        )
+        .unwrap_err();
+        let text: Vec<&str> = problems.iter().map(|p| p.message.as_str()).collect();
+        assert!(text.contains(&"Set copies = 2 so there's a standby to wait for."));
+        assert!(text.contains(&"Only Postgres can wait for its standby. Remove synchronous."));
     }
 
     #[test]

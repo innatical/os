@@ -1,9 +1,9 @@
 use crate::store::{Hosting as _, Install};
 use crate::store::{Screen, ServiceAccess};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
-    net::{Ipv4Addr, TcpListener},
+    net::{IpAddr, Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,7 +21,7 @@ use tokio::{
 
 mod backups;
 pub mod chunks;
-mod contain;
+pub(crate) mod contain;
 mod found;
 pub mod policies;
 pub mod policy;
@@ -45,7 +45,9 @@ const COMPOSE_FILE: &str = "compose.yaml";
 const CLOSED_FILE: &str = "innos.closed.yaml";
 const MESH_FILE: &str = "innos.mesh.yaml";
 pub const MESH_NETWORK: &str = "innos-mesh";
+pub const SERVICE_NETWORK: &str = "innos-svc-";
 const PREVIOUS_FILE: &str = "innos.previous.yaml";
+const REGISTRY_DIR: &str = "innos.docker";
 const MIN_FREE: u64 = 2_000_000_000;
 const SETTLE_POLL: Duration = Duration::from_secs(2);
 const PORTS: [std::ops::RangeInclusive<u16>; 2] = [8080..=8099, 20000..=29999];
@@ -111,7 +113,19 @@ pub struct Services {
     pub backed_up: tokio::sync::watch::Sender<u64>,
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
+    cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cut {
+    pub round: u64,
+    pub off: bool,
+}
+
+const FENCE_WITHIN: Duration = Duration::from_secs(5);
+const HEALTH_EVERY: Duration = Duration::from_secs(15);
+const SICK_FOR: Duration = Duration::from_secs(60);
+const RESTART_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn valid_name(name: &str) -> bool {
     name != "local"
@@ -160,7 +174,11 @@ fn closed_ports(config: &Value) -> Result<String> {
     Ok(parts)
 }
 
-fn mesh_overlay(config: &Value) -> Option<String> {
+pub fn service_network(name: &str) -> String {
+    format!("{SERVICE_NETWORK}{name}")
+}
+
+fn mesh_overlay(config: &Value, network: &str) -> Option<String> {
     let mut parts = serde_json::Map::new();
     for (name, part) in config["services"].as_object().into_iter().flatten() {
         if part.get("network_mode").is_some_and(|mode| !mode.is_null()) {
@@ -170,7 +188,7 @@ fn mesh_overlay(config: &Value) -> Option<String> {
             .as_object()
             .map(|existing| existing.keys().map(|k| (k.clone(), json!({}))).collect())
             .unwrap_or_else(|| [("default".to_owned(), json!({}))].into_iter().collect());
-        networks.insert(MESH_NETWORK.to_owned(), json!({}));
+        networks.insert(network.to_owned(), json!({}));
         parts.insert(name.clone(), json!({ "networks": networks }));
     }
     if parts.is_empty() {
@@ -178,7 +196,7 @@ fn mesh_overlay(config: &Value) -> Option<String> {
     }
     let overlay = json!({
         "services": parts,
-        "networks": { MESH_NETWORK: { "external": true, "name": MESH_NETWORK } },
+        "networks": { network: { "external": true, "name": network } },
     });
     serde_json::to_string(&overlay).ok()
 }
@@ -248,6 +266,7 @@ impl Services {
             backed_up: tokio::sync::watch::Sender::new(0),
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
+            cuts: tokio::sync::watch::Sender::default(),
             dir,
             docker,
             store,
@@ -281,6 +300,49 @@ impl Services {
             .or_default()
             .clone();
         lock.lock_owned().await
+    }
+
+    pub async fn keep_healthy(self: Arc<Self>) {
+        let mut sick: HashMap<String, Instant> = HashMap::new();
+        let mut restarted: HashMap<String, Instant> = HashMap::new();
+        loop {
+            tokio::time::sleep(HEALTH_EVERY).await;
+            let Ok(containers) = self.docker.containers().await else {
+                continue;
+            };
+            let unhealthy: Vec<(String, String)> = containers
+                .into_iter()
+                .filter(|c| c.state == "running" && c.status.contains("(unhealthy)"))
+                .filter(|c| {
+                    c.labels.get("com.docker.compose.service").map(String::as_str)
+                        != Some(crate::databases::SERVICE)
+                })
+                .filter_map(|c| {
+                    let name = c.labels.get(PROJECT_LABEL)?.strip_prefix(PREFIX)?.to_owned();
+                    Some((c.id, name))
+                })
+                .collect();
+            sick.retain(|id, _| unhealthy.iter().any(|(sick, _)| sick == id));
+            restarted.retain(|_, at| at.elapsed() < RESTART_BACKOFF);
+            for (id, name) in unhealthy {
+                let since = *sick.entry(id.clone()).or_insert_with(Instant::now);
+                if since.elapsed() < SICK_FOR || restarted.contains_key(&id) {
+                    continue;
+                }
+                let lock = self.locks.lock().unwrap().entry(name.clone()).or_default().clone();
+                let Ok(_guard) = lock.try_lock_owned() else {
+                    continue;
+                };
+                tracing::warn!(service = name, container = id, "restarting a copy that failed its health check");
+                match self.docker(&["restart", &id]).await {
+                    Ok(_) => {
+                        restarted.insert(id.clone(), Instant::now());
+                        sick.remove(&id);
+                    }
+                    Err(error) => tracing::warn!(%error, service = name, "restarting an unhealthy copy"),
+                }
+            }
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<Service>> {
@@ -515,6 +577,11 @@ impl Services {
             "promote" => {
                 self.database_exec(name, &database.promote_script()).await?;
             }
+            "sync" | "unsync" => {
+                if let Some(script) = database.synchronous_script(action == "sync") {
+                    self.database_exec(name, &script).await?;
+                }
+            }
             "slot" => {
                 if let Some(script) = database.use_slot_script(server_id) {
                     self.database_exec(name, &script).await?;
@@ -539,12 +606,130 @@ impl Services {
         Ok(())
     }
 
-    pub async fn fence_database(&self, name: &str, first: bool) -> Result<bool> {
+    pub async fn fence_database(&self, name: &str, first: bool, hard: bool) -> Result<bool> {
+        self.cut(name);
         let Some(script) = self.database(name).await.and_then(|d| d.fence_script(first)) else {
             return Ok(false);
         };
-        self.database_exec(name, &script).await?;
+        let mut command = self
+            .compose_command(
+                name,
+                &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
+            )
+            .await?;
+        command.kill_on_drop(true);
+        let failed = match timeout(FENCE_WITHIN, command.output()).await {
+            Ok(Ok(output)) if output.status.success() => return Ok(true),
+            Ok(Ok(output)) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "it didn't answer in time".into(),
+        };
+        if !hard {
+            return Err(crate::failed::compose(failed));
+        }
+        tracing::warn!(service = name, failed, "pausing the database instead");
+        self.pause_database(name).await?;
         Ok(true)
+    }
+
+    async fn pause_database(&self, name: &str) -> Result<()> {
+        let mut command = self
+            .compose_command(name, &["pause", crate::databases::SERVICE])
+            .await?;
+        command.kill_on_drop(true);
+        match timeout(FENCE_WITHIN, command.output()).await {
+            Ok(Ok(output)) if output.status.success() => Ok(()),
+            Ok(Ok(output)) => Err(crate::failed::compose(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            )),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(crate::failed::compose("pausing the database timed out".into())),
+        }
+    }
+
+    pub async fn unpause_databases(&self) -> Result<Vec<String>> {
+        let paused: BTreeSet<String> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.state == "paused")
+            .filter(|c| {
+                c.labels.get("com.docker.compose.service").map(String::as_str)
+                    == Some(crate::databases::SERVICE)
+            })
+            .filter_map(|c| {
+                c.labels
+                    .get(PROJECT_LABEL)?
+                    .strip_prefix(PREFIX)
+                    .map(str::to_owned)
+            })
+            .collect();
+        let mut done = Vec::new();
+        for name in paused {
+            if self.database(&name).await.is_none() {
+                continue;
+            }
+            self.compose_output(&name, &["unpause", crate::databases::SERVICE])
+                .await?;
+            done.push(name);
+        }
+        Ok(done)
+    }
+
+    pub fn cut(&self, name: &str) {
+        self.cuts.send_modify(|cuts| {
+            let cut = cuts.entry(name.to_owned()).or_default();
+            cut.round += 1;
+            cut.off = true;
+        });
+    }
+
+    pub fn reconnect(&self) {
+        self.cuts.send_if_modified(|cuts| {
+            let mut changed = false;
+            for cut in cuts.values_mut().filter(|cut| cut.off) {
+                cut.off = false;
+                changed = true;
+            }
+            changed
+        });
+    }
+
+    pub fn round(&self, name: &str) -> Option<u64> {
+        self.cuts.borrow().get(name).map(|cut| cut.round)
+    }
+
+    pub async fn carry<A, B>(
+        &self,
+        name: &str,
+        round: Option<u64>,
+        a: &mut A,
+        b: &mut B,
+    ) -> Result<()>
+    where
+        A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+        B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    {
+        let mut cuts = self.cuts.subscribe();
+        if cuts.borrow_and_update().get(name).map(|cut| cut.round) != round {
+            return Ok(());
+        }
+        let carried = tokio::io::copy_bidirectional(a, b);
+        tokio::pin!(carried);
+        loop {
+            tokio::select! {
+                done = &mut carried => return done.map(drop).map_err(Into::into),
+                changed = cuts.changed() => {
+                    if changed.is_err() {
+                        return carried.await.map(drop).map_err(Into::into);
+                    }
+                    if cuts.borrow_and_update().get(name).map(|cut| cut.round) != round {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     async fn database_feed(
@@ -645,11 +830,12 @@ impl Services {
 
     async fn writing(&self, name: &str, database: &crate::databases::Database) -> bool {
         let Ok(output) = self.database_exec(name, &database.stats_script()).await else {
-            return false;
+            return !self.saved_lately(name).await;
         };
-        database
-            .parse_stats(&String::from_utf8_lossy(&output))
-            .is_some_and(|stats| !stats.standby || stats.fenced)
+        match database.parse_stats(&String::from_utf8_lossy(&output)) {
+            Some(stats) => !stats.standby || stats.fenced,
+            None => !self.saved_lately(name).await,
+        }
     }
 
     async fn follow_now(
@@ -1087,6 +1273,9 @@ impl Services {
         let dir = self.installed(name).await?;
         let path = dir.join(COMPOSE_FILE);
         let previous = fs::read_to_string(&path).await?;
+        if let Some(refused) = crate::databases::Database::change_refused(&previous, compose) {
+            return Err(crate::failed::database_change(refused));
+        }
         fs::remove_file(&path).await?;
         write_private(&path, compose).await?;
         let applied = async {
@@ -1256,6 +1445,7 @@ impl Services {
                 args.push("--volumes");
             }
             self.compose(name, &args).await?;
+            self.forget_network(name).await;
             fs::remove_dir_all(&dir).await?;
             if delete_volumes {
                 self.forget_backups(name).await?;
@@ -1327,8 +1517,13 @@ impl Services {
         if closed {
             write_private(&path, &closed_ports(&config)?).await?;
         }
-        if meshed && let Some(overlay) = mesh_overlay(&config) {
+        let network = service_network(name);
+        if meshed && let Some(overlay) = mesh_overlay(&config, &network) {
             self.mesh_network().await?;
+            if self.docker(&["network", "inspect", &network]).await.is_err() {
+                self.docker(&["network", "create", "--driver", "bridge", &network])
+                    .await?;
+            }
             write_private(&mesh, &overlay).await?;
         }
         Ok(())
@@ -1350,6 +1545,46 @@ impl Services {
             .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
             .await?;
         Ok(gateway(found))
+    }
+
+    pub async fn networks_of(&self, container: &str) -> Result<BTreeMap<String, Option<IpAddr>>> {
+        let inspected = self.docker.inspect(container).await?;
+        Ok(inspected["NetworkSettings"]["Networks"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, network)| {
+                let ip = network["IPAddress"].as_str().and_then(|ip| ip.parse().ok());
+                (name.clone(), ip)
+            })
+            .collect())
+    }
+
+    pub async fn service_networks(&self) -> Result<BTreeSet<String>> {
+        let listed = self
+            .docker(&["network", "ls", "--format", "{{.Name}}"])
+            .await?;
+        Ok(String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(SERVICE_NETWORK))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn forget_network(&self, name: &str) {
+        let network = service_network(name);
+        let Ok(found) = self
+            .docker(&["network", "inspect", "--format", "{{range .Containers}}{{.Name}} {{end}}", &network])
+            .await
+        else {
+            return;
+        };
+        for container in String::from_utf8_lossy(&found).split_whitespace() {
+            let _ = self
+                .docker(&["network", "disconnect", "--force", &network, container])
+                .await;
+        }
+        let _ = self.docker(&["network", "rm", &network]).await;
     }
 
     pub async fn mesh_ports(&self, name: &str) -> Result<Vec<u16>> {
@@ -1376,6 +1611,9 @@ impl Services {
         port: u16,
     ) -> Result<Option<std::net::SocketAddr>> {
         self.service_dir(name)?;
+        if self.cuts.borrow().get(name).is_some_and(|cut| cut.off) {
+            return Ok(None);
+        }
         let project = format!("{PREFIX}{name}");
         let offering: Vec<Container> = self
             .docker
@@ -1501,7 +1739,12 @@ impl Services {
             command.arg("--file").arg(&mesh);
         }
         command.args(args);
-        Ok(self.run(command))
+        let login = registry_login(&dir).await?;
+        let mut command = self.run(command);
+        if let Some(config) = login {
+            command.env("DOCKER_CONFIG", config);
+        }
+        Ok(command)
     }
 
     fn run(&self, command: Command) -> Command {
@@ -1591,6 +1834,39 @@ impl Lookup {
     }
 }
 
+async fn registry_login(dir: &Path) -> Result<Option<PathBuf>> {
+    let config = dir.join(REGISTRY_DIR);
+    let compose = fs::read_to_string(dir.join(COMPOSE_FILE))
+        .await
+        .unwrap_or_default();
+    let login = compose
+        .contains(crate::deploy::container::REGISTRY_KEY)
+        .then(|| serde_json::from_str::<Value>(&compose).ok())
+        .flatten()
+        .and_then(|compose| {
+            let login = &compose[crate::deploy::container::REGISTRY_KEY];
+            Some((
+                login["server"].as_str()?.to_owned(),
+                login["auth"].as_str()?.to_owned(),
+            ))
+        });
+    let Some((server, auth)) = login else {
+        if fs::try_exists(&config).await? {
+            fs::remove_dir_all(&config).await?;
+        }
+        return Ok(None);
+    };
+    let wanted = json!({ "auths": { server: { "auth": auth } } }).to_string();
+    let file = config.join("config.json");
+    if fs::read_to_string(&file).await.ok().as_deref() != Some(wanted.as_str()) {
+        fs::create_dir_all(&config).await?;
+        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700)).await?;
+        let _ = fs::remove_file(&file).await;
+        write_private(&file, &wanted).await?;
+    }
+    Ok(Some(config))
+}
+
 async fn write_private(path: &Path, content: &str) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut file = fs::OpenOptions::new()
@@ -1644,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn joins_every_service_to_the_mesh_and_keeps_its_networks() {
+    fn joins_every_service_to_its_own_network_and_keeps_the_rest() {
         let config = json!({
             "services": {
                 "api": { "networks": { "default": null, "backend": null } },
@@ -1652,19 +1928,23 @@ mod tests {
                 "host": { "network_mode": "host" },
             }
         });
-        let overlay: Value = serde_json::from_str(&mesh_overlay(&config).unwrap()).unwrap();
+        let network = service_network("shop");
+        let overlay: Value =
+            serde_json::from_str(&mesh_overlay(&config, &network).unwrap()).unwrap();
         assert_eq!(
             overlay["services"]["api"]["networks"],
-            json!({ "default": {}, "backend": {}, "innos-mesh": {} })
+            json!({ "default": {}, "backend": {}, "innos-svc-shop": {} })
         );
         assert_eq!(
             overlay["services"]["db"]["networks"],
-            json!({ "default": {}, "innos-mesh": {} })
+            json!({ "default": {}, "innos-svc-shop": {} })
         );
         assert!(overlay["services"].get("host").is_none());
-        assert_eq!(overlay["networks"]["innos-mesh"]["external"], true);
+        assert_eq!(overlay["networks"]["innos-svc-shop"]["external"], true);
+        assert!(overlay["networks"].get(MESH_NETWORK).is_none());
         assert!(
-            mesh_overlay(&json!({ "services": { "h": { "network_mode": "host" } } })).is_none()
+            mesh_overlay(&json!({ "services": { "h": { "network_mode": "host" } } }), &network)
+                .is_none()
         );
     }
 

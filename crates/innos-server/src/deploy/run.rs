@@ -279,6 +279,21 @@ impl Secrets {
 
 pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
     let mut found = Secrets::default();
+    let ca = if spec.services.values().any(|s| s.tls) {
+        match server
+            .vaults
+            .server_secret(crate::databases::tls::CA_CERT)
+            .await
+        {
+            Ok(Some(ca)) => Some(ca),
+            Ok(None) | Err(_) => {
+                found.locked = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
     for (service, wanted) in &spec.services {
         if wanted.secrets.is_empty() {
             continue;
@@ -331,12 +346,14 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
                     }
                     _ => found.accounts.get(db)?.get(service)?.clone(),
                 };
+                let tls = spec.services.get(db).is_some_and(|d| d.tls);
                 Some(crate::databases::Use {
                     server: db.clone(),
                     engine,
                     user: service.clone(),
                     database: grant.database.clone(),
                     password,
+                    ca: ca.clone().filter(|_| tls),
                 })
             })
             .collect();
@@ -350,9 +367,18 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
 }
 
 pub async fn set_up_databases(server: &Hosted, spec: &Spec) -> Result<()> {
+    let ca = match spec.services.values().any(|s| s.tls) {
+        true => Some(services_ca(server).await?),
+        false => None,
+    };
     for (service, wanted) in &spec.services {
         if wanted.database.is_none() {
             continue;
+        }
+        if wanted.tls
+            && let Some((ca, ca_key)) = &ca
+        {
+            certify(server, service, ca, ca_key).await?;
         }
         let mut names = wanted.secrets.clone();
         names.extend(
@@ -362,6 +388,9 @@ pub async fn set_up_databases(server: &Hosted, spec: &Spec) -> Result<()> {
         );
         let have = server.vaults.resolve_for(service, &names).await?;
         for name in &names {
+            if name == crate::databases::tls::CERT || name == crate::databases::tls::KEY {
+                continue;
+            }
             if !matches!(have.get(name), Some((_, Place::Service))) {
                 server
                     .vaults
@@ -370,6 +399,41 @@ pub async fn set_up_databases(server: &Hosted, spec: &Spec) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+async fn services_ca(server: &Hosted) -> Result<(String, String)> {
+    use crate::databases::tls;
+    let found = (
+        server.vaults.server_secret(tls::CA_CERT).await?,
+        server.vaults.server_secret(tls::CA_KEY).await?,
+    );
+    if let (Some(cert), Some(key)) = found {
+        return Ok((cert, key));
+    }
+    let (cert, key) = tls::new_ca()?;
+    crate::offsite::set_secret(server, tls::CA_KEY, &key).await?;
+    crate::offsite::set_secret(server, tls::CA_CERT, &cert).await?;
+    tracing::info!("made the certificate authority for database connections");
+    Ok((cert, key))
+}
+
+async fn certify(server: &Hosted, service: &str, ca: &str, ca_key: &str) -> Result<()> {
+    use crate::databases::tls;
+    let names = [tls::CERT, tls::KEY, tls::ISSUER].map(str::to_owned);
+    let have = server.vaults.resolve_for(service, &names).await?;
+    let issuer = tls::issuer_id(ca);
+    let current = names.iter().all(|name| matches!(have.get(name), Some((_, Place::Service))))
+        && have.get(tls::ISSUER).is_some_and(|(id, _)| *id == issuer);
+    if current {
+        return Ok(());
+    }
+    let (cert, key) = tls::issue(service, ca_key)?;
+    let vaults = &server.vaults;
+    vaults.set_service_secret(service, tls::KEY, &key).await?;
+    vaults.set_service_secret(service, tls::CERT, &cert).await?;
+    vaults.set_service_secret(service, tls::ISSUER, &issuer).await?;
+    tracing::info!(service, "gave the database a certificate");
     Ok(())
 }
 
@@ -387,7 +451,9 @@ pub fn revisions_at(
         .filter_map(|(name, service)| {
             let base = match &service.source {
                 Source::Store(_) => return None,
-                Source::Database => hex(&service.database.as_ref()?.compose()),
+                Source::Database => {
+                    hex(&service.database.as_ref()?.compose_with(&service.settings, service.tls))
+                }
                 Source::Container(container) => {
                     let text = serde_json::to_string(container).ok()?;
                     match container.from_repo() {
@@ -621,6 +687,12 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             "repo": repo,
             "container": wanted.container(),
             "database": wanted.database,
+            "database_settings": if wanted.database.is_some() {
+                json!(wanted.settings)
+            } else {
+                json!({})
+            },
+            "database_tls": wanted.database.is_some() && wanted.tls,
             "secrets": now.secrets.for_service(service),
             "env": now.secrets.env.get(service).cloned().unwrap_or_default(),
         }))
@@ -1515,6 +1587,20 @@ async fn keep_writers_noting(
                 },
             )
             .await;
+        }
+        if wanted.synchronous || writing.synchronous {
+            let ready = wanted.synchronous
+                && roles
+                    .iter()
+                    .any(|(id, s)| *id != at.id && s.standby && s.following);
+            if writing.synchronous != ready {
+                let action = if ready { "sync" } else { "unsync" };
+                match role(server, at.id, service, action, json!({})).await {
+                    Ok(()) if ready => tracing::info!(service, "writes wait for the standby again"),
+                    Ok(()) => tracing::warn!(service, "writes no longer wait for the standby"),
+                    Err(error) => tracing::warn!(%error, service, action, "changing whether writes wait for the standby"),
+                }
+            }
         }
         let standbys: Vec<u64> = holders
             .iter()

@@ -4,6 +4,8 @@ mod cloud;
 mod deploy;
 pub mod identity;
 mod leave;
+#[cfg(test)]
+mod live_tests;
 mod maintenance;
 mod net;
 mod peers;
@@ -15,10 +17,13 @@ pub use deploy::{
     Writer,
 };
 pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
-pub use reach::Elsewhere;
 #[cfg(test)]
 pub(crate) use peers::ALIVE as PEER_SILENCE;
-pub use traffic::{Certificate, EntryRole, Site, TrafficChange, TrafficState, Tunnel};
+pub use reach::Elsewhere;
+pub use traffic::{
+    Certificate, EntryRole, Keys, Site, TRAFFIC_KEY, TrafficChange, TrafficState, Tunnel,
+    certificate_context,
+};
 pub mod rows;
 mod storage;
 mod traffic;
@@ -67,6 +72,11 @@ pub type Entry = <Types as RaftTypeConfig>::Entry;
 type Raft = openraft::Raft<Types, StateMachine>;
 
 const DOWN_AFTER: Duration = Duration::from_secs(5);
+const LOST_AFTER: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(300)
+};
 const TICK: Duration = Duration::from_secs(2);
 const MAX_VOTERS: usize = 5;
 const TICKET_LIFE: Duration = Duration::from_secs(600);
@@ -389,6 +399,7 @@ pub struct Cluster {
     pool: Arc<net::Pool>,
     primary_ready: std::sync::Mutex<Option<std::time::Instant>>,
     heard: peers::Heard,
+    lost: std::sync::Mutex<BTreeMap<u64, std::time::Instant>>,
     standby: std::sync::Mutex<peers::Standby>,
     remote: std::sync::OnceLock<Arc<crate::remote::Remote>>,
     gate: watch::Sender<bool>,
@@ -454,6 +465,7 @@ fn raft_config(cluster: &str) -> Result<Arc<openraft::Config>> {
         election_timeout_max: 2000,
         enable_pre_vote: Some(true),
         snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(100),
+        install_snapshot_timeout: 300_000,
         ..Default::default()
     };
     Ok(Arc::new(config.validate().map_err(AppError::internal)?))
@@ -469,6 +481,29 @@ fn write_error(error: RaftError<Types, ClientWriteError<Types>>) -> AppError {
         }
         error => AppError::internal(error),
     }
+}
+
+fn reshape(
+    voters: &BTreeSet<u64>,
+    up: &BTreeSet<u64>,
+    lost: &BTreeSet<u64>,
+    ready: &[u64],
+) -> Option<BTreeSet<u64>> {
+    let out = *lost
+        .iter()
+        .find(|id| voters.contains(id) && !up.contains(id))?;
+    let alive = voters.iter().filter(|id| up.contains(id)).count();
+    if alive * 2 <= voters.len() {
+        return None;
+    }
+    let mut next = voters.clone();
+    next.remove(&out);
+    if let Some(into) = ready.first() {
+        next.insert(*into);
+        return Some(next);
+    }
+    let target = voter_target(up.len());
+    (voters.len() > target && alive >= target && alive % 2 == 1).then_some(next)
 }
 
 fn voter_target(servers: usize) -> usize {
@@ -498,6 +533,7 @@ impl Cluster {
             pool: Arc::default(),
             primary_ready: std::sync::Mutex::default(),
             heard: peers::Heard::default(),
+            lost: std::sync::Mutex::default(),
             standby: std::sync::Mutex::default(),
             remote: std::sync::OnceLock::new(),
             gate: watch::Sender::new(true),
@@ -576,6 +612,12 @@ impl Cluster {
                 self.watching.store(false, Ordering::SeqCst);
                 return;
             }
+            let stopped = self.running.read().await.clone().filter(|running| {
+                running.raft.metrics().borrow_watched().state == ServerState::Shutdown
+            });
+            if let Some(stopped) = stopped {
+                self.revive(stopped).await;
+            }
             if self.running.read().await.is_none()
                 && self.dir.join("identity.json").exists()
                 && let Err(error) = self.start().await
@@ -583,6 +625,25 @@ impl Cluster {
                 tracing::warn!(%error, "starting the cluster");
             }
         }
+    }
+
+    async fn revive(&self, stopped: Arc<Running>) {
+        let _busy = self.busy.lock().await;
+        let mut running = self.running.write().await;
+        if !running
+            .as_ref()
+            .is_some_and(|now| Arc::ptr_eq(now, &stopped))
+        {
+            return;
+        }
+        running.take();
+        drop(running);
+        let reason = match &stopped.raft.metrics().borrow_watched().running_state {
+            Err(fatal) => fatal.to_string(),
+            Ok(()) => "stopped".to_owned(),
+        };
+        tracing::error!(reason, "the cluster stopped on its own, so restarting it");
+        let _ = stopped.raft.shutdown().await;
     }
 
     fn advertised(&self, ip: Option<IpAddr>) -> String {
@@ -1532,6 +1593,7 @@ impl Cluster {
         };
         let metrics = running.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
+            self.lost.lock().unwrap().clear();
             return Ok(());
         }
         if self.steer_toward_primary(&running).await? {
@@ -1544,27 +1606,46 @@ impl Cluster {
             .non_write_voter_ids()
             .filter(|id| !temporary.contains(id))
             .collect();
-        let wanted = voter_target(voters.len() + learners.len());
-        if voters.len() >= wanted || learners.is_empty() {
-            return Ok(());
-        }
         let health = self.health().await?;
+        let lost = self.note_lost(&voters, &health);
         let last = metrics.last_log_index.unwrap_or_default();
         let replication = metrics.replication.clone().unwrap_or_default();
-        let ready: BTreeSet<u64> = learners
-            .into_iter()
-            .filter(|id| health.get(id) == Some(&Health::Up))
+        let up: BTreeSet<u64> = membership
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| !temporary.contains(id) && health.get(id) == Some(&Health::Up))
+            .collect();
+        let ready: Vec<u64> = learners
+            .iter()
+            .copied()
+            .filter(|id| up.contains(id))
             .filter(|id| {
                 replication
                     .get(id)
                     .and_then(|matched| matched.as_ref())
                     .is_some_and(|matched| matched.index() + 10 >= last)
             })
-            .take(wanted - voters.len())
             .collect();
-        if voters.len() + ready.len() < wanted {
+        if membership.get_joint_config().len() == 1
+            && let Some(next) = reshape(&voters, &up, &lost, &ready)
+        {
+            tracing::warn!(
+                lost = ?lost,
+                voters = ?next,
+                "a voting server has been unreachable too long, so changing who votes"
+            );
+            running
+                .raft
+                .change_membership(ChangeMembers::ReplaceAllVoters(next), true)
+                .await
+                .map_err(write_error)?;
             return Ok(());
         }
+        let wanted = voter_target(voters.len() + learners.len());
+        if voters.len() >= wanted || voters.len() + ready.len() < wanted {
+            return Ok(());
+        }
+        let ready: BTreeSet<u64> = ready.into_iter().take(wanted - voters.len()).collect();
         running
             .raft
             .change_membership(ChangeMembers::AddVoterIds(ready), true)
@@ -1573,14 +1654,33 @@ impl Cluster {
         Ok(())
     }
 
+    fn note_lost(&self, voters: &BTreeSet<u64>, health: &BTreeMap<u64, Health>) -> BTreeSet<u64> {
+        let mut lost = self.lost.lock().unwrap();
+        lost.retain(|id, _| voters.contains(id) && health.get(id) != Some(&Health::Up));
+        for id in voters {
+            if health.get(id) != Some(&Health::Up) {
+                lost.entry(*id).or_insert_with(std::time::Instant::now);
+            }
+        }
+        lost.iter()
+            .filter(|(_, since)| since.elapsed() >= LOST_AFTER)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     pub async fn stop(&self) {
         if let Some(running) = self.running.write().await.take() {
             let _ = running.raft.shutdown().await;
         }
     }
 
-    pub async fn recover(self: &Arc<Self>) -> Result<()> {
+    pub async fn recover(self: &Arc<Self>, force: bool) -> Result<()> {
         let _busy = self.busy.lock().await;
+        let running = self.current().await?;
+        if !force && self.others_answer(&running).await {
+            return Err(AppError::Api(StatusCode::CONFLICT, "others_online"));
+        }
+        drop(running);
         let running = self
             .running
             .write()
@@ -1612,9 +1712,7 @@ impl Cluster {
             });
         let _ = running.raft.shutdown().await;
         drop(running);
-        for name in ["cluster.db", "cluster.db-wal", "cluster.db-shm"] {
-            innos::auth::remove(&self.dir.join(name))?;
-        }
+        self.set_aside(&["cluster.db", "cluster.db-wal", "cluster.db-shm"])?;
         let running = self.boot(identity).await?;
         running
             .raft
@@ -1831,6 +1929,66 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(setup_address(input).as_deref(), want, "{input}");
         }
+    }
+
+    #[test]
+    fn lost_voters_give_way_only_while_a_majority_is_up() {
+        let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<u64>>();
+        assert_eq!(
+            reshape(&set(&[1, 2, 3]), &set(&[1, 2, 4]), &set(&[3]), &[4]),
+            Some(set(&[1, 2, 4])),
+            "a caught-up learner takes the lost voter's place"
+        );
+        assert_eq!(
+            reshape(&set(&[1, 2, 3]), &set(&[1, 2, 4]), &set(&[]), &[4]),
+            None,
+            "nothing changes before a voter counts as lost"
+        );
+        assert_eq!(
+            reshape(&set(&[1, 2, 3]), &set(&[1, 4]), &set(&[2, 3]), &[4]),
+            None,
+            "a minority can't change who votes"
+        );
+        assert_eq!(
+            reshape(&set(&[1, 2, 3]), &set(&[1, 2]), &set(&[3]), &[]),
+            None,
+            "three servers with one gone keep three voters"
+        );
+        assert_eq!(
+            reshape(&set(&[1, 2, 3, 4, 5]), &set(&[1, 2, 3]), &set(&[4, 5]), &[]),
+            Some(set(&[1, 2, 3, 5]))
+        );
+        assert_eq!(
+            reshape(&set(&[1, 2, 3, 5]), &set(&[1, 2, 3]), &set(&[5]), &[]),
+            Some(set(&[1, 2, 3]))
+        );
+        assert_eq!(
+            reshape(&set(&[1, 2, 3, 4, 5]), &set(&[1, 2, 3, 4]), &set(&[5]), &[]),
+            None,
+            "five voters with one gone still survive another loss"
+        );
+    }
+
+    #[test]
+    fn leaving_needs_most_peers_to_refuse() {
+        assert!(peers::removed(2, 0, 2));
+        assert!(peers::removed(1, 0, 1));
+        assert!(!peers::removed(1, 0, 2), "one stale peer isn't enough");
+        assert!(!peers::removed(2, 1, 3), "someone still counts this server");
+        assert!(!peers::removed(0, 0, 2));
+    }
+
+    #[test]
+    fn snapshots_survive_the_trip() {
+        let vote = openraft::type_config::alias::VoteOf::<Types>::new(3, 7);
+        let meta = openraft::type_config::alias::SnapshotMetaOf::<Types>::default();
+        let data = vec![0u8, 1, 2, 255];
+        let body = net::pack(&vote, &meta, &data).unwrap();
+        let (_, back, same) = net::unpack(&body).unwrap();
+        assert_eq!(same, data);
+        assert_eq!(back, meta);
+        assert!(net::unpack(&body[..3]).is_none());
+        assert!(net::unpack(&[0, 0, 0xff, 0xff, b'{']).is_none());
     }
 
     #[test]

@@ -212,6 +212,8 @@ pub struct State {
     pub fingerprint: String,
     pub uploaded: BTreeSet<String>,
     pub shipped: BTreeSet<String>,
+    #[serde(default)]
+    pub sent: BTreeSet<String>,
     pub index: BTreeMap<String, Indexed>,
 }
 
@@ -335,9 +337,10 @@ const UPLOAD_EVERY: u64 = 10 * 60;
 const PRUNE_EVERY: u64 = 6 * 60 * 60;
 
 pub async fn keep_offsite(server: Node) {
-    let positions = tokio::sync::Mutex::new(std::collections::HashMap::new());
+    let problems = std::sync::Arc::new(Mutex::new([None, None]));
+    tokio::spawn(keep_shipping(server.clone(), problems.clone()));
     let mut backed_up = server.services.backed_up.subscribe();
-    let mut checked: Option<String> = None;
+    let mut checked = None;
     let mut uploaded_at = 0;
     let mut pruned_at = 0;
     loop {
@@ -345,52 +348,10 @@ pub async fn keep_offsite(server: Node) {
             _ = tokio::time::sleep(TICK) => false,
             changed = backed_up.changed() => changed.is_ok(),
         };
-        let remote = match remote(&server).await {
-            Ok(Some(remote)) => remote,
-            Ok(None) => {
-                server.services.offsite.update(|s| s.problem = None);
-                noted(&server, None).await;
-                continue;
-            }
-            Err(problem) => {
-                noted(&server, Some(&problem)).await;
-                server
-                    .services
-                    .offsite
-                    .update(|s| s.problem = Some(problem));
-                continue;
-            }
+        let Some(remote) = checked_remote(&server, &problems, 1, &mut checked).await else {
+            continue;
         };
-        if checked.as_deref() != Some(&remote.fingerprint) {
-            if let Err(problem) = remote.check().await {
-                noted(&server, Some(&problem)).await;
-                server
-                    .services
-                    .offsite
-                    .update(|s| s.problem = Some(problem));
-                continue;
-            }
-            checked = Some(remote.fingerprint.clone());
-        }
         let mut problem = None;
-        let me = server.cluster.me().await;
-        let written_elsewhere: std::collections::BTreeSet<String> = server
-            .cluster
-            .deploy_state()
-            .await
-            .map(|state| state.writers)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, writer)| me.is_some_and(|me| writer.server != me))
-            .map(|(service, _)| service)
-            .collect();
-        if let Err(error) = server
-            .services
-            .ship_logs(&remote, &positions, &written_elsewhere)
-            .await
-        {
-            problem = Some(error);
-        }
         let now = innos::now();
         if nudged || now.saturating_sub(uploaded_at) >= UPLOAD_EVERY {
             match server.services.upload_offsite(&remote).await {
@@ -405,12 +366,81 @@ pub async fn keep_offsite(server: Node) {
                 Err(error) => problem = Some(error),
             }
         }
-        if let Some(error) = &problem {
-            tracing::warn!(error, "keeping backups in the bucket");
-        }
-        noted(&server, problem.as_deref()).await;
-        server.services.offsite.update(|s| s.problem = problem);
+        report(&server, &problems, 1, problem).await;
     }
+}
+
+async fn keep_shipping(server: Node, problems: Problems) {
+    let positions = tokio::sync::Mutex::new(std::collections::HashMap::new());
+    let mut checked = None;
+    loop {
+        tokio::time::sleep(TICK).await;
+        let Some(remote) = checked_remote(&server, &problems, 0, &mut checked).await else {
+            continue;
+        };
+        let me = server.cluster.me().await;
+        let written_elsewhere: BTreeSet<String> = server
+            .cluster
+            .deploy_state()
+            .await
+            .map(|state| state.writers)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, writer)| me.is_some_and(|me| writer.server != me))
+            .map(|(service, _)| service)
+            .collect();
+        let problem = server
+            .services
+            .ship_logs(&remote, &positions, &written_elsewhere)
+            .await
+            .err();
+        report(&server, &problems, 0, problem).await;
+    }
+}
+
+type Problems = std::sync::Arc<Mutex<[Option<String>; 2]>>;
+
+async fn checked_remote(
+    server: &Node,
+    problems: &Problems,
+    slot: usize,
+    checked: &mut Option<String>,
+) -> Option<Remote> {
+    match remote(server).await {
+        Ok(Some(remote)) => {
+            if checked.as_deref() != Some(&remote.fingerprint) {
+                if let Err(problem) = remote.check().await {
+                    report(server, problems, slot, Some(problem)).await;
+                    return None;
+                }
+                *checked = Some(remote.fingerprint.clone());
+            }
+            Some(remote)
+        }
+        Ok(None) => {
+            *problems.lock().unwrap() = [None, None];
+            server.services.offsite.update(|s| s.problem = None);
+            noted(server, None).await;
+            None
+        }
+        Err(problem) => {
+            report(server, problems, slot, Some(problem)).await;
+            None
+        }
+    }
+}
+
+async fn report(server: &Node, problems: &Problems, slot: usize, problem: Option<String>) {
+    if let Some(error) = &problem {
+        tracing::warn!(error, "keeping backups in the bucket");
+    }
+    let current = {
+        let mut problems = problems.lock().unwrap();
+        problems[slot] = problem;
+        problems.iter().flatten().next().cloned()
+    };
+    noted(server, current.as_deref()).await;
+    server.services.offsite.update(|s| s.problem = current);
 }
 
 async fn noted(server: &Node, problem: Option<&str>) {

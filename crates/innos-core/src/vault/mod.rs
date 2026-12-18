@@ -636,6 +636,34 @@ impl Vaults {
             .transpose()
     }
 
+    pub async fn server_secrets(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let vault: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM vaults WHERE kind = $1 ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(SERVER)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(vault) = vault else {
+            return Ok(Vec::new());
+        };
+        let key = self.opened(&vault).ok_or_else(locked)?;
+        let found: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, sealed FROM secrets WHERE vault_id = $1 AND lookup = $2
+             ORDER BY created_at, id",
+        )
+        .bind(&vault)
+        .bind(key.lookup(&vault, name)?)
+        .fetch_all(&self.pool)
+        .await?;
+        found
+            .into_iter()
+            .map(|(id, sealed)| {
+                let item = key.open_item(&vault, &id, &sealed)?;
+                Ok((id, item.value))
+            })
+            .collect()
+    }
+
     pub async fn save(
         &self,
         which: Which,

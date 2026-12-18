@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod accounts;
+pub mod tls;
 
 pub const LABEL: &str = "innos.database";
 pub const SERVICE: &str = "db";
@@ -136,6 +137,32 @@ impl Database {
     }
 
     pub fn compose(&self) -> String {
+        self.compose_with(&BTreeMap::new(), false)
+    }
+
+    pub fn compose_with(&self, settings: &BTreeMap<String, String>, tls: bool) -> String {
+        let tls = tls && self.engine == Engine::Postgres;
+        let mut tuned: String = settings
+            .iter()
+            .map(|(key, value)| format!(", \"-c\", \"{key}={value}\""))
+            .collect();
+        let (mut tls_env, mut tls_start) = (String::new(), String::new());
+        if tls {
+            let dir = tls::DIR;
+            tuned.push_str(&format!(
+                ", \"-c\", \"ssl=on\", \"-c\", \"ssl_cert_file={dir}/server.crt\", \"-c\", \"ssl_key_file={dir}/server.key\""
+            ));
+            tls_env = format!(
+                "      {cert}: ${{{cert}}}\n      {key}: ${{{key}}}\n",
+                cert = tls::CERT,
+                key = tls::KEY
+            );
+            tls_start = format!(
+                "    entrypoint: ['sh', '-c', 'mkdir -p {dir} && (umask 077 && echo \"$${cert}\" > {dir}/server.crt && echo \"$${key}\" > {dir}/server.key) && chown -R postgres:postgres {dir} && chmod 700 {dir} && unset {cert} {key} && exec docker-entrypoint.sh \"$$@\"', 'innos-tls']\n",
+                cert = tls::CERT,
+                key = tls::KEY
+            );
+        }
         let image = self.image().unwrap_or_default();
         let label = format!("{}:{}", self.engine.name(), self.version);
         let part = match self.engine {
@@ -146,10 +173,10 @@ impl Database {
       POSTGRES_PASSWORD: ${{PASSWORD}}
       POSTGRES_INITDB_ARGS: --data-checksums
       PGDATA: /var/lib/postgresql/{major}/docker
-    volumes:
+{tls_env}{tls_start}    volumes:
       - data:/var/lib/postgresql
       - backup:{SCRATCH}
-    command: ["postgres", "-c", "wal_keep_size=1024", "-c", "max_slot_wal_keep_size={SLOT_KEEP_MB}", "-c", "max_wal_senders=10", "-c", "hot_standby=on", "-c", "archive_mode=always", "-c", "archive_command={archive}", "-c", "archive_timeout=60"]
+    command: ["postgres", "-c", "wal_keep_size=1024", "-c", "max_slot_wal_keep_size={SLOT_KEEP_MB}", "-c", "max_wal_senders=10", "-c", "hot_standby=on", "-c", "archive_mode=always", "-c", "archive_command={archive}", "-c", "archive_timeout=60"{tuned}]
     shm_size: 256m
     stop_grace_period: 1m
     healthcheck:
@@ -226,11 +253,56 @@ volumes:
         }
     }
 
-    pub fn prune_archive_script(&self, keep_days: u8) -> Option<String> {
-        (self.engine == Engine::Postgres).then(|| {
+    pub fn prune_archive_script(
+        &self,
+        keep_days: u8,
+        listing: &str,
+        now: u64,
+        sent: Option<&dyn Fn(&str) -> bool>,
+    ) -> Option<String> {
+        if self.engine != Engine::Postgres {
+            return None;
+        }
+        let keep = (u64::from(keep_days) + 1) * 24 * 60 * 60;
+        let old: Vec<&str> = listing
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(_, at)| at.trim().parse::<u64>().is_ok_and(|at| now.saturating_sub(at) > keep))
+            .map(|(file, _)| file)
+            .filter(|file| !file.is_empty() && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
+            .filter(|file| sent.is_none_or(|sent| sent(file)))
+            .collect();
+        (!old.is_empty()).then(|| format!("cd {ARCHIVE} && rm -f -- {}", old.join(" ")))
+    }
+
+    pub fn labelled(compose: &str) -> Option<(Engine, String)> {
+        let prefix = format!("{LABEL}: \"");
+        let label = compose
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix.as_str()))?
+            .strip_suffix('"')?;
+        let (engine, version) = label.split_once(':')?;
+        Some((Engine::parse(engine)?, version.to_owned()))
+    }
+
+    pub fn change_refused(from: &str, to: &str) -> Option<String> {
+        let (was, had) = Self::labelled(from)?;
+        let Some((engine, version)) = Self::labelled(to) else {
+            return Some(format!(
+                "This service holds a {} database. Remove it and make a new one instead of replacing it.",
+                was.name()
+            ));
+        };
+        if engine != was {
+            return Some(format!(
+                "This database runs {}, so it can't become {}. Make a new database instead.",
+                was.name(),
+                engine.name()
+            ));
+        }
+        (engine == Engine::Postgres && version != had).then(|| {
             format!(
-                "find {ARCHIVE} -type f -mtime +{} -delete 2>/dev/null; true",
-                u64::from(keep_days) + 1
+                "This database's files are Postgres {had}, and Postgres {version} can't open them. Set version = \"{had}\" to keep it, or move the data with a dump and restore."
             )
         })
     }
@@ -273,6 +345,7 @@ pub struct Stats {
     pub fenced: bool,
     pub archive_failing: bool,
     pub slot: Option<String>,
+    pub synchronous: bool,
 }
 
 const MYSQL: &str = "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -B 2>/dev/null";
@@ -297,7 +370,8 @@ impl Database {
                  coalesce(pg_last_wal_replay_lsn(), '0/0')) else pg_current_wal_lsn() end, '0/0')::bigint, \
                  not pg_is_in_recovery() and current_setting('default_transaction_read_only') = 'on', \
                  (select coalesce(last_failed_time > coalesce(last_archived_time, 'epoch'), false) from pg_stat_archiver), \
-                 current_setting('primary_slot_name')\""
+                 current_setting('primary_slot_name'), \
+                 current_setting('synchronous_standby_names') <> ''\""
             ),
             Engine::Mysql => {
                 let status = |name: &str| {
@@ -335,8 +409,11 @@ impl Database {
         match self.engine {
             Engine::Postgres => {
                 let role: Vec<&str> = lines.last()?.split('|').collect();
-                let [standby, receiver, lag, standbys, position, fenced, archive_failing, slot] =
-                    role.as_slice()
+                let (role, synchronous) = match role.as_slice() {
+                    [rest @ .., synchronous] if rest.len() == 8 => (rest, *synchronous == "t"),
+                    rest => (rest, false),
+                };
+                let [standby, receiver, lag, standbys, position, fenced, archive_failing, slot] = role
                 else {
                     return None;
                 };
@@ -372,6 +449,7 @@ impl Database {
                     fenced: *fenced == "t",
                     archive_failing: *archive_failing == "t",
                     slot: (!slot.is_empty()).then(|| (*slot).to_owned()),
+                    synchronous,
                     ..Stats::default()
                 })
             }
@@ -572,13 +650,27 @@ impl Database {
         }
     }
 
+    pub fn synchronous_script(&self, on: bool) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            let set = if on {
+                "alter system set synchronous_standby_names = '*'"
+            } else {
+                "alter system reset synchronous_standby_names"
+            };
+            format!(
+                "[ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = f ] || exit 1; \
+                 PGOPTIONS='-c default_transaction_read_only=off' {PSQL} -c \"{set}\" -c 'select pg_reload_conf()' >/dev/null"
+            )
+        })
+    }
+
     pub fn promote_script(&self) -> String {
         match self.engine {
             Engine::Postgres => format!(
                 "if [ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = t ]; then {PSQL} -c 'select pg_promote(true, 60)' >/dev/null; fi; \
                  PGOPTIONS='-c default_transaction_read_only=off' {PSQL} -c 'alter system reset primary_conninfo' \
                  -c 'alter system reset primary_slot_name' -c 'alter system reset default_transaction_read_only' \
-                 -c 'select pg_reload_conf()' >/dev/null"
+                 -c 'alter system reset synchronous_standby_names' -c 'select pg_reload_conf()' >/dev/null"
             ),
             Engine::Mysql => format!(
                 "{MYSQL} -e 'STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;'"
@@ -1103,6 +1195,49 @@ pub struct Use {
     pub user: String,
     pub database: String,
     pub password: String,
+    pub ca: Option<String>,
+}
+
+pub const SETTINGS: &[&str] = &[
+    "checkpoint_timeout",
+    "effective_cache_size",
+    "effective_io_concurrency",
+    "idle_in_transaction_session_timeout",
+    "log_min_duration_statement",
+    "maintenance_work_mem",
+    "max_connections",
+    "max_parallel_workers",
+    "max_parallel_workers_per_gather",
+    "max_wal_size",
+    "max_worker_processes",
+    "min_wal_size",
+    "random_page_cost",
+    "shared_buffers",
+    "shared_preload_libraries",
+    "statement_timeout",
+    "wal_compression",
+    "work_mem",
+];
+
+pub fn setting_problem(key: &str, value: &str) -> Option<String> {
+    if !SETTINGS.contains(&key) {
+        return Some(format!(
+            "{key} isn't a setting innos can change. Use one of {}.",
+            SETTINGS.join(", ")
+        ));
+    }
+    let plain = (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-,".contains(&b));
+    if !plain {
+        return Some(format!("Set {key} to a plain value, like \"256MB\" or \"100\"."));
+    }
+    (key == "shared_preload_libraries"
+        && !value
+            .split(',')
+            .all(|library| ["pg_stat_statements", "auto_explain"].contains(&library)))
+    .then(|| "shared_preload_libraries can hold pg_stat_statements and auto_explain.".into())
 }
 
 pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
@@ -1115,11 +1250,20 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
         user,
         database,
         password,
+        ca,
     } in uses
     {
         let host = address(name);
         let port = engine.port();
+        let verify = ca.is_some() && *engine == Engine::Postgres;
+        if let Some(ca) = ca.as_ref().filter(|_| verify) {
+            env.insert(tls::CA_ENV.into(), ca.clone());
+        }
         let url = match engine {
+            Engine::Postgres if verify => format!(
+                "postgres://{user}:{password}@{host}:{port}/{database}?sslmode=verify-full&sslrootcert={}",
+                tls::CA_PATH
+            ),
             Engine::Postgres => format!("postgres://{user}:{password}@{host}:{port}/{database}"),
             Engine::Mysql => format!("mysql://{user}:{password}@{host}:{port}/{database}"),
             Engine::Redis => format!("redis://:{password}@{host}:{port}"),
@@ -1144,6 +1288,10 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
                 ];
                 for (key, value) in keys.iter().zip(values) {
                     env.insert(format!("{prefix}{key}"), value);
+                }
+                if verify {
+                    env.insert("PGSSLMODE".into(), "verify-full".into());
+                    env.insert("PGSSLROOTCERT".into(), tls::CA_PATH.into());
                 }
             }
             Engine::Redis if first_redis => {
@@ -1172,6 +1320,87 @@ pub fn password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prunes_only_old_logs_that_reached_the_bucket() {
+        let postgres = Database {
+            engine: Engine::Postgres,
+            version: "17".into(),
+        };
+        let day = 24 * 60 * 60;
+        let now = 100 * day;
+        let listing = format!(
+            "000000010000000000000001 {}\n000000010000000000000002 {}\n000000010000000000000003 {}\n",
+            now - 10 * day,
+            now - 10 * day,
+            now - day
+        );
+        assert_eq!(
+            postgres.prune_archive_script(7, &listing, now, None).as_deref(),
+            Some(
+                "cd /var/lib/postgresql/archive && rm -f -- 000000010000000000000001 000000010000000000000002"
+            )
+        );
+        let sent = |file: &str| file.ends_with('1');
+        assert_eq!(
+            postgres
+                .prune_archive_script(7, &listing, now, Some(&sent))
+                .as_deref(),
+            Some("cd /var/lib/postgresql/archive && rm -f -- 000000010000000000000001")
+        );
+        assert!(
+            postgres
+                .prune_archive_script(7, &listing, now, Some(&|_: &str| false))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tunes_postgres_only_with_known_plain_settings() {
+        let pg = Database {
+            engine: Engine::Postgres,
+            version: "18".into(),
+        };
+        let settings = BTreeMap::from([
+            ("shared_buffers".to_owned(), "1GB".to_owned()),
+            ("work_mem".to_owned(), "16MB".to_owned()),
+        ]);
+        let compose = pg.compose_with(&settings, false);
+        assert!(compose.contains(r#""archive_timeout=60", "-c", "shared_buffers=1GB", "-c", "work_mem=16MB"]"#));
+        assert_eq!(pg.compose_with(&BTreeMap::new(), false), pg.compose());
+        assert!(setting_problem("shared_buffers", "1GB").is_none());
+        assert!(setting_problem("archive_command", "x").is_some());
+        assert!(setting_problem("work_mem", "1\" -c x=\"y").is_some());
+        assert!(setting_problem("shared_preload_libraries", "pg_stat_statements").is_none());
+        assert!(setting_problem("shared_preload_libraries", "evil").is_some());
+    }
+
+    #[test]
+    fn refuses_changes_that_would_start_an_empty_database() {
+        let postgres = |version: &str| {
+            Database {
+                engine: Engine::Postgres,
+                version: version.into(),
+            }
+            .compose()
+        };
+        let redis = |version: &str| {
+            Database {
+                engine: Engine::Redis,
+                version: version.into(),
+            }
+            .compose()
+        };
+        assert_eq!(
+            Database::labelled(&postgres("17")),
+            Some((Engine::Postgres, "17".into()))
+        );
+        assert!(Database::change_refused(&postgres("17"), &postgres("17")).is_none());
+        assert!(Database::change_refused(&postgres("17"), &postgres("18")).is_some());
+        assert!(Database::change_refused(&postgres("17"), &redis("8")).is_some());
+        assert!(Database::change_refused(&postgres("17"), "services: {}\n").is_some());
+        assert!(Database::change_refused("services: {}\n", &postgres("18")).is_none());
+    }
 
     #[test]
     fn every_engine_has_its_default_version() {
@@ -1208,7 +1437,11 @@ mod tests {
         let fenced = pg
             .parse_stats("1|1|100|1|1|1\nf||0|1|99|t|f|\n")
             .unwrap();
-        assert!(!fenced.standby && fenced.fenced);
+        assert!(!fenced.standby && fenced.fenced && !fenced.synchronous);
+        let waiting = pg
+            .parse_stats("1|1|100|1|1|1\nf||0|1|99|f|f||t\n")
+            .unwrap();
+        assert!(waiting.synchronous && !waiting.fenced);
         assert_eq!(stats.inside.len(), 2);
         assert_eq!(
             (stats.size, stats.connections, stats.max_connections),
@@ -1348,6 +1581,7 @@ mod tests {
             user: "api".into(),
             database: database.into(),
             password: password.into(),
+            ca: None,
         };
         let env = env_for(&[
             using("main", Engine::Postgres, "shop", "pw"),
@@ -1364,5 +1598,37 @@ mod tests {
         assert_eq!(env["PGDATABASE"], "shop");
         assert!(!env.contains_key("MYSQL_HOST"));
         assert_eq!(env["REDIS_URL"], "redis://:pw3@cache.innos:6379");
+        assert!(!env.contains_key("PGSSLMODE") && !env.contains_key(tls::CA_ENV));
+
+        let verified = env_for(&[Use {
+            ca: Some("PEM".into()),
+            ..using("main", Engine::Postgres, "shop", "pw")
+        }]);
+        assert_eq!(
+            verified["DATABASE_URL"],
+            "postgres://api:pw@main.innos:5432/shop?sslmode=verify-full&sslrootcert=/etc/innos/ca.crt"
+        );
+        assert_eq!(verified["PGSSLMODE"], "verify-full");
+        assert_eq!(verified["PGSSLROOTCERT"], tls::CA_PATH);
+        assert_eq!(verified[tls::CA_ENV], "PEM");
+    }
+
+    #[test]
+    fn postgres_starts_with_its_certificate_when_asked() {
+        let pg = Database {
+            engine: Engine::Postgres,
+            version: "18".into(),
+        };
+        let plain = pg.compose();
+        assert!(!plain.contains("ssl=on") && !plain.contains("entrypoint"));
+        let secure = pg.compose_with(&BTreeMap::new(), true);
+        assert!(secure.contains(r#""-c", "ssl=on", "-c", "ssl_cert_file=/run/innos-tls/server.crt""#));
+        assert!(secure.contains("TLS_CERT: ${TLS_CERT}"));
+        assert!(secure.contains(r#"exec docker-entrypoint.sh "$$@"', 'innos-tls']"#));
+        let redis = Database {
+            engine: Engine::Redis,
+            version: "8".into(),
+        };
+        assert_eq!(redis.compose_with(&BTreeMap::new(), true), redis.compose());
     }
 }

@@ -25,9 +25,11 @@ pub(crate) mod contain;
 mod found;
 pub mod policies;
 pub mod policy;
+mod runs;
 
 pub use backups::{Backup, Kind as BackupKind, RemoteBackup};
 pub use found::Others;
+pub use runs::valid_run;
 
 use crate::{
     docker::{Container, Docker},
@@ -114,6 +116,7 @@ pub struct Services {
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
+    runs: runs::Runs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -273,6 +276,7 @@ impl Services {
             program,
             locks: Mutex::default(),
             jobs: Arc::default(),
+            runs: runs::Runs::default(),
             steady_for: Duration::from_secs(10),
             settle_within: Duration::from_secs(120),
         }
@@ -377,7 +381,15 @@ impl Services {
                     .remove(&format!("{PREFIX}{name}"))
                     .unwrap_or_default();
                 let chosen = access.iter().find(|a| a.name == name);
-                let open = published(&containers);
+                let serving: Vec<Container> = containers
+                    .iter()
+                    .filter(|c| c.state == "running" && ready(std::slice::from_ref(c)))
+                    .cloned()
+                    .collect();
+                let open = match published(&serving) {
+                    open if open.is_empty() => published(&containers),
+                    open => open,
+                };
                 let port = chosen
                     .and_then(|a| a.port)
                     .filter(|port| open.contains(port) || open.is_empty())
@@ -404,6 +416,24 @@ impl Services {
             .collect())
     }
 
+    pub async fn copies(&self) -> Result<Vec<(String, Container)>> {
+        Ok(self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter_map(|c| {
+                let name = c.labels.get(PROJECT_LABEL)?.strip_prefix(PREFIX)?.to_owned();
+                valid_name(&name).then_some((name, c))
+            })
+            .collect())
+    }
+
+    pub fn is_database(container: &Container) -> bool {
+        container.labels.get("com.docker.compose.service").map(String::as_str)
+            == Some(crate::databases::SERVICE)
+    }
+
     pub async fn web_target(&self, name: &str) -> Result<Option<u16>> {
         let service = self
             .list()
@@ -428,9 +458,15 @@ impl Services {
             .into_iter()
             .find(|service| service.name == name);
         Ok(service.and_then(|service| {
+            let port = service.port?;
+            let serving = service.containers.iter().any(|c| {
+                c.state == "running"
+                    && ready(std::slice::from_ref(c))
+                    && c.ports.iter().any(|p| p.public == Some(port))
+            });
             Some(Target {
-                up: service.is_up() && ready(&service.containers),
-                port: service.port?,
+                up: service.is_up() && (serving || ready(&service.containers)),
+                port,
                 public: service.public,
                 embed: service.embed,
                 screen: service.screen,
@@ -1123,6 +1159,10 @@ impl Services {
     }
 
     async fn settle(&self, job: &Running, name: &str) -> Result<()> {
+        self.settle_without(job, name, None).await
+    }
+
+    async fn settle_without(&self, job: &Running, name: &str, old: Option<&str>) -> Result<()> {
         job.step("checking");
         let project = format!("{PREFIX}{name}");
         let started = Instant::now();
@@ -1134,6 +1174,7 @@ impl Services {
                 .await?
                 .into_iter()
                 .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
+                .filter(|c| Some(c.id.as_str()) != old)
                 .collect();
             if health(&containers) {
                 let since = *steady.get_or_insert_with(Instant::now);
@@ -1262,13 +1303,71 @@ impl Services {
         self.store.set_deployed(deployed).await
     }
 
-    pub async fn redeploy(&self, job: Running, name: &str, compose: &str) -> Result<()> {
-        let result = self.redeploy_now(&job, name, compose).await;
+    pub async fn redeploy(&self, job: Running, name: &str, compose: &str, surge: bool) -> Result<()> {
+        let result = self.redeploy_now(&job, name, compose, surge).await;
         job.finish(&result);
         result
     }
 
-    async fn redeploy_now(&self, job: &Running, name: &str, compose: &str) -> Result<()> {
+    async fn serving(&self, name: &str, compose: &str) -> Result<Option<(String, String)>> {
+        let config: Value = serde_json::from_str(compose).unwrap_or_default();
+        let parts = config["services"].as_object();
+        let Some((part, _)) = parts.filter(|p| p.len() == 1).and_then(|p| p.iter().next()) else {
+            return Ok(None);
+        };
+        if config.get("volumes").is_some_and(|v| !v.is_null()) {
+            return Ok(None);
+        }
+        let project = format!("{PREFIX}{name}");
+        let running: Vec<Container> = self
+            .docker
+            .containers()
+            .await?
+            .into_iter()
+            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
+            .collect();
+        match running.as_slice() {
+            [only]
+                if only.state == "running"
+                    && only.labels.get("com.docker.compose.service") == Some(part) =>
+            {
+                Ok(Some((part.clone(), only.id.clone())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn surge(&self, job: &Running, name: &str, part: &str, old: &str) -> Result<()> {
+        let started = self
+            .compose(
+                name,
+                &["up", "--detach", "--no-recreate", "--scale", &format!("{part}=2"), part],
+            )
+            .await;
+        let settled = match started {
+            Ok(_) => self.settle_without(job, name, Some(old)).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = settled {
+            let project = format!("{PREFIX}{name}");
+            for extra in self
+                .docker
+                .containers()
+                .await?
+                .into_iter()
+                .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.id != old)
+            {
+                let _ = self.docker(&["rm", "--force", &extra.id]).await;
+            }
+            return Err(error);
+        }
+        job.step("stopping the old copy");
+        self.docker(&["stop", old]).await?;
+        self.docker(&["rm", old]).await?;
+        Ok(())
+    }
+
+    async fn redeploy_now(&self, job: &Running, name: &str, compose: &str, surge: bool) -> Result<()> {
         let _guard = self.lock(name).await;
         let dir = self.installed(name).await?;
         let path = dir.join(COMPOSE_FILE);
@@ -1283,6 +1382,13 @@ impl Services {
             self.match_mode(name, &dir).await?;
             self.download(job, name).await?;
             job.step("starting");
+            let old = match surge {
+                true => self.serving(name, compose).await?,
+                false => None,
+            };
+            if let Some((part, old)) = old {
+                return self.surge(job, name, &part, &old).await;
+            }
             self.compose(name, &["up", "--detach", "--build", "--remove-orphans"])
                 .await?;
             self.settle(job, name).await

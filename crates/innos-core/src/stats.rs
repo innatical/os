@@ -100,6 +100,31 @@ pub struct Stats {
     history: Vec<Sample>,
 }
 
+pub struct HostDisk {
+    pub mount: String,
+    pub used: u64,
+    pub total: u64,
+}
+
+pub struct HostInterface {
+    pub name: String,
+    pub received: u64,
+    pub sent: u64,
+}
+
+pub struct Host {
+    pub cpu: f32,
+    pub cores: usize,
+    pub load: [f64; 3],
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+    pub uptime: u64,
+    pub disks: Vec<HostDisk>,
+    pub interfaces: Vec<HostInterface>,
+}
+
 #[derive(Serialize)]
 pub struct Processes {
     pub processes: Vec<Process>,
@@ -412,6 +437,39 @@ impl Sampler {
             disks: latest.disks.clone(),
             networks: latest.networks.clone(),
             history,
+        })
+    }
+
+    pub fn host(&self) -> Option<Host> {
+        let shared = self.shared.lock().unwrap();
+        let latest = shared.latest.as_ref()?;
+        Some(Host {
+            cpu: shared.recent.back().map_or(0.0, |s| s.cpu),
+            cores: latest.cpu.cores.len(),
+            load: latest.cpu.load,
+            memory_used: latest.memory.used,
+            memory_total: latest.memory.total,
+            swap_used: latest.memory.swap_used,
+            swap_total: latest.memory.swap_total,
+            uptime: System::uptime(),
+            disks: latest
+                .disks
+                .iter()
+                .map(|d| HostDisk {
+                    mount: d.mount.clone(),
+                    used: d.used,
+                    total: d.total,
+                })
+                .collect(),
+            interfaces: latest
+                .networks
+                .iter()
+                .map(|i| HostInterface {
+                    name: i.name.clone(),
+                    received: i.total_rx,
+                    sent: i.total_tx,
+                })
+                .collect(),
         })
     }
 

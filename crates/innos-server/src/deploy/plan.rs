@@ -22,6 +22,30 @@ pub struct World {
     pub locked: bool,
     pub hurry: BTreeSet<String>,
     pub writers: BTreeMap<String, u64>,
+    pub numbers: BTreeMap<String, Numbers>,
+}
+
+pub type Numbers = BTreeMap<u8, u64>;
+
+pub fn numbers_on(numbers: Option<&Numbers>, server: u64) -> Vec<u8> {
+    numbers
+        .into_iter()
+        .flatten()
+        .filter(|(_, on)| **on == server)
+        .map(|(number, _)| *number)
+        .collect()
+}
+
+pub fn revision_on(revision: Option<&String>, numbers: Option<&Numbers>, server: u64) -> Option<String> {
+    let revision = revision?;
+    if numbers.is_none() {
+        return Some(revision.clone());
+    }
+    let mine: Vec<String> = numbers_on(numbers, server)
+        .iter()
+        .map(u8::to_string)
+        .collect();
+    Some(format!("{revision}-n{}", mine.join(".")))
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +205,7 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub notes: Vec<Note>,
     pub short: usize,
+    pub numbers: BTreeMap<String, Numbers>,
 }
 
 pub fn plan(spec: &Spec, world: &World) -> Plan {
@@ -374,7 +399,13 @@ fn plan_service(
         }
     }
 
-    let copies = wanted.running();
+    let available = world.servers.iter().filter(|s| s.up && eligible(s)).count()
+        + kept.iter().filter(|s| !s.up).count();
+    let copies = match wanted.stacks() {
+        true => wanted.running().min(available.max(1)),
+        false => wanted.running(),
+    };
+    let first_step = out.steps.len();
     let mut taken: BTreeSet<u64> = holders.iter().map(|s| s.id).collect();
     let pick = |taken: &mut BTreeSet<u64>, load: &mut BTreeMap<u64, usize>| {
         let chosen = world
@@ -512,18 +543,43 @@ fn plan_service(
         }
     }
 
+    let numbers = wanted.numbered.then(|| {
+        let mut hosts: Vec<(u64, bool)> = kept
+            .iter()
+            .filter(|s| {
+                !out.steps[first_step..].iter().any(
+                    |step| matches!(step, Step::Remove { on, .. } if *on == s.id),
+                )
+            })
+            .map(|s| (s.id, s.up))
+            .collect();
+        for step in &out.steps[first_step..] {
+            if let Step::Install { on, .. } | Step::Move { to: on, .. } | Step::Restore { on, .. } =
+                step
+            {
+                hosts.push((*on, true));
+            }
+        }
+        number(
+            world.numbers.get(service),
+            wanted.running(),
+            &hosts,
+            wanted.stacks(),
+        )
+    });
     let background = wanted.kind == Kind::Background;
-    let revision = world.revisions.get(service);
+    let base = world.revisions.get(service);
     for server in kept.iter().filter(|s| s.up) {
         let Some(current) = installed(world, server.id, service) else {
             continue;
         };
-        let stale = revision.is_some() && current.revision.as_ref() != revision;
+        let revision = revision_on(base, numbers.as_ref(), server.id);
+        let stale = revision.is_some() && current.revision != revision;
         if stale || current.background != background {
             out.steps.push(Step::Update {
                 service: service.to_owned(),
                 on: server.id,
-                revision: revision.filter(|_| stale).cloned(),
+                revision: revision.filter(|_| stale),
             });
         } else if matches!(current.status.as_str(), "stopped" | "not_created") {
             out.steps.push(Step::Start {
@@ -564,6 +620,64 @@ fn plan_service(
             }
         }
     }
+    if let Some(numbers) = numbers {
+        let had = world.numbers.get(service);
+        let sheds = |on: u64| {
+            numbers_on(had, on)
+                .iter()
+                .any(|n| numbers.get(n) != Some(&on))
+        };
+        out.steps[first_step..].sort_by_key(|step| match step {
+            Step::Update { on, .. } | Step::Remove { on, .. } => !sheds(*on),
+            _ => true,
+        });
+        out.numbers.insert(service.to_owned(), numbers);
+    }
+}
+
+fn number(had: Option<&Numbers>, copies: usize, hosts: &[(u64, bool)], stacks: bool) -> Numbers {
+    let mut numbers: Numbers = had
+        .into_iter()
+        .flatten()
+        .filter(|(number, on)| usize::from(**number) < copies && hosts.iter().any(|(id, _)| id == *on))
+        .map(|(number, on)| (*number, *on))
+        .collect();
+    if !stacks {
+        let mut seen = BTreeSet::new();
+        numbers.retain(|_, on| seen.insert(*on));
+    }
+    let count = |numbers: &Numbers, id: u64| numbers.values().filter(|on| **on == id).count();
+    let limit = if stacks { usize::MAX } else { 1 };
+    for missing in (0..copies).filter_map(|n| u8::try_from(n).ok()) {
+        if numbers.contains_key(&missing) {
+            continue;
+        }
+        let Some((id, _)) = hosts
+            .iter()
+            .filter(|(id, _)| count(&numbers, *id) < limit)
+            .min_by_key(|(id, up)| (!up, count(&numbers, *id), *id))
+        else {
+            break;
+        };
+        numbers.insert(missing, *id);
+    }
+    let up: Vec<u64> = hosts.iter().filter(|(_, up)| *up).map(|(id, _)| *id).collect();
+    loop {
+        let Some(&most) = up.iter().max_by_key(|id| (count(&numbers, **id), std::cmp::Reverse(**id))) else {
+            break;
+        };
+        let Some(&least) = up.iter().min_by_key(|id| (count(&numbers, **id), **id)) else {
+            break;
+        };
+        if count(&numbers, most) <= count(&numbers, least) + 1 {
+            break;
+        }
+        let Some(moved) = numbers.iter().rev().find(|(_, on)| **on == most).map(|(n, _)| *n) else {
+            break;
+        };
+        numbers.insert(moved, least);
+    }
+    numbers
 }
 
 #[cfg(test)]
@@ -682,6 +796,89 @@ mod tests {
             .collect();
         assert_eq!(whoami.len(), 2);
         assert!(plan.notes.is_empty());
+    }
+
+    #[test]
+    fn numbers_every_copy_and_stacks_them_when_servers_run_out() {
+        let spec = parse_toml(
+            "[services.gateway]\nbackground = true\nimage = \"gateway\"\ncopies = 4\nnumbered = true",
+        )
+        .unwrap();
+        let out = plan(&spec, &world());
+        let installs: BTreeSet<u64> = out
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Install { on, .. } => Some(*on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installs, BTreeSet::from([1, 2, 3]));
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        let numbers = &out.numbers["gateway"];
+        assert_eq!(numbers.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        for id in [1, 2, 3] {
+            assert!(!numbers_on(Some(numbers), id).is_empty());
+        }
+
+        let mut world = world();
+        world.revisions.insert("gateway".into(), "r1".into());
+        let had: Numbers = BTreeMap::from([(0, 1), (1, 2), (2, 3), (3, 1)]);
+        for id in [1, 2, 3] {
+            let mut installed = service("gateway", "");
+            installed.background = true;
+            installed.revision = revision_on(Some(&"r1".into()), Some(&had), id);
+            world.services.insert(id, vec![installed]);
+        }
+        world.numbers.insert("gateway".into(), had.clone());
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty(), "{:?}", out.steps);
+        assert_eq!(out.numbers["gateway"], had);
+
+        let mut grown = world.clone();
+        grown.servers.push(server(4, "spare"));
+        grown.listed.insert(4);
+        let out = plan(&spec, &grown);
+        assert_eq!(out.numbers["gateway"][&3], 4);
+        assert!(
+            matches!(
+                out.steps.as_slice(),
+                [Step::Update { on: 1, .. }, Step::Install { on: 4, .. }]
+            ),
+            "{:?}",
+            out.steps
+        );
+
+        world.listed.remove(&2);
+        world.services.remove(&2);
+        world.placed.insert("gateway".into(), BTreeSet::from([1, 2, 3]));
+        world.servers[1].up = false;
+        world.servers[1].offline_for = Duration::from_secs(61);
+        let out = plan(&spec, &world);
+        assert_eq!(
+            out.numbers["gateway"],
+            BTreeMap::from([(0, 1), (1, 3), (2, 3), (3, 1)])
+        );
+        assert_eq!(
+            out.steps,
+            vec![Step::Update {
+                service: "gateway".into(),
+                on: 3,
+                revision: Some("r1-n1.2".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn numbered_copies_with_ports_keep_one_per_server() {
+        let spec = parse_toml(
+            "[services.web]\nimage = \"web\"\nport = 80\ncopies = 4\nnumbered = true",
+        )
+        .unwrap();
+        let out = plan(&spec, &world());
+        assert_eq!(out.numbers["web"].len(), 3);
+        assert_eq!(out.short, 1);
+        assert!(out.notes[0].text.contains("aren't enough suitable servers"));
     }
 
     #[test]

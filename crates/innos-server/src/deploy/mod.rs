@@ -1,5 +1,6 @@
 pub mod container;
 pub mod git;
+pub mod jobs;
 pub mod plan;
 pub mod run;
 pub mod scale;
@@ -18,6 +19,7 @@ use crate::{
 
 pub use crate::databases::accounts::Access;
 pub use container::Container;
+pub use jobs::JobSpec;
 
 pub const MAX_COPIES: u8 = 5;
 pub const MAX_SCALE: u8 = 20;
@@ -30,6 +32,8 @@ const DATABASE_TAKEOVER: Duration = Duration::from_secs(30);
 pub struct Spec {
     pub services: BTreeMap<String, ServiceSpec>,
     pub servers: Option<crate::autoscale::Servers>,
+    #[serde(default)]
+    pub jobs: BTreeMap<String, JobSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,6 +59,10 @@ pub struct ServiceSpec {
     pub reached_by: Option<BTreeSet<String>>,
     #[serde(default)]
     pub tls: bool,
+    #[serde(default)]
+    pub numbered: bool,
+    #[serde(default)]
+    pub surge: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +98,13 @@ impl ServiceSpec {
         usize::from(self.copies)
     }
 
+    pub fn stacks(&self) -> bool {
+        self.numbered
+            && self
+                .container()
+                .is_some_and(|c| c.port.is_none() && c.ports.is_empty())
+    }
+
     pub fn stateless(&self) -> bool {
         self.container().is_some_and(|c| c.volumes.is_empty())
     }
@@ -111,14 +126,24 @@ impl ServiceSpec {
 }
 
 impl Spec {
+    pub fn users(&self) -> impl Iterator<Item = (&String, &[String], &BTreeMap<String, Grant>)> {
+        self.services
+            .iter()
+            .map(|(name, s)| (name, s.secrets.as_slice(), &s.databases))
+            .chain(
+                self.jobs
+                    .iter()
+                    .map(|(name, j)| (name, j.secrets.as_slice(), &j.databases)),
+            )
+    }
+
     pub fn reachers(&self, target: &str) -> Option<BTreeSet<String>> {
         let service = self.services.get(target)?;
         if service.database.is_some() {
             return Some(
-                self.services
-                    .iter()
-                    .filter(|(_, s)| s.databases.contains_key(target))
-                    .map(|(name, _)| name.clone())
+                self.users()
+                    .filter(|(_, _, databases)| databases.contains_key(target))
+                    .map(|(name, _, _)| name.clone())
                     .collect(),
             );
         }
@@ -145,12 +170,9 @@ impl Spec {
             .get(server)
             .and_then(|db| db.database.as_ref())
             .is_some_and(|db| db.engine != Engine::Redis);
-        self.services
-            .iter()
+        self.users()
             .filter(|_| sql)
-            .filter_map(|(name, service)| {
-                Some((name.clone(), service.databases.get(server)?.clone()))
-            })
+            .filter_map(|(name, _, databases)| Some((name.clone(), databases.get(server)?.clone())))
             .collect()
     }
 
@@ -175,6 +197,18 @@ pub enum Placement {
     Any,
     Primary,
     Servers(Vec<String>),
+}
+
+impl Placement {
+    pub fn allows(&self, server: &plan::Server) -> bool {
+        match self {
+            Placement::Any => !server.entry_only && !server.draining,
+            Placement::Primary => server.primary,
+            Placement::Servers(names) => names
+                .iter()
+                .any(|n| *n == server.name || *n == server.id.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -206,6 +240,8 @@ struct File {
     services: BTreeMap<String, RawService>,
     #[serde(default)]
     databases: BTreeMap<String, RawDatabase>,
+    #[serde(default)]
+    jobs: BTreeMap<String, jobs::RawJob>,
     servers: Option<crate::autoscale::RawServers>,
 }
 
@@ -277,6 +313,9 @@ struct RawService {
     registry: Option<container::Registry>,
     capabilities: Option<Vec<String>>,
     reached_by: Option<Vec<String>>,
+    #[serde(default)]
+    numbered: bool,
+    surge: Option<bool>,
 }
 
 impl RawService {
@@ -320,6 +359,8 @@ impl RawService {
             domains: self.domains,
             databases: self.databases,
             reached_by: self.reached_by,
+            numbered: self.numbered,
+            surge: self.surge,
             ..Self::default()
         };
         (rest, container)
@@ -328,21 +369,21 @@ impl RawService {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RawUses {
+pub(super) enum RawUses {
     List(Vec<String>),
     Named(BTreeMap<String, RawGrant>),
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RawGrant {
+pub(super) enum RawGrant {
     Name(String),
     Full(RawGrantFull),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawGrantFull {
+pub(super) struct RawGrantFull {
     name: Option<String>,
     access: Option<String>,
 }
@@ -371,7 +412,7 @@ struct RawScale {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RawPlacement {
+pub(super) enum RawPlacement {
     One(String),
     Many(Vec<String>),
 }
@@ -403,11 +444,31 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
             Err(mut found) => problems.append(&mut found),
         }
     }
-    for (name, service) in &services {
-        for (used, grant) in &service.databases {
+    let mut jobs = BTreeMap::new();
+    for (name, raw) in file.jobs {
+        if services.contains_key(&name) {
+            problems.push(Problem::service(
+                &name,
+                "A job can't share a name with a service or database.",
+            ));
+            continue;
+        }
+        match jobs::check(&name, raw, &services) {
+            Ok(job) => {
+                jobs.insert(name, job);
+            }
+            Err(mut found) => problems.append(&mut found),
+        }
+    }
+    let users = services
+        .iter()
+        .map(|(name, s)| (name, s.database.is_some(), &s.databases))
+        .chain(jobs.iter().map(|(name, j)| (name, false, &j.databases)));
+    for (name, is_database, databases) in users {
+        for (used, grant) in databases {
             match services.get(used) {
                 Some(other)
-                    if service.database.is_none()
+                    if !is_database
                         && let Some(db) = &other.database =>
                 {
                     if let Some(message) = grant_problem(db.engine, name, grant) {
@@ -430,7 +491,7 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                         ));
                     }
                 }
-                Some(_) if service.database.is_some() => problems.push(Problem::service(
+                Some(_) if is_database => problems.push(Problem::service(
                     name,
                     "A database can't use other databases.",
                 )),
@@ -447,7 +508,7 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
     }
     for (name, service) in &services {
         for reacher in service.reached_by.iter().flatten() {
-            if !services.contains_key(reacher) {
+            if !services.contains_key(reacher) && !jobs.contains_key(reacher) {
                 problems.push(Problem::service(
                     name,
                     format!("There's no service called {reacher} in the deploy file."),
@@ -476,7 +537,11 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
             }
         });
     if problems.is_empty() {
-        Ok(Spec { services, servers })
+        Ok(Spec {
+            services,
+            servers,
+            jobs,
+        })
     } else {
         Err(problems)
     }
@@ -494,6 +559,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         problem("Use lowercase letters, numbers and hyphens for the service's name.");
     }
     let (raw, container) = raw.split();
+    let container_portless = container.port.is_none() && container.ports.is_empty();
     let mut secrets = raw.secrets.clone();
     secrets.sort();
     secrets.dedup();
@@ -528,24 +594,24 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     if !raw.settings.is_empty() && !matches!(source, Some(Source::Store(_))) {
         problem("Settings only apply to store services. Use env for your own services.");
     }
-    let on = match raw.on {
-        None => Placement::Any,
-        Some(RawPlacement::One(one)) if one == "any" => Placement::Any,
-        Some(RawPlacement::One(one)) if one == "primary" => Placement::Primary,
-        Some(RawPlacement::One(one)) => Placement::Servers(vec![one]),
-        Some(RawPlacement::Many(many)) if many.is_empty() => {
-            problem("List at least one server in on.");
-            Placement::Any
-        }
-        Some(RawPlacement::Many(many)) => Placement::Servers(many),
-    };
+    let on = placement(raw.on, &mut problem);
     let (copies, scale) = match raw.copies {
         None => (1, None),
+        Some(RawCopies::Fixed(copies)) if raw.numbered => {
+            if !(1..=MAX_SCALE).contains(&copies) {
+                problem("Run between 1 and 20 numbered copies.");
+            }
+            (copies, None)
+        }
         Some(RawCopies::Fixed(copies)) => {
             if !(1..=MAX_COPIES).contains(&copies) {
                 problem("Run between 1 and 5 copies.");
             }
             (copies, None)
+        }
+        Some(RawCopies::Range(_)) if raw.numbered => {
+            problem("Numbered copies need a fixed count, since each copy keeps its number.");
+            (1, None)
         }
         Some(RawCopies::Range(range)) => {
             let scale = scale(range, &mut problem);
@@ -555,7 +621,28 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             (scale.min, Some(scale))
         }
     };
+    if raw.numbered && !matches!(source, Some(Source::Container(_))) {
+        problem("Only your own services can number their copies.");
+    }
+    if !raw.numbered
+        && let Some(Source::Container(c)) = &source
+        && c.env.values().any(|v| {
+            v.contains(&format!("${{{}}}", container::COPY))
+                || v.contains(&format!("${{{}}}", container::COPIES))
+        })
+    {
+        problem("Set numbered = true to use INNOS_COPY or INNOS_COPIES.");
+    }
+    let stacks = raw.numbered && container_portless;
+    let stateless = matches!(&source, Some(Source::Container(c)) if c.volumes.is_empty());
+    if raw.surge == Some(true) && !stateless {
+        problem("Only your own services without volumes can start a new copy before stopping the old one.");
+    }
+    if raw.surge == Some(true) && raw.numbered {
+        problem("Numbered copies stop before they start again, so a number never runs twice.");
+    }
     if let Placement::Servers(servers) = &on
+        && !stacks
         && servers.len() < usize::from(copies)
     {
         problem("List at least as many servers in on as copies.");
@@ -622,11 +709,61 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     }
     domains.sort();
     domains.dedup();
+    let databases = uses(name, raw.databases, &mut problem);
+    if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
+        problem("Only your own services can use databases.");
+    }
+    match source {
+        Some(source) if problems.is_empty() => Ok(ServiceSpec {
+            kind,
+            source,
+            version: raw.version,
+            on,
+            copies,
+            scale,
+            local: raw.local,
+            embed: raw.embed,
+            settings,
+            heal_after,
+            group: raw.group,
+            secrets,
+            domains,
+            database: None,
+            databases,
+            synchronous: false,
+            reached_by: raw.reached_by.map(|names| names.into_iter().collect()),
+            tls: false,
+            numbered: raw.numbered,
+            surge: stateless && !raw.numbered && raw.surge != Some(false),
+        }),
+        _ => Err(problems),
+    }
+}
+
+pub(super) fn placement(raw: Option<RawPlacement>, problem: &mut impl FnMut(&str)) -> Placement {
+    match raw {
+        None => Placement::Any,
+        Some(RawPlacement::One(one)) if one == "any" => Placement::Any,
+        Some(RawPlacement::One(one)) if one == "primary" => Placement::Primary,
+        Some(RawPlacement::One(one)) => Placement::Servers(vec![one]),
+        Some(RawPlacement::Many(many)) if many.is_empty() => {
+            problem("List at least one server in on.");
+            Placement::Any
+        }
+        Some(RawPlacement::Many(many)) => Placement::Servers(many),
+    }
+}
+
+pub(super) fn uses(
+    name: &str,
+    raw: RawUses,
+    problem: &mut impl FnMut(&str),
+) -> BTreeMap<String, Grant> {
     let own = |database: Option<String>, access| Grant {
         database: database.unwrap_or_else(|| name.to_owned()),
         access,
     };
-    let databases: BTreeMap<String, Grant> = match raw.databases {
+    let databases: BTreeMap<String, Grant> = match raw {
         RawUses::List(list) => list
             .into_iter()
             .map(|db| (db, own(None, Access::Full)))
@@ -657,32 +794,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             problem(&format!("{used} isn't a valid database name."));
         }
     }
-    if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
-        problem("Only your own services can use databases.");
-    }
-    match source {
-        Some(source) if problems.is_empty() => Ok(ServiceSpec {
-            kind,
-            source,
-            version: raw.version,
-            on,
-            copies,
-            scale,
-            local: raw.local,
-            embed: raw.embed,
-            settings,
-            heal_after,
-            group: raw.group,
-            secrets,
-            domains,
-            database: None,
-            databases,
-            synchronous: false,
-            reached_by: raw.reached_by.map(|names| names.into_iter().collect()),
-            tls: false,
-        }),
-        _ => Err(problems),
-    }
+    databases
 }
 
 fn scale(raw: RawScale, problem: &mut impl FnMut(&str)) -> Scale {
@@ -835,6 +947,7 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             synchronous,
             settings: tuned,
             tls,
+            surge: false,
             ..service
         }),
         Ok(_) => Err(problems),
@@ -1107,6 +1220,57 @@ mod tests {
             problems[0].message,
             "There's no service called ghost in the deploy file."
         );
+    }
+
+    #[test]
+    fn numbered_copies_are_fixed_and_belong_to_own_services() {
+        let spec = parse_toml(
+            "[services.gateway]\nbackground = true\nimage = \"gateway\"\ncopies = 16\nnumbered = true",
+        )
+        .unwrap();
+        let gateway = &spec.services["gateway"];
+        assert!(gateway.numbered && gateway.stacks());
+        assert_eq!(gateway.copies, 16);
+        assert!(parse_toml("[services.web]\nimage = \"web\"\ncopies = 6").is_err());
+        let problems = |text: &str| -> Vec<String> {
+            parse_toml(text)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| p.message)
+                .collect()
+        };
+        assert!(problems("[services.a]\nimage = \"a\"\nnumbered = true\ncopies = { max = 3 }")
+            .contains(&"Numbered copies need a fixed count, since each copy keeps its number.".to_owned()));
+        assert!(problems("[services.a]\nfrom = \"store:memos\"\nnumbered = true")
+            .contains(&"Only your own services can number their copies.".to_owned()));
+        let web = parse_toml("[services.web]\nimage = \"web\"\nport = 80\ncopies = 2\nnumbered = true").unwrap();
+        assert!(!web.services["web"].stacks());
+    }
+
+    #[test]
+    fn stateless_services_start_their_new_copy_first() {
+        let spec = parse_toml(
+            r#"
+            [services.api]
+            image = "api"
+            [services.files]
+            image = "files"
+            volumes = { data = "/data" }
+            [services.worker]
+            image = "worker"
+            surge = false
+            [services.gateway]
+            image = "gateway"
+            numbered = true
+            [databases.main]
+            engine = "postgres"
+            "#,
+        )
+        .unwrap();
+        let surges = |name: &str| spec.services[name].surge;
+        assert!(surges("api"));
+        assert!(!surges("files") && !surges("worker") && !surges("gateway") && !surges("main"));
+        assert!(parse_toml("[services.files]\nimage = \"files\"\nvolumes = { data = \"/data\" }\nsurge = true").is_err());
     }
 
     #[test]

@@ -32,6 +32,8 @@ use crate::{
 
 mod alerts;
 mod backups;
+mod metrics;
+mod jobs;
 mod packages;
 mod server;
 
@@ -49,9 +51,11 @@ pub fn setup_router(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Router {
 
 pub fn extra(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Extra {
     Extra {
-        api: alerts::routes(backups::routes(packages::routes(server::routes(Router::new()))))
-            .with_state(node.clone()),
-        root: server::dav(Router::new())
+        api: metrics::routes(alerts::routes(backups::routes(packages::routes(jobs::routes(
+            server::routes(Router::new()),
+        )))))
+        .with_state(node.clone()),
+        root: metrics::scrape_routes(server::dav(Router::new()))
             .with_state(node)
             .merge(crate::server_ui::routes(ui)),
     }

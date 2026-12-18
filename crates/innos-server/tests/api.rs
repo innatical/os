@@ -4543,3 +4543,90 @@ async fn store_services_claim_domains_through_the_entry() {
         );
     }
 }
+
+#[tokio::test]
+async fn metrics_need_the_scrape_token_or_an_admin() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let scrape = |token: String| {
+        let server = &server;
+        async move {
+            let auth = format!("Bearer {token}");
+            let headers: Vec<(&str, &str)> = if token.is_empty() {
+                Vec::new()
+            } else {
+                vec![("authorization", auth.as_str())]
+            };
+            let (status, headers, body) = server.raw("GET", "/metrics", &headers, b"").await;
+            (status, headers, String::from_utf8(body).unwrap())
+        }
+    };
+    assert_eq!(scrape(String::new()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(scrape("innm_guess".into()).await.0, StatusCode::UNAUTHORIZED);
+
+    let (status, first) = server.get("/api/metrics/token", &ada).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = first["token"].as_str().unwrap().to_owned();
+    assert!(first.starts_with("innm_"));
+    assert_eq!(server.get("/api/metrics/token", &ada).await.1["token"], first);
+
+    let (status, headers, body) = scrape(first.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/plain; version=0.0.4"));
+    assert!(body.contains("# TYPE innos_alerts_active gauge"));
+    assert!(body.contains("innos_build_info{server="));
+    assert_eq!(scrape(ada.clone()).await.0, StatusCode::OK);
+
+    let (status, rotated) = server.call("POST", "/api/metrics/token", &ada, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated = rotated["token"].as_str().unwrap().to_owned();
+    assert_ne!(rotated, first);
+    assert_eq!(scrape(first).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(scrape(rotated.clone()).await.0, StatusCode::OK);
+
+    let (status, _) = server.get("/api/metrics/local", &rotated).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn alert_webhooks_get_a_signing_secret_shown_once() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let (status, _) = server.call("POST", "/api/alerts/webhook/secret", &ada, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let url = json!({ "url": "https://hooks.example.com/innos" });
+    let (status, set) = server.call("PUT", "/api/alerts/webhook", &ada, url.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let secret = set["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("innw_"));
+    let (_, seen) = server.get("/api/alerts/webhook", &ada).await;
+    assert_eq!(seen, json!({ "url": "https://hooks.example.com/innos", "signed": true }));
+
+    let (_, again) = server.call("PUT", "/api/alerts/webhook", &ada, url).await;
+    assert_eq!(again["secret"], Value::Null);
+
+    let (status, rotated) = server.call("POST", "/api/alerts/webhook/secret", &ada, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated = rotated["secret"].as_str().unwrap().to_owned();
+    assert_ne!(rotated, secret);
+    let saved = server
+        .server
+        .vaults
+        .server_secret(innos_server::alerts::WEBHOOK_SECRET)
+        .await
+        .unwrap();
+    assert_eq!(saved.as_deref(), Some(rotated.as_str()));
+
+    let (status, _) = server.call("DELETE", "/api/alerts/webhook", &ada, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, seen) = server.get("/api/alerts/webhook", &ada).await;
+    assert_eq!(seen, json!({ "url": null, "signed": false }));
+    let saved = server
+        .server
+        .vaults
+        .server_secret(innos_server::alerts::WEBHOOK_SECRET)
+        .await
+        .unwrap();
+    assert_eq!(saved, None);
+}

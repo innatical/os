@@ -35,6 +35,9 @@ pub struct DeployState {
     pub writers: BTreeMap<String, Writer>,
     #[serde(default)]
     pub scaled: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub numbers: BTreeMap<String, BTreeMap<u8, u64>>,
+    pub jobs: BTreeMap<String, crate::deploy::jobs::JobState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +159,11 @@ pub enum DeployChange {
         service: String,
         copies: Option<u8>,
     },
+    Numbers {
+        service: String,
+        numbers: BTreeMap<u8, u64>,
+    },
+    Job(crate::deploy::jobs::JobChange),
 }
 
 impl std::fmt::Display for DeployChange {
@@ -184,6 +192,8 @@ impl std::fmt::Display for DeployChange {
                 Some(copies) => write!(f, "run {copies} copies of {service}"),
                 None => write!(f, "stop scaling {service}"),
             },
+            DeployChange::Numbers { service, .. } => write!(f, "number {service}'s copies"),
+            DeployChange::Job(change) => write!(f, "{change}"),
         }
     }
 }
@@ -216,6 +226,7 @@ impl DeployState {
         self.ports.retain(|service, _| deployed.services.contains(service));
         self.writers.retain(|service, _| deployed.services.contains(service));
         self.scaled.retain(|service, _| deployed.services.contains(service));
+        self.numbers.retain(|service, _| deployed.services.contains(service));
         self.deployed = Some(deployed.clone());
     }
 
@@ -291,6 +302,13 @@ impl DeployState {
                     self.writers.remove(service);
                 }
             },
+            DeployChange::Numbers { service, numbers } => {
+                if numbers.is_empty() {
+                    self.numbers.remove(service);
+                } else {
+                    self.numbers.insert(service.clone(), numbers.clone());
+                }
+            }
             DeployChange::Scale { service, copies } => match copies {
                 Some(copies) => {
                     self.scaled.insert(service.clone(), *copies);
@@ -310,6 +328,7 @@ impl DeployState {
                 *self = Self {
                     key: self.key.take(),
                     history: std::mem::take(&mut self.history),
+                    jobs: std::mem::take(&mut self.jobs),
                     approve: self.approve,
                     ..Self::default()
                 };
@@ -331,6 +350,7 @@ impl DeployState {
             }
             DeployChange::Git(repo) => self.git = repo.clone(),
             DeployChange::Key(key) => self.key = key.clone(),
+            DeployChange::Job(change) => crate::deploy::jobs::apply(&mut self.jobs, change),
         }
     }
 }
@@ -411,6 +431,11 @@ impl Cluster {
     pub async fn leader_id(&self) -> Option<u64> {
         let running = self.running.read().await.clone()?;
         running.raft.metrics().borrow_watched().current_leader
+    }
+
+    pub async fn term(&self) -> Option<u64> {
+        let running = self.running.read().await.clone()?;
+        Some(running.raft.metrics().borrow_watched().current_term)
     }
 }
 

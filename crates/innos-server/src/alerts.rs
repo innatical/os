@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use aws_lc_rs::hmac;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, body::Bytes};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ const SEND_WAIT: Duration = Duration::from_secs(10);
 const SENT_NONE: i64 = 0;
 const SENT_RAISED: i64 = 1;
 const SENT_ALL: i64 = 2;
+pub const WEBHOOK_SECRET: &str = "INNOS_ALERT_WEBHOOK_SECRET";
+const SECRET_PREFIX: &str = "innw_";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -334,13 +337,66 @@ pub fn message(alert: &Alert, resolved: bool, cluster: &str) -> serde_json::Valu
     })
 }
 
-async fn post(http: &innos::cloud::Http, url: &str, body: &serde_json::Value) -> Result<()> {
-    let request = Request::builder()
+pub fn new_secret() -> Result<String> {
+    Ok(format!("{SECRET_PREFIX}{}", crate::visits::random()?))
+}
+
+pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let mut context = hmac::Context::with_key(&key);
+    context.update(format!("{timestamp}.").as_bytes());
+    context.update(body);
+    let hex: String = context
+        .sign()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256={hex}")
+}
+
+pub async fn secret(node: &Node) -> Result<Option<String>> {
+    node.vaults
+        .server_secret(WEBHOOK_SECRET)
+        .await
+        .map_err(|_| AppError::Api(axum::http::StatusCode::CONFLICT, "vault_locked"))
+}
+
+pub async fn rotate_secret(node: &Node) -> Result<String> {
+    let secret = new_secret()?;
+    node.vaults
+        .set_secret_in(innos::vault::SERVER, "", WEBHOOK_SECRET, &secret)
+        .await?;
+    Ok(secret)
+}
+
+pub async fn forget_secret(node: &Node) -> Result<()> {
+    node.vaults
+        .delete_secret_in(innos::vault::SERVER, "", WEBHOOK_SECRET)
+        .await?;
+    Ok(())
+}
+
+async fn post(
+    http: &innos::cloud::Http,
+    url: &str,
+    secret: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<()> {
+    let body = Bytes::from(body.to_string());
+    let mut request = Request::builder()
         .method(Method::POST)
         .uri(url)
         .header(hyper::header::CONTENT_TYPE, "application/json")
-        .header(hyper::header::USER_AGENT, "innos-alerts")
-        .body(Full::new(Bytes::from(body.to_string())))
+        .header(hyper::header::USER_AGENT, "innos-alerts");
+    if let Some(secret) = secret {
+        let at = now();
+        request = request
+            .header("X-Innos-Timestamp", at.to_string())
+            .header("X-Innos-Signature", signature(secret, at, &body));
+    }
+    let request = request
+        .body(Full::new(body))
         .map_err(AppError::internal)?;
     let response = tokio::time::timeout(SEND_WAIT, http.request(request))
         .await
@@ -371,7 +427,9 @@ pub async fn test_webhook(node: &Node, url: &str) -> Result<()> {
         resolved_at: Some(now()),
         dismissed_at: None,
     };
-    post(&http, url, &message(&alert, false, &cluster_name(node).await)).await
+    let secret = secret(node).await?;
+    let body = message(&alert, false, &cluster_name(node).await);
+    post(&http, url, secret.as_deref(), &body).await
 }
 
 async fn cluster_name(node: &Node) -> String {
@@ -383,6 +441,14 @@ async fn cluster_name(node: &Node) -> String {
         .map(|view| view.name)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "this server".into())
+}
+
+async fn signing_secret(node: &Node) -> Result<String> {
+    match secret(node).await? {
+        Some(secret) => Ok(secret),
+        None if !node.cluster.in_cluster() || node.cluster.leading().await => rotate_secret(node).await,
+        None => Err(AppError::internal("the leader hasn't made a signing secret yet")),
+    }
 }
 
 pub async fn keep_sending(node: Node) {
@@ -411,6 +477,17 @@ pub async fn keep_sending(node: Node) {
             failures = 0;
             continue;
         }
+        let secret = match &webhook {
+            Some(_) => match signing_secret(&node).await {
+                Ok(secret) => Some(secret),
+                Err(error) => {
+                    tracing::warn!(%error, "alerts wait for the webhook signing secret");
+                    failures += 1;
+                    continue;
+                }
+            },
+            None => None,
+        };
         let cluster = cluster_name(&node).await;
         let mut failed = false;
         for (alert, sent) in unsent {
@@ -424,7 +501,7 @@ pub async fn keep_sending(node: Node) {
                 _ => continue,
             };
             if let (Some(url), Some(body)) = (&webhook, body)
-                && let Err(error) = post(&http, url, &body).await
+                && let Err(error) = post(&http, url, secret.as_deref(), &body).await
             {
                 tracing::warn!(%error, "sending an alert to the webhook");
                 failed = true;
@@ -474,6 +551,26 @@ mod tests {
         let resolved = message(&alert, true, "Home lab");
         assert_eq!(resolved["text"], "Resolved on Home lab: main can't save its change log");
         assert_eq!(resolved["state"], "resolved");
+    }
+
+    #[test]
+    fn signatures_cover_the_timestamp_and_body() {
+        let body = br#"{"text":"hi"}"#;
+        let signed = signature("innw_test", 1700000000, body);
+        assert_eq!(
+            signed,
+            "sha256=cde42786aa5b0b7f3865b38e78bfc34a3720603e15374bf02341a4b63f0a8c8e"
+        );
+        assert_ne!(signed, signature("innw_test", 1700000001, body));
+        assert_ne!(signed, signature("innw_other", 1700000000, body));
+        assert_ne!(signed, signature("innw_test", 1700000000, br#"{"text":"ho"}"#));
+    }
+
+    #[test]
+    fn secrets_are_random_and_prefixed() {
+        let (a, b) = (new_secret().unwrap(), new_secret().unwrap());
+        assert!(a.starts_with("innw_") && a.len() > 40);
+        assert_ne!(a, b);
     }
 
     fn raise(key: &str) -> Raise<'static> {

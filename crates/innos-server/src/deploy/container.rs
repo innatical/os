@@ -51,6 +51,8 @@ pub struct Registry {
     pub password: String,
 }
 
+pub const COPY: &str = "INNOS_COPY";
+pub const COPIES: &str = "INNOS_COPIES";
 const DROPPED_CAPS: &[&str] = &["AUDIT_WRITE", "MKNOD", "NET_RAW"];
 const LOG_SIZE: &str = "20m";
 const LOG_FILES: &str = "5";
@@ -171,41 +173,12 @@ impl Raw {
         let mut problems = Vec::new();
         let container = self.convert(&mut problems);
         problems.extend(container.problems());
-        for (key, value) in &container.env {
-            if secrets.contains(key) {
-                problems.push(format!(
-                    "{key} is already a secret, so it's set for you. Take it out of env."
-                ));
-            }
-            for used in references(value) {
-                if !secrets.iter().any(|s| s == used) {
-                    problems.push(format!(
-                        "{key} uses ${{{used}}}, but {used} isn't one of this service's secrets."
-                    ));
-                }
-            }
-        }
-        if let Some(registry) = &container.registry {
-            let used = references(&registry.password);
-            if used.is_empty() {
-                problems.push(
-                    "Keep the registry password in a secret, like password = \"${REGISTRY_TOKEN}\"."
-                        .into(),
-                );
-            }
-            for used in used {
-                if !secrets.iter().any(|s| s == used) {
-                    problems.push(format!(
-                        "The registry password uses ${{{used}}}, but {used} isn't one of this service's secrets."
-                    ));
-                }
-            }
-        }
+        problems.extend(container.secret_problems(secrets));
         problems.iter().for_each(|p| problem(p));
         problems.is_empty().then_some(container)
     }
 
-    fn convert(self, problems: &mut Vec<String>) -> Container {
+    pub fn convert(self, problems: &mut Vec<String>) -> Container {
         let mut note = |message: String| problems.push(message);
         let build = self.build.map(|build| {
             let (context, dockerfile, target, args) = match build {
@@ -501,6 +474,41 @@ impl Container {
         problems
     }
 
+    pub fn secret_problems(&self, secrets: &[String]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (key, value) in &self.env {
+            if secrets.contains(key) {
+                problems.push(format!(
+                    "{key} is already a secret, so it's set for you. Take it out of env."
+                ));
+            }
+            for used in references(value) {
+                if !secrets.iter().any(|s| s == used) && used != COPY && used != COPIES {
+                    problems.push(format!(
+                        "{key} uses ${{{used}}}, but {used} isn't one of this service's secrets."
+                    ));
+                }
+            }
+        }
+        if let Some(registry) = &self.registry {
+            let used = references(&registry.password);
+            if used.is_empty() {
+                problems.push(
+                    "Keep the registry password in a secret, like password = \"${REGISTRY_TOKEN}\"."
+                        .into(),
+                );
+            }
+            for used in used {
+                if !secrets.iter().any(|s| s == used) {
+                    problems.push(format!(
+                        "The registry password uses ${{{used}}}, but {used} isn't one of this service's secrets."
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
     pub fn from_repo(&self) -> bool {
         self.build.is_some() || !self.files.is_empty()
     }
@@ -534,6 +542,50 @@ impl Container {
         secrets: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> Result<String, String> {
+        self.compose_numbered(name, checkout, secrets, env, None).await
+    }
+
+    pub async fn compose_numbered(
+        &self,
+        name: &str,
+        checkout: Option<&Path>,
+        secrets: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+        numbered: Option<(&[u8], u8)>,
+    ) -> Result<String, String> {
+        let compose = self.document(name, checkout, secrets, env, numbered).await?;
+        finish(compose)
+    }
+
+    pub async fn job_compose(
+        &self,
+        name: &str,
+        network: &str,
+        checkout: Option<&Path>,
+        secrets: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let mut compose = self.document(name, checkout, secrets, env, None).await?;
+        if let Some(entry) = compose["services"][name].as_object_mut() {
+            for key in ["ports", "expose"] {
+                entry.remove(key);
+            }
+            entry.insert("restart".into(), json!("no"));
+            entry.insert("healthcheck".into(), json!({ "disable": true }));
+            entry.insert("networks".into(), json!({ network: {} }));
+        }
+        compose["networks"] = json!({ network: { "external": true, "name": network } });
+        finish(compose)
+    }
+
+    async fn document(
+        &self,
+        name: &str,
+        checkout: Option<&Path>,
+        secrets: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+        numbered: Option<(&[u8], u8)>,
+    ) -> Result<Value, String> {
         let mut entry = Map::new();
         entry.insert("restart".into(), json!("unless-stopped"));
         if let Some(image) = &self.image {
@@ -690,7 +742,31 @@ impl Container {
             json!({ "driver": "local", "options": { "max-size": LOG_SIZE, "max-file": LOG_FILES } }),
         );
         let mut compose = Map::new();
-        compose.insert("services".into(), json!({ name: entry }));
+        let services = match numbered {
+            None => json!({ name: entry }),
+            Some((numbers, copies)) => {
+                let mut services = Map::new();
+                for number in numbers {
+                    let mut filled = secrets.clone();
+                    filled.insert(COPY.into(), number.to_string());
+                    filled.insert(COPIES.into(), copies.to_string());
+                    let mut entry = entry.clone();
+                    let mut environment = match entry.remove("environment") {
+                        Some(Value::Object(environment)) => environment,
+                        _ => Map::new(),
+                    };
+                    for (key, value) in &self.env {
+                        environment.insert(key.clone(), json!(fill(value, &filled)));
+                    }
+                    environment.insert(COPY.into(), json!(number.to_string()));
+                    environment.insert(COPIES.into(), json!(copies.to_string()));
+                    entry.insert("environment".into(), Value::Object(environment));
+                    services.insert(format!("{name}-{number}"), Value::Object(entry));
+                }
+                Value::Object(services)
+            }
+        };
+        compose.insert("services".into(), services);
         if let (Some(registry), Some(image)) = (&self.registry, &self.image) {
             let auth = format!("{}:{}", registry.username, fill(&registry.password, secrets));
             compose.insert(
@@ -709,10 +785,13 @@ impl Container {
         if !configs.is_empty() {
             compose.insert("configs".into(), Value::Object(configs));
         }
-        let mut compose = Value::Object(compose);
-        escape(&mut compose);
-        serde_json::to_string_pretty(&compose).map_err(|e| e.to_string())
+        Ok(Value::Object(compose))
     }
+}
+
+fn finish(mut compose: Value) -> Result<String, String> {
+    escape(&mut compose);
+    serde_json::to_string_pretty(&compose).map_err(|e| e.to_string())
 }
 
 async fn inside(checkout: &Path, relative: &str) -> Option<PathBuf> {
@@ -745,7 +824,7 @@ fn escape(value: &mut Value) {
     }
 }
 
-fn scalar(value: toml::Value) -> Option<String> {
+pub(super) fn scalar(value: toml::Value) -> Option<String> {
     match value {
         toml::Value::String(text) => Some(text),
         toml::Value::Integer(n) => Some(n.to_string()),
@@ -1019,6 +1098,22 @@ mod tests {
         let compose: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(compose["services"]["web"]["cap_drop"], json!(DROPPED_CAPS));
         assert!(compose.get(REGISTRY_KEY).is_none());
+        let job = checked(
+            "image = \"nginx\"\nport = 80\nhealth = [\"true\"]",
+            &[],
+        )
+        .unwrap()
+        .job_compose("sweep", "innos-svc-sweep", None, &BTreeMap::new(), &BTreeMap::new())
+        .await
+        .unwrap();
+        let job: Value = serde_json::from_str(&job).unwrap();
+        let sweep = &job["services"]["sweep"];
+        assert_eq!(sweep["restart"], "no");
+        assert_eq!(sweep["cap_drop"], json!(DROPPED_CAPS));
+        assert!(sweep.get("ports").is_none());
+        assert_eq!(sweep["healthcheck"], json!({ "disable": true }));
+        assert_eq!(sweep["networks"], json!({ "innos-svc-sweep": {} }));
+        assert_eq!(job["networks"]["innos-svc-sweep"]["external"], true);
         assert_eq!(registry_host("nginx"), "https://index.docker.io/v1/");
         assert_eq!(registry_host("registry.local:5000/x"), "registry.local:5000");
 
@@ -1029,6 +1124,29 @@ mod tests {
         .unwrap_err();
         assert!(problems.iter().any(|p| p.contains("Keep the registry password in a secret")));
         assert!(problems.iter().any(|p| p.contains("SYS_ADMIN isn't a capability")));
+    }
+
+    #[tokio::test]
+    async fn runs_a_container_for_each_copy_number_it_holds() {
+        let container = checked(
+            "image = \"gateway\"\nenv = { SHARD = \"${INNOS_COPY}\", KEY = \"${TOKEN}\" }",
+            &["TOKEN"],
+        )
+        .unwrap();
+        let secrets = BTreeMap::from([("TOKEN".to_owned(), "t".to_owned())]);
+        let text = container
+            .compose_numbered("gateway", None, &secrets, &BTreeMap::new(), Some((&[1, 3], 4)))
+            .await
+            .unwrap();
+        let compose: Value = serde_json::from_str(&text).unwrap();
+        let services = compose["services"].as_object().unwrap();
+        assert_eq!(services.keys().collect::<Vec<_>>(), ["gateway-1", "gateway-3"]);
+        let three = &services["gateway-3"]["environment"];
+        assert_eq!(three[COPY], "3");
+        assert_eq!(three[COPIES], "4");
+        assert_eq!(three["SHARD"], "3");
+        assert_eq!(three["KEY"], "t");
+        assert_eq!(services["gateway-1"]["environment"]["SHARD"], "1");
     }
 
     #[tokio::test]

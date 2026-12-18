@@ -623,6 +623,11 @@ struct Deployed {
     secrets: BTreeMap<String, String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    numbers: Option<Vec<u8>>,
+    #[serde(default)]
+    copies: u8,
+    #[serde(default)]
+    surge: bool,
 }
 
 #[derive(Deserialize)]
@@ -634,7 +639,7 @@ struct DeployInstall {
     deployed: Deployed,
 }
 
-fn checked_secrets(secrets: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn checked_secrets(secrets: &BTreeMap<String, String>) -> Result<()> {
     if secrets.len() > 100
         || secrets.iter().any(|(name, value)| {
             !crate::deploy::valid_secret(name) || value.len() > 8192 || value.contains('\0')
@@ -693,7 +698,11 @@ async fn deployed_compose(
     let Some(container) = &deployed.container else {
         return Ok(None);
     };
-    if !container.problems().is_empty() {
+    if !container.problems().is_empty()
+        || deployed.numbers.as_ref().is_some_and(|numbers| {
+            numbers.is_empty() || numbers.iter().any(|n| *n >= deployed.copies)
+        })
+    {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_service"));
     }
     let checkout = match (container.from_repo(), &deployed.repo) {
@@ -709,7 +718,13 @@ async fn deployed_compose(
         }
     };
     container
-        .compose(name, checkout.as_deref(), &deployed.secrets, &deployed.env)
+        .compose_numbered(
+            name,
+            checkout.as_deref(),
+            &deployed.secrets,
+            &deployed.env,
+            deployed.numbers.as_deref().map(|numbers| (numbers, deployed.copies)),
+        )
         .await
         .map(Some)
         .map_err(crate::failed::git)
@@ -815,7 +830,8 @@ async fn redeploy_service(
                 })
                 .await?;
         }
-        state.services.redeploy(job, &name, &compose).await?;
+        let surge = body.deployed.surge && body.deployed.numbers.is_none();
+        state.services.redeploy(job, &name, &compose, surge).await?;
         state.services.mark_deployed(&deployed).await
     };
     respond(&headers, StatusCode::NO_CONTENT, work).await
@@ -1769,12 +1785,16 @@ async fn service_vaults_json(state: &Hosted, spec: &crate::deploy::Spec) -> Resu
         .filter(|(_, service)| !matches!(service.source, crate::deploy::Source::Store(_)))
         .map(|(name, _)| name.clone())
         .collect();
+    names.extend(spec.jobs.keys().cloned());
     names.extend(state.vaults.service_vaults().await?);
     let mut locked = false;
     let mut services = Vec::new();
     for service in names {
         let wanted = spec.services.get(&service);
-        let needs = wanted.map(|w| w.secrets.clone()).unwrap_or_default();
+        let needs = wanted
+            .map(|w| w.secrets.clone())
+            .or_else(|| spec.jobs.get(&service).map(|j| j.secrets.clone()))
+            .unwrap_or_default();
         let (own, own_locked) = match state.vaults.service_secrets(&service).await {
             Ok(found) => (found.unwrap_or_default(), false),
             Err(_) => (Vec::new(), true),

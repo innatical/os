@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod linked;
 pub mod local;
 pub mod mesh;
+pub mod metrics;
 pub mod mux;
 pub mod node;
 pub mod offsite;

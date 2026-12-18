@@ -286,6 +286,7 @@ fn hosting(
     tokio::spawn(innos_server::offsite::keep_offsite(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_deployed(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_databases(node.clone()));
+    tokio::spawn(innos_server::deploy::jobs::keep_jobs(node.clone()));
     if config.desktop_user.is_none() {
         tokio::spawn(innos_server::packages::keep_checked(node.clone()));
         tokio::spawn(innos_server::packages::keep_updated(node.clone()));

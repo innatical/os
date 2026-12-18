@@ -27,6 +27,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             get(webhook).put(set_webhook).delete(remove_webhook),
         )
         .route("/alerts/webhook/test", post(test_webhook))
+        .route("/alerts/webhook/secret", post(rotate_secret))
 }
 
 #[derive(Serialize)]
@@ -162,12 +163,18 @@ async fn dismiss(
 #[derive(Serialize)]
 struct Webhook {
     url: Option<String>,
+    signed: bool,
 }
 
 async fn webhook(State(state): State<AppState>, _: Admin) -> Result<Json<Webhook>> {
-    Ok(Json(Webhook {
-        url: state.services.alerts.webhook().await?,
-    }))
+    let url = state.services.alerts.webhook().await?;
+    let signed = url.is_some() && alerts::secret(&state).await.ok().flatten().is_some();
+    Ok(Json(Webhook { url, signed }))
+}
+
+#[derive(Serialize)]
+struct Secret {
+    secret: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -179,15 +186,31 @@ async fn set_webhook(
     State(state): State<AppState>,
     _: Admin,
     Json(body): Json<SetWebhook>,
-) -> Result<StatusCode> {
+) -> Result<Json<Secret>> {
     alerts::valid_webhook(body.url.trim())?;
+    let secret = match alerts::secret(&state).await? {
+        Some(_) => None,
+        None => Some(alerts::rotate_secret(&state).await?),
+    };
     state.services.alerts.set_webhook(Some(body.url.trim())).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(Secret { secret }))
 }
 
 async fn remove_webhook(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
     state.services.alerts.set_webhook(None).await?;
+    if let Err(error) = alerts::forget_secret(&state).await {
+        tracing::warn!(%error, "forgetting the webhook signing secret");
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_secret(State(state): State<AppState>, _: Admin) -> Result<Json<Secret>> {
+    if state.services.alerts.webhook().await?.is_none() {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "no_webhook"));
+    }
+    Ok(Json(Secret {
+        secret: Some(alerts::rotate_secret(&state).await?),
+    }))
 }
 
 #[derive(Deserialize)]

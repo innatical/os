@@ -345,8 +345,13 @@ impl Api {
         self.get("/alerts/webhook").await
     }
 
-    pub async fn set_alert_webhook(&self, url: &str) -> Result<serde_json::Value> {
+    pub async fn set_alert_webhook(&self, url: &str) -> Result<WebhookSecret> {
         self.put("/alerts/webhook", serde_json::json!({ "url": url }))
+            .await
+    }
+
+    pub async fn rotate_alert_webhook_secret(&self) -> Result<WebhookSecret> {
+        self.post("/alerts/webhook/secret", serde_json::json!({}))
             .await
     }
 

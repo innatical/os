@@ -2,11 +2,13 @@ use std::time::Duration;
 
 use api::{Alert, Alerts as List, ApiError};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
 use crate::{
+    MONO,
     errors::error_text,
     format::when,
     parts::{pending, problem, section},
@@ -22,6 +24,16 @@ pub struct Alerts {
     tested: bool,
     pending: bool,
     webhook: Entity<TextInput>,
+    signed: bool,
+    secret: Option<String>,
+    copied: bool,
+}
+
+#[derive(Default)]
+struct Done {
+    saved: Option<String>,
+    secret: Option<String>,
+    removed: bool,
 }
 
 impl Alerts {
@@ -42,6 +54,9 @@ impl Alerts {
             tested: false,
             pending: false,
             webhook: cx.new(|cx| TextInput::new(cx).placeholder("https://…")),
+            signed: false,
+            secret: None,
+            copied: false,
         };
         this.refresh(cx);
         let api = cx.global::<Session>().api.clone();
@@ -52,6 +67,7 @@ impl Alerts {
                     let url = found.url.unwrap_or_default();
                     this.webhook.update(cx, |input, cx| input.set_value(&url, cx));
                     this.saved = Some(url);
+                    this.signed = found.signed;
                     cx.notify();
                 }
             });
@@ -76,7 +92,7 @@ impl Alerts {
         &mut self,
         cx: &mut Context<Self>,
         tested: bool,
-        action: impl AsyncFnOnce(api::Api) -> Result<Option<String>, ApiError> + 'static,
+        action: impl AsyncFnOnce(api::Api) -> Result<Done, ApiError> + 'static,
     ) {
         if self.pending {
             return;
@@ -91,11 +107,20 @@ impl Alerts {
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 match result {
-                    Ok(saved) => {
+                    Ok(done) => {
                         this.tested = tested;
-                        if let Some(saved) = saved {
+                        if let Some(saved) = done.saved {
                             this.webhook.update(cx, |input, cx| input.set_value(&saved, cx));
                             this.saved = Some(saved);
+                        }
+                        if done.removed {
+                            this.signed = false;
+                            this.secret = None;
+                        }
+                        if let Some(secret) = done.secret {
+                            this.signed = true;
+                            this.secret = Some(secret);
+                            this.copied = false;
                         }
                     }
                     Err(error) => this.problem = Some(error_text(&error).into()),
@@ -111,10 +136,28 @@ impl Alerts {
         self.run(cx, false, async move |api| {
             if url.is_empty() {
                 api.remove_alert_webhook().await?;
-            } else {
-                api.set_alert_webhook(&url).await?;
+                return Ok(Done {
+                    saved: Some(url),
+                    removed: true,
+                    ..Done::default()
+                });
             }
-            Ok(Some(url))
+            let made = api.set_alert_webhook(&url).await?;
+            Ok(Done {
+                saved: Some(url),
+                secret: made.secret,
+                ..Done::default()
+            })
+        });
+    }
+
+    fn rotate(&mut self, cx: &mut Context<Self>) {
+        self.run(cx, false, async move |api| {
+            let made = api.rotate_alert_webhook_secret().await?;
+            Ok(Done {
+                secret: made.secret,
+                ..Done::default()
+            })
         });
     }
 
@@ -123,7 +166,7 @@ impl Alerts {
         self.run(cx, true, async move |api| {
             api.test_alert_webhook((!url.is_empty()).then_some(url.as_str()))
                 .await?;
-            Ok(None)
+            Ok(Done::default())
         });
     }
 
@@ -176,6 +219,84 @@ impl Alerts {
                         .child("The test went through."),
                 )
             })
+            .child(self.signing(theme, cx))
+            .into_any_element()
+    }
+
+    fn signing(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(secret) = self.secret.clone() {
+            let copy = secret.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_2xl()
+                .border_1()
+                .border_color(theme.primary.alpha(0.4))
+                .bg(theme.primary.alpha(0.05))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Copy this signing secret now. It won't be shown again."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .px_3()
+                                .py_2()
+                                .rounded_xl()
+                                .bg(theme.background.alpha(0.6))
+                                .font_family(MONO)
+                                .text_size(px(14.))
+                                .child(secret),
+                        )
+                        .child(
+                            button("alerts-copy-secret", "", Variant::Outline, Size::Default, theme)
+                                .child(icon("copy").size(px(14.)).text_color(theme.foreground))
+                                .child(if self.copied { "Copied" } else { "Copy" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                    this.copied = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme.mist)
+                        .child("Each request carries an X-Innos-Signature header, an HMAC-SHA256 of the X-Innos-Timestamp header, a dot and the body, so the receiver can check it came from this server."),
+                )
+                .into_any_element();
+        }
+        if !self.signed || self.saved.as_deref().is_none_or(str::is_empty) {
+            return div().into_any_element();
+        }
+        let rotate = button("alerts-rotate", "Rotate secret", Variant::Ghost, Size::Default, theme)
+            .border_1()
+            .border_color(theme.border)
+            .disabled(self.pending)
+            .on_click(cx.listener(|this, _, _, cx| this.rotate(cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(14.))
+                    .text_color(theme.mist)
+                    .child("Requests are signed with a secret that was shown once. Rotate it to get a new one; the old one stops working right away."),
+            )
+            .child(rotate)
             .into_any_element()
     }
 

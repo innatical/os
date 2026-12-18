@@ -1908,6 +1908,14 @@ pub struct Alerts {
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct AlertWebhook {
     pub url: Option<String>,
+    #[serde(default)]
+    pub signed: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct WebhookSecret {
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]

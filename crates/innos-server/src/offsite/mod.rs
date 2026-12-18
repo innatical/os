@@ -222,6 +222,7 @@ pub struct Status {
     pub uploading: bool,
     pub last_upload: Option<u64>,
     pub last_log: Option<u64>,
+    pub logs_shipped: BTreeMap<String, u64>,
     pub last_prune: Option<u64>,
     pub problem: Option<String>,
     pub waiting: usize,

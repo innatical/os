@@ -177,7 +177,23 @@ impl Mesh {
                 ])
                 .await?;
         }
-        let networks = server.services.service_networks().await?;
+        let mut networks = server.services.service_networks().await?;
+        for job in spec.iter().flat_map(|spec| spec.jobs.keys()) {
+            let network = crate::services::service_network(job);
+            if networks.contains(job) {
+                continue;
+            }
+            match server
+                .services
+                .docker(&["network", "create", "--driver", "bridge", &network])
+                .await
+            {
+                Ok(_) => {
+                    networks.insert(job.clone());
+                }
+                Err(error) => tracing::warn!(%error, job, "making a job's network"),
+            }
+        }
         let mut ips = HashMap::new();
         for service in wanted.keys() {
             let reachers = spec.as_ref().and_then(|spec| spec.reachers(service));

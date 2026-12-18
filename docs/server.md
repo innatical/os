@@ -107,6 +107,35 @@ Everything is encrypted on the server before it's sent, so the storage provider 
 
 If you lose a server or a whole cluster, install innatical OS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
 
+## Monitoring
+
+### Prometheus
+
+Each server serves metrics in the Prometheus text format at `/metrics`, on the same address you open the control panel at. They cover each service's containers, each database's role and replication, backups, offsite copies, alerts, the cluster's leader and quorum, and the host's processor, memory and disks. `/metrics/cluster` asks every server in the cluster at once, labels each one by server, and adds how many bytes each database standby is behind its writer.
+
+Scrapes need the cluster's scrape token, which an admin can read from `GET /api/metrics/token` and replace with `POST /api/metrics/token`. Send it as a bearer token:
+
+```yaml
+scrape_configs:
+  - job_name: innos
+    scheme: https
+    authorization:
+      credentials: innm_...
+    static_configs:
+      - targets: ["docky.your-tailnet.ts.net"]
+```
+
+A server that isn't linked to Cloud uses a self-signed certificate at home, so either trust it in `tls_config` or scrape it over Tailscale.
+
+### Alert webhooks
+
+When you set an alert webhook, innatical OS makes a signing secret and shows it once. Every request it sends carries an `X-Innos-Timestamp` header with the time in Unix seconds and an `X-Innos-Signature` header of the form `sha256=<hex>`. To check a request, compute the HMAC-SHA256 of the timestamp, a dot and the raw request body, using the whole secret as the key, and compare its hex digest with the header in constant time. Reject requests whose timestamp is more than five minutes old so a captured request can't be replayed. You can rotate the secret in Settings, under Alerts, and the old one stops working right away.
+
+```python
+expected = "sha256=" + hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+ok = hmac.compare_digest(expected, signature) and abs(time.time() - int(timestamp)) < 300
+```
+
 ## Running services in a cluster
 
 Your own services run with no extra privileges. innatical OS turns on `no-new-privileges`, drops the `NET_RAW`, `MKNOD` and `AUDIT_WRITE` capabilities, and keeps each copy's logs to 100 MB. To drop every capability and add back only the ones a service needs, list them:
@@ -123,7 +152,22 @@ reached_by = ["web"]
 
 `registry` signs in to a private registry before pulling, using one of the service's secrets as the password. `reached_by` limits which services can connect to this one. Without it, every service can, except for databases, which only the services that list them in `databases` can reach. Each service sits on its own network, so it can't reach another service's containers directly either. A service picks up these rules the next time it's deployed.
 
+When a service without volumes is updated, each server starts the new copy next to the old one and stops the old one once the new one is healthy, so the update causes no downtime. If the new copy never becomes healthy, the old one keeps running. Set `surge = false` on a service that must never run twice at once, and it stops before it starts again instead. Services with volumes and numbered copies always do that.
+
 A copy that fails its health check for a minute is restarted. When a server goes offline, a service without volumes gets a fresh copy on another server after a minute, and a service with volumes is restored from its latest backup after `heal_after`, which is ten minutes by default.
+
+Some services need to know which copy they are, like a bot that splits its work into shards. Set `numbered = true`, and each copy gets `INNOS_COPY`, a number from 0, and `INNOS_COPIES`, the total. You can also use them inside `env`:
+
+```toml
+[services.gateway]
+background = true
+image = "ghcr.io/acme/gateway:2.1"
+copies = 4
+numbered = true
+env = { SHARD_ID = "${INNOS_COPY}", SHARD_COUNT = "${INNOS_COPIES}" }
+```
+
+Every number runs exactly once. A copy keeps its number when other servers come and go, so only the copies that were on a lost server move. A numbered service without ports can run up to 20 copies and stacks several on one server when there are more copies than servers. A service with ports still runs one copy per server.
 
 ### Databases
 
@@ -143,6 +187,32 @@ Connections to Postgres use TLS, and the server's certificate is checked. Each s
 `settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innatical OS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
 
 A server that loses touch with the rest of the cluster makes its databases read-only after eight seconds and stops passing connections to them. If that doesn't work, it pauses the database until the cluster is back. A standby only takes over after 25 seconds, so the old writer has always stopped first. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
+
+### Scheduled jobs
+
+A job runs a container on a schedule and stops when its command ends. Jobs take `image` or `build`, `command`, `env`, `secrets` and `databases` just like services, and they get the same locked-down settings and database connections.
+
+```toml
+[jobs.cleanup]
+image = "ghcr.io/acme/tools:2"
+command = ["cleanup", "--older-than", "30d"]
+schedule = "0 3 * * *"
+timezone = "Europe/London"
+timeout = "30m"
+secrets = ["API_TOKEN"]
+databases = { main = "api" }
+
+[jobs.report]
+from = "api"
+command = "bin/report"
+schedule = "@hourly"
+```
+
+`schedule` uses the five cron fields, or a shortcut like `@daily`, and follows UTC unless you set `timezone`. `from` runs a job with one of your services' images, environment, secrets and databases, so you only need to give it a command. A job that runs past its `timeout`, which is an hour by default, is stopped. `on` limits which servers a job runs on, in the same way as for services.
+
+Each time a job is due, it runs once on a single server. A new run is skipped while the last one is still going, unless you set `overlap = "allow"`. If the cluster was down when a job was due, it runs once when the cluster is back, however many times it was missed.
+
+The last 20 runs of each job are kept with their exit code and the end of their log, and a failed run raises an alert. `GET /api/deploy/jobs` lists jobs with their runs, and `POST /api/deploy/jobs/{name}/run` runs one now.
 
 ## Autoscaling
 

@@ -269,7 +269,9 @@ impl Gate {
                 Some((upstream, target.embed))
             }
         };
-        if service.is_none() && (developer(&ask) || dav::relative(ask.uri.path()).is_some()) {
+        if service.is_none()
+            && (developer(&ask) || scraper(&ask) || dav::relative(ask.uri.path()).is_some())
+        {
             let mut request = request;
             request.extensions_mut().insert(ConnectInfo(client));
             let response = self
@@ -698,6 +700,17 @@ fn developer(ask: &Ask) -> bool {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|token| token.starts_with(crate::access::DEV_TOKEN_PREFIX))
+}
+
+fn scraper(ask: &Ask) -> bool {
+    ask.method == Method::GET
+        && matches!(ask.uri.path(), "/metrics" | "/metrics/cluster")
+        && crate::metrics::scrape_token(
+            ask.headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+        )
+        .is_some()
 }
 
 const SHORT_CLIP: u64 = 16 * 1024 * 1024;

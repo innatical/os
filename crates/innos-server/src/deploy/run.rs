@@ -97,7 +97,13 @@ pub(super) async fn ask(server: &Hosted, on: u64, path: &str) -> Result<Value> {
         .map_err(|_| unanswered())?
 }
 
-async fn send(server: &Hosted, on: u64, method: &str, path: String, body: Value) -> Result<()> {
+pub(super) async fn send(
+    server: &Hosted,
+    on: u64,
+    method: &str,
+    path: String,
+    body: Value,
+) -> Result<()> {
     relayed(server, on, &robot(), client(), method, path, Some(body)).await?;
     Ok(())
 }
@@ -106,7 +112,7 @@ pub async fn world(server: &Hosted) -> Result<World> {
     world_seen(server, true).await
 }
 
-async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
+pub(super) async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
     let view = server.cluster.view().await?.ok_or(AppError::Api(
         axum::http::StatusCode::NOT_FOUND,
         "no_cluster",
@@ -115,6 +121,7 @@ async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
     let now = Instant::now();
     let mut world = World {
         placed: state.placed,
+        numbers: state.numbers,
         retired: state.retired,
         hurry: state.hurry,
         writers: state
@@ -294,11 +301,11 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
     } else {
         None
     };
-    for (service, wanted) in &spec.services {
-        if wanted.secrets.is_empty() {
+    for (service, wanted, _) in spec.users() {
+        if wanted.is_empty() {
             continue;
         }
-        match server.vaults.resolve_for(service, &wanted.secrets).await {
+        match server.vaults.resolve_for(service, wanted).await {
             Ok(values) => {
                 found.values.insert(service.clone(), values);
             }
@@ -334,9 +341,8 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
             }
         }
     }
-    for (service, wanted) in &spec.services {
-        let uses: Option<Vec<_>> = wanted
-            .databases
+    for (service, _, databases) in spec.users() {
+        let uses: Option<Vec<_>> = databases
             .iter()
             .map(|(db, grant)| {
                 let engine = spec.services.get(db)?.database.as_ref()?.engine;
@@ -647,7 +653,7 @@ fn timezone() -> String {
         .unwrap_or_default()
 }
 
-fn repo_ref(state: &DeployState) -> Result<Value> {
+pub(super) fn repo_ref(state: &DeployState) -> Result<Value> {
     let repo = state
         .git
         .as_ref()
@@ -675,8 +681,10 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
         (Some(Source::Store(id)), Some(catalog)) => Some(catalog.service(id)?),
         _ => None,
     };
-    let deploy_info = |revision: Option<&String>| -> Result<Value> {
+    let deploy_info = |on: u64| -> Result<Value> {
         let wanted = wanted.ok_or_else(|| AppError::internal("not in the deploy"))?;
+        let numbers = now.plan.numbers.get(service);
+        let revision = super::plan::revision_on(world.revisions.get(service), numbers, on);
         let repo = match wanted.from_repo() {
             true => Some(repo_ref(state)?),
             false => None,
@@ -695,6 +703,9 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             "database_tls": wanted.database.is_some() && wanted.tls,
             "secrets": now.secrets.for_service(service),
             "env": now.secrets.env.get(service).cloned().unwrap_or_default(),
+            "numbers": numbers.map(|n| super::plan::numbers_on(Some(n), on)),
+            "copies": wanted.copies,
+            "surge": wanted.surge,
         }))
     };
     let prepare = |on: u64| async move {
@@ -707,7 +718,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
     match step {
         Step::Install { on, version, .. } => {
             let wanted = wanted.ok_or_else(|| AppError::internal("not in the deploy"))?;
-            let deploy = deploy_info(world.revisions.get(service))?;
+            let deploy = deploy_info(*on)?;
             let body = match (&wanted.source, store_service) {
                 (Source::Store(_), Some(store)) => {
                     let version = match version {
@@ -743,7 +754,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             placed(server, world, service, &[*on], &[]).await
         }
         Step::Update { on, revision, .. } => {
-            let mut body = deploy_info(world.revisions.get(service))?;
+            let mut body = deploy_info(*on)?;
             if revision.is_none() {
                 body["repo"] = Value::Null;
                 body["container"] = Value::Null;
@@ -1129,6 +1140,18 @@ pub async fn round(server: &Node) -> Result<()> {
     }
     if noted {
         now.plan = plan(&now.spec, &now.world);
+    }
+    for (service, numbers) in now.plan.numbers.clone() {
+        if now.world.numbers.get(&service) != Some(&numbers) {
+            server
+                .cluster
+                .deploy_change(DeployChange::Numbers {
+                    service: service.clone(),
+                    numbers: numbers.clone(),
+                })
+                .await?;
+            now.world.numbers.insert(service, numbers);
+        }
     }
     for service in now.state.hurry.clone() {
         let lost = super::plan::holders(&now.world, &service).iter().any(|s| !s.up);

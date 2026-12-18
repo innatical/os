@@ -238,6 +238,32 @@ impl Services {
         Ok((dir, meta))
     }
 
+    pub async fn latest_backups(&self) -> Result<BTreeMap<String, u64>> {
+        let mut latest = BTreeMap::new();
+        let Ok(mut services) = fs::read_dir(self.backups_dir()).await else {
+            return Ok(latest);
+        };
+        while let Some(service) = services.next_entry().await? {
+            let name = service.file_name().to_string_lossy().into_owned();
+            if !valid_name(&name) {
+                continue;
+            }
+            let mut entries = fs::read_dir(service.path()).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let Some(at) = id.parse::<u64>().ok().filter(|_| valid_id(&id)) else {
+                    continue;
+                };
+                if !fs::try_exists(entry.path().join(META)).await.unwrap_or(false) {
+                    continue;
+                }
+                let newest = latest.entry(name.clone()).or_insert(at);
+                *newest = (*newest).max(at);
+            }
+        }
+        Ok(latest)
+    }
+
     pub async fn backups(&self) -> Result<Vec<Backup>> {
         let mut found = Vec::new();
         let Ok(mut services) = fs::read_dir(self.backups_dir()).await else {

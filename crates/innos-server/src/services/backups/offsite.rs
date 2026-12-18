@@ -415,6 +415,9 @@ impl Services {
                 state.sent.insert(format!("{}/{file}", service.name));
                 self.offsite.save(&state).await;
                 shipped_any = true;
+                self.offsite.update(|s| {
+                    s.logs_shipped.insert(service.name.clone(), innos::now());
+                });
             }
         }
         if shipped_any {

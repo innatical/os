@@ -331,6 +331,34 @@ impl Api {
             .await
     }
 
+    pub async fn alerts(&self) -> Result<Alerts> {
+        self.get("/alerts").await
+    }
+
+    pub async fn dismiss_alert(&self, server: &str, id: &str) -> Result<serde_json::Value> {
+        let server = if server.is_empty() { "local" } else { server };
+        self.post(&format!("/alerts/{server}/{id}/dismiss"), serde_json::json!({}))
+            .await
+    }
+
+    pub async fn alert_webhook(&self) -> Result<AlertWebhook> {
+        self.get("/alerts/webhook").await
+    }
+
+    pub async fn set_alert_webhook(&self, url: &str) -> Result<serde_json::Value> {
+        self.put("/alerts/webhook", serde_json::json!({ "url": url }))
+            .await
+    }
+
+    pub async fn remove_alert_webhook(&self) -> Result<serde_json::Value> {
+        self.delete("/alerts/webhook").await
+    }
+
+    pub async fn test_alert_webhook(&self, url: Option<&str>) -> Result<serde_json::Value> {
+        self.post("/alerts/webhook/test", serde_json::json!({ "url": url }))
+            .await
+    }
+
     pub async fn offsite(&self) -> Result<Offsite> {
         self.get("/backups/offsite").await
     }
@@ -455,6 +483,32 @@ impl Api {
             .map(drop)
     }
 
+    pub async fn bluetooth(&self) -> Result<Bluetooth> {
+        self.get("/bluetooth").await
+    }
+
+    pub async fn set_bluetooth(&self, enabled: bool) -> Result<()> {
+        self.put::<serde_json::Value>("/bluetooth", serde_json::json!({ "enabled": enabled }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn scan_bluetooth(&self) -> Result<()> {
+        self.post::<serde_json::Value>("/bluetooth/scan", serde_json::json!({}))
+            .await
+            .map(drop)
+    }
+
+    /// Runs `pair`, `connect`, `disconnect` or `forget` on a Bluetooth device.
+    pub async fn bluetooth_device(&self, action: &str, address: &str) -> Result<()> {
+        self.post::<serde_json::Value>(
+            &format!("/bluetooth/{action}"),
+            serde_json::json!({ "address": address }),
+        )
+        .await
+        .map(drop)
+    }
+
     pub async fn scan_wifi(&self) -> Result<()> {
         self.post::<serde_json::Value>("/network/wifi/scan", serde_json::json!({}))
             .await
@@ -505,6 +559,10 @@ impl Api {
 
     pub async fn start_desktop(&self) -> Result<serde_json::Value> {
         self.post("/desktop/session", serde_json::json!({})).await
+    }
+
+    pub async fn end_desktop(&self) -> Result<()> {
+        self.delete::<serde_json::Value>("/desktop/session").await.map(drop)
     }
 
     pub async fn setup(&self, code: &str, username: &str, password: &str) -> Result<String> {
@@ -598,6 +656,11 @@ impl Api {
             .await?;
         self.set_token(Some(token.token.clone()));
         Ok(token.token)
+    }
+
+    pub async fn wallpaper(&self, style: &str, accent: &str, dark: bool, width: u32) -> Result<Vec<u8>> {
+        let path = format!("/wallpaper?style={style}&accent={accent}&dark={dark}&width={width}");
+        self.bytes(&path, Some(8 * 1024 * 1024)).await
     }
 
     pub async fn system(&self) -> Result<System> {

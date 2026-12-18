@@ -41,6 +41,7 @@ pub struct Activity {
     pub unused: BTreeMap<String, Vec<String>>,
     pub checked_at: Option<u64>,
     pub git: Option<Pulled>,
+    pub databases: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -61,6 +62,7 @@ pub struct Deployer {
     retry: Arc<Mutex<Retries>>,
     activity: Mutex<Activity>,
     accounts: Mutex<BTreeMap<String, (String, Instant)>>,
+    positions: Mutex<BTreeMap<String, u64>>,
     pub scaler: super::scale::Scaler,
     pub autoscaler: crate::autoscale::Autoscaler,
 }
@@ -79,8 +81,20 @@ fn client() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
+const ASK_WAIT: Duration = Duration::from_secs(10);
+
+fn unanswered() -> AppError {
+    AppError::Api(axum::http::StatusCode::BAD_GATEWAY, "server_unreachable")
+}
+
 pub(super) async fn ask(server: &Hosted, on: u64, path: &str) -> Result<Value> {
-    relayed_json(relayed(server, on, &robot(), client(), "GET", path.to_owned(), None).await?).await
+    let asked = async {
+        relayed_json(relayed(server, on, &robot(), client(), "GET", path.to_owned(), None).await?)
+            .await
+    };
+    tokio::time::timeout(ASK_WAIT, asked)
+        .await
+        .map_err(|_| unanswered())?
 }
 
 async fn send(server: &Hosted, on: u64, method: &str, path: String, body: Value) -> Result<()> {
@@ -89,6 +103,10 @@ async fn send(server: &Hosted, on: u64, method: &str, path: String, body: Value)
 }
 
 pub async fn world(server: &Hosted) -> Result<World> {
+    world_seen(server, true).await
+}
+
+async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
     let view = server.cluster.view().await?.ok_or(AppError::Api(
         axum::http::StatusCode::NOT_FOUND,
         "no_cluster",
@@ -157,10 +175,22 @@ pub async fn world(server: &Hosted) -> Result<World> {
     }))
     .await;
     for (id, services, backups) in asked {
-        let services = services.map_err(|error| {
-            tracing::debug!(%error, server = id, "listing services for a deploy");
-            AppError::Api(axum::http::StatusCode::BAD_GATEWAY, "server_unreachable")
-        })?;
+        let services = match services {
+            Ok(services) => services,
+            Err(error) if strict => {
+                tracing::debug!(%error, server = id, "listing services for a deploy");
+                return Err(AppError::Api(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "server_unreachable",
+                ));
+            }
+            Err(_) => {
+                if let Some(member) = world.servers.iter_mut().find(|s| s.id == id) {
+                    member.up = false;
+                }
+                continue;
+            }
+        };
         world.listed.insert(id);
         let installed = services
             .as_array()
@@ -451,6 +481,10 @@ pub struct Current {
 }
 
 pub async fn current(server: &Hosted) -> Result<Option<Current>> {
+    current_seen(server, true).await
+}
+
+async fn current_seen(server: &Hosted, strict: bool) -> Result<Option<Current>> {
     let Some(state) = server.cluster.deploy_state().await else {
         return Ok(None);
     };
@@ -461,7 +495,7 @@ pub async fn current(server: &Hosted) -> Result<Option<Current>> {
         None if state.retired.is_empty() => return Ok(None),
         None => Spec::default(),
     };
-    let mut world = world(server).await?;
+    let mut world = world_seen(server, strict).await?;
     let found = secrets(server, &spec).await;
     found.fill(&mut world);
     world.revisions = revisions(&spec, &state, &found);
@@ -943,6 +977,33 @@ pub async fn keep_deployed(server: Node) {
     }
 }
 
+const WRITERS_EVERY: Duration = Duration::from_secs(5);
+
+pub async fn keep_databases(server: Node) {
+    let mut tick = interval(WRITERS_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if !server.cluster.leading().await {
+            if let Err(error) = server.services.alerts.forget("cluster:").await {
+                tracing::warn!(%error, "handing database alerts to the new leader");
+            }
+            continue;
+        }
+        let now = match current_seen(&server, false).await {
+            Ok(Some(now)) => now,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "reading the cluster for database writers");
+                continue;
+            }
+        };
+        if let Err(error) = keep_writers(&server, &now).await {
+            tracing::warn!(%error, "keeping database writers");
+        }
+    }
+}
+
 pub async fn round(server: &Node) -> Result<()> {
     if let Some(deployed) = server
         .cluster
@@ -1032,9 +1093,6 @@ pub async fn round(server: &Node) -> Result<()> {
         tracing::warn!(%error, "scaling services");
     }
     crate::autoscale::adjust(server, &now).await;
-    if let Err(error) = keep_writers(server, &now).await {
-        tracing::debug!(%error, "keeping database writers");
-    }
     keep_accounts(server, &now).await;
     let blocked: Vec<String> = now
         .spec
@@ -1110,6 +1168,21 @@ pub async fn round(server: &Node) -> Result<()> {
 }
 
 const DRIFT: Duration = Duration::from_secs(45);
+const TAKEOVER_MARGIN: Duration = Duration::from_secs(25);
+
+fn most_caught_up(
+    roles: &BTreeMap<u64, crate::databases::Stats>,
+    wanted: impl Fn(&crate::databases::Stats) -> bool,
+) -> Option<(&u64, &crate::databases::Stats)> {
+    roles
+        .iter()
+        .filter(|(_, stats)| wanted(stats))
+        .max_by_key(|(id, stats)| (stats.position, stats.following, std::cmp::Reverse(**id)))
+}
+
+async fn keep_slots(server: &Hosted, service: &str, writer: u64, standbys: Vec<u64>) -> Result<()> {
+    role(server, writer, service, "prepare", json!({ "standbys": standbys })).await
+}
 const RETRY_CAP: Duration = Duration::from_secs(30 * 60);
 
 async fn database_roles(
@@ -1134,14 +1207,19 @@ async fn database_roles(
 }
 
 async fn role(server: &Hosted, on: u64, service: &str, action: &str, body: Value) -> Result<()> {
-    send(
-        server,
-        on,
-        "POST",
-        format!("/api/services/{service}/database/{action}"),
-        body,
-    )
-    .await
+    let path = format!("/api/services/{service}/database/{action}");
+    let wait = match action {
+        "follow" => None,
+        "promote" => Some(Duration::from_secs(90)),
+        _ => Some(Duration::from_secs(30)),
+    };
+    let sent = send(server, on, "POST", path, body);
+    match wait {
+        Some(wait) => tokio::time::timeout(wait, sent)
+            .await
+            .map_err(|_| unanswered())?,
+        None => sent.await,
+    }
 }
 
 async fn set_writer(server: &Hosted, service: &str, to: u64, from: Option<u64>) -> Result<()> {
@@ -1248,7 +1326,48 @@ async fn keep_accounts(server: &Hosted, now: &Current) {
         .retain(|db, _| now.spec.services.contains_key(db));
 }
 
+fn named(now: &Current, id: u64) -> String {
+    now.world
+        .servers
+        .iter()
+        .find(|s| s.id == id)
+        .map_or_else(|| id.to_string(), |s| s.name.clone())
+}
+
+async fn note(
+    server: &Node,
+    still: &mut BTreeSet<String>,
+    after: Duration,
+    raise: crate::alerts::Raise<'_>,
+) {
+    still.insert(raise.key.clone());
+    if let Err(error) = server.services.alerts.raise_after(raise, after).await {
+        tracing::warn!(%error, "keeping an alert");
+    }
+}
+
+async fn tell(server: &Node, raise: crate::alerts::Raise<'_>) {
+    if let Err(error) = server.services.alerts.event(raise).await {
+        tracing::warn!(%error, "noting an alert");
+    }
+}
+
 async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
+    let mut still = BTreeSet::new();
+    let result = keep_writers_noting(server, now, &mut still).await;
+    if let Err(error) = server.services.alerts.keep_only("cluster:db:", &still).await {
+        tracing::warn!(%error, "resolving database alerts");
+    }
+    result
+}
+
+async fn keep_writers_noting(
+    server: &Node,
+    now: &Current,
+    still: &mut BTreeSet<String>,
+) -> Result<()> {
+    use crate::alerts::{Raise, Severity};
+    let mut warnings: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (service, wanted) in &now.spec.services {
         if wanted.database.is_none() {
             continue;
@@ -1261,12 +1380,17 @@ async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
             .get(service)
             .and_then(|w| holders.iter().find(|s| s.id == w.server).map(|s| (w, *s)));
         let Some((writer, at)) = current else {
-            let pick = roles
-                .iter()
-                .find(|(_, s)| !s.standby)
-                .or_else(|| roles.iter().next());
+            tracing::info!(
+                service,
+                writer = ?now.state.writers.get(service).map(|w| w.server),
+                holders = ?holders.iter().map(|s| (s.id, s.up)).collect::<Vec<_>>(),
+                roles = ?roles.iter().map(|(id, s)| (*id, s.standby, s.following, s.position)).collect::<Vec<_>>(),
+                "choosing a database writer"
+            );
+            let pick = most_caught_up(&roles, |s| !s.standby)
+                .or_else(|| most_caught_up(&roles, |s| s.standby));
             if let Some((id, stats)) = pick {
-                if stats.standby {
+                if stats.standby || stats.fenced {
                     role(server, *id, service, "promote", json!({})).await?;
                 }
                 set_writer(server, service, *id, None).await?;
@@ -1274,31 +1398,136 @@ async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
             continue;
         };
         if !at.up {
-            let due = now.state.hurry.contains(service)
-                || wanted
-                    .heal_after
-                    .is_some_and(|after| at.offline_for >= after);
+            let name = named(now, at.id);
+            note(
+                server,
+                still,
+                Duration::from_secs(60),
+                Raise {
+                    key: format!("cluster:db:{service}:down"),
+                    kind: "database",
+                    severity: Severity::Bad,
+                    title: format!("{service} can't save changes"),
+                    text: format!("Server {name}, which takes its writes, is offline."),
+                    service: Some(service),
+                    server: Some(name),
+                },
+            )
+            .await;
+            let due = at.offline_for >= TAKEOVER_MARGIN
+                && (now.state.hurry.contains(service)
+                    || wanted.heal_after.is_some_and(|after| at.offline_for >= after));
             if !due || wanted.running() < 2 {
+                tracing::info!(service, offline = ?at.offline_for, "the database writer is offline; waiting before a standby takes over");
                 continue;
             }
-            let Some((id, _)) = roles.iter().find(|(_, s)| s.standby) else {
+            let Some((id, stats)) = most_caught_up(&roles, |s| s.standby && !s.fenced) else {
+                tracing::warn!(
+                    service,
+                    roles = ?roles.iter().map(|(id, s)| (*id, s.standby, s.following, s.fenced)).collect::<Vec<_>>(),
+                    "the database writer is offline, but no standby is ready to take over"
+                );
                 continue;
             };
-            tracing::warn!(service, from = at.id, to = id, "a standby is taking over");
+            let last = server.deployer.positions.lock().unwrap().get(service).copied();
+            let behind = match (last, stats.position) {
+                (Some(last), Some(position)) => Some(last.saturating_sub(position)),
+                _ => None,
+            };
+            tracing::warn!(service, from = at.id, to = id, ?behind, "a standby is taking over");
             role(server, *id, service, "promote", json!({})).await?;
             set_writer(server, service, *id, Some(writer.server)).await?;
+            let (from, to) = (named(now, at.id), named(now, *id));
+            let lost = match behind {
+                Some(bytes) if bytes > 0 => format!(
+                    " At least {} of changes hadn't reached it. They'll be kept in a backup on {from} when it's back.",
+                    crate::alerts::size(bytes)
+                ),
+                _ => format!(" Any changes {from} took after it lost touch will be kept in a backup there when it's back."),
+            };
+            tell(
+                server,
+                Raise {
+                    key: format!("cluster:db:{service}:takeover"),
+                    kind: "database",
+                    severity: Severity::Warn,
+                    title: format!("{to} took over writes for {service}"),
+                    text: format!("{from} went offline, so the copy on {to} now takes writes.{lost}"),
+                    service: Some(service),
+                    server: Some(to),
+                },
+            )
+            .await;
+            let standbys: Vec<u64> = roles.keys().copied().filter(|s| s != id).collect();
+            if let Err(error) = keep_slots(server, service, *id, standbys).await {
+                tracing::warn!(%error, service, "keeping standby slots after a takeover");
+            }
             continue;
         }
         let Some(writing) = roles.get(&at.id) else {
             continue;
         };
-        if writing.standby {
+        if writing.standby || writing.fenced {
             role(server, at.id, service, "promote", json!({})).await?;
             continue;
         }
+        if let Some(position) = writing.position {
+            server.deployer.positions.lock().unwrap().insert(service.clone(), position);
+        }
+        let notes = warnings.entry(service.clone()).or_default();
+        if writing.archive_failing {
+            notes.push(format!("Server {} can't save its database change log, so restoring to a point in time may not work.", at.id));
+        }
+        for (id, stats) in &roles {
+            if !stats.archive_failing {
+                continue;
+            }
+            let name = named(now, *id);
+            note(
+                server,
+                still,
+                Duration::from_secs(120),
+                Raise {
+                    key: format!("cluster:db:{service}:archive:{id}"),
+                    kind: "database",
+                    severity: Severity::Bad,
+                    title: format!("{service} can't save its change log on {name}"),
+                    text: "Restoring to a point in time may not work until this is fixed. Check that the server has free disk space.".into(),
+                    service: Some(service),
+                    server: Some(name),
+                },
+            )
+            .await;
+        }
+        if wanted.running() >= 2 && !roles.iter().any(|(id, s)| *id != at.id && s.standby && s.following) {
+            note(
+                server,
+                still,
+                Duration::from_secs(300),
+                Raise {
+                    key: format!("cluster:db:{service}:nostandby"),
+                    kind: "database",
+                    severity: Severity::Warn,
+                    title: format!("{service} has no up-to-date copy"),
+                    text: format!("Only {} has the latest changes, so losing it would lose data.", named(now, at.id)),
+                    service: Some(service),
+                    server: None,
+                },
+            )
+            .await;
+        }
+        let standbys: Vec<u64> = holders
+            .iter()
+            .map(|s| s.id)
+            .filter(|id| *id != at.id)
+            .collect();
+        let mut slots_checked = false;
         for (id, stats) in &roles {
             if *id == at.id {
                 continue;
+            }
+            if stats.archive_failing {
+                notes.push(format!("Server {id} can't save its database change log."));
             }
             let key = (service.clone(), *id);
             let healthy = stats.standby && stats.following;
@@ -1312,6 +1541,46 @@ async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
                     !stats.standby || since.elapsed() >= DRIFT
                 }
             };
+            let postgres = wanted
+                .database
+                .as_ref()
+                .is_some_and(|d| d.engine == crate::databases::Engine::Postgres);
+            if healthy && postgres && stats.slot.is_none() {
+                let adopted = async {
+                    keep_slots(server, service, at.id, standbys.clone()).await?;
+                    role(server, *id, service, "slot", json!({ "server_id": id })).await
+                }
+                .await;
+                match adopted {
+                    Ok(()) => tracing::info!(service, server = id, "the standby now keeps its place on the writer"),
+                    Err(error) => tracing::warn!(%error, service, server = id, "giving the standby a slot"),
+                }
+            }
+            if !healthy {
+                notes.push(format!("The standby on server {id} isn't keeping up."));
+                let name = named(now, *id);
+                note(
+                    server,
+                    still,
+                    Duration::from_secs(180),
+                    Raise {
+                        key: format!("cluster:db:{service}:standby:{id}"),
+                        kind: "database",
+                        severity: Severity::Warn,
+                        title: format!("The copy of {service} on {name} isn't keeping up"),
+                        text: "It's being rebuilt from the copy that takes writes.".into(),
+                        service: Some(service),
+                        server: Some(name),
+                    },
+                )
+                .await;
+                if stats.standby && !slots_checked {
+                    slots_checked = true;
+                    if let Err(error) = keep_slots(server, service, at.id, standbys.clone()).await {
+                        tracing::warn!(%error, service, "keeping standby slots");
+                    }
+                }
+            }
             let waiting = server
                 .deployer
                 .retry
@@ -1329,9 +1598,34 @@ async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
                 server.deployer.seeding.clone(),
             );
             let follower = *id;
+            if (!stats.standby || stats.fenced)
+                && !server.deployer.retry.lock().unwrap().contains_key(&key)
+            {
+                tracing::warn!(
+                    service,
+                    server = follower,
+                    writer,
+                    "a second copy accepted changes; it's backed up before it follows the writer again"
+                );
+                let name = named(now, follower);
+                tell(
+                    &server,
+                    Raise {
+                        key: format!("cluster:db:{service}:diverged:{follower}"),
+                        kind: "database",
+                        severity: Severity::Warn,
+                        title: format!("The copy of {service} on {name} may have changes the others don't"),
+                        text: format!("It was backed up on {name} before it started following {} again.", named(now, writer)),
+                        service: Some(&service),
+                        server: Some(name),
+                    },
+                )
+                .await;
+            }
+            let standbys = standbys.clone();
             tokio::spawn(async move {
                 let result = async {
-                    role(&server, writer, &service, "prepare", json!({})).await?;
+                    keep_slots(&server, &service, writer, standbys).await?;
                     role(
                         &server,
                         follower,
@@ -1368,6 +1662,8 @@ async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
             });
         }
     }
+    warnings.retain(|_, notes| !notes.is_empty());
+    server.deployer.activity.lock().unwrap().databases = warnings;
     Ok(())
 }
 
@@ -1419,6 +1715,39 @@ pub async fn switch_writer(server: &Hosted, service: &str, to: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_off_writer_is_read_only_before_a_standby_takes_over() {
+        let worst_fence = crate::cluster::PEER_SILENCE
+            + crate::fence::FENCE_AFTER
+            + Duration::from_secs(1)
+            + Duration::from_secs(5);
+        assert!(worst_fence < TAKEOVER_MARGIN);
+    }
+
+    #[test]
+    fn the_most_caught_up_standby_takes_over() {
+        use crate::databases::Stats;
+        let standby = |position: Option<u64>, following: bool| Stats {
+            standby: true,
+            following,
+            position,
+            ..Stats::default()
+        };
+        let roles = BTreeMap::from([
+            (1, standby(Some(500), false)),
+            (2, standby(Some(900), false)),
+            (3, standby(None, true)),
+            (4, Stats { fenced: true, ..standby(Some(990), false) }),
+        ]);
+        let picked = most_caught_up(&roles, |s| s.standby && !s.fenced).map(|(id, _)| *id);
+        assert_eq!(picked, Some(2));
+        let primaries = BTreeMap::from([
+            (1, Stats { position: Some(10), ..Stats::default() }),
+            (2, Stats { position: Some(70_000), ..Stats::default() }),
+        ]);
+        assert_eq!(most_caught_up(&primaries, |s| !s.standby).map(|(id, _)| *id), Some(2));
+    }
 
     #[test]
     fn fills_store_installs_like_the_service_store_does() {

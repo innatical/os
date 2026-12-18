@@ -1,3 +1,5 @@
+pub use innos_look::Wallpaper;
+
 use crate::color::Color;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +25,15 @@ impl Accent {
             soft: Color::from_oklch((l + 0.17).clamp(0.74, 0.88), c * 0.62, h),
             dark: Color::from_oklch(0.15, (c * 0.2).min(0.042), h),
             light: Color::from_oklch(0.978, (c * 0.06).min(0.014), h),
+        }
+    }
+
+    pub fn look(&self) -> innos_look::Accent {
+        innos_look::Accent {
+            color: self.color.into(),
+            soft: self.soft.into(),
+            dark: self.dark.into(),
+            light: self.light.into(),
         }
     }
 
@@ -138,49 +149,8 @@ impl Theme {
     }
 
     pub fn sky(&self) -> (Color, Color) {
-        if self.dark {
-            (
-                self.accent.dark,
-                self.accent.color.mix_oklch(14.0, self.accent.dark),
-            )
-        } else {
-            (
-                self.accent.soft,
-                self.accent.soft.mix_oklab(55.0, self.accent.light),
-            )
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum Wallpaper {
-    #[default]
-    Lines,
-    Edge,
-    Glow,
-    Aurora,
-    Contours,
-    Waves,
-    Halftone,
-    Grain,
-    Plain,
-    Custom,
-}
-
-impl Wallpaper {
-    pub fn named(name: &str) -> Self {
-        match name {
-            "edge" => Self::Edge,
-            "glow" => Self::Glow,
-            "aurora" => Self::Aurora,
-            "contours" => Self::Contours,
-            "waves" => Self::Waves,
-            "halftone" => Self::Halftone,
-            "grain" => Self::Grain,
-            "plain" => Self::Plain,
-            "custom" => Self::Custom,
-            _ => Self::Lines,
-        }
+        let (top, bottom) = innos_look::sky(&self.accent.look(), self.dark);
+        (top.into(), bottom.into())
     }
 }
 

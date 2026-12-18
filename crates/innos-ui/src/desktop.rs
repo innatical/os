@@ -9,6 +9,7 @@ use crate::{
     FONT, apps, motion,
     backdrop::backdrop,
     bar::{Bar, BarState},
+    control::{ControlCenter, ControlEvent, ControlState, Notice},
     dock::{Dock, DockEvent, DockState, DockWindow, SearchItem},
     home::{HomeScreen, editing_buttons},
     launch::{self, Go},
@@ -355,9 +356,11 @@ pub struct Home {
     menus: Entity<crate::context_menu::ContextMenus>,
     screen: Entity<HomeScreen>,
     shell: bool,
+    lock: Option<Entity<crate::lock::LockScreen>>,
     ready: bool,
     saved: String,
     saving: Option<gpui::Task<()>>,
+    control: Option<Entity<ControlCenter>>,
 }
 
 /// Tells the compositor the colours to frame windows in, and the look the dock should take.
@@ -441,6 +444,17 @@ impl Home {
         let menus = cx.new(|_| crate::context_menu::ContextMenus::default());
         crate::context_menu::register(&menus, cx);
         crate::data::track_jobs(cx);
+        let control = (!shell::present(cx)).then(|| {
+            let this = cx.entity().downgrade();
+            cx.new(|_| {
+                ControlCenter::new(ControlState::default(), move |event, window, cx| {
+                    let this = this.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = this.update(cx, |home, cx| home.on_control(event, window, cx));
+                    });
+                })
+            })
+        });
         let mut home = Self {
             wm,
             dock,
@@ -451,10 +465,21 @@ impl Home {
             menus,
             screen,
             shell: shell::present(cx),
+            lock: None,
             ready: false,
             saved: String::new(),
             saving: None,
+            control,
         };
+        if home.control.is_some() {
+            let this = cx.entity().downgrade();
+            home.bar.update(cx, |bar, _| {
+                bar.on_status(move |cx| {
+                    let _ = this.update(cx, |home, cx| home.set_control(true, cx));
+                });
+            });
+            home.watch_alerts(cx);
+        }
         home.sync(cx);
         if home.shell {
             home.start_shell(cx);
@@ -472,7 +497,7 @@ impl Home {
     }
 
     fn start_shell(&mut self, cx: &mut Context<Self>) {
-        for name in ["bar", "dock"] {
+        for name in ["bar", "dock", "control"] {
             shell::send(serde_json::json!({ "type": "open_layer", "name": name }), cx);
         }
         send_chrome(cx);
@@ -481,7 +506,11 @@ impl Home {
         let windows = shell::request(serde_json::json!({ "type": "windows" }), cx);
         let api = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
-            let nvidia = system.await.ok().is_some_and(|s| s["nvidia_setup"].as_bool() == Some(true));
+            let system = system.await.ok();
+            let nvidia = system.as_ref().is_some_and(|s| s["nvidia_setup"].as_bool() == Some(true));
+            if system.as_ref().is_some_and(|s| s["locked"].as_bool() == Some(true)) {
+                let _ = this.update(cx, |home, cx| home.set_locked(true, cx));
+            }
             let open = windows.await.ok().and_then(|w| w["windows"].as_array().cloned()).unwrap_or_default();
             if !open.iter().any(|w| w["view"].as_bool() == Some(true)) {
                 let saved: serde_json::Value = api.get("/windows").await.unwrap_or_default();
@@ -523,11 +552,23 @@ impl Home {
             });
         })
         .detach();
-        shell::listen(cx, |home: &mut Self, event, cx| {
-            if event["type"].as_str() == Some("windows") {
-                home.save_windows(event, cx);
+        shell::listen(cx, |home: &mut Self, event, cx| match event["type"].as_str() {
+            Some("windows") => home.save_windows(event, cx),
+            Some("locked") => home.set_locked(event["locked"].as_bool() == Some(true), cx),
+            Some("appearance") => {
+                let mode = if event["dark"].as_bool() == Some(true) { crate::prefs::Mode::Dark } else { crate::prefs::Mode::Light };
+                crate::prefs::set_mode(mode, cx);
             }
+            _ => {}
         });
+    }
+
+    fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if locked == self.lock.is_some() {
+            return;
+        }
+        self.lock = locked.then(|| cx.new(crate::lock::LockScreen::new));
+        cx.notify();
     }
 
     fn save_windows(&mut self, event: &serde_json::Value, cx: &mut Context<Self>) {
@@ -623,6 +664,122 @@ impl Home {
         self.sync(cx);
     }
 
+    fn set_control(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(control) = self.control.clone() else { return };
+        let dark = cx.global::<Theme>().dark;
+        control.update(cx, |c, cx| {
+            let mut state = c.state().clone();
+            state.open = open;
+            state.dark = dark;
+            c.set_state(state, cx);
+        });
+        self.bar.update(cx, |bar, cx| {
+            let mut state = bar.state().clone();
+            state.control_open = open;
+            bar.set_state(state, cx);
+        });
+        if open {
+            self.refresh_alerts(cx);
+        }
+    }
+
+    fn watch_alerts(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |home, cx| home.refresh_alerts(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_alerts(&mut self, cx: &mut Context<Self>) {
+        let Some(control) = self.control.clone() else { return };
+        let bar = self.bar.clone();
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |_, cx| {
+            let Ok(found) = api.alerts().await else { return };
+            let notices: Vec<Notice> = found
+                .alerts
+                .into_iter()
+                .filter(|alert| alert.dismissed_at.is_none())
+                .take(50)
+                .map(|alert| Notice {
+                    active: alert.active() && !alert.event(),
+                    urgent: alert.severity == "bad",
+                    at: alert.raised_at,
+                    place: (!alert.server_name.is_empty()).then(|| alert.server_name.clone().into()),
+                    source: alert.server_id.into(),
+                    id: alert.id.into(),
+                    title: alert.title.into(),
+                    text: alert.text.into(),
+                })
+                .collect();
+            let attention = notices.iter().any(|n| n.active);
+            let _ = cx.update(|cx| {
+                control.update(cx, |c, cx| {
+                    let mut state = c.state().clone();
+                    state.notices = notices;
+                    c.set_state(state, cx);
+                });
+                bar.update(cx, |bar, cx| {
+                    let mut state = bar.state().clone();
+                    state.attention = attention;
+                    bar.set_state(state, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss(&mut self, all: bool, source: SharedString, id: SharedString, cx: &mut Context<Self>) {
+        let Some(control) = self.control.clone() else { return };
+        let mut gone = Vec::new();
+        control.update(cx, |c, cx| {
+            let mut state = c.state().clone();
+            state.notices.retain(|n| {
+                let drop = all || (n.source == source && n.id == id);
+                if drop {
+                    gone.push((n.source.clone(), n.id.clone()));
+                }
+                !drop
+            });
+            c.set_state(state, cx);
+        });
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            for (source, id) in gone {
+                let _ = api.dismiss_alert(&source, &id).await;
+            }
+            let _ = this.update(cx, |home, cx| home.refresh_alerts(cx));
+        })
+        .detach();
+    }
+
+    fn on_control(&mut self, event: ControlEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ControlEvent::Close => {
+                self.set_control(false, cx);
+                window.focus(&self.focus, cx);
+            }
+            ControlEvent::Dark(dark) => {
+                let mode = if dark { crate::prefs::Mode::Dark } else { crate::prefs::Mode::Light };
+                crate::prefs::set_mode(mode, cx);
+                self.set_control(true, cx);
+            }
+            ControlEvent::Settings => {
+                self.set_control(false, cx);
+                let key = crate::icon::Builtin::Settings.key().to_owned();
+                self.go(Go::Window(key.into()), window, cx);
+            }
+            ControlEvent::Dismiss { source, id } => self.dismiss(false, source, id, cx),
+            ControlEvent::ClearAll => self.dismiss(true, SharedString::default(), SharedString::default(), cx),
+            _ => {}
+        }
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         let items = items(cx);
         let wm = self.wm.read(cx);
@@ -697,6 +854,9 @@ fn bar_host(host: &SharedString, status: &api::Status) -> (SharedString, bool) {
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(lock) = self.lock.clone() {
+            return div().size_full().child(lock).into_any_element();
+        }
         let theme = *cx.global::<Theme>();
         div()
             .size_full()
@@ -718,6 +878,7 @@ impl Render for Home {
                             .h_10()
                             .child(self.bar.clone()),
                     )
+                    .children(self.control.clone().map(|control| div().absolute().inset_0().child(control)))
             })
             .when(self.screen.read(cx).editing(), |el| {
                 el.child(
@@ -730,6 +891,7 @@ impl Render for Home {
             })
             .child(div().absolute().inset_0().child(self.menus.clone()))
             .child(div().absolute().inset_0().child(self.dialogs.clone()))
+            .into_any_element()
     }
 }
 

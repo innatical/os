@@ -12,7 +12,9 @@ use crate::{
     color::Color,
     data::{self, Query},
     dialog,
-    dock::app_icon,
+    dock::{DockIcon, icon_element},
+    icon::Builtin,
+    launch::installed_look,
     errors::error_text,
     jobs::{job_problem, spinner, step_text},
     parts::{problem, tabular},
@@ -608,6 +610,7 @@ impl Render for AppRow {
             meta = meta.child("On your home network");
         }
 
+        let (shown, look) = installed_look(&app.name, cx);
         let id = |what: &str| SharedString::from(format!("{what}-{}", app.name));
         let mut actions = div()
             .flex()
@@ -689,7 +692,7 @@ impl Render for AppRow {
                             .flex_1()
                             .items_center()
                             .gap_4()
-                            .child(app_icon(&app.name, None, 44., &theme, cx))
+                            .child(icon_element(&look, 44., &theme, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -703,7 +706,7 @@ impl Render for AppRow {
                                                 div()
                                                     .truncate()
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .child(app.name.clone()),
+                                                    .child(shown),
                                             )
                                             .children(app.server_name.clone().map(|name| {
                                                 div()
@@ -956,6 +959,7 @@ impl Apps {
         data::refresh::<data::Apps>(cx);
         data::refresh::<data::Found>(cx);
         data::watch::<data::Jobs, _>(cx);
+        data::watch::<data::Store, _>(cx);
         data::watch::<data::Remote, _>(cx);
         data::watch::<data::Servers, _>(cx);
         Self {
@@ -967,7 +971,28 @@ impl Apps {
     }
 
     fn found_row(&self, found: &FoundService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (shown, look) = match found.role.as_deref() {
+            Some(role) => (
+                SharedString::from(match role {
+                    "tailscale" => "Tailscale".to_owned(),
+                    "tunnel" => "Cloudflare Tunnel".to_owned(),
+                    "mesh" => match found.project.strip_prefix("innos-mesh-") {
+                        Some(service) => format!("App mesh for {service}"),
+                        None => "App mesh".to_owned(),
+                    },
+                    _ => found.project.clone(),
+                }),
+                DockIcon::Builtin(Builtin::Settings),
+            ),
+            None => installed_look(found.name.as_deref().unwrap_or(&found.project), cx),
+        };
         let blocked = match found.problem.as_deref() {
+            Some("managed") => Some(match found.role.as_deref() {
+                Some("tailscale") => "It gives this server Tailscale access, so it can't be managed here.",
+                Some("tunnel") => "It connects this server to the Cloudflare Tunnel, so it can't be managed here.",
+                Some("mesh") => "It lets apps reach apps on your other servers, so it can't be managed here.",
+                _ => "It can't be managed here.",
+            }),
             Some("compose_file_missing") => {
                 Some("Its Compose file isn't on this server, so it can't be brought in.")
             }
@@ -994,6 +1019,7 @@ impl Apps {
         let from = match found.from.as_str() {
             "casaos" => "From CasaOS",
             "compose" => "From Docker Compose",
+            "innos" => "Run by innatical OS",
             _ => "Started without Docker Compose",
         };
         let meta = if working {
@@ -1039,7 +1065,7 @@ impl Apps {
                             .flex_1()
                             .items_center()
                             .gap_4()
-                            .child(app_icon(&found.project, None, 44., theme, cx))
+                            .child(icon_element(&look, 44., theme, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -1047,7 +1073,7 @@ impl Apps {
                                         div()
                                             .truncate()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(found.project.clone()),
+                                            .child(shown),
                                     )
                                     .child(meta.text_size(px(14.)).text_color(theme.mist)),
                             ),
@@ -1191,7 +1217,7 @@ impl Render for Apps {
                             .flex_col()
                             .gap_1()
                             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Found on this server"))
-                            .child(hint("Containers innatical OS didn't start. Bring them in to manage them here.", &theme)),
+                            .child(hint("Other containers on this server. Bring them in to manage them here.", &theme)),
                     )
                     .child(list),
             );

@@ -16,4 +16,4 @@ web=target/server-ui
 ./scripts/web.sh web "$web"
 docker build -q --target local --build-context bin="${CARGO_TARGET_DIR:-target}/$target/local" \
     --build-context ui="$web" \
-    -f docker/Dockerfile -t innos-dev . >/dev/null
+    -f docker/Dockerfile -t "${INNOS_IMAGE:-innos-dev}" . >/dev/null

@@ -55,6 +55,31 @@ fn offsite_kind(kind: Kind) -> bool {
     matches!(kind, Kind::Scheduled | Kind::Manual)
 }
 
+fn segment(file: &str) -> Option<u64> {
+    if file.len() != 24 || !file.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let log = u64::from_str_radix(&file[8..16], 16).ok()?;
+    let seg = u64::from_str_radix(&file[16..24], 16).ok()?;
+    Some(log * 0x100 + seg)
+}
+
+pub fn gaps(logs: &[RemoteLog]) -> Vec<(u64, u64)> {
+    let mut found: BTreeMap<u64, u64> = BTreeMap::new();
+    for log in logs {
+        if let Some(n) = segment(&log.file) {
+            let at = found.entry(n).or_insert(log.modified);
+            *at = (*at).min(log.modified);
+        }
+    }
+    found
+        .iter()
+        .zip(found.iter().skip(1))
+        .filter(|((a, _), (b, _))| **b > **a + 1)
+        .map(|((_, before), (_, after))| (*before, *after))
+        .collect()
+}
+
 pub fn chain(logs: &[RemoteLog], engine: Engine, base: u64, at: u64) -> Vec<RemoteLog> {
     let after_base = |log: &&RemoteLog| log.modified + HOUR >= base;
     if engine == Engine::Postgres {
@@ -311,6 +336,7 @@ impl Services {
         &self,
         remote: &Remote,
         positions: &Mutex<HashMap<String, (String, u64)>>,
+        written_elsewhere: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
         let fallback = self
             .store
@@ -330,6 +356,9 @@ impl Services {
             let Some(database) = self.database(&service.name).await.filter(Database::rewinds) else {
                 continue;
             };
+            if database.engine == Engine::Postgres && written_elsewhere.contains(&service.name) {
+                continue;
+            }
             self.flush_when_written(&service.name, &database, positions)
                 .await;
             let Ok(listing) = self
@@ -625,12 +654,26 @@ impl Services {
         let logs = self.remote_logs(remote, service).await.ok()?;
         let oldest_log = logs.iter().map(|l| l.modified).min()?;
         let newest_log = logs.iter().map(|l| l.modified).max()?;
-        let oldest_base = backups
+        let bases: Vec<u64> = backups
             .iter()
-            .filter(|b| b.service == service && b.created_at / 1000 + HOUR >= oldest_log)
+            .filter(|b| b.service == service)
             .map(|b| b.created_at / 1000)
+            .collect();
+        let oldest_base = bases
+            .iter()
+            .copied()
+            .filter(|at| at + HOUR >= oldest_log)
             .min()?;
-        Some((oldest_base, newest_log))
+        let Some((before, after)) = gaps(&logs)
+            .into_iter()
+            .rfind(|(_, after)| *after > oldest_base)
+        else {
+            return Some((oldest_base, newest_log));
+        };
+        match bases.iter().copied().filter(|at| *at >= after).min() {
+            Some(base) => Some((base, newest_log)),
+            None => Some((oldest_base, before.max(oldest_base))),
+        }
     }
 
     pub(super) async fn download_logs(
@@ -646,6 +689,14 @@ impl Services {
             .await
             .map_err(crate::failed::compose)?;
         let picked = chain(&logs, engine, base, at);
+        if engine == Engine::Postgres
+            && let Some((before, _)) = gaps(&picked).first()
+        {
+            return Err(crate::failed::compose(format!(
+                "the saved change log is missing a piece after {}, so pick a time before that",
+                crate::databases::plain_time(*before)
+            )));
+        }
         let dir = self
             .backups_dir()
             .join(format!(".logs-{}{PARTIAL}", uuid::Uuid::new_v4().simple()));
@@ -721,6 +772,20 @@ mod tests {
         let files: Vec<&str> = picked.iter().map(|l| l.file.as_str()).collect();
         assert_eq!(files, ["binlog.000002", "binlog.000003"]);
         assert!(picked.iter().all(|l| l.server == "a"));
+    }
+
+    #[test]
+    fn finds_holes_in_the_postgres_change_log() {
+        let logs = vec![
+            log("a", "000000010000000000000001", 100),
+            log("b", "000000010000000000000002", 200),
+            log("a", "0000000100000000000000FF", 300),
+            log("a", "000000010000000100000000", 400),
+            log("a", "000000020000000100000003", 900),
+            log("a", "00000002.history", 10),
+        ];
+        assert_eq!(gaps(&logs), vec![(200, 300), (400, 900)]);
+        assert!(gaps(&logs[..2]).is_empty());
     }
 
     #[test]

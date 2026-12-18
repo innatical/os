@@ -218,9 +218,20 @@ pub struct Layer {
     pub name: String,
     pub window: Window,
     pub input: Vec<Rect>,
+    pub backdrop: Option<innos_desktop_protocol::Backdrop>,
 }
 
-const NATIVE_LAYERS: [&str; 2] = ["dock", "bar"];
+impl Layer {
+    fn rank(&self) -> u8 {
+        match self.name.as_str() {
+            "bar" => 0,
+            "control" => 1,
+            _ => 2,
+        }
+    }
+}
+
+const NATIVE_LAYERS: [&str; 3] = ["dock", "bar", "control"];
 
 /// The owner of a title bar loaded ahead of any window, so the next one gets its controls at once.
 pub const SPARE: u32 = 0;
@@ -309,6 +320,9 @@ pub struct State {
     pending_views: VecDeque<Pending>,
     apps: Vec<App>,
     installer: Sender<(bool, u64, Result<Value, String>)>,
+    unlocks: Sender<(bool, u64, Result<(), String>)>,
+    pub locked: bool,
+    pub blur: crate::blur::Blur,
     pub settings: crate::settings::Settings,
     pub(crate) pickers: crate::picker::Pickers,
     pub(crate) clipboard: crate::clipboard::Clipboard,
@@ -365,6 +379,19 @@ impl State {
             if let ChannelEvent::Msg((native, seq, result)) = event {
                 if let Some(bridge) = state.bridge_for(native) {
                     bridge.reply(seq, result);
+                }
+                state.flush();
+            }
+        })?;
+
+        let (unlocks, checked) = channel::<(bool, u64, Result<(), String>)>();
+        handle.insert_source(checked, |event, _, state| {
+            if let ChannelEvent::Msg((native, seq, result)) = event {
+                if result.is_ok() {
+                    state.set_locked(false);
+                }
+                if let Some(bridge) = state.bridge_for(native) {
+                    bridge.reply(seq, result.map(|()| Value::Null));
                 }
                 state.flush();
             }
@@ -430,6 +457,9 @@ impl State {
             pending_views: VecDeque::new(),
             apps: apps::scan(),
             installer,
+            unlocks,
+            locked: false,
+            blur: Default::default(),
             settings: Default::default(),
             remapped: Default::default(),
             pickers: Default::default(),
@@ -528,6 +558,15 @@ impl State {
                         }
                         continue;
                     }
+                    if let Ok(Request::Unlock { password }) = &request {
+                        if self.locked {
+                            let (password, unlocks) = (password.clone(), self.unlocks.clone());
+                            std::thread::spawn(move || drop(unlocks.send((native, seq, crate::innos::unlock(&password)))));
+                        } else if let Some(bridge) = self.bridge_for(native) {
+                            bridge.reply(seq, Ok(Value::Null));
+                        }
+                        continue;
+                    }
                     if let Ok(Request::PickFiles(pick)) = request {
                         let parent = view.map(|v| self.owner(v)).filter(|w| self.native(*w).is_some()).or_else(|| self.focused_window());
                         self.start_pick(crate::picker::Asker::Bridge { native, seq }, pick, parent);
@@ -602,7 +641,8 @@ impl State {
                 let greeter_unit = std::env::var_os("INNOS_DESKTOP_GREETER").is_some();
                 let greeter = !live && greeter_unit;
                 let live_token = crate::innos::session_token(greeter_unit, live);
-                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look }));
+                let can_lock = crate::innos::can_unlock();
+                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look, "can_lock": can_lock, "locked": self.locked }));
             }
             Request::Apps => {
                 self.apps = apps::scan();
@@ -681,6 +721,8 @@ impl State {
                 }
             }
             Request::Installer { .. } => return Err("the installer answers on its own thread".into()),
+            Request::Lock => self.lock()?,
+            Request::Unlock { .. } => return Err("unlocking answers on its own thread".into()),
             Request::PickFiles(_) => return Err("the picker answers once it's closed".into()),
             Request::Picked { id, paths, filter } => {
                 self.finish_pick(id, paths.map(|paths| innos_desktop_protocol::Picked { paths, filter }));
@@ -699,7 +741,7 @@ impl State {
             | Request::ClipboardRemove { .. }
             | Request::ClipboardClear
             | Request::ClipboardImage { .. } => return self.clipboard_request(request),
-            Request::Sound | Request::SetSound { .. } | Request::DefaultApps | Request::SetDefaultApp { .. } => {
+            Request::Brightness | Request::SetBrightness { .. } | Request::Sound | Request::SetSound { .. } | Request::DefaultApps | Request::SetDefaultApp { .. } => {
                 return Err("that's answered on its own thread".into());
             }
             Request::Frame => {
@@ -722,6 +764,11 @@ impl State {
                     .map_err(|e| format!("couldn't use {layout}: {e:?}"))?;
             }
             Request::Wallpaper { image } => self.wallpaper = Some(decode_wallpaper(&image)?),
+            Request::Appearance { dark } => self.bridge.event(&Event::Appearance { dark }),
+            Request::Backdrop { backdrop } => {
+                let layer = self.layers.iter_mut().find(|l| Some(l.id) == from).ok_or("only a layer has a backdrop")?;
+                layer.backdrop = backdrop;
+            }
             Request::Chrome { panel, border, look } => {
                 if let (Some(look), Some(native)) = (&look, self.native_bridge.as_mut()) {
                     if self.look.as_ref() != Some(look) {
@@ -841,6 +888,12 @@ impl State {
         window
     }
 
+    pub fn layers_front_first(&self) -> Vec<&Layer> {
+        let mut layers: Vec<&Layer> = self.layers.iter().rev().filter(|l| self.layer_shown(l)).collect();
+        layers.sort_by_key(|l| l.rank());
+        layers
+    }
+
     pub fn layer_shown(&self, layer: &Layer) -> bool {
         self.wanted_layers.contains(&layer.name)
     }
@@ -853,7 +906,7 @@ impl State {
         if self.is_native_client(toplevel.wl_surface()) {
             let id = self.next();
             let window = self.fullscreen(&toplevel);
-            self.layers.push(Layer { id, name: String::new(), window, input: Vec::new() });
+            self.layers.push(Layer { id, name: String::new(), window, input: Vec::new(), backdrop: None });
             return;
         }
         if !self.is_shell_client(toplevel.wl_surface()) {
@@ -1359,6 +1412,9 @@ impl State {
     }
 
     pub fn under(&self, pos: Point<f64, Logical>) -> Option<Hit> {
+        if self.locked {
+            return self.shell_under(pos);
+        }
         let shown = || self.natives.iter().rev().filter(|n| n.shown());
         for native in shown() {
             let Some(loc) = native.render_location() else { continue };
@@ -1368,10 +1424,7 @@ impl State {
             }
         }
         let origin = self.screen(0).map_or_else(Point::default, |(area, ..)| area.loc);
-        for layer in self.layers.iter().rev() {
-            if !self.layer_shown(layer) {
-                continue;
-            }
+        for layer in self.layers_front_first() {
             if !layer.input.iter().any(|r| Rectangle::new(r.loc + origin, r.size).to_f64().contains(pos)) {
                 continue;
             }
@@ -1406,6 +1459,11 @@ impl State {
                 return self.frame_under(native, pos).or(Some((Target::Native(native.id), None)));
             }
         }
+        self.shell_under(pos)
+    }
+
+    fn shell_under(&self, pos: Point<f64, Logical>) -> Option<Hit> {
+        let origin = self.screen(0).map_or_else(Point::default, |(area, ..)| area.loc);
         let shell = self.shell.as_ref()?;
         if self.screen_at(pos) != 0 {
             return None;
@@ -1469,7 +1527,41 @@ impl State {
         }
     }
 
+    pub fn lock(&mut self) -> Result<(), String> {
+        if !crate::innos::can_unlock() {
+            return Err("this desktop can't lock".into());
+        }
+        if self.locked {
+            return Ok(());
+        }
+        if let Some(at) = self.seat.get_pointer().map(|p| p.current_location()) {
+            self.grab_release(at);
+        }
+        self.preview = None;
+        self.set_locked(true);
+        Ok(())
+    }
+
+    fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+        let event = Event::Locked { locked };
+        self.bridge.event(&event);
+        if let Some(native) = self.native_bridge.as_mut() {
+            native.event(&event);
+        }
+        if locked {
+            self.focus(Target::Shell);
+        } else {
+            self.focus_top();
+        }
+        self.dirty = true;
+    }
+
     fn set_keyboard_focus(&mut self, surface: Option<WlSurface>) {
+        let surface = match self.locked {
+            true => self.shell.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone()),
+            false => surface,
+        };
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         }

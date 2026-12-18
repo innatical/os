@@ -46,6 +46,12 @@ struct Host(WeakEntity<Dialogs>);
 
 impl gpui::Global for Host {}
 
+impl Dialogs {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some() || self.view.is_some()
+    }
+}
+
 pub fn register(dialogs: &gpui::Entity<Dialogs>, cx: &mut App) {
     cx.set_global(Host(dialogs.downgrade()));
 }
@@ -236,7 +242,16 @@ impl Render for Dialogs {
         let shown = |content: AnyElement, cx: &mut Context<Self>| {
             scrim(cx)
                 .opacity(t)
-                .child(div().relative().top(px(8.0 * (1.0 - t))).child(content))
+                .child(
+                    div()
+                        .relative()
+                        .top(px(8.0 * (1.0 - t)))
+                        .w_full()
+                        .max_h_full()
+                        .flex()
+                        .justify_center()
+                        .child(content),
+                )
                 .when(!visible, |el| el.child(div().absolute().inset_0().occlude()))
                 .into_any_element()
         };

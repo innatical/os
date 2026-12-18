@@ -349,9 +349,11 @@ pub async fn keep_offsite(server: Node) {
             Ok(Some(remote)) => remote,
             Ok(None) => {
                 server.services.offsite.update(|s| s.problem = None);
+                noted(&server, None).await;
                 continue;
             }
             Err(problem) => {
+                noted(&server, Some(&problem)).await;
                 server
                     .services
                     .offsite
@@ -361,6 +363,7 @@ pub async fn keep_offsite(server: Node) {
         };
         if checked.as_deref() != Some(&remote.fingerprint) {
             if let Err(problem) = remote.check().await {
+                noted(&server, Some(&problem)).await;
                 server
                     .services
                     .offsite
@@ -370,7 +373,22 @@ pub async fn keep_offsite(server: Node) {
             checked = Some(remote.fingerprint.clone());
         }
         let mut problem = None;
-        if let Err(error) = server.services.ship_logs(&remote, &positions).await {
+        let me = server.cluster.me().await;
+        let written_elsewhere: std::collections::BTreeSet<String> = server
+            .cluster
+            .deploy_state()
+            .await
+            .map(|state| state.writers)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, writer)| me.is_some_and(|me| writer.server != me))
+            .map(|(service, _)| service)
+            .collect();
+        if let Err(error) = server
+            .services
+            .ship_logs(&remote, &positions, &written_elsewhere)
+            .await
+        {
             problem = Some(error);
         }
         let now = innos::now();
@@ -390,7 +408,34 @@ pub async fn keep_offsite(server: Node) {
         if let Some(error) = &problem {
             tracing::warn!(error, "keeping backups in the bucket");
         }
+        noted(&server, problem.as_deref()).await;
         server.services.offsite.update(|s| s.problem = problem);
+    }
+}
+
+async fn noted(server: &Node, problem: Option<&str>) {
+    let alerts = &server.services.alerts;
+    let noted = match problem {
+        None => alerts.resolve("offsite").await,
+        Some(problem) => {
+            alerts
+                .raise_after(
+                    crate::alerts::Raise {
+                        key: "offsite".into(),
+                        kind: "backup",
+                        severity: crate::alerts::Severity::Bad,
+                        title: "Backups aren't reaching the bucket".into(),
+                        text: problem.into(),
+                        service: None,
+                        server: None,
+                    },
+                    std::time::Duration::from_secs(30 * 60),
+                )
+                .await
+        }
+    };
+    if let Err(error) = noted {
+        tracing::warn!(%error, "noting an alert");
     }
 }
 

@@ -1,3 +1,19 @@
+diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
+index 3bd893f..1f8b023 100644
+--- a/crates/gpui/src/color.rs
++++ b/crates/gpui/src/color.rs
+@@ -917,6 +917,11 @@ impl Background {
+         }
+     }
+ 
++    pub(crate) fn circular(mut self) -> Self {
++        self.pad = 1;
++        self
++    }
++
+     /// Use specified color space for color interpolation.
+     ///
+     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>
 diff --git a/crates/gpui/src/gestures.rs b/crates/gpui/src/gestures.rs
 index 24062d2..d688fdd 100644
 --- a/crates/gpui/src/gestures.rs
@@ -60,7 +76,7 @@ index 24062d2..d688fdd 100644
              return Point::default();
          };
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
-index b9f2d82..fef9c44 100644
+index b9f2d82..5419e8c 100644
 --- a/crates/gpui/src/scene.rs
 +++ b/crates/gpui/src/scene.rs
 @@ -64,6 +64,8 @@ pub struct Scene {
@@ -245,7 +261,7 @@ index b9f2d82..fef9c44 100644
          }
      }
  }
-@@ -880,6 +936,60 @@ impl From<Quad> for Primitive {
+@@ -880,6 +936,64 @@ impl From<Quad> for Primitive {
      }
  }
  
@@ -253,6 +269,7 @@ index b9f2d82..fef9c44 100644
 +/// `fade`, the blur weakens to nothing over that distance above the bottom of its bounds (or,
 +/// when negative, below the top),
 +/// halving in radius at even steps, like stacked CSS blur layers doubling toward the top.
++/// A nonzero `fade_left` also weakens it to nothing over that distance toward its left edge.
 +#[derive(Debug, Copy, Clone)]
 +#[repr(C)]
 +#[expect(missing_docs)]
@@ -260,6 +277,7 @@ index b9f2d82..fef9c44 100644
 +    pub order: DrawOrder,
 +    pub radius: ScaledPixels,
 +    pub fade: ScaledPixels,
++    pub fade_left: ScaledPixels,
 +    pub bounds: Bounds<ScaledPixels>,
 +    pub content_mask: ContentMask<ScaledPixels>,
 +    pub corner_radii: Corners<ScaledPixels>,
@@ -274,6 +292,8 @@ index b9f2d82..fef9c44 100644
 +    pub end: bool,
 +    /// Keeps what is painted outside the rectangle instead of inside it.
 +    pub cutout: bool,
++    /// Uses circular corners where the renderer would otherwise draw squircles.
++    pub circular: bool,
 +    pub bounds: Bounds<ScaledPixels>,
 +    pub content_mask: ContentMask<ScaledPixels>,
 +    pub corner_radii: Corners<ScaledPixels>,
@@ -306,8 +326,97 @@ index b9f2d82..fef9c44 100644
  #[derive(Debug, Copy, Clone)]
  #[repr(C)]
  #[expect(missing_docs)]
+diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
+index 7ec12d3..d5d9e40 100644
+--- a/crates/gpui/src/style.rs
++++ b/crates/gpui/src/style.rs
+@@ -288,6 +288,9 @@ pub struct Style {
+     #[refineable]
+     pub corner_radii: Corners<AbsoluteLength>,
+ 
++    /// Draws the corners as circular arcs, where the renderer would otherwise draw squircles.
++    pub circular_corners: bool,
++
+     /// Box shadow of the element
+     pub box_shadow: Vec<BoxShadow>,
+ 
+@@ -727,14 +730,14 @@ impl Style {
+                 None => Hsla::default(),
+             };
+             border_color.a = 0.;
+-            window.paint_quad(quad(
++            window.paint_quad(self.corner_style(quad(
+                 bounds,
+                 corner_radii,
+                 background_color.unwrap_or_default(),
+                 Edges::default(),
+                 border_color,
+                 self.border_style,
+-            ));
++            )));
+         }
+ 
+         window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+@@ -745,14 +748,14 @@ impl Style {
+             let border_widths = self.border_widths.to_pixels(rem_size);
+             let mut background = self.border_color.unwrap_or_default();
+             background.a = 0.;
+-            window.paint_quad(quad(
++            window.paint_quad(self.corner_style(quad(
+                 bounds,
+                 corner_radii,
+                 background,
+                 border_widths,
+                 self.border_color.unwrap_or_default(),
+                 self.border_style,
+-            ));
++            )));
+         }
+ 
+         #[cfg(debug_assertions)]
+@@ -768,6 +771,15 @@ impl Style {
+     }
+ }
+ 
++impl Style {
++    fn corner_style(&self, mut quad: crate::PaintQuad) -> crate::PaintQuad {
++        if self.circular_corners {
++            quad.background = quad.background.circular();
++        }
++        quad
++    }
++}
++
+ impl Default for Style {
+     fn default() -> Self {
+         Style {
+@@ -805,6 +817,7 @@ impl Default for Style {
+             border_color: None,
+             border_style: BorderStyle::default(),
+             corner_radii: Corners::default(),
++            circular_corners: false,
+             box_shadow: Default::default(),
+             text: TextStyleRefinement::default(),
+             mouse_cursor: None,
+diff --git a/crates/gpui/src/styled.rs b/crates/gpui/src/styled.rs
+index b9c7cc8..633ad6e 100644
+--- a/crates/gpui/src/styled.rs
++++ b/crates/gpui/src/styled.rs
+@@ -496,6 +496,12 @@ pub trait Styled: Sized {
+         self
+     }
+ 
++    /// Draws the element's rounded corners as circular arcs rather than squircles.
++    fn circular_corners(mut self) -> Self {
++        self.style().circular_corners = Some(true);
++        self
++    }
++
+     /// Sets the border style of the element.
+     fn border_dashed(mut self) -> Self {
+         self.style().border_style = Some(BorderStyle::Dashed);
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 1e993e6..300d0a7 100644
+index 1e993e6..76fe6df 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,6 +8,7 @@ use crate::subscription::SingleSubscriberSet;
@@ -401,7 +510,7 @@ index 1e993e6..300d0a7 100644
      /// Captures the current long press for the given entity.
      ///
      /// The capture is released when the gesture ends or is cancelled, or when
-@@ -5509,6 +5547,68 @@ impl Window {
+@@ -5509,6 +5547,100 @@ impl Window {
          self.insert_quad(quad);
      }
  
@@ -416,6 +525,19 @@ index 1e993e6..300d0a7 100644
 +        radius: Pixels,
 +        fade: Pixels,
 +    ) {
++        self.paint_backdrop_blur_faded(bounds, corner_radii, radius, fade, Pixels::ZERO);
++    }
++
++    /// Like [`Self::paint_backdrop_blur`], also weakening the blur to nothing over `fade_left`
++    /// toward the left edge of its bounds.
++    pub fn paint_backdrop_blur_faded(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        radius: Pixels,
++        fade: Pixels,
++        fade_left: Pixels,
++    ) {
 +        self.invalidator.debug_assert_paint();
 +        if radius <= Pixels::ZERO {
 +            return;
@@ -424,6 +546,7 @@ index 1e993e6..300d0a7 100644
 +            order: 0,
 +            radius: radius.scale(self.scale_factor()),
 +            fade: fade.scale(self.scale_factor()),
++            fade_left: fade_left.scale(self.scale_factor()),
 +            bounds: self.snap_bounds(bounds),
 +            content_mask: self.snapped_content_mask(),
 +            corner_radii: corner_radii.scale(self.scale_factor()),
@@ -434,32 +557,50 @@ index 1e993e6..300d0a7 100644
 +    /// Starts clipping what is painted next to a rounded rectangle, until the matching
 +    /// [`Self::paint_rounded_clip_end`] with the same arguments. Clips may nest.
 +    pub fn paint_rounded_clip_start(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>) {
-+        self.insert_rounded_clip(bounds, corner_radii, false, false);
++        self.insert_rounded_clip(bounds, corner_radii, false, false, false);
 +    }
 +
 +    /// Ends the clip started by [`Self::paint_rounded_clip_start`].
 +    pub fn paint_rounded_clip_end(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>) {
-+        self.insert_rounded_clip(bounds, corner_radii, true, false);
++        self.insert_rounded_clip(bounds, corner_radii, true, false, false);
++    }
++
++    /// Like [`Self::paint_rounded_clip_start`], with circular corners rather than squircles.
++    pub fn paint_circular_clip_start(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>) {
++        self.insert_rounded_clip(bounds, corner_radii, false, false, true);
++    }
++
++    /// Ends the clip started by [`Self::paint_circular_clip_start`].
++    pub fn paint_circular_clip_end(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>) {
++        self.insert_rounded_clip(bounds, corner_radii, true, false, true);
 +    }
 +
 +    /// Starts keeping what is painted next only outside a rounded rectangle, until the matching
 +    /// [`Self::paint_rounded_cutout_end`], such as a shadow that shouldn't show through a
 +    /// translucent element, the way CSS box shadows are only drawn outside their element.
 +    pub fn paint_rounded_cutout_start(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>) {
-+        self.insert_rounded_clip(bounds, corner_radii, false, true);
++        self.insert_rounded_clip(bounds, corner_radii, false, true, false);
 +    }
 +
 +    /// Ends the cutout started by [`Self::paint_rounded_cutout_start`].
 +    pub fn paint_rounded_cutout_end(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>) {
-+        self.insert_rounded_clip(bounds, corner_radii, true, true);
++        self.insert_rounded_clip(bounds, corner_radii, true, true, false);
 +    }
 +
-+    fn insert_rounded_clip(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, end: bool, cutout: bool) {
++    fn insert_rounded_clip(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        end: bool,
++        cutout: bool,
++        circular: bool,
++    ) {
 +        self.invalidator.debug_assert_paint();
 +        let clip = RoundedClip {
 +            order: 0,
 +            end,
 +            cutout,
++            circular,
 +            bounds: self.snap_bounds(bounds),
 +            content_mask: self.snapped_content_mask(),
 +            corner_radii: corner_radii.scale(self.scale_factor()),
@@ -470,7 +611,7 @@ index 1e993e6..300d0a7 100644
      fn insert_quad(&mut self, quad: Quad) {
          let has_background = !quad.background.is_transparent();
          let has_border =
-@@ -6600,9 +6700,150 @@ impl Window {
+@@ -6600,9 +6732,150 @@ impl Window {
              .unwrap_or_else(|| action.name().to_string())
      }
  
@@ -1140,7 +1281,7 @@ index 0000000..070cc56
 +    }
 +}
 diff --git a/crates/gpui_platform_apple/src/metal_renderer.rs b/crates/gpui_platform_apple/src/metal_renderer.rs
-index 72f4643..e6e644f 100644
+index 72f4643..fd6b417 100644
 --- a/crates/gpui_platform_apple/src/metal_renderer.rs
 +++ b/crates/gpui_platform_apple/src/metal_renderer.rs
 @@ -1,4 +1,5 @@
@@ -1559,7 +1700,7 @@ index 72f4643..e6e644f 100644
  
      let command_encoder = command_buffer
          .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
-@@ -1752,6 +1850,318 @@ mod tests {
+@@ -1752,6 +1850,325 @@ mod tests {
          CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
      };
  
@@ -1590,6 +1731,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            radius: ScaledPixels(6.0),
 +            fade: ScaledPixels(0.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Default::default(),
@@ -1627,6 +1769,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            radius: ScaledPixels(8.0),
 +            fade: ScaledPixels(96.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Default::default(),
@@ -1663,6 +1806,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            radius: ScaledPixels(12.0),
 +            fade: ScaledPixels(0.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: rect(32.0),
 +            content_mask: ContentMask { bounds: rect(32.0) },
 +            corner_radii: Default::default(),
@@ -1697,6 +1841,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds: panel,
 +            content_mask: ContentMask { bounds: panel },
 +            corner_radii: gpui::Corners::all(ScaledPixels(16.0)),
@@ -1740,6 +1885,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds,
 +            content_mask: ContentMask { bounds },
 +            corner_radii: gpui::Corners::all(ScaledPixels(12.0)),
@@ -1800,6 +1946,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            end,
 +            cutout: true,
++            circular: false,
 +            bounds: panel,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: gpui::Corners::all(ScaledPixels(16.0)),
@@ -1845,6 +1992,7 @@ index 72f4643..e6e644f 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds,
 +            content_mask: ContentMask { bounds },
 +            corner_radii: gpui::Corners::all(ScaledPixels(16.0)),
@@ -1879,10 +2027,62 @@ index 72f4643..e6e644f 100644
      #[test]
      fn headless_renderer_times_each_rendered_frame_on_the_gpu() -> Result<()> {
 diff --git a/crates/gpui_platform_apple/src/shaders.metal b/crates/gpui_platform_apple/src/shaders.metal
-index 0575768..e2a4f8c 100644
+index 0575768..96a3bcd 100644
 --- a/crates/gpui_platform_apple/src/shaders.metal
 +++ b/crates/gpui_platform_apple/src/shaders.metal
-@@ -1352,3 +1352,164 @@ bool has_border(Edges_ScaledPixels border_widths) {
+@@ -50,6 +50,7 @@ struct PreparedBackground {
+ 
+ PreparedBackground prepare_background(Background background);
+ float dither_offset(float2 position);
++float4 dither_rgb(float4 color, float2 position, float amount);
+ float4 background_color(PreparedBackground prepared, Background background,
+                         Bounds_ScaledPixels bounds, float2 position);
+ bool has_rounded_corners(Corners_ScaledPixels corner_radii);
+@@ -750,7 +751,8 @@ fragment float4 polychrome_sprite_fragment(
+   float4 color =
+       atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+-    return float4(color.rgb, color.a * input.opacity);
++    return dither_rgb(float4(color.rgb, color.a * input.opacity),
++                      input.position.xy, 0.5);
+   }
+ 
+   PolychromeSprite sprite = sprites[input.sprite_id];
+@@ -763,7 +765,7 @@ fragment float4 polychrome_sprite_fragment(
+   float distance =
+       quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+   color.a *= input.opacity * saturate(0.5 - distance);
+-  return color;
++  return dither_rgb(color, input.position.xy, 0.5);
+ }
+ 
+ struct PathTileFragmentInput {
+@@ -1255,6 +1257,12 @@ float dither_offset(float2 position) {
+   return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
+ }
+ 
++// Divided by alpha so the step size survives blending.
++float4 dither_rgb(float4 color, float2 position, float amount) {
++  float scale = amount / (255.0 * max(color.a, 1.0 / 255.0));
++  return float4(color.rgb + dither_offset(position) * scale, color.a);
++}
++
+ float4 background_color(PreparedBackground prepared, Background background,
+                         Bounds_ScaledPixels bounds, float2 position) {
+   float4 color = prepared.color0;
+@@ -1304,9 +1312,8 @@ float4 background_color(PreparedBackground prepared, Background background,
+       }
+ 
+       // Dither to reduce banding in gradients (especially dark/alpha).
+-      float dither = dither_offset(position);
+-      color.rgb += dither * 1.0 / 255.0;
+-      color.a += dither * 1.5 / 255.0;
++      color = dither_rgb(color, position, 1.0);
++      color.a += dither_offset(position.yx) * 1.0 / 255.0;
+       break;
+     }
+     case 2: {
+@@ -1352,3 +1359,164 @@ bool has_border(Edges_ScaledPixels border_widths) {
  bool is_shaped(Quad quad) {
    return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
  }
@@ -2666,10 +2866,10 @@ index 56c05c8..52eb286 100644
                  format!(
 diff --git a/crates/gpui_renderer_wgpu/src/blur.wgsl b/crates/gpui_renderer_wgpu/src/blur.wgsl
 new file mode 100644
-index 0000000..7ee86ba
+index 0000000..56373b5
 --- /dev/null
 +++ b/crates/gpui_renderer_wgpu/src/blur.wgsl
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,218 @@
 +// Dual Kawase backdrop blur: halving downsamples, doubling upsamples, and a
 +// final upsample that composites into the frame through a rounded rectangle.
 +
@@ -2687,6 +2887,10 @@ index 0000000..7ee86ba
 +    clip: vec4<f32>,
 +    // Where a restore's saved corner sits in the frame, less where it sits in the saved texture.
 +    shift: vec2<f32>,
++    // How far in from the left edge the blur grows to full strength, or zero.
++    fade_left: f32,
++    // Nonzero for circular corners rather than squircles.
++    circular: f32,
 +}
 +
 +@group(0) @binding(0) var source: texture_2d<f32>;
@@ -2758,9 +2962,24 @@ index 0000000..7ee86ba
 +    if (p.y < 0.0) {
 +        radius = select(radii.x, radii.y, p.x > 0.0);
 +    }
-+    radius = min(radius, min(half_size.x, half_size.y));
++    let limit = min(half_size.x, half_size.y);
++    radius = min(radius, limit);
++    var exponent = 2.0;
++    if (radius > 0.0 && radius < limit && params.circular == 0.0) {
++        let s = saturate((limit - radius) * 2.0 / limit);
++        radius = min(radius * mix(1.0, 2.0, s), limit);
++        exponent = mix(2.0, 4.0, s);
++    }
 +    let q = abs(p) - half_size + radius;
-+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
++    let outside = max(q, vec2<f32>(0.0));
++    let reach = max(outside.x, outside.y);
++    if (exponent <= 2.0 || reach <= 0.0) {
++        return length(outside) + min(max(q.x, q.y), 0.0) - radius;
++    }
++    let unit = max(outside / reach, vec2<f32>(1e-4));
++    let sum = pow(unit.x, exponent) + pow(unit.y, exponent);
++    let slope = length(pow(unit, vec2<f32>(exponent - 1.0))) / pow(sum, (exponent - 1.0) / exponent);
++    return (reach * pow(sum, 1.0 / exponent) - radius) / slope + min(max(q.x, q.y), 0.0);
 +}
 +
 +fn coverage_of(position: vec2<f32>) -> f32 {
@@ -2805,9 +3024,14 @@ index 0000000..7ee86ba
 +// and fades into what is beneath where it is weaker than the first level.
 +fn progressive_lod(position: vec2<f32>) -> f32 {
 +    let bottom = params.bounds.y + params.bounds.w;
-+    var strength = saturate((bottom - position.y) / max(params.fade, 1.0));
-+    if (params.fade < 0.0) {
-+        strength = saturate((position.y - params.bounds.y) / max(-params.fade, 1.0));
++    var strength = 1.0;
++    if (params.fade > 0.0) {
++        strength = saturate((bottom - position.y) / params.fade);
++    } else if (params.fade < 0.0) {
++        strength = saturate((position.y - params.bounds.y) / -params.fade);
++    }
++    if (params.fade_left > 0.0) {
++        strength *= saturate((position.x - params.bounds.x) / params.fade_left);
 +    }
 +    return strength * params.levels;
 +}
@@ -2875,12 +3099,117 @@ index 29a79af..bfbb489 100644
  mod wgpu_context;
  mod wgpu_renderer;
  
+diff --git a/crates/gpui_renderer_wgpu/src/shaders.wgsl b/crates/gpui_renderer_wgpu/src/shaders.wgsl
+index 8dd2d02..b134366 100644
+--- a/crates/gpui_renderer_wgpu/src/shaders.wgsl
++++ b/crates/gpui_renderer_wgpu/src/shaders.wgsl
+@@ -360,10 +360,33 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
+     let half_size = bounds.size / 2.0;
+     let center = bounds.origin + half_size;
+     let center_to_point = point - center;
+-    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
++    let shape = corner_shape(pick_corner_radius(center_to_point, corner_radii), half_size);
+     let corner_to_point = abs(center_to_point) - half_size;
+-    let corner_center_to_point = corner_to_point + corner_radius;
+-    return quad_sdf_impl(corner_center_to_point, corner_radius);
++    let corner_center_to_point = corner_to_point + shape.x;
++    return squircle_sdf(corner_center_to_point, shape.x, shape.y);
++}
++
++// Effective radius and exponent of a corner: 2x wider superellipse, easing back to a circle for pills.
++fn corner_shape(radius: f32, half_size: vec2<f32>) -> vec2<f32> {
++    let limit = min(half_size.x, half_size.y);
++    if (radius <= 0.0 || radius >= limit) {
++        return vec2<f32>(max(radius, 0.0), 2.0);
++    }
++    let s = saturate((limit - radius) * 2.0 / limit);
++    return vec2<f32>(min(radius * mix(1.0, 2.0, s), limit), mix(2.0, 4.0, s));
++}
++
++fn squircle_sdf(corner_center_to_point: vec2<f32>, corner_radius: f32, exponent: f32) -> f32 {
++    let outside = max(vec2<f32>(0.0), corner_center_to_point);
++    let reach = max(outside.x, outside.y);
++    if (corner_radius == 0.0 || exponent <= 2.0 || reach <= 0.0) {
++        return quad_sdf_impl(corner_center_to_point, corner_radius);
++    }
++    let unit = max(outside / reach, vec2<f32>(1e-4));
++    let sum = pow(unit.x, exponent) + pow(unit.y, exponent);
++    let norm = reach * pow(sum, 1.0 / exponent);
++    let slope = length(pow(unit, vec2<f32>(exponent - 1.0))) / pow(sum, (exponent - 1.0) / exponent);
++    return (norm - corner_radius) / slope + min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
+ }
+ 
+ fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
+@@ -433,6 +456,12 @@ fn dither_offset(position: vec2<f32>) -> f32 {
+     return (f32(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
+ }
+ 
++// Divided by alpha so the step size survives blending.
++fn dither_rgb(color: vec4<f32>, position: vec2<f32>, amount: f32) -> vec4<f32> {
++    let scale = amount / (255.0 * max(color.a, 1.0 / 255.0));
++    return vec4<f32>(color.rgb + dither_offset(position) * scale, color.a);
++}
++
+ fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
+     position: vec2<f32>) -> vec4<f32> {
+     var color = prepared.color0;
+@@ -481,8 +510,8 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
+             }
+ 
+             // Dither to reduce banding in gradients (especially dark/alpha).
+-            let dither = dither_offset(position);
+-            color = vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
++            color = dither_rgb(color, position, 1.0);
++            color.a += dither_offset(position.yx) * 1.0 / 255.0;
+         }
+         case 2u: {
+             // pattern slash
+@@ -616,7 +645,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+     let antialias_threshold = 0.5;
+ 
+     // Radius of the nearest corner
+-    let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    let picked_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    let shape = select(corner_shape(picked_radius, half_size), vec2<f32>(picked_radius, 2.0), quad.background.pad == 1u);
++    let corner_radius = shape.x;
+ 
+     // Width of the nearest borders
+     let border = vec2<f32>(
+@@ -674,7 +705,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+ 
+     // Signed distance of the point to the outside edge of the quad's border. It
+     // is positive outside this edge, and negative inside.
+-    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++    let outer_sdf = squircle_sdf(corner_center_to_point, corner_radius, shape.y);
+ 
+     // Approximate signed distance of the point to the inside edge of the quad's
+     // border. It is negative outside this edge (within the border), and
+@@ -1449,7 +1480,8 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+     var color = textureSample(t_sprite, s_sprite, input.tile_position);
+     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+-        return blend_color(color, input.opacity);
++        let faded = vec4<f32>(color.rgb, color.a * input.opacity);
++        return blend_color(dither_rgb(faded, input.position.xy, 0.5), 1.0);
+     }
+ 
+     let sprite = load_poly_sprite(input.sprite_id);
+@@ -1457,7 +1489,8 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
+     }
+     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+-    return blend_color(color, input.opacity * saturate(0.5 - distance));
++    let faded = vec4<f32>(color.rgb, color.a * input.opacity * saturate(0.5 - distance));
++    return blend_color(dither_rgb(faded, input.position.xy, 0.5), 1.0);
+ }
+ 
+ // --- surfaces --- //
 diff --git a/crates/gpui_renderer_wgpu/src/wgpu_blur.rs b/crates/gpui_renderer_wgpu/src/wgpu_blur.rs
 new file mode 100644
-index 0000000..b60cc81
+index 0000000..7daac91
 --- /dev/null
 +++ b/crates/gpui_renderer_wgpu/src/wgpu_blur.rs
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,635 @@
 +use bytemuck::{Pod, Zeroable};
 +use gpui::{BackdropBlur, DevicePixels, RoundedClip, Size};
 +use std::num::NonZeroU64;
@@ -2900,7 +3229,8 @@ index 0000000..b60cc81
 +    levels: f32,
 +    clip: [f32; 4],
 +    shift: [f32; 2],
-+    _pad: [f32; 2],
++    fade_left: f32,
++    circular: f32,
 +}
 +
 +struct Target {
@@ -3289,14 +3619,15 @@ index 0000000..b60cc81
 +            levels: levels as f32,
 +            clip,
 +            shift: [0.0; 2],
-+            _pad: [0.0; 2],
++            fade_left: blur.fade_left.0,
++            circular: 0.0,
 +        };
 +
 +        let mut passes = Vec::new();
 +        for i in 1..=levels {
 +            passes.push((i - 1, i, self.push_params(params(level_size(i), level_size(i - 1)))));
 +        }
-+        let progressive = blur.fade.0 != 0.0;
++        let progressive = blur.fade.0 != 0.0 || blur.fade_left.0 != 0.0;
 +        if !progressive {
 +            for i in (1..levels).rev() {
 +                passes.push((i + 1, i, self.push_params(params(level_size(i), level_size(i + 1)))));
@@ -3432,7 +3763,8 @@ index 0000000..b60cc81
 +                    levels: 0.0,
 +                    clip: [0.0, 0.0, 1.0, 1.0],
 +                    shift: [corner.x as f32 - (i as u32 * slot) as f32, corner.y as f32],
-+                    _pad: [0.0; 2],
++                    fade_left: 0.0,
++                    circular: if clip.circular { 1.0 } else { 0.0 },
 +                });
 +                (corner, offset)
 +            })
@@ -3492,7 +3824,8 @@ index 0000000..b60cc81
 +            levels: 0.0,
 +            clip: [0.0, 0.0, 1.0, 1.0],
 +            shift: [0.0; 2],
-+            _pad: [0.0; 2],
++            fade_left: 0.0,
++            circular: 0.0,
 +        });
 +        self.upload(device, queue);
 +        let bind_group = self.bind_group(device, &self.targets.as_ref().unwrap().scene.view);
@@ -3530,7 +3863,7 @@ index a8642f8..9424593 100644
              backend_options: wgpu::BackendOptions::default(),
              memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
 diff --git a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
-index b25f2f4..5e9abf3 100644
+index b25f2f4..e7f813f 100644
 --- a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
 @@ -1,3 +1,4 @@
@@ -4236,7 +4569,7 @@ index b25f2f4..5e9abf3 100644
      fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
          Size {
              width: DevicePixels(width),
-@@ -2943,6 +3142,480 @@ mod tests {
+@@ -2943,6 +3142,491 @@ mod tests {
          Ok(())
      }
  
@@ -4270,6 +4603,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            radius: ScaledPixels(6.0),
 +            fade: ScaledPixels(0.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Corners::default(),
@@ -4317,6 +4651,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            radius: ScaledPixels(8.0),
 +            fade: ScaledPixels(96.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Corners::default(),
@@ -4361,6 +4696,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            radius: ScaledPixels(8.0),
 +            fade: ScaledPixels(-96.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Corners::default(),
@@ -4396,6 +4732,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            radius: ScaledPixels(12.0),
 +            fade: ScaledPixels(0.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: below,
 +            content_mask: ContentMask { bounds: below },
 +            corner_radii: Corners::default(),
@@ -4429,6 +4766,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Corners::all(ScaledPixels(12.0)),
@@ -4442,6 +4780,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            radius: ScaledPixels(8.0),
 +            fade: ScaledPixels(0.0),
++            fade_left: gpui::ScaledPixels(0.0),
 +            bounds: everything,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Corners::default(),
@@ -4484,6 +4823,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds: panel,
 +            content_mask: ContentMask { bounds: panel },
 +            corner_radii: Corners::all(ScaledPixels(16.0)),
@@ -4521,6 +4861,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds: panel,
 +            content_mask: ContentMask { bounds: panel },
 +            corner_radii: Corners::all(ScaledPixels(16.0)),
@@ -4571,6 +4912,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds,
 +            content_mask: ContentMask { bounds },
 +            corner_radii: Corners::all(ScaledPixels(12.0)),
@@ -4638,6 +4980,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            end,
 +            cutout: true,
++            circular: false,
 +            bounds: panel,
 +            content_mask: ContentMask { bounds: everything },
 +            corner_radii: Corners::all(ScaledPixels(16.0)),
@@ -4684,6 +5027,7 @@ index b25f2f4..5e9abf3 100644
 +            order: 0,
 +            end,
 +            cutout: false,
++            circular: false,
 +            bounds,
 +            content_mask: ContentMask { bounds },
 +            corner_radii: Corners::all(ScaledPixels(16.0)),
@@ -4717,7 +5061,7 @@ index b25f2f4..5e9abf3 100644
      #[cfg(all(target_os = "linux", feature = "bench-support"))]
      #[test]
      fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> anyhow::Result<()> {
-@@ -3090,6 +3763,11 @@ mod tests {
+@@ -3090,6 +3774,11 @@ mod tests {
          Ok(())
      }
  

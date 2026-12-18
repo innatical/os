@@ -31,6 +31,7 @@ render_elements! {
     Cropped=CropRenderElement<frame::Moved>,
     Rounded=frame::Rounded,
     Ghost=frame::Ghost,
+    Backdrop=crate::blur::Shown,
 }
 
 pub type OutputElement = RelocateRenderElement<Element>;
@@ -105,22 +106,31 @@ impl State {
         let origin = output.current_location();
         let primary = self.outputs.first() == Some(output);
         let collapsing = |n: &crate::state::Native| n.collapsing.is_some_and(|at| at.elapsed() < COLLAPSE);
-        let shown: Vec<usize> =
-            (0..self.natives.len()).rev().filter(|&i| self.natives[i].shown() || collapsing(&self.natives[i])).collect();
+        let locked = self.locked;
+        let shown: Vec<usize> = (0..self.natives.len())
+            .rev()
+            .filter(|&i| !locked && (self.natives[i].shown() || collapsing(&self.natives[i])))
+            .collect();
         let mut elements: Vec<Element> = self.cursor_elements(renderer, scale);
         for &index in &shown {
             elements.extend(self.popup_elements(renderer, index, scale));
         }
-        if primary {
-            for layer in self.layers.iter().rev().filter(|l| self.layer_shown(l)) {
+        let mut backdrop = None;
+        if primary && !locked {
+            for layer in self.layers_front_first() {
                 elements.extend(fullscreen_elements(&layer.window, renderer, origin, scale).into_iter().map(Element::Surface));
+                if let Some(wanted) = layer.backdrop {
+                    backdrop.get_or_insert((elements.len(), wanted));
+                }
             }
         }
-        if let (Some(preview), Some(shaders), Some(chrome)) = (self.preview, &self.shaders, &self.chrome) {
+        if let (Some(preview), Some(shaders), Some(chrome), false) = (self.preview, &self.shaders, &self.chrome, locked) {
             elements.push(Element::Pixel(frame::preview(shaders, chrome, preview)));
         }
         let height = output.current_mode().map_or(0, |mode| mode.size.h);
-        elements.extend(self.departed_elements(scale, (origin, height)));
+        if !locked {
+            elements.extend(self.departed_elements(scale, (origin, height)));
+        }
         for &index in &shown {
             elements.extend(self.native_elements(renderer, index, scale, (origin, height)));
         }
@@ -148,7 +158,12 @@ impl State {
             }
         }
         let shift = Point::default() - origin.to_physical_precise_round(scale);
-        elements.into_iter().map(|element| RelocateRenderElement::from_element(element, shift, Relocate::Relative)).collect()
+        let mut elements: Vec<OutputElement> =
+            elements.into_iter().map(|element| RelocateRenderElement::from_element(element, shift, Relocate::Relative)).collect();
+        if let (Some((at, wanted)), Some(mode)) = (backdrop, output.current_mode()) {
+            self.blur.insert(renderer, &output.name(), mode.size, scale, &mut elements, at, &wanted);
+        }
+        elements
     }
 
     fn cursor_elements(&self, renderer: &mut GlesRenderer, scale: Scale<f64>) -> Vec<Element> {

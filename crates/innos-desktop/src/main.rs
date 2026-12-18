@@ -1,5 +1,6 @@
 mod apps;
 mod appearance;
+mod blur;
 mod bridge;
 mod clipboard;
 mod cursor;

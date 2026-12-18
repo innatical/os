@@ -5,10 +5,10 @@ use gpui::{
 
 use crate::{color::Color, motion, theme::Theme};
 
-pub fn rounded_clip(radius: f32, end: bool) -> impl IntoElement {
+pub fn window_clip(radius: f32, end: bool) -> impl IntoElement {
     canvas(|_, _, _| {}, move |bounds, _, window, _| {
         let corners = Corners::all(px(radius));
-        if end { window.paint_rounded_clip_end(bounds, corners) } else { window.paint_rounded_clip_start(bounds, corners) }
+        if end { window.paint_circular_clip_end(bounds, corners) } else { window.paint_circular_clip_start(bounds, corners) }
     })
     .absolute()
     .inset_0()

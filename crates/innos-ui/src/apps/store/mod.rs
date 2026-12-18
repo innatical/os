@@ -34,7 +34,8 @@ use fields::{Fields, Setup, Values, all_fit, defaults, to_ask};
 pub fn newest(versions: &[StoreVersion]) -> Option<&StoreVersion> {
     versions
         .iter()
-        .find(|v| v.channel == "stable")
+        .find(|v| v.channel == "stable" && !v.fresh)
+        .or_else(|| versions.iter().find(|v| v.channel == "stable"))
         .or(versions.first())
 }
 
@@ -49,7 +50,7 @@ pub fn update_for<'a>(
     let beta = versions[at].channel == "beta";
     versions[..at]
         .iter()
-        .find(|v| beta || v.channel == "stable")
+        .find(|v| !v.fresh && (beta || v.channel == "stable"))
 }
 
 fn released(date: &str) -> String {
@@ -575,6 +576,40 @@ impl Store {
         });
     }
 
+    fn when_settled(&mut self, app: &StoreService, version: &str, install: bool, cx: &mut Context<Self>) {
+        let fresh = app.versions.iter().find(|v| v.version == version).filter(|v| v.fresh);
+        let Some(fresh) = fresh else {
+            if install {
+                self.install(app, version.to_owned(), None, cx);
+            } else {
+                self.switch_to(app, version.to_owned(), None, cx);
+            }
+            return;
+        };
+        let this = cx.entity().downgrade();
+        let (app, version) = (app.clone(), version.to_owned());
+        dialog::ask(
+            format!("Use {version}?"),
+            format!(
+                "{} released it on {}. New releases sometimes have problems that get fixed in the first few days, so the store waits a week before offering one as an update.",
+                app.name,
+                released(&fresh.released)
+            ),
+            if install { "Install anyway" } else { "Update anyway" },
+            Variant::Primary,
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if install {
+                        this.install(&app, version.clone(), None, cx);
+                    } else {
+                        this.switch_to(&app, version.clone(), None, cx);
+                    }
+                });
+            },
+            cx,
+        );
+    }
+
     fn switch_to(
         &mut self,
         app: &StoreService,
@@ -988,6 +1023,9 @@ impl Store {
                 if v.channel == "beta" {
                     tags.push("Beta");
                 }
+                if v.fresh {
+                    tags.push("New");
+                }
                 if Some(&v.version) == current.as_ref() {
                     tags.push("Installed");
                 }
@@ -1123,7 +1161,7 @@ impl Store {
                     .disabled(same)
                     .when(!same, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_to(&target, picked.clone(), None, cx)
+                            this.when_settled(&target, &picked, false, cx)
                         }))
                     }),
             );
@@ -1140,7 +1178,7 @@ impl Store {
                 .disabled(loading)
                 .when(!loading, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.install(&target, picked.clone(), None, cx)
+                        this.when_settled(&target, &picked, true, cx)
                     }))
                 }),
             );
@@ -1167,6 +1205,13 @@ impl Store {
             .is_some_and(|v| v.channel == "beta")
         {
             Some("Beta versions are previews and may have problems.".into())
+        } else if app
+            .versions
+            .iter()
+            .find(|v| v.version == chosen)
+            .is_some_and(|v| v.fresh)
+        {
+            Some(format!("{chosen} came out less than a week ago. It becomes the latest version once it's a week old."))
         } else if let Some(update) = &update {
             Some(format!(
                 "{} is out. Updating keeps your data and settings.",
@@ -1594,5 +1639,37 @@ impl Render for Store {
             .child(probe)
             .child(sidebar::split_with(owner, nav, body, !bare, &theme, cx))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(version: &str, channel: &str, fresh: bool) -> StoreVersion {
+        StoreVersion {
+            version: version.into(),
+            digest: String::new(),
+            channel: channel.into(),
+            released: String::new(),
+            fresh,
+        }
+    }
+
+    #[test]
+    fn fresh_releases_are_never_latest_or_an_update() {
+        let versions = [
+            version("beta-3", "beta", false),
+            version("1.3", "stable", true),
+            version("1.2", "stable", false),
+            version("1.1", "stable", false),
+        ];
+        assert_eq!(newest(&versions).unwrap().version, "1.2");
+        assert_eq!(update_for(&versions, Some("1.1")).unwrap().version, "1.2");
+        assert!(update_for(&versions, Some("1.2")).is_none());
+        assert_eq!(update_for(&versions, Some("1.3")), None);
+
+        let only_fresh = [version("beta-1", "beta", false), version("1.0", "stable", true)];
+        assert_eq!(newest(&only_fresh).unwrap().version, "1.0");
     }
 }

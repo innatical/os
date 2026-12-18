@@ -6,6 +6,9 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+threads = ["gpui_platform_web/multithreaded"]
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 api.workspace = true
 futures = "0.3"
@@ -17,4 +20,4 @@ gpui_platform_web.workspace = true
 ui.workspace = true
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Blob", "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DragEvent", "FileSystemDirectoryEntry", "FileSystemDirectoryReader", "FileSystemEntry", "FileSystemFileEntry", "History", "MouseEvent", "Element", "EventTarget", "File", "FileList", "HtmlElement", "HtmlInputElement", "Location", "MediaQueryList", "MessageEvent", "Navigator", "Storage", "Window", "console"] }
+web-sys = { version = "0.3", features = ["Blob", "BroadcastChannel", "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DragEvent", "FileSystemDirectoryEntry", "FileSystemDirectoryReader", "FileSystemEntry", "FileSystemFileEntry", "History", "MouseEvent", "Element", "EventTarget", "File", "FileList", "HtmlElement", "HtmlInputElement", "Location", "MediaQueryList", "MessageEvent", "Navigator", "Storage", "Window", "console"] }

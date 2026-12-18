@@ -7,13 +7,15 @@ use gpui::{
 };
 use gpui_platform::application;
 use innos_desktop_protocol::{
-    Area, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Primary, Request, WindowState,
+    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Primary, Request, Sound,
+    WindowState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ui::{
     Accent, Assets, Bar, BarState, Builtin, Dock, DockEvent, DockIcon, DockState, DockWindow,
     SearchItem, Theme,
+    control::{self, ControlCenter, ControlEvent, ControlState},
 };
 
 use crate::bridge::Bridge;
@@ -36,6 +38,10 @@ struct System {
     home: String,
     #[serde(default)]
     look: Option<Look>,
+    #[serde(default)]
+    live_token: Option<String>,
+    #[serde(default)]
+    can_lock: bool,
 }
 
 enum Waiting {
@@ -44,6 +50,8 @@ enum Waiting {
     Keys,
     Clips,
     Picture(u64),
+    Sound,
+    Brightness,
 }
 
 struct Live {
@@ -66,6 +74,7 @@ struct Live {
     linux: Vec<ui::linux::LinuxApp>,
     builtins: Vec<Builtin>,
     system: System,
+    control: ControlState,
 }
 
 impl Live {
@@ -105,6 +114,31 @@ impl Live {
             }
             let view = self.layer("dock");
             self.bridge.send(view, Request::Keyboard { take: on });
+        }
+    }
+
+    fn set_control(&mut self, open: bool) {
+        if self.control.open == open {
+            return;
+        }
+        if open {
+            self.set_searching(false);
+            self.set_clipboard(false);
+            self.ask(Request::Sound, Waiting::Sound);
+            self.ask(Request::Brightness, Waiting::Brightness);
+        }
+        self.control.open = open;
+        self.send_input("control", control_input(open));
+        let view = self.layer("control");
+        self.bridge.send(view, Request::Keyboard { take: open });
+    }
+
+    fn control_state(&self) -> ControlState {
+        ControlState {
+            dark: self.system.look.as_ref().map_or(self.control.dark, |look| look.dark),
+            can_lock: self.system.can_lock,
+            power: self.system.live_token.is_some(),
+            ..self.control.clone()
         }
     }
 
@@ -237,6 +271,7 @@ impl Live {
             .any(|w| !w.minimized && w.frame.is_some_and(|f| f.y < TOP));
         BarState {
             under_bar,
+            control_open: self.control.open,
             ..Default::default()
         }
     }
@@ -274,6 +309,45 @@ fn apply_look(look: &Look, cx: &mut App) {
     }
 }
 
+/// Asks innos for what the control center shows about the network, Tailscale and the battery.
+fn fetch_control(live: Rc<RefCell<Live>>, control: Entity<ControlCenter>, cx: &mut App) {
+    let Some(api) = cx.try_global::<ui::Session>().map(|s| s.api.clone()) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let (network, tailscale, power, bluetooth) = futures::join!(api.network(), api.tailscale(), api.power(), api.bluetooth());
+        cx.update(|cx| {
+            let state = {
+                let mut l = live.borrow_mut();
+                l.control.wifi = network.ok().filter(|n| n.wifi.present).map(|n| {
+                    let name = n.networks.into_iter().find(|w| w.connected).map(|w| w.ssid.into());
+                    (n.wifi.enabled, name)
+                });
+                l.control.tailscale = tailscale.ok().map(|t| (t.on, t.name.map(Into::into)));
+                l.control.bluetooth = bluetooth.ok().filter(|b| b.available).map(|b| {
+                    let device = b.devices.into_iter().find(|d| d.connected).map(|d| d.name.into());
+                    (b.powered, device)
+                });
+                l.control.battery = power
+                    .ok()
+                    .and_then(|p| p.batteries.into_iter().next())
+                    .map(|b| (b.percent, b.state == "charging"));
+                l.control_state()
+            };
+            control.update(cx, |c, cx| c.set_state(state, cx));
+        });
+    })
+    .detach();
+}
+
+fn sound(volume: Option<f32>, muted: Option<bool>) -> Request {
+    Request::SetSound { volume, muted, output: None, input_volume: None, input_muted: None, input: None }
+}
+
+fn control_input(open: bool) -> Vec<Area> {
+    if open { vec![Area { x: 0, y: 0, w: 1 << 15, h: 1 << 15 }] } else { Vec::new() }
+}
+
 fn layer_window(name: &str) -> WindowOptions {
     WindowOptions {
         titlebar: None,
@@ -306,16 +380,121 @@ struct Views {
     live: Rc<RefCell<Live>>,
     dock: Entity<Dock>,
     bar: Entity<Bar>,
+    control: Entity<ControlCenter>,
 }
 
 impl Views {
     fn refresh(&self, cx: &mut App) {
-        let (dock, bar) = {
+        let (dock, bar, control) = {
             let l = self.live.borrow();
-            (l.dock_state(), l.bar_state())
+            (l.dock_state(), l.bar_state(), l.control_state())
         };
         self.dock.update(cx, |d, cx| d.set_state(dock, cx));
         self.bar.update(cx, |b, cx| b.set_state(bar, cx));
+        self.control.update(cx, |c, cx| c.set_state(control, cx));
+    }
+
+    fn set_control(&self, open: bool, cx: &mut App) {
+        self.live.borrow_mut().set_control(open);
+        if open {
+            self.fetch_control(cx);
+        }
+        self.refresh(cx);
+    }
+
+    fn fetch_control(&self, cx: &mut App) {
+        fetch_control(self.live.clone(), self.control.clone(), cx);
+    }
+
+    fn on_control(&self, event: ControlEvent, cx: &mut App) {
+        if let ControlEvent::Close = event {
+            return self.set_control(false, cx);
+        }
+        let api = cx.try_global::<ui::Session>().map(|s| s.api.clone());
+        let mut l = self.live.borrow_mut();
+        match event {
+            ControlEvent::Close | ControlEvent::Dismiss { .. } | ControlEvent::ClearAll => {}
+            ControlEvent::Wifi(on) => {
+                if let Some((enabled, _)) = l.control.wifi.as_mut() {
+                    *enabled = on;
+                }
+                if let Some(api) = api {
+                    self.after(async move { api.set_wifi(on).await.map(drop) }, cx);
+                }
+            }
+            ControlEvent::Bluetooth(on) => {
+                if let Some((powered, _)) = l.control.bluetooth.as_mut() {
+                    *powered = on;
+                }
+                if let Some(api) = api {
+                    self.after(async move { api.set_bluetooth(on).await }, cx);
+                }
+            }
+            ControlEvent::Tailscale(on) => {
+                if let Some((connected, _)) = l.control.tailscale.as_mut() {
+                    *connected = on;
+                }
+                if let Some(api) = api {
+                    self.after(
+                        async move {
+                            if on {
+                                api.connect_tailscale(None).await.map(drop)
+                            } else {
+                                api.disconnect_tailscale().await.map(drop)
+                            }
+                        },
+                        cx,
+                    );
+                }
+            }
+            ControlEvent::Dark(dark) => {
+                l.control.dark = dark;
+                if let Some(look) = l.system.look.as_mut() {
+                    look.dark = dark;
+                }
+                l.bridge.send(None, Request::Appearance { dark });
+            }
+            ControlEvent::Volume(volume) => {
+                l.control.sound = l.control.sound.map(|_| (volume, false));
+                l.bridge.send(None, sound(Some(volume), Some(false)));
+            }
+            ControlEvent::Brightness(level) => {
+                l.control.brightness = l.control.brightness.map(|_| level);
+                l.bridge.send(None, Request::SetBrightness { level });
+            }
+            ControlEvent::Microphone(on) => {
+                l.control.microphone = l.control.microphone.map(|_| on);
+                l.bridge.send(None, Request::SetSound { volume: None, muted: None, output: None, input_volume: None, input_muted: Some(!on), input: None });
+            }
+            ControlEvent::Mute(muted) => {
+                if let Some((_, was)) = l.control.sound.as_mut() {
+                    *was = muted;
+                }
+                l.bridge.send(None, sound(None, Some(muted)));
+            }
+            ControlEvent::Settings => {
+                l.set_control(false);
+                l.open(Builtin::Settings.key(), None);
+            }
+            ControlEvent::Lock => {
+                l.set_control(false);
+                l.bridge.send(None, Request::Lock);
+            }
+        }
+        drop(l);
+        self.refresh(cx);
+    }
+
+    /// Runs a change to a setting, then asks for the control center's state again.
+    fn after(&self, change: impl std::future::Future<Output = api::Result<()>> + 'static, cx: &mut App) {
+        let (live, control) = (self.live.clone(), self.control.clone());
+        cx.spawn(async move |cx| {
+            if let Err(error) = change.await {
+                log::warn!("control center couldn't change a setting: {error}");
+            }
+            cx.update(|cx| fetch_control(live, control, cx));
+        })
+        .detach();
     }
 
     fn on_dock(&self, event: DockEvent, cx: &mut App) {
@@ -398,6 +577,18 @@ impl Views {
                         Ok(clips) => return self.on_event(Event::Clipboard { clips }, cx),
                         Err(_) => return,
                     },
+                    Some(Waiting::Sound) => {
+                        if let Ok(sound) = serde_json::from_value::<Sound>(ok) {
+                            let mut l = self.live.borrow_mut();
+                            l.control.sound = sound.available.then_some((sound.volume, sound.muted));
+                            l.control.microphone = sound.input.filter(|_| sound.available).map(|input| !input.muted);
+                        }
+                    }
+                    Some(Waiting::Brightness) => {
+                        if let Ok(brightness) = serde_json::from_value::<Brightness>(ok) {
+                            self.live.borrow_mut().control.brightness = brightness.available.then_some(brightness.level);
+                        }
+                    }
                     Some(Waiting::Picture(id)) => {
                         let picture = ok.as_str().and_then(ui::image_from_data_url);
                         let mut l = self.live.borrow_mut();
@@ -451,10 +642,21 @@ impl Views {
         if let Some(look) = &system.look {
             apply_look(look, cx);
         }
+        if let (Some(token), Some(session)) = (&system.live_token, cx.try_global::<ui::Session>()) {
+            session.api.set_token(Some(token.clone()));
+        }
         self.live.borrow_mut().system = system;
     }
 
     fn on_event(&self, event: Event, cx: &mut App) {
+        if let Event::Locked { locked: true } = event {
+            let mut l = self.live.borrow_mut();
+            l.set_control(false);
+            l.set_searching(false);
+            l.set_clipboard(false);
+            drop(l);
+            return self.refresh(cx);
+        }
         {
             let mut l = self.live.borrow_mut();
             match event {
@@ -468,23 +670,20 @@ impl Views {
                     log::info!("compositor mapped layer {name} as {id}");
                     l.layers.insert(name.clone(), id);
                     match name.as_str() {
-                        "bar" => l.send_input(
-                            "bar",
-                            vec![Area {
-                                x: 0,
-                                y: 0,
-                                w: 1 << 15,
-                                h: TOP,
-                            }],
-                        ),
+                        "bar" => l.send_input("bar", vec![Area { x: 0, y: 0, w: 1 << 15, h: TOP }]),
                         "dock" => {
                             let rects = l.dock_input.clone().unwrap_or_default();
                             l.send_input("dock", rects);
+                        }
+                        "control" => {
+                            let open = l.control.open;
+                            l.send_input("control", control_input(open));
                         }
                         _ => {}
                     }
                 }
                 Event::Shortcut { name } if name == "search" => {
+                    l.set_control(false);
                     l.searching = true;
                     l.clipboard = false;
                     l.ask(Request::Apps, Waiting::Apps);
@@ -493,6 +692,7 @@ impl Views {
                     if l.clipboard {
                         l.set_clipboard(false);
                     } else {
+                        l.set_control(false);
                         l.searching = false;
                         l.clipboard = true;
                         l.ask(Request::Clipboard, Waiting::Clips);
@@ -538,6 +738,7 @@ pub fn run() -> Result<()> {
         linux: Vec::new(),
         builtins: Vec::new(),
         system: System::default(),
+        control: ControlState { dark: std::env::var("INNATICAL_THEME").map_or(true, |t| t != "light"), ..Default::default() },
     }));
     #[cfg(target_os = "linux")]
     let http = innos_http();
@@ -569,16 +770,47 @@ pub fn run() -> Result<()> {
         }
         let bar = cx.new(|cx| Bar::new(BarState::default(), cx));
         let dock = cx.new(|_| Dock::new(DockState::default(), |_, _, _| {}));
+        let control_view = cx.new(|_| ControlCenter::new(ControlState::default(), |_, _, _| {}));
         let views = Rc::new(Views {
             live: live.clone(),
             dock: dock.clone(),
             bar: bar.clone(),
+            control: control_view.clone(),
         });
         live.borrow_mut().builtins = ui::builtins(cx);
         #[cfg(target_os = "linux")]
         if let Some(http) = http.clone() {
             follow_installs(http, live.clone(), views.clone(), cx);
         }
+
+        let for_status = views.clone();
+        bar.update(cx, |b, _| {
+            b.on_status(move |cx| {
+                let open = for_status.live.borrow().control.open;
+                for_status.set_control(!open, cx);
+            });
+        });
+
+        let for_control = views.clone();
+        let for_blur = live.clone();
+        control_view.update(cx, |c, _| {
+            *c = ControlCenter::new(ControlState::default(), move |event, _, cx| {
+                let views = for_control.clone();
+                cx.defer(move |cx| views.on_control(event, cx));
+            });
+            c.on_blur(move |bounds, _| {
+                let l = for_blur.borrow();
+                let backdrop = bounds.map(|b| Backdrop {
+                    area: area(b),
+                    blur: control::BLUR,
+                    saturate: control::SATURATE,
+                    feather: (control::BLUR_GONE - control::BLUR_SOLID) as i32,
+                });
+                if let Some(view) = l.layer("control") {
+                    l.bridge.send(Some(view), Request::Backdrop { backdrop });
+                }
+            });
+        });
 
         let for_dock = views.clone();
         let for_bounds = live.clone();
@@ -606,6 +838,8 @@ pub fn run() -> Result<()> {
         cx.open_window(layer_window("bar"), move |_, _| bar_view)
             .detach_and_log_err(cx);
         cx.open_window(layer_window("dock"), move |_, _| dock_view)
+            .detach_and_log_err(cx);
+        cx.open_window(layer_window("control"), move |_, _| control_view)
             .detach_and_log_err(cx);
 
         {

@@ -20,7 +20,7 @@ use innos::error::Result;
 
 const EVERY: Duration = Duration::from_secs(1);
 const PATIENCE: Duration = Duration::from_millis(1500);
-const ALIVE: Duration = Duration::from_secs(4);
+pub(crate) const ALIVE: Duration = Duration::from_secs(4);
 const DOWN: Duration = Duration::from_secs(2);
 pub(super) const STANDBY_AFTER: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(15);
@@ -78,6 +78,27 @@ impl Cluster {
 
     pub fn unreachable(&self, node: u64) -> bool {
         self.down(node)
+    }
+
+    pub async fn reaches_quorum(&self) -> bool {
+        let Some(running) = self.running.read().await.clone() else {
+            return true;
+        };
+        let me = running.identity.node;
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership().clone();
+        if membership.nodes().count() < 2 {
+            return true;
+        }
+        let voters: Vec<u64> = membership.voter_ids().collect();
+        let heard = voters
+            .iter()
+            .filter(|id| **id == me || self.alive(**id))
+            .count();
+        let leader = metrics
+            .current_leader
+            .is_some_and(|leader| leader == me || self.alive(leader));
+        leader && heard * 2 > voters.len()
     }
 
     pub(super) fn down(&self, node: u64) -> bool {

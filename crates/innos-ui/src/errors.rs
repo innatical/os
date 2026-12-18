@@ -2,12 +2,19 @@ pub fn message(code: &str) -> Option<&'static str> {
     Some(match code {
         "unauthenticated" => "You've been signed out. Reload the page.",
         "wrong_password" => "That password didn't work. Check it and try again.",
+        "bluetooth_unavailable" => "Bluetooth isn't available on this computer.",
+        "bluetooth_off" => "Turn on Bluetooth first.",
+        "pair_failed" => "Couldn't pair. Put the device in pairing mode and try again.",
+        "device_connect_failed" => "Couldn't connect. Check the device is on and nearby.",
+        "invalid_device" => "That isn't a Bluetooth device.",
         "connect_failed" => "Couldn't join that network. Move closer to it, then try again.",
         "unmanaged" => "This can only be done on an installed innatical OS.",
         "forbidden" => "Only an admin can do that.",
         "tailscale_key_refused" => "Tailscale didn't accept that key. Check it hasn't expired or been used up.",
         "tailscale_client_refused" => "Tailscale didn't accept that OAuth client. Check the ID and secret.",
         "invalid_tag" => "Use a tag like tag:innos, with letters, numbers and dashes.",
+        "invalid_webhook" => "Use a web address that starts with https:// or http://.",
+        "no_webhook" => "Add a webhook address first.",
         "vault_locked" => "These secrets are locked on this server. Unlock them to continue.",
         "name_taken" => "There's already a secret with that name.",
         "value_too_long" => "That secret is too long. Keep it under 64 KB.",
@@ -184,6 +191,10 @@ pub fn error_text(error: &api::ApiError) -> String {
             "Couldn't reach innatical OS. Try again in a moment.",
         )
         .into(),
+        "webhook_failed" => format!(
+            "The webhook didn't accept the test: {}",
+            error.detail.as_deref().unwrap_or("no answer")
+        ),
         "compose_failed" => error
             .detail
             .clone()

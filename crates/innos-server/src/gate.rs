@@ -56,7 +56,8 @@ pub(crate) const HOLDER: &str = "/_innatical/holder";
 const TICKET: Duration = Duration::from_secs(60);
 const CONFIRMED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Confirmed</title>\
 <p>Confirmed. You can close this window.</p><script src=\"/_innatical/close.js\"></script>";
-const CLOSE_SCRIPT: &str = "window.opener?.postMessage(\"innatical-confirmed\", location.origin);\
+const CLOSE_SCRIPT: &str = "new BroadcastChannel(\"innatical-confirm\").postMessage(\"innatical-confirmed\");\
+window.opener?.postMessage(\"innatical-confirmed\", location.origin);\
 window.close();";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

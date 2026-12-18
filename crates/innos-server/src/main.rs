@@ -280,8 +280,11 @@ fn hosting(
 ) -> Result<(), Failure> {
     node.cluster.serve_api(service.clone());
     tokio::spawn(innos_server::copies::keep_copies(node.clone()));
+    tokio::spawn(innos_server::fence::keep_fenced(node.clone()));
+    tokio::spawn(innos_server::alerts::keep_sending(node.clone()));
     tokio::spawn(innos_server::offsite::keep_offsite(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_deployed(node.clone()));
+    tokio::spawn(innos_server::deploy::run::keep_databases(node.clone()));
     if config.desktop_user.is_none() {
         tokio::spawn(innos_server::packages::keep_checked(node.clone()));
         tokio::spawn(innos_server::packages::keep_updated(node.clone()));

@@ -1,13 +1,16 @@
+use std::rc::Rc;
+
 use gpui::{
-    AnimationExt, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder,
-    px, svg,
+    AnimationExt, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, svg,
 };
 
 use crate::{
     clock::Clock,
     motion::{self, Change},
     theme::Theme,
+    widgets::icon,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,12 +18,16 @@ pub struct BarState {
     pub under_bar: bool,
     pub host: Option<SharedString>,
     pub at_home: bool,
+    pub control_open: bool,
+    /// Something in the control center needs attention.
+    pub attention: bool,
 }
 
 pub struct Bar {
     state: BarState,
     clock: Entity<Clock>,
     under: Change<bool>,
+    on_status: Option<Rc<dyn Fn(&mut App)>>,
 }
 
 const LOGO_HEIGHT: f32 = 20.0;
@@ -32,7 +39,13 @@ impl Bar {
             state,
             clock: cx.new(Clock::new),
             under: Change::default(),
+            on_status: None,
         }
+    }
+
+    /// Shows a button for opening the control center.
+    pub fn on_status(&mut self, open: impl Fn(&mut App) + 'static) {
+        self.on_status = Some(Rc::new(open));
     }
 
     pub fn set_state(&mut self, state: BarState, cx: &mut Context<Self>) {
@@ -137,7 +150,35 @@ impl Render for Bar {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.chip_foreground)
                             .children(host)
-                            .child(self.clock.clone()),
+                            .items_center()
+                            .child(self.clock.clone())
+                            .children(self.on_status.clone().map(|open| {
+                                div()
+                                    .id("bar-controls")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.))
+                                    .mx(px(-6.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .when(self.state.control_open, |el| el.bg(theme.foreground.alpha(0.12)))
+                                    .hover(|s| s.bg(theme.foreground.alpha(0.12)))
+                                    .on_click(move |_, _, cx| open(cx))
+                                    .relative()
+                                    .child(icon("sliders").size(px(13.)).text_color(theme.chip_foreground))
+                                    .when(self.state.attention, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.))
+                                                .right(px(3.))
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(theme.destructive),
+                                        )
+                                    })
+                            })),
                     ),
             )
     }

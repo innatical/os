@@ -11,7 +11,7 @@ use innos::{
 
 pub use innos::store::{Cell, Touched};
 
-pub const TABLES: [(&str, &str); 18] = [
+pub const TABLES: [(&str, &str); 19] = [
     ("link", "id"),
     ("users", "id"),
     ("members", "email"),
@@ -30,6 +30,7 @@ pub const TABLES: [(&str, &str); 18] = [
     ("update_schedule", "id"),
     ("backup_service_policies", "service"),
     ("backup_target", "id"),
+    ("alert_settings", "id"),
 ];
 
 pub type Row = BTreeMap<String, Cell>;

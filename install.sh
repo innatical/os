@@ -66,9 +66,14 @@ get_innos() {
     if tar -tzf "$tmp/$archive" | grep -q '^server-ui/'; then
         tar -xzf "$tmp/$archive" -C "$tmp" server-ui || die "$archive isn't an innatical OS archive"
     fi
+    if tar -tzf "$tmp/$archive" | grep -q '^server-ui-dev/'; then
+        tar -xzf "$tmp/$archive" -C "$tmp" server-ui-dev || die "$archive isn't an innatical OS archive"
+    fi
 }
 
 SERVER_UI=/usr/local/share/innos/server-ui
+DEV_UI=/usr/local/share/innos/server-ui-dev
+DEV_UNIT=/etc/systemd/system/innos.service.d/dev-ui.conf
 
 put_server_ui() {
     rm -rf "$SERVER_UI.new"
@@ -264,6 +269,12 @@ install_innos() {
         previous=$tmp/previous
     fi
     [ ! -d "$tmp/server-ui" ] || put_server_ui "$tmp/server-ui"
+    rm -rf "$DEV_UI" "$DEV_UNIT"
+    if [ -d "$tmp/server-ui-dev" ]; then
+        cp -R "$tmp/server-ui-dev" "$DEV_UI"
+        mkdir -p "$(dirname "$DEV_UNIT")"
+        printf '[Service]\nEnvironment=INNOS_DESKTOP_LOCAL=%s\n' "$DEV_UI" >"$DEV_UNIT"
+    fi
     install -m 0755 "$tmp/innos" /usr/local/bin/innos
     install -m 0644 "$tmp/innos.service" /etc/systemd/system/innos.service
     rm -f /usr/local/bin/inn

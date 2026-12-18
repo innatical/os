@@ -16,6 +16,8 @@ pub use deploy::{
 };
 pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
 pub use reach::Elsewhere;
+#[cfg(test)]
+pub(crate) use peers::ALIVE as PEER_SILENCE;
 pub use traffic::{Certificate, EntryRole, Site, TrafficChange, TrafficState, Tunnel};
 pub mod rows;
 mod storage;

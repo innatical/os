@@ -76,7 +76,7 @@ mod web {
                     - height)
                     / 2.0;
             let features = format!("popup,width={width},height={height},left={left},top={top}");
-            let Ok(Some(popup)) = window.open_with_url_and_target_and_features(
+            let Ok(Some(_)) = window.open_with_url_and_target_and_features(
                 "/_innatical/confirm",
                 "innatical-confirm",
                 &features,
@@ -84,53 +84,51 @@ mod web {
                 return Box::pin(async { false });
             };
             let send = Rc::new(std::cell::RefCell::new(Some(send)));
+            let finish = {
+                let send = send.clone();
+                move |ok: bool| {
+                    if let Some(send) = send.borrow_mut().take() {
+                        let _ = send.send(ok);
+                    }
+                }
+            };
             let origin = window.location().origin().unwrap_or_default();
             let heard = {
-                let send = send.clone();
+                let finish = finish.clone();
                 Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
                     move |event: web_sys::MessageEvent| {
                         if event.origin() == origin
                             && event.data().as_string().as_deref() == Some("innatical-confirmed")
                         {
-                            if let Some(send) = send.borrow_mut().take() {
-                                let _ = send.send(true);
-                            }
+                            finish(true);
                         }
                     },
                 )
             };
             let _ =
                 window.add_event_listener_with_callback("message", heard.as_ref().unchecked_ref());
-            let watch = Rc::new(std::cell::Cell::new(0));
-            let check = {
-                let send = send.clone();
-                let watch = watch.clone();
+            let channel = web_sys::BroadcastChannel::new("innatical-confirm").ok();
+            if let Some(channel) = &channel {
+                channel.set_onmessage(Some(heard.as_ref().unchecked_ref()));
+            }
+            let later = |finish: Box<dyn FnOnce()>, millis: i32| {
+                let callback = Closure::once_into_js(move || finish());
+                if let Some(window) = web_sys::window() {
+                    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        callback.unchecked_ref(),
+                        millis,
+                    );
+                }
+            };
+            let back = {
+                let finish = finish.clone();
                 Closure::<dyn FnMut()>::new(move || {
-                    if popup.closed().unwrap_or(true) {
-                        if let Some(window) = web_sys::window() {
-                            window.clear_interval_with_handle(watch.get());
-                        }
-                        let send = send.clone();
-                        let later = Closure::once_into_js(move || {
-                            if let Some(send) = send.borrow_mut().take() {
-                                let _ = send.send(false);
-                            }
-                        });
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                later.unchecked_ref(),
-                                300,
-                            );
-                        }
-                    }
+                    let finish = finish.clone();
+                    later(Box::new(move || finish(false)), 1500);
                 })
             };
-            if let Ok(handle) = window.set_interval_with_callback_and_timeout_and_arguments_0(
-                check.as_ref().unchecked_ref(),
-                500,
-            ) {
-                watch.set(handle);
-            }
+            let _ = window.add_event_listener_with_callback("focus", back.as_ref().unchecked_ref());
+            later(Box::new(move || finish(false)), 10 * 60 * 1000);
             Box::pin(async move {
                 let ok = receive.await.unwrap_or(false);
                 if let Some(window) = web_sys::window() {
@@ -138,8 +136,13 @@ mod web {
                         "message",
                         heard.as_ref().unchecked_ref(),
                     );
+                    let _ =
+                        window.remove_event_listener_with_callback("focus", back.as_ref().unchecked_ref());
                 }
-                drop(check);
+                if let Some(channel) = channel {
+                    channel.set_onmessage(None);
+                    channel.close();
+                }
                 ok
             })
         })
@@ -496,7 +499,7 @@ mod web {
                 .and_then(|l| l.hostname().ok())
                 .unwrap_or_default()
         };
-        let platform = Rc::new(gpui_platform_web::WebPlatform::new(false));
+        let platform = Rc::new(gpui_platform_web::WebPlatform::new(true));
         let http = Arc::new(platform.fetch_http_client());
         Application::with_platform(platform)
             .with_http_client(http)

@@ -12,9 +12,15 @@ gpui:
 icons:
     ./scripts/icons.sh
 
-# Run the desktop UI on this computer
-preview: gpui icons
-    cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-desktop-ui
+# Run the desktop on this computer against a test server (or: mock, gallery)
+preview server="http://localhost:8090" *args="": gpui icons
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{server}}" in
+        mock|gallery) ;;
+        *) curl -sf -m 3 -o /dev/null "{{server}}/api/status" || { echo "no innos server at {{server}}; start one with: just server up" >&2; exit 1; } ;;
+    esac
+    cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-desktop-ui -- "{{server}}" {{args}}
 
 [private]
 dev-image:
@@ -45,19 +51,6 @@ ui-release out arch="arm64": gpui icons
         -v innatical-native-cargo:/cargo -v "$target":/os/crates/innos-ui/target -v "{{out}}":/out -w /os/crates/innos-ui \
         --entrypoint sh "$image" -c 'cargo build --release --locked -p innos-desktop-ui && cp target/release/innos-desktop-ui /out/'
     echo "built {{out}}/innos-desktop-ui"
-
-# Build the web desktop
-web profile="web": gpui icons
-    ./scripts/web.sh {{profile}}
-
-# Build the web desktop, unoptimised
-web-dev: (web "web-dev")
-
-# Build and sign the web desktop
-web-signed out="target/desktop": gpui icons
-    ./scripts/web.sh web "{{out}}"
-    cd scripts/sign && bun install --frozen-lockfile --silent
-    bun scripts/sign/web.js "{{out}}"
 
 # Build the arm64 ISO (dev: with ssh)
 iso mode="": dev-image iso-files arm-bins
@@ -178,18 +171,21 @@ vm usb="yes":
     set -euo pipefail
     [ -f image/out/disk.qcow2 ] || qemu-img create -q -f qcow2 image/out/disk.qcow2 40G
     [ -f image/out/vars.fd ] || cp "$(brew --prefix)/share/qemu/edk2-arm-vars.fd" image/out/vars.fd
+    iso=$(ls -t image/out/innos-desktop-arm64.iso image/out/innos-desktop-arm64-dev.iso 2>/dev/null | head -1)
     cd_args=()
-    [ "{{usb}}" = no ] || cd_args=(-drive id=cd,if=none,media=cdrom,readonly=on,file=image/out/innos-desktop-arm64.iso -device usb-storage,drive=cd,bootindex=0)
+    [ "{{usb}}" = no ] || cd_args=(-drive id=cd,if=none,media=cdrom,readonly=on,file="$iso" -device usb-storage,drive=cd,bootindex=0)
+    [ "{{usb}}" = no ] || echo "booting $iso"
     command -v swtpm >/dev/null || { echo "the VM's TPM needs swtpm: brew install swtpm" >&2; exit 1; }
     mkdir -p image/out/tpm
     rm -f image/out/tpm.sock
     swtpm socket --tpm2 --tpmstate dir=image/out/tpm --ctrl type=unixio,path=image/out/tpm.sock --terminate --daemon
+    echo "screen: vnc://127.0.0.1:5901, password innos"
     until [ -S image/out/tpm.sock ]; do sleep 0.1; done
     qemu-system-aarch64 -M virt -accel hvf -cpu host -smp 4 -m 4096 \
-        -chardev socket,id=tpm,path=image/out/tpm.sock -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-tis-device,tpmdev=tpm0 \
+        -chardev socket,id=tpm,path=image/out/tpm.sock -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-tis-device,tpmdev=tpm0,ppi=off \
         -drive if=pflash,format=raw,readonly=on,file="$(brew --prefix)/share/qemu/edk2-aarch64-code.fd" \
         -drive if=pflash,format=raw,file=image/out/vars.fd \
-        -device virtio-gpu-pci -display vnc=127.0.0.1:1 \
+        -device virtio-gpu-pci -object secret,id=vnc,data=innos -display vnc=127.0.0.1:1,password-secret=vnc \
         -device qemu-xhci -device usb-kbd -device usb-tablet \
         ${cd_args[@]+"${cd_args[@]}"} -drive id=disk,if=none,file=image/out/disk.qcow2 -device virtio-blk-pci,drive=disk,bootindex=1 \
         -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \

@@ -175,10 +175,59 @@ fn attr(text: &str) -> String {
     text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
 }
 
+const BASE_TOP: Color = Color::hex(0x1a1d24);
+const BASE_BOTTOM: Color = Color::hex(0x111419);
+
 fn dark_base(tint: Color, fade_to: Color, strength: f32, extra_defs: &str) -> String {
+    let over = |base: Color, tint: Color| Color {
+        r: base.r + (tint.r - base.r) * strength,
+        g: base.g + (tint.g - base.g) * strength,
+        b: base.b + (tint.b - base.b) * strength,
+        a: 1.0,
+    };
+    let top = over(BASE_TOP, tint);
+    let bottom = over(BASE_BOTTOM, tint.mix_oklch(55.0, fade_to));
     format!(
-        r##"<defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a1d24"/><stop offset="1" stop-color="#111419"/></linearGradient>{}<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient>{extra_defs}</defs><path d="{SQUIRCLE}" fill="url(#a)" opacity="{strength}"/><path d="{SQUIRCLE}" fill="none" stroke="url(#r)" stroke-width="1.2" transform="translate(.6 .6) scale(.981)"/>"##,
-        gradient("a", tint, tint.mix_oklch(55.0, fade_to)),
+        r##"<defs>{}<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath>{extra_defs}</defs><image href="{}" x=".5" y=".5" width="63" height="63" preserveAspectRatio="none" image-rendering="optimizeSpeed" clip-path="url(#q)"/><path d="{SQUIRCLE}" fill="none" stroke="url(#r)" stroke-width="1.2" transform="translate(.6 .6) scale(.981)"/>"##,
+        gradient("b", BASE_TOP, BASE_BOTTOM),
+        dithered_gradient(top, bottom),
+    )
+}
+
+/// SVG gradients rasterize to 8 bits without dithering, which bands across a dark tile.
+fn dithered_gradient(top: Color, bottom: Color) -> String {
+    use base64::Engine;
+    use image::{
+        ImageEncoder,
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+    };
+    const SIZE: u32 = 252;
+    const BAYER: [[f32; 4]; 4] = [
+        [0., 8., 2., 10.],
+        [12., 4., 14., 6.],
+        [3., 11., 1., 9.],
+        [15., 7., 13., 5.],
+    ];
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 3) as usize);
+    for y in 0..SIZE {
+        let t = (y as f32 + 0.5) / SIZE as f32;
+        let row = [
+            top.r + (bottom.r - top.r) * t,
+            top.g + (bottom.g - top.g) * t,
+            top.b + (bottom.b - top.b) * t,
+        ];
+        for x in 0..SIZE {
+            let threshold = (BAYER[(y % 4) as usize][(x % 4) as usize] + 0.5) / 16.0;
+            pixels.extend(row.map(|c| (c * 255.0 + threshold).floor().clamp(0.0, 255.0) as u8));
+        }
+    }
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Best, FilterType::Adaptive)
+        .write_image(&pixels, SIZE, SIZE, image::ExtendedColorType::Rgb8)
+        .expect("encoding an in-memory png");
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
     )
 }
 

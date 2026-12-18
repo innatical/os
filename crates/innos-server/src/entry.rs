@@ -41,6 +41,7 @@ use innos::error::{AppError, Result};
 pub const INTERNAL: u16 = 7180;
 pub const CLOUDFLARED: &str = "cloudflare/cloudflared:2025.11.1@sha256:89ee50efb1e9cb2ae30281a8a404fed95eb8f02f0a972617526f8c5b417acae2";
 const TUNNEL: &str = "innos-cloudflared";
+pub(crate) const TUNNEL_LABEL: &str = "innos.tunnel";
 const EVERY: Duration = Duration::from_secs(5);
 const CHALLENGE: &str = "/.well-known/acme-challenge/";
 const RENEW_WITHIN: u64 = 30 * 24 * 60 * 60;
@@ -664,7 +665,7 @@ async fn keep_tunnel(server: &Hosted, token: Option<&str>) {
             "--restart",
             "unless-stopped",
             "--label",
-            &format!("innos.tunnel={spec}"),
+            &format!("{TUNNEL_LABEL}={spec}"),
             "--env",
             &format!("TUNNEL_TOKEN={token}"),
             CLOUDFLARED,

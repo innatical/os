@@ -130,6 +130,14 @@ pub enum Request {
     Keyboard { take: bool },
     KeyboardLayout { layout: String },
     Wallpaper { image: String },
+    /// From the dock or top bar: switch between light and dark, which the shell view saves.
+    Appearance { dark: bool },
+    /// From a layer: blur what's under part of it, or stop.
+    Backdrop { backdrop: Option<Backdrop> },
+    /// Hides every window and gives the shell view all input until the person's password is given.
+    Lock,
+    /// From the shell view: answers once innos has checked the password, unlocking if it was right.
+    Unlock { password: String },
     Chrome {
         panel: [f32; 4],
         border: [f32; 4],
@@ -138,6 +146,10 @@ pub enum Request {
     },
     Frame,
     Installer { request: Value },
+    Brightness,
+    SetBrightness {
+        level: f32,
+    },
     Sound,
     SetSound {
         #[serde(default)]
@@ -254,6 +266,12 @@ pub struct Picked {
 /// Where other programs in the session, like the desktop portal, ask the compositor for a picker.
 pub const PICKER_SOCKET: &str = "innos-desktop-picker.sock";
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub struct Brightness {
+    pub available: bool,
+    pub level: f32,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct Sound {
     pub available: bool,
@@ -363,6 +381,15 @@ pub struct DockSpot {
     pub area: Area,
 }
 
+/// Blurs what's behind `area`, fading in over `feather` pixels from its left edge.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct Backdrop {
+    pub area: Area,
+    pub blur: f32,
+    pub saturate: f32,
+    pub feather: i32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub struct Area {
     pub x: i32,
@@ -420,6 +447,8 @@ pub enum Event {
     Frame(FrameState),
     Clipboard { clips: Vec<Clip> },
     Keys(Keys),
+    Locked { locked: bool },
+    Appearance { dark: bool },
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

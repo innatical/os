@@ -38,7 +38,7 @@ cargo run --locked -p innos-server -- --config dev/config.json
 
 Tests need `rustup target add wasm32-wasip2` for the example app in `crates/innos-sdk`. See [`DESIGN.md`](../crates/innos-sdk/DESIGN.md) for native apps.
 
-`just server deploy user@server` builds this checkout and installs it over ssh. `inn os update` goes back to a release.
+`just server deploy user@server` builds this checkout, including the server's UI, and installs it over ssh. The UI is unsigned, so the server serves it as is and doesn't download updates for it. `inn os update` goes back to a release and its signed UI.
 
 ### In Docker
 
@@ -54,7 +54,7 @@ Open http://localhost:8090 and enter the code. Only ports 8080 to 8099 are publi
 
 Servers show the same GPUI interface as the desktop, built for the browser from `crates/innos-server-ui`, including the setup screens. Each server release archive ships a signed build in `server-ui/`, which `install.sh` puts in `/usr/local/share/innos/server-ui`. The server also downloads newer signed builds for its update channel from `desktop_url` and serves whichever is newest. A server built from source has no bundled build, so it shows a waiting page until the first download finishes.
 
-`just server up dev` builds the desktop from your checkout and serves it unsigned, without checking for updates. The local image does this by setting `INNOS_DESKTOP_LOCAL` to the folder with the build. To test a signed build from `just desktop web-signed` instead, set `INNOS_DESKTOP_URL`.
+`just server up dev` builds the desktop from your checkout and serves it unsigned, without checking for updates. The local image does this by setting `INNOS_DESKTOP_LOCAL` to the folder with the build. To test a signed build from `just server ui-signed` instead, set `INNOS_DESKTOP_URL`.
 
 ## Desktop
 

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 api.workspace = true
 gpui.workspace = true
+innos-look.workspace = true
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -43,6 +44,7 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 gpui_platform_web = { version = "=0.3.0", default-features = false }
 http_client = { package = "gpui_http_client", version = "=0.3.0" }
 innos-desktop-protocol = { path = "../innos-desktop-protocol" }
+innos-look = { path = "../innos-look" }
 ui = { package = "innos-ui", path = "." }
 api = { package = "innos-ui-client", path = "../innos-ui-client" }
 
@@ -66,6 +68,7 @@ gpui_scheduler = { path = "../../.gpui/crates/gpui_scheduler" }
 gpui_shared_string = { path = "../../.gpui/crates/gpui_shared_string" }
 gpui_sum_tree = { path = "../../.gpui/crates/sum_tree" }
 gpui_util = { path = "../../.gpui/crates/gpui_util" }
+wasm_thread = { path = "vendor/wasm_thread" }
 
 [profile.release]
 lto = "thin"
@@ -77,7 +80,7 @@ inherits = "release"
 opt-level = "z"
 lto = true
 panic = "abort"
-strip = true
+strip = "debuginfo"
 
 [profile.web-dev]
 inherits = "dev"

@@ -16,7 +16,7 @@ use crate::{
     prefs::{self, Mode, Prefs},
     session::Session,
     theme::{Accent, IconPack, Theme, Wallpaper},
-    wallpaper::{self, Upload, wallpaper_svg},
+    wallpaper::{self, Served, Upload, wallpaper_svg},
     widgets::icon,
 };
 
@@ -55,7 +55,12 @@ struct Thumbs {
 
 impl gpui::Global for Thumbs {}
 
-fn thumb(kind: Wallpaper, theme: &Theme, cx: &mut App) -> Arc<Image> {
+fn thumb(kind: Wallpaper, theme: &Theme, cx: &mut App) -> Option<Arc<Image>> {
+    match wallpaper::served(&theme.with_wallpaper(kind), THUMB_WIDTH * 2.0, cx) {
+        Served::Ready(image) => return Some(image),
+        Served::Loading => return None,
+        Served::Unavailable => {}
+    }
     let c = theme.accent.color;
     let key = Some((theme.dark, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]));
     let thumbs = cx.default_global::<Thumbs>();
@@ -77,6 +82,7 @@ fn thumb(kind: Wallpaper, theme: &Theme, cx: &mut App) -> Arc<Image> {
             ))
         })
         .clone()
+        .into()
 }
 
 fn heading(text: &'static str) -> impl IntoElement {
@@ -337,7 +343,7 @@ fn greeting_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> impl 
     let kind = Wallpaper::named(&look.wallpaper);
     let backdrop = match kind {
         Wallpaper::Custom => wallpaper::custom_image(cx),
-        _ => Some(thumb(kind, theme, cx)),
+        _ => thumb(kind, theme, cx),
     };
     let name = greeting::username(cx);
     let light = palette::light_behind_greeting(cx);
@@ -457,14 +463,14 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                             el.border_1().border_color(theme.foreground.alpha(0.1))
                         })
                         .child(
-                            div().w_full().relative().pt(relative(0.625)).child(
+                            div().w_full().relative().pt(relative(0.625)).children(image.map(|image| {
                                 img(image)
                                     .absolute()
                                     .inset_0()
                                     .size_full()
                                     .rounded(px(if current { 14. } else { 15. }))
-                                    .object_fit(ObjectFit::Cover),
-                            ),
+                                    .object_fit(ObjectFit::Cover)
+                            })),
                         ),
                 )
                 .child(name),

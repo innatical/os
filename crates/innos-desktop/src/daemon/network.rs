@@ -1,4 +1,15 @@
-use std::{collections::HashMap, process::Command};
+use std::{collections::HashMap, process::Command, sync::Arc};
+
+use axum::{
+    Extension, Json, Router,
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use innos::{
+    api::{Person, Server, SignedIn},
+    error::{AppError, Result as Answer},
+    seats::Seat,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -441,6 +452,73 @@ fn parse_networks(text: &str, known: &[String]) -> Vec<WifiNetwork> {
             .then_with(|| a.ssid.cmp(&b.ssid))
     });
     networks
+}
+
+pub fn routes(server: Arc<Server>) -> Router {
+    Router::new()
+        .route("/network", get(network_view))
+        .route("/network/wifi", put(network_wifi))
+        .route("/network/wifi/connect", post(network_join))
+        .route("/network/wifi/forget", post(network_forget))
+        .route("/network/wifi/scan", post(network_scan))
+        .with_state(server)
+}
+
+fn network_error(why: Failure) -> AppError {
+    match why {
+        Failure::Other(detail) => AppError::internal(detail),
+        Failure::Unmanaged => AppError::Api(StatusCode::CONFLICT, why.code()),
+        _ => AppError::Api(StatusCode::BAD_REQUEST, why.code()),
+    }
+}
+
+async fn network_blocking(
+    work: impl FnOnce() -> std::result::Result<(), Failure> + Send + 'static,
+) -> Answer<StatusCode> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(AppError::internal)?
+        .map_err(network_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn network_view(_: SignedIn) -> Answer<Json<Network>> {
+    tokio::task::spawn_blocking(|| Json(read()))
+        .await
+        .map_err(AppError::internal)
+}
+
+async fn network_wifi(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<Toggle>,
+) -> Answer<StatusCode> {
+    innos::api::at_desk_or_admin(&seat, &user)?;
+    network_blocking(move || set_wifi(body.enabled)).await
+}
+
+async fn network_join(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<Join>,
+) -> Answer<StatusCode> {
+    innos::api::at_desk_or_admin(&seat, &user)?;
+    check_join(&body).map_err(network_error)?;
+    network_blocking(move || join(&body)).await
+}
+
+async fn network_forget(
+    seat: Option<Extension<Seat>>,
+    Person(user): Person,
+    Json(body): Json<Forget>,
+) -> Answer<StatusCode> {
+    innos::api::at_desk_or_admin(&seat, &user)?;
+    check_ssid(&body.ssid).map_err(network_error)?;
+    network_blocking(move || forget(&body.ssid)).await
+}
+
+async fn network_scan(_: Person) -> Answer<StatusCode> {
+    network_blocking(scan).await
 }
 
 #[cfg(test)]

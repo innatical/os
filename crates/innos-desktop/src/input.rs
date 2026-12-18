@@ -25,6 +25,7 @@ enum Shortcut {
     Vt(i32),
     Search,
     Clipboard,
+    Lock,
     Left,
     Right,
     Up,
@@ -41,7 +42,11 @@ fn shortcut(modifiers: &ModifiersState, sym: Keysym, latin: Keysym) -> Option<Sh
     }
     if modifiers.logo {
         let alone = !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
-        return (alone && sym == Keysym::space).then_some(Shortcut::Search);
+        return match (alone, sym, latin) {
+            (true, Keysym::space, _) => Some(Shortcut::Search),
+            (true, _, Keysym::l | Keysym::L) => Some(Shortcut::Lock),
+            _ => None,
+        };
     }
     if !modifiers.ctrl || !modifiers.alt || modifiers.shift {
         return None;
@@ -221,6 +226,15 @@ impl State {
             }
             return;
         }
+        if let Shortcut::Lock = shortcut {
+            if let Err(error) = self.lock() {
+                tracing::warn!("couldn't lock: {error}");
+            }
+            return;
+        }
+        if self.locked {
+            return;
+        }
         if let Shortcut::Search | Shortcut::Clipboard = shortcut {
             let name = if let Shortcut::Search = shortcut { "search" } else { "clipboard" };
             if let Some(id) = self.layers.iter().find(|l| l.name == "dock").map(|l| l.id) {
@@ -246,7 +260,7 @@ impl State {
                     n.back = None;
                 }),
             },
-            Shortcut::Search | Shortcut::Clipboard | Shortcut::Vt(_) => {}
+            Shortcut::Search | Shortcut::Clipboard | Shortcut::Lock | Shortcut::Vt(_) => {}
         }
     }
 }

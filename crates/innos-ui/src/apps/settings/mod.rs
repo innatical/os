@@ -17,6 +17,8 @@ mod servers;
 mod sound;
 mod system_updates;
 mod tailscale;
+mod alerts;
+pub mod bluetooth;
 mod updates;
 
 use api::{ApiError, Remote, Status};
@@ -55,6 +57,7 @@ use updates::Updates;
 enum Section {
     About,
     Network,
+    Bluetooth,
     Sound,
     Displays,
     Power,
@@ -70,6 +73,7 @@ enum Section {
     Appearance,
     Cloud,
     Tailscale,
+    Alerts,
     Account,
     Developer,
 }
@@ -97,9 +101,10 @@ impl Group {
 
 type Entry = (Section, &'static str, &'static str, Group, bool, bool);
 
-const SECTIONS: [Entry; 19] = [
+const SECTIONS: [Entry; 21] = [
     (Section::About, "About", "laptop", Group::System, false, true),
     (Section::Network, "Wi-Fi and network", "wifi", Group::System, false, true),
+    (Section::Bluetooth, "Bluetooth", "bluetooth", Group::System, false, true),
     (Section::Sound, "Sound", "volume-high", Group::System, false, true),
     (Section::Displays, "Displays", "display", Group::System, false, true),
     (Section::Power, "Power", "battery-full", Group::System, false, true),
@@ -114,6 +119,7 @@ const SECTIONS: [Entry; 19] = [
     (Section::Defaults, "Default apps", "browser", Group::Apps, false, true),
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
     (Section::Servers, "Servers", "server", Group::System, true, false),
+    (Section::Alerts, "Alerts", "triangle-exclamation", Group::System, true, false),
     (Section::Cloud, "innatical Cloud", "cloud", Group::Advanced, true, false),
     (Section::Tailscale, "Tailscale", "link", Group::Advanced, true, false),
     (Section::Developer, "Developer", "code", Group::Advanced, true, false),
@@ -137,6 +143,7 @@ pub struct Settings {
     developer: Option<Entity<Developer>>,
     computer: Option<Entity<Computer>>,
     network: Option<Entity<Network>>,
+    bluetooth: Option<Entity<bluetooth::Bluetooth>>,
     sound: Option<Entity<Sound>>,
     displays: Option<Entity<Displays>>,
     power: Option<Entity<Power>>,
@@ -144,6 +151,7 @@ pub struct Settings {
     defaults: Option<Entity<Defaults>>,
     account: Option<Entity<cloud::Account>>,
     tailscale: Option<Entity<tailscale::Tailscale>>,
+    alerts: Option<Entity<alerts::Alerts>>,
     width: Width,
 }
 
@@ -214,6 +222,7 @@ impl Settings {
             developer: None,
             computer: None,
             network: None,
+            bluetooth: None,
             sound: None,
             displays: None,
             power: None,
@@ -221,6 +230,7 @@ impl Settings {
             defaults: None,
             account: None,
             tailscale: None,
+            alerts: None,
             width: Width::default(),
         }
     }
@@ -250,7 +260,7 @@ impl Settings {
                     return false;
                 }
                 match section {
-                    Section::Apps | Section::Backups | Section::Tailscale if !server => false,
+                    Section::Apps | Section::Backups | Section::Tailscale | Section::Alerts if !server => false,
                     Section::Servers => server && self.pro,
                     Section::Cloud => self.cloud() || !server,
                     Section::Account => !self.cloud() || !self.admin(),
@@ -269,6 +279,7 @@ impl Settings {
     fn reopen(&mut self, section: Section, cx: &mut Context<Self>) {
         match section {
             Section::Network => refresh(&self.network, cx, Network::refresh),
+            Section::Bluetooth => refresh(&self.bluetooth, cx, bluetooth::Bluetooth::refresh),
             Section::Sound => refresh(&self.sound, cx, Sound::refresh),
             Section::Displays => refresh(&self.displays, cx, Displays::refresh),
             Section::Power => refresh(&self.power, cx, Power::refresh),
@@ -276,6 +287,7 @@ impl Settings {
             Section::Defaults => refresh(&self.defaults, cx, Defaults::refresh),
             Section::Cloud => refresh(&self.account, cx, cloud::Account::refresh),
             Section::Tailscale => refresh(&self.tailscale, cx, tailscale::Tailscale::refresh),
+            Section::Alerts => refresh(&self.alerts, cx, alerts::Alerts::refresh),
             _ => {}
         }
     }
@@ -528,6 +540,7 @@ impl Render for Settings {
             Some(Section::Time) => self.computer(Page::Time, cx),
             Some(Section::Keyboard) => self.computer(Page::Keyboard, cx),
             Some(Section::Network) => page(&mut self.network, cx, Network::new),
+            Some(Section::Bluetooth) => page(&mut self.bluetooth, cx, bluetooth::Bluetooth::new),
             Some(Section::Sound) => page(&mut self.sound, cx, Sound::new),
             Some(Section::Displays) => page(&mut self.displays, cx, Displays::new),
             Some(Section::Power) => page(&mut self.power, cx, Power::new),
@@ -538,6 +551,7 @@ impl Render for Settings {
             Some(Section::Cloud) if !self.server() => page(&mut self.account, cx, cloud::Account::new),
             Some(Section::Cloud) => self.cloud_page(&theme, cx),
             Some(Section::Tailscale) => page(&mut self.tailscale, cx, tailscale::Tailscale::new),
+            Some(Section::Alerts) => page(&mut self.alerts, cx, alerts::Alerts::new),
             Some(Section::Updates) => self
                 .updates
                 .get_or_insert_with(|| cx.new(Updates::new))

@@ -19,7 +19,7 @@ use crate::{
     menu::item,
     motion::Tween,
     theme::Theme,
-    widgets::{backdrop_blur, icon, rounded_clip},
+    widgets::{backdrop_blur, icon, window_clip},
 };
 
 pub const GAP: f32 = 8.0;
@@ -836,7 +836,7 @@ impl WindowManager {
         let owner = win.view.entity_id();
         let page = sidebar::layout(owner, win.motion.target()[2], &win.scroll, cx);
         // While growing out of its icon, the window's corners shrink from the icon's to its own,
-        // and the icon covers it until it's nearly full size, hiding its content reflowing.
+        // and the icon covers it until it's nearly full size.
         let launch = win.launch.as_ref().map(|launch| {
             let from = rect_values(launch.from);
             let [_, _, to_w, ..] = win.motion.target();
@@ -1114,15 +1114,14 @@ impl WindowManager {
                         )),
                 )
         });
-        let content = div()
-            .id("content")
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .px_5()
-            .flex()
-            .flex_col();
+        let content = div().id("content").absolute().left_0().px_5().flex().flex_col();
+        let content = match &win.launch {
+            Some(_) => {
+                let [_, _, to_w, to_h, ..] = win.motion.target();
+                content.w(px(to_w)).h(px(to_h))
+            }
+            None => content.right_0().bottom_0(),
+        };
         let content = if collapsed {
             content
                 .top_0()
@@ -1161,7 +1160,7 @@ impl WindowManager {
             .text_color(theme.foreground)
             // In the compositor, it draws a window's background, outline and shadow.
             .when(!framed_by_compositor, |el| el.bg(theme.panel))
-            .when(!max, |el| el.rounded(px(radius)))
+            .when(!max, |el| el.rounded(px(radius)).circular_corners())
             .when(!max && !framed_by_compositor, |el| {
                 el.border_1().border_color(theme.foreground.alpha(0.1)).shadow(vec![
                     BoxShadow::new(px(0.), px(25.), shadow.into())
@@ -1178,24 +1177,7 @@ impl WindowManager {
                     }
                 }
             })
-            .when(!max, |el| el.child(rounded_clip(radius - 1.0, false)))
-            .when(!collapsed, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(HEADER - 24.0))
-                        .opacity(1.0 - p)
-                        .when(!max, |el| el.rounded_t(px(RADIUS - 1.0)))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(theme.primary.alpha(0.26), 0.),
-                            linear_color_stop(theme.primary.alpha(0.), 1.),
-                        )),
-                )
-            })
+            .when(!max, |el| el.child(window_clip(radius - 1.0, false)))
             .when(!collapsed, |el| el.child(crate::sticky::scroll_area(win.key.clone(), win.scroll.clone())))
             .child(content)
             .children(veil)
@@ -1203,7 +1185,7 @@ impl WindowManager {
             .children(back)
             .when(!dialog, |el| el.child(controls))
             .children(cover)
-            .when(!max, |el| el.child(rounded_clip(radius - 1.0, true)))
+            .when(!max, |el| el.child(window_clip(radius - 1.0, true)))
             .when(!max && !win.minimized, |el| {
                 el.children(EDGES.map(|(edge, cursor)| {
                     let (this, key) = (this.clone(), key.clone());

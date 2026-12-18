@@ -2374,6 +2374,8 @@ struct RoleChange {
     host: String,
     #[serde(default)]
     server_id: u64,
+    #[serde(default)]
+    standbys: Vec<u64>,
 }
 
 async fn service_database_role(
@@ -2388,7 +2390,7 @@ async fn service_database_role(
     to_completion(async move {
         state
             .services
-            .database_role(&name, &action, &body.host, body.server_id)
+            .database_role(&name, &action, &body.host, body.server_id, &body.standbys)
             .await
     })
     .await?;

@@ -1,4 +1,4 @@
-use api::{Job, NativeApp, Service as Installed};
+use api::{Job, NativeApp, Service as Installed, StoreService};
 use gpui::{App, SharedString};
 
 use crate::{apps::store::update_for, data, dock::DockIcon, icon::Builtin, linux::{self, LinuxApp}, session::Session};
@@ -127,21 +127,22 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
         });
     }
     for app in apps.into_iter().filter(|a| !a.service) {
+        let job = jobs.iter().find(|j| j.name == app.name && !j.done).cloned();
         let listed = store.iter().find(|s| s.id == app.name);
         let up = app.status == "running" || app.status == "partial";
-        let name: SharedString = listed.map_or(&app.name, |l| &l.name).clone().into();
+        let has_page =
+            listed.is_some_and(|l| l.web_port.is_some() || l.compose.contains("{{port}}"));
+        if app.port.is_none() && (up || !has_page) && job.is_none() {
+            continue;
+        }
+        let (name, icon) = look(&app.name, listed);
         out.push(Launcher {
             key: format!("installed/{}", app.name).into(),
-            name: name.clone(),
-            icon: DockIcon::App {
-                name,
-                image: listed.map(|l| l.icon.clone().into()),
-                glyph: listed.is_some_and(|l| l.icon_style.as_deref() == Some("glyph")),
-                hue: listed.and_then(|l| l.hue.clone()).map(Into::into),
-            },
+            name,
+            icon,
             dim: !up,
             badge: 0,
-            job: jobs.iter().find(|j| j.name == app.name && !j.done).cloned(),
+            job,
             kind: Kind::Installed(app),
         });
     }
@@ -157,6 +158,24 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
         });
     }
     out
+}
+
+pub fn look(name: &str, listed: Option<&StoreService>) -> (SharedString, DockIcon) {
+    let name: SharedString = listed.map_or(name, |l| &l.name).to_owned().into();
+    let icon = DockIcon::App {
+        name: name.clone(),
+        image: listed.map(|l| l.icon.clone().into()),
+        glyph: listed.is_some_and(|l| l.icon_style.as_deref() == Some("glyph")),
+        hue: listed.and_then(|l| l.hue.clone()).map(Into::into),
+    };
+    (name, icon)
+}
+
+pub fn installed_look(name: &str, cx: &App) -> (SharedString, DockIcon) {
+    let store = data::query_ref::<data::Store>(cx)
+        .map(|s| s.services)
+        .unwrap_or_default();
+    look(name, store.iter().find(|s| s.id == name))
 }
 
 pub fn target(launcher: &Launcher, cx: &App) -> Go {

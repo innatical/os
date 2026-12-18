@@ -1,3 +1,4 @@
+mod brightness;
 mod defaults;
 mod displays;
 mod edid;
@@ -137,6 +138,8 @@ fn json(value: impl Serialize) -> Result<Value, String> {
 /// Requests that run programs or scan the disk, answered from a thread.
 pub fn slow(request: &Request) -> Option<Work> {
     Some(match request {
+        Request::Brightness => Box::new(|| json(brightness::get())),
+        &Request::SetBrightness { level } => Box::new(move || brightness::set(level).map(|()| Value::Null)),
         Request::Sound => Box::new(|| json(sound::get())),
         &Request::SetSound { volume, muted, output, input_volume, input_muted, input } => {
             let change = sound::Change { volume, muted, output, input_volume, input_muted, input };

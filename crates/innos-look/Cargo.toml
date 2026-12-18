@@ -1,0 +1,13 @@
+[package]
+name = "innos-look"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+render = ["dep:resvg", "dep:image"]
+
+[dependencies]
+resvg = { version = "=0.49.0", default-features = false, optional = true }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"], optional = true }

@@ -25,9 +25,17 @@ if ! wasm-bindgen --version 2>/dev/null | grep -q " $version$"; then
     fi
 fi
 
-cargo build --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-server-ui --target wasm32-unknown-unknown --profile "$profile"
+# Threads need std rebuilt with atomics, which only nightly can do; this is the nightly gpui's web examples pin.
+nightly=nightly-2026-11-30
+rustup run "$nightly" rustc --version >/dev/null 2>&1 && rustup component list --toolchain "$nightly" --installed | grep -q '^rust-src' ||
+    rustup toolchain install "$nightly" --profile minimal --component rust-src --target wasm32-unknown-unknown
+target=crates/innos-ui/target/threads
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--max-memory=4294967296 -C link-arg=--import-memory -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base" \
+    cargo "+$nightly" build --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-server-ui --target wasm32-unknown-unknown --profile "$profile" --features threads --target-dir "$target" -Z build-std=std,panic_abort
 dist=crates/innos-server-ui/dist
-"$bindgen" --target web --out-dir "$dist" --out-name innos-server-ui "crates/innos-ui/target/wasm32-unknown-unknown/$profile/innos-server-ui.wasm"
+names=
+[ "$profile" = web ] && names=--remove-name-section
+"$bindgen" --target web $names --out-dir "$dist" --out-name innos-server-ui "$target/wasm32-unknown-unknown/$profile/innos-server-ui.wasm"
 ./scripts/release-glue.sh "$dist/innos-server-ui.js"
 cp crates/innos-server-ui/index.html crates/innos-server-ui/boot.js "$dist/"
 

@@ -51,6 +51,9 @@ impl State {
     }
 
     pub fn start_move(&mut self, id: u32, start: Point<f64, Logical>) {
+        if self.locked {
+            return;
+        }
         let Some(native) = self.native(id) else { return };
         let Some((area, bars, _)) = self.screen(native.screen) else { return };
         let Some(from) = native.rect else { return };
@@ -68,6 +71,9 @@ impl State {
     }
 
     pub fn start_resize(&mut self, id: u32, edges: ResizeEdge, start: Point<f64, Logical>) {
+        if self.locked {
+            return;
+        }
         let Some(native) = self.native(id) else { return };
         if native.max || native.fixed() {
             return;

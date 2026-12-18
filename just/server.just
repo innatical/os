@@ -28,6 +28,27 @@ up api="real":
     echo "http://localhost:8090 on the {{api}} API"
     docker compose -p "innos-{{api}}" exec -T innos innos setup-code 2>/dev/null || true
 
+[private]
+gpui:
+    ./scripts/gpui.sh
+
+[private]
+icons:
+    ./scripts/icons.sh
+
+# Build the server's web UI
+ui profile="web": gpui icons
+    ./scripts/web.sh {{profile}}
+
+# Build the server's web UI, unoptimised
+ui-dev: (ui "web-dev")
+
+# Build and sign the server's web UI
+ui-signed out="target/server-ui": gpui icons
+    ./scripts/web.sh web "{{out}}"
+    cd scripts/sign && bun install --frozen-lockfile --silent
+    bun scripts/sign/web.js "{{out}}"
+
 # Build the built-in apps
 builtin:
     apps/build.sh
@@ -53,14 +74,15 @@ cluster *args:
 reset api:
     docker compose -p innos-{{api}} down --volumes
 
-# Install this checkout on a server over ssh
-deploy server:
+# Install this checkout on a server over ssh, with its UI unsigned
+deploy server: gpui icons
     #!/usr/bin/env bash
     set -euo pipefail
     arch=$(ssh "{{server}}" uname -m)
     dirty=$(git diff --quiet HEAD -- || echo .dirty)
     export INNOS_VERSION="$(cargo pkgid --offline -p innos-core | sed 's/.*[#@]//')-dev.$(git rev-parse --short HEAD)$dirty"
-    export INNOS_SERVER_UI="${INNOS_SERVER_UI:-$(curl -fsS --retry 3 https://cloud.innatical.com/desktop/dev/build | jq -er .base)}"
+    ./scripts/web.sh web target/server-ui-dev
+    export INNOS_SERVER_UI_DEV=target/server-ui-dev
     packaging/release.sh "linux-$arch"
     cargo run --locked --quiet -p innos-cli -- os update --archive "target/dist/innos-server-linux-$arch.tar.gz" "{{server}}"
     ssh -t "{{server}}" 'sudo sh -c "mkdir -p /var/lib/innos/update && echo dev > /var/lib/innos/update/channel && rm -f /var/lib/innos/update/beta"'

@@ -698,6 +698,8 @@ pub struct FoundService {
     pub name: Option<String>,
     pub problem: Option<String>,
     #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
     pub containers: Vec<FoundContainer>,
 }
 
@@ -753,6 +755,8 @@ pub struct StoreVersion {
     pub digest: String,
     pub channel: String,
     pub released: String,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1102,6 +1106,10 @@ pub struct DatabaseStats {
     pub lag: Option<f64>,
     #[serde(default)]
     pub standbys: u64,
+    #[serde(default)]
+    pub fenced: bool,
+    #[serde(default)]
+    pub archive_failing: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1359,6 +1367,8 @@ pub struct Activity {
     pub issuing: std::collections::BTreeMap<String, Issuing>,
     #[serde(default)]
     pub scaled: std::collections::BTreeMap<String, Scaled>,
+    #[serde(default)]
+    pub databases: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1855,4 +1865,69 @@ pub struct AccountView {
     pub suggested: String,
     #[serde(default)]
     pub has_password: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Alert {
+    pub id: String,
+    pub key: String,
+    pub kind: String,
+    pub severity: String,
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    pub service: Option<String>,
+    pub server: Option<String>,
+    pub raised_at: i64,
+    pub resolved_at: Option<i64>,
+    pub dismissed_at: Option<i64>,
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub server_name: String,
+}
+
+impl Alert {
+    pub fn active(&self) -> bool {
+        self.resolved_at.is_none()
+    }
+
+    pub fn event(&self) -> bool {
+        self.resolved_at == Some(self.raised_at)
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Alerts {
+    #[serde(default)]
+    pub alerts: Vec<Alert>,
+    #[serde(default)]
+    pub unreachable: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct AlertWebhook {
+    pub url: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Bluetooth {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub powered: bool,
+    #[serde(default)]
+    pub devices: Vec<BluetoothDevice>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct BluetoothDevice {
+    pub address: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub connected: bool,
 }

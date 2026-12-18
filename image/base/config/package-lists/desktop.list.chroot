@@ -45,6 +45,8 @@ pipewire
 pipewire-pulse
 pipewire-alsa
 wireplumber
+bluez
+libspa-0.2-bluetooth
 openssh-server
 tpm2-tools
 libtss2-tcti-device0t64

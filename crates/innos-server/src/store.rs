@@ -160,6 +160,7 @@ pub trait Hosting {
     fn set_deployed(&self, deployed: &DeployedService) -> impl Future<Output = Result<()>> + Send;
     fn installs(&self) -> impl Future<Output = Result<Vec<Install>>> + Send;
     fn save_install(&self, install: &Install) -> impl Future<Output = Result<()>> + Send;
+    fn forget_origin(&self, name: &str, install: bool, deployed: bool) -> impl Future<Output = Result<()>> + Send;
     fn dev_tokens(&self) -> impl Future<Output = Result<Vec<DevToken>>> + Send;
     fn add_dev_token(&self, name: &str, token_hash: &[u8]) -> impl Future<Output = Result<DevToken>> + Send;
     fn use_dev_token(&self, token_hash: &[u8]) -> impl Future<Output = Result<bool>> + Send;
@@ -461,6 +462,22 @@ impl Hosting for Store {
         .bind(&install.settings)
         .execute(&self.pool())
         .await?;
+        Ok(())
+    }
+
+    async fn forget_origin(&self, name: &str, install: bool, deployed: bool) -> Result<()> {
+        if install {
+            sqlx::query("DELETE FROM service_installs WHERE name = $1")
+                .bind(name)
+                .execute(&self.pool())
+                .await?;
+        }
+        if deployed {
+            sqlx::query("DELETE FROM deployed WHERE name = $1")
+                .bind(name)
+                .execute(&self.pool())
+                .await?;
+        }
         Ok(())
     }
 

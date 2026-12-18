@@ -30,6 +30,7 @@ use crate::{
     template,
 };
 
+mod alerts;
 mod backups;
 mod packages;
 mod server;
@@ -48,7 +49,7 @@ pub fn setup_router(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Router {
 
 pub fn extra(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Extra {
     Extra {
-        api: backups::routes(packages::routes(server::routes(Router::new())))
+        api: alerts::routes(backups::routes(packages::routes(server::routes(Router::new()))))
             .with_state(node.clone()),
         root: server::dav(Router::new())
             .with_state(node)

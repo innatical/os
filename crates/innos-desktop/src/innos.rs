@@ -91,6 +91,28 @@ fn ask(method: &str, path: &str, body: Value) -> Option<Value> {
     }
 }
 
+pub fn can_unlock() -> bool {
+    CHANNEL.get().is_some() && std::env::var_os("INNOS_DESKTOP_GREETER").is_none()
+}
+
+pub fn unlock(password: &str) -> Result<(), String> {
+    let channel = CHANNEL.get().ok_or("unavailable")?;
+    let body = json!({ "password": password }).to_string();
+    match channel.request("POST", "/api/desktop/unlock", body.as_bytes()) {
+        Ok((200..=299, _)) => Ok(()),
+        Ok((401, _)) => Err("wrong_password".into()),
+        Ok((429, _)) => Err("rate_limited".into()),
+        Ok((status, reply)) => {
+            tracing::warn!(status, reply = %String::from_utf8_lossy(&reply), "innos couldn't check the password");
+            Err("unavailable".into())
+        }
+        Err(error) => {
+            tracing::warn!(%error, "couldn't ask innos to check the password");
+            Err("unavailable".into())
+        }
+    }
+}
+
 fn token_from(reply: Option<Value>) -> Option<String> {
     reply?.get("token")?.as_str().map(str::to_owned)
 }

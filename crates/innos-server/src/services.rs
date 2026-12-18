@@ -110,6 +110,7 @@ pub struct Services {
     chunks: chunks::Chunks,
     pub backed_up: tokio::sync::watch::Sender<u64>,
     pub offsite: crate::offsite::Tracker,
+    pub alerts: Arc<crate::alerts::Alerts>,
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -235,7 +236,7 @@ impl Service {
         self.background
     }
 
-    fn is_up(&self) -> bool {
+    pub(crate) fn is_up(&self) -> bool {
         matches!(self.status, "running" | "partial")
     }
 }
@@ -246,6 +247,7 @@ impl Services {
             chunks: chunks::Chunks::new(chunks::under(&dir.with_file_name("backups"))),
             backed_up: tokio::sync::watch::Sender::new(0),
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
+            alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
             dir,
             docker,
             store,
@@ -496,6 +498,7 @@ impl Services {
         action: &str,
         host: &str,
         server_id: u64,
+        standbys: &[u64],
     ) -> Result<()> {
         self.service_dir(name)?;
         let database = self
@@ -505,12 +508,17 @@ impl Services {
         let _guard = self.lock(name).await;
         match action {
             "prepare" => {
-                if let Some(script) = database.prepare_script() {
+                if let Some(script) = database.prepare_script(standbys) {
                     self.database_exec(name, &script).await?;
                 }
             }
             "promote" => {
                 self.database_exec(name, &database.promote_script()).await?;
+            }
+            "slot" => {
+                if let Some(script) = database.use_slot_script(server_id) {
+                    self.database_exec(name, &script).await?;
+                }
             }
             "follow" => {
                 if self.writing(name, &database).await {
@@ -529,6 +537,14 @@ impl Services {
             _ => return Err(AppError::Api(StatusCode::NOT_FOUND, "unknown_action")),
         }
         Ok(())
+    }
+
+    pub async fn fence_database(&self, name: &str, first: bool) -> Result<bool> {
+        let Some(script) = self.database(name).await.and_then(|d| d.fence_script(first)) else {
+            return Ok(false);
+        };
+        self.database_exec(name, &script).await?;
+        Ok(true)
     }
 
     async fn database_feed(
@@ -633,7 +649,7 @@ impl Services {
         };
         database
             .parse_stats(&String::from_utf8_lossy(&output))
-            .is_some_and(|stats| !stats.standby)
+            .is_some_and(|stats| !stats.standby || stats.fenced)
     }
 
     async fn follow_now(

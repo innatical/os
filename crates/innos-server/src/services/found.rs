@@ -11,6 +11,7 @@ pub struct Found {
     from: &'static str,
     name: Option<String>,
     problem: Option<&'static str>,
+    role: Option<&'static str>,
     containers: Vec<Container>,
 }
 
@@ -63,6 +64,7 @@ impl Services {
                 from,
                 name,
                 problem,
+                role: None,
                 containers: members,
             });
         }
@@ -72,11 +74,17 @@ impl Services {
                 .first()
                 .map(|n| n.trim_start_matches('/').to_owned())
                 .unwrap_or_else(|| container.id.chars().take(12).collect());
+            let role = role(&container);
             found.push(Found {
                 project,
-                from: "container",
+                from: if role.is_some() { "innos" } else { "container" },
                 name: None,
-                problem: Some("not_compose"),
+                problem: Some(if role.is_some() {
+                    "managed"
+                } else {
+                    "not_compose"
+                }),
+                role,
                 containers: vec![container],
             });
         }
@@ -184,6 +192,17 @@ impl Services {
     }
 }
 
+fn role(container: &Container) -> Option<&'static str> {
+    [
+        (crate::tailscale::SPEC_LABEL, "tailscale"),
+        (crate::entry::TUNNEL_LABEL, "tunnel"),
+        (crate::mesh::SPEC_LABEL, "mesh"),
+    ]
+    .into_iter()
+    .find(|(label, _)| container.labels.contains_key(*label))
+    .map(|(_, role)| role)
+}
+
 fn web_port(config: &Value) -> Option<u16> {
     match &config["x-casaos"]["port_map"] {
         Value::String(port) => port.trim().parse().ok(),
@@ -257,6 +276,25 @@ mod tests {
         );
         assert_eq!(web_port(&json!({ "x-casaos": { "port_map": "" } })), None);
         assert_eq!(web_port(&json!({ "services": {} })), None);
+    }
+
+    #[test]
+    fn knows_its_own_containers() {
+        let with = |labels: Value| -> Container {
+            serde_json::from_value(json!({ "Id": "a", "Names": ["/a"], "Image": "i", "State": "running", "Status": "Up", "Labels": labels })).unwrap()
+        };
+        assert_eq!(
+            role(&with(json!({ "innos.tailscale": "x" }))),
+            Some("tailscale")
+        );
+        assert_eq!(role(&with(json!({ "innos.tunnel": "x" }))), Some("tunnel"));
+        assert_eq!(
+            role(&with(
+                json!({ "innos.mesh": "x", "innos.mesh.service": "db" })
+            )),
+            Some("mesh")
+        );
+        assert_eq!(role(&with(json!({ "maintainer": "me" }))), None);
     }
 
     #[test]

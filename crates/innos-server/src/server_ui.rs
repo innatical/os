@@ -381,7 +381,7 @@ fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response 
     };
     let policy = format!(
         "default-src 'none'; script-src {sources} 'wasm-unsafe-eval'; style-src 'unsafe-inline'; \
-         img-src 'self' data: blob:; media-src 'self' blob:; connect-src {connect}; \
+         img-src 'self' data: blob:; media-src 'self' blob:; connect-src {connect}; worker-src {sources} blob:; \
          frame-src {frames}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     let headers = [
@@ -391,12 +391,21 @@ fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response 
         (header::REFERRER_POLICY, "no-referrer".to_owned()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         (header::X_FRAME_OPTIONS, "DENY".to_owned()),
+        (
+            header::HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin".to_owned(),
+        ),
+        (
+            header::HeaderName::from_static("cross-origin-embedder-policy"),
+            "require-corp".to_owned(),
+        ),
     ];
     (headers, html).into_response()
 }
 
 pub fn page(base: &str, sources: &str, frames: &str) -> Response {
-    shell_page("innatical", base, &format!("{sources} {CDN}"), frames)
+    let title = format!("{} - innaticalOS", crate::dav::escape(&crate::cluster::host_name()));
+    shell_page(&title, base, &format!("{sources} {CDN}"), frames)
 }
 
 pub fn cloud_base(origin: &str, channel: Channel) -> String {

@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 project=${INNOS_CLUSTER_PROJECT:-innos-cluster}
 base=${INNOS_CLUSTER_PORT:-8090}
+image=${INNOS_IMAGE:-innos-dev}
 file=dev/cluster.yaml
 prefix=server
 if [ "$project" != innos-cluster ]; then
@@ -59,7 +60,7 @@ write() {
         for n in $(seq 1 "$total"); do
             cat <<EOF
   server-$n:
-    image: innos-dev
+    image: $image
     pull_policy: never
     hostname: $prefix-$n
     privileged: true
@@ -176,10 +177,12 @@ up() {
     [[ "$total" =~ ^[1-9]$ ]] || { echo "use a count from 1 to 9" >&2; exit 1; }
     [ -f "$file" ] && compose down --remove-orphans >/dev/null 2>&1 || true
     write "$total" "$api"
-    if [ "$api" = dev ]; then
+    if [ -n "${INNOS_SKIP_BUILD:-}" ]; then
+        :
+    elif [ "$api" = dev ]; then
         docker/build-local.sh
     else
-        docker build -q -f docker/Dockerfile -t innos-dev . >/dev/null
+        docker build -q -f docker/Dockerfile -t "$image" . >/dev/null
     fi
     compose up --detach --remove-orphans
     for n in $(seq 1 "$total"); do

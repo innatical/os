@@ -139,12 +139,6 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/logout", post(logout))
         .route("/system", get(system_info))
         .route("/machine", get(machine_view).put(machine_change))
-        .route("/network", get(network_view))
-        .route("/network/wifi", put(network_wifi))
-        .route("/network/wifi/connect", post(network_join))
-        .route("/network/wifi/forget", post(network_forget))
-        .route("/network/wifi/scan", post(network_scan))
-        .route("/power", get(power_view).post(power_action))
         .route("/stats", get(stats))
         .route("/stats/processes", get(stats_processes))
         .route(
@@ -154,6 +148,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/update/channel", put(set_update_channel))
         .route("/desktop/session", post(start_desktop).delete(end_desktop))
         .route("/desktop/token", post(desktop_token))
+        .route("/desktop/unlock", post(unlock_desktop))
         .route("/desktop/people", get(desktop_people))
         .route("/linux", get(linux_status))
         .route("/linux/search", get(linux_search))
@@ -176,6 +171,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/home", get(home).put(set_home))
         .route("/windows", get(windows).put(set_windows))
         .route("/look", get(look).put(set_look))
+        .route("/wallpaper", get(wallpaper))
         .route("/account", get(account).put(set_account))
         .route("/cloud/account", get(cloud_account).delete(cloud_sign_out))
         .route(
@@ -572,94 +568,12 @@ async fn machine_change(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn network_error(why: crate::network::Failure) -> AppError {
-    use crate::network::Failure;
-    match why {
-        Failure::Other(detail) => AppError::internal(detail),
-        Failure::Unmanaged => AppError::Api(StatusCode::CONFLICT, why.code()),
-        _ => AppError::Api(StatusCode::BAD_REQUEST, why.code()),
-    }
-}
-
-async fn network_blocking(
-    work: impl FnOnce() -> std::result::Result<(), crate::network::Failure> + Send + 'static,
-) -> Result<StatusCode> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(AppError::internal)?
-        .map_err(network_error)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn network_view(_: SignedIn) -> Result<Json<crate::network::Network>> {
-    tokio::task::spawn_blocking(|| Json(crate::network::read()))
-        .await
-        .map_err(AppError::internal)
-}
-
-fn at_desk_or_admin(seat: &Option<Extension<Seat>>, user: &User) -> Result<()> {
+pub fn at_desk_or_admin(seat: &Option<Extension<Seat>>, user: &User) -> Result<()> {
     if user.role == auth::ADMIN || matches!(seat, Some(Extension(Seat::User(_)))) {
         Ok(())
     } else {
         Err(forbidden())
     }
-}
-
-async fn network_wifi(
-    seat: Option<Extension<Seat>>,
-    Person(user): Person,
-    Json(body): Json<crate::network::Toggle>,
-) -> Result<StatusCode> {
-    at_desk_or_admin(&seat, &user)?;
-    network_blocking(move || crate::network::set_wifi(body.enabled)).await
-}
-
-async fn network_join(
-    seat: Option<Extension<Seat>>,
-    Person(user): Person,
-    Json(body): Json<crate::network::Join>,
-) -> Result<StatusCode> {
-    at_desk_or_admin(&seat, &user)?;
-    crate::network::check_join(&body).map_err(network_error)?;
-    network_blocking(move || crate::network::join(&body)).await
-}
-
-async fn network_forget(
-    seat: Option<Extension<Seat>>,
-    Person(user): Person,
-    Json(body): Json<crate::network::Forget>,
-) -> Result<StatusCode> {
-    at_desk_or_admin(&seat, &user)?;
-    crate::network::check_ssid(&body.ssid).map_err(network_error)?;
-    network_blocking(move || crate::network::forget(&body.ssid)).await
-}
-
-async fn network_scan(_: Person) -> Result<StatusCode> {
-    network_blocking(crate::network::scan).await
-}
-
-async fn power_view(_: SignedIn) -> Result<Json<crate::power::Power>> {
-    tokio::task::spawn_blocking(|| Json(crate::power::read()))
-        .await
-        .map_err(AppError::internal)
-}
-
-async fn power_action(
-    seat: Option<Extension<Seat>>,
-    Person(user): Person,
-    Json(body): Json<crate::power::Action>,
-) -> Result<StatusCode> {
-    at_desk_or_admin(&seat, &user)?;
-    let verb = crate::power::command(&body.action)
-        .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_action"))?;
-    if !crate::power::managed() {
-        return Err(AppError::Api(StatusCode::CONFLICT, "unmanaged"));
-    }
-    tokio::task::spawn_blocking(move || crate::power::act(verb))
-        .await
-        .map_err(AppError::internal)?
-        .map_err(AppError::internal)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_update_channel(
@@ -812,6 +726,35 @@ async fn desktop_token(
         return Err(forbidden());
     }
     Ok(Json(SignedInResponse { token }))
+}
+
+#[derive(Deserialize)]
+struct Unlock {
+    password: String,
+}
+
+async fn unlock_desktop(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+    Json(body): Json<Unlock>,
+) -> Result<StatusCode> {
+    let Some(Extension(Seat::User(linux))) = seat else {
+        return Err(forbidden());
+    };
+    let wrong = || AppError::Api(StatusCode::UNAUTHORIZED, "invalid_credentials");
+    if body.password.chars().count() > 256 {
+        return Err(wrong());
+    }
+    state.limiter.check(format!("unlock:{linux}"), 20)?;
+    let user = state
+        .auth
+        .user_for_linux(&linux)
+        .await?
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "account_not_found"))?;
+    if !state.auth.confirm(&user, &body.password).await? {
+        return Err(wrong());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn seat_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -1016,6 +959,30 @@ async fn set_look(
     }
     state.auth.set_look(&person.id, &look).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct WallpaperQuery {
+    style: String,
+    accent: String,
+    dark: bool,
+    width: u32,
+}
+
+async fn wallpaper(
+    State(state): State<AppState>,
+    _: SignedIn,
+    Query(query): Query<WallpaperQuery>,
+) -> Result<Response> {
+    let wanted =
+        crate::wallpaper::Wanted::parse(&query.style, &query.accent, query.dark, query.width)
+            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_wallpaper"))?;
+    let bytes = crate::wallpaper::image(&state.data_dir, wanted).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "image/jpeg"),
+        (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+    ];
+    Ok((headers, bytes).into_response())
 }
 
 async fn windows(State(state): State<AppState>, Person(person): Person) -> Result<Json<Value>> {

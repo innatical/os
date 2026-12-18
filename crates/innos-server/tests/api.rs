@@ -1553,6 +1553,42 @@ async fn backs_up_restores_and_brings_back_uninstalled_services() {
     assert!(!server.dir.join("backups/web").exists());
 }
 
+#[tokio::test]
+async fn restoring_a_custom_backup_over_a_store_install_forgets_the_store_version() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let custom = "services:\n  web:\n    image: memos:latest\n    volumes: [data:/data]\nvolumes:\n  data:\n";
+    let body = json!({ "name": "web", "compose": custom });
+    server.call("POST", "/api/services", &token, body).await;
+    server
+        .call("POST", "/api/services/web/backups", &token, json!({}))
+        .await;
+    let (_, backups) = server.get("/api/backups", &token).await;
+    let id = backups[0]["id"].as_str().unwrap().to_owned();
+    server
+        .call(
+            "DELETE",
+            "/api/services/web",
+            &token,
+            json!({ "delete_volumes": false }),
+        )
+        .await;
+
+    let template = "services:\n  web:\n    image: memos:{{version}}\n    volumes: [data:/data]\nvolumes:\n  data:\n";
+    let body = json!({ "name": "web", "compose": template, "version": "2.0", "digest": DIGEST });
+    server.call("POST", "/api/services", &token, body).await;
+    let (_, services) = server.get("/api/services", &token).await;
+    assert_eq!(services[0]["version"], "2.0");
+
+    let path = format!("/api/services/web/backups/{id}/restore");
+    let (status, _) = server.call("POST", &path, &token, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let compose = fs::read_to_string(server.dir.join("services/web/compose.yaml")).unwrap();
+    assert!(compose.contains("memos:latest"));
+    let (_, services) = server.get("/api/services", &token).await;
+    assert_eq!(services[0]["version"], Value::Null);
+}
+
 fn counter_app() -> PathBuf {
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../innos-sdk");
     let built = std::process::Command::new(env!("CARGO"))
@@ -4252,6 +4288,44 @@ async fn the_desktop_only_trusts_its_own_seat() {
         "an ended seat can't sign in again"
     );
     assert_eq!(server.get("/api/system", &token).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_locked_desktop_unlocks_only_with_its_own_password() {
+    let server = harness().await;
+    server.set_up().await;
+    let ada = || Some(Seat::User("ada".into()));
+    let right = json!({ "password": PASSWORD });
+    let wrong = json!({ "password": "not the password" });
+
+    for seat in [None, Some(Seat::Greeter)] {
+        let (status, _) = server
+            .seat_call_with("POST", "/api/desktop/unlock", seat, right.clone())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "only a person's own desktop unlocks");
+    }
+    let (status, _) = server
+        .seat_call_with("POST", "/api/desktop/unlock", Some(Seat::User("bob".into())), right.clone())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = server
+        .seat_call_with("POST", "/api/desktop/unlock", ada(), wrong.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = server
+        .seat_call_with("POST", "/api/desktop/unlock", ada(), right.clone())
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    for _ in 0..20 {
+        server
+            .seat_call_with("POST", "/api/desktop/unlock", ada(), wrong.clone())
+            .await;
+    }
+    let (status, _) = server
+        .seat_call_with("POST", "/api/desktop/unlock", ada(), right)
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "guessing is slowed down");
 }
 
 #[tokio::test]

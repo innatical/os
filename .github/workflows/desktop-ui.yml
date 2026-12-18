@@ -6,6 +6,7 @@ on:
     paths:
       - crates/innos-ui-client/**
       - crates/innos-desktop-protocol/**
+      - crates/innos-look/**
       - crates/innos-desktop-ui/**
       - crates/innos-ui/**
       - crates/innos-server-ui/**
@@ -20,6 +21,7 @@ on:
     paths:
       - crates/innos-ui-client/**
       - crates/innos-desktop-protocol/**
+      - crates/innos-look/**
       - crates/innos-desktop-ui/**
       - crates/innos-ui/**
       - crates/innos-server-ui/**
@@ -112,7 +114,7 @@ jobs:
           path: |
             ~/.cargo/registry
             crates/innos-ui/target
-          key: web-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml') }}
+          key: web-${{ hashFiles('crates/innos-ui/Cargo.lock', 'rust-toolchain.toml', 'scripts/web.sh') }}
           restore-keys: web-
       - name: Free icons
         if: github.event_name == 'pull_request'

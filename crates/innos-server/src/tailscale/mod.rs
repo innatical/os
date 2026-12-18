@@ -22,7 +22,7 @@ use crate::{cluster::Cluster, services::Services, tls::Tls};
 
 pub const IMAGE: &str = "tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4";
 const CONTAINER: &str = "innos-tailscale";
-const SPEC_LABEL: &str = "innos.tailscale";
+pub(crate) const SPEC_LABEL: &str = "innos.tailscale";
 const STATE: &str = "/var/lib/tailscale";
 const KEY_FILE: &str = "auth-key";
 const EVERY: Duration = Duration::from_secs(10);

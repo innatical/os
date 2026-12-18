@@ -4,6 +4,7 @@ mod bridge;
 mod host;
 #[cfg(unix)]
 mod live;
+mod preview;
 
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
@@ -28,11 +29,15 @@ fn main() {
         }
         return;
     }
-    preview();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("gallery" | "mock") => design(args),
+        server => preview::run(server.unwrap_or("http://localhost:8090").to_owned()),
+    }
 }
 
-fn preview() {
-    application().with_assets(Assets).run(|cx: &mut App| {
+fn design(args: Vec<String>) {
+    application().with_assets(Assets).run(move |cx: &mut App| {
         ui::init(
             cx,
             ui::prefs::Prefs::new(
@@ -49,7 +54,6 @@ fn preview() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("gallery") {
             let start = args.get(1).cloned();
             let dark = args.iter().any(|a| a == "dark");

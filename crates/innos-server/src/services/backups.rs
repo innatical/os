@@ -283,6 +283,11 @@ impl Services {
         }
         .await;
         job.finish(&result);
+        if result.is_ok()
+            && let Err(error) = self.alerts.resolve(&format!("backup:{name}")).await
+        {
+            tracing::warn!(%error, "resolving a backup alert");
+        }
         result
     }
 
@@ -348,16 +353,24 @@ impl Services {
             .map(|v| v.name.clone())
             .ok_or_else(|| crate::failed::compose("the database has no backup volume".into()))?;
         let data: Vec<Volume> = volumes.into_iter().filter(|v| v.key == "data").collect();
-        let rewind_days = self.policy_for(name).await?.rewind_days;
-        let script = database.dump_script(rewind_days);
+        let script = database.dump_script();
         self.compose(
             name,
             &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
         )
         .await?;
-        let saved = self
+        let mut saved = self
             .write_backup_from(name, compose, kind, data, Some(&scratch))
             .await;
+        if saved.is_ok()
+            && let Some(check) = database.check_script()
+            && let Err(error) = self.database_exec(name, &check).await
+        {
+            tracing::warn!(%error, service = name, "a database backup didn't start cleanly");
+            saved = Err(crate::failed::compose(
+                "the backup was saved, but a test copy of it didn't start, so don't rely on it".into(),
+            ));
+        }
         let clean = format!("rm -rf {}/now", crate::databases::SCRATCH);
         let _ = self
             .compose(
@@ -548,6 +561,9 @@ impl Services {
                 .await?;
         }
         write_private(&dir.join(COMPOSE_FILE), &meta.compose).await?;
+        self.store
+            .forget_origin(name, meta.install.is_none(), meta.deployed.is_none())
+            .await?;
         if let Some(deployed) = &meta.deployed {
             self.store
                 .set_deployed(&crate::store::DeployedService {
@@ -837,6 +853,15 @@ impl Services {
         let now = now_ms() / 1000;
         for service in self.list().await? {
             let policy = overrides.get(&service.name).copied().unwrap_or(fallback);
+            if service.is_up()
+                && let Some(script) = self
+                    .database(&service.name)
+                    .await
+                    .and_then(|d| d.prune_archive_script(policy.rewind_days))
+                && let Err(error) = self.database_exec(&service.name, &script).await
+            {
+                tracing::warn!(%error, service = service.name, "pruning the database change log");
+            }
             let last = backups
                 .iter()
                 .filter(|b| b.service == service.name && b.kind == Kind::Scheduled)
@@ -848,8 +873,29 @@ impl Services {
             let Ok(job) = self.jobs.start(&service.name, "backup") else {
                 continue;
             };
-            if let Err(error) = self.back_up(job, &service.name, Kind::Scheduled).await {
-                tracing::warn!(%error, service = service.name, "scheduled backup");
+            let key = format!("backup:{}", service.name);
+            let noted = match self.back_up(job, &service.name, Kind::Scheduled).await {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error, service = service.name, "scheduled backup");
+                    self.alerts
+                        .raise(crate::alerts::Raise {
+                            key,
+                            kind: "backup",
+                            severity: crate::alerts::Severity::Bad,
+                            title: format!("The scheduled backup of {} failed", service.name),
+                            text: match &error {
+                                AppError::Failed { detail, .. } => detail.clone(),
+                                error => error.to_string(),
+                            },
+                            service: Some(&service.name),
+                            server: None,
+                        })
+                        .await
+                }
+            };
+            if let Err(error) = noted {
+                tracing::warn!(%error, "noting an alert");
             }
         }
         Ok(())

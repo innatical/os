@@ -91,16 +91,99 @@ pub fn slider(
     cx: &mut App,
     change: impl Fn(f32, bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let value = value.clamp(0.0, 1.0);
+    let line = div()
+        .relative()
+        .w_full()
+        .h(px(6.))
+        .rounded_full()
+        .bg(theme.foreground.alpha(0.1))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .rounded_full()
+                .bg(theme.primary)
+                .w(relative(value)),
+        );
+    let knob = div()
+        .absolute()
+        .top(px(2.))
+        .left(relative(value))
+        .ml(px(-8.))
+        .size_4()
+        .rounded_full()
+        .bg(gpui::white())
+        .border_1()
+        .border_color(theme.foreground.alpha(0.15))
+        .shadow_sm();
+    draggable(id, disabled, 20., window, cx, change)
+        .child(line)
+        .child(knob)
+        .into_any_element()
+}
+
+/// A thick rounded bar that fills with the accent color, with an optional glyph at its start.
+pub fn pill_slider(
+    id: &'static str,
+    value: f32,
+    glyph: Option<&'static str>,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+    change: impl Fn(f32, bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    const HEIGHT: f32 = 32.;
+    let value = value.clamp(0.0, 1.0);
+    let track = if theme.dark { theme.foreground.alpha(0.1) } else { theme.accent.dark.alpha(0.08) };
+    draggable(id, false, HEIGHT, window, cx, change)
+        .rounded_full()
+        .overflow_hidden()
+        .bg(track)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .min_w(px(HEIGHT))
+                .rounded_full()
+                .bg(theme.primary)
+                .w(relative(value)),
+        )
+        .children(glyph.map(|glyph| {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .size(px(HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph).size(px(13.)).text_color(gpui::white()))
+        }))
+        .into_any_element()
+}
+
+fn draggable(
+    id: &'static str,
+    disabled: bool,
+    height: f32,
+    window: &mut Window,
+    cx: &mut App,
+    change: impl Fn(f32, bool, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     let state = window.use_keyed_state(
         ElementId::Name(format!("slider-{id}").into()),
         cx,
         |_, _| Drag::default(),
     );
     let change = Rc::new(change);
-    let value = value.clamp(0.0, 1.0);
     let dragging = state.read(cx).on;
     let (store, watch_state, watch_change) = (state.clone(), state.clone(), change.clone());
-    let track = canvas(
+    let area = canvas(
         move |bounds, _, cx| store.update(cx, |d, _| d.bounds = bounds),
         move |_, _, window, _| {
             if !dragging {
@@ -128,12 +211,11 @@ pub fn slider(
     )
     .absolute()
     .inset_0();
-    let primary = theme.primary;
     div()
         .id(id)
         .relative()
         .w_full()
-        .h(px(20.))
+        .h(px(height))
         .flex()
         .items_center()
         .when(disabled, |el| el.opacity(0.5))
@@ -148,37 +230,5 @@ pub fn slider(
                     change(at, false, window, cx);
                 })
         })
-        .child(track)
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .h(px(6.))
-                .rounded_full()
-                .bg(theme.foreground.alpha(0.1))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .rounded_full()
-                        .bg(primary)
-                        .w(relative(value)),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(relative(value))
-                .ml(px(-8.))
-                .size_4()
-                .rounded_full()
-                .bg(gpui::white())
-                .border_1()
-                .border_color(theme.foreground.alpha(0.15))
-                .shadow_sm(),
-        )
-        .into_any_element()
+        .child(area)
 }

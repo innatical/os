@@ -34,8 +34,6 @@ pub mod machine;
 #[cfg(feature = "daemon")]
 pub mod native;
 #[cfg(feature = "daemon")]
-pub mod network;
-#[cfg(feature = "daemon")]
 pub mod people;
 #[cfg(feature = "daemon")]
 pub mod power;
@@ -57,6 +55,8 @@ pub mod system;
 pub mod update;
 #[cfg(feature = "daemon")]
 pub mod vault;
+#[cfg(feature = "daemon")]
+pub mod wallpaper;
 
 pub const VERSION: &str = match option_env!("INNOS_VERSION") {
     Some(version) if !version.is_empty() => version,

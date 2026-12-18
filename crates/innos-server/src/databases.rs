@@ -9,6 +9,9 @@ pub const SERVICE: &str = "db";
 pub const SCRATCH: &str = "/innos-backup";
 pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
 pub const ADMIN: &str = "app";
+pub const SLOT_KEEP_MB: u32 = 4096;
+pub const REDIS_FENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const WAL_SEGMENT: u64 = 16 * 1024 * 1024;
 pub const RESERVED: &[&str] = &[
     "app",
     "postgres",
@@ -138,27 +141,29 @@ impl Database {
         let part = match self.engine {
             Engine::Postgres => format!(
                 r#"    environment:
-      POSTGRES_USER: service
-      POSTGRES_DB: service
+      POSTGRES_USER: {ADMIN}
+      POSTGRES_DB: {ADMIN}
       POSTGRES_PASSWORD: ${{PASSWORD}}
+      POSTGRES_INITDB_ARGS: --data-checksums
       PGDATA: /var/lib/postgresql/{major}/docker
     volumes:
       - data:/var/lib/postgresql
       - backup:{SCRATCH}
-    command: ["postgres", "-c", "wal_keep_size=1024", "-c", "max_wal_senders=10", "-c", "hot_standby=on", "-c", "archive_mode=always", "-c", "archive_command=mkdir -p {ARCHIVE} && cp %p {ARCHIVE}/%f", "-c", "archive_timeout=60"]
+    command: ["postgres", "-c", "wal_keep_size=1024", "-c", "max_slot_wal_keep_size={SLOT_KEEP_MB}", "-c", "max_wal_senders=10", "-c", "hot_standby=on", "-c", "archive_mode=always", "-c", "archive_command={archive}", "-c", "archive_timeout=60"]
     shm_size: 256m
     stop_grace_period: 1m
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "app", "-d", "app", "-h", "127.0.0.1"]
 "#,
-                major = self.version
+                major = self.version,
+                archive = archive_command(),
             ),
             Engine::Mysql => format!(
                 r#"    command: ["--plugin-load-add=mysql_clone.so", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
     environment:
       MYSQL_ROOT_PASSWORD: ${{ROOT_PASSWORD}}
-      MYSQL_DATABASE: service
-      MYSQL_USER: service
+      MYSQL_DATABASE: {ADMIN}
+      MYSQL_USER: {ADMIN}
       MYSQL_PASSWORD: ${{PASSWORD}}
     volumes:
       - data:/var/lib/mysql
@@ -200,15 +205,14 @@ volumes:
         )
     }
 
-    pub fn dump_script(&self, keep_days: u8) -> String {
+    pub fn dump_script(&self) -> String {
         let now = format!("{SCRATCH}/now");
         match self.engine {
             Engine::Postgres => format!(
                 "rm -rf {now} && mkdir -p {now}/{major} && chown -R postgres:postgres {now} && \
                  gosu postgres pg_basebackup -h /var/run/postgresql -U app -D {now}/{major}/docker -X fetch -c fast && \
-                 (find {ARCHIVE} -type f -mtime +{days} -delete 2>/dev/null; true)",
+                 gosu postgres pg_verifybackup -q {now}/{major}/docker",
                 major = self.version,
-                days = u64::from(keep_days) + 1
             ),
             Engine::Mysql => format!(
                 "rm -rf {now} && chown mysql:mysql {SCRATCH} && \
@@ -220,6 +224,15 @@ volumes:
                  printf 'file appendonly.aof.1.base.rdb seq 1 type b\\n' > {now}/appendonlydir/appendonly.aof.manifest"
             ),
         }
+    }
+
+    pub fn prune_archive_script(&self, keep_days: u8) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "find {ARCHIVE} -type f -mtime +{} -delete 2>/dev/null; true",
+                u64::from(keep_days) + 1
+            )
+        })
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
@@ -240,6 +253,7 @@ pub struct Inside {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     pub size: u64,
     pub connections: u64,
@@ -255,6 +269,10 @@ pub struct Stats {
     pub following: bool,
     pub lag: Option<f64>,
     pub standbys: u64,
+    pub position: Option<u64>,
+    pub fenced: bool,
+    pub archive_failing: bool,
+    pub slot: Option<String>,
 }
 
 const MYSQL: &str = "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -B 2>/dev/null";
@@ -274,7 +292,12 @@ impl Database {
                  -c \"select pg_is_in_recovery(), coalesce((select status from pg_stat_wal_receiver limit 1), ''), \
                  case when not pg_is_in_recovery() or pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() then 0 \
                  else coalesce(extract(epoch from now() - pg_last_xact_replay_timestamp()), 0) end, \
-                 (select count(*) from pg_stat_replication)\""
+                 (select count(*) from pg_stat_replication), \
+                 pg_wal_lsn_diff(case when pg_is_in_recovery() then greatest(coalesce(pg_last_wal_receive_lsn(), '0/0'), \
+                 coalesce(pg_last_wal_replay_lsn(), '0/0')) else pg_current_wal_lsn() end, '0/0')::bigint, \
+                 not pg_is_in_recovery() and current_setting('default_transaction_read_only') = 'on', \
+                 (select coalesce(last_failed_time > coalesce(last_archived_time, 'epoch'), false) from pg_stat_archiver), \
+                 current_setting('primary_slot_name')\""
             ),
             Engine::Mysql => {
                 let status = |name: &str| {
@@ -312,7 +335,9 @@ impl Database {
         match self.engine {
             Engine::Postgres => {
                 let role: Vec<&str> = lines.last()?.split('|').collect();
-                let [standby, receiver, lag, standbys] = role.as_slice() else {
+                let [standby, receiver, lag, standbys, position, fenced, archive_failing, slot] =
+                    role.as_slice()
+                else {
                     return None;
                 };
                 let lines = &lines[..lines.len() - 1];
@@ -343,6 +368,10 @@ impl Database {
                     following: *receiver == "streaming",
                     lag: (*standby == "t").then(|| lag.parse().ok()).flatten(),
                     standbys: number(standbys).unwrap_or(0),
+                    position: number(position),
+                    fenced: *fenced == "t",
+                    archive_failing: *archive_failing == "t",
+                    slot: (!slot.is_empty()).then(|| (*slot).to_owned()),
                     ..Stats::default()
                 })
             }
@@ -378,6 +407,7 @@ impl Database {
                     inside,
                     standby: *read_only == "1",
                     following: *receiver == "ON",
+                    fenced: *read_only == "1" && receiver.is_empty(),
                     lag: None,
                     standbys: number(standbys).unwrap_or(0),
                     ..Stats::default()
@@ -398,6 +428,8 @@ impl Database {
                     })
                     .sum();
                 let memory = info.get("used_memory").and_then(|v| number(v));
+                let standby = info.get("role") == Some(&"slave");
+                let offset = if standby { "slave_repl_offset" } else { "master_repl_offset" };
                 Some(Stats {
                     size: memory?,
                     connections: info.get("connected_clients").and_then(|v| number(v))?,
@@ -421,13 +453,15 @@ impl Database {
                         .filter(|m| *m > 0),
                     keys: Some(keys),
                     inside: Vec::new(),
-                    standby: info.get("role") == Some(&"slave"),
+                    standby,
                     following: info.get("master_link_status") == Some(&"up"),
                     lag: None,
                     standbys: info
                         .get("connected_slaves")
                         .and_then(|v| number(v))
                         .unwrap_or(0),
+                    position: info.get(offset).and_then(|v| number(v)),
+                    ..Stats::default()
                 })
             }
         }
@@ -441,14 +475,92 @@ pub enum Seed {
 }
 
 impl Database {
-    pub fn prepare_script(&self) -> Option<String> {
+    pub fn prepare_script(&self, standbys: &[u64]) -> Option<String> {
+        if self.engine != Engine::Postgres {
+            return None;
+        }
+        let wanted: Vec<String> = standbys.iter().map(|id| format!("'{}'", slot(*id))).collect();
+        let mut sql: Vec<String> = wanted
+            .iter()
+            .map(|name| {
+                format!(
+                    "select pg_create_physical_replication_slot({name}, true) \
+                     where not exists (select from pg_replication_slots where slot_name = {name})"
+                )
+            })
+            .collect();
+        if !wanted.is_empty() {
+            sql.push(format!(
+                "select pg_drop_replication_slot(slot_name) from pg_replication_slots \
+                 where slot_name like 'innos\\_%' and not active and slot_name not in ({})",
+                wanted.join(", ")
+            ));
+        }
+        let slots: String = sql.iter().map(|q| format!(" -c \"{q}\"")).collect();
+        Some(format!(
+            "sed -i 's/^host replication all all scram-sha-256$/host replication {ADMIN} all scram-sha-256/' \"$PGDATA/pg_hba.conf\"; \
+             grep -q '^host replication {ADMIN} all scram-sha-256' \"$PGDATA/pg_hba.conf\" || \
+             echo 'host replication {ADMIN} all scram-sha-256' >> \"$PGDATA/pg_hba.conf\"; \
+             {PSQL} -c 'select pg_reload_conf()'{slots} >/dev/null"
+        ))
+    }
+
+    pub fn use_slot_script(&self, server_id: u64) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "[ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = t ] || exit 1; \
+                 {PSQL} -c \"alter system set primary_slot_name = '{}'\" -c 'select pg_reload_conf()' >/dev/null",
+                slot(server_id)
+            )
+        })
+    }
+
+    pub fn fence_lapses(&self) -> bool {
+        self.engine == Engine::Redis
+    }
+
+    pub fn fence_script(&self, first: bool) -> Option<String> {
         match self.engine {
             Engine::Postgres => Some(format!(
-                "grep -q '^host replication all all scram-sha-256' \"$PGDATA/pg_hba.conf\" || \
-                 echo 'host replication all all scram-sha-256' >> \"$PGDATA/pg_hba.conf\"; \
-                 {PSQL} -c 'select pg_reload_conf()' >/dev/null"
+                "[ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = f ] || exit 0; \
+                 {PSQL} -c 'alter system set default_transaction_read_only = on' -c 'select pg_reload_conf()' \
+                 -c \"select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()\" >/dev/null"
             )),
-            _ => None,
+            Engine::Mysql => Some(format!(
+                "{MYSQL} -e 'SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;'"
+            )),
+            Engine::Redis => {
+                let kill = if first {
+                    " && redis-cli CLIENT KILL TYPE normal >/dev/null"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "[ \"$(redis-cli ROLE | head -1)\" = master ] || exit 0; \
+                     redis-cli CLIENT PAUSE {} WRITE >/dev/null{kill}",
+                    REDIS_FENCE.as_millis()
+                ))
+            }
+        }
+    }
+
+    pub fn check_script(&self) -> Option<String> {
+        let now = format!("{SCRATCH}/now");
+        match self.engine {
+            Engine::Postgres => Some(format!(
+                "d={now}/{major}/docker; s=/tmp/innos-check; rm -rf $s && mkdir -p $s && chown postgres:postgres $s && \
+                 gosu postgres pg_ctl -D $d -s -w -t 900 -l $s/log -o \"-c port=5499 -c listen_addresses='' -c unix_socket_directories=$s \
+                 -c archive_mode=off -c shared_buffers=32MB -c hot_standby=on \
+                 -c primary_conninfo='' -c primary_slot_name='' -c default_transaction_read_only=on\" start || {{ cat $s/log >&2; rm -rf $s; exit 1; }}; \
+                 ok=$(gosu postgres psql -h $s -p 5499 -U {ADMIN} -d {ADMIN} -AtXc 'select count(*) from pg_class' 2>&1); \
+                 gosu postgres pg_ctl -D $d -s -m immediate stop; rm -rf $s; \
+                 case \"$ok\" in ''|*[!0-9]*) echo \"$ok\" >&2; exit 1;; esac",
+                major = self.version,
+            )),
+            Engine::Redis => Some(format!(
+                "redis-check-rdb {now}/appendonlydir/appendonly.aof.1.base.rdb >/dev/null"
+            )),
+            Engine::Mysql => None,
         }
     }
 
@@ -464,22 +576,31 @@ impl Database {
         match self.engine {
             Engine::Postgres => format!(
                 "if [ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = t ]; then {PSQL} -c 'select pg_promote(true, 60)' >/dev/null; fi; \
-                 {PSQL} -c 'alter system reset primary_conninfo' -c 'select pg_reload_conf()' >/dev/null"
+                 PGOPTIONS='-c default_transaction_read_only=off' {PSQL} -c 'alter system reset primary_conninfo' \
+                 -c 'alter system reset primary_slot_name' -c 'alter system reset default_transaction_read_only' \
+                 -c 'select pg_reload_conf()' >/dev/null"
             ),
             Engine::Mysql => format!(
                 "{MYSQL} -e 'STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;'"
             ),
-            Engine::Redis => "redis-cli REPLICAOF NO ONE >/dev/null".into(),
+            Engine::Redis => "redis-cli REPLICAOF NO ONE >/dev/null && redis-cli CLIENT UNPAUSE >/dev/null".into(),
         }
     }
 
     pub fn follow_script(&self, host: &str, server_id: u64) -> Seed {
         let port = self.engine.port();
         match self.engine {
-            Engine::Postgres => Seed::Stopped(format!(
-                "rm -rf \"$PGDATA\" && mkdir -p \"$PGDATA\" && chown postgres:postgres \"$PGDATA\" && chmod 700 \"$PGDATA\" && \
-                 PGPASSWORD=\"$POSTGRES_PASSWORD\" gosu postgres pg_basebackup -h {host} -p {port} -U app -D \"$PGDATA\" -R -X stream -c fast"
-            )),
+            Engine::Postgres => {
+                let slot = slot(server_id);
+                Seed::Stopped(format!(
+                    "export PGPASSWORD=\"$POSTGRES_PASSWORD\"; seed=\"$PGDATA.seed\"; \
+                     rm -rf \"$seed\" && mkdir -p \"$seed\" && chown postgres:postgres \"$seed\" && chmod 700 \"$seed\" && \
+                     psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXq -c \"select pg_create_physical_replication_slot('{slot}', true) \
+                     where not exists (select from pg_replication_slots where slot_name = '{slot}')\" >/dev/null && \
+                     gosu postgres pg_basebackup -h {host} -p {port} -U {ADMIN} -D \"$seed\" -R -X stream -S {slot} -c fast && \
+                     rm -rf \"$PGDATA\" {ARCHIVE} && mv \"$seed\" \"$PGDATA\" || {{ rm -rf \"$seed\"; exit 1; }}"
+                ))
+            }
             Engine::Mysql => {
                 let id = server_id % 4_000_000_000 + 2;
                 Seed::Restarting {
@@ -859,6 +980,7 @@ impl Database {
             ),
             _ => format!(
                 "cd {ARCHIVE} 2>/dev/null || exit 0; now=$(date +%s); for f in *; do [ -f \"$f\" ] || continue; \
+                 case \"$f\" in ????????????????????????) [ \"$(stat -c %s \"$f\")\" -eq {WAL_SEGMENT} ] || continue;; esac; \
                  m=$(stat -c %Y \"$f\"); [ $((now - m)) -ge 10 ] && echo \"$f $m\"; done; true"
             ),
         }
@@ -926,6 +1048,17 @@ impl Database {
             ),
         }
     }
+}
+
+fn archive_command() -> String {
+    format!(
+        "mkdir -p {ARCHIVE} && if [ -f {ARCHIVE}/%f ]; then cmp -s %p {ARCHIVE}/%f; \
+         else cp %p {ARCHIVE}/.%f.tmp && sync {ARCHIVE}/.%f.tmp && mv {ARCHIVE}/.%f.tmp {ARCHIVE}/%f && sync {ARCHIVE}; fi"
+    )
+}
+
+pub fn slot(server_id: u64) -> String {
+    format!("innos_{server_id}")
 }
 
 pub fn plain_time(at: u64) -> String {
@@ -1065,10 +1198,17 @@ mod tests {
             version: "18".into(),
         };
         let stats = pg
-            .parse_stats("7700000|3|100|5120|990|10\napp|7600000|app\npostgres|7500000|app\nt|streaming|0.25|0\n")
+            .parse_stats("7700000|3|100|5120|990|10\napp|7600000|app\npostgres|7500000|app\nt|streaming|0.25|0|83886080|f|t|innos_3\n")
             .unwrap();
         assert!(stats.standby && stats.following);
         assert_eq!(stats.lag, Some(0.25));
+        assert_eq!(stats.position, Some(83_886_080));
+        assert!(!stats.fenced && stats.archive_failing);
+        assert_eq!(stats.slot.as_deref(), Some("innos_3"));
+        let fenced = pg
+            .parse_stats("1|1|100|1|1|1\nf||0|1|99|t|f|\n")
+            .unwrap();
+        assert!(!fenced.standby && fenced.fenced);
         assert_eq!(stats.inside.len(), 2);
         assert_eq!(
             (stats.size, stats.connections, stats.max_connections),
@@ -1088,13 +1228,21 @@ mod tests {
         assert_eq!(stats.standbys, 1);
         assert_eq!((stats.hits, stats.misses), (990, 10));
         assert_eq!(stats.inside[0].size, 2048);
+        let fenced = mysql
+            .parse_stats("2048\n4\n151\n900\n1000\n10\nrole|1||0\n")
+            .unwrap();
+        assert!(fenced.standby && fenced.fenced);
+        let replica = mysql
+            .parse_stats("2048\n4\n151\n900\n1000\n10\nrole|1|ON|0\n")
+            .unwrap();
+        assert!(replica.standby && !replica.fenced);
 
         let redis = Database {
             engine: Engine::Redis,
             version: "8".into(),
         };
         let stats = redis
-            .parse_stats("# Memory\r\nused_memory:1024\r\nmaxmemory:0\r\nconnected_clients:2\r\nrole:slave\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:1\r\ndb0:keys=5,expires=1,avg_ttl=0\r\ndb1:keys=2,expires=0\r\n")
+            .parse_stats("# Memory\r\nused_memory:1024\r\nmaxmemory:0\r\nconnected_clients:2\r\nrole:slave\r\nmaster_link_status:up\r\nslave_repl_offset:42\r\nmaster_last_io_seconds_ago:1\r\ndb0:keys=5,expires=1,avg_ttl=0\r\ndb1:keys=2,expires=0\r\n")
             .unwrap();
         assert_eq!(
             (stats.keys, stats.max_memory, stats.memory),
@@ -1102,6 +1250,31 @@ mod tests {
         );
         assert!(stats.standby && stats.following);
         assert_eq!(stats.lag, None);
+        assert_eq!(stats.position, Some(42));
+    }
+
+    #[test]
+    fn postgres_archives_and_seeds_without_losing_what_it_has() {
+        let pg = Database {
+            engine: Engine::Postgres,
+            version: "18".into(),
+        };
+        let compose = pg.compose();
+        assert!(compose.contains("POSTGRES_USER: app"));
+        assert!(compose.contains("mv /var/lib/postgresql/archive/.%f.tmp /var/lib/postgresql/archive/%f"));
+        assert!(compose.contains("cmp -s %p"));
+        let crate::databases::Seed::Stopped(seed) = pg.follow_script("main.innos", 7) else {
+            panic!("postgres seeds while stopped");
+        };
+        let copied = seed.find("pg_basebackup").unwrap();
+        let replaced = seed.find("rm -rf \"$PGDATA\"").unwrap();
+        assert!(copied < replaced, "the old copy is only removed after the new one is complete");
+        assert!(seed.contains("-S innos_7"));
+        let prepare = pg.prepare_script(&[7, 9]).unwrap();
+        assert!(prepare.contains("'innos_7'") && prepare.contains("'innos_9'"));
+        assert!(prepare.contains("pg_drop_replication_slot"));
+        assert!(!pg.prepare_script(&[]).unwrap().contains("pg_drop_replication_slot"));
+        assert!(pg.dump_script().contains("pg_verifybackup"));
     }
 
     #[test]

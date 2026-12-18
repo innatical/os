@@ -24,7 +24,7 @@ pub const IMAGE: &str =
 const EVERY: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 const STUB: &str = "innos-mesh-";
-const SPEC_LABEL: &str = "innos.mesh";
+pub(crate) const SPEC_LABEL: &str = "innos.mesh";
 const SERVICE_LABEL: &str = "innos.mesh.service";
 
 struct Listening {

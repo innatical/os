@@ -90,7 +90,10 @@ docker cp "$container:/inn" "$tmp/inn"
 chmod 755 "$tmp/innos" "$tmp/inn"
 cp packaging/innos.service LICENSE "$tmp/"
 files="innos inn innos.service LICENSE"
-if [ "${INNOS_FLAVOR:-server}" = server ]; then
+if [ "${INNOS_FLAVOR:-server}" = server ] && [ -n "${INNOS_SERVER_UI_DEV:-}" ]; then
+    cp -R "$INNOS_SERVER_UI_DEV" "$tmp/server-ui-dev"
+    files="$files server-ui-dev"
+elif [ "${INNOS_FLAVOR:-server}" = server ]; then
     server_ui "$tmp"
     [ ! -d "$tmp/server-ui" ] || files="$files server-ui"
 fi

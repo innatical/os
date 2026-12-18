@@ -665,6 +665,15 @@ impl DatabasePage {
             let mut rows = list(theme);
             for (i, server) in servers.iter().enumerate() {
                 let stats = self.readings.get(&server.id).and_then(|r| r.as_ref().ok());
+                let trouble = stats.and_then(|stats| {
+                    if stats.fenced {
+                        Some("It lost touch with the other servers, so it stopped taking writes until they're back.".to_owned())
+                    } else if stats.archive_failing {
+                        Some("It can't save its change log, so going back to a point in time may not work.".to_owned())
+                    } else {
+                        None
+                    }
+                });
                 let (role, tone, detail): (&str, u32, Option<String>) = if !server.up {
                     ("offline", RED, Some("Its server is offline".into()))
                 } else if Some(server.id.as_str()) == writer {
@@ -686,7 +695,11 @@ impl DatabasePage {
                 } else {
                     ("starting", 0, Some("Waiting for it to answer".into()))
                 };
-                let detail = if Some(server.id.as_str()) == writer {
+                let (tone, detail) = match trouble {
+                    Some(trouble) if server.up => (AMBER, Some(trouble)),
+                    _ => (tone, detail),
+                };
+                let detail = if Some(server.id.as_str()) == writer && tone != AMBER {
                     let sum = totals(self.containers.iter().filter(|c| c.server_id == server.id));
                     Some(if sum.measured {
                         format!("{:.1}% CPU · {} memory", sum.cpu, bytes(sum.memory as f64))
@@ -940,6 +953,26 @@ impl DatabasePage {
                         )),
                 );
             }
+        }
+        let warnings = view
+            .activity
+            .as_ref()
+            .and_then(|a| a.databases.get(&item.name).cloned())
+            .unwrap_or_default();
+        if !warnings.is_empty() {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(Color::hex(AMBER).alpha(0.4))
+                    .bg(Color::hex(AMBER).alpha(0.06))
+                    .child(div().font_weight(FontWeight::MEDIUM).child("This database needs attention"))
+                    .children(warnings.into_iter().map(|w| hint(w, theme))),
+            );
         }
         if failure.is_some() || !plan.steps.is_empty() || !plan.notes.is_empty() {
             page = page.child(
@@ -1925,6 +1958,12 @@ impl Render for DatabasePage {
         let (level, text) = health(&item, &view);
         let (level, text) = if level != Level::Ok {
             (level, text)
+        } else if view
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.databases.get(&item.name).is_some_and(|w| !w.is_empty()))
+        {
+            (Level::Warn, "Needs attention".to_owned())
         } else if wants_standby && !standby {
             (Level::Warn, "Running without a standby".to_owned())
         } else {

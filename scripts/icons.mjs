@@ -3,10 +3,17 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const FREE = {
   "battery-bolt": "battery-full",
+  bluetooth: "tower-broadcast",
   browser: "window-maximize",
   "grid-2": "table-cells-large",
   "shield-check": "shield-halved",
+  speaker: "volume-high",
+  watch: "clock",
   "wifi-slash": "ban",
+};
+
+const SHRINK = {
+  bluetooth: 0.75,
 };
 
 const [packageDir, out, list] = process.argv.slice(2);
@@ -21,6 +28,8 @@ for (const name of names) {
   if (!def) throw new Error(`missing icon ${name}`);
   const [w, h, , , path] = def.icon;
   const d = Array.isArray(path) ? path.join(" ") : path;
-  rs += `    ("${name}", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}"><path d="${d}"/></svg>"#),\n`;
+  const pad = ((1 / (SHRINK[name] ?? 1) - 1) * h) / 2;
+  const box = [-pad, -pad, w + 2 * pad, h + 2 * pad].map((n) => +n.toFixed(2)).join(" ");
+  rs += `    ("${name}", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}"><path d="${d}"/></svg>"#),\n`;
 }
 writeFileSync(out, rs + "];\n");

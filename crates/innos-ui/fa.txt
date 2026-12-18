@@ -87,3 +87,4 @@ compass
 comments
 music
 gamepad
+bluetooth headphones mobile speaker watch

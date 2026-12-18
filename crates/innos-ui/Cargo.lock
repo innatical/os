@@ -2288,6 +2288,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm_thread",
  "web-sys",
  "web-time",
 ]
@@ -2377,6 +2378,7 @@ dependencies = [
  "futures",
  "parking_lot",
  "rand 0.9.5",
+ "wasm_thread",
  "web-time",
 ]
 
@@ -2794,6 +2796,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -2819,6 +2822,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zbus 5.13.2",
 ]
+
+[[package]]
+name = "innos-look"
+version = "0.1.0"
 
 [[package]]
 name = "innos-server-ui"
@@ -2847,6 +2854,7 @@ dependencies = [
  "gpui",
  "gpui_http_client",
  "image",
+ "innos-look",
  "innos-ui-client",
  "jiff 0.2.15",
  "pulldown-cmark",
@@ -6157,6 +6165,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm_thread"
+version = "0.3.3"
+dependencies = [
+ "futures",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

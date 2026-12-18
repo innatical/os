@@ -1,4 +1,5 @@
 pub mod access;
+pub mod alerts;
 pub mod api;
 pub mod autoscale;
 pub mod cluster;
@@ -11,6 +12,7 @@ pub mod docker;
 pub mod embeds;
 pub mod entry;
 pub mod failed;
+pub mod fence;
 pub mod gate;
 pub mod jobs;
 pub mod linked;

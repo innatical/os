@@ -1,19 +1,18 @@
 use std::{fs, path::Path};
 
 use crate::{
+    boot,
     image::{self, Image},
     run::{Result, run},
 };
 
 const DISK: &str = "/run/innatical/disk";
 const ISO: &str = "/run/innos/update-iso";
-const SCRATCH: &str = "/run/innos/update-scratch";
-const TARGET: &str = "/run/innos/update-root";
-const LAYERS: &str = "/run/innos/update-layers";
+const ESP: &str = "/boot/efi";
+const XBOOTLDR: &str = "/boot";
 
 pub fn current() -> Option<String> {
-    let cmdline = fs::read_to_string("/proc/cmdline").ok()?;
-    cmdline.split_whitespace().find_map(|a| a.strip_prefix("innatical.image=")).map(str::to_owned)
+    Some(fs::read_to_string("/run/innatical/image").ok()?.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 pub fn apply(iso: &str) -> Result<String> {
@@ -76,27 +75,14 @@ pub fn apply_layer(layer: &str) -> Result<String> {
 fn switch_to(current: &str, version: &str) -> Result<()> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     image::snapshot(DISK, &format!("state-{current}-{stamp}"))?;
-    boot_files(version)?;
+    let dir = format!("{DISK}/@system/{version}");
+    let list = fs::read_to_string(format!("{dir}/layers")).map_err(|e| format!("image {version}: {e}"))?;
+    let layers: Vec<String> = list.split_whitespace().map(|l| format!("{dir}/{l}")).collect();
+    let source = boot::Source::Layers(&layers);
+    boot::install_loader(&source, ESP, boot::has_fallback(ESP))?;
+    boot::install_uki(&source, XBOOTLDR, version)?;
     let keep = vec![version.to_owned(), current.to_owned()];
-    image::write_menu("/boot", &keep)?;
-    image::prune(DISK, "/boot", &keep);
-    Ok(())
-}
-
-fn boot_files(version: &str) -> Result<()> {
-    fs::create_dir_all(SCRATCH).map_err(|e| e.to_string())?;
-    run("mount", &["-t", "tmpfs", "tmpfs", SCRATCH])?;
-    let result = (|| {
-        for dir in ["upper", "work"] {
-            fs::create_dir_all(format!("{SCRATCH}/{dir}")).map_err(|e| e.to_string())?;
-        }
-        image::assemble(DISK, version, SCRATCH, TARGET, LAYERS)?;
-        let kernel = image::kernel(TARGET)?;
-        run("mount", &["--bind", "/boot", &format!("{TARGET}/boot")])?;
-        image::bind_system(TARGET)?;
-        image::boot_files(TARGET, version, &kernel)
-    })();
-    image::release(TARGET, LAYERS);
-    let _ = run("umount", &[SCRATCH]);
-    result
+    boot::prune(XBOOTLDR, &keep);
+    image::prune(DISK, &keep);
+    run("sync", &[])
 }

@@ -10,3 +10,4 @@ systemctl enable NetworkManager.service NetworkManager-wait-online.service syste
 systemctl set-default graphical.target
 systemctl disable ssh.service ssh.socket 2>/dev/null || true
 rm -f /etc/ssh/ssh_host_*
+echo '[ -r /etc/profile.d/innos-paths.sh ] && . /etc/profile.d/innos-paths.sh' >> /etc/bash.bashrc

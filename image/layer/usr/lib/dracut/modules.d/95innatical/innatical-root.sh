@@ -1,7 +1,9 @@
 #!/bin/sh
 set -e
-version=$(sed -n 's/.*innatical\.image=\([^ ]*\).*/\1/p' /proc/cmdline)
+version=$(cat /usr/lib/innatical/version)
 disk=/run/innatical/disk
+mkdir -p /run/innatical
+echo "$version" > /run/innatical/image
 image="$disk/@system/$version"
 # A mount under a shared parent can't be moved.
 mount --make-rprivate /

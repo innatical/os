@@ -32,7 +32,7 @@ It boots on UEFI and BIOS. Hold Shift or Esc for the boot menu, themed from `ima
 | Older NVIDIA, or if that fails | nouveau with NVK and Zink |
 | Intel and AMD | Mesa |
 
-With Secure Boot, NVIDIA's driver needs innatical's key enrolled. Pick "Install with NVIDIA's driver" once, restart, and confirm in the MOK manager with the password `innatical`. The private key is in `~/.config/innatical/secure-boot.key` (`just desktop secure-boot-key`).
+With Secure Boot, NVIDIA's driver needs innatical's key enrolled. Pick "Install with NVIDIA's driver" once, restart, and confirm in the MOK manager with the password `inn`. The private key is in `~/.config/innatical/secure-boot.key` (`just desktop secure-boot-key`).
 
 ## The PC dev loop
 

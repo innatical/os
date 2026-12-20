@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+prefix=/home/linuxbrew/.linuxbrew
+[ -x "$prefix/bin/brew" ] && exec "$prefix/bin/brew" "$@"
+if [ "$(id -u)" = 0 ]; then
+    echo "Run brew as your own user, not with sudo." >&2
+    exit 1
+fi
+if [ ! -w "$prefix" ]; then
+    echo "Homebrew on this computer belongs to the person who set it up, so this account can't use it." >&2
+    exit 1
+fi
+echo "Setting up Homebrew…"
+rm -rf "$prefix/.Homebrew.partial"
+git clone --quiet https://github.com/Homebrew/brew "$prefix/.Homebrew.partial"
+mv "$prefix/.Homebrew.partial" "$prefix/Homebrew"
+mkdir -p "$prefix/bin"
+ln -sf ../Homebrew/bin/brew "$prefix/bin/brew"
+echo "Homebrew is ready. Open a new terminal to use what you install with it."
+exec "$prefix/bin/brew" "$@"

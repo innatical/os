@@ -102,6 +102,7 @@ pub struct ControlCenter {
     on_blur: Option<Rc<dyn Fn(Option<Bounds<Pixels>>, &mut App)>>,
     blurring: Option<Bounds<Pixels>>,
     menu: bool,
+    windows: Option<bool>,
     dialogs: Option<Entity<Dialogs>>,
 }
 
@@ -118,6 +119,7 @@ impl ControlCenter {
             on_blur: None,
             blurring: None,
             menu: false,
+            windows: None,
             dialogs: None,
         }
     }
@@ -206,6 +208,21 @@ impl ControlCenter {
         }
     }
 
+    fn find_windows(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = cx.try_global::<Session>().map(|s| s.api.clone()).filter(|_| self.windows.is_none()) else {
+            return;
+        };
+        self.windows = Some(false);
+        cx.spawn(async move |this, cx| {
+            let found = api.has_windows().await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.windows = Some(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn power_items(&self, cx: &mut Context<Self>) -> Vec<Item> {
         let confirmed = |title: &'static str, action: &'static str, act: fn(&api::Api) -> PowerCall| {
             move |_: &mut Window, cx: &mut App| {
@@ -214,7 +231,7 @@ impl ControlCenter {
         };
         let this = cx.entity().downgrade();
         let can_lock = self.state.can_lock;
-        vec![
+        let mut items = vec![
             menu::item("Sleep", move |window, cx| {
                 if can_lock {
                     let _ = this.update(cx, |c, cx| c.emit(ControlEvent::Lock, window, cx));
@@ -222,10 +239,16 @@ impl ControlCenter {
                 run(|api| power(api, "sleep"), cx)
             }),
             menu::item("Restart…", confirmed("Restart this computer?", "Restart", |api| power(api, "restart"))),
+        ];
+        if self.windows == Some(true) {
+            items.push(menu::item("Restart into Windows…", confirmed("Restart into Windows?", "Restart", |api| power(api, "windows"))));
+        }
+        items.extend([
             menu::item("Shut down…", confirmed("Shut down this computer?", "Shut down", |api| power(api, "shut_down"))),
             Item::Separator,
             menu::item("Sign out…", confirmed("Sign out?", "Sign out", sign_out)),
-        ]
+        ]);
+        items
     }
 }
 
@@ -561,6 +584,7 @@ impl ControlCenter {
                                 .when(menu_open, |el| el.bg(theme.raised))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.menu = !this.menu;
+                                    this.find_windows(cx);
                                     cx.notify();
                                 })),
                         )

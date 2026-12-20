@@ -637,12 +637,14 @@ impl State {
             Request::System => {
                 let gpu = std::fs::read_to_string("/run/innos/gpu").ok().map(|s| s.trim().to_owned());
                 let nvidia_setup = std::path::Path::new("/run/innos/nvidia-setup").exists();
+                let disk_not_sealed = std::fs::read_to_string("/run/innos/disk-not-sealed").ok().map(|s| s.trim().to_owned());
+                let update_didnt_start = std::fs::read_to_string("/run/innos/update-didnt-start").ok().map(|s| s.trim().to_owned());
                 let live = std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|a| a == "boot=live"));
                 let greeter_unit = std::env::var_os("INNOS_DESKTOP_GREETER").is_some();
                 let greeter = !live && greeter_unit;
                 let live_token = crate::innos::session_token(greeter_unit, live);
                 let can_lock = crate::innos::can_unlock();
-                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look, "can_lock": can_lock, "locked": self.locked }));
+                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "disk_not_sealed": disk_not_sealed, "update_didnt_start": update_didnt_start, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look, "can_lock": can_lock, "locked": self.locked }));
             }
             Request::Apps => {
                 self.apps = apps::scan();

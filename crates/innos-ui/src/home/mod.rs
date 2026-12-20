@@ -137,6 +137,8 @@ pub struct HomeScreen {
     press: Option<(Point<Pixels>, web_time::Instant)>,
     swallow_click: bool,
     nvidia: bool,
+    unsealed: Option<SharedString>,
+    update_didnt_start: Option<SharedString>,
     /// Where each tile is drawn, easing toward its place as the layout changes.
     tiles: HashMap<String, Tween<4>>,
     landing: Option<Tween<4>>,
@@ -180,6 +182,8 @@ impl HomeScreen {
             press: None,
             swallow_click: false,
             nvidia: false,
+            unsealed: None,
+            update_didnt_start: None,
             tiles: HashMap::new(),
             landing: None,
             icons: Rc::default(),
@@ -189,6 +193,16 @@ impl HomeScreen {
 
     pub fn set_nvidia(&mut self, nvidia: bool, cx: &mut Context<Self>) {
         self.nvidia = nvidia;
+        cx.notify();
+    }
+
+    pub fn set_update_didnt_start(&mut self, version: Option<SharedString>, cx: &mut Context<Self>) {
+        self.update_didnt_start = version;
+        cx.notify();
+    }
+
+    pub fn set_unsealed(&mut self, unsealed: Option<SharedString>, cx: &mut Context<Self>) {
+        self.unsealed = unsealed;
         cx.notify();
     }
 
@@ -1159,6 +1173,8 @@ impl Render for HomeScreen {
                     .flex()
                     .flex_col()
                     .gap_10()
+                    .children(self.unsealed.clone().map(|why| disk_not_sealed(why, &theme)))
+                    .children(self.update_didnt_start.clone().map(|version| update_didnt_start(version, &theme)))
                     .when(self.nvidia, |el| el.child(nvidia_setup(&theme)))
                     .when(!crate::greeting::hidden(&cx.global::<crate::prefs::Prefs>().look.greeting), |el| {
                         el.child(self.greeting.clone())
@@ -1284,6 +1300,45 @@ pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+fn disk_not_sealed(why: SharedString, theme: &Theme) -> impl IntoElement {
+    div().flex().justify_center().child(
+        div()
+            .w(px(640.))
+            .max_w(gpui::relative(1.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_6()
+            .rounded(px(28.))
+            .bg(theme.surface)
+            .text_size(px(14.))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Your disk isn't sealed to this computer"))
+            .child(div().text_color(theme.mist).child(
+                "innatical OS couldn't confirm this start was safe, so it didn't seal your disk to this computer's security chip. Until a start passes that check, the disk may ask for its recovery key when the computer starts. Your files stay encrypted either way.",
+            ))
+            .child(div().text_color(theme.mist).child(format!("Reason: {why}"))),
+    )
+}
+
+fn update_didnt_start(version: SharedString, theme: &Theme) -> impl IntoElement {
+    div().flex().justify_center().child(
+        div()
+            .w(px(640.))
+            .max_w(gpui::relative(1.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_6()
+            .rounded(px(28.))
+            .bg(theme.surface)
+            .text_size(px(14.))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("The last update didn't start"))
+            .child(div().text_color(theme.mist).child(format!(
+                "innatical OS tried to start version {version} three times and couldn't, so it went back to the version that was working. Your files, apps and settings are as you left them. The next update will replace it.",
+            ))),
+    )
+}
+
 fn nvidia_setup(theme: &Theme) -> impl IntoElement {
     let step = |n: usize, text: &'static str| {
         div().flex().gap_2().child(div().flex_none().child(format!("{n}."))).child(div().flex_1().min_w_0().child(text))
@@ -1305,6 +1360,6 @@ fn nvidia_setup(theme: &Theme) -> impl IntoElement {
             ))
             .child(step(1, "Restart your PC."))
             .child(step(2, "On the blue \"Perform MOK management\" screen, choose Enroll MOK, then Continue, then Yes."))
-            .child(step(3, "Type the password innatical, then choose Reboot.")),
+            .child(step(3, "Type the password inn in lowercase, then choose Reboot. Nothing shows while you type.")),
     )
 }

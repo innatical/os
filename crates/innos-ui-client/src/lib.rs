@@ -530,6 +530,14 @@ impl Api {
             .map(drop)
     }
 
+    pub async fn has_windows(&self) -> Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct Found {
+            windows: bool,
+        }
+        self.get::<Found>("/power/windows").await.map(|found| found.windows)
+    }
+
     pub async fn pair(&self) -> Result<Remote> {
         self.post("/remote/pair", serde_json::json!({})).await
     }

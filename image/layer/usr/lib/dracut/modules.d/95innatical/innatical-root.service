@@ -1,7 +1,7 @@
 [Unit]
 Description=Assemble the innatical OS root
 DefaultDependencies=no
-ConditionKernelCommandLine=innatical.image
+ConditionKernelCommandLine=innos.installed
 Requires=sysroot.mount
 After=sysroot.mount
 Before=initrd-root-fs.target

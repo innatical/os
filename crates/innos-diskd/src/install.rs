@@ -9,18 +9,18 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    image,
+    boot, eventlog, image,
     disks::{self, BOOT, Disk, ESP, Gap, MIB, align_down, align_up},
     luks::{self, Secret},
     run::{Result, both, chroot, input, output, run},
-    setup,
+    setup, unlock,
 };
 
-const TARGET: &str = "/run/innos/target";
-const DISK: &str = "/run/innos/disk";
-const LAYERS: &str = "/run/innos/layers";
-const MAPPER: &str = "innatical-root";
-const MEDIUM: &str = "/run/live/medium/live";
+pub const TARGET: &str = "/run/innos/target";
+pub const DISK: &str = "/run/innos/disk";
+pub const LAYERS: &str = "/run/innos/layers";
+pub const MAPPER: &str = "innatical-root";
+pub const MEDIUM: &str = "/run/live/medium/live";
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -38,11 +38,22 @@ pub enum How {
 #[derive(Serialize, Clone, Default)]
 pub struct Status {
     pub state: State,
+    pub kind: Kind,
     pub step: Option<String>,
     pub progress: f32,
     pub error: Option<String>,
     pub recovery_key: Option<String>,
     pub encrypted: bool,
+    pub mok: bool,
+}
+
+#[derive(Serialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Install,
+    Update,
+    Repair,
 }
 
 #[derive(Serialize, Clone, Copy, Default, PartialEq)]
@@ -55,36 +66,33 @@ pub enum State {
     Failed,
 }
 
-struct Job {
-    status: Arc<Mutex<Status>>,
+pub struct Job {
+    pub status: Arc<Mutex<Status>>,
 }
 
 impl Job {
-    fn step(&self, step: &str, progress: f32) {
+    pub fn begin(status: &Arc<Mutex<Status>>, kind: Kind, step: &str) -> Result<Self> {
+        let mut s = status.lock().unwrap();
+        if s.state == State::Running || s.state == State::Done {
+            return Err("something already ran from this USB. Restart to do something else.".into());
+        }
+        *s = Status { state: State::Running, kind, step: Some(step.into()), ..Status::default() };
+        Ok(Self { status: status.clone() })
+    }
+
+    pub fn step(&self, step: &str, progress: f32) {
         let mut s = self.status.lock().unwrap();
         s.step = Some(step.to_owned());
         s.progress = progress;
-        eprintln!("install: {step}");
+        eprintln!("{step}");
     }
 
-    fn progress(&self, progress: f32) {
+    pub fn progress(&self, progress: f32) {
         self.status.lock().unwrap().progress = progress;
     }
-}
 
-pub fn start(disk: String, how: How, status: Arc<Mutex<Status>>) -> Result<()> {
-    {
-        let mut s = status.lock().unwrap();
-        if s.state == State::Running || s.state == State::Done {
-            return Err("an install already ran".into());
-        }
-        *s = Status { state: State::Running, step: Some("Checking the disk".into()), ..Status::default() };
-    }
-    thread::spawn(move || {
-        let job = Job { status: status.clone() };
-        let result = install(&job, &disk, &how);
-        teardown();
-        let mut s = status.lock().unwrap();
+    pub fn finish(&self, result: Result<()>) {
+        let mut s = self.status.lock().unwrap();
         match result {
             Ok(()) => {
                 s.state = State::Done;
@@ -92,12 +100,21 @@ pub fn start(disk: String, how: How, status: Arc<Mutex<Status>>) -> Result<()> {
                 s.step = None;
             }
             Err(error) => {
-                eprintln!("install failed: {error}");
+                eprintln!("failed: {error}");
                 s.state = State::Failed;
                 s.error = Some(error);
                 s.recovery_key = None;
             }
         }
+    }
+}
+
+pub fn start(disk: String, how: How, status: Arc<Mutex<Status>>) -> Result<()> {
+    let job = Job::begin(&status, Kind::Install, "Checking the disk")?;
+    thread::spawn(move || {
+        let result = install(&job, &disk, &how);
+        teardown();
+        job.finish(result);
     });
     Ok(())
 }
@@ -126,13 +143,13 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     }
     job.step("Preparing the disk", 0.02);
     let layout = partition(&disk, how)?;
-    let encrypted = probe.tpm;
+    let encrypted = probe.tpm && probe.secure_boot && Path::new(unlock::IMAGE_PCR_KEY).exists();
     job.status.lock().unwrap().encrypted = encrypted;
 
     if layout.new_esp {
         run("mkfs.vfat", &["-F", "32", "-n", "EFI", &layout.esp])?;
     }
-    run("mkfs.ext4", &["-F", "-q", "-L", "innatical-boot", &layout.boot])?;
+    run("mkfs.vfat", &["-F", "32", "-n", "INNOS-BOOT", &layout.boot])?;
     let device = if encrypted {
         job.step("Encrypting the disk", 0.05);
         let key = encrypt(&layout.root)?;
@@ -166,20 +183,23 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     fs::create_dir_all(&flatpak).map_err(|e| e.to_string())?;
     run("cp", &["-a", &format!("{flatpak}/."), &format!("{DISK}/@flatpak/")])?;
     run("mount", &["--bind", &format!("{DISK}/@flatpak"), &flatpak])?;
-    let kernel = image::kernel(TARGET)?;
     let boot = format!("{TARGET}/boot");
     run("mount", &[&layout.boot, &boot])?;
     fs::create_dir_all(format!("{boot}/efi")).map_err(|e| e.to_string())?;
     run("mount", &[&layout.esp, &format!("{boot}/efi")])?;
 
-    let erased = matches!(how, How::Erase);
-    configure(&layout, &device, encrypted, erased)?;
+    configure(&layout)?;
     if let Some(partition) = probe.setup.as_ref().filter(|_| disk.partitions.iter().any(|p| p.setup)) {
         setup::remember(TARGET, partition)?;
     }
     job.step("Installing the boot loader", 0.85);
-    image::boot_files(TARGET, &version, &kernel)?;
-    image::write_menu(&boot, &[version])?;
+    let source = boot::Source::Root(TARGET);
+    boot::install_loader(&source, &format!("{boot}/efi"), matches!(how, How::Erase))?;
+    boot::install_uki(&source, &boot, &version)?;
+    boot::boot_entry(&disk.path, partition_number(&layout.esp)?)?;
+    if probe.secure_boot {
+        job.status.lock().unwrap().mok = boot::request_mok(&format!("{TARGET}/usr/share/innatical/secure-boot.der"))?;
+    }
     job.step("Finishing", 0.98);
     if probe.setup.is_some() {
         setup::forget_boot_entry();
@@ -249,7 +269,7 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
         Some(esp) => (esp, false),
         None => (add(Some(ESP), "ef00", "EFI system partition")?, true),
     };
-    let boot = add(Some(BOOT), "8300", "innatical boot")?;
+    let boot = add(Some(BOOT), "ea00", "innatical boot")?;
     let root = add(None, "8309", "innatical")?;
     Ok(Layout { esp, new_esp, boot, root })
 }
@@ -306,6 +326,8 @@ fn settle(disk: &str) {
     thread::sleep(Duration::from_millis(300));
 }
 
+/// The TPM isn't enrolled here: the live USB's boot chain isn't the installed one. The first boot enrolls it against the
+/// real measurements and removes the first-boot passphrase, before any personal data is on the disk.
 fn encrypt(root: &str) -> Result<String> {
     let key = "/run/innos/install.key";
     let mut bytes = [0u8; 64];
@@ -313,22 +335,40 @@ fn encrypt(root: &str) -> Result<String> {
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
         .map_err(|e| e.to_string())?;
     let unlock = format!("--unlock-key-file={key}");
+    let public = format!("--tpm2-public-key={}", unlock::IMAGE_PCR_KEY);
     let result = (|| {
         fs::write(key, bytes).map_err(|e| e.to_string())?;
         run(
             "cryptsetup",
             &["luksFormat", "--type", "luks2", "--batch-mode", "--label", "innatical", "--key-file", key, root],
         )?;
-        run("systemd-cryptenroll", &[&unlock, "--tpm2-device=auto", "--tpm2-pcrs=7", root])?;
         let printed = both("systemd-cryptenroll", &[&unlock, "--recovery-key", root])?;
         let recovery = recovery_key(&printed).ok_or("couldn't read the recovery key")?;
+        seal_predicted(root, &unlock, &public);
         run("cryptsetup", &["open", "--key-file", key, "--allow-discards", root, MAPPER])?;
-        run("systemd-cryptenroll", &[&unlock, "--wipe-slot=password", root])?;
+        run("cryptsetup", &["luksRemoveKey", "--batch-mode", "--key-file", key, root])?;
         Ok(recovery)
     })();
     let _ = fs::write(key, [0u8; 64]);
     let _ = fs::remove_file(key);
     result
+}
+
+/// Seals the key to the PCR values the installed system will have, so there's no gap before its first start.
+/// If the prediction can't be made or turns out wrong, the first start asks for the recovery key instead.
+fn seal_predicted(root: &str, unlock: &str, public: &str) {
+    let zero = "0".repeat(64);
+    let values = fs::read(unlock::CERT).map_err(|e| e.to_string()).and_then(|ours| eventlog::predict_this_boot(&ours));
+    let values = match values {
+        Ok(values) => values,
+        Err(e) => return eprintln!("innos: not sealing to the TPM at install, the first start will ask for the recovery key: {e}"),
+    };
+    for value in values {
+        let pcrs = format!("--tpm2-pcrs=7:sha256={}+12:sha256={zero}+13:sha256={zero}", eventlog::hex(&value));
+        if let Err(e) = run("systemd-cryptenroll", &[unlock, "--tpm2-device=auto", public, "--tpm2-public-key-pcrs=11", &pcrs, root]) {
+            eprintln!("innos: couldn't seal to the TPM at install: {e}");
+        }
+    }
 }
 
 pub fn recovery_key(text: &str) -> Option<String> {
@@ -355,58 +395,34 @@ fn uuid(device: &str) -> Result<String> {
     Ok(output("blkid", &["-s", "UUID", "-o", "value", device])?.trim().to_owned())
 }
 
-fn kept_args() -> String {
-    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    cmdline
-        .split_whitespace()
-        .filter(|a| ["innos.gpu=", "modprobe.blacklist=", "console="].iter().any(|p| a.starts_with(p)))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn partition_number(node: &str) -> Result<u32> {
+    output("lsblk", &["-dno", "PARTN", node])?.trim().parse().map_err(|_| format!("couldn't number {node}"))
 }
 
-fn configure(layout: &Layout, device: &str, encrypted: bool, erased: bool) -> Result<()> {
+fn gpu_choice(cmdline: &str) -> Option<&str> {
+    cmdline.split_whitespace().find_map(|a| a.strip_prefix("innos.gpu=")).filter(|c| matches!(*c, "open" | "nvidia"))
+}
+
+fn configure(layout: &Layout) -> Result<()> {
     let write = |path: &str, text: &str| image::write_file(&format!("{TARGET}{path}"), text);
-    write(
-        "/etc/fstab",
-        &format!("UUID={} /boot ext4 defaults 0 2\nUUID={} /boot/efi vfat umask=0077 0 1\n", uuid(&layout.boot)?, uuid(&layout.esp)?),
-    )?;
-    let mut cmdline = format!("root=UUID={} rootfstype=btrfs rootflags=compress=zstd rw {}", uuid(device)?, kept_args());
-    if encrypted {
-        let luks = uuid(&layout.root)?;
-        cmdline = format!("rd.luks.name={luks}={MAPPER} rd.luks.options=tpm2-device=auto,discard {cmdline}");
-    }
+    write("/etc/fstab", &fstab(&layout.boot, &layout.esp)?)?;
     write("/etc/innatical/installed", "")?;
     write("/etc/machine-id", "")?;
+    if let Some(choice) = gpu_choice(&fs::read_to_string("/proc/cmdline").unwrap_or_default()) {
+        write("/etc/innos/gpu", &format!("{choice}\n"))?;
+    }
     let _ = fs::remove_file(format!("{TARGET}/var/lib/dbus/machine-id"));
     let _ = fs::remove_dir_all(format!("{TARGET}/etc/systemd/system/serial-getty@ttyAMA0.service.d"));
-
-    let boot = format!("{TARGET}/boot");
-    image::Settings { cmdline, menu: !erased }.write(&boot)?;
-    let theme = format!("{boot}/grub/themes/innatical");
-    fs::create_dir_all(&theme).map_err(|e| e.to_string())?;
-    run("cp", &["-a", &format!("{TARGET}/usr/share/innatical/grub-theme/."), &theme])?;
-
     image::bind_system(TARGET)?;
-    let target = match std::env::consts::ARCH {
-        "aarch64" => "arm64-efi",
-        _ => "x86_64-efi",
-    };
-    let removable = if erased { "--force-extra-removable" } else { "" };
-    chroot(
-        TARGET,
-        &format!(
-            r#"
-passwd -l root >/dev/null
-rm -f /etc/ssh/ssh_host_*
-ssh-keygen -A >/dev/null 2>&1 || true
-grub-install --target={target} --efi-directory=/boot/efi --bootloader-id=innatical --uefi-secure-boot --recheck {removable}
-"#
-        ),
-    )?;
+    chroot(TARGET, "passwd -l root >/dev/null\nrm -f /etc/ssh/ssh_host_*\nssh-keygen -A >/dev/null 2>&1 || true\n")?;
     Ok(())
 }
 
-fn teardown() {
+pub fn fstab(boot: &str, esp: &str) -> Result<String> {
+    Ok(format!("UUID={} /boot vfat umask=0077 0 2\nUUID={} /boot/efi vfat umask=0077 0 1\n", uuid(boot)?, uuid(esp)?))
+}
+
+pub fn teardown() {
     image::release(TARGET, LAYERS);
     let _ = run("umount", &["-R", DISK]);
     if Path::new(&format!("/dev/mapper/{MAPPER}")).exists() {
@@ -417,6 +433,13 @@ fn teardown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_only_a_real_gpu_choice() {
+        assert_eq!(gpu_choice("boot=live innos.gpu=nvidia quiet"), Some("nvidia"));
+        assert_eq!(gpu_choice("innos.gpu=auto"), None);
+        assert_eq!(gpu_choice("quiet"), None);
+    }
 
     #[test]
     fn reads_recovery_key() {

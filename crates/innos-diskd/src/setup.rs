@@ -47,18 +47,14 @@ fn entries(listing: &str) -> Vec<String> {
 pub fn reclaim() -> Result<()> {
     let Ok(partition) = fs::read_to_string(MARKER) else { return Ok(()) };
     let source = output("findmnt", &["-nvo", "SOURCE", DISK])?.trim().to_owned();
-    let encrypted = source.starts_with("/dev/mapper/");
-    let root = if encrypted { underneath(&source)? } else { source.clone() };
+    let root = if source.starts_with("/dev/mapper/") { underneath(&source)? } else { source.clone() };
     let disk = parent(&root)?;
     remove(partition.trim(), &disk)?;
 
     input("sfdisk", &["--no-reread", "--no-tell-kernel", "-N", &number(&root)?, &disk], ", +\n")?;
     run("partx", &["-u", "--nr", &number(&root)?, &disk])?;
-    if encrypted {
-        let _ = run("cryptsetup", &["resize", "--token-only", source.trim_start_matches("/dev/mapper/")]);
-    }
     run("btrfs", &["filesystem", "resize", "max", DISK])?;
-    // An encrypted root that couldn't be resized while open comes up at its full size on the next start.
+    // The root's mapping is sized when it's opened, so it comes up at its full size on the next start.
     if size(&source)? + SLACK >= size(&root)? {
         fs::remove_file(MARKER).map_err(|e| e.to_string())?;
     }
@@ -86,12 +82,8 @@ fn remove(partition: &str, disk: &str) -> Result<()> {
 }
 
 fn underneath(mapped: &str) -> Result<String> {
-    let status = output("cryptsetup", &["status", mapped])?;
-    status
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("device:"))
-        .map(|d| d.trim().to_owned())
-        .ok_or_else(|| format!("couldn't find what {mapped} is on"))
+    let name = output("lsblk", &["-ndo", "PKNAME", mapped])?.trim().to_owned();
+    if name.is_empty() { Err(format!("couldn't find what {mapped} is on")) } else { Ok(format!("/dev/{name}")) }
 }
 
 fn parent(device: &str) -> Result<String> {

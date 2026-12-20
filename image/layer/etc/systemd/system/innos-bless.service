@@ -1,0 +1,12 @@
+[Unit]
+Description=Mark this start of innatical OS as good
+ConditionKernelCommandLine=innos.installed
+RequiresMountsFor=/boot
+After=graphical.target innos.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/innos-diskd bless
+
+[Install]
+WantedBy=graphical.target

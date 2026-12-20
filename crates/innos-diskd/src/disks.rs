@@ -24,6 +24,17 @@ pub struct Probe {
     pub min: u64,
     pub setup: Option<String>,
     pub disks: Vec<Disk>,
+    pub installs: Vec<Install>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Install {
+    pub disk: String,
+    pub model: Option<String>,
+    pub partition: String,
+    pub encrypted: bool,
+    pub boot: Option<String>,
+    pub esp: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -53,6 +64,8 @@ pub struct Partition {
     pub size: u64,
     pub fstype: Option<String>,
     pub label: Option<String>,
+    #[serde(skip)]
+    pub partlabel: Option<String>,
     pub esp: bool,
     pub system: Option<String>,
     pub setup: bool,
@@ -93,10 +106,11 @@ pub fn probe() -> Result<Probe> {
     let systems = os_prober();
     let tree: Value = serde_json::from_str(&output(
         "lsblk",
-        &["-J", "-b", "-p", "-o", "NAME,SIZE,TYPE,MODEL,TRAN,RM,RO,FSTYPE,LABEL,MOUNTPOINTS"],
+        &["-J", "-b", "-p", "-o", "NAME,SIZE,TYPE,MODEL,TRAN,RM,RO,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS"],
     )?)
     .map_err(|e| e.to_string())?;
     let mut disks = Vec::new();
+    let mut installs = Vec::new();
     for device in tree["blockdevices"].as_array().into_iter().flatten() {
         if device["type"].as_str() != Some("disk") || flag(&device["ro"]) {
             continue;
@@ -139,6 +153,7 @@ pub fn probe() -> Result<Probe> {
                 start,
                 size: length,
                 label: child.and_then(|c| text(&c["label"])),
+                partlabel: child.and_then(|c| text(&c["partlabel"])),
                 esp: kind.eq_ignore_ascii_case(ESP_TYPE),
                 system: systems.get(node).cloned(),
                 setup: ours,
@@ -147,6 +162,9 @@ pub fn probe() -> Result<Probe> {
                 blocked,
                 fstype,
             });
+        }
+        if !from_usb && let Some(install) = installed(&path, text(&device["model"]), &partitions) {
+            installs.push(install);
         }
         let used: Vec<(u64, u64)> = partitions.iter().map(|p| (p.start, p.size)).collect();
         let mut names: Vec<String> = partitions.iter().filter_map(|p| p.system.clone()).collect();
@@ -174,6 +192,24 @@ pub fn probe() -> Result<Probe> {
         min: MIN,
         setup,
         disks,
+        installs,
+    })
+}
+
+fn installed(disk: &str, model: Option<String>, partitions: &[Partition]) -> Option<Install> {
+    let root = partitions
+        .iter()
+        .find(|p| p.label.as_deref() == Some("innatical") && matches!(p.fstype.as_deref(), Some("crypto_LUKS" | "btrfs")))?;
+    Some(Install {
+        disk: disk.to_owned(),
+        model: model.map(|m| m.trim().to_owned()),
+        partition: root.path.clone(),
+        encrypted: root.fstype.as_deref() == Some("crypto_LUKS"),
+        boot: partitions
+            .iter()
+            .find(|p| p.partlabel.as_deref() == Some("innatical boot") || p.label.as_deref() == Some("innatical-boot"))
+            .map(|p| p.path.clone()),
+        esp: partitions.iter().find(|p| p.esp && p.fstype.as_deref() == Some("vfat")).map(|p| p.path.clone()),
     })
 }
 

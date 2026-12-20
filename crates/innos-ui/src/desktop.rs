@@ -508,6 +508,8 @@ impl Home {
         cx.spawn(async move |this, cx| {
             let system = system.await.ok();
             let nvidia = system.as_ref().is_some_and(|s| s["nvidia_setup"].as_bool() == Some(true));
+            let unsealed = system.as_ref().and_then(|s| s["disk_not_sealed"].as_str().map(SharedString::from));
+            let update_didnt_start = system.as_ref().and_then(|s| s["update_didnt_start"].as_str().map(SharedString::from));
             if system.as_ref().is_some_and(|s| s["locked"].as_bool() == Some(true)) {
                 let _ = this.update(cx, |home, cx| home.set_locked(true, cx));
             }
@@ -547,7 +549,11 @@ impl Home {
             }
             let _ = this.update(cx, |home, cx| {
                 home.ready = true;
-                home.screen.update(cx, |screen, cx| screen.set_nvidia(nvidia, cx));
+                home.screen.update(cx, |screen, cx| {
+                    screen.set_nvidia(nvidia, cx);
+                    screen.set_unsealed(unsealed, cx);
+                    screen.set_update_didnt_start(update_didnt_start, cx);
+                });
                 cx.notify();
             });
         })

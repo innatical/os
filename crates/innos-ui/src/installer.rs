@@ -72,27 +72,58 @@ impl Disk {
     }
 }
 
+#[derive(Deserialize, Clone, Default, PartialEq)]
+#[serde(default)]
+struct Install {
+    disk: String,
+    model: Option<String>,
+    partition: String,
+    encrypted: bool,
+}
+
+impl Install {
+    fn name(&self) -> String {
+        self.model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| self.disk.trim_start_matches("/dev/").to_owned())
+    }
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+struct Found {
+    locked: bool,
+    versions: Vec<String>,
+    usb: String,
+    newer: bool,
+    older: bool,
+}
+
 #[derive(Deserialize, Clone, Default)]
 struct Probe {
     efi: bool,
     #[serde(default)]
     tpm: bool,
     #[serde(default)]
+    secure_boot: bool,
+    #[serde(default)]
     min: u64,
     #[serde(default)]
     setup: Option<String>,
     disks: Vec<Disk>,
+    #[serde(default)]
+    installs: Vec<Install>,
 }
 
 #[derive(Deserialize, Clone, Default)]
 #[serde(default)]
 struct Status {
     state: String,
+    kind: String,
     step: Option<String>,
     progress: f64,
     error: Option<String>,
     recovery_key: Option<String>,
     setup: bool,
+    mok: bool,
 }
 
 #[derive(Serialize, Clone, PartialEq)]
@@ -243,6 +274,8 @@ enum Step {
     Installing,
     Recovery,
     Done,
+    Repair,
+    RepairOf(Install),
 }
 
 pub struct Installer {
@@ -263,6 +296,9 @@ pub struct Installer {
     setup: bool,
     arriving: bool,
     focus_passphrase: bool,
+    found: Option<Found>,
+    repair_key: Option<String>,
+    reset: bool,
     _poll: Option<Task<()>>,
 }
 
@@ -315,6 +351,9 @@ impl Installer {
             setup: false,
             arriving: false,
             focus_passphrase: false,
+            found: None,
+            repair_key: None,
+            reset: false,
             _poll: None,
         }
     }
@@ -355,8 +394,14 @@ impl Installer {
                     match state.as_str() {
                         "done" => this.go(if key { Step::Recovery } else { Step::Done }, cx),
                         "failed" => {
-                            this.problem = Some(error.unwrap_or_else(|| "The install didn't finish.".into()).into());
-                            this.go(Step::Disk, cx);
+                            let repairing = this.repairing();
+                            this.problem = Some(error.unwrap_or_else(|| "It didn't finish.".into()).into());
+                            if repairing {
+                                this.scan(cx);
+                                this.go(Step::Repair, cx);
+                            } else {
+                                this.go(Step::Disk, cx);
+                            }
                         }
                         _ => {
                             cx.notify();
@@ -372,13 +417,33 @@ impl Installer {
         })
     }
 
+    fn repairing(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| matches!(s.kind.as_str(), "repair" | "update"))
+    }
+
+    fn kind(&self) -> &str {
+        match self.status.as_ref().map(|s| s.kind.as_str()) {
+            Some("repair" | "update") if self.found.as_ref().is_some_and(|f| f.newer) => "update",
+            Some(kind) => kind,
+            None => "install",
+        }
+    }
+
     fn forget_secrets(&mut self, cx: &mut Context<Self>) {
         self.unlocked.clear();
         self.secrets.clear();
+        self.repair_key = None;
         self.passphrase.update(cx, |input, cx| input.clear(cx));
     }
 
     fn unlock(&mut self, cx: &mut Context<Self>) {
+        if let Step::RepairOf(install) = &self.step {
+            let key = self.passphrase.read(cx).value().to_owned();
+            if !key.is_empty() {
+                self.inspect(install.clone(), Some(key), cx);
+            }
+            return;
+        }
         let Some(partition) = self.picked.as_ref().and_then(|p| p.strip_prefix("unlock-")).map(str::to_owned) else { return };
         let passphrase = self.passphrase.read(cx).value().to_owned();
         if self.unlocking || passphrase.is_empty() {
@@ -466,6 +531,207 @@ impl Installer {
         .detach();
     }
 
+    fn inspect(&mut self, install: Install, recovery_key: Option<String>, cx: &mut Context<Self>) {
+        if self.unlocking {
+            return;
+        }
+        self.unlocking = true;
+        self.unlock_problem = None;
+        let mut request = json!({ "type": "inspect", "partition": install.partition });
+        if let Some(key) = &recovery_key {
+            request["recovery_key"] = json!(key);
+        }
+        let call = Self::ask(request, cx);
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            let _ = this.update(cx, |this, cx| {
+                this.unlocking = false;
+                this.passphrase.update(cx, |input, cx| input.clear(cx));
+                match result.and_then(|v| serde_json::from_value::<Found>(v).map_err(|e| e.to_string())) {
+                    Ok(found) => {
+                        this.focus_passphrase = found.locked;
+                        if !found.locked {
+                            this.repair_key = recovery_key;
+                        }
+                        this.found = Some(found);
+                    }
+                    Err(error) => {
+                        this.unlock_problem = Some(error.into());
+                        this.focus_passphrase = recovery_key.is_some();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn repair(&mut self, install: &Install, cx: &mut Context<Self>) {
+        self.problem = None;
+        let mut request = json!({ "type": "repair", "partition": install.partition, "reset": self.reset });
+        if let Some(key) = &self.repair_key {
+            request["recovery_key"] = json!(key);
+        }
+        let call = Self::ask(request, cx);
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(_) => {
+                    this.forget_secrets(cx);
+                    this.status = Some(Status { state: "running".into(), kind: "repair".into(), ..Status::default() });
+                    this.go(Step::Installing, cx);
+                }
+                Err(error) => {
+                    this.problem = Some(error.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn repair_list_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_4();
+        if let Some(text) = self.problem.clone() {
+            body = body.child(problem(text, theme)).child(
+                button("repair-retry", "Look again", Variant::Secondary, Size::Default, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.scan(cx))),
+            );
+        }
+        let mut intro = None;
+        match &self.probe {
+            None => intro = Some("Looking for innatical OS on this computer…".into()),
+            Some(probe) if probe.installs.is_empty() => {
+                body = body.child(div().text_color(theme.mist).child("innatical OS isn't installed on any disk in this computer."));
+            }
+            Some(probe) => {
+                intro = Some("Your files, apps and accounts stay as they are.".into());
+                for (index, install) in probe.installs.iter().enumerate() {
+                    let picked = install.clone();
+                    let detail = if install.encrypted { "Encrypted" } else { "Not encrypted" };
+                    body = body.child(
+                        choice(SharedString::from(format!("repair-{index}")), false, false, theme)
+                            .child(icon("hard-drive").size(px(24.)).text_color(theme.mist))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(install.name()))
+                                    .child(div().text_size(px(14.)).text_color(theme.mist).child(detail)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.found = None;
+                                this.reset = false;
+                                this.problem = None;
+                                this.go(Step::RepairOf(picked.clone()), cx);
+                                this.inspect(picked.clone(), None, cx);
+                            })),
+                    );
+                }
+            }
+        }
+        card("Repair or update", intro, self.top(Some(Step::Welcome), theme, cx), body.into_any_element(), theme)
+    }
+
+    fn repair_card(&self, install: &Install, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let top = self.top(Some(Step::Repair), theme, cx);
+        let mut body = div().flex().flex_col().gap_6();
+        let Some(found) = self.found.clone() else {
+            let intro = self.unlock_problem.is_none().then(|| "Unlocking the disk…".into());
+            let body = body.children(self.unlock_problem.clone().map(|p| problem(p, theme)));
+            return card(install.name(), intro, top, body.into_any_element(), theme);
+        };
+        if found.locked {
+            let target = install.clone();
+            body = body
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(self.passphrase.clone()))
+                        .child(
+                            button("repair-unlock", if self.unlocking { "Unlocking…" } else { "Unlock" }, Variant::Primary, Size::Default, theme)
+                                .disabled(self.unlocking)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let key = this.passphrase.read(cx).value().to_owned();
+                                    if !key.is_empty() {
+                                        this.inspect(target.clone(), Some(key), cx);
+                                    }
+                                })),
+                        ),
+                )
+                .children(self.unlock_problem.clone().map(|p| problem(p, theme)));
+            return card(
+                install.name(),
+                Some("This disk is encrypted. Enter the recovery key you saved when you installed innatical OS.".into()),
+                top,
+                body.into_any_element(),
+                theme,
+            );
+        }
+        let line = |glyph: &'static str, text: String| {
+            div()
+                .flex()
+                .gap_3()
+                .text_size(px(14.))
+                .child(icon(glyph).size(px(14.)).mt(px(2.)).flex_none().text_color(theme.mist))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let installed = found.versions.first().cloned().unwrap_or_else(|| "none".into());
+        let mut lines = div().flex().flex_col().gap_3().child(line("hard-drive", format!("Installed version: {installed}. This USB: {}.", found.usb)));
+        if found.older {
+            body = body.child(lines).child(problem(
+                "This USB has an older version than the one installed. Make a USB with the latest version to repair this computer.",
+                theme,
+            ));
+            return card(install.name(), None, top, body.into_any_element(), theme);
+        }
+        lines = lines.child(line(
+            "wrench",
+            if found.newer {
+                "Installs the new version next to the current one and repairs the boot loader. You can still start the current version by holding Space as the computer starts.".into()
+            } else {
+                "Copies innatical OS from this USB again and repairs the boot loader.".into()
+            },
+        ));
+        lines = lines.child(line("folder", "Your files, apps, accounts and Wi-Fi networks stay.".into()));
+        let reset = div()
+            .id("repair-reset")
+            .flex()
+            .gap_3()
+            .cursor_pointer()
+            .child(checkbox("repair-reset-box", self.reset, theme.primary, theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child("Also reset system settings"))
+                    .child(div().text_size(px(14.)).text_color(theme.mist).child(
+                        "Use this if the system still breaks after a repair. Settings outside your home folder go back to how they were after installing. A snapshot of the old ones is kept.",
+                    )),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.reset = !this.reset;
+                cx.notify();
+            }));
+        let target = install.clone();
+        let label = if found.newer { format!("Update to {}", found.usb) } else { "Repair".into() };
+        body = body
+            .child(lines)
+            .child(reset)
+            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .child(
+                button("repair-start", label, Variant::Primary, Size::Large, theme)
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| this.repair(&target, cx))),
+            );
+        card(install.name(), None, top, body.into_any_element(), theme)
+    }
+
     fn send(&mut self, request: Value, cx: &mut Context<Self>) {
         let call = Self::ask(request, cx);
         cx.spawn(async move |this, cx| {
@@ -480,7 +746,10 @@ impl Installer {
     }
 
     fn stepper(&self, theme: &Theme) -> Option<AnyElement> {
-        let recovery = self.probe.as_ref().is_some_and(|p| p.tpm) || self.status.as_ref().is_some_and(|s| s.recovery_key.is_some());
+        if self.repairing() || matches!(self.step, Step::Repair | Step::RepairOf(_)) {
+            return None;
+        }
+        let recovery = self.probe.as_ref().is_some_and(|p| p.tpm && p.secure_boot) || self.status.as_ref().is_some_and(|s| s.recovery_key.is_some());
         let names: &[&'static str] =
             if recovery { &["Disk", "Review", "Install", "Recovery key"] } else { &["Disk", "Review", "Install"] };
         let current = match self.step {
@@ -490,6 +759,7 @@ impl Installer {
             Step::Installing => 2,
             Step::Recovery => 3,
             Step::Done => names.len(),
+            Step::Repair | Step::RepairOf(_) => return None,
         };
         Some(steps(names, current, theme))
     }
@@ -772,7 +1042,8 @@ impl Installer {
     }
 
     fn confirm_card(&self, disk: &Disk, choice: &Choice, how: &How, size: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let tpm = self.probe.as_ref().is_some_and(|p| p.tpm);
+        let tpm = self.probe.as_ref().is_some_and(|p| p.tpm && p.secure_boot);
+        let no_secure_boot = self.probe.as_ref().is_some_and(|p| p.tpm && !p.secure_boot);
         let line = |glyph: &'static str, text: String| {
             div()
                 .flex()
@@ -788,6 +1059,8 @@ impl Installer {
         };
         let lock_line = if tpm {
             "The disk is encrypted and unlocks itself on this computer. You'll get a recovery key in case that ever stops working."
+        } else if no_secure_boot {
+            "Secure Boot is off, so the disk won't be encrypted. To encrypt it, turn on Secure Boot in this PC's firmware settings, then start the installer again."
         } else {
             "This computer has no TPM chip, so the disk won't be encrypted."
         };
@@ -884,6 +1157,32 @@ impl Installer {
     }
 }
 
+fn mok_steps(theme: &Theme) -> AnyElement {
+    let steps = [
+        "When it restarts, a blue screen asks about a key. Press any key, then choose Enroll MOK.",
+        "Choose Continue, then Yes.",
+        "Type inn in lowercase as the password, then choose Reboot. Nothing shows while you type.",
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded(px(16.))
+        .bg(theme.raised)
+        .text_size(px(14.))
+        .child(div().font_weight(FontWeight::MEDIUM).child("One more step on the next start"))
+        .children(steps.into_iter().enumerate().map(|(n, text)| {
+            div()
+                .flex()
+                .gap_3()
+                .child(div().flex_none().w(px(16.)).text_color(theme.mist).child(format!("{}.", n + 1)))
+                .child(div().flex_1().min_w_0().child(text))
+        }))
+        .child(div().text_color(theme.mist).child("This lets the computer trust innatical OS's boot files. It only happens once."))
+        .into_any_element()
+}
+
 fn choice(id: SharedString, selected: bool, disabled: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let hover = theme.foreground.alpha(0.3);
     div()
@@ -930,6 +1229,14 @@ impl Render for Installer {
                         text_button("installer-try", "Try it first without installing", &theme)
                             .on_click(cx.listener(|this, _, _, cx| this.send(json!({ "type": "mode", "mode": "try" }), cx))),
                     )
+                    .when(!self.setup, |el| {
+                        el.child(text_button("installer-repair", "Repair or update an installed system", &theme).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.scan(cx);
+                                this.go(Step::Repair, cx);
+                            },
+                        )))
+                    })
                     .children(self.problem.clone().map(|p| problem(p, &theme)));
                 card(
                     "Install innatical OS",
@@ -942,6 +1249,8 @@ impl Render for Installer {
             Step::Disk => self.disk_card(&theme, cx),
             Step::How(disk) => self.how_card(disk, &theme, cx),
             Step::Confirm { disk, choice, how, size } => self.confirm_card(disk, choice, how, *size, &theme, cx),
+            Step::Repair => self.repair_list_card(&theme, cx),
+            Step::RepairOf(install) => self.repair_card(install, &theme, cx),
             Step::Installing => {
                 let progress = self.status.as_ref().map_or(0., |s| s.progress).clamp(0., 1.) as f32;
                 let label = self.status.as_ref().and_then(|s| s.step.clone()).unwrap_or_else(|| "Starting".into());
@@ -958,7 +1267,12 @@ impl Render for Installer {
                             .child(div().h_full().w(gpui::relative(progress)).rounded_full().bg(theme.primary)),
                     )
                     .child(div().text_size(px(14.)).text_color(theme.mist).child(label));
-                card("Installing innatical OS", Some(if self.setup { "Keep this computer on and plugged in until it's done." } else { "Keep the USB in until it's done." }.into()), self.top(None, &theme, cx), body.into_any_element(), &theme)
+                let title = match self.kind() {
+                    "update" => "Updating innatical OS",
+                    "repair" => "Repairing innatical OS",
+                    _ => "Installing innatical OS",
+                };
+                card(title, Some(if self.setup { "Keep this computer on and plugged in until it's done." } else { "Keep the USB in until it's done." }.into()), self.top(None, &theme, cx), body.into_any_element(), &theme)
             }
             Step::Recovery => match self.status.as_ref().and_then(|s| s.recovery_key.clone()) {
                 Some(code) => self.recovery_card(&code, &theme, cx),
@@ -971,14 +1285,21 @@ impl Render for Installer {
                     .gap_6()
                     .child(icon("circle-check").size(px(40.)).text_color(theme.primary))
                     .children(self.problem.clone().map(|p| problem(p, &theme)))
+                    .when(self.status.as_ref().is_some_and(|s| s.mok), |el| el.child(mok_steps(&theme)))
                     .child(
                         button("installer-restart", "Restart", Variant::Primary, Size::Large, &theme)
                             .w_full()
                             .on_click(cx.listener(|this, _, _, cx| this.send(json!({ "type": "reboot" }), cx))),
                     );
+                let (title, intro) = match self.kind() {
+                    "update" => ("innatical OS is updated", "Take out the USB, then restart."),
+                    "repair" => ("innatical OS is repaired", "Take out the USB, then restart."),
+                    _ if self.setup => ("innatical OS is installed", "Restart, and you'll set up your account next."),
+                    _ => ("innatical OS is installed", "Take out the USB, then restart. You'll set up your account next."),
+                };
                 card(
-                    "innatical OS is installed",
-                    Some(if self.setup { "Restart, and you'll set up your account next." } else { "Take out the USB, then restart. You'll set up your account next." }.into()),
+                    title,
+                    Some(intro.into()),
                     self.top(None, &theme, cx),
                     body.into_any_element(),
                     &theme,

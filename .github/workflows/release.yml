@@ -254,14 +254,31 @@ jobs:
         env:
           SECURE_BOOT_KEY: ${{ secrets.SECURE_BOOT_KEY }}
         run: |
+          [ -n "$SECURE_BOOT_KEY" ] || { echo "SECURE_BOOT_KEY is needed to sign the boot loader, UKI and NVIDIA's modules" >&2; exit 1; }
+          mkdir -m 700 "$RUNNER_TEMP/base-keys"
           keys=""
-          if [ "$ARCH" = amd64 ] && [ -n "${BASE_BUILT:-}" ]; then
-            [ -n "$SECURE_BOOT_KEY" ] || { echo "SECURE_BOOT_KEY is needed to sign NVIDIA's modules" >&2; exit 1; }
-            mkdir -m 700 "$RUNNER_TEMP/keys"
-            printf '%s\n' "$SECURE_BOOT_KEY" > "$RUNNER_TEMP/keys/secure-boot.key"
-            keys="-v $RUNNER_TEMP/keys/secure-boot.key:/keys/secure-boot.key:ro"
+          if [ -n "${BASE_BUILT:-}" ]; then
+            printf '%s\n' "$SECURE_BOOT_KEY" > "$RUNNER_TEMP/base-keys/secure-boot.key"
+            keys="-v $RUNNER_TEMP/base-keys:/keys:ro"
           fi
-          docker run --rm --privileged -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys innos-desktop-image
+          # shellcheck disable=SC2086
+          docker run --rm --privileged -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys innos-desktop-image prepare
+          sudo rm -rf "$RUNNER_TEMP/base-keys"
+      - name: Sign the ISO
+        env:
+          SECURE_BOOT_KEY: ${{ secrets.SECURE_BOOT_KEY }}
+          PCR_SIGNING_KEY: ${{ secrets.PCR_SIGNING_KEY }}
+          PCR_SIGNING_KEY_PREVIOUS: ${{ secrets.PCR_SIGNING_KEY_PREVIOUS }}
+        run: |
+          [ -n "$SECURE_BOOT_KEY" ] || { echo "SECURE_BOOT_KEY is needed to sign the boot loader and UKI" >&2; exit 1; }
+          [ -n "$PCR_SIGNING_KEY" ] || { echo "PCR_SIGNING_KEY is needed to sign the TPM boot policy" >&2; exit 1; }
+          mkdir -m 700 "$RUNNER_TEMP/keys"
+          printf '%s\n' "$SECURE_BOOT_KEY" > "$RUNNER_TEMP/keys/secure-boot.key"
+          printf '%s\n' "$PCR_SIGNING_KEY" > "$RUNNER_TEMP/keys/pcr-signing.key"
+          if [ -n "$PCR_SIGNING_KEY_PREVIOUS" ]; then
+            printf '%s\n' "$PCR_SIGNING_KEY_PREVIOUS" > "$RUNNER_TEMP/keys/pcr-signing-previous.key"
+          fi
+          docker run --rm --network none -v "$PWD":/os:ro -v "$PWD/image/out":/out -v "$RUNNER_TEMP/keys":/keys:ro innos-desktop-image finish
           sudo rm -rf "$RUNNER_TEMP/keys"
           sudo chown -R "$(id -u):$(id -g)" image/out
       - name: Cache the base image

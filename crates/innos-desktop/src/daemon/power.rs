@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path, process::Command, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -14,6 +14,9 @@ use innos::{
 use serde::{Deserialize, Serialize};
 
 const SUPPLIES: &str = "/sys/class/power_supply";
+const EFI_VARS: &str = "/sys/firmware/efi/efivars";
+const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+const WINDOWS: &str = "Windows Boot Manager";
 
 #[derive(Serialize, Default, Debug, PartialEq)]
 pub struct Power {
@@ -119,9 +122,54 @@ pub fn command(action: &str) -> Option<&'static str> {
     }
 }
 
+fn entry_name(variable: &[u8]) -> Option<String> {
+    let units: Vec<u16> = variable
+        .get(10..)?
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn windows_entry_in(vars: &Path) -> Option<String> {
+    let mut found: Vec<String> = fs::read_dir(vars)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let number = file.strip_prefix("Boot")?.strip_suffix(&format!("-{EFI_GLOBAL}"))?;
+            let valid = number.len() == 4 && number.chars().all(|c| c.is_ascii_hexdigit());
+            let name = entry_name(&fs::read(entry.path()).ok()?)?;
+            (valid && name == WINDOWS).then(|| number.to_owned())
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+pub fn windows_entry() -> Option<String> {
+    windows_entry_in(Path::new(EFI_VARS))
+}
+
+// The firmware starts Windows itself next time, so BitLocker sees the boot it expects.
+fn restart_to_windows(entry: &str) -> std::io::Result<()> {
+    let status = Command::new("efibootmgr").args(["-q", "-n", entry]).status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("efibootmgr -n {entry} failed: {status}")));
+    }
+    innos::power::act("reboot")
+}
+
+#[derive(Serialize)]
+struct Windows {
+    windows: bool,
+}
+
 pub fn routes(server: Arc<Server>) -> Router {
     Router::new()
         .route("/power", get(power_view).post(power_action))
+        .route("/power/windows", get(windows_view))
         .with_state(server)
 }
 
@@ -131,16 +179,45 @@ async fn power_view(_: SignedIn) -> Answer<Json<Power>> {
         .map_err(AppError::internal)
 }
 
+async fn windows_view(
+    seat: Option<Extension<Seat>>,
+    signed_in: Result<SignedIn, AppError>,
+) -> Answer<Json<Windows>> {
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        signed_in?;
+    }
+    let windows = innos::power::managed()
+        && tokio::task::spawn_blocking(windows_entry)
+            .await
+            .map_err(AppError::internal)?
+            .is_some();
+    Ok(Json(Windows { windows }))
+}
+
 async fn power_action(
     seat: Option<Extension<Seat>>,
-    Person(user): Person,
+    person: Result<Person, AppError>,
     Json(body): Json<Action>,
 ) -> Answer<StatusCode> {
-    innos::api::at_desk_or_admin(&seat, &user)?;
-    let verb = command(&body.action)
-        .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_action"))?;
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        let Person(user) = person?;
+        innos::api::at_desk_or_admin(&seat, &user)?;
+    }
+    let windows = body.action == "windows";
+    let verb = if windows { "reboot" } else { command(&body.action).ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_action"))? };
     if !innos::power::managed() {
         return Err(AppError::Api(StatusCode::CONFLICT, "unmanaged"));
+    }
+    if windows {
+        let entry = tokio::task::spawn_blocking(windows_entry)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_windows"))?;
+        tokio::task::spawn_blocking(move || restart_to_windows(&entry))
+            .await
+            .map_err(AppError::internal)?
+            .map_err(AppError::internal)?;
+        return Ok(StatusCode::NO_CONTENT);
     }
     tokio::task::spawn_blocking(move || innos::power::act(verb))
         .await
@@ -236,6 +313,26 @@ mod tests {
     fn machines_without_supplies_report_nothing() {
         let power = read_from(Path::new("/nonexistent/power_supply"));
         assert_eq!(power, Power::default());
+    }
+
+    fn boot_entry(name: &str) -> Vec<u8> {
+        let mut raw = vec![7, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        raw.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        raw.extend([0x7f, 0xff, 4, 0]);
+        raw
+    }
+
+    #[test]
+    fn finds_windows_among_the_firmware_boot_entries() {
+        let root = std::env::temp_dir().join(format!("innos-efi-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(windows_entry_in(&root), None);
+        fs::write(root.join(format!("Boot0001-{EFI_GLOBAL}")), boot_entry("innatical OS")).unwrap();
+        fs::write(root.join(format!("BootOrder-{EFI_GLOBAL}")), [7, 0, 0, 0, 1, 0]).unwrap();
+        assert_eq!(windows_entry_in(&root), None);
+        fs::write(root.join(format!("Boot001A-{EFI_GLOBAL}")), boot_entry(WINDOWS)).unwrap();
+        assert_eq!(windows_entry_in(&root).as_deref(), Some("001A"));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

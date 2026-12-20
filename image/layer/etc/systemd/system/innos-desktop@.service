@@ -19,6 +19,7 @@ UtmpMode=user
 Environment=INNOS_DESKTOP_VIEW=/usr/local/bin/innos-desktop-ui
 Environment=INNOS_DESKTOP_NATIVE=/usr/local/bin/innos-desktop-ui
 OpenFile=/run/innos/seat/session.sock:innos
+ExecStartPre=-+/usr/local/bin/innos-brew-owner %i
 ExecStart=/usr/local/bin/innos-desktop innos://desktop/
 ExecStopPost=+/usr/bin/systemctl --no-block start innos-desktop.service
 Restart=no

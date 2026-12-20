@@ -72,3 +72,10 @@ distrobox
 flatpak
 xwayland
 libxcb-cursor0
+sudo
+zip
+unzip
+git
+procps
+file
+systemd-boot-efi

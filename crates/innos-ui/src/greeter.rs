@@ -27,6 +27,7 @@ pub struct Greeter {
     problem: Option<SharedString>,
     on_signed_in: SignedIn,
     focus_password: bool,
+    windows: bool,
 }
 
 impl Greeter {
@@ -47,6 +48,15 @@ impl Greeter {
                 let _ = back.update(cx, |this, cx| this.back(cx));
             });
         });
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let found = api.has_windows().await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.windows = found;
+                cx.notify();
+            });
+        })
+        .detach();
         let chosen = (people.len() == 1).then_some(0);
         crate::prefs::preview_person(chosen.and_then(|i| people[i].look.as_ref()), cx);
         Self {
@@ -57,7 +67,27 @@ impl Greeter {
             problem: None,
             on_signed_in: Rc::new(on_signed_in),
             focus_password: chosen.is_some(),
+            windows: false,
         }
+    }
+
+    fn power(&self, theme: &Theme) -> gpui::Div {
+        let mut actions = vec![("Restart", "restart"), ("Shut down", "shut_down")];
+        if self.windows {
+            actions.insert(1, ("Restart into Windows", "windows"));
+        }
+        div().absolute().bottom_0().left_0().right_0().p_6().flex().justify_center().gap_2().children(actions.into_iter().enumerate().map(
+            |(index, (label, action))| {
+                button(("greeter-power", index), label, Variant::Ghost, Size::Small, theme).on_click(move |_, _, cx| {
+                    let api = cx.global::<Session>().api.clone();
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            let _ = api.power_action(action).await;
+                        })
+                        .detach();
+                })
+            },
+        ))
     }
 
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -331,7 +361,8 @@ impl Render for Greeter {
                                         |el, t| el.opacity(t),
                                     ),
                             ),
-                    ),
+                    )
+                    .child(self.power(&theme)),
             )
     }
 }

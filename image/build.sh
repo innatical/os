@@ -7,9 +7,16 @@ case "$arch" in
     *) base="/out/base-$arch" bin="/os/image/bin/$arch" ;;
 esac
 hash=$(cd /os/image/base && find . -type f | sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
+stage="/out/stage-$arch"
+layer="$stage/layer"
 
-only=${1:-}
+mode=${1:-all}
+only=${2:-}
+if [ "$mode" = layer ]; then
+    mode=all only=layer
+fi
 
+prepare() {
 if [ "$only" = layer ]; then
     :
 elif [ ! -f "$base/base.iso" ] || [ "$(cat "$base/hash" 2>/dev/null)" != "$hash" ]; then
@@ -26,7 +33,8 @@ else
     echo "reusing the base image"
 fi
 
-layer=$(mktemp -d)
+rm -rf "$stage"
+mkdir -p "$layer"
 cp -a /os/image/layer/. "$layer/"
 install -D -m 0755 "$bin/innos-desktop" "$layer/usr/local/bin/innos-desktop"
 install -D -m 0755 "$bin/innos-desktop-ui" "$layer/usr/local/bin/innos-desktop-ui"
@@ -39,8 +47,7 @@ install -D -m 0755 "$bin/inn" "$layer/usr/local/bin/inn"
 install -D -m 0644 /os/image/bin/innos.service "$layer/etc/systemd/system/innos.service"
 install -d "$layer/usr/lib/innatical" "$layer/usr/share/innatical"
 date -u +%Y%m%d.%H%M%S > "$layer/usr/lib/innatical/version"
-cp -a /os/image/boot "$layer/usr/share/innatical/grub-theme"
-rm -f "$layer/usr/share/innatical/grub-theme/render.sh"
+install -m 0644 /os/image/base/secure-boot.der "$layer/usr/share/innatical/secure-boot.der"
 for unit in innos innos-first-boot innos-gpu innos-reclaim; do
     install -d "$layer/etc/systemd/system/multi-user.target.wants"
     ln -sf "/etc/systemd/system/$unit.service" "$layer/etc/systemd/system/multi-user.target.wants/$unit.service"
@@ -49,6 +56,7 @@ install -d "$layer/etc/systemd/system/sockets.target.wants"
 ln -sf /etc/systemd/system/innos-diskd.socket "$layer/etc/systemd/system/sockets.target.wants/innos-diskd.socket"
 install -d "$layer/etc/systemd/system/graphical.target.wants"
 ln -sf /etc/systemd/system/innos-desktop.service "$layer/etc/systemd/system/graphical.target.wants/innos-desktop.service"
+ln -sf /etc/systemd/system/innos-bless.service "$layer/etc/systemd/system/graphical.target.wants/innos-bless.service"
 install -d -m 0700 "$layer/var/lib/innos"
 iso="innos-desktop-$arch.iso"
 if [ -f /keys/authorized_keys ]; then
@@ -58,13 +66,91 @@ if [ -f /keys/authorized_keys ]; then
     ln -sf /usr/lib/systemd/system/ssh.service "$layer/etc/systemd/system/multi-user.target.wants/ssh.service"
     iso="innos-desktop-$arch-dev.iso"
 fi
+echo "$iso" > "$stage/iso"
 
+cmdline="root=/dev/mapper/innatical-root rootfstype=btrfs rootflags=compress=zstd rw innos.installed rd.luks=0 rd.shell=0 rd.emergency=reboot"
+cmdline="$cmdline quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 udev.log_level=3 vt.global_cursor_default=0"
+[ "$arch" = amd64 ] && cmdline="$cmdline modprobe.blacklist=nouveau,nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
+printf '%s\n' "$cmdline" > "$layer/usr/lib/innatical/cmdline"
+
+case "$arch" in arm64) efi=aa64 ;; *) efi=x64 ;; esac
+[ -f "$base/base.iso" ] || { echo "the UKI is built from the base image, so $base/base.iso has to exist" >&2; exit 1; }
+root=$(mktemp -d)
+live=$(mktemp -d)
+xorriso -osirrox on -indev "$base/base.iso" -extract /live "$live" >/dev/null 2>&1
+chmod -R u+w "$live"
+for fs in $(cat "$live/filesystem.module" 2>/dev/null || (cd "$live" && ls *.squashfs)); do
+    unsquashfs -f -q -d "$root" "$live/$fs" >/dev/null
+done
+cp -a "$layer/." "$root/"
+kver=$(ls "$root/lib/modules" | sort -V | tail -n 1)
+for dir in proc sys dev; do mount --bind "/$dir" "$root/$dir"; done
+chroot "$root" dracut --force --no-hostonly --kver "$kver" /tmp/initrd.img
+contents=$(chroot "$root" lsinitrd /tmp/initrd.img)
+for dir in dev sys proc; do umount "$root/$dir"; done
+for need in systemd-pcrextend systemd-cryptenroll systemd-cryptsetup innos-diskd usr/lib/innatical/cmdline; do
+    echo "$contents" | grep -q "$need" || { echo "the initrd is missing $need" >&2; exit 1; }
+done
+mv "$root/tmp/initrd.img" "$stage/initrd.img"
+cp "$root/boot/vmlinuz-$kver" "$stage/vmlinuz"
+cp "$root/usr/lib/systemd/boot/efi/linux$efi.efi.stub" "$stage/stub.efi"
+cp "$root/usr/lib/systemd/boot/efi/systemd-boot$efi.efi" "$stage/systemd-boot.efi"
+echo "$kver" > "$stage/kver"
+printf '%s\n' "$cmdline" > "$stage/cmdline"
+rm -rf "$root" "$live"
+}
+
+sign() {
+version=$(cat "$layer/usr/lib/innatical/version")
+printf 'NAME="innatical OS"\nID=innos\nPRETTY_NAME="innatical OS"\nVERSION_ID=%s\nIMAGE_VERSION=%s\n' "$version" "$version" > "$stage/os-release"
+sign=""
+if [ -f /keys/secure-boot.key ]; then
+    openssl x509 -inform der -in /os/image/base/secure-boot.der -out "$stage/secure-boot.pem"
+    sign="--secureboot-private-key=/keys/secure-boot.key --secureboot-certificate=$stage/secure-boot.pem --signtool=sbsign"
+else
+    echo "warning: no Secure Boot key, the boot loader and UKI are unsigned and only start with Secure Boot off" >&2
+fi
+pcr=""
+if [ -f /keys/pcr-signing.key ] && [ -d "$layer/root/.ssh" ] && [ ! -f /keys/test-only ]; then
+    echo "refusing to sign a dev image with the PCR key; it would unlock every encrypted install" >&2
+    exit 1
+fi
+if [ -f /keys/pcr-signing.key ]; then
+    openssl pkey -in /keys/pcr-signing.key -pubout -out "$stage/pcr-signing.pem"
+    install -m 0644 "$stage/pcr-signing.pem" "$layer/usr/share/innatical/pcr-signing.pem"
+    pcr="--pcrpkey=$stage/pcr-signing.pem --pcr-banks=sha256"
+    pcr="$pcr --pcr-private-key=/keys/pcr-signing.key --pcr-public-key=$stage/pcr-signing.pem --phases=enter-initrd"
+    if [ -f /keys/pcr-signing-previous.key ]; then
+        openssl pkey -in /keys/pcr-signing-previous.key -pubout -out "$stage/pcr-signing-previous.pem"
+        pcr="$pcr --pcr-private-key=/keys/pcr-signing-previous.key --pcr-public-key=$stage/pcr-signing-previous.pem --phases=enter-initrd"
+    fi
+else
+    echo "warning: no PCR signing key, installs from this image won't encrypt their disk" >&2
+fi
+mkdir -p "$layer/usr/lib/innatical/boot"
+# shellcheck disable=SC2086
+ukify build --linux="$stage/vmlinuz" --initrd="$stage/initrd.img" --uname="$(cat "$stage/kver")" \
+    --cmdline="$(cat "$stage/cmdline")" --os-release=@"$stage/os-release" \
+    --stub="$stage/stub.efi" $sign $pcr \
+    --output="$layer/usr/lib/innatical/boot/innos.efi"
+if [ -n "$sign" ]; then
+    sbsign --key /keys/secure-boot.key --cert "$stage/secure-boot.pem" --output "$layer/usr/lib/innatical/boot/systemd-boot.efi" "$stage/systemd-boot.efi"
+else
+    cp "$stage/systemd-boot.efi" "$layer/usr/lib/innatical/boot/systemd-boot.efi"
+fi
+}
+
+finish() {
+[ -d "$layer" ] || { echo "run the prepare step first" >&2; exit 1; }
+sign
+iso=$(cat "$stage/iso")
 mksquashfs "$layer" /tmp/zz-innos.squashfs -all-root -noappend -comp zstd -quiet
 if [ "$only" = layer ]; then
     mkdir -p "/out/layer-$arch"
     cp /tmp/zz-innos.squashfs "/out/layer-$arch/zz-innos.squashfs"
     echo "built /out/layer-$arch/zz-innos.squashfs, version $(cat "$layer/usr/lib/innatical/version")"
-    exit 0
+    rm -rf "$stage"
+    return
 fi
 module=""
 if xorriso -osirrox on -indev "$base/base.iso" -extract /live/filesystem.module /tmp/filesystem.module >/dev/null 2>&1; then
@@ -158,4 +244,16 @@ xorriso -report_about WARNING -indev "$base/base.iso" -outdev "/out/.$iso.tmp" \
     -map /tmp/zz-innos.squashfs /live/zz-innos.squashfs $module $menus \
     -boot_image any replay
 mv "/out/.$iso.tmp" "/out/$iso"
+rm -rf "$stage"
 echo "built /out/$iso"
+}
+
+case "$mode" in
+    prepare) prepare ;;
+    finish) finish ;;
+    all)
+        prepare
+        finish
+        ;;
+    *) echo "usage: build-image [prepare|finish|layer] [layer]" >&2; exit 2 ;;
+esac

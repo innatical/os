@@ -58,6 +58,16 @@ pub fn open(node: &str, passphrase: &Secret, readonly: bool) -> Result<Opened> {
     opened
 }
 
+pub fn attach(name: &str, node: &str, recovery_key: &Secret, readonly: bool) -> Result<()> {
+    let key = crate::unlock::normalize(&recovery_key.0);
+    let mut args = vec!["open", "--type", "luks", "--allow-discards", "--key-file=-"];
+    if readonly {
+        args.push("--readonly");
+    }
+    args.extend([node, name]);
+    input("cryptsetup", &args, &key).map_err(|e| if e.contains("No key available") { "That recovery key didn't work.".to_owned() } else { e })
+}
+
 pub fn close() {
     let _ = run("cryptsetup", &["close", NAME]);
 }

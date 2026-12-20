@@ -1,9 +1,13 @@
+mod boot;
 mod disks;
+mod eventlog;
 mod image;
 mod install;
 mod luks;
+mod repair;
 mod run;
 mod setup;
+mod unlock;
 mod update;
 
 use std::{
@@ -23,6 +27,8 @@ enum Request {
     Probe,
     Install { disk: String, how: install::How },
     Unlock { partition: String, passphrase: luks::Secret },
+    Inspect { partition: String, #[serde(default)] recovery_key: Option<luks::Secret> },
+    Repair { partition: String, #[serde(default)] recovery_key: Option<luks::Secret>, #[serde(default)] reset: bool },
     Status,
     Reboot,
     Mode { mode: String },
@@ -42,6 +48,24 @@ fn main() {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("unlock") {
+        if let Err(error) = unlock::unlock() {
+            eprintln!("innos: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("bless") {
+        if let Some(failed) = update::current().and_then(|current| boot::gave_up_on("/boot", &current)) {
+            let _ = std::fs::create_dir_all("/run/innos");
+            let _ = std::fs::write("/run/innos/update-didnt-start", format!("{failed}\n"));
+        }
+        if let Err(error) = boot::bless("/boot") {
+            eprintln!("{error}");
+            std::process::exit(1);
         }
         return;
     }
@@ -97,6 +121,16 @@ fn handle(request: Request, status: &Arc<Mutex<install::Status>>) -> Result<Valu
                 return Err("still installing".into());
             }
             serde_json::to_value(luks::measure(&partition, &passphrase)?).map_err(|e| e.to_string())
+        }
+        Request::Inspect { partition, recovery_key } => {
+            if status.lock().unwrap().state == install::State::Running {
+                return Err("still working".into());
+            }
+            serde_json::to_value(repair::inspect(&partition, recovery_key.as_ref())?).map_err(|e| e.to_string())
+        }
+        Request::Repair { partition, recovery_key, reset } => {
+            eprintln!("repair {partition} (reset: {reset})");
+            repair::start(partition, recovery_key, reset, status.clone()).map(|()| Value::Null)
         }
         Request::Status => {
             let mut now = serde_json::to_value(status.lock().unwrap().clone()).map_err(|e| e.to_string())?;

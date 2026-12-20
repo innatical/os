@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+real="/usr/bin/$(basename "$0")"
+box=debian
+image=docker.io/library/debian:stable
+
+grep -qw 'innos\.installed' /proc/cmdline 2>/dev/null || exec "$real" "$@"
+
+if [ "$(id -u)" = 0 ]; then
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        uid=$(id -u "$SUDO_USER")
+        exec runuser -u "$SUDO_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$0" "$@"
+    fi
+    echo "innos: the system is read-only, so apt can't install here. Run apt as your own user to use a Debian distrobox instead." >&2
+    exit 1
+fi
+
+if ! podman container exists "$box" 2>/dev/null; then
+    echo "innos keeps the system read-only, so apt can't install packages on it."
+    echo "It can run apt in a Debian distrobox instead. Programs you install there show up in your apps and terminal."
+    if [ ! -t 0 ]; then
+        echo "Run apt in a terminal to set it up." >&2
+        exit 1
+    fi
+    printf 'Set up the Debian distrobox now? [Y/n] '
+    read -r answer
+    case "$answer" in
+        "" | [Yy]*) ;;
+        *) exit 1 ;;
+    esac
+    distrobox create --yes --name "$box" --image "$image"
+fi
+
+distrobox enter "$box" -- sudo "$(basename "$0")" "$@"
+
+command=""
+packages=""
+for arg in "$@"; do
+    case "$arg" in
+        -*) ;;
+        *)
+            if [ -z "$command" ]; then command=$arg; else packages="$packages $arg"; fi
+            ;;
+    esac
+done
+[ "$command" = install ] && [ -n "$packages" ] || exit 0
+mkdir -p "$HOME/.local/bin"
+
+for package in $packages; do
+    package=${package%%=*}
+    files=$(distrobox enter "$box" -- dpkg -L "$package" 2>/dev/null) || continue
+    for file in $(printf '%s\n' "$files" | grep -E '^/usr/(s?bin|games)/[^/]+$'); do
+        distrobox enter "$box" -- distrobox-export --bin "$file" --export-path "$HOME/.local/bin" >/dev/null 2>&1 || true
+    done
+    if printf '%s\n' "$files" | grep -qE '^/usr/share/applications/[^/]+\.desktop$'; then
+        distrobox enter "$box" -- distrobox-export --app "$package" >/dev/null 2>&1 || true
+    fi
+done
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) echo "Open a new terminal to use the commands you installed." ;;
+esac

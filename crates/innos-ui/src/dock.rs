@@ -8,15 +8,15 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    AnimationExt, AnyElement, App, Bounds, Context, ElementId, FocusHandle, FontWeight,
-    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
-    Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, img,
-    prelude::FluentBuilder, px, relative, svg,
+    canvas, div, img, prelude::FluentBuilder, px, relative, svg, AnimationExt, AnyElement, App,
+    Bounds, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
 use crate::{
     color::Color,
-    icon::{BLEED, Builtin, Icons},
+    icon::{Builtin, Icons, BLEED},
     motion::{self, Change},
     theme::Theme,
 };
@@ -41,8 +41,18 @@ impl PartialEq for DockIcon {
             (Self::Letter(a), Self::Letter(b)) => a == b,
             (Self::Image(a), Self::Image(b)) => Arc::ptr_eq(a, b),
             (
-                Self::App { name: a, image: x, glyph: g, hue: h },
-                Self::App { name: b, image: y, glyph: k, hue: j },
+                Self::App {
+                    name: a,
+                    image: x,
+                    glyph: g,
+                    hue: h,
+                },
+                Self::App {
+                    name: b,
+                    image: y,
+                    glyph: k,
+                    hue: j,
+                },
             ) => a == b && x == y && g == k && h == j,
             _ => false,
         }
@@ -134,9 +144,20 @@ const PANEL_HEIGHT: f32 = 480.0;
 
 pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     match icon {
-        DockIcon::App { name, image, glyph, hue } => {
-            app_art(name, image.as_deref(), *glyph, hue.as_deref(), size, theme, cx)
-        }
+        DockIcon::App {
+            name,
+            image,
+            glyph,
+            hue,
+        } => app_art(
+            name,
+            image.as_deref(),
+            *glyph,
+            hue.as_deref(),
+            size,
+            theme,
+            cx,
+        ),
         DockIcon::Builtin(app) => {
             let image = cx.global_mut::<Icons>().builtin(*app, theme, true);
             let bleed = BLEED * size / 64.0;
@@ -195,7 +216,10 @@ impl Dock {
     }
 
     /// Reports where each window's button is whenever that changes, so windows can minimize into it.
-    pub fn on_spots(&mut self, report: impl Fn(Vec<(SharedString, Bounds<Pixels>)>, &mut App) + 'static) {
+    pub fn on_spots(
+        &mut self,
+        report: impl Fn(Vec<(SharedString, Bounds<Pixels>)>, &mut App) + 'static,
+    ) {
         self.on_spots = Some(Rc::new(report));
     }
 
@@ -318,7 +342,11 @@ impl Dock {
         let on = self.on.clone();
         let searching = self.state.searching;
         let typed = !self.query.is_empty();
-        let key = self.state.search_key.clone().unwrap_or_else(|| crate::shortcut("K").into());
+        let key = self
+            .state
+            .search_key
+            .clone()
+            .unwrap_or_else(|| crate::shortcut("K").into());
         let text = if typed {
             SharedString::from(self.query.clone())
         } else {
@@ -415,7 +443,11 @@ impl Dock {
                 .relative()
                 .flex_none()
                 .child(icon_element(&item.icon, ITEM_ICON, theme, cx))
-                .children(item.linux.as_ref().and_then(|app| crate::linux::overlay(app, ITEM_ICON)))
+                .children(
+                    item.linux
+                        .as_ref()
+                        .and_then(|app| crate::linux::overlay(app, ITEM_ICON)),
+                )
                 .child(crate::wm::track_bounds(bounds.clone()));
             let linux = item.linux.clone();
             let row = div()
@@ -502,10 +534,25 @@ impl Dock {
             )
             .child(list);
         let open = self.state.searching;
-        self.sheet("search", width, height, open, &self.opened, || DockEvent::CloseSearch, content.into_any_element(), theme)
+        self.sheet(
+            "search",
+            width,
+            height,
+            open,
+            &self.opened,
+            || DockEvent::CloseSearch,
+            content.into_any_element(),
+            theme,
+        )
     }
 
-    fn clip_panel(&self, dock: WeakEntity<Self>, theme: &Theme, window: &Window, cx: &mut App) -> AnyElement {
+    fn clip_panel(
+        &self,
+        dock: WeakEntity<Self>,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let viewport = window.viewport_size();
         let width = crate::clipboard::WIDTH.min(f32::from(viewport.width) - 32.0);
         let height = crate::clipboard::HEIGHT.min(f32::from(viewport.height) * 0.7);
@@ -528,7 +575,16 @@ impl Dock {
             cx,
         );
         let open = self.state.clipboard;
-        self.sheet("clipboard", width, height, open, &self.clip_opened, || DockEvent::CloseClipboard, content, theme)
+        self.sheet(
+            "clipboard",
+            width,
+            height,
+            open,
+            &self.clip_opened,
+            || DockEvent::CloseClipboard,
+            content,
+            theme,
+        )
     }
 
     /// A card floating above the dock, which closes when something outside it is clicked.
@@ -554,7 +610,16 @@ impl Dock {
             .rounded(px(28.))
             .text_color(theme.foreground)
             .occlude()
-            .child(div().absolute().inset_0().child(crate::widgets::backdrop_blur(40., 0., gpui::Corners::all(px(28.)))))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(crate::widgets::backdrop_blur(
+                        40.,
+                        0.,
+                        gpui::Corners::all(px(28.)),
+                    )),
+            )
             .child(div().absolute().inset_0().rounded(px(28.)).bg(theme.frost))
             .child(content)
             .child(
@@ -576,21 +641,32 @@ impl Dock {
         let nav_bounds = self.nav_bounds.clone();
         let on = self.on.clone();
         let panel = panel.on_mouse_down_out(move |event, window, cx| {
-            if !nav_bounds.get().is_some_and(|b| b.contains(&event.position)) {
+            if !nav_bounds
+                .get()
+                .is_some_and(|b| b.contains(&event.position))
+            {
                 on(close(), window, cx);
             }
         });
         let place = |el: gpui::Div, t: f32| el.bottom(px(58.0 + 12.0 - 8.0 * (1.0 - t))).opacity(t);
         if !open {
             place(panel, 1.)
-                .with_animation(ElementId::NamedInteger(format!("{name}-close").into(), opened.generation as u64), motion::spring_quick(), move |el, t| {
-                    place(el, 1.0 - t)
-                })
+                .with_animation(
+                    ElementId::NamedInteger(
+                        format!("{name}-close").into(),
+                        opened.generation as u64,
+                    ),
+                    motion::spring_quick(),
+                    move |el, t| place(el, 1.0 - t),
+                )
                 .into_any_element()
         } else if opened.moved() {
             place(panel, 0.)
                 .with_animation(
-                    ElementId::NamedInteger(format!("{name}-open").into(), opened.generation as u64),
+                    ElementId::NamedInteger(
+                        format!("{name}-open").into(),
+                        opened.generation as u64,
+                    ),
                     motion::spring_quick(),
                     move |el, t| place(el, t),
                 )
@@ -682,7 +758,7 @@ impl Dock {
             .text_color(Color::WHITE)
             .cursor_pointer()
             .on_click(move |_, window, cx| on(DockEvent::Install, window, cx))
-            .child("Install innatical OS")
+            .child("Install innaticalOS")
     }
 }
 
@@ -696,7 +772,9 @@ impl Render for Dock {
         }
         let closing = !searching
             && !cx.reduce_motion()
-            && self.search_closed.is_some_and(|at| at.elapsed() < Duration::from_millis(200));
+            && self
+                .search_closed
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(200));
         if closing {
             window.request_animation_frame();
         }
@@ -708,7 +786,11 @@ impl Render for Dock {
         let active = window.is_window_active();
         if (searching || clipboard) && self.was_active && !active {
             let on = self.on.clone();
-            let close = if clipboard { DockEvent::CloseClipboard } else { DockEvent::CloseSearch };
+            let close = if clipboard {
+                DockEvent::CloseClipboard
+            } else {
+                DockEvent::CloseSearch
+            };
             window.defer(cx, move |window, cx| on(close, window, cx));
         }
         self.was_active = active;
@@ -769,7 +851,10 @@ impl Render for Dock {
                 canvas(
                     |_, _, _| {},
                     move |_, _, _, cx| {
-                        let now: Vec<_> = spots.iter().filter_map(|(key, b)| b.get().map(|b| (key.clone(), b))).collect();
+                        let now: Vec<_> = spots
+                            .iter()
+                            .filter_map(|(key, b)| b.get().map(|b| (key.clone(), b)))
+                            .collect();
                         if *reported.borrow() != now {
                             *reported.borrow_mut() = now.clone();
                             report(now, cx);
@@ -781,7 +866,14 @@ impl Render for Dock {
             );
         }
         let nav_bounds = self.nav_bounds.clone();
-        nav = nav.child(canvas(|_, _, _| {}, move |bounds, _, _, _| nav_bounds.set(Some(bounds))).absolute().inset_0());
+        nav = nav.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, _, _| nav_bounds.set(Some(bounds)),
+            )
+            .absolute()
+            .inset_0(),
+        );
         if self.on_bounds.is_some() {
             let report = self.report_bounds();
             nav = nav.child(
@@ -809,7 +901,11 @@ impl Render for Dock {
                         div()
                             .absolute()
                             .inset_0()
-                            .child(crate::widgets::backdrop_blur(40., 0., gpui::Corners::all(px(HEIGHT)))),
+                            .child(crate::widgets::backdrop_blur(
+                                40.,
+                                0.,
+                                gpui::Corners::all(px(HEIGHT)),
+                            )),
                     )
                     .child(crate::widgets::icon_shadow(HEIGHT / 2., &theme))
                     .child(nav)
@@ -891,14 +987,22 @@ pub fn image_from_data_url(url: &str) -> Option<Arc<Image>> {
         _ => return None,
     };
     let bytes = if head.ends_with(";base64") {
-        base64::engine::general_purpose::STANDARD.decode(body).ok()?
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .ok()?
     } else {
         body.as_bytes().to_vec()
     };
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-pub fn app_icon(name: &str, image: Option<&str>, size: f32, theme: &Theme, cx: &mut App) -> AnyElement {
+pub fn app_icon(
+    name: &str,
+    image: Option<&str>,
+    size: f32,
+    theme: &Theme,
+    cx: &mut App,
+) -> AnyElement {
     app_art(name, image, false, None, size, theme, cx)
 }
 
@@ -914,8 +1018,17 @@ pub fn app_art(
     let image = image.filter(|i| i.starts_with("data:image/"));
     let art = cx.global_mut::<Icons>().app(image, glyph, hue, theme);
     let bleed = BLEED * size / 64.0;
-    let ink = if theme.dark { theme.accent.soft } else { Color::hex(0x020a1b) };
-    let letter: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
+    let ink = if theme.dark {
+        theme.accent.soft
+    } else {
+        Color::hex(0x020a1b)
+    };
+    let letter: SharedString = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_default()
+        .into();
     div()
         .relative()
         .flex()
@@ -923,7 +1036,13 @@ pub fn app_art(
         .flex_none()
         .items_center()
         .justify_center()
-        .child(img(art).absolute().top(px(-bleed)).left(px(-bleed)).size(px(size + bleed * 2.0)))
+        .child(
+            img(art)
+                .absolute()
+                .top(px(-bleed))
+                .left(px(-bleed))
+                .size(px(size + bleed * 2.0)),
+        )
         .when(image.is_none(), |el| {
             el.child(
                 div()

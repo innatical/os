@@ -27,12 +27,12 @@ fetch() {
 
 check_system() {
     [ "$(id -u)" = 0 ] || die "run this as root, for example with sudo"
-    [ "$(uname -s)" = Linux ] || die "innatical OS needs Linux"
-    [ -d /run/systemd/system ] || die "innatical OS needs systemd"
-    [ "$(getconf LONG_BIT)" = 64 ] || die "innatical OS needs a 64-bit system"
+    [ "$(uname -s)" = Linux ] || die "innaticalOS needs Linux"
+    [ -d /run/systemd/system ] || die "innaticalOS needs systemd"
+    [ "$(getconf LONG_BIT)" = 64 ] || die "innaticalOS needs a 64-bit system"
     case "$(uname -m)" in
         x86_64 | aarch64) arch=$(uname -m) ;;
-        *) die "innatical OS doesn't support $(uname -m)" ;;
+        *) die "innaticalOS doesn't support $(uname -m)" ;;
     esac
     [ -r /etc/os-release ] || die "can't tell which distribution this is"
     . /etc/os-release
@@ -42,7 +42,7 @@ get_innos() {
     case "$1" in
         "")
             archive=innos-$flavor-linux-$arch.tar.gz
-            say "Downloading innatical OS"
+            say "Downloading innaticalOS"
             download "$archive"
             ;;
         *.tar.gz)
@@ -62,12 +62,12 @@ get_innos() {
             return
             ;;
     esac
-    tar -xzf "$tmp/$archive" -C "$tmp" innos inn innos.service || die "$archive isn't an innatical OS archive"
+    tar -xzf "$tmp/$archive" -C "$tmp" innos inn innos.service || die "$archive isn't an innaticalOS archive"
     if tar -tzf "$tmp/$archive" | grep -q '^server-ui/'; then
-        tar -xzf "$tmp/$archive" -C "$tmp" server-ui || die "$archive isn't an innatical OS archive"
+        tar -xzf "$tmp/$archive" -C "$tmp" server-ui || die "$archive isn't an innaticalOS archive"
     fi
     if tar -tzf "$tmp/$archive" | grep -q '^server-ui-dev/'; then
-        tar -xzf "$tmp/$archive" -C "$tmp" server-ui-dev || die "$archive isn't an innatical OS archive"
+        tar -xzf "$tmp/$archive" -C "$tmp" server-ui-dev || die "$archive isn't an innaticalOS archive"
     fi
 }
 
@@ -108,11 +108,11 @@ install_client() {
         Darwin-arm64) archive=innos-macos-aarch64.tar.gz ;;
         Darwin-x86_64) archive=innos-macos-x86_64.tar.gz ;;
         Linux-x86_64 | Linux-aarch64) archive=innos-server-linux-$(uname -m).tar.gz ;;
-        *) die "innatical OS doesn't run on $(uname -s) $(uname -m)" ;;
+        *) die "innaticalOS doesn't run on $(uname -s) $(uname -m)" ;;
     esac
-    say "Downloading innatical OS"
+    say "Downloading innaticalOS"
     download "$archive"
-    tar -xzf "$tmp/$archive" -C "$tmp" inn || die "$archive isn't an innatical OS archive"
+    tar -xzf "$tmp/$archive" -C "$tmp" inn || die "$archive isn't an innaticalOS archive"
     if [ "$(id -u)" = 0 ] || [ -w /usr/local/bin ]; then
         dir=/usr/local/bin
     else
@@ -127,7 +127,7 @@ install_client() {
         *":$dir:"*) ;;
         *) say "Add $dir to your PATH to use it." ;;
     esac
-    say "Run 'inn os install <server>' to install innatical OS on a server over ssh."
+    say "Run 'inn os install <server>' to install innaticalOS on a server over ssh."
 }
 
 unsupported() {
@@ -260,7 +260,7 @@ start_innos() {
 }
 
 install_innos() {
-    say "Installing innatical OS"
+    say "Installing innaticalOS"
     previous=
     if [ -f /usr/local/bin/innos ] && [ -f /etc/systemd/system/innos.service ]; then
         mkdir "$tmp/previous"
@@ -280,7 +280,7 @@ install_innos() {
     rm -f /usr/local/bin/inn
     install -m 0755 "$tmp/inn" /usr/local/bin/inn
     start_innos && return
-    [ -n "$previous" ] || die "innatical OS didn't start. Check: journalctl -u innos"
+    [ -n "$previous" ] || die "innaticalOS didn't start. Check: journalctl -u innos"
     say "The new version didn't start. Going back to the previous one."
     install -m 0755 "$previous/innos" /usr/local/bin/innos
     install -m 0644 "$previous/innos.service" /etc/systemd/system/innos.service
@@ -292,7 +292,7 @@ install_innos() {
 finish() {
     [ -z "$connect" ] || return 0
     say ""
-    say "innatical OS is running."
+    say "innaticalOS is running."
     say "If this is a new server, run 'sudo inn os setup-code', then open http://<this server>:8090 from the same network."
     say "Or skip the network: run 'inn os connect <this server>' on your computer to set it up over ssh."
     if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then

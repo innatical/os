@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use crate::run::Result;
 
 pub const LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
-pub const CMDLINE: &str = "/usr/lib/innatical/cmdline";
+pub const CMDLINE: &str = "/usr/lib/innos/cmdline";
+pub const MEASURED: &str = "/run/log/systemd/tpm2-measure.log";
 pub const MICROSOFT: [&str; 3] = [
     "48e99b991f57fc52f76149599bff0a58c47154229b9f8d603ac40d3500248507",
     "f6124e34125bee3fe6d79a574eaa7b91c0e7bd9d929c1a321178efd611dad901",
@@ -17,6 +18,8 @@ const EV_SEPARATOR: u32 = 0x4;
 const EV_IPL: u32 = 0xd;
 const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_0001;
 const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e0;
+const USERSPACE: u32 = u32::MAX;
+const OS_SEPARATOR: &str = "os-separator";
 
 pub struct Event {
     pub pcr: u32,
@@ -102,6 +105,48 @@ pub fn replay(events: &[Event], pcr: u32) -> [u8; 32] {
     value
 }
 
+/// systemd's own measurements, which follow the firmware's in each PCR.
+pub fn userspace(text: &str) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    for record in text.split('\x1e').map(str::trim).filter(|r| !r.is_empty()) {
+        let value: serde_json::Value = serde_json::from_str(record).map_err(|e| format!("{MEASURED}: {e}"))?;
+        let pcr = value["pcr"].as_u64().and_then(|p| u32::try_from(p).ok()).ok_or("a userspace measurement has no PCR")?;
+        let digest = value["digests"]
+            .as_array()
+            .and_then(|d| d.iter().find(|d| d["hashAlg"] == "sha256"))
+            .and_then(|d| d["digest"].as_str())
+            .and_then(unhex)
+            .ok_or("a userspace measurement has no SHA-256 digest")?;
+        let content = value["content"]["string"].as_str().unwrap_or_default();
+        events.push(Event { pcr, kind: USERSPACE, sha256: digest, data: content.as_bytes().to_vec() });
+    }
+    Ok(events)
+}
+
+fn os_separator() -> [u8; 32] {
+    Sha256::digest(OS_SEPARATOR).into()
+}
+
+fn is_separator(event: &Event) -> bool {
+    event.kind == USERSPACE && event.data == OS_SEPARATOR.as_bytes() && event.sha256 == os_separator()
+}
+
+/// PCR 12 and 13 on the installed start: systemd-pcrosseparator extends them before the disk unlocks.
+pub fn separated_empty() -> [u8; 32] {
+    fold(&[os_separator()])
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 struct Variable<'a> {
     name: String,
     data: &'a [u8],
@@ -140,6 +185,9 @@ pub fn trustworthy(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, e
             return Err(format!("PCR {pcr} doesn't match the TPM event log"));
         }
     }
+    if events.iter().any(|e| [7, 12, 13].contains(&e.pcr) && e.kind == USERSPACE && !is_separator(e)) {
+        return Err("something else was measured before the disk unlocked".into());
+    }
     let mut secure_boot = false;
     let mut by_us = false;
     for event in events.iter().filter(|e| e.pcr == 7) {
@@ -169,12 +217,12 @@ pub fn trustworthy(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, e
     if !by_us {
         return Err("the boot wasn't verified with innatical's key".into());
     }
-    for event in events.iter().filter(|e| e.pcr == 12 && e.kind != EV_NO_ACTION) {
+    for event in events.iter().filter(|e| e.pcr == 12 && e.kind != EV_NO_ACTION && !is_separator(e)) {
         if event.kind != EV_IPL || utf16(&event.data) != expected.cmdline.trim() {
             return Err("extra boot options, credentials or add-ons were loaded".into());
         }
     }
-    if events.iter().any(|e| e.pcr == 13 && e.kind != EV_NO_ACTION) {
+    if events.iter().any(|e| e.pcr == 13 && e.kind != EV_NO_ACTION && !is_separator(e)) {
         return Err("system extensions were loaded during boot".into());
     }
     Ok(())
@@ -191,19 +239,14 @@ fn variable_event(guid: [u8; 16], name: &str, data: &[u8]) -> [u8; 32] {
 }
 
 fn fold(digests: &[[u8; 32]]) -> [u8; 32] {
-    let mut value = [0u8; 32];
-    for digest in digests {
-        let mut hash = Sha256::new();
-        hash.update(value);
-        hash.update(digest);
-        value.copy_from_slice(&hash.finalize());
-    }
-    value
+    fold_onto([0; 32], digests)
 }
 
 /// Works out PCR 7 for the installed start from the USB's own start: the firmware part is the same,
 /// and where shim logged the distribution key that verified the USB's GRUB, it will log our MOK entry.
+/// shim 16 copies its built-in key into MokListRT, so that event is named MokListRT rather than Shim.
 /// A second value covers firmware that skips option ROMs when starting from the internal disk.
+/// Each value ends with the OS separator that systemd extends before the disk unlocks.
 pub fn predict(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, ours: &[u8]) -> Result<Vec<[u8; 32]>> {
     let pinned: Vec<String> = MICROSOFT.iter().map(|s| (*s).to_owned()).collect();
     predict_with(events, actual, ours, &pinned)
@@ -211,7 +254,7 @@ pub fn predict(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, ours:
 
 /// `pinned` is Microsoft's UEFI CA, its 2023 successor, then the 2023 option ROM CA; only the first two sign shim.
 fn predict_with(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, ours: &[u8], pinned: &[String]) -> Result<Vec<[u8; 32]>> {
-    let pcr7: Vec<&Event> = events.iter().filter(|e| e.pcr == 7 && e.kind != EV_NO_ACTION).collect();
+    let pcr7: Vec<&Event> = events.iter().filter(|e| e.pcr == 7 && e.kind != EV_NO_ACTION && e.kind != USERSPACE).collect();
     if actual(7) != Some(replay(events, 7)) {
         return Err("PCR 7 doesn't match the TPM event log".into());
     }
@@ -232,6 +275,7 @@ fn predict_with(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, ours
                 match var.name.as_str() {
                     "SbatLevel" if sbat.is_none() => sbat = Some(i),
                     "Shim" => vendor.push(i),
+                    "MokListRT" if var.data.get(16..) != Some(ours) => vendor.push(i),
                     "db" if pinned.contains(&cert) => db.push((i, cert)),
                     other => return Err(format!("this start used an unexpected key ({other})")),
                 }
@@ -276,25 +320,36 @@ fn predict_with(events: &[Event], actual: impl Fn(u32) -> Option<[u8; 32]>, ours
         }
     }
     values.dedup();
-    Ok(values)
+    Ok(values.iter().map(|value| fold_onto(*value, &[os_separator()])).collect())
+}
+
+fn fold_onto(mut value: [u8; 32], digests: &[[u8; 32]]) -> [u8; 32] {
+    for digest in digests {
+        let mut hash = Sha256::new();
+        hash.update(value);
+        hash.update(digest);
+        value.copy_from_slice(&hash.finalize());
+    }
+    value
+}
+
+fn this_boot() -> Result<Vec<Event>> {
+    let bytes = fs::read(LOG).map_err(|e| format!("{LOG}: {e}"))?;
+    let mut events = parse(&bytes)?;
+    match fs::read_to_string(MEASURED) {
+        Ok(text) => events.extend(userspace(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{MEASURED}: {e}")),
+    }
+    Ok(events)
 }
 
 pub fn predict_this_boot(ours: &[u8]) -> Result<Vec<[u8; 32]>> {
-    let bytes = fs::read(LOG).map_err(|e| format!("{LOG}: {e}"))?;
-    predict(&parse(&bytes)?, current_pcr, ours)
+    predict(&this_boot()?, current_pcr, ours)
 }
 
 pub fn current_pcr(pcr: u32) -> Option<[u8; 32]> {
-    let text = fs::read_to_string(format!("/sys/class/tpm/tpm0/pcr-sha256/{pcr}")).ok()?;
-    let text = text.trim();
-    let mut out = [0u8; 32];
-    if text.len() != 64 {
-        return None;
-    }
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
+    unhex(fs::read_to_string(format!("/sys/class/tpm/tpm0/pcr-sha256/{pcr}")).ok()?.trim())
 }
 
 pub fn check_this_boot(ours: &[u8]) -> Result<()> {
@@ -303,9 +358,7 @@ pub fn check_this_boot(ours: &[u8]) -> Result<()> {
     if running.trim() != cmdline.trim() {
         return Err("this start used different kernel options".into());
     }
-    let bytes = fs::read(LOG).map_err(|e| format!("{LOG}: {e}"))?;
-    let events = parse(&bytes)?;
-    trustworthy(&events, current_pcr, &Expected { ours, db: &MICROSOFT, cmdline: &cmdline })
+    trustworthy(&this_boot()?, current_pcr, &Expected { ours, db: &MICROSOFT, cmdline: &cmdline })
 }
 
 #[cfg(test)]
@@ -358,6 +411,11 @@ mod tests {
     #[test]
     fn accepts_our_chain() {
         assert!(check(&good(), "quiet").is_ok());
+        assert!(check(&separated(good(), &[7, 12, 13]), "quiet").is_ok());
+        assert_eq!(replay(&separated(Vec::new(), &[12]), 12), separated_empty());
+        let mut measured = good();
+        measured.push(Event { pcr: 7, kind: USERSPACE, sha256: Sha256::digest("other").into(), data: b"other".to_vec() });
+        assert!(check(&measured, "quiet").is_err());
         let mut with_options = good();
         let line: Vec<u8> = "quiet\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         with_options.push(event(12, EV_IPL, line));
@@ -424,6 +482,22 @@ mod tests {
         events
     }
 
+    fn separated(mut events: Vec<Event>, pcrs: &[u32]) -> Vec<Event> {
+        for &pcr in pcrs {
+            events.push(Event { pcr, kind: USERSPACE, sha256: os_separator(), data: OS_SEPARATOR.as_bytes().to_vec() });
+        }
+        events
+    }
+
+    #[test]
+    fn reads_systemds_measurements() {
+        let text = "\x1e{\"pcr\":7,\"digests\":[{\"hashAlg\":\"sha1\",\"digest\":\"0d3751a5a6707fb8918dfbe6b0d9853ca6c313c4\"},{\"hashAlg\":\"sha256\",\"digest\":\"ff5b9d73dad709633ae76adf444012b57e913a12ed7403c3931145862f35f841\"}],\"content_type\":\"systemd\",\"content\":{\"string\":\"os-separator\",\"eventType\":\"os-separator\"}}\n";
+        let events = userspace(text).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].pcr == 7 && is_separator(&events[0]));
+        assert!(userspace("\x1e{\"pcr\":7}").is_err());
+    }
+
     fn predicted(live: &[Event], certs: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
         let pinned: Vec<String> = certs.iter().map(|c| hex(&Sha256::digest(c))).collect();
         predict_with(live, |pcr| Some(replay(live, pcr)), CERT, &pinned)
@@ -434,19 +508,26 @@ mod tests {
         let mut ours = SHIM_LOCK.to_vec();
         ours.extend(CERT);
         let installed_mok = || shim_event("MokListRT", &ours);
-        let debian = || shim_event("Shim", b"debian-cert");
+        let mut debian_entry = SHIM_LOCK.to_vec();
+        debian_entry.extend(b"debian-cert");
+        let debian = || shim_event("MokListRT", &debian_entry);
 
+        let unlocking = |events: Vec<Event>| replay(&separated(events, &[7]), 7);
         let live = start(None, MS, debian());
-        let installed = start(None, MS, installed_mok());
-        assert_eq!(predicted(&live, &[MS, b"rom", b"x"]).unwrap(), vec![replay(&installed, 7)]);
+        let installed = unlocking(start(None, MS, installed_mok()));
+        assert_eq!(predicted(&live, &[MS, b"rom", b"x"]).unwrap(), vec![installed]);
+        assert_eq!(predicted(&separated(start(None, MS, debian()), &[7]), &[MS]).unwrap(), vec![installed]);
 
         let live = start(Some(b"rom"), MS, debian());
         let values = predicted(&live, &[MS, b"x", b"rom"]).unwrap();
-        assert_eq!(values, vec![replay(&start(Some(b"rom"), MS, installed_mok()), 7), replay(&installed, 7)]);
+        assert_eq!(values, vec![unlocking(start(Some(b"rom"), MS, installed_mok())), installed]);
 
         let live = start(Some(MS), MS, debian());
         let values = predicted(&live, &[MS, b"x", b"rom"]).unwrap();
-        assert_eq!(values, vec![replay(&start(Some(MS), MS, installed_mok()), 7), replay(&installed, 7)]);
+        assert_eq!(values, vec![unlocking(start(Some(MS), MS, installed_mok())), installed]);
+
+        let legacy = start(None, MS, shim_event("Shim", b"debian-cert"));
+        assert_eq!(predicted(&legacy, &[MS]).unwrap(), vec![installed]);
 
         let mut tampered = start(None, MS, debian());
         tampered.push(shim_event("MokListRT", b"someone"));

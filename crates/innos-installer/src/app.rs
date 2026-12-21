@@ -43,7 +43,7 @@ impl Source {
 
     fn name(&self) -> String {
         match self {
-            Self::Release(release) => format!("innatical OS {}", release.version),
+            Self::Release(release) => format!("innaticalOS {}", release.version),
             Self::File { path, .. } => path.file_name().map_or_else(|| "the image".into(), |n| n.to_string_lossy().into_owned()),
         }
     }
@@ -358,19 +358,19 @@ impl Setup {
                 self.file_button(theme, cx),
             ),
             (None, Some(Ok(release))) => (
-                div().font_weight(FontWeight::MEDIUM).child(format!("innatical OS {}", release.version)).into_any_element(),
+                div().font_weight(FontWeight::MEDIUM).child(format!("innaticalOS {}", release.version)).into_any_element(),
                 format!("{} download", bytes(release.size as f64)),
                 self.arch_pills(theme, cx),
             ),
             (None, Some(Err(_))) => (
-                div().font_weight(FontWeight::MEDIUM).child("innatical OS").into_any_element(),
+                div().font_weight(FontWeight::MEDIUM).child("innaticalOS").into_any_element(),
                 "Couldn't find the latest version".into(),
                 button("setup-retry", "Try again", Variant::Secondary, Size::Small, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.look_up(cx)))
                     .into_any_element(),
             ),
             (None, None) => (
-                div().font_weight(FontWeight::MEDIUM).child("innatical OS").into_any_element(),
+                div().font_weight(FontWeight::MEDIUM).child("innaticalOS").into_any_element(),
                 "Finding the latest version…".into(),
                 self.arch_pills(theme, cx),
             ),
@@ -491,7 +491,7 @@ impl Setup {
 
     fn confirm_card(&self, drive: &Drive, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let source = self.source();
-        let what = source.as_ref().map_or_else(|| "innatical OS".into(), Source::name);
+        let what = source.as_ref().map_or_else(|| "innaticalOS".into(), Source::name);
         let mut intro = format!("Everything on this {} drive will be erased, then {what} is written to it.", drives::size(drive.size));
         if matches!(source, Some(Source::Release(_))) {
             intro.push_str(" It downloads first, so it can take a while.");
@@ -523,7 +523,7 @@ impl Setup {
         let title = match self.job.as_ref().map(|j| j.phase()) {
             Some(Phase::Write) => format!("Writing to {}", drive.name),
             Some(Phase::Verify) => "Checking the USB".to_owned(),
-            _ => "Downloading innatical OS".to_owned(),
+            _ => "Downloading innaticalOS".to_owned(),
         };
         card(
             title,
@@ -548,7 +548,7 @@ impl Setup {
             .child(text_button("setup-again", "Make another", theme).on_click(cx.listener(|this, _, _, cx| this.go(Step::Drive, cx))));
         card(
             "Your USB is ready",
-            Some("Plug it into the computer you want innatical OS on. Turn it on, open its boot menu (often F12, F11 or Esc right at power-on) and pick the USB.".into()),
+            Some("Plug it into the computer you want innaticalOS on. Turn it on, open its boot menu (often F12, F11 or Esc right at power-on) and pick the USB.".into()),
             vec![steps(&STEPS, STEPS.len(), theme)],
             body.into_any_element(),
             theme,
@@ -606,7 +606,7 @@ fn progress(job: Option<&Job>, theme: &Theme, cx: &mut Context<Setup>) -> AnyEle
 fn home_story() -> &'static str {
     static STORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     STORY.get_or_init(|| {
-        format!("Install innatical OS right from here, next to {}. Or put it on a USB stick for another computer.", computer::name())
+        format!("Install innaticalOS right from here, next to {}. Or put it on a USB stick for another computer.", computer::name())
     })
 }
 
@@ -653,7 +653,7 @@ impl Render for Setup {
             Step::Home => Some(("Your computer, minus the junk.", home_story())),
             Step::Start => Some((
                 "Start with a USB stick.",
-                "This downloads the latest innatical OS and puts it on a USB stick for you. Then start your computer from it to try it out or install it.",
+                "This downloads the latest innaticalOS and puts it on a USB stick for you. Then start your computer from it to try it out or install it.",
             )),
             _ => None,
         };

@@ -211,7 +211,7 @@ impl Render for SignIn {
                         div()
                             .w_full()
                             .p_6()
-                            .child(div().w_full().max_w(px(1152.)).mx_auto().child(wordmark(Some("OS"), theme.accent.color))),
+                            .child(div().w_full().max_w(px(1152.)).mx_auto().child(wordmark(&theme))),
                     )
                     .child(
                         div()

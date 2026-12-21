@@ -33,14 +33,11 @@ label() {
     magick -background none -fill "$ink" -font "$fonts/Inter-Medium.otf" -pointsize 22 "label:$2" \
         -gravity west -extent 440x32 PNG32:"icons/$1.png"
 }
-label innatical-auto "Install innatical OS"
-label innatical-try "Try innatical OS"
-label innatical-nvidia "Install with NVIDIA's driver"
-label innatical-open "Install with open graphics drivers"
-label innatical-firmware "Firmware settings"
-label innatical-os "innatical OS"
-label innatical-previous "innatical OS, previous version"
-label innatical-windows "Windows"
+label innos-auto "Install innaticalOS"
+label innos-try "Try innaticalOS"
+label innos-nvidia "Install with NVIDIA's driver"
+label innos-open "Install with open graphics drivers"
+label innos-firmware "Firmware settings"
 
 magick -background none -fill "$hint" -font "$fonts/Inter-Regular.otf" -pointsize 16 \
     "label:Use the arrow keys to choose, then press Enter" -gravity center -extent 480x24 PNG32:hint.png

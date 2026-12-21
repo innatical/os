@@ -1,4 +1,4 @@
-# Developing innatical OS
+# Developing innaticalOS
 
 ## Layout
 

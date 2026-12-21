@@ -3,12 +3,12 @@ wit_bindgen::generate!({
     world: "native-app",
 });
 
-use exports::innatical::os::{
+use exports::innos::os::{
     app::{self, Context, Screen},
     events, search,
     widgets::{self, Size, Widget},
 };
-use innatical::os::ui::{
+use innos::os::ui::{
     Button, Icon, MenuItem, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Image, Node, NodeId, Row, SidebarItem,
     Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
 };

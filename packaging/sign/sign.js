@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const CONTEXT = new TextEncoder().encode("innatical os\n");
+export const CONTEXT = new TextEncoder().encode("innos/release/v1\n");
 
 const pinned = resolve(import.meta.dirname, "../../crates/innos-core/src/os.pub");
 

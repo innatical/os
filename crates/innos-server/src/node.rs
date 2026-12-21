@@ -281,7 +281,7 @@ impl Link for VaultLink {
             if vaults.store().link().await?.is_some()
                 && let Err(error) = self.remote.forget_vault_wraps(old).await
             {
-                tracing::warn!(%error, "couldn't remove the old vault key from innatical Cloud");
+                tracing::warn!(%error, "couldn't remove the old vault key from innaticalCloud");
             }
             Ok(())
         })

@@ -1047,7 +1047,7 @@ impl Vaults {
             .is_none_or(|at| at.elapsed() >= CLOUD_EVERY);
         if due {
             if let Err(error) = self.sync_cloud().await {
-                tracing::debug!(%error, "couldn't sync vault keys with innatical Cloud");
+                tracing::debug!(%error, "couldn't sync vault keys with innaticalCloud");
             }
             *self.cloud_synced.lock().unwrap() = Some(Instant::now());
         }

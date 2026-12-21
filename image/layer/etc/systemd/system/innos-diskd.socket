@@ -1,5 +1,5 @@
 [Unit]
-Description=innatical OS disk service
+Description=innaticalOS disk service
 ConditionKernelCommandLine=boot=live
 
 [Socket]

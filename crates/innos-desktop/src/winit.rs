@@ -32,7 +32,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     let mode = Mode { size, refresh: 60_000 };
     let output = Output::new(
         "winit".into(),
-        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "innatical".into(), model: "shell".into() },
+        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "innos".into(), model: "shell".into() },
     );
     output.create_global::<State>(&state.display);
     output.change_current_state(Some(mode), Some(Transform::Flipped180), Some(state.scale_for("winit", size, None)), Some((0, 0).into()));

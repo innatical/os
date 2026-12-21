@@ -21,7 +21,7 @@ use yamux::Mode;
 use crate::{gate::{Gate, Via}, mux, remote::Remote, tls::Tls};
 use innos::error::{AppError, Result};
 
-const ALPN: &[u8] = b"innatical-tunnel/1";
+const ALPN: &[u8] = b"innos-tunnel/1";
 const CONNECT: Duration = Duration::from_secs(20);
 const PING: Duration = Duration::from_secs(30);
 const PINGS_PER_TICKET: u32 = 8;

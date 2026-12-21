@@ -2,7 +2,7 @@ use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{tls::write_private};
+use crate::tls::write_private;
 use innos::{
     accounts::Accounts,
     auth::remove,
@@ -101,7 +101,7 @@ pub async fn adopt(
     if store.mode().await? == Mode::Setup {
         store.set_mode(Mode::Cloud).await?;
         remove(&data_dir.join("setup-code"))?;
-        tracing::info!("using the cluster's innatical Cloud link");
+        tracing::info!("using the cluster's innaticalCloud link");
     }
     Ok(())
 }

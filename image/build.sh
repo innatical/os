@@ -45,9 +45,9 @@ install -D -m 0755 "$bin/xwayland-satellite" "$layer/usr/local/bin/xwayland-sate
 install -D -m 0755 "$bin/innos" "$layer/usr/local/bin/innos"
 install -D -m 0755 "$bin/inn" "$layer/usr/local/bin/inn"
 install -D -m 0644 /os/image/bin/innos.service "$layer/etc/systemd/system/innos.service"
-install -d "$layer/usr/lib/innatical" "$layer/usr/share/innatical"
-date -u +%Y%m%d.%H%M%S > "$layer/usr/lib/innatical/version"
-install -m 0644 /os/image/base/secure-boot.der "$layer/usr/share/innatical/secure-boot.der"
+install -d "$layer/usr/lib/innos" "$layer/usr/share/innos"
+date -u +%Y%m%d.%H%M%S > "$layer/usr/lib/innos/version"
+install -m 0644 /os/image/base/secure-boot.der "$layer/usr/share/innos/secure-boot.der"
 for unit in innos innos-first-boot innos-gpu innos-reclaim; do
     install -d "$layer/etc/systemd/system/multi-user.target.wants"
     ln -sf "/etc/systemd/system/$unit.service" "$layer/etc/systemd/system/multi-user.target.wants/$unit.service"
@@ -68,10 +68,11 @@ if [ -f /keys/authorized_keys ]; then
 fi
 echo "$iso" > "$stage/iso"
 
-cmdline="root=/dev/mapper/innatical-root rootfstype=btrfs rootflags=compress=zstd rw innos.installed rd.luks=0 rd.shell=0 rd.emergency=reboot"
+# Any console= stops systemd-stub appending its own, which would make /proc/cmdline differ from this.
+cmdline="root=/dev/mapper/innos-root rootfstype=btrfs rootflags=compress=zstd rw innos.installed rd.luks=0 rd.shell=0 rd.emergency=reboot console=tty0"
 cmdline="$cmdline quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 udev.log_level=3 vt.global_cursor_default=0"
 [ "$arch" = amd64 ] && cmdline="$cmdline modprobe.blacklist=nouveau,nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
-printf '%s\n' "$cmdline" > "$layer/usr/lib/innatical/cmdline"
+printf '%s\n' "$cmdline" > "$layer/usr/lib/innos/cmdline"
 
 case "$arch" in arm64) efi=aa64 ;; *) efi=x64 ;; esac
 [ -f "$base/base.iso" ] || { echo "the UKI is built from the base image, so $base/base.iso has to exist" >&2; exit 1; }
@@ -88,7 +89,7 @@ for dir in proc sys dev; do mount --bind "/$dir" "$root/$dir"; done
 chroot "$root" dracut --force --no-hostonly --kver "$kver" /tmp/initrd.img
 contents=$(chroot "$root" lsinitrd /tmp/initrd.img)
 for dir in dev sys proc; do umount "$root/$dir"; done
-for need in systemd-pcrextend systemd-cryptenroll systemd-cryptsetup innos-diskd usr/lib/innatical/cmdline; do
+for need in systemd-pcrosseparator.service systemd-pcrextend systemd-cryptenroll systemd-cryptsetup innos-diskd usr/lib/innos/cmdline; do
     echo "$contents" | grep -q "$need" || { echo "the initrd is missing $need" >&2; exit 1; }
 done
 mv "$root/tmp/initrd.img" "$stage/initrd.img"
@@ -101,8 +102,8 @@ rm -rf "$root" "$live"
 }
 
 sign() {
-version=$(cat "$layer/usr/lib/innatical/version")
-printf 'NAME="innatical OS"\nID=innos\nPRETTY_NAME="innatical OS"\nVERSION_ID=%s\nIMAGE_VERSION=%s\n' "$version" "$version" > "$stage/os-release"
+version=$(cat "$layer/usr/lib/innos/version")
+printf 'NAME="innaticalOS"\nID=innos\nPRETTY_NAME="innaticalOS"\nVERSION_ID=%s\nIMAGE_VERSION=%s\n' "$version" "$version" > "$stage/os-release"
 sign=""
 if [ -f /keys/secure-boot.key ]; then
     openssl x509 -inform der -in /os/image/base/secure-boot.der -out "$stage/secure-boot.pem"
@@ -111,15 +112,21 @@ else
     echo "warning: no Secure Boot key, the boot loader and UKI are unsigned and only start with Secure Boot off" >&2
 fi
 pcr=""
-if [ -f /keys/pcr-signing.key ] && [ -d "$layer/root/.ssh" ] && [ ! -f /keys/test-only ]; then
-    echo "refusing to sign a dev image with the PCR key; it would unlock every encrypted install" >&2
-    exit 1
-fi
+key=""
 if [ -f /keys/pcr-signing.key ]; then
-    openssl pkey -in /keys/pcr-signing.key -pubout -out "$stage/pcr-signing.pem"
-    install -m 0644 "$stage/pcr-signing.pem" "$layer/usr/share/innatical/pcr-signing.pem"
+    if [ -d "$layer/root/.ssh" ]; then
+        echo "refusing to sign a dev image with the release PCR key; it would unlock every encrypted install" >&2
+        exit 1
+    fi
+    key=/keys/pcr-signing.key
+elif [ -f /keys/pcr-signing-dev.key ]; then
+    key=/keys/pcr-signing-dev.key
+fi
+if [ -n "$key" ]; then
+    openssl pkey -in "$key" -pubout -out "$stage/pcr-signing.pem"
+    install -m 0644 "$stage/pcr-signing.pem" "$layer/usr/share/innos/pcr-signing.pem"
     pcr="--pcrpkey=$stage/pcr-signing.pem --pcr-banks=sha256"
-    pcr="$pcr --pcr-private-key=/keys/pcr-signing.key --pcr-public-key=$stage/pcr-signing.pem --phases=enter-initrd"
+    pcr="$pcr --pcr-private-key=$key --pcr-public-key=$stage/pcr-signing.pem --phases=enter-initrd"
     if [ -f /keys/pcr-signing-previous.key ]; then
         openssl pkey -in /keys/pcr-signing-previous.key -pubout -out "$stage/pcr-signing-previous.pem"
         pcr="$pcr --pcr-private-key=/keys/pcr-signing-previous.key --pcr-public-key=$stage/pcr-signing-previous.pem --phases=enter-initrd"
@@ -127,16 +134,16 @@ if [ -f /keys/pcr-signing.key ]; then
 else
     echo "warning: no PCR signing key, installs from this image won't encrypt their disk" >&2
 fi
-mkdir -p "$layer/usr/lib/innatical/boot"
+mkdir -p "$layer/usr/lib/innos/boot"
 # shellcheck disable=SC2086
 ukify build --linux="$stage/vmlinuz" --initrd="$stage/initrd.img" --uname="$(cat "$stage/kver")" \
     --cmdline="$(cat "$stage/cmdline")" --os-release=@"$stage/os-release" \
     --stub="$stage/stub.efi" $sign $pcr \
-    --output="$layer/usr/lib/innatical/boot/innos.efi"
+    --output="$layer/usr/lib/innos/boot/innos.efi"
 if [ -n "$sign" ]; then
-    sbsign --key /keys/secure-boot.key --cert "$stage/secure-boot.pem" --output "$layer/usr/lib/innatical/boot/systemd-boot.efi" "$stage/systemd-boot.efi"
+    sbsign --key /keys/secure-boot.key --cert "$stage/secure-boot.pem" --output "$layer/usr/lib/innos/boot/systemd-boot.efi" "$stage/systemd-boot.efi"
 else
-    cp "$stage/systemd-boot.efi" "$layer/usr/lib/innatical/boot/systemd-boot.efi"
+    cp "$stage/systemd-boot.efi" "$layer/usr/lib/innos/boot/systemd-boot.efi"
 fi
 }
 
@@ -148,7 +155,7 @@ mksquashfs "$layer" /tmp/zz-innos.squashfs -all-root -noappend -comp zstd -quiet
 if [ "$only" = layer ]; then
     mkdir -p "/out/layer-$arch"
     cp /tmp/zz-innos.squashfs "/out/layer-$arch/zz-innos.squashfs"
-    echo "built /out/layer-$arch/zz-innos.squashfs, version $(cat "$layer/usr/lib/innatical/version")"
+    echo "built /out/layer-$arch/zz-innos.squashfs, version $(cat "$layer/usr/lib/innos/version")"
     rm -rf "$stage"
     return
 fi
@@ -167,16 +174,16 @@ args="$args systemd.show_status=false rd.udev.log_level=3 udev.log_level=3 vt.gl
 [ "$arch" = amd64 ] && args="$args modprobe.blacklist=nouveau,nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
 
 entries() {
-    entry "Install innatical OS" auto auto
-    entry "Try innatical OS" try auto innos.live
+    entry "Install innaticalOS" auto auto
+    entry "Try innaticalOS" try auto innos.live
     if [ "$arch" = amd64 ]; then
         entry "Install with NVIDIA's driver" nvidia nvidia
         entry "Install with open graphics drivers" open open
     fi
 }
 
-theme=/boot/grub/themes/innatical
-entry() { printf 'menuentry "%s" --class innatical-%s {\n\tlinux %s %s innos.gpu=%s %s\n\tinitrd %s\n}\n' "$1" "$2" "$kernel" "$args" "$3" "${4:-}" "$initrd"; }
+theme=/boot/grub/themes/innos
+entry() { printf 'menuentry "%s" --class innos-%s {\n\tlinux %s %s innos.gpu=%s %s\n\tinitrd %s\n}\n' "$1" "$2" "$kernel" "$args" "$3" "${4:-}" "$initrd"; }
 {
     echo '# innos-installer 1'
     cat <<GRUB
@@ -203,7 +210,7 @@ if keystatus --shift; then
 fi
 GRUB
     entries
-    printf 'if [ "${grub_platform}" = "efi" ]; then\n\tmenuentry "Firmware settings" --class innatical-firmware {\n\t\tfwsetup\n\t}\nfi\n'
+    printf 'if [ "${grub_platform}" = "efi" ]; then\n\tmenuentry "Firmware settings" --class innos-firmware {\n\t\tfwsetup\n\t}\nfi\n'
 } > "$boot/grub.cfg"
 menus="-map $boot/grub.cfg /boot/grub/grub.cfg -map /os/image/boot $theme"
 
@@ -218,7 +225,7 @@ default vesamenu.c32
 prompt 0
 timeout 20
 menu hidden
-menu background innatical.png
+menu background innos.png
 menu width 60
 menu margin 12
 menu rows 4
@@ -237,7 +244,7 @@ menu tabmsg Use the arrow keys to choose, then press Enter
 ISOLINUX
         entries
     } > "$boot/isolinux.cfg"
-    menus="$menus -map $boot/isolinux.cfg /isolinux/isolinux.cfg -map /os/image/boot/isolinux.png /isolinux/innatical.png"
+    menus="$menus -map $boot/isolinux.cfg /isolinux/isolinux.cfg -map /os/image/boot/isolinux.png /isolinux/innos.png"
 fi
 rm -f "/out/.$iso.tmp"
 xorriso -report_about WARNING -indev "$base/base.iso" -outdev "/out/.$iso.tmp" \

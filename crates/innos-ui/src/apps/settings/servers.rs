@@ -425,7 +425,7 @@ impl Servers {
                     .gap_x_1()
                     .text_size(px(14.))
                     .text_color(theme.mist)
-                    .child("Install innatical OS on it, then enter its address and the code from")
+                    .child("Install innaticalOS on it, then enter its address and the code from")
                     .child(
                         div()
                             .font_family(MONO)

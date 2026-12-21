@@ -20,7 +20,7 @@ export function webManifest(dir, built) {
 }
 
 function key() {
-  const value = process.env.UI_SIGNING_KEY || readFileSync(resolve(homedir(), ".config/innatical/ui-signing.key"), "utf8");
+  const value = process.env.UI_SIGNING_KEY || readFileSync(resolve(homedir(), ".config/innos/ui-signing.key"), "utf8");
   const seed = Buffer.from(value.trim(), "base64url");
   if (seed.length !== 32) throw new Error("UI_SIGNING_KEY isn't a UI signing key");
   return ml_dsa65.keygen(seed).secretKey;

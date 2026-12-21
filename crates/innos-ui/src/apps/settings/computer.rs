@@ -58,7 +58,7 @@ pub struct Computer {
 
 impl Computer {
     pub fn new(page: Page, cx: &mut Context<Self>) -> Self {
-        let name = cx.new(|cx| TextInput::new(cx).placeholder("innatical-pc"));
+        let name = cx.new(|cx| TextInput::new(cx).placeholder("innos-pc"));
         let zone_search = cx.new(|cx| {
             TextInput::new(cx)
                 .placeholder("Search cities")
@@ -386,7 +386,7 @@ impl Computer {
                     .flex_none()
                     .text_color(theme.mist),
             )
-            .child("These settings can only be changed on an installed innatical OS.")
+            .child("These settings can only be changed on an installed innaticalOS.")
     }
 
     fn about(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -419,9 +419,9 @@ impl Computer {
                     .min_w_0()
                     .child(display(28., 34.).truncate().child(shown_name))
                     .child(div().text_color(theme.mist).child(if version.is_empty() {
-                        "innatical OS".to_owned()
+                        "innaticalOS".to_owned()
                     } else {
-                        format!("innatical OS {version}")
+                        format!("innaticalOS {version}")
                     })),
             );
 

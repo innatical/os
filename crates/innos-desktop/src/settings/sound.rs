@@ -159,10 +159,10 @@ pub fn parse_volume(text: &str) -> Option<SoundLevel> {
 mod tests {
     use super::*;
 
-    const STATUS: &str = "PipeWire 'pipewire-0' [1.2.7, demo@innatical, cookie:3288371851]
+    const STATUS: &str = "PipeWire 'pipewire-0' [1.2.7, demo@innos, cookie:3288371851]
  └─ Clients:
-        33. WirePlumber                         [1.2.7, demo@innatical, pid:1021]
-        47. wpctl                               [1.2.7, demo@innatical, pid:1460]
+        33. WirePlumber                         [1.2.7, demo@innos, pid:1021]
+        47. wpctl                               [1.2.7, demo@innos, pid:1460]
 
 Audio
  ├─ Devices:

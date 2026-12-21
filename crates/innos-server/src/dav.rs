@@ -36,7 +36,7 @@ fn unauthorized() -> Response {
     let mut response = status(StatusCode::UNAUTHORIZED);
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"innatical\", charset=\"UTF-8\""),
+        HeaderValue::from_static("Basic realm=\"innaticalOS\", charset=\"UTF-8\""),
     );
     response
 }

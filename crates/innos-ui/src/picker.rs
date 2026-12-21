@@ -196,7 +196,7 @@ pub fn pick(
     let session = cx.global::<Session>();
     let (api, shell) = (session.api.clone(), session.shell.clone());
     async move {
-        let shell = shell.ok_or("This only works inside innatical OS.")?;
+        let shell = shell.ok_or("This only works inside innaticalOS.")?;
         pick_with(api, shell, pick, view).await
     }
 }

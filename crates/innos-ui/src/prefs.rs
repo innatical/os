@@ -36,7 +36,7 @@ impl Mode {
 
 pub type Store = Rc<dyn Fn(&str, Option<String>)>;
 
-pub const LOOK_KEY: &str = "innatical-desktop-look";
+pub const LOOK_KEY: &str = "innos-desktop-look";
 pub const MODE_KEY: &str = "inn-ui-theme";
 
 pub struct Prefs {

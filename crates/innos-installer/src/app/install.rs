@@ -137,7 +137,7 @@ impl Setup {
                 row("setup-usb", "hard-drive", "Make a USB installer", "For another computer, or to try it before installing.".into(), false)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Step::Start, cx))),
             );
-        card("Get innatical OS", Some("Where do you want it?".into()), Vec::new(), body.into_any_element(), theme)
+        card("Get innaticalOS", Some("Where do you want it?".into()), Vec::new(), body.into_any_element(), theme)
     }
 
     pub fn choose_card(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -194,7 +194,7 @@ impl Setup {
         };
         let view = cx.entity().downgrade();
         let body = body
-            .child(div().flex().gap_3().child(share("innatical OS", size)).child(share(name(), kept)))
+            .child(div().flex().gap_3().child(share("innaticalOS", size)).child(share(name(), kept)))
             .when(high > low, |el| {
                 let value = (size - low) as f32 / (high - low) as f32;
                 el.child(slider("setup-space", value, false, theme, window, cx, move |at, _, _, cx| {
@@ -241,7 +241,7 @@ impl Setup {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(line("hard-drive", format!("innatical OS gets {}. {} keeps {}.", bytes(size as f64), name(), bytes(kept as f64))))
+                    .child(line("hard-drive", format!("innaticalOS gets {}. {} keeps {}.", bytes(size as f64), name(), bytes(kept as f64))))
                     .child(line("triangle-exclamation", "Back up anything important first, like before any change to a disk.".into()))
                     .when(EXPERIMENTAL, |el| {
                         el.child(line(
@@ -300,7 +300,7 @@ impl Setup {
         let title = match self.job.as_ref().map(|j| j.phase()) {
             Some(Phase::Room) => "Making room",
             Some(Phase::Copy) => "Copying the installer",
-            _ => "Downloading innatical OS",
+            _ => "Downloading innaticalOS",
         };
         card(
             title,
@@ -355,9 +355,9 @@ impl Setup {
                 }),
             )
             .child(div().text_size(px(14.)).text_color(theme.mist).child(if cfg!(windows) {
-                "If Windows starts again instead, hold Shift while you choose Restart, then pick \"Use a device\" and \"innatical OS setup\".".to_owned()
+                "If Windows starts again instead, hold Shift while you choose Restart, then pick \"Use a device\" and \"innaticalOS setup\".".to_owned()
             } else {
-                format!("If {} starts again instead, open the boot menu while the computer starts, often with F12, F8 or Esc, and pick \"innatical OS setup\".", name())
+                format!("If {} starts again instead, open the boot menu while the computer starts, often with F12, F8 or Esc, and pick \"innaticalOS setup\".", name())
             }));
         card(
             "Ready to install",

@@ -13,7 +13,7 @@ pub fn register() {
         return;
     };
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=innatical OS Installer\nExec=\"{}\"\nIcon=innos-installer\nTerminal=false\nNoDisplay=true\n",
+        "[Desktop Entry]\nType=Application\nName=innaticalOS Installer\nExec=\"{}\"\nIcon=innos-installer\nTerminal=false\nNoDisplay=true\n",
         appimage.to_string_lossy()
     );
     let icons = data.join("icons/hicolor/512x512/apps");

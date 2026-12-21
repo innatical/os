@@ -175,7 +175,7 @@ fn prefs_path() -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("innatical").join("desktop.json"))
+    Some(config.join("innos").join("desktop.json"))
 }
 
 fn read_prefs() -> HashMap<String, String> {
@@ -207,7 +207,7 @@ fn view_of(url: &str) -> View {
 fn window_options() -> WindowOptions {
     WindowOptions {
         titlebar: None,
-        app_id: Some("innatical".into()),
+        app_id: Some("innos".into()),
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()

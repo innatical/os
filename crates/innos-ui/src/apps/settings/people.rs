@@ -163,7 +163,7 @@ impl Confirm {
                 theme,
             )
         } else {
-            hint("You'll sign in to innatical ID again to confirm.", theme).into_any_element()
+            hint("You'll sign in to innaticalID again to confirm.", theme).into_any_element()
         }
     }
 
@@ -390,7 +390,7 @@ impl Render for AddPerson {
             .child(dialog::header(
                 if self.cloud { "Invite a person" } else { "Add a person" },
                 if self.cloud {
-                    "We'll email them an invite. They sign in with innatical ID using this email, or make one with it."
+                    "We'll email them an invite. They sign in with innaticalID using this email, or make one with it."
                 } else {
                     pick(
                         "They sign in with this username and password. Their account on the server gets the same ones.",
@@ -669,7 +669,7 @@ impl Render for People {
                             )
                             .child(hint(
                                 if cloud {
-                                    "Everyone who can open this server through innatical Cloud."
+                                    "Everyone who can open this server through innaticalCloud."
                                 } else {
                                     pick(
                                         "Everyone who can sign in to this server.",

@@ -17,7 +17,7 @@ On Windows, the installer app installs next to Windows without a stick. Linux su
 
 1. Windows shrinks its partition, BitLocker or not. On Linux, only a single-device btrfs root can shrink, encrypted with LUKS or not. Other layouts need free space already on the disk.
 2. A FAT32 partition, `INNOS_SETUP`, gets the ISO's files and `innos.setup=<partition GUID>` on its boot lines.
-3. A boot entry, "innatical OS setup", starts it once. If that fails, Windows starts as usual.
+3. A boot entry, "innaticalOS setup", starts it once. If that fails, Windows starts as usual.
 4. The installer goes straight to that space and won't erase disks.
 5. On first start, `innos-reclaim.service` deletes the setup partition and grows into its space.
 
@@ -31,11 +31,13 @@ The computer boots shim, then systemd-boot and a unified kernel image (UKI), bot
 
 The disk key is sealed to PCR 7 (who signed what booted), PCR 12 and 13 (nothing extra loaded), and PCR 11 through a policy signed in CI that only matches inside the initramfs. Updates don't need resealing. Right after unlocking, the initramfs extends PCR 11 so nothing else that boot can unseal the key. If that extend fails, the start stops.
 
-The USB isn't the installed boot chain, so the installer predicts the values the installed system will have. The firmware's part of PCR 7 is the same on both starts, and where shim logged the Debian key that verified the USB's GRUB, it will log innatical's MOK entry instead. PCR 12 and 13 stay empty on a normal start. The installer seals to those values plus the signed PCR 11 policy, adding a second PCR 7 value when the USB's start loaded option ROMs that fast boot might skip. There's no weaker seal at any point. If the prediction is wrong, the TPM simply doesn't unlock: the first start asks for the recovery key and reseals after the event-log check. The first start's journal shows which happened (`the TPM unlocked the disk` or `the TPM didn't unlock the disk`), and once the check passes it replaces the install-time slots with one for that start.
+The USB isn't the installed boot chain, so the installer predicts the values the installed system will have. The firmware's part of PCR 7 is the same on both starts, and where shim logged the Debian key that verified the USB's GRUB, it will log innatical's MOK entry instead. On a normal start PCR 12 and 13 hold only the OS separator that systemd extends in the initramfs before the disk unlocks, and PCR 7 ends with that same separator. The installer seals to those values plus the signed PCR 11 policy, adding a second PCR 7 value when the USB's start loaded option ROMs that fast boot might skip. There's no weaker seal at any point. If the prediction is wrong, the TPM simply doesn't unlock: the first start asks for the recovery key and reseals after the event-log check. The first start's journal shows which happened (`the TPM unlocked the disk` or `the TPM didn't unlock the disk`), and once the check passes it replaces the install-time slots with one for that start.
 
 When the TPM won't unlock, for example after a firmware update, the initramfs asks for the recovery key and reseals only if the same check passes, so typing the key during a tampered start never hands the attacker a sealed key.
 
-CI needs `SECURE_BOOT_KEY` and `PCR_SIGNING_KEY`. Without them, the build is unsigned and only boots with Secure Boot off. The build runs in two steps: a privileged one that builds the image and initramfs, which sees the Secure Boot key only when it rebuilds the base for NVIDIA's modules, and an unprivileged one without network that signs. Never sign a local build with the real keys; `build.sh` refuses to sign a dev image with the PCR key.
+CI needs `SECURE_BOOT_KEY` and `PCR_SIGNING_KEY`. Without them, the build is unsigned and only boots with Secure Boot off. The build runs in two steps: a privileged one that builds the image and initramfs, which sees the Secure Boot key only when it rebuilds the base for NVIDIA's modules, and an unprivileged one without network that signs. Never sign a local build with the real PCR key; `build.sh` refuses to sign a dev image with it.
+
+Local builds (`just desktop iso`, `iso-pc` and `update`) sign the boot policy with a dev key instead, made on first use at `~/.config/innos/pcr-signing-dev.key`, so dev installs on real hardware are encrypted too. A UKI signed with the dev key only unseals disks installed from your own builds. Moving an install between dev and release builds asks for the recovery key once, then reseals to the new key.
 
 Every UKI signed with the PCR key can unseal every disk sealed to it, so the key is the way to revoke a release. To rotate it, set the old key as `PCR_SIGNING_KEY_PREVIOUS` and the new one as `PCR_SIGNING_KEY`. Releases are then signed with both, and each disk reseals to the new key at its next start. Once the old key is dropped, UKIs signed only with it stop unsealing disks that have moved.
 
@@ -43,7 +45,7 @@ Every UKI signed with the PCR key can unseal every disk sealed to it, so the key
 
 | Part | Holds |
 | --- | --- |
-| EFI | shim, systemd-boot and its settings, shared with other systems |
+| `/efi` (ESP) | shim, systemd-boot and its settings, shared with other systems. It isn't under `/boot` because FAT ignores case, so `/boot/EFI` would land inside it |
 | `/boot`, 1 GB, FAT32 (XBOOTLDR) | One UKI per kept version in `/boot/EFI/Linux` |
 | Root, btrfs | Subvolumes below |
 
@@ -55,11 +57,11 @@ Every UKI signed with the PCR key can unseal every disk sealed to it, so the key
 | `@containers` | `/var/lib/containers` |
 | `@snapshots` | `@state` before updates |
 
-At boot, a dracut module (`95innatical`) unlocks the disk with `innos-diskd unlock` and mounts the layers read only with `@state` on top. `apt` offers to run in a Debian distrobox instead, and `brew` installs into `/home/linuxbrew`. systemd-boot lists each kept version and falls back to the previous one if a new one fails to start three times. A start counts once the desktop is up, when `innos-bless.service` drops the try counter from the UKI's name. Updates only rewrite boot files whose contents changed, so shim isn't touched unless it's new.
+At boot, a dracut module (`95innos`) unlocks the disk with `innos-diskd unlock` and mounts the layers read only with `@state` on top. `apt` offers to run in a Debian distrobox instead, and `brew` installs into `/home/linuxbrew`. systemd-boot lists each kept version and falls back to the previous one if a new one fails to start three times. A start counts once the desktop is up, when `innos-bless.service` drops the try counter from the UKI's name. Updates only rewrite boot files whose contents changed, so shim isn't touched unless it's new.
 
 ## First start
 
-The welcome flow makes the first account, then offers to sign in to an innatical account. The person approves the sign-in on another device, so the computer never needs a browser. The image runs the desktop build of innos, which leaves out the server features and never joins a cluster. Once signed in, the computer keeps a copy of each vault key in that account, sealed to the account's own key so innatical can't read it. If the computer later can't open a vault, for example after a firmware change, the person can unlock it again by approving the request from their account.
+The welcome flow makes the first account, then offers to sign in with innaticalID. The person approves the sign-in on another device, so the computer never needs a browser. The image runs the desktop build of innos, which leaves out the server features and never joins a cluster. Once signed in, the computer keeps a copy of each vault key in that account, sealed to the account's own key so innatical can't read it. If the computer later can't open a vault, for example after a firmware change, the person can unlock it again by approving the request from their account.
 
 ## Updates
 
@@ -74,3 +76,17 @@ The USB can also update or repair an installed system. It asks for the recovery 
 ## In a VM
 
 `just desktop vm` adds a blank 40 GB disk and a TPM, and `just desktop vm no` boots from that disk after installing. Delete `image/out/disk.qcow2` and `image/out/vars.fd` to start over.
+
+## Testing encryption
+
+`just desktop vmtest` checks the whole encrypted boot chain in QEMU with Secure Boot and a software TPM. It runs on x86 (OVMF), arm64 (EDK2 built with Secure Boot and TPM support) and arm64 on Debian's AAVMF, or just the ones you name, such as `just desktop vmtest x86`. It needs Docker, `brew install qemu swtpm` and the desktop binaries from `just desktop arm-bins` or `pc-bins`, and it rebuilds innos-diskd from the checkout.
+
+Each run builds a dev ISO signed with throwaway keys, installs it with diskd, and then checks that:
+
+- the first start unlocks with the TPM using the values predicted at install,
+- the start is blessed, and the next one unlocks too,
+- a boot credential next to the UKI makes the start ask for the recovery key without resealing to it,
+- the next clean start unlocks again,
+- after the TPM is cleared, the recovery key reseals the disk and the next start unlocks.
+
+Everything runs under emulation because Secure Boot EDK2 stalls under HVF, so a full run takes a while. `--reuse-iso` skips the ISO build, and `--keep` leaves a failed VM running for SSH. Keys, firmware, logs and VM state live in `image/out/vmtest`. The MOK is written straight into the firmware variables, because MokManager has to be typed at the console.

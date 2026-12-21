@@ -644,7 +644,7 @@ impl Api {
             let _: Result<serde_json::Value> = self.post("/logout", serde_json::json!({})).await;
         } else if let Ok(request) = Request::builder()
             .method(Method::POST)
-            .uri(format!("{}/_innatical/logout", self.base))
+            .uri(format!("{}/_innos/logout", self.base))
             .body(AsyncBody::empty())
         {
             let _ = self.http.send(request).await;

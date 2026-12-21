@@ -1,4 +1,4 @@
-package innatical:os@0.1.0;
+package innos:os@0.1.0;
 
 /// Screens and widgets are trees of nodes that the desktop draws with its own
 /// components. WIT has no recursive types, so a tree is a flat list of nodes

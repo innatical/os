@@ -1352,7 +1352,7 @@ impl Store {
         let line = match &current {
             Some(domain) => format!("People reach {} at {domain}.", app.name),
             None => format!(
-                "Add a domain so people can reach {} away from home without going through innatical Cloud.",
+                "Add a domain so people can reach {} away from home without going through innaticalCloud.",
                 app.name
             ),
         };

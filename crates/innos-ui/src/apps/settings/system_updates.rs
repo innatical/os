@@ -117,7 +117,7 @@ fn server_status(server: &SystemServer, data: &SystemUpdates) -> (String, bool) 
     };
     if !report.supported {
         return (
-            "Its packages are managed outside innatical OS".into(),
+            "Its packages are managed outside innaticalOS".into(),
             false,
         );
     }
@@ -481,7 +481,7 @@ impl Render for SystemPackages {
                             .child("System updates"),
                     )
                     .child(hint(
-                        "Security fixes and other updates for the system underneath innatical OS.",
+                        "Security fixes and other updates for the system underneath innaticalOS.",
                         &theme,
                     )),
             )
@@ -505,7 +505,7 @@ impl Render for SystemPackages {
         for flag in &flagged {
             page = page.child(problem(
                 format!(
-                    "{} {} is on innatical's list of unsafe packages. {} innatical OS installs a fix as soon as one is available.",
+                    "{} {} is on innatical's list of unsafe packages. {} innaticalOS installs a fix as soon as one is available.",
                     flag.name, flag.version, flag.about
                 ),
                 &theme,

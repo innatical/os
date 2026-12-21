@@ -177,7 +177,7 @@ fn upload_failed(problem: impl Into<String>, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Inside innatical OS, picks an image from the person's files and uses it where it is.
+/// Inside innaticalOS, picks an image from the person's files and uses it where it is.
 fn choose_local_image(cx: &mut App) {
     let images = PickFilter {
         name: "Images".into(),

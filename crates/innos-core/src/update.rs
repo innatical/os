@@ -100,7 +100,10 @@ pub fn dev_build() -> bool {
 
 pub fn channel(data_dir: &Path) -> Channel {
     let dir = data_dir.join("update");
-    match fs::read_to_string(dir.join("channel")).as_deref().map(str::trim) {
+    match fs::read_to_string(dir.join("channel"))
+        .as_deref()
+        .map(str::trim)
+    {
         Ok("beta") => Channel::Beta,
         Ok("dev") if dev_build() => Channel::Dev,
         Ok("dev") => Channel::Beta,
@@ -351,7 +354,7 @@ mod tests {
 
         fs::write(
             updater.path("log"),
-            "Installing innatical OS\nerror: the new version didn't start\n",
+            "Installing innaticalOS\nerror: the new version didn't start\n",
         )
         .unwrap();
         fs::write(updater.path("exit"), "1\n").unwrap();
@@ -377,7 +380,11 @@ mod tests {
         fs::write(updater.path("beta"), b"").unwrap();
         assert_eq!(updater.channel(), Channel::Beta);
         updater.set_channel(Channel::Dev).unwrap();
-        let dev = if dev_build() { Channel::Dev } else { Channel::Beta };
+        let dev = if dev_build() {
+            Channel::Dev
+        } else {
+            Channel::Beta
+        };
         assert_eq!(updater.channel(), dev);
         assert!(updater.beta() && !updater.path("beta").exists());
         updater.set_channel(Channel::Ga).unwrap();
@@ -392,7 +399,10 @@ mod tests {
             .into_iter()
             .map(|v| Version::parse(v).unwrap())
             .collect();
-        assert_eq!(newest(&versions, Channel::Ga).unwrap().to_string(), "998.0.0");
+        assert_eq!(
+            newest(&versions, Channel::Ga).unwrap().to_string(),
+            "998.0.0"
+        );
         assert_eq!(
             newest(&versions, Channel::Beta).unwrap().to_string(),
             "999.0.0-beta.1"

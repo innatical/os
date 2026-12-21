@@ -3,7 +3,7 @@ use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 use innos::revoke::List;
 use serde::Deserialize;
 
-pub const UPDATES: &str = "/var/lib/innatical/shell-ui";
+pub const UPDATES: &str = "/var/lib/innos/shell-ui";
 
 #[derive(Deserialize)]
 struct Installed {

@@ -1,4 +1,4 @@
-package innatical:os@0.1.0;
+package innos:os@0.1.0;
 
 /// The app's own database. Each app gets a private SQLite file that is
 /// included in its backups.

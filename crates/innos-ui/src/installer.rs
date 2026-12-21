@@ -222,7 +222,7 @@ fn options(disk: &Disk, min: u64, unlocked: &HashMap<String, Option<u64>>) -> Op
             let Some(shrink_to) = shrink_to else {
                 if encrypted {
                     blocked.push(format!(
-                        "{name} doesn't have enough free space to make room. innatical OS needs {}.",
+                        "{name} doesn't have enough free space to make room. innaticalOS needs {}.",
                         bytes(need as f64)
                     ));
                 }
@@ -231,7 +231,7 @@ fn options(disk: &Disk, min: u64, unlocked: &HashMap<String, Option<u64>>) -> Op
             let most = part.size.saturating_sub(shrink_to);
             if most < need {
                 blocked.push(format!(
-                    "{name} doesn't have enough free space to make room. innatical OS needs {}.",
+                    "{name} doesn't have enough free space to make room. innaticalOS needs {}.",
                     bytes(need as f64)
                 ));
                 continue;
@@ -601,9 +601,9 @@ impl Installer {
         }
         let mut intro = None;
         match &self.probe {
-            None => intro = Some("Looking for innatical OS on this computer…".into()),
+            None => intro = Some("Looking for innaticalOS on this computer…".into()),
             Some(probe) if probe.installs.is_empty() => {
-                body = body.child(div().text_color(theme.mist).child("innatical OS isn't installed on any disk in this computer."));
+                body = body.child(div().text_color(theme.mist).child("innaticalOS isn't installed on any disk in this computer."));
             }
             Some(probe) => {
                 intro = Some("Your files, apps and accounts stay as they are.".into());
@@ -666,7 +666,7 @@ impl Installer {
                 .children(self.unlock_problem.clone().map(|p| problem(p, theme)));
             return card(
                 install.name(),
-                Some("This disk is encrypted. Enter the recovery key you saved when you installed innatical OS.".into()),
+                Some("This disk is encrypted. Enter the recovery key you saved when you installed innaticalOS.".into()),
                 top,
                 body.into_any_element(),
                 theme,
@@ -694,7 +694,7 @@ impl Installer {
             if found.newer {
                 "Installs the new version next to the current one and repairs the boot loader. You can still start the current version by holding Space as the computer starts.".into()
             } else {
-                "Copies innatical OS from this USB again and repairs the boot loader.".into()
+                "Copies innaticalOS from this USB again and repairs the boot loader.".into()
             },
         ));
         lines = lines.child(line("folder", "Your files, apps, accounts and Wi-Fi networks stay.".into()));
@@ -1000,7 +1000,7 @@ impl Installer {
                         div()
                             .text_size(px(14.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("Space for innatical OS: {}", bytes(self.chosen_size(range) as f64))),
+                            .child(format!("Space for innaticalOS: {}", bytes(self.chosen_size(range) as f64))),
                     )
                     .child(self.slider(range, theme, cx)),
             );
@@ -1055,7 +1055,7 @@ impl Installer {
         let disk_line = if choice.erases {
             choice.detail.clone()
         } else {
-            format!("innatical OS gets {} on {}. {}", bytes(size as f64), disk.name(), choice.detail)
+            format!("innaticalOS gets {} on {}. {}", bytes(size as f64), disk.name(), choice.detail)
         };
         let lock_line = if tpm {
             "The disk is encrypted and unlocks itself on this computer. You'll get a recovery key in case that ever stops working."
@@ -1179,7 +1179,7 @@ fn mok_steps(theme: &Theme) -> AnyElement {
                 .child(div().flex_none().w(px(16.)).text_color(theme.mist).child(format!("{}.", n + 1)))
                 .child(div().flex_1().min_w_0().child(text))
         }))
-        .child(div().text_color(theme.mist).child("This lets the computer trust innatical OS's boot files. It only happens once."))
+        .child(div().text_color(theme.mist).child("This lets the computer trust innaticalOS's boot files. It only happens once."))
         .into_any_element()
 }
 
@@ -1239,7 +1239,7 @@ impl Render for Installer {
                     })
                     .children(self.problem.clone().map(|p| problem(p, &theme)));
                 card(
-                    "Install innatical OS",
+                    "Install innaticalOS",
                     Some("It takes about ten minutes. Pick a disk now, and you'll set up your account after it restarts.".into()),
                     Vec::new(),
                     body.into_any_element(),
@@ -1268,9 +1268,9 @@ impl Render for Installer {
                     )
                     .child(div().text_size(px(14.)).text_color(theme.mist).child(label));
                 let title = match self.kind() {
-                    "update" => "Updating innatical OS",
-                    "repair" => "Repairing innatical OS",
-                    _ => "Installing innatical OS",
+                    "update" => "Updating innaticalOS",
+                    "repair" => "Repairing innaticalOS",
+                    _ => "Installing innaticalOS",
                 };
                 card(title, Some(if self.setup { "Keep this computer on and plugged in until it's done." } else { "Keep the USB in until it's done." }.into()), self.top(None, &theme, cx), body.into_any_element(), &theme)
             }
@@ -1292,10 +1292,10 @@ impl Render for Installer {
                             .on_click(cx.listener(|this, _, _, cx| this.send(json!({ "type": "reboot" }), cx))),
                     );
                 let (title, intro) = match self.kind() {
-                    "update" => ("innatical OS is updated", "Take out the USB, then restart."),
-                    "repair" => ("innatical OS is repaired", "Take out the USB, then restart."),
-                    _ if self.setup => ("innatical OS is installed", "Restart, and you'll set up your account next."),
-                    _ => ("innatical OS is installed", "Take out the USB, then restart. You'll set up your account next."),
+                    "update" => ("innaticalOS is updated", "Take out the USB, then restart."),
+                    "repair" => ("innaticalOS is repaired", "Take out the USB, then restart."),
+                    _ if self.setup => ("innaticalOS is installed", "Restart, and you'll set up your account next."),
+                    _ => ("innaticalOS is installed", "Take out the USB, then restart. You'll set up your account next."),
                 };
                 card(
                     title,

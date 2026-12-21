@@ -338,7 +338,7 @@ impl Render for Greeter {
                                 .w_full()
                                 .max_w(px(1152.))
                                 .mx_auto()
-                                .child(wordmark(Some("OS"), theme.accent.color)),
+                                .child(wordmark(&theme)),
                         ),
                     )
                     .child(

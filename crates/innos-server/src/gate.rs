@@ -44,20 +44,20 @@ pub(crate) const OURS: &str = "__Host-innos_";
 const SERVICE_VISIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const DASHBOARD_VISIT: Duration = Duration::from_secs(12 * 60 * 60);
 const CONNECT: Duration = Duration::from_secs(10);
-const CALLBACK: &str = "/_innatical/callback";
-const LOGOUT: &str = "/_innatical/logout";
-const CONFIRM: &str = "/_innatical/confirm";
-const CONFIRMED: &str = "/_innatical/confirmed";
-const CLOSE: &str = "/_innatical/close.js";
-const EMBED: &str = "/_innatical/embed/";
-pub(crate) const ENTER: &str = "/_innatical/enter";
-pub(crate) const SOCKET: &str = "/_innatical/socket";
-pub(crate) const HOLDER: &str = "/_innatical/holder";
+const CALLBACK: &str = "/_innos/callback";
+const LOGOUT: &str = "/_innos/logout";
+const CONFIRM: &str = "/_innos/confirm";
+const CONFIRMED: &str = "/_innos/confirmed";
+const CLOSE: &str = "/_innos/close.js";
+const EMBED: &str = "/_innos/embed/";
+pub(crate) const ENTER: &str = "/_innos/enter";
+pub(crate) const SOCKET: &str = "/_innos/socket";
+pub(crate) const HOLDER: &str = "/_innos/holder";
 const TICKET: Duration = Duration::from_secs(60);
 const CONFIRMED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Confirmed</title>\
-<p>Confirmed. You can close this window.</p><script src=\"/_innatical/close.js\"></script>";
-const CLOSE_SCRIPT: &str = "new BroadcastChannel(\"innatical-confirm\").postMessage(\"innatical-confirmed\");\
-window.opener?.postMessage(\"innatical-confirmed\", location.origin);\
+<p>Confirmed. You can close this window.</p><script src=\"/_innos/close.js\"></script>";
+const CLOSE_SCRIPT: &str = "new BroadcastChannel(\"innos-confirm\").postMessage(\"innos-confirmed\");\
+window.opener?.postMessage(\"innos-confirmed\", location.origin);\
 window.close();";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -638,7 +638,7 @@ pub(crate) fn ticket(uri: &Uri) -> Option<&str> {
 
 fn home_only(link: &Link) -> Response {
     let text = format!(
-        "This service streams its screen, which can't go through innatical Cloud.\n\n\
+        "This service streams its screen, which can't go through innaticalCloud.\n\n\
          At home, use https://local.{}.\n",
         link.address
     );
@@ -650,7 +650,7 @@ fn no_video(response: Response, via: Via, link: &Link) -> Response {
         return response;
     }
     let text = format!(
-        "Video can't be streamed through innatical Cloud.\n\n\
+        "Video can't be streamed through innaticalCloud.\n\n\
          At home, use https://local.{}, or allow this service on your home network.\n",
         link.address
     );

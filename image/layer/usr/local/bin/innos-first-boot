@@ -6,5 +6,5 @@ grep -qw boot=live /proc/cmdline || exit 0
 status http://desktop/api/status | grep -q '"setup_required":true' || exit 0
 code=$(cat /var/lib/innos/setup-code)
 status -f -o /dev/null -X POST -H 'Content-Type: application/json' \
-    -d "{\"code\":\"$code\",\"username\":\"demo\",\"password\":\"innatical-demo\"}" \
+    -d "{\"code\":\"$code\",\"username\":\"demo\",\"password\":\"innos-demo\"}" \
     http://desktop/api/setup

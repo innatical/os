@@ -14,7 +14,7 @@ use crate::revoke::Revocations;
 
 const RELEASES: &str = "https://api.github.com/repos/innatical/os/releases?per_page=100";
 pub const DOWNLOAD: &str = "https://github.com/innatical/os/releases/download";
-const CONTEXT: &[u8] = b"innatical os\n";
+const CONTEXT: &[u8] = b"innos/release/v1\n";
 const KEY: &str = include_str!("os.pub");
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -266,7 +266,7 @@ async fn follow(url: &str) -> Result<Bytes, String> {
     let mut uri: Uri = url.parse().map_err(|_| format!("{url} isn't a URL"))?;
     for _ in 0..5 {
         let request = Request::get(&uri)
-            .header(header::USER_AGENT, "innatical-os")
+            .header(header::USER_AGENT, "innos")
             .body(Empty::<Bytes>::new())
             .map_err(|e| e.to_string())?;
         let response = client
@@ -399,7 +399,10 @@ mod tests {
         assert_eq!(v("26.50.0-beta.3+server"), v("26.50.0-beta.3"));
         assert!(v("26.50.0+desktop") > v("26.50.0-beta.3+server"));
         assert_eq!(v("26.50.0-beta.3+server").to_string(), "26.50.0-beta.3");
-        assert_eq!(v("26.50.0-beta.3+server.installer").tag(), "v26.50.0-beta.3+server.installer");
+        assert_eq!(
+            v("26.50.0-beta.3+server.installer").tag(),
+            "v26.50.0-beta.3+server.installer"
+        );
         assert_eq!(v("26.50.0").tag(), "v26.50.0");
         assert!(Version::parse("26.50.0+").is_none());
         assert!(Version::parse("26.50.0+ser-ver").is_none());

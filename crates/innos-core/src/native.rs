@@ -34,8 +34,8 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
-use exports::innatical::os::{app, widgets};
-use innatical::os::{
+use exports::innos::os::{app, widgets};
+use innos::os::{
     daemon, files as folder, identity, locale, log, notify, schedule, settings, storage, ui,
 };
 
@@ -422,7 +422,7 @@ impl Native {
         if previous.as_deref() != Some(loaded.manifest.version.as_str()) {
             let (mut store, bindings) = self.instance(&loaded, None).await?;
             bindings
-                .innatical_os_app()
+                .innos_os_app()
                 .call_upgrade(&mut store, previous.as_deref())
                 .await
                 .map_err(failed)?
@@ -628,7 +628,7 @@ impl Native {
         let loaded = self.get(id)?;
         let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let context = app::Context { route, state };
-        let app = bindings.innatical_os_app();
+        let app = bindings.innos_os_app();
         let screen = match event {
             None => app.call_view(&mut store, &context).await,
             Some(event) => app.call_handle(&mut store, &context, &event.into()).await,
@@ -647,7 +647,7 @@ impl Native {
         let loaded = self.get(id)?;
         let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let found = bindings
-            .innatical_os_search()
+            .innos_os_search()
             .call_find(&mut store, query)
             .await
             .map_err(failed)?;
@@ -671,7 +671,7 @@ impl Native {
         };
         let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let widget = bindings
-            .innatical_os_widgets()
+            .innos_os_widgets()
             .call_render(&mut store, name, size)
             .await
             .map_err(failed)?
@@ -689,7 +689,7 @@ impl Native {
         let loaded = self.get(id)?;
         let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
         let route = bindings
-            .innatical_os_widgets()
+            .innos_os_widgets()
             .call_handle(&mut store, name, &event.into())
             .await
             .map_err(failed)?

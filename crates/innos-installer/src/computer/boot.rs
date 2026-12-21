@@ -1,8 +1,8 @@
 use std::io::{Read, Seek, SeekFrom};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
-pub const NAME: &str = "innatical OS setup";
+pub const NAME: &str = "innaticalOS setup";
 pub const LOADER_PC: &str = r"\EFI\boot\bootx64.efi";
 pub const LOADER_ARM: &str = r"\EFI\boot\bootaa64.efi";
 
@@ -38,8 +38,11 @@ pub fn find(disk: &mut (impl Read + Seek), sector: u64, guid: [u8; 16]) -> Resul
     if &header[..8] != b"EFI PART" {
         bail!("The disk's partition table isn't readable.");
     }
-    let long = |at: usize, from: &[u8]| u64::from_le_bytes(from[at..at + 8].try_into().expect("eight bytes"));
-    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("four bytes")) as usize;
+    let long = |at: usize, from: &[u8]| {
+        u64::from_le_bytes(from[at..at + 8].try_into().expect("eight bytes"))
+    };
+    let word =
+        |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("four bytes")) as usize;
     let (count, size) = (word(80), word(84));
     if !(128..=4096).contains(&size) || count > 4096 {
         bail!("The disk's partition table isn't readable.");
@@ -53,13 +56,23 @@ pub fn find(disk: &mut (impl Read + Seek), sector: u64, guid: [u8; 16]) -> Resul
         .position(|e| e[16..32] == guid)
         .map(|i| {
             let entry = &table[i * size..];
-            Slot { number: i as u32 + 1, first: long(32, entry), last: long(40, entry), guid }
+            Slot {
+                number: i as u32 + 1,
+                first: long(32, entry),
+                last: long(40, entry),
+                guid,
+            }
         })
         .context("The new partition isn't in the disk's table.")
 }
 
 pub fn entry(slot: &Slot, loader: &str) -> Vec<u8> {
-    let wide = |text: &str| text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
     let mut path = vec![4, 1, 42, 0];
     path.extend(slot.number.to_le_bytes());
     path.extend(slot.first.to_le_bytes());
@@ -79,7 +92,11 @@ pub fn entry(slot: &Slot, loader: &str) -> Vec<u8> {
 }
 
 pub fn is_ours(entry: &[u8]) -> bool {
-    let name: Vec<u8> = NAME.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let name: Vec<u8> = NAME
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
     entry.get(6..).is_some_and(|rest| rest.starts_with(&name))
 }
 
@@ -97,7 +114,10 @@ pub fn add(firmware: &impl Firmware, slot: &Slot, loader: &str) -> Result<u16> {
     forget(firmware, None)?;
     let mut number = 0;
     while firmware.read(&variable(number))?.is_some() {
-        number = number.checked_add(1).filter(|n| *n < 0x1000).context("This computer has no room for another boot entry.")?;
+        number = number
+            .checked_add(1)
+            .filter(|n| *n < 0x1000)
+            .context("This computer has no room for another boot entry.")?;
     }
     firmware.write(&variable(number), &entry(slot, loader))?;
     let mut order = order(&firmware.read("BootOrder")?.unwrap_or_default());
@@ -110,7 +130,11 @@ pub fn forget(firmware: &impl Firmware, number: Option<u16>) -> Result<()> {
     let order = order(&firmware.read("BootOrder")?.unwrap_or_default());
     let mut gone = Vec::new();
     for number in order.iter().copied().chain(number) {
-        if !gone.contains(&number) && firmware.read(&variable(number))?.is_some_and(|e| is_ours(&e)) {
+        if !gone.contains(&number)
+            && firmware
+                .read(&variable(number))?
+                .is_some_and(|e| is_ours(&e))
+        {
             gone.push(number);
         }
     }
@@ -119,21 +143,33 @@ pub fn forget(firmware: &impl Firmware, number: Option<u16>) -> Result<()> {
     }
     let left: Vec<u16> = order.into_iter().filter(|n| !gone.contains(n)).collect();
     firmware.write("BootOrder", &order_bytes(&left))?;
-    if firmware.read("BootNext")?.is_some_and(|next| self::order(&next).first().is_some_and(|n| gone.contains(n))) {
+    if firmware
+        .read("BootNext")?
+        .is_some_and(|next| self::order(&next).first().is_some_and(|n| gone.contains(n)))
+    {
         firmware.write("BootNext", &[])?;
     }
-    gone.into_iter().try_for_each(|number| firmware.write(&variable(number), &[]))
+    gone.into_iter()
+        .try_for_each(|number| firmware.write(&variable(number), &[]))
 }
 
 pub fn once(firmware: &impl Firmware, number: u16) -> Result<()> {
-    if !firmware.read(&variable(number))?.is_some_and(|e| is_ours(&e)) {
+    if !firmware
+        .read(&variable(number))?
+        .is_some_and(|e| is_ours(&e))
+    {
         bail!("This computer forgot the setup's boot entry. Undo this and start again.");
     }
     firmware.write("BootNext", &number.to_le_bytes())
 }
 
 pub fn order(bytes: &[u8]) -> Vec<u16> {
-    bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect()
 }
 
 pub fn order_bytes(order: &[u16]) -> Vec<u8> {
@@ -150,7 +186,13 @@ mod tests {
 
     #[test]
     fn guids_are_mixed_endian() {
-        assert_eq!(guid(ID).unwrap(), [0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]);
+        assert_eq!(
+            guid(ID).unwrap(),
+            [
+                0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e,
+                0xc9, 0x3b
+            ]
+        );
         assert!(guid("nope").is_err());
     }
 
@@ -197,7 +239,12 @@ mod tests {
         let firmware = Fake::default();
         firmware.write("Boot0000", b"\x01\0\0\0\0\0W\0").unwrap();
         firmware.write("BootOrder", &order_bytes(&[0])).unwrap();
-        let slot = Slot { number: 5, first: 2048, last: 4095, guid: guid(ID).unwrap() };
+        let slot = Slot {
+            number: 5,
+            first: 2048,
+            last: 4095,
+            guid: guid(ID).unwrap(),
+        };
         let number = add(&firmware, &slot, LOADER_PC).unwrap();
         assert_eq!(number, 1);
         assert_eq!(add(&firmware, &slot, LOADER_PC).unwrap(), 1);
@@ -213,14 +260,25 @@ mod tests {
 
     #[test]
     fn entries_follow_the_uefi_layout() {
-        let bytes = entry(&Slot { number: 5, first: 2048, last: 4095, guid: guid(ID).unwrap() }, LOADER_PC);
+        let bytes = entry(
+            &Slot {
+                number: 5,
+                first: 2048,
+                last: 4095,
+                guid: guid(ID).unwrap(),
+            },
+            LOADER_PC,
+        );
         assert_eq!(bytes[..4], [1, 0, 0, 0]);
         let path = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
         let start = 6 + (NAME.len() + 1) * 2;
         assert_eq!(bytes.len(), start + path);
         assert_eq!(bytes[start..start + 8], [4, 1, 42, 0, 5, 0, 0, 0]);
         assert_eq!(bytes[start + 16..start + 24], 2048u64.to_le_bytes());
-        assert_eq!(bytes[start + 40..start + 46], [2, 2, 4, 4, (LOADER_PC.len() as u8 + 1) * 2 + 4, 0]);
+        assert_eq!(
+            bytes[start + 40..start + 46],
+            [2, 2, 4, 4, (LOADER_PC.len() as u8 + 1) * 2 + 4, 0]
+        );
         assert!(bytes.ends_with(&[0x7f, 0xff, 4, 0]));
         assert!(is_ours(&bytes) && !is_ours(b"\x01\0\0\0\0\0W\0i\0n\0"));
         assert_eq!(order(&order_bytes(&[0, 3, 0x1a])), [0, 3, 0x1a]);

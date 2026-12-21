@@ -48,7 +48,7 @@ const EDITIONS: [(&str, &str, &str, &str, [&str; 3]); 3] = [
         [
             "Installable services",
             "Files and backups",
-            "innatical Cloud access",
+            "innaticalCloud access",
         ],
     ),
     (
@@ -498,7 +498,7 @@ impl Render for Updates {
                             .text_size(px(15.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.mist)
-                            .child("innatical OS"),
+                            .child("innaticalOS"),
                     )
                     .child(
                         display(60., 60.)

@@ -32,7 +32,7 @@ use innos::{
     update::{self, Channel},
 };
 
-const CONTEXT: &[u8] = b"innatical desktop\n";
+const CONTEXT: &[u8] = b"innos/ui/v1\n";
 const MAX_MANIFEST: usize = 256 * 1024;
 const MAX_SIGNATURE: usize = 8 * 1024;
 const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -335,7 +335,7 @@ async fn file(
 fn waiting() -> Response {
     let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-        <meta http-equiv=\"refresh\" content=\"15\">\n<title>innatical</title>\n\
+        <meta http-equiv=\"refresh\" content=\"15\">\ntitle>/title>\n\
         </head>\n<body>\n<h1>Almost ready</h1>\n\
         <p>This server is still downloading its interface. This page reloads on its own once it's done.</p>\n\
         </body>\n</html>\n";
@@ -370,7 +370,7 @@ fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response 
 <style>{CANVAS}</style>
 <script type="module" src="{base}/{ENTRY}"></script>
 </head>
-<body><div id="loading" role="status" aria-label="Loading"><i></i><p>innatical couldn't start. Reload the page to try again.</p></div></body>
+<body><div id="loading" role="status" aria-label="Loading"><i></i><p>innaticalOS couldn't start. Reload the page to try again.</p></div></body>
 </html>
 "#
     );

@@ -68,7 +68,7 @@ Package: *nvidia* libcuda* libnvcuvid* libnvoptix* libxnvctrl* xserver-xorg-vide
 Pin: origin developer.download.nvidia.com
 Pin-Priority: 1001
 PREF
-    install -D -m 0644 /os/image/base/secure-boot.der config/includes.chroot/usr/share/innatical/secure-boot.der
+    install -D -m 0644 /os/image/base/secure-boot.der config/includes.chroot/usr/share/innos/secure-boot.der
     if [ -f /keys/secure-boot.key ]; then
         install -D -m 0600 /keys/secure-boot.key config/includes.chroot_before_packages/var/lib/dkms/mok.key
         install -D -m 0644 /os/image/base/secure-boot.der config/includes.chroot_before_packages/var/lib/dkms/mok.pub
@@ -81,7 +81,7 @@ set -e
 grep -Rl nouveau /etc/modprobe.d /etc/nvidia /lib/modprobe.d /usr/lib/modprobe.d 2>/dev/null | xargs -r sed -i '/nouveau/d'
 module=$(find /lib/modules -name 'nvidia.ko*' | head -n 1)
 [ -n "$module" ]
-if [ -f /var/lib/dkms/mok.pub ] && cmp -s /var/lib/dkms/mok.pub /usr/share/innatical/secure-boot.der; then
+if [ -f /var/lib/dkms/mok.pub ] && cmp -s /var/lib/dkms/mok.pub /usr/share/innos/secure-boot.der; then
     modinfo -F signer "$module" | grep -q innatical
 fi
 rm -f /var/lib/dkms/mok.key
@@ -95,11 +95,11 @@ if [ "$arch" = amd64 ]; then
     open="modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm,nvidia_current,nvidia_current_drm,nvidia_current_modeset,nvidia_current_uvm"
     nvidia="modprobe.blacklist=nouveau nvidia-drm.modeset=1 nvidia-drm.fbdev=1 nvidia-current-drm.modeset=1 nvidia-current-drm.fbdev=1"
     cat > /tmp/entries <<ENTRIES
-menuentry "innatical OS" {
+menuentry "innaticalOS" {
 	linux @KERNEL_LIVE@ @APPEND_LIVE@ $open
 	initrd @INITRD_LIVE@
 }
-menuentry "innatical OS (NVIDIA driver)" {
+menuentry "innaticalOS (NVIDIA driver)" {
 	linux @KERNEL_LIVE@ @APPEND_LIVE@ $nvidia
 	initrd @INITRD_LIVE@
 }
@@ -108,14 +108,14 @@ ENTRIES
     cp -r /usr/share/live/build/bootloaders/isolinux /usr/share/live/build/bootloaders/syslinux_common config/bootloaders/
     cat > config/bootloaders/syslinux_common/live.cfg.in <<LIVE
 label live-@FLAVOUR@
-	menu label ^innatical OS
+	menu label ^innaticalOS
 	menu default
 	linux @LINUX@
 	initrd @INITRD@
 	append @APPEND_LIVE@ $open
 
 label live-@FLAVOUR@-nvidia
-	menu label innatical OS (^NVIDIA driver)
+	menu label innaticalOS (^NVIDIA driver)
 	linux @LINUX@
 	initrd @INITRD@
 	append @APPEND_LIVE@ $nvidia

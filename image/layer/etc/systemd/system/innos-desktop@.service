@@ -1,5 +1,5 @@
 [Unit]
-Description=innatical desktop for %i
+Description=innaticalOS desktop for %i
 After=systemd-user-sessions.service getty@tty1.service innos-first-boot.service innos-gpu.service
 Requires=innos-first-boot.service
 Conflicts=getty@tty1.service innos-desktop.service

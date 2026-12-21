@@ -5,7 +5,7 @@ check() {
 }
 
 depends() {
-    echo systemd systemd-ask-password systemd-pcrphase dm crypt tpm2-tss btrfs
+    echo systemd systemd-ask-password systemd-pcrextend dm crypt tpm2-tss btrfs
 }
 
 installkernel() {
@@ -25,19 +25,19 @@ install() {
             fi
         done
         if [ -z "$found" ]; then
-            dfatal "innatical: $tool is missing"
+            dfatal "innos: $tool is missing"
             return 1
         fi
     done
     inst_simple /usr/local/bin/innos-diskd /usr/bin/innos-diskd
-    inst_simple /usr/share/innatical/secure-boot.der
-    inst_simple /usr/lib/innatical/version
-    inst_simple /usr/lib/innatical/cmdline
-    inst_simple "$moddir/innatical-root.sh" /usr/bin/innatical-root
-    for unit in innos-unlock innatical-root; do
+    inst_simple /usr/share/innos/secure-boot.der
+    inst_simple /usr/lib/innos/version
+    inst_simple /usr/lib/innos/cmdline
+    inst_simple "$moddir/innos-root.sh" /usr/bin/innos-root
+    for unit in innos-unlock innos-root; do
         inst_simple "$moddir/$unit.service" "$systemdsystemunitdir/$unit.service"
     done
     mkdir -p "$initdir$systemdsystemunitdir/initrd-root-device.target.wants" "$initdir$systemdsystemunitdir/initrd-root-fs.target.wants"
     ln_r "$systemdsystemunitdir/innos-unlock.service" "$systemdsystemunitdir/initrd-root-device.target.wants/innos-unlock.service"
-    ln_r "$systemdsystemunitdir/innatical-root.service" "$systemdsystemunitdir/initrd-root-fs.target.wants/innatical-root.service"
+    ln_r "$systemdsystemunitdir/innos-root.service" "$systemdsystemunitdir/initrd-root-fs.target.wants/innos-root.service"
 }

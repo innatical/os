@@ -22,7 +22,7 @@ const ESP_DIR: &str = "/run/innos/repair-esp";
 const CARRIED: [&str; 16] = [
     "var/lib/innos",
     "var/lib/bluetooth",
-    "etc/innatical",
+    "etc/innos",
     "etc/fstab",
     "etc/machine-id",
     "etc/hostname",
@@ -48,19 +48,32 @@ pub struct Found {
 }
 
 pub fn usb_version() -> Result<String> {
-    Ok(fs::read_to_string("/usr/lib/innatical/version").map_err(|e| format!("image version: {e}"))?.trim().to_owned())
+    Ok(fs::read_to_string("/usr/lib/innos/version")
+        .map_err(|e| format!("image version: {e}"))?
+        .trim()
+        .to_owned())
 }
 
 fn find(partition: &str) -> Result<Install> {
-    disks::probe()?.installs.into_iter().find(|i| i.partition == partition).ok_or_else(|| "That install is gone.".into())
+    disks::probe()?
+        .installs
+        .into_iter()
+        .find(|i| i.partition == partition)
+        .ok_or_else(|| "That install is gone.".into())
 }
 
 /// Encrypted installs only open with the recovery key here: the TPM is sealed to the installed boot chain, never this USB.
-fn open(install: &Install, recovery_key: Option<&Secret>, readonly: bool) -> Result<Option<String>> {
+fn open(
+    install: &Install,
+    recovery_key: Option<&Secret>,
+    readonly: bool,
+) -> Result<Option<String>> {
     if !install.encrypted {
         return Ok(Some(install.partition.clone()));
     }
-    let Some(key) = recovery_key else { return Ok(None) };
+    let Some(key) = recovery_key else {
+        return Ok(None);
+    };
     luks::attach(MAPPER, &install.partition, key, readonly)?;
     Ok(Some(format!("/dev/mapper/{MAPPER}")))
 }
@@ -77,7 +90,13 @@ pub fn inspect(partition: &str, recovery_key: Option<&Secret>) -> Result<Found> 
     let usb = usb_version()?;
     install::teardown();
     let Some(device) = open(&install, recovery_key, true)? else {
-        return Ok(Found { locked: true, versions: Vec::new(), usb, newer: false, older: false });
+        return Ok(Found {
+            locked: true,
+            versions: Vec::new(),
+            usb,
+            newer: false,
+            older: false,
+        });
     };
     let result = mount(&device, true).map(|()| image::versions(DISK));
     install::teardown();
@@ -92,7 +111,12 @@ pub fn inspect(partition: &str, recovery_key: Option<&Secret>) -> Result<Found> 
     })
 }
 
-pub fn start(partition: String, recovery_key: Option<Secret>, reset: bool, status: Arc<Mutex<Status>>) -> Result<()> {
+pub fn start(
+    partition: String,
+    recovery_key: Option<Secret>,
+    reset: bool,
+    status: Arc<Mutex<Status>>,
+) -> Result<()> {
     let job = Job::begin(&status, Kind::Repair, "Unlocking the disk")?;
     thread::spawn(move || {
         let result = repair(&job, &partition, recovery_key.as_ref(), reset);
@@ -110,15 +134,25 @@ fn repair(job: &Job, partition: &str, recovery_key: Option<&Secret>, reset: bool
         return Err("Start this computer from the USB in UEFI mode to repair it.".into());
     }
     let install = find(partition)?;
-    let boot = install.boot.clone().ok_or("The install's boot partition is missing, so it can't be repaired from here.")?;
-    let esp = install.esp.clone().ok_or("The install's EFI partition is missing, so it can't be repaired from here.")?;
+    let boot = install
+        .boot
+        .clone()
+        .ok_or("The install's boot partition is missing, so it can't be repaired from here.")?;
+    let esp = install
+        .esp
+        .clone()
+        .ok_or("The install's EFI partition is missing, so it can't be repaired from here.")?;
     let usb = usb_version()?;
     install::teardown();
-    let device = open(&install, recovery_key, false)?.ok_or("Enter the recovery key to unlock the disk.")?;
+    let device =
+        open(&install, recovery_key, false)?.ok_or("Enter the recovery key to unlock the disk.")?;
     mount(&device, false)?;
     for subvolume in image::SUBVOLUMES {
         if !Path::new(&format!("{DISK}/{subvolume}")).exists() {
-            run("btrfs", &["subvolume", "create", &format!("{DISK}/{subvolume}")])?;
+            run(
+                "btrfs",
+                &["subvolume", "create", &format!("{DISK}/{subvolume}")],
+            )?;
         }
     }
     for dir in ["upper", "work"] {
@@ -135,16 +169,38 @@ fn repair(job: &Job, partition: &str, recovery_key: Option<&Secret>, reset: bool
     job.status.lock().unwrap().kind = if updating { Kind::Update } else { Kind::Repair };
 
     job.step("Saving a snapshot of the system", 0.03);
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    image::snapshot(DISK, &format!("state-{}-{stamp}", installed.first().map_or("none", String::as_str)))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    image::snapshot(
+        DISK,
+        &format!(
+            "state-{}-{stamp}",
+            installed.first().map_or("none", String::as_str)
+        ),
+    )?;
     if reset {
         job.step("Resetting system settings", 0.05);
         reset_state()?;
     }
 
-    job.step(if updating { "Copying the new version" } else { "Copying innatical OS" }, 0.08);
+    job.step(
+        if updating {
+            "Copying the new version"
+        } else {
+            "Copying innaticalOS"
+        },
+        0.08,
+    );
     let layers = image::layers_in(MEDIUM)?;
-    image::store(DISK, &Image { version: usb.clone(), layers }, |done| job.progress(0.08 + 0.6 * done))?;
+    image::store(
+        DISK,
+        &Image {
+            version: usb.clone(),
+            layers,
+        },
+        |done| job.progress(0.08 + 0.6 * done),
+    )?;
 
     job.step("Repairing the boot loader", 0.7);
     let _ = attempt("fsck.vfat", &["-a", &esp]);
@@ -153,23 +209,38 @@ fn repair(job: &Job, partition: &str, recovery_key: Option<&Secret>, reset: bool
         let _ = attempt("fsck.vfat", &["-a", &boot]);
     } else {
         run("mkfs.vfat", &["-F", "32", "-n", "INNOS-BOOT", &boot])?;
-        run("sgdisk", &["-t", &format!("{}:ea00", number(&boot)?), &install.disk])?;
+        run(
+            "sgdisk",
+            &["-t", &format!("{}:ea00", number(&boot)?), &install.disk],
+        )?;
     }
     for (partition, dir) in [(&boot, BOOT_DIR), (&esp, ESP_DIR)] {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         run("mount", &[partition.as_str(), dir])?;
     }
-    image::write_file(&format!("{DISK}/@state/upper/etc/fstab"), &install::fstab(&boot, &esp)?)?;
+    image::write_file(
+        &format!("{DISK}/@state/upper/etc/fstab"),
+        &install::fstab(&boot, &esp)?,
+    )?;
     let dir = format!("{DISK}/@system/{usb}");
     let list = fs::read_to_string(format!("{dir}/layers")).map_err(|e| e.to_string())?;
-    let layers: Vec<String> = list.split_whitespace().map(|l| format!("{dir}/{l}")).collect();
+    let layers: Vec<String> = list
+        .split_whitespace()
+        .map(|l| format!("{dir}/{l}"))
+        .collect();
     let source = boot::Source::Layers(&layers);
     let windows = Path::new(&format!("{ESP_DIR}/EFI/Microsoft/Boot/bootmgfw.efi")).exists();
     boot::install_loader(&source, ESP_DIR, !windows || boot::has_fallback(ESP_DIR))?;
     boot::install_uki(&source, BOOT_DIR, &usb)?;
-    boot::boot_entry(&install.disk, number(&esp)?.parse().map_err(|_| "bad EFI partition number")?)?;
+    boot::boot_entry(
+        &install.disk,
+        number(&esp)?
+            .parse()
+            .map_err(|_| "bad EFI partition number")?,
+    )?;
     let cert = format!("{}/secure-boot.der", std::env::temp_dir().display());
-    fs::write(&cert, source.read("usr/share/innatical/secure-boot.der")?).map_err(|e| e.to_string())?;
+    fs::write(&cert, source.read("usr/share/innos/secure-boot.der")?)
+        .map_err(|e| e.to_string())?;
     job.status.lock().unwrap().mok = boot::request_mok(&cert)?;
 
     job.step("Finishing", 0.95);
@@ -203,10 +274,20 @@ fn reset_state() -> Result<()> {
                 .map(|n| format!("etc/sudoers.d/{n}")),
         );
     }
-    for path in carried.iter().filter(|p| fs::symlink_metadata(format!("{old}/{p}")).is_ok()) {
-        let out = Command::new("cp").current_dir(&old).args(["-a", "--parents", path.as_str(), &upper]).output().map_err(|e| e.to_string())?;
+    for path in carried
+        .iter()
+        .filter(|p| fs::symlink_metadata(format!("{old}/{p}")).is_ok())
+    {
+        let out = Command::new("cp")
+            .current_dir(&old)
+            .args(["-a", "--parents", path.as_str(), &upper])
+            .output()
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
-            return Err(format!("keeping {path}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "keeping {path}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
     }
     run("rm", &["-rf", &old])

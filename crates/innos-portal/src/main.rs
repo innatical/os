@@ -1,4 +1,4 @@
-//! The desktop portal's file chooser for innatical OS, so Linux apps open and save files with the
+//! The desktop portal's file chooser for innaticalOS, so Linux apps open and save files with the
 //! shell's own picker. It hands each request to the compositor, which shows the picker window.
 
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ use tokio::{
     sync::oneshot,
 };
 use zbus::{
-    DeserializeDict, ObjectPath, ObjectServer, OwnedObjectPath, SerializeDict, Type, connection, interface,
+    DeserializeDict, ObjectPath, ObjectServer, OwnedObjectPath, SerializeDict, Type, connection,
+    interface,
 };
 
 const NAME: &str = "org.freedesktop.impl.portal.desktop.innos";
@@ -54,12 +55,16 @@ fn bytes_path(bytes: &[u8]) -> Option<String> {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
 }
 
 /// Writes a path the way the picker reads it: inside the home folder, as `~/…`.
 fn tilde(path: &str) -> String {
-    let Some(home) = home() else { return path.to_owned() };
+    let Some(home) = home() else {
+        return path.to_owned();
+    };
     let home = home.to_string_lossy().trim_end_matches('/').to_owned();
     match path.strip_prefix(&home) {
         Some("") => "~".to_owned(),
@@ -70,9 +75,10 @@ fn tilde(path: &str) -> String {
 
 fn expand(path: &str) -> Option<String> {
     match path.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            Some(format!("{}{rest}", home()?.to_string_lossy().trim_end_matches('/')))
-        }
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(format!(
+            "{}{rest}",
+            home()?.to_string_lossy().trim_end_matches('/')
+        )),
         _ => path.starts_with('/').then(|| path.to_owned()),
     }
 }
@@ -81,7 +87,9 @@ fn uri(path: &str) -> String {
     let mut out = String::from("file://");
     for b in path.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -93,8 +101,16 @@ fn filters(given: &[Filter]) -> Vec<PickFilter> {
         .iter()
         .map(|Filter(name, patterns)| PickFilter {
             name: name.clone(),
-            globs: patterns.iter().filter(|(k, _)| *k == GLOB).map(|(_, p)| p.clone()).collect(),
-            mimes: patterns.iter().filter(|(k, _)| *k == MIME).map(|(_, p)| p.clone()).collect(),
+            globs: patterns
+                .iter()
+                .filter(|(k, _)| *k == GLOB)
+                .map(|(_, p)| p.clone())
+                .collect(),
+            mimes: patterns
+                .iter()
+                .filter(|(k, _)| *k == MIME)
+                .map(|(_, p)| p.clone())
+                .collect(),
         })
         .collect()
 }
@@ -116,16 +132,25 @@ async fn ask(pick: &Pick) -> Result<Option<Picked>, String> {
     body["type"] = json!("pick_files");
     let mut line = json!({ "seq": 1, "body": body }).to_string();
     line.push('\n');
-    stream.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).await.map_err(|e| e.to_string())?;
-    let reply: serde_json::Value = serde_json::from_str(&reply).map_err(|e| format!("the shell answered oddly: {e}"))?;
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .await
+        .map_err(|e| e.to_string())?;
+    let reply: serde_json::Value =
+        serde_json::from_str(&reply).map_err(|e| format!("the shell answered oddly: {e}"))?;
     if let Some(error) = reply.get("error") {
         return Err(error.as_str().unwrap_or("the shell said no").to_owned());
     }
     match reply.get("ok") {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(ok) => serde_json::from_value(ok.clone()).map(Some).map_err(|e| e.to_string()),
+        Some(ok) => serde_json::from_value(ok.clone())
+            .map(Some)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -143,9 +168,21 @@ impl Request {
     }
 }
 
-async fn run(server: &ObjectServer, handle: OwnedObjectPath, pick: Pick) -> Result<Option<Picked>, String> {
+async fn run(
+    server: &ObjectServer,
+    handle: OwnedObjectPath,
+    pick: Pick,
+) -> Result<Option<Picked>, String> {
     let (cancel, cancelled) = oneshot::channel();
-    let served = server.at(&handle, Request { cancel: Some(cancel) }).await.is_ok();
+    let served = server
+        .at(
+            &handle,
+            Request {
+                cancel: Some(cancel),
+            },
+        )
+        .await
+        .is_ok();
     // Dropping the connection makes the compositor close the picker.
     let answer = tokio::select! {
         answer = ask(&pick) => answer,
@@ -157,7 +194,11 @@ async fn run(server: &ObjectServer, handle: OwnedObjectPath, pick: Pick) -> Resu
     answer
 }
 
-fn finish(answer: Result<Option<Picked>, String>, given: &[Filter], to_uris: impl Fn(Vec<String>) -> Vec<String>) -> (u32, Results) {
+fn finish(
+    answer: Result<Option<Picked>, String>,
+    given: &[Filter],
+    to_uris: impl Fn(Vec<String>) -> Vec<String>,
+) -> (u32, Results) {
     match answer {
         Ok(Some(picked)) => {
             let uris = to_uris(picked.paths.iter().filter_map(|p| expand(p)).collect());
@@ -165,7 +206,13 @@ fn finish(answer: Result<Option<Picked>, String>, given: &[Filter], to_uris: imp
                 return (FAILED, Results::default());
             }
             let current_filter = picked.filter.and_then(|i| given.get(i).cloned());
-            (SUCCESS, Results { uris: Some(uris), current_filter })
+            (
+                SUCCESS,
+                Results {
+                    uris: Some(uris),
+                    current_filter,
+                },
+            )
         }
         Ok(None) => (CANCELLED, Results::default()),
         Err(error) => {
@@ -177,7 +224,10 @@ fn finish(answer: Result<Option<Picked>, String>, given: &[Filter], to_uris: imp
 
 fn base(title: &str, options: &Options, mode: PickMode) -> (Pick, Vec<Filter>) {
     let given = options.filters.clone().unwrap_or_default();
-    let filter = options.current_filter.as_ref().and_then(|f| given.iter().position(|g| g == f));
+    let filter = options
+        .current_filter
+        .as_ref()
+        .and_then(|f| given.iter().position(|g| g == f));
     let mut pick_filters = filters(&given);
     let (filter, given) = match (&options.current_filter, filter) {
         (Some(current), None) => {
@@ -197,7 +247,11 @@ fn base(title: &str, options: &Options, mode: PickMode) -> (Pick, Vec<Filter>) {
         filters: pick_filters,
         filter,
         name: None,
-        folder: options.current_folder.as_deref().and_then(bytes_path).map(|f| tilde(&f)),
+        folder: options
+            .current_folder
+            .as_deref()
+            .and_then(bytes_path)
+            .map(|f| tilde(&f)),
     };
     (pick, given)
 }
@@ -216,11 +270,17 @@ impl FileChooser {
         options: Options,
     ) -> (u32, Results) {
         tracing::info!(app_id, "opening files");
-        let mode = if options.directory == Some(true) { PickMode::Folder } else { PickMode::Open };
+        let mode = if options.directory == Some(true) {
+            PickMode::Folder
+        } else {
+            PickMode::Open
+        };
         let (mut pick, given) = base(title, &options, mode);
         pick.multiple = options.multiple == Some(true);
         let answer = run(server, handle.into(), pick).await;
-        finish(answer, &given, |paths| paths.iter().map(|p| uri(p)).collect())
+        finish(answer, &given, |paths| {
+            paths.iter().map(|p| uri(p)).collect()
+        })
     }
 
     async fn save_file(
@@ -241,7 +301,9 @@ impl FileChooser {
             pick.name = Some(name);
         }
         let answer = run(server, handle.into(), pick).await;
-        finish(answer, &given, |paths| paths.iter().take(1).map(|p| uri(p)).collect())
+        finish(answer, &given, |paths| {
+            paths.iter().take(1).map(|p| uri(p)).collect()
+        })
     }
 
     async fn save_files(
@@ -254,15 +316,25 @@ impl FileChooser {
         options: Options,
     ) -> (u32, Results) {
         tracing::info!(app_id, "saving files into a folder");
-        let names: Vec<String> = options.files.iter().flatten().filter_map(|f| bytes_path(f)).collect();
+        let names: Vec<String> = options
+            .files
+            .iter()
+            .flatten()
+            .filter_map(|f| bytes_path(f))
+            .collect();
         let (mut pick, _) = base(title, &options, PickMode::Folder);
         pick.filters.clear();
         pick.filter = None;
         let answer = run(server, handle.into(), pick).await;
         finish(answer, &[], |folders| {
-            let Some(folder) = folders.first() else { return Vec::new() };
+            let Some(folder) = folders.first() else {
+                return Vec::new();
+            };
             let folder = folder.trim_end_matches('/');
-            names.iter().map(|name| uri(&format!("{folder}/{}", split(name).1))).collect()
+            names
+                .iter()
+                .map(|name| uri(&format!("{folder}/{}", split(name).1)))
+                .collect()
         })
     }
 
@@ -276,9 +348,15 @@ impl FileChooser {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .init();
-    let _connection = connection::Builder::session().name(NAME).serve_at(PATH, FileChooser).build().await?;
+    let _connection = connection::Builder::session()
+        .name(NAME)
+        .serve_at(PATH, FileChooser)
+        .build()
+        .await?;
     tracing::info!("serving {NAME}");
     std::future::pending::<()>().await;
     Ok(())
@@ -294,7 +372,10 @@ mod tests {
         assert_eq!(tilde("/home/sam/Pictures"), "~/Pictures");
         assert_eq!(tilde("/home/sam"), "~");
         assert_eq!(tilde("/home/samuel"), "/home/samuel");
-        assert_eq!(expand("~/Pictures/a b.png").as_deref(), Some("/home/sam/Pictures/a b.png"));
+        assert_eq!(
+            expand("~/Pictures/a b.png").as_deref(),
+            Some("/home/sam/Pictures/a b.png")
+        );
         assert_eq!(expand("/mnt/x").as_deref(), Some("/mnt/x"));
         assert_eq!(expand("relative"), None);
     }
@@ -306,7 +387,10 @@ mod tests {
 
     #[test]
     fn filters_split_globs_from_types() {
-        let given = [Filter("Images".into(), vec![(GLOB, "*.png".into()), (MIME, "image/jpeg".into())])];
+        let given = [Filter(
+            "Images".into(),
+            vec![(GLOB, "*.png".into()), (MIME, "image/jpeg".into())],
+        )];
         let out = filters(&given);
         assert_eq!(out[0].globs, ["*.png"]);
         assert_eq!(out[0].mimes, ["image/jpeg"]);

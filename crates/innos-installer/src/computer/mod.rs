@@ -6,10 +6,10 @@ mod system;
 
 use std::{fs, io::Write, path::Path};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub use system::{SUPPORTED, inspect, name, restart};
+pub use system::{inspect, name, restart, SUPPORTED};
 #[cfg(target_os = "linux")]
 pub use system::{is_helper, serve};
 
@@ -23,7 +23,7 @@ use crate::{
 
 const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
-/// innatical OS's own minimum, its boot partition, and an EFI partition if the disk has none.
+/// innaticalOS's own minimum, its boot partition, and an EFI partition if the disk has none.
 const SMALLEST: u64 = 22 * GIB;
 const KEEP_FREE: u64 = 10 * GIB;
 
@@ -99,16 +99,21 @@ fn setup_size(image: u64) -> u64 {
 impl Computer {
     pub fn blocked(&self) -> Option<String> {
         if !self.uefi {
-            return Some("This PC starts in its old legacy mode, so it needs a USB stick instead.".into());
+            return Some(
+                "This PC starts in its old legacy mode, so it needs a USB stick instead.".into(),
+            );
         }
         if let Some(why) = &self.unsupported {
             return Some(why.clone());
         }
         if !self.gpt {
-            return Some(format!("{}'s disk uses an older layout (MBR), so it needs a USB stick instead.", name()));
+            return Some(format!(
+                "{}'s disk uses an older layout (MBR), so it needs a USB stick instead.",
+                name()
+            ));
         }
         if self.arch == Arch::Arm && self.secure_boot {
-            return Some("innatical OS can't start on this ARM PC while Secure Boot is on.".into());
+            return Some("innaticalOS can't start on this ARM PC while Secure Boot is on.".into());
         }
         None
     }
@@ -118,12 +123,27 @@ impl Computer {
         parts.sort_by_key(|p| p.offset);
         let mut rooms = Vec::new();
         let mut at = MIB;
-        let last = Part { offset: self.disk_size.saturating_sub(MIB), size: 0 };
-        let shrink = if self.can_shrink { down(self.system.size.saturating_sub(self.system_min + keep_free())) } else { 0 };
+        let last = Part {
+            offset: self.disk_size.saturating_sub(MIB),
+            size: 0,
+        };
+        let shrink = if self.can_shrink {
+            down(
+                self.system
+                    .size
+                    .saturating_sub(self.system_min + keep_free()),
+            )
+        } else {
+            0
+        };
         let mut behind_system = false;
         for part in parts.iter().chain([&last]) {
             let (start, end) = (up(at), down(part.offset));
-            rooms.push(Room { end, loose: end.saturating_sub(start), shrink: if behind_system { shrink } else { 0 } });
+            rooms.push(Room {
+                end,
+                loose: end.saturating_sub(start),
+                shrink: if behind_system { shrink } else { 0 },
+            });
             behind_system = part.offset == self.system.offset;
             at = at.max(part.offset + part.size);
         }
@@ -131,10 +151,12 @@ impl Computer {
     }
 
     fn best(&self) -> Option<Room> {
-        self.rooms().into_iter().max_by_key(|r| (r.loose + r.shrink, r.shrink))
+        self.rooms()
+            .into_iter()
+            .max_by_key(|r| (r.loose + r.shrink, r.shrink))
     }
 
-    /// How much space innatical OS can get next to the current system, smallest and largest.
+    /// How much space innaticalOS can get next to the current system, smallest and largest.
     pub fn space(&self, image: u64) -> Result<(u64, u64), String> {
         let setup = setup_size(image);
         self.best()
@@ -152,7 +174,9 @@ impl Computer {
 
     fn missing(&self, setup: u64) -> u64 {
         let have = self.best().map_or(0, |r| r.loose + r.shrink);
-        (SMALLEST + setup).saturating_sub(have).next_multiple_of(GIB)
+        (SMALLEST + setup)
+            .saturating_sub(have)
+            .next_multiple_of(GIB)
     }
 
     pub fn layout(&self, size: u64, image: u64) -> Option<Layout> {
@@ -165,12 +189,16 @@ impl Computer {
         }
         Some(Layout {
             system: (take > 0).then(|| down(self.system.size - take)),
-            setup: Part { offset: room.end - setup, size: setup },
+            setup: Part {
+                offset: room.end - setup,
+                size: setup,
+            },
         })
     }
 
     fn same_disk(&self, other: &Self) -> bool {
-        (&self.disk, self.disk_size, self.system, &self.parts) == (&other.disk, other.disk_size, other.system, &other.parts)
+        (&self.disk, self.disk_size, self.system, &self.parts)
+            == (&other.disk, other.disk_size, other.system, &other.parts)
     }
 }
 
@@ -206,12 +234,16 @@ impl Prepared {
 
 /// Finds an earlier setup that's still waiting, and tidies up after one that went on to install.
 pub fn resume() -> Result<Option<Prepared>> {
-    let Ok(text) = fs::read(system::folder()?.join("prepared.json")) else { return Ok(None) };
+    let Ok(text) = fs::read(system::folder()?.join("prepared.json")) else {
+        return Ok(None);
+    };
     let state: Prepared = serde_json::from_slice(&text)?;
     if !state.ready {
         return Ok(Some(state));
     }
-    let Some(id) = &state.partition else { return Ok(Some(state)) };
+    let Some(id) = &state.partition else {
+        return Ok(Some(state));
+    };
     if system::installed(&state.disk, state.setup)? || !system::exists(id)? {
         system::forget_entry(state.entry)?;
         Prepared::forget()?;
@@ -220,7 +252,14 @@ pub fn resume() -> Result<Option<Prepared>> {
     Ok(Some(state))
 }
 
-pub fn prepare(image: &Path, version: &str, expected: &Computer, space: u64, size: u64, job: &Job) -> Result<Prepared> {
+pub fn prepare(
+    image: &Path,
+    version: &str,
+    expected: &Computer,
+    space: u64,
+    size: u64,
+    job: &Job,
+) -> Result<Prepared> {
     let mut iso = Iso::open(image)?;
     let files = wanted(&iso.text(GRUB)?, &iso.files, expected.arch)?;
     job.start(Phase::Room, 0);
@@ -228,7 +267,9 @@ pub fn prepare(image: &Path, version: &str, expected: &Computer, space: u64, siz
     if !computer.same_disk(expected) {
         bail!("This computer's disk changed since you chose. Go back and choose again.");
     }
-    let layout = computer.layout(space, size).context("There isn't enough room anymore. Go back and choose again.")?;
+    let layout = computer
+        .layout(space, size)
+        .context("There isn't enough room anymore. Go back and choose again.")?;
     let mut state = Prepared {
         version: version.to_owned(),
         bitlocker: computer.bitlocker,
@@ -253,7 +294,14 @@ pub fn prepare(image: &Path, version: &str, expected: &Computer, space: u64, siz
     Ok(state)
 }
 
-fn change(iso: &mut Iso, files: &[Entry], computer: &Computer, layout: Layout, state: &mut Prepared, job: &Job) -> Result<()> {
+fn change(
+    iso: &mut Iso,
+    files: &[Entry],
+    computer: &Computer,
+    layout: Layout,
+    state: &mut Prepared,
+    job: &Job,
+) -> Result<()> {
     job.advance(0)?;
     if let Some(size) = layout.system {
         system::shrink(size)
@@ -266,8 +314,17 @@ fn change(iso: &mut Iso, files: &[Entry], computer: &Computer, layout: Layout, s
     let copied = copy(iso, files, &folder, &argument(&id), job);
     system::close(&id, &folder)?;
     copied?;
-    let loader = if computer.arch == Arch::Arm { boot::LOADER_ARM } else { boot::LOADER_PC };
-    state.entry = Some(system::add_entry(&computer.disk, computer.sector, &id, loader)?);
+    let loader = if computer.arch == Arch::Arm {
+        boot::LOADER_ARM
+    } else {
+        boot::LOADER_PC
+    };
+    state.entry = Some(system::add_entry(
+        &computer.disk,
+        computer.sector,
+        &id,
+        loader,
+    )?);
     state.ready = true;
     state.save()
 }
@@ -278,23 +335,42 @@ fn argument(id: &str) -> String {
 
 fn wanted(grub: &str, files: &[Entry], arch: Arch) -> Result<Vec<Entry>> {
     if !grub.lines().any(|l| l.trim() == MARK) {
-        bail!("This version of innatical OS can't be installed without a USB stick yet.");
+        bail!("This version of innaticalOS can't be installed without a USB stick yet.");
     }
-    let loader = if arch == Arch::Arm { "bootaa64.efi" } else { "bootx64.efi" };
-    if !files.iter().any(|f| f.path.eq_ignore_ascii_case(&format!("EFI/boot/{loader}"))) {
+    let loader = if arch == Arch::Arm {
+        "bootaa64.efi"
+    } else {
+        "bootx64.efi"
+    };
+    if !files
+        .iter()
+        .any(|f| f.path.eq_ignore_ascii_case(&format!("EFI/boot/{loader}")))
+    {
         bail!("That image is for a different kind of computer.");
     }
     let keep = |path: &str| {
-        let (top, name) = (path.split('/').next().unwrap_or_default(), path.rsplit('/').next().unwrap_or_default());
-        let kernel = path.starts_with("live/") && (name.starts_with("vmlinuz") || name.starts_with("initrd"));
-        matches!(top, "EFI" | "boot" | "live" | ".disk") && name != "efi.img" && (!kernel || grub.split_whitespace().any(|w| w == format!("/{path}")))
+        let (top, name) = (
+            path.split('/').next().unwrap_or_default(),
+            path.rsplit('/').next().unwrap_or_default(),
+        );
+        let kernel = path.starts_with("live/")
+            && (name.starts_with("vmlinuz") || name.starts_with("initrd"));
+        matches!(top, "EFI" | "boot" | "live" | ".disk")
+            && name != "efi.img"
+            && (!kernel || grub.split_whitespace().any(|w| w == format!("/{path}")))
     };
     Ok(files.iter().filter(|f| keep(&f.path)).cloned().collect())
 }
 
 fn arrange(grub: &str, argument: &str) -> String {
     grub.lines()
-        .map(|line| if line.trim_start().starts_with("linux /live/") { format!("{} {argument}\n", line.trim_end()) } else { format!("{line}\n") })
+        .map(|line| {
+            if line.trim_start().starts_with("linux /live/") {
+                format!("{} {argument}\n", line.trim_end())
+            } else {
+                format!("{line}\n")
+            }
+        })
         .collect()
 }
 
@@ -302,14 +378,18 @@ fn copy(iso: &mut Iso, files: &[Entry], folder: &Path, argument: &str, job: &Job
     job.start(Phase::Copy, files.iter().map(|f| f.size).sum());
     let mut done = 0;
     for entry in files {
-        let path = entry.path.split('/').fold(folder.to_path_buf(), |at, part| at.join(part));
+        let path = entry
+            .path
+            .split('/')
+            .fold(folder.to_path_buf(), |at, part| at.join(part));
         fs::create_dir_all(path.parent().context("bad path")?)?;
         let mut out = fs::File::create(&path).context("Couldn't write the setup files.")?;
         if entry.path == GRUB {
             out.write_all(arrange(&iso.text(GRUB)?, argument).as_bytes())?;
         } else {
             iso.copy(entry, |part| {
-                out.write_all(part).context("Couldn't write the setup files.")?;
+                out.write_all(part)
+                    .context("Couldn't write the setup files.")?;
                 done += part.len() as u64;
                 job.advance(done)
             })?;
@@ -347,8 +427,14 @@ mod tests {
     const IMAGE: u64 = 2000 * MIB;
 
     fn pc() -> Computer {
-        let system = Part { offset: 117 * MIB, size: 400 * GIB };
-        let recovery = Part { offset: system.offset + system.size, size: 800 * MIB };
+        let system = Part {
+            offset: 117 * MIB,
+            size: 400 * GIB,
+        };
+        let recovery = Part {
+            offset: system.offset + system.size,
+            size: 800 * MIB,
+        };
         Computer {
             arch: Arch::Pc,
             uefi: true,
@@ -365,7 +451,18 @@ mod tests {
             sector: 512,
             system,
             system_min: 100 * GIB,
-            parts: vec![Part { offset: MIB, size: 100 * MIB }, Part { offset: 101 * MIB, size: 16 * MIB }, system, recovery],
+            parts: vec![
+                Part {
+                    offset: MIB,
+                    size: 100 * MIB,
+                },
+                Part {
+                    offset: 101 * MIB,
+                    size: 16 * MIB,
+                },
+                system,
+                recovery,
+            ],
         }
     }
 
@@ -391,7 +488,10 @@ mod tests {
         pc.parts[2].size = 300 * GIB;
         pc.system_min = 295 * GIB;
         let (low, high) = pc.space(IMAGE).unwrap();
-        assert_eq!((low, high), (100 * GIB - setup_size(IMAGE), 100 * GIB - setup_size(IMAGE)));
+        assert_eq!(
+            (low, high),
+            (100 * GIB - setup_size(IMAGE), 100 * GIB - setup_size(IMAGE))
+        );
         let layout = pc.layout(high, IMAGE).unwrap();
         assert_eq!(layout.system, None);
         assert_eq!(layout.setup.offset + layout.setup.size, pc.parts[3].offset);
@@ -401,26 +501,58 @@ mod tests {
     fn explains_what_is_missing() {
         let mut full = pc();
         full.system_min = 385 * GIB;
-        assert!(full.space(IMAGE).unwrap_err().contains("20.0 GB more free space"));
-        let fixed = Computer { can_shrink: false, ..pc() };
-        assert!(fixed.space(IMAGE).unwrap_err().contains("can't make itself smaller"));
+        assert!(full
+            .space(IMAGE)
+            .unwrap_err()
+            .contains("20.0 GB more free space"));
+        let fixed = Computer {
+            can_shrink: false,
+            ..pc()
+        };
+        assert!(fixed
+            .space(IMAGE)
+            .unwrap_err()
+            .contains("can't make itself smaller"));
     }
 
     #[test]
     fn only_supported_pcs_go_ahead() {
         assert_eq!(pc().blocked(), None);
-        assert!(Computer { uefi: false, ..pc() }.blocked().is_some());
+        assert!(Computer {
+            uefi: false,
+            ..pc()
+        }
+        .blocked()
+        .is_some());
         assert!(Computer { gpt: false, ..pc() }.blocked().is_some());
-        assert!(Computer { unsupported: Some("no".into()), ..pc() }.blocked().is_some());
-        assert!(Computer { arch: Arch::Arm, ..pc() }.blocked().is_some());
-        assert!(Computer { arch: Arch::Arm, secure_boot: false, ..pc() }.blocked().is_none());
+        assert!(Computer {
+            unsupported: Some("no".into()),
+            ..pc()
+        }
+        .blocked()
+        .is_some());
+        assert!(Computer {
+            arch: Arch::Arm,
+            ..pc()
+        }
+        .blocked()
+        .is_some());
+        assert!(Computer {
+            arch: Arch::Arm,
+            secure_boot: false,
+            ..pc()
+        }
+        .blocked()
+        .is_none());
     }
 
     #[test]
     fn tells_every_entry_how_it_was_started() {
         let grub = "set default=0\nmenuentry \"Install\" {\n\tlinux /live/vmlinuz-7 boot=live \n\tinitrd /live/initrd.img-7\n}\n";
         let arranged = arrange(grub, &argument("{AB-CD}"));
-        assert!(arranged.contains("\tlinux /live/vmlinuz-7 boot=live innos.setup=AB-CD\n\tinitrd /live/initrd.img-7\n"));
+        assert!(arranged.contains(
+            "\tlinux /live/vmlinuz-7 boot=live innos.setup=AB-CD\n\tinitrd /live/initrd.img-7\n"
+        ));
     }
 
     #[test]
@@ -428,7 +560,11 @@ mod tests {
     fn copies_a_real_image() {
         let mut iso = Iso::open(Path::new(&std::env::var("INNOS_ISO").unwrap())).unwrap();
         let grub = format!("{MARK}\n{}", iso.text(GRUB).unwrap());
-        let arch = if iso.files.iter().any(|f| f.path == "EFI/boot/bootaa64.efi") { Arch::Arm } else { Arch::Pc };
+        let arch = if iso.files.iter().any(|f| f.path == "EFI/boot/bootaa64.efi") {
+            Arch::Arm
+        } else {
+            Arch::Pc
+        };
         let files = wanted(&grub, &iso.files, arch).unwrap();
         let to = std::path::PathBuf::from(std::env::var("INNOS_OUT").unwrap());
         copy(&mut iso, &files, &to, "innos.setup=x", &Job::default()).unwrap();
@@ -445,7 +581,12 @@ mod tests {
         println!("{before:#?}");
         let space = GIB;
         let shrinkable = before.system.size - before.system_min;
-        assert!(shrinkable > space + setup_size(size) + GIB, "{} can only shrink by {} here", name(), gb(shrinkable));
+        assert!(
+            shrinkable > space + setup_size(size) + GIB,
+            "{} can only shrink by {} here",
+            name(),
+            gb(shrinkable)
+        );
         // A CI machine's disk can be too full for the room the app leaves Windows, and that doesn't matter here.
         KEEP.with(|keep| keep.set(0));
         let layout = before.layout(space, size).unwrap();

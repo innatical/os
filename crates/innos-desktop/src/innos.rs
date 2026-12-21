@@ -9,7 +9,7 @@ use innos_desktop_protocol::channel::Channel;
 use serde_json::{Value, json};
 
 const LISTEN_FDS_START: RawFd = 3;
-const DEMO: (&str, &str) = ("demo", "innatical-demo");
+const DEMO: (&str, &str) = ("demo", "innos-demo");
 
 static CHANNEL: OnceLock<Channel> = OnceLock::new();
 static TOKEN: Mutex<Option<String>> = Mutex::new(None);

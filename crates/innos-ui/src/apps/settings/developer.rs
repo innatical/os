@@ -263,7 +263,7 @@ impl Developer {
                     .gap_4()
                     .child(heading(
                         "Native apps",
-                        Some("Apps built for innatical OS, installed from an .inapp file."),
+                        Some("Apps built for innaticalOS, installed from an .inapp file."),
                         theme,
                     ))
                     .when(can_pick, |el| {

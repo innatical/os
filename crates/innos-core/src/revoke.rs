@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 use crate::release::{self, Version};
 
-const CONTEXT: &[u8] = b"innatical revocations\n";
+const CONTEXT: &[u8] = b"innos/revocations/v1\n";
 const PRIMARY: &str = include_str!("ui.pub");
 const BACKUP: &str = include_str!("backup.pub");
 const URL: &str = "https://cloud.innatical.com/desktop/revoked";
@@ -482,7 +482,7 @@ mod tests {
         let (primary, backup, stranger) = (pair(1), pair(2), pair(3));
         let revocations = revocations(&dir, &primary, &backup);
         let raw = br#"{"kind":"packages","issued":1,"expires":2}"#;
-        let context = b"innatical packages\n";
+        let context = b"innos/packages/v1\n";
         let signed = |pair: &PqdsaKeyPair, context: &[u8]| {
             let mut message = context.to_vec();
             message.extend_from_slice(raw);

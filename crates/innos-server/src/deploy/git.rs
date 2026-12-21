@@ -259,7 +259,7 @@ impl Git<'_> {
                 "-N",
                 "",
                 "-C",
-                "innatical-deploy",
+                "innos-deploy",
                 "-f",
                 "/out/key",
             ])
@@ -312,7 +312,7 @@ mod tests {
         assert!(valid_branch("release/2.0"));
         assert!(!valid_branch("-x"));
         assert!(!valid_branch("a..b"));
-        assert!(valid_path("innatical.toml"));
+        assert!(valid_path("innos.toml"));
         assert!(valid_path("deploy/cluster.toml"));
         assert!(!valid_path("../secrets"));
         assert!(!valid_path("/etc/passwd"));

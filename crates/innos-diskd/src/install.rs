@@ -9,8 +9,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    boot, eventlog, image,
+    boot,
     disks::{self, BOOT, Disk, ESP, Gap, MIB, align_down, align_up},
+    eventlog, image,
     luks::{self, Secret},
     run::{Result, both, chroot, input, output, run},
     setup, unlock,
@@ -19,14 +20,16 @@ use crate::{
 pub const TARGET: &str = "/run/innos/target";
 pub const DISK: &str = "/run/innos/disk";
 pub const LAYERS: &str = "/run/innos/layers";
-pub const MAPPER: &str = "innatical-root";
+pub const MAPPER: &str = "innos-root";
 pub const MEDIUM: &str = "/run/live/medium/live";
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum How {
     Erase,
-    Free { start: u64 },
+    Free {
+        start: u64,
+    },
     Shrink {
         partition: String,
         size: u64,
@@ -74,10 +77,19 @@ impl Job {
     pub fn begin(status: &Arc<Mutex<Status>>, kind: Kind, step: &str) -> Result<Self> {
         let mut s = status.lock().unwrap();
         if s.state == State::Running || s.state == State::Done {
-            return Err("something already ran from this USB. Restart to do something else.".into());
+            return Err(
+                "something already ran from this USB. Restart to do something else.".into(),
+            );
         }
-        *s = Status { state: State::Running, kind, step: Some(step.into()), ..Status::default() };
-        Ok(Self { status: status.clone() })
+        *s = Status {
+            state: State::Running,
+            kind,
+            step: Some(step.into()),
+            ..Status::default()
+        };
+        Ok(Self {
+            status: status.clone(),
+        })
     }
 
     pub fn step(&self, step: &str, progress: f32) {
@@ -131,9 +143,14 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     if !probe.efi {
         return Err("Start this computer from the USB in UEFI mode to install.".into());
     }
-    let disk = probe.disks.iter().find(|d| d.path == path).ok_or("That disk is gone.")?.clone();
+    let disk = probe
+        .disks
+        .iter()
+        .find(|d| d.path == path)
+        .ok_or("That disk is gone.")?
+        .clone();
     if disk.medium {
-        return Err("That's the USB innatical OS is running from.".into());
+        return Err("That's the USB innaticalOS is running from.".into());
     }
     if disk.keep && matches!(how, How::Erase) {
         return Err("Erasing a disk needs the USB installer.".into());
@@ -158,47 +175,89 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     } else {
         layout.root.clone()
     };
-    run("mkfs.btrfs", &["-f", "-q", "-L", "innatical", &device])?;
+    run("mkfs.btrfs", &["-f", "-q", "-L", "innos", &device])?;
     fs::create_dir_all(DISK).map_err(|e| e.to_string())?;
-    run("mount", &["-t", "btrfs", "-o", "compress=zstd", &device, DISK])?;
+    run(
+        "mount",
+        &["-t", "btrfs", "-o", "compress=zstd", &device, DISK],
+    )?;
     for subvolume in image::SUBVOLUMES {
-        run("btrfs", &["subvolume", "create", &format!("{DISK}/{subvolume}")])?;
+        run(
+            "btrfs",
+            &["subvolume", "create", &format!("{DISK}/{subvolume}")],
+        )?;
     }
     for dir in ["upper", "work"] {
         fs::create_dir_all(format!("{DISK}/@state/{dir}")).map_err(|e| e.to_string())?;
     }
 
-    job.step("Copying innatical OS", 0.08);
+    job.step("Copying innaticalOS", 0.08);
     let layers = image::layers_in(MEDIUM)?;
-    let version = fs::read_to_string("/usr/lib/innatical/version").map_err(|e| format!("image version: {e}"))?.trim().to_owned();
-    image::store(DISK, &image::Image { version: version.clone(), layers }, |done| job.progress(0.08 + 0.6 * done))?;
+    let version = fs::read_to_string("/usr/lib/innos/version")
+        .map_err(|e| format!("image version: {e}"))?
+        .trim()
+        .to_owned();
+    image::store(
+        DISK,
+        &image::Image {
+            version: version.clone(),
+            layers,
+        },
+        |done| job.progress(0.08 + 0.6 * done),
+    )?;
 
     job.step("Setting up", 0.7);
     image::assemble(DISK, &version, &format!("{DISK}/@state"), TARGET, LAYERS)?;
-    run("cp", &["-a", &format!("{TARGET}/home/."), &format!("{DISK}/@home/")])?;
-    run("mount", &["--bind", &format!("{DISK}/@home"), &format!("{TARGET}/home")])?;
+    run(
+        "cp",
+        &["-a", &format!("{TARGET}/home/."), &format!("{DISK}/@home/")],
+    )?;
+    run(
+        "mount",
+        &[
+            "--bind",
+            &format!("{DISK}/@home"),
+            &format!("{TARGET}/home"),
+        ],
+    )?;
     fs::create_dir_all(format!("{TARGET}/var/lib/containers")).map_err(|e| e.to_string())?;
-    run("mount", &["--bind", &format!("{DISK}/@containers"), &format!("{TARGET}/var/lib/containers")])?;
+    run(
+        "mount",
+        &[
+            "--bind",
+            &format!("{DISK}/@containers"),
+            &format!("{TARGET}/var/lib/containers"),
+        ],
+    )?;
     let flatpak = format!("{TARGET}/var/lib/flatpak");
     fs::create_dir_all(&flatpak).map_err(|e| e.to_string())?;
-    run("cp", &["-a", &format!("{flatpak}/."), &format!("{DISK}/@flatpak/")])?;
+    run(
+        "cp",
+        &["-a", &format!("{flatpak}/."), &format!("{DISK}/@flatpak/")],
+    )?;
     run("mount", &["--bind", &format!("{DISK}/@flatpak"), &flatpak])?;
     let boot = format!("{TARGET}/boot");
     run("mount", &[&layout.boot, &boot])?;
-    fs::create_dir_all(format!("{boot}/efi")).map_err(|e| e.to_string())?;
-    run("mount", &[&layout.esp, &format!("{boot}/efi")])?;
+    let esp = format!("{TARGET}/efi");
+    fs::create_dir_all(&esp).map_err(|e| e.to_string())?;
+    run("mount", &[&layout.esp, &esp])?;
 
     configure(&layout)?;
-    if let Some(partition) = probe.setup.as_ref().filter(|_| disk.partitions.iter().any(|p| p.setup)) {
+    if let Some(partition) = probe
+        .setup
+        .as_ref()
+        .filter(|_| disk.partitions.iter().any(|p| p.setup))
+    {
         setup::remember(TARGET, partition)?;
     }
     job.step("Installing the boot loader", 0.85);
     let source = boot::Source::Root(TARGET);
-    boot::install_loader(&source, &format!("{boot}/efi"), matches!(how, How::Erase))?;
+    boot::install_loader(&source, &esp, matches!(how, How::Erase))?;
     boot::install_uki(&source, &boot, &version)?;
     boot::boot_entry(&disk.path, partition_number(&layout.esp)?)?;
     if probe.secure_boot {
-        job.status.lock().unwrap().mok = boot::request_mok(&format!("{TARGET}/usr/share/innatical/secure-boot.der"))?;
+        job.status.lock().unwrap().mok =
+            boot::request_mok(&format!("{TARGET}/usr/share/innos/secure-boot.der"))?;
     }
     job.step("Finishing", 0.98);
     if probe.setup.is_some() {
@@ -220,20 +279,40 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
             run("sgdisk", &["-o", &disk.path])?;
             settle(&disk.path);
             let last = align_down(disk.size - 34 * sector);
-            (Gap { start: MIB, size: last - MIB }, None)
+            (
+                Gap {
+                    start: MIB,
+                    size: last - MIB,
+                },
+                None,
+            )
         }
         How::Free { start } => {
-            let gap = disk.free.iter().find(|g| g.start == *start).ok_or("That free space is gone.")?;
+            let gap = disk
+                .free
+                .iter()
+                .find(|g| g.start == *start)
+                .ok_or("That free space is gone.")?;
             (*gap, disk.esp().map(|p| p.path.clone()))
         }
-        How::Shrink { partition, size, passphrase } => {
-            let part = disk.partitions.iter().find(|p| &p.path == partition).ok_or("That partition is gone.")?;
+        How::Shrink {
+            partition,
+            size,
+            passphrase,
+        } => {
+            let part = disk
+                .partitions
+                .iter()
+                .find(|p| &p.path == partition)
+                .ok_or("That partition is gone.")?;
             let size = align_up(*size);
             if size >= part.size {
                 return Err("That size doesn't fit.".into());
             }
             match (part.fstype.as_deref(), passphrase) {
-                (Some("crypto_LUKS"), Some(passphrase)) => shrink_encrypted(&part.path, passphrase, size)?,
+                (Some("crypto_LUKS"), Some(passphrase)) => {
+                    shrink_encrypted(&part.path, passphrase, size)?
+                }
                 (Some("crypto_LUKS"), None) => return Err("Unlock that partition first.".into()),
                 (fstype, _) => {
                     let min = part.shrink_to.ok_or("That partition can't be shrunk.")?;
@@ -243,9 +322,16 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
                     shrink_fs(&part.path, fstype, size)?;
                 }
             }
-            input("sfdisk", &["--no-reread", "-N", &part.number.to_string(), &disk.path], &format!(", {}\n", size / sector))?;
+            input(
+                "sfdisk",
+                &["--no-reread", "-N", &part.number.to_string(), &disk.path],
+                &format!(", {}\n", size / sector),
+            )?;
             settle(&disk.path);
-            (disk.gap_after(part.start + size), disk.esp().map(|p| p.path.clone()))
+            (
+                disk.gap_after(part.start + size),
+                disk.esp().map(|p| p.path.clone()),
+            )
         }
     };
     let need = BOOT + disks::MIN + if esp.is_some() { 0 } else { ESP };
@@ -258,7 +344,15 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
         let last = size.map_or(end, |s| at + s / sector - 1);
         run(
             "sgdisk",
-            &["-n", &format!("0:{at}:{last}"), "-t", &format!("0:{kind}"), "-c", &format!("0:{name}"), &disk.path],
+            &[
+                "-n",
+                &format!("0:{at}:{last}"),
+                "-t",
+                &format!("0:{kind}"),
+                "-c",
+                &format!("0:{name}"),
+                &disk.path,
+            ],
         )?;
         let start = at;
         at = last + 1;
@@ -269,9 +363,14 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
         Some(esp) => (esp, false),
         None => (add(Some(ESP), "ef00", "EFI system partition")?, true),
     };
-    let boot = add(Some(BOOT), "ea00", "innatical boot")?;
-    let root = add(None, "8309", "innatical")?;
-    Ok(Layout { esp, new_esp, boot, root })
+    let boot = add(Some(BOOT), "ea00", "innaticalOS boot")?;
+    let root = add(None, "8309", "innos")?;
+    Ok(Layout {
+        esp,
+        new_esp,
+        boot,
+        root,
+    })
 }
 
 fn shrink_encrypted(node: &str, passphrase: &Secret, size: u64) -> Result<()> {
@@ -290,7 +389,17 @@ fn shrink_encrypted(node: &str, passphrase: &Secret, size: u64) -> Result<()> {
 
 fn shrink_fs(device: &str, fstype: Option<&str>, size: u64) -> Result<()> {
     match fstype {
-        Some("ntfs") => run("ntfsresize", &["--force", "--force", "--no-progress-bar", "--size", &size.to_string(), device]),
+        Some("ntfs") => run(
+            "ntfsresize",
+            &[
+                "--force",
+                "--force",
+                "--no-progress-bar",
+                "--size",
+                &size.to_string(),
+                device,
+            ],
+        ),
         Some("btrfs") => {
             let dir = "/run/innos/shrink";
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -340,13 +449,29 @@ fn encrypt(root: &str) -> Result<String> {
         fs::write(key, bytes).map_err(|e| e.to_string())?;
         run(
             "cryptsetup",
-            &["luksFormat", "--type", "luks2", "--batch-mode", "--label", "innatical", "--key-file", key, root],
+            &[
+                "luksFormat",
+                "--type",
+                "luks2",
+                "--batch-mode",
+                "--label",
+                "innos",
+                "--key-file",
+                key,
+                root,
+            ],
         )?;
         let printed = both("systemd-cryptenroll", &[&unlock, "--recovery-key", root])?;
         let recovery = recovery_key(&printed).ok_or("couldn't read the recovery key")?;
         seal_predicted(root, &unlock, &public);
-        run("cryptsetup", &["open", "--key-file", key, "--allow-discards", root, MAPPER])?;
-        run("cryptsetup", &["luksRemoveKey", "--batch-mode", "--key-file", key, root])?;
+        run(
+            "cryptsetup",
+            &["open", "--key-file", key, "--allow-discards", root, MAPPER],
+        )?;
+        run(
+            "cryptsetup",
+            &["luksRemoveKey", "--batch-mode", "--key-file", key, root],
+        )?;
         Ok(recovery)
     })();
     let _ = fs::write(key, [0u8; 64]);
@@ -357,15 +482,34 @@ fn encrypt(root: &str) -> Result<String> {
 /// Seals the key to the PCR values the installed system will have, so there's no gap before its first start.
 /// If the prediction can't be made or turns out wrong, the first start asks for the recovery key instead.
 fn seal_predicted(root: &str, unlock: &str, public: &str) {
-    let zero = "0".repeat(64);
-    let values = fs::read(unlock::CERT).map_err(|e| e.to_string()).and_then(|ours| eventlog::predict_this_boot(&ours));
+    let empty = eventlog::hex(&eventlog::separated_empty());
+    let values = fs::read(unlock::CERT)
+        .map_err(|e| e.to_string())
+        .and_then(|ours| eventlog::predict_this_boot(&ours));
     let values = match values {
         Ok(values) => values,
-        Err(e) => return eprintln!("innos: not sealing to the TPM at install, the first start will ask for the recovery key: {e}"),
+        Err(e) => {
+            return eprintln!(
+                "innos: not sealing to the TPM at install, the first start will ask for the recovery key: {e}"
+            );
+        }
     };
     for value in values {
-        let pcrs = format!("--tpm2-pcrs=7:sha256={}+12:sha256={zero}+13:sha256={zero}", eventlog::hex(&value));
-        if let Err(e) = run("systemd-cryptenroll", &[unlock, "--tpm2-device=auto", public, "--tpm2-public-key-pcrs=11", &pcrs, root]) {
+        let pcrs = format!(
+            "--tpm2-pcrs=7:sha256={}+12:sha256={empty}+13:sha256={empty}",
+            eventlog::hex(&value)
+        );
+        if let Err(e) = run(
+            "systemd-cryptenroll",
+            &[
+                unlock,
+                "--tpm2-device=auto",
+                public,
+                "--tpm2-public-key-pcrs=11",
+                &pcrs,
+                root,
+            ],
+        ) {
             eprintln!("innos: couldn't seal to the TPM at install: {e}");
         }
     }
@@ -386,40 +530,60 @@ pub fn recovery_key(text: &str) -> Option<String> {
         .split_whitespace()
         .find(|word| {
             let groups: Vec<&str> = word.split('-').collect();
-            groups.len() == 8 && groups.iter().all(|g| g.len() == 8 && g.chars().all(|c| "cbdefghijklnrtuv".contains(c)))
+            groups.len() == 8
+                && groups
+                    .iter()
+                    .all(|g| g.len() == 8 && g.chars().all(|c| "cbdefghijklnrtuv".contains(c)))
         })
         .map(str::to_owned)
 }
 
 fn uuid(device: &str) -> Result<String> {
-    Ok(output("blkid", &["-s", "UUID", "-o", "value", device])?.trim().to_owned())
+    Ok(output("blkid", &["-s", "UUID", "-o", "value", device])?
+        .trim()
+        .to_owned())
 }
 
 fn partition_number(node: &str) -> Result<u32> {
-    output("lsblk", &["-dno", "PARTN", node])?.trim().parse().map_err(|_| format!("couldn't number {node}"))
+    output("lsblk", &["-dno", "PARTN", node])?
+        .trim()
+        .parse()
+        .map_err(|_| format!("couldn't number {node}"))
 }
 
 fn gpu_choice(cmdline: &str) -> Option<&str> {
-    cmdline.split_whitespace().find_map(|a| a.strip_prefix("innos.gpu=")).filter(|c| matches!(*c, "open" | "nvidia"))
+    cmdline
+        .split_whitespace()
+        .find_map(|a| a.strip_prefix("innos.gpu="))
+        .filter(|c| matches!(*c, "open" | "nvidia"))
 }
 
 fn configure(layout: &Layout) -> Result<()> {
     let write = |path: &str, text: &str| image::write_file(&format!("{TARGET}{path}"), text);
     write("/etc/fstab", &fstab(&layout.boot, &layout.esp)?)?;
-    write("/etc/innatical/installed", "")?;
+    write("/etc/innos/installed", "")?;
     write("/etc/machine-id", "")?;
     if let Some(choice) = gpu_choice(&fs::read_to_string("/proc/cmdline").unwrap_or_default()) {
         write("/etc/innos/gpu", &format!("{choice}\n"))?;
     }
     let _ = fs::remove_file(format!("{TARGET}/var/lib/dbus/machine-id"));
-    let _ = fs::remove_dir_all(format!("{TARGET}/etc/systemd/system/serial-getty@ttyAMA0.service.d"));
+    let _ = fs::remove_dir_all(format!(
+        "{TARGET}/etc/systemd/system/serial-getty@ttyAMA0.service.d"
+    ));
     image::bind_system(TARGET)?;
-    chroot(TARGET, "passwd -l root >/dev/null\nrm -f /etc/ssh/ssh_host_*\nssh-keygen -A >/dev/null 2>&1 || true\n")?;
+    chroot(
+        TARGET,
+        "passwd -l root >/dev/null\nrm -f /etc/ssh/ssh_host_*\nssh-keygen -A >/dev/null 2>&1 || true\n",
+    )?;
     Ok(())
 }
 
 pub fn fstab(boot: &str, esp: &str) -> Result<String> {
-    Ok(format!("UUID={} /boot vfat umask=0077 0 2\nUUID={} /boot/efi vfat umask=0077 0 1\n", uuid(boot)?, uuid(esp)?))
+    Ok(format!(
+        "UUID={} /boot vfat umask=0077 0 2\nUUID={} /efi vfat umask=0077 0 1\n",
+        uuid(boot)?,
+        uuid(esp)?
+    ))
 }
 
 pub fn teardown() {
@@ -436,7 +600,10 @@ mod tests {
 
     #[test]
     fn keeps_only_a_real_gpu_choice() {
-        assert_eq!(gpu_choice("boot=live innos.gpu=nvidia quiet"), Some("nvidia"));
+        assert_eq!(
+            gpu_choice("boot=live innos.gpu=nvidia quiet"),
+            Some("nvidia")
+        );
         assert_eq!(gpu_choice("innos.gpu=auto"), None);
         assert_eq!(gpu_choice("quiet"), None);
     }
@@ -444,7 +611,10 @@ mod tests {
     #[test]
     fn reads_recovery_key() {
         let printed = "A secret recovery key has been generated for this volume:\n\n    🔐 \x1b[1mcbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv\x1b[0m\n";
-        assert_eq!(recovery_key(printed).as_deref(), Some("cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv"));
+        assert_eq!(
+            recovery_key(printed).as_deref(),
+            Some("cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv")
+        );
         assert_eq!(recovery_key("nothing here"), None);
     }
 }

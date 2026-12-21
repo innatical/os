@@ -9,7 +9,7 @@ just desktop iso
 just desktop vm      # vnc://localhost:5901
 ```
 
-"Try innatical OS" in the boot menu skips the installer, signed in as `demo` / `innatical-demo`. The desktop comes from the frontend checkout next to this repo. There's no Docker yet.
+"Try innaticalOS" in the boot menu skips the installer, signed in as `demo` / `innos-demo`. The desktop comes from the frontend checkout next to this repo. There's no Docker yet.
 
 In UTM, make a Linux VM with Virtualize, turn Apple Virtualization off and give it 4 GB of memory.
 
@@ -32,7 +32,7 @@ It boots on UEFI and BIOS. Hold Shift or Esc for the boot menu, themed from `ima
 | Older NVIDIA, or if that fails | nouveau with NVK and Zink |
 | Intel and AMD | Mesa |
 
-With Secure Boot, NVIDIA's driver needs innatical's key enrolled. Pick "Install with NVIDIA's driver" once, restart, and confirm in the MOK manager with the password `inn`. The private key is in `~/.config/innatical/secure-boot.key` (`just desktop secure-boot-key`).
+With Secure Boot, NVIDIA's driver needs innatical's key enrolled. Pick "Install with NVIDIA's driver" once, restart, and confirm in the MOK manager with the password `inn`. The private key is in `~/.config/innos/secure-boot.key` (`just desktop secure-boot-key`).
 
 ## The PC dev loop
 

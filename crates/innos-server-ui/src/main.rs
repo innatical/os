@@ -77,8 +77,8 @@ mod web {
                     / 2.0;
             let features = format!("popup,width={width},height={height},left={left},top={top}");
             let Ok(Some(_)) = window.open_with_url_and_target_and_features(
-                "/_innatical/confirm",
-                "innatical-confirm",
+                "/_innos/confirm",
+                "innos-confirm",
                 &features,
             ) else {
                 return Box::pin(async { false });
@@ -98,7 +98,7 @@ mod web {
                 Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
                     move |event: web_sys::MessageEvent| {
                         if event.origin() == origin
-                            && event.data().as_string().as_deref() == Some("innatical-confirmed")
+                            && event.data().as_string().as_deref() == Some("innos-confirmed")
                         {
                             finish(true);
                         }
@@ -107,7 +107,7 @@ mod web {
             };
             let _ =
                 window.add_event_listener_with_callback("message", heard.as_ref().unchecked_ref());
-            let channel = web_sys::BroadcastChannel::new("innatical-confirm").ok();
+            let channel = web_sys::BroadcastChannel::new("innos-confirm").ok();
             if let Some(channel) = &channel {
                 channel.set_onmessage(Some(heard.as_ref().unchecked_ref()));
             }

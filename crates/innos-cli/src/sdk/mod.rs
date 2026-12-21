@@ -18,7 +18,7 @@ const WIT: [(&str, &str); 3] = [
     ("ui.wit", include_str!("../../../innos-sdk/wit/ui.wit")),
 ];
 
-pub const HELP: &str = "inn os sdk: build native apps for innatical OS
+pub const HELP: &str = "inn os sdk: build native apps for innaticalOS
 
 Usage:
   inn os sdk setup               Check Rust and add the WebAssembly target
@@ -124,15 +124,27 @@ fn new(id: &str) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
         fs::write(&path, fill(text)).map_err(|e| format!("{}: {e}", path.display()))
     };
-    write("Cargo.toml", include_str!("../../../innos-sdk/template/Cargo.toml"))?;
-    write(MANIFEST, include_str!("../../../innos-sdk/template/innapp.toml"))?;
+    write(
+        "Cargo.toml",
+        include_str!("../../../innos-sdk/template/Cargo.toml"),
+    )?;
+    write(
+        MANIFEST,
+        include_str!("../../../innos-sdk/template/innapp.toml"),
+    )?;
     fs::write(
         dir.join("icon.png"),
         include_bytes!("../../../innos-sdk/template/icon.png"),
     )
     .map_err(|e| format!("icon.png: {e}"))?;
-    write(".gitignore", include_str!("../../../innos-sdk/template/gitignore"))?;
-    write("src/lib.rs", include_str!("../../../innos-sdk/template/lib.rs"))?;
+    write(
+        ".gitignore",
+        include_str!("../../../innos-sdk/template/gitignore"),
+    )?;
+    write(
+        "src/lib.rs",
+        include_str!("../../../innos-sdk/template/lib.rs"),
+    )?;
     for (name, text) in WIT {
         write(&format!("wit/{name}"), text)?;
     }
@@ -264,7 +276,7 @@ fn config_path() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or("couldn't find your home folder")?;
-    Ok(base.join("innatical").join("cli.json"))
+    Ok(base.join("innos").join("cli.json"))
 }
 
 fn save(saved: &Saved) -> Result<()> {

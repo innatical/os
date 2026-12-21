@@ -11,18 +11,18 @@ use crate::{
     run::{Result, attempt, input, output, run},
 };
 
-const NAME: &str = "innatical-root";
-const LABEL: &str = "innatical";
+const NAME: &str = "innos-root";
+const LABEL: &str = "innos";
 const LOADER_PART: &str = "/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 const TPM_BANKS: &str = "/sys/firmware/efi/efivars/LoaderTpm2ActivePcrBanks-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 const TPM_TABLE: &str = "/sys/firmware/acpi/tables/TPM2";
 const TPM: &str = "/dev/tpmrm0";
-pub const CERT: &str = "/usr/share/innatical/secure-boot.der";
+pub const CERT: &str = "/usr/share/innos/secure-boot.der";
 const PCR_KEY: &str = "/.extra/tpm2-pcr-public-key.pem";
 const PCR_SIGNATURE: &str = "/.extra/tpm2-pcr-signature.json";
 const KEY_FILE: &str = "/run/innos-unlock.key";
 const NOT_SEALED: &str = "/run/innos/disk-not-sealed";
-pub const IMAGE_PCR_KEY: &str = "/usr/share/innatical/pcr-signing.pem";
+pub const IMAGE_PCR_KEY: &str = "/usr/share/innos/pcr-signing.pem";
 
 struct Token {
     pcrs: bool,
@@ -35,7 +35,7 @@ pub fn unlock() -> Result<()> {
     let fstype = output("blkid", &["-p", "-s", "TYPE", "-o", "value", &root]).unwrap_or_default();
     if fstype.trim() != "crypto_LUKS" {
         if fstype.trim() != "btrfs" {
-            return Err(format!("{root} isn't an innatical OS system partition"));
+            return Err(format!("{root} isn't an innaticalOS system partition"));
         }
         let sectors = output("blockdev", &["--getsz", &root])?.trim().to_owned();
         run("dmsetup", &["create", NAME, "--table", &format!("0 {sectors} linear {root} 0")])?;
@@ -95,7 +95,7 @@ fn find_root() -> Result<String> {
         match locate() {
             Ok(Some(root)) => return Ok(root),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
-            Ok(None) => return Err("the innatical OS partition never showed up".into()),
+            Ok(None) => return Err("the innaticalOS partition never showed up".into()),
             Err(e) => return Err(e),
         }
     }
@@ -240,7 +240,7 @@ pub fn normalize(typed: &str) -> String {
 }
 
 fn ask(root: &str) -> Result<String> {
-    let mut prompt = "Enter the recovery key for innatical OS:";
+    let mut prompt = "Enter the recovery key for innaticalOS:";
     loop {
         let typed = output("systemd-ask-password", &["--timeout=0", "--id=innos:recovery", prompt])?;
         let key = normalize(&typed);
@@ -251,15 +251,14 @@ fn ask(root: &str) -> Result<String> {
     }
 }
 
+/// The old slots are wiped first: cryptenroll skips a policy that's already enrolled, even when a cleared or replaced TPM sealed it.
 fn enroll(root: &str, key: &str) -> Result<()> {
     gate()?;
     let unlock = format!("--unlock-key-file={KEY_FILE}");
     let public = format!("--tpm2-public-key={PCR_KEY}");
-    let result = write_key(key).and_then(|()| {
-        run(
-            &tool("systemd-cryptenroll"),
-            &[&unlock, "--tpm2-device=auto", &public, "--tpm2-public-key-pcrs=11", "--tpm2-pcrs=7+12+13", "--wipe-slot=tpm2", root],
-        )
+    let cryptenroll = tool("systemd-cryptenroll");
+    let result = write_key(key).and_then(|()| run(&cryptenroll, &[&unlock, "--wipe-slot=tpm2", root])).and_then(|()| {
+        run(&cryptenroll, &[&unlock, "--tpm2-device=auto", &public, "--tpm2-public-key-pcrs=11", "--tpm2-pcrs=7+12+13", root])
     });
     let _ = fs::write(KEY_FILE, vec![0u8; key.len()]);
     let _ = fs::remove_file(KEY_FILE);

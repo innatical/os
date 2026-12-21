@@ -387,9 +387,9 @@ impl ServerSetup {
                 )
             })
             .child(section(
-                "innatical Cloud",
-                "Reach it from anywhere at your own address. Sign in with your innatical ID, no password.",
-                self.primary("setup-cloud", "Use innatical Cloud", theme)
+                "innaticalCloud",
+                "Reach it from anywhere at your own address. Sign in with your innaticalID, no password.",
+                self.primary("setup-cloud", "Use innaticalCloud", theme)
                     .on_click(cx.listener(|this, _, window, cx| this.pair(false, window, cx))),
                 true,
             ))
@@ -442,7 +442,7 @@ impl ServerSetup {
                                 div()
                                     .text_size(px(14.))
                                     .text_color(theme.mist)
-                                    .child("Taking too long? Unlink this server from its innatical account and start over."),
+                                    .child("Taking too long? Unlink this server from innaticalCloud and start over."),
                             )
                             .child(self.outline("setup-unlink", "Unlink and start over", theme).on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -496,7 +496,7 @@ impl ServerSetup {
                 .child(
                     div()
                         .text_color(theme.mist)
-                        .child("Open innatical Cloud and approve this code. Check that the fingerprint matches."),
+                        .child("Open innaticalCloud and approve this code. Check that the fingerprint matches."),
                 )
                 .child(
                     div()
@@ -515,11 +515,11 @@ impl ServerSetup {
                         .child(div().font_family(crate::MONO).text_size(px(14.)).child(fingerprint)),
                 )
                 .child(
-                    self.primary("setup-open-cloud", "Open innatical Cloud", theme)
+                    self.primary("setup-open-cloud", "Open innaticalCloud", theme)
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
                 .child(cancel);
-            return card("Link to innatical Cloud", None, Vec::new(), body.into_any_element(), theme);
+            return card("Link to innaticalCloud", None, Vec::new(), body.into_any_element(), theme);
         }
         let intro = match pairing.map(|p| p.status.as_str()) {
             Some("denied") => Some("The code was refused.".into()),
@@ -544,7 +544,7 @@ impl ServerSetup {
                 self.outline("setup-cloud-back", "Back", theme)
                     .on_click(cx.listener(|this, _, window, cx| this.go(Step::Choose, window, cx))),
             );
-        card("Link to innatical Cloud", intro, Vec::new(), body.into_any_element(), theme)
+        card("Link to innaticalCloud", intro, Vec::new(), body.into_any_element(), theme)
     }
 
     fn local_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {

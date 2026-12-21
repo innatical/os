@@ -94,17 +94,9 @@ body {
   margin-right: 7px;
 }
 
-.wordmark .seam {
-  width: 2px;
-  height: 26px;
-  background: var(--accent);
-  transform: skewX(-18deg);
-  margin: 0 10px;
-  border-radius: 2px;
-}
-
-.wordmark .product {
+.wordmark .name {
   font-weight: 500;
+  color: color-mix(in oklch, currentColor 88%, var(--accent));
 }
 
 .window {

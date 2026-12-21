@@ -29,7 +29,7 @@ fn entry_problem(code: &str) -> String {
         "port_in_use" => {
             "Something else on this server is using port 80 or 443, like its local address.".into()
         }
-        "port_denied" => "innatical OS isn't allowed to use ports 80 and 443 here.".into(),
+        "port_denied" => "innaticalOS isn't allowed to use ports 80 and 443 here.".into(),
         "port_failed" => "Couldn't open ports 80 and 443 on this server.".into(),
         other => other.to_owned(),
     }

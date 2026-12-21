@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use super::{Manager, compare_versions};
 use innos::revoke::Revocations;
 
-pub const CONTEXT: &[u8] = b"innatical packages\n";
+pub const CONTEXT: &[u8] = b"innos/packages/v1\n";
 const URL: &str = "https://cloud.innatical.com/desktop/packages";
 const RECHECK: Duration = Duration::from_secs(3600);
 const RETRY: Duration = Duration::from_secs(5 * 60);

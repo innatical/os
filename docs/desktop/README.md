@@ -1,6 +1,6 @@
 # innos desktop
 
-The desktop edition: a Wayland compositor that shows the innatical desktop and runs Linux apps. innos still installs on any distribution without it.
+The desktop edition: a Wayland compositor that shows the innaticalOS desktop and runs Linux apps. innos still installs on any distribution without it.
 
 ## Try it
 

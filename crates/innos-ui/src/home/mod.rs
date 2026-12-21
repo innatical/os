@@ -1314,7 +1314,7 @@ fn disk_not_sealed(why: SharedString, theme: &Theme) -> impl IntoElement {
             .text_size(px(14.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Your disk isn't sealed to this computer"))
             .child(div().text_color(theme.mist).child(
-                "innatical OS couldn't confirm this start was safe, so it didn't seal your disk to this computer's security chip. Until a start passes that check, the disk may ask for its recovery key when the computer starts. Your files stay encrypted either way.",
+                "innaticalOS couldn't confirm this start was safe, so it didn't seal your disk to this computer's security chip. Until a start passes that check, the disk may ask for its recovery key when the computer starts. Your files stay encrypted either way.",
             ))
             .child(div().text_color(theme.mist).child(format!("Reason: {why}"))),
     )
@@ -1334,7 +1334,7 @@ fn update_didnt_start(version: SharedString, theme: &Theme) -> impl IntoElement 
             .text_size(px(14.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("The last update didn't start"))
             .child(div().text_color(theme.mist).child(format!(
-                "innatical OS tried to start version {version} three times and couldn't, so it went back to the version that was working. Your files, apps and settings are as you left them. The next update will replace it.",
+                "innaticalOS tried to start version {version} three times and couldn't, so it went back to the version that was working. Your files, apps and settings are as you left them. The next update will replace it.",
             ))),
     )
 }

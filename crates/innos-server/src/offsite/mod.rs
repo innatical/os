@@ -121,7 +121,7 @@ impl Remote {
         let marker = self.path("key");
         match self.get_opened(&marker).await {
             Ok(Some(found)) if found == MARKER => Ok(()),
-            Ok(Some(_)) => Err("The bucket holds something innatical OS doesn't recognise.".into()),
+            Ok(Some(_)) => Err("The bucket holds something innaticalOS doesn't recognise.".into()),
             Ok(None) => self.put_sealed(&marker, MARKER).await,
             Err(_) => Err(
                 "This bucket already holds backups made with a different key. Enter that key's recovery key to use it."

@@ -86,7 +86,7 @@ impl Server {
             format!("{}:{}", self.host, self.port)
         };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: innatical-cli\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: innos-cli\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
         );
         let content = body.map(|(_, bytes)| bytes).unwrap_or_default();
         if let Some((kind, bytes)) = body {

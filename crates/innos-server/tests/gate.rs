@@ -221,12 +221,12 @@ impl World {
     }
 
     async fn finish_at(&self, host: &str, token: &str, cookie: &str) -> Response {
-        let path = format!("/_innatical/callback?token={token}");
+        let path = format!("/_innos/callback?token={token}");
         self.ask(host, &path, &[("cookie", cookie)]).await
     }
 
     async fn finish(&self, token: &str, cookie: &str) -> Response {
-        let path = format!("/_innatical/callback?token={token}");
+        let path = format!("/_innos/callback?token={token}");
         self.ask(HOST, &path, &[("cookie", cookie)]).await
     }
 
@@ -360,7 +360,7 @@ async fn invited_people_get_in_as_themselves_until_removed() {
 async fn confirming_signs_in_again_in_a_small_window() {
     let world = world().await;
     let html = [("accept", "text/html")];
-    let service = world.ask(HOST, "/_innatical/confirm", &html).await;
+    let service = world.ask(HOST, "/_innos/confirm", &html).await;
     assert!(
         !service.headers()[header::LOCATION]
             .to_str()
@@ -368,7 +368,7 @@ async fn confirming_signs_in_again_in_a_small_window() {
             .contains("reauth"),
         "only the dashboard confirms"
     );
-    let reply = world.ask(ADDRESS, "/_innatical/confirm", &html).await;
+    let reply = world.ask(ADDRESS, "/_innos/confirm", &html).await;
     let to = reply.headers()[header::LOCATION].to_str().unwrap();
     assert!(to.ends_with("&reauth=1"), "{to}");
     let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
@@ -380,7 +380,7 @@ async fn confirming_signs_in_again_in_a_small_window() {
         &[("aud", json!(ADDRESS)), ("auth_time", json!(signed))],
     );
     let done = world.finish_at(ADDRESS, &token, &cookie).await;
-    assert_eq!(done.headers()[header::LOCATION], "/_innatical/confirmed");
+    assert_eq!(done.headers()[header::LOCATION], "/_innos/confirmed");
     let visit = done.headers()[header::SET_COOKIE].to_str().unwrap();
     let visit = visit.split(';').next().unwrap().split_once('=').unwrap().1;
     let saved = world
@@ -389,7 +389,7 @@ async fn confirming_signs_in_again_in_a_small_window() {
         .await
         .unwrap();
     assert_eq!(saved, Some(("u1".into(), Some(signed))));
-    let page = world.ask(ADDRESS, "/_innatical/confirmed", &[]).await;
+    let page = world.ask(ADDRESS, "/_innos/confirmed", &[]).await;
     assert!(
         page.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
@@ -401,15 +401,15 @@ async fn confirming_signs_in_again_in_a_small_window() {
             .await
             .as_str()
             .unwrap()
-            .contains("/_innatical/close.js")
+            .contains("/_innos/close.js")
     );
-    let script = world.ask(ADDRESS, "/_innatical/close.js", &[]).await;
+    let script = world.ask(ADDRESS, "/_innos/close.js", &[]).await;
     assert!(
         body(script)
             .await
             .as_str()
             .unwrap()
-            .contains("innatical-confirmed")
+            .contains("innos-confirmed")
     );
 }
 
@@ -584,7 +584,7 @@ async fn the_owner_is_admin_without_a_password_until_signing_out() {
     let headers = [cookie, post, ("origin", own.as_str())];
     let reply = world.ask(ADDRESS, "/api/services", &headers).await;
     assert_eq!(reply.status(), StatusCode::OK);
-    world.ask(ADDRESS, "/_innatical/logout", &headers).await;
+    world.ask(ADDRESS, "/_innos/logout", &headers).await;
     let reply = world.ask(ADDRESS, "/api/status", &[cookie]).await;
     assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
 }
@@ -717,7 +717,7 @@ async fn embedded_services_sign_in_from_the_desktop() {
             ("cookie", desktop.as_str()),
             ("origin", origin.as_str()),
         ];
-        world.ask(ADDRESS, "/_innatical/embed/web", &headers).await
+        world.ask(ADDRESS, "/_innos/embed/web", &headers).await
     };
     assert_eq!(mint().await.status(), StatusCode::FORBIDDEN);
 
@@ -732,7 +732,7 @@ async fn embedded_services_sign_in_from_the_desktop() {
         ("cookie", desktop.as_str()),
         ("origin", "https://evil.example"),
     ];
-    let reply = world.ask(ADDRESS, "/_innatical/embed/web", &forged).await;
+    let reply = world.ask(ADDRESS, "/_innos/embed/web", &forged).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
 
     let reply = mint().await;
@@ -742,7 +742,7 @@ async fn embedded_services_sign_in_from_the_desktop() {
         .strip_prefix(&format!("https://{HOST}"))
         .unwrap()
         .to_owned();
-    assert!(path.starts_with("/_innatical/enter?ticket="));
+    assert!(path.starts_with("/_innos/enter?ticket="));
     assert_eq!(
         world
             .ask("other.adam.innatical.cloud", &path, &[])
@@ -802,7 +802,7 @@ async fn screen_services_open_only_at_home_and_windows_by_ticket() {
         ("cookie", desktop.as_str()),
         ("origin", origin.as_str()),
     ];
-    let reply = world.ask(ADDRESS, "/_innatical/embed/web", &headers).await;
+    let reply = world.ask(ADDRESS, "/_innos/embed/web", &headers).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
 
     world.store.set_local(true).await.unwrap();
@@ -824,7 +824,7 @@ async fn screen_services_open_only_at_home_and_windows_by_ticket() {
             ("cookie", desktop.as_str()),
             ("origin", origin.as_str()),
         ];
-        let reply = world.ask(&home, "/_innatical/embed/web", &headers).await;
+        let reply = world.ask(&home, "/_innos/embed/web", &headers).await;
         assert_eq!(reply.status(), StatusCode::OK);
         let url = body(reply).await["url"].as_str().unwrap().to_owned();
         url.strip_prefix(&format!("wss://{service_host}"))
@@ -833,7 +833,7 @@ async fn screen_services_open_only_at_home_and_windows_by_ticket() {
     };
     let upgrade = [("connection", "upgrade"), ("upgrade", "websocket")];
     let path = mint().await;
-    assert!(path.starts_with("/_innatical/socket?ticket="));
+    assert!(path.starts_with("/_innos/socket?ticket="));
     let plain = world.ask(&service_host, &path, &[]).await;
     assert_eq!(plain.status(), StatusCode::FORBIDDEN);
 
@@ -842,7 +842,7 @@ async fn screen_services_open_only_at_home_and_windows_by_ticket() {
     assert_ne!(reply.status(), StatusCode::FORBIDDEN);
     let again = world.ask(&service_host, &path, &upgrade).await;
     assert_eq!(again.status(), StatusCode::FORBIDDEN);
-    let made_up = "/_innatical/socket?ticket=made-up";
+    let made_up = "/_innos/socket?ticket=made-up";
     let reply = world.ask(&service_host, made_up, &upgrade).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
 }

@@ -1,5 +1,5 @@
 [Unit]
-Description=Set up innatical OS for the desktop
+Description=Set up innaticalOS for the desktop
 After=innos.service
 Requires=innos.service
 

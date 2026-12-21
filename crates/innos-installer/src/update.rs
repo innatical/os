@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::image::{self, Published};
 
 const KEY: &str = include_str!("../../innos-core/src/os.pub");
-const CONTEXT: &[u8] = b"innatical os\n";
+const CONTEXT: &[u8] = b"innos/release/v1\n";
 const MANIFEST: &str = "innos-installer.json";
 const SIGNATURE: &str = "innos-installer.json.sig";
 

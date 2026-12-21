@@ -220,8 +220,8 @@ impl Render for Account {
             let out = self.outline("cloud-sign-out", "Sign out", &theme).on_click(move |_, _, cx| {
                 let this = this.clone();
                 dialog::confirm(
-                    "Sign out of innatical?",
-                    "This computer stops using your innatical account until you sign in again.",
+                    "Sign out of innaticalID?",
+                    "This computer stops using your innaticalID until you sign in again.",
                     "Sign out",
                     move |_, cx| {
                         let _ = this.update(cx, |this, cx| this.sign_out(cx));
@@ -230,7 +230,7 @@ impl Render for Account {
                 );
             });
             let (title, detail) = if account.name.is_empty() || account.name == account.email {
-                (account.email, "Signed in to innatical".to_owned())
+                (account.email, "Signed in to innaticalID".to_owned())
             } else {
                 (account.name, account.email)
             };
@@ -245,8 +245,8 @@ impl Render for Account {
             .when(self.pending, |el| el.opacity(0.5))
             .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)));
         page.child(Settings::row(
-            "innatical account",
-            "Sign in to connect this computer to your innatical account.",
+            "innaticalID",
+            "Sign in to connect this computer to your innaticalID.",
             start,
             &theme,
         ))

@@ -6,9 +6,9 @@ use crate::{
 };
 
 pub const LABEL: &str = "INNOS_SETUP";
-const ENTRY: &str = "innatical OS setup";
-const MARKER: &str = "/etc/innatical/setup-partition";
-const DISK: &str = "/run/innatical/disk";
+const ENTRY: &str = "innaticalOS setup";
+const MARKER: &str = "/etc/innos/setup-partition";
+const DISK: &str = "/run/innos/disk";
 const SLACK: u64 = 64 << 20;
 
 /// The installer app's partition this was started from, when there's no USB.
@@ -17,8 +17,11 @@ pub fn current() -> Option<String> {
 }
 
 fn parse(cmdline: &str) -> Option<String> {
-    let partition = cmdline.split_whitespace().find_map(|a| a.strip_prefix("innos.setup="))?;
-    let valid = partition.len() == 36 && partition.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let partition = cmdline
+        .split_whitespace()
+        .find_map(|a| a.strip_prefix("innos.setup="))?;
+    let valid =
+        partition.len() == 36 && partition.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
     valid.then(|| partition.to_ascii_lowercase())
 }
 
@@ -39,19 +42,39 @@ fn entries(listing: &str) -> Vec<String> {
             let (number, name) = line.strip_prefix("Boot")?.split_at_checked(4)?;
             let name = name.trim_start_matches('*').trim_start();
             let rest = name.strip_prefix(ENTRY)?;
-            (number.chars().all(|c| c.is_ascii_hexdigit()) && (rest.is_empty() || rest.starts_with(['\t', ' ']))).then(|| number.to_owned())
+            (number.chars().all(|c| c.is_ascii_hexdigit())
+                && (rest.is_empty() || rest.starts_with(['\t', ' '])))
+            .then(|| number.to_owned())
         })
         .collect()
 }
 
 pub fn reclaim() -> Result<()> {
-    let Ok(partition) = fs::read_to_string(MARKER) else { return Ok(()) };
-    let source = output("findmnt", &["-nvo", "SOURCE", DISK])?.trim().to_owned();
-    let root = if source.starts_with("/dev/mapper/") { underneath(&source)? } else { source.clone() };
+    let Ok(partition) = fs::read_to_string(MARKER) else {
+        return Ok(());
+    };
+    let source = output("findmnt", &["-nvo", "SOURCE", DISK])?
+        .trim()
+        .to_owned();
+    let root = if source.starts_with("/dev/mapper/") {
+        underneath(&source)?
+    } else {
+        source.clone()
+    };
     let disk = parent(&root)?;
     remove(partition.trim(), &disk)?;
 
-    input("sfdisk", &["--no-reread", "--no-tell-kernel", "-N", &number(&root)?, &disk], ", +\n")?;
+    input(
+        "sfdisk",
+        &[
+            "--no-reread",
+            "--no-tell-kernel",
+            "-N",
+            &number(&root)?,
+            &disk,
+        ],
+        ", +\n",
+    )?;
     run("partx", &["-u", "--nr", &number(&root)?, &disk])?;
     run("btrfs", &["filesystem", "resize", "max", DISK])?;
     // The root's mapping is sized when it's opened, so it comes up at its full size on the next start.
@@ -66,7 +89,10 @@ fn remove(partition: &str, disk: &str) -> Result<()> {
     if !Path::new(&link).exists() {
         return Ok(());
     }
-    let node = fs::canonicalize(&link).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+    let node = fs::canonicalize(&link)
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .into_owned();
     let label = output("blkid", &["-p", "-s", "LABEL", "-o", "value", &node]).unwrap_or_default();
     if parent(&node)? != disk || label.trim() != LABEL {
         return Err(format!("{node} isn't the setup partition"));
@@ -75,20 +101,35 @@ fn remove(partition: &str, disk: &str) -> Result<()> {
         return Err(format!("{node} is in use"));
     }
     let number = number(&node)?;
-    run("sfdisk", &["--no-reread", "--no-tell-kernel", "--delete", disk, &number])?;
+    run(
+        "sfdisk",
+        &["--no-reread", "--no-tell-kernel", "--delete", disk, &number],
+    )?;
     run("partx", &["-d", "--nr", &number, disk])?;
     let _ = run("udevadm", &["settle"]);
     Ok(())
 }
 
 fn underneath(mapped: &str) -> Result<String> {
-    let name = output("lsblk", &["-ndo", "PKNAME", mapped])?.trim().to_owned();
-    if name.is_empty() { Err(format!("couldn't find what {mapped} is on")) } else { Ok(format!("/dev/{name}")) }
+    let name = output("lsblk", &["-ndo", "PKNAME", mapped])?
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        Err(format!("couldn't find what {mapped} is on"))
+    } else {
+        Ok(format!("/dev/{name}"))
+    }
 }
 
 fn parent(device: &str) -> Result<String> {
-    let name = output("lsblk", &["-dnpo", "PKNAME", device])?.trim().to_owned();
-    if name.is_empty() { Err(format!("{device} isn't on a disk")) } else { Ok(name) }
+    let name = output("lsblk", &["-dnpo", "PKNAME", device])?
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        Err(format!("{device} isn't on a disk"))
+    } else {
+        Ok(name)
+    }
 }
 
 fn number(node: &str) -> Result<String> {
@@ -96,7 +137,10 @@ fn number(node: &str) -> Result<String> {
 }
 
 fn size(device: &str) -> Result<u64> {
-    output("blockdev", &["--getsize64", device])?.trim().parse().map_err(|_| format!("couldn't measure {device}"))
+    output("blockdev", &["--getsize64", device])?
+        .trim()
+        .parse()
+        .map_err(|_| format!("couldn't measure {device}"))
 }
 
 #[cfg(test)]
@@ -107,7 +151,9 @@ mod tests {
 
     #[test]
     fn reads_the_partition_from_the_kernel_line() {
-        let found = parse(&format!("boot=live quiet innos.setup={ID} innos.gpu=auto\n"));
+        let found = parse(&format!(
+            "boot=live quiet innos.setup={ID} innos.gpu=auto\n"
+        ));
         assert_eq!(found, Some(ID.to_lowercase()));
         assert_eq!(parse("boot=live innos.gpu=auto"), None);
         assert_eq!(parse("innos.setup=../../sda1"), None);
@@ -115,7 +161,7 @@ mod tests {
 
     #[test]
     fn finds_only_our_boot_entries() {
-        let listing = "BootCurrent: 0003\nBootOrder: 0000,0003\nBoot0000* Windows Boot Manager\tHD(1,GPT)\nBoot0003* innatical OS setup\tHD(5,GPT)\nBoot000A  innatical OS setup\nBoot0004* innatical\tHD(1,GPT)\nBoot0005* innatical OS setups\n";
+        let listing = "BootCurrent: 0003\nBootOrder: 0000,0003\nBoot0000* Windows Boot Manager\tHD(1,GPT)\nBoot0003* innaticalOS setup\tHD(5,GPT)\nBoot000A  innaticalOS setup\nBoot0004* innatical\tHD(1,GPT)\nBoot0005* innaticalOS setups\n";
         assert_eq!(entries(listing), ["0003", "000A"]);
     }
 }

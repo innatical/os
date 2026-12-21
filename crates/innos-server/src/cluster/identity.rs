@@ -18,7 +18,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use serde::{Deserialize, Serialize};
 
-use crate::{tls::write_private};
+use crate::tls::write_private;
 use innos::error::{AppError, Result};
 
 pub const JOIN_NAME: &str = "cluster.innos";
@@ -51,7 +51,7 @@ fn provider() -> Arc<CryptoProvider> {
 fn ca_params(cluster: &str) -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut name = DistinguishedName::new();
-    name.push(DnType::CommonName, format!("innatical cluster {cluster}"));
+    name.push(DnType::CommonName, format!("innaticalOS cluster {cluster}"));
     params.distinguished_name = name;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];

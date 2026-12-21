@@ -1,5 +1,5 @@
 [Unit]
-Description=Mark this start of innatical OS as good
+Description=Mark this start of innaticalOS as good
 ConditionKernelCommandLine=innos.installed
 RequiresMountsFor=/boot
 After=graphical.target innos.service

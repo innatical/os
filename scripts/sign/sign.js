@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 export const ARCHES = ["amd64", "arm64"];
 export const BINARY = "innos-desktop-ui";
-export const CONTEXT = new TextEncoder().encode("innatical desktop\n");
+export const CONTEXT = new TextEncoder().encode("innos/ui/v1\n");
 
 const root = resolve(import.meta.dirname, "../..");
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/;
@@ -52,5 +52,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const raw = Buffer.from(JSON.stringify(manifest));
   writeFileSync(resolve(dir, "manifest.json"), raw);
   writeFileSync(resolve(dir, "manifest.sig"), signed(raw, ml_dsa65.keygen(seed).secretKey));
-  console.log(`signed shell UI ${build} (protocol ${manifest.protocol}, innatical OS ${manifest.min_os} and newer)`);
+  console.log(`signed shell UI ${build} (protocol ${manifest.protocol}, innaticalOS ${manifest.min_os} and newer)`);
 }

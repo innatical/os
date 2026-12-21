@@ -55,7 +55,7 @@ fn exchange(agent: &ureq::Agent, request: http_client::http::Request<Vec<u8>>) -
 
 fn saved_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/innatical/preview.json"))
+    Some(PathBuf::from(home).join(".config/innos/preview.json"))
 }
 
 fn read_saved() -> HashMap<String, String> {

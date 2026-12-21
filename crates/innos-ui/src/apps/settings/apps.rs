@@ -270,7 +270,7 @@ impl Render for AccessDialog {
             let detail = if self.public {
                 "Only the service's own sign-in protects it."
             } else {
-                "Off: only you, signed in to innatical Cloud."
+                "Off: only you, signed in to innaticalCloud."
             };
             body = body.child(choice(
                 "public",
@@ -283,7 +283,7 @@ impl Render for AccessDialog {
         }
         if app.screen.is_none() {
             let detail = if self.local {
-                "Anyone on your network can reach it, without innatical Cloud."
+                "Anyone on your network can reach it, without innaticalCloud."
             } else {
                 "For TVs, casting and other devices at home."
             };
@@ -895,7 +895,7 @@ impl Render for BringIn {
         dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Bring in {}?", self.found.project),
-                "Its containers stop and start again under innatical OS, usually within seconds. Its data stays where it is. If it doesn't start, the original comes back.",
+                "Its containers stop and start again under innaticalOS, usually within seconds. Its data stays where it is. If it doesn't start, the original comes back.",
                 &theme,
             ))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
@@ -1019,7 +1019,7 @@ impl Apps {
         let from = match found.from.as_str() {
             "casaos" => "From CasaOS",
             "compose" => "From Docker Compose",
-            "innos" => "Run by innatical OS",
+            "innos" => "Run by innaticalOS",
             _ => "Started without Docker Compose",
         };
         let meta = if working {

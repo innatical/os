@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::innatical::os::locale;
+use crate::innos::os::locale;
 
 const MONTHS: [&str; 12] = [
     "January",

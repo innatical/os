@@ -1293,7 +1293,7 @@ impl State {
         if let Some(index) = self.layers.iter().position(|l| l.window.toplevel().is_some_and(|t| t.wl_surface() == surface)) {
             if self.layers[index].name.is_empty() {
                 let Some(app_id) = read_app_id(surface) else { return };
-                let name = app_id.strip_prefix("innatical-").unwrap_or(&app_id).to_owned();
+                let name = app_id.strip_prefix("innos-").unwrap_or(&app_id).to_owned();
                 if !NATIVE_LAYERS.contains(&name.as_str()) || self.layers.iter().any(|l| l.name == name) {
                     tracing::warn!(%app_id, "native shell opened a window that isn't a layer it may draw");
                     if let Some(toplevel) = self.layers[index].window.toplevel() {

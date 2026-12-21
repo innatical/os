@@ -1,4 +1,4 @@
-# Running innatical OS on a server
+# Running innaticalOS on a server
 
 ## Install
 
@@ -11,7 +11,7 @@ To install your own build, run `sudo sh install.sh target/release/innos`. The in
 
 Open `http://<your server>:8090` and enter the code. Then either:
 
-- Link innatical Cloud to get your own address and sign in with your innatical ID.
+- Link innaticalCloud to get your own address and sign in with your innaticalID.
 - Run it on your own, over HTTPS with a self-signed certificate. Check it against `sudo inn os fingerprint`.
 
 `sudo inn os use-local` and `use-cloud` switch between the two.
@@ -36,7 +36,7 @@ inn os update user@server     # over ssh
 
 ## System updates
 
-innatical OS also keeps the system underneath it up to date, using apt, dnf, zypper or pacman, whichever the server has. It checks every six hours. By default, security fixes install every day and everything else once a week on Tuesday, in the three hours from 4am UTC. You can pick other days and another time in Settings. The server restarts afterwards if an update needs it.
+innaticalOS also keeps the system underneath it up to date, using apt, dnf, zypper or pacman, whichever the server has. It checks every six hours. By default, security fixes install every day and everything else once a week on Tuesday, in the three hours from 4am UTC. You can pick other days and another time in Settings. The server restarts afterwards if an update needs it.
 
 New versions wait before they install, so a broken or tampered release is usually pulled before it reaches your servers. The wait is two days on most systems. Arch Linux and openSUSE Tumbleweed wait a week, because they take new releases quickly and have to update everything together. Update now skips the wait and installs straight away. If you turn automatic updates off, servers still check and show what's waiting in Settings.
 
@@ -79,7 +79,7 @@ The password can change any file on the server, so guard it like the admin accou
 
 ## Tailscale
 
-You can reach your servers from your tailnet, whether or not they're linked to innatical Cloud. In Settings, open Tailscale and sign in with Tailscale, or paste an auth key. The server runs Tailscale in its own container, so you don't install anything on the host, and the traffic never goes through Cloud.
+You can reach your servers from your tailnet, whether or not they're linked to innaticalCloud. In Settings, open Tailscale and sign in with Tailscale, or paste an auth key. The server runs Tailscale in its own container, so you don't install anything on the host, and the traffic never goes through Cloud.
 
 The control panel opens at the server's MagicDNS name, such as `docky.your-tailnet.ts.net`, once HTTPS certificates are on in your tailnet's DNS settings. You sign in there the same way as at home: with your server account, or through Cloud on a linked server.
 
@@ -93,19 +93,19 @@ Tailscale needs port 443 on the server's tailnet address, so it can't share a se
 
 ## Backups
 
-innatical OS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
+innaticalOS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
 
-Postgres and MySQL databases can go back to any second in the last 7 days, not just to a backup. Redis databases restore to a backup only. Before any restore, innatical OS backs up the service as it is, so you can undo it.
+Postgres and MySQL databases can go back to any second in the last 7 days, not just to a backup. Redis databases restore to a backup only. Before any restore, innaticalOS backs up the service as it is, so you can undo it.
 
 ### Sending backups to a bucket
 
 You can also keep backups in an S3-compatible bucket, such as Amazon S3, Cloudflare R2, DigitalOcean Spaces or Backblaze B2. In Settings, open Backups, choose your provider and enter the bucket and its access keys. Backups go to the bucket after they're made, and databases send their changes every minute, so a database can still go back to any point in the last 14 days even if its server is lost. The bucket keeps more history by default: 30 days, 12 weeks and 12 months.
 
-Everything is encrypted on the server before it's sent, so the storage provider can't read it. The key lives in the server vault. When you connect a bucket, innatical OS shows a recovery key once. Keep it somewhere safe, outside the server. You can show it again in Settings while the vault is unlocked.
+Everything is encrypted on the server before it's sent, so the storage provider can't read it. The key lives in the server vault. When you connect a bucket, innaticalOS shows a recovery key once. Keep it somewhere safe, outside the server. You can show it again in Settings while the vault is unlocked.
 
 ### Restoring on a new server
 
-If you lose a server or a whole cluster, install innatical OS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
+If you lose a server or a whole cluster, install innaticalOS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
 
 ## Monitoring
 
@@ -129,7 +129,7 @@ A server that isn't linked to Cloud uses a self-signed certificate at home, so e
 
 ### Alert webhooks
 
-When you set an alert webhook, innatical OS makes a signing secret and shows it once. Every request it sends carries an `X-Innos-Timestamp` header with the time in Unix seconds and an `X-Innos-Signature` header of the form `sha256=<hex>`. To check a request, compute the HMAC-SHA256 of the timestamp, a dot and the raw request body, using the whole secret as the key, and compare its hex digest with the header in constant time. Reject requests whose timestamp is more than five minutes old so a captured request can't be replayed. You can rotate the secret in Settings, under Alerts, and the old one stops working right away.
+When you set an alert webhook, innaticalOS makes a signing secret and shows it once. Every request it sends carries an `X-Innos-Timestamp` header with the time in Unix seconds and an `X-Innos-Signature` header of the form `sha256=<hex>`. To check a request, compute the HMAC-SHA256 of the timestamp, a dot and the raw request body, using the whole secret as the key, and compare its hex digest with the header in constant time. Reject requests whose timestamp is more than five minutes old so a captured request can't be replayed. You can rotate the secret in Settings, under Alerts, and the old one stops working right away.
 
 ```python
 expected = "sha256=" + hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
@@ -138,7 +138,7 @@ ok = hmac.compare_digest(expected, signature) and abs(time.time() - int(timestam
 
 ## Running services in a cluster
 
-Your own services run with no extra privileges. innatical OS turns on `no-new-privileges`, drops the `NET_RAW`, `MKNOD` and `AUDIT_WRITE` capabilities, and keeps each copy's logs to 100 MB. To drop every capability and add back only the ones a service needs, list them:
+Your own services run with no extra privileges. innaticalOS turns on `no-new-privileges`, drops the `NET_RAW`, `MKNOD` and `AUDIT_WRITE` capabilities, and keeps each copy's logs to 100 MB. To drop every capability and add back only the ones a service needs, list them:
 
 ```toml
 [services.api]
@@ -184,7 +184,7 @@ settings = { shared_buffers = "1GB", work_mem = "16MB" }
 
 Connections to Postgres use TLS, and the server's certificate is checked. Each service that lists a Postgres database gets a `DATABASE_URL` with `sslmode=verify-full` and the cluster's certificate authority at `/etc/innos/ca.crt`, plus `PGSSLMODE` and `PGSSLROOTCERT` for clients that read those instead, so most drivers connect securely without any changes. The cluster makes its certificate authority and each database's certificate on its own. Set `tls = false` on a database if one of its clients can't use TLS.
 
-`settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innatical OS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
+`settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innaticalOS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
 
 A server that loses touch with the rest of the cluster makes its databases read-only after eight seconds and stops passing connections to them. If that doesn't work, it pauses the database until the cluster is back. A standby only takes over after 25 seconds, so the old writer has always stopped first. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
 
@@ -252,7 +252,7 @@ vpc = "5a4981aa-9653-4bd1-bef5-d6bff52042e4"
 
 `min` and `max` count only servers the cluster made, so servers you added yourself are never counted or removed. The cluster keeps at least `min` of its own servers running even when they're idle, and makes up to `max` when copies don't fit.
 
-New servers run Debian 12, install innatical OS when they first start, and join the cluster on their own. They never vote in the cluster and never become the primary, so they can come and go safely. The cluster moves copies off a server before deleting it, and it never deletes a server it didn't make.
+New servers run Debian 12, install innaticalOS when they first start, and join the cluster on their own. They never vote in the cluster and never become the primary, so they can come and go safely. The cluster moves copies off a server before deleting it, and it never deletes a server it didn't make.
 
 The cluster reads your cloud keys from the server vault:
 

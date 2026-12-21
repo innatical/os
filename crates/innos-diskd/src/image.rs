@@ -114,7 +114,7 @@ pub fn snapshot(disk: &str, name: &str) -> Result<()> {
 
 pub fn image_version(layers: &[String]) -> Result<String> {
     for layer in layers.iter().rev() {
-        if let Ok(text) = output("unsquashfs", &["-cat", layer, "usr/lib/innatical/version"]) {
+        if let Ok(text) = output("unsquashfs", &["-cat", layer, "usr/lib/innos/version"]) {
             let text = text.trim();
             if !text.is_empty() {
                 return Ok(text.to_owned());

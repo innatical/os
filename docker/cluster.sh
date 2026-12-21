@@ -12,7 +12,7 @@ if [ "$project" != innos-cluster ]; then
     prefix=$project
 fi
 user=ada
-password=innatical-test
+password=innos-test
 name="Test lab"
 
 port() { echo $((base + 100 * $1)); }

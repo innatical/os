@@ -186,7 +186,7 @@ fn update(options: &Options) -> Result<()> {
     let sudo = Sudo::find(&ssh)?;
     install(&ssh, &sudo, &installer, archive.as_deref())?;
     let now = installed()?.unwrap_or_default();
-    println!("{} is running innatical OS {now}.", ssh.server);
+    println!("{} is running innaticalOS {now}.", ssh.server);
     Ok(())
 }
 
@@ -220,10 +220,10 @@ fn update_here(options: &Options, installer: &str, target: Option<&Version>) -> 
         });
     let _ = fs::remove_dir_all(&dir);
     if !status?.success() {
-        return Err("innatical OS didn't update".into());
+        return Err("innaticalOS didn't update".into());
     }
     println!(
-        "innatical OS {} is running.",
+        "innaticalOS {} is running.",
         installed().unwrap_or_default()
     );
     Ok(())
@@ -243,11 +243,11 @@ fn should_install(
         return Ok(true);
     }
     if *target == installed {
-        println!("{place} already has innatical OS {installed}. Add --force to reinstall it.");
+        println!("{place} already has innaticalOS {installed}. Add --force to reinstall it.");
         return Ok(false);
     }
     Err(format!(
-        "{place} has innatical OS {installed}, which is newer than {target}. \
+        "{place} has innaticalOS {installed}, which is newer than {target}. \
          An older version may not start on a database a newer one has changed. \
          Add --force to install {target} anyway."
     ))
@@ -476,7 +476,7 @@ fn install(ssh: &Ssh, sudo: &Sudo, installer: &str, archive: Option<&[u8]>) -> R
         if ssh.stream(&script, &input)?.success() {
             Ok(())
         } else {
-            Err("innatical OS didn't install".into())
+            Err("innaticalOS didn't install".into())
         }
     })();
     let _ = ssh.run(&format!("rm -rf {dir}"), b"");
@@ -509,12 +509,12 @@ fn read_info(ssh: &Ssh, sudo: &Sudo) -> Result<Info> {
             return Err(
                 if output.status.code() == Some(127) || error.contains("not found") {
                     format!(
-                        "innatical OS isn't installed there. Run: inn os install {}",
+                        "innaticalOS isn't installed there. Run: inn os install {}",
                         ssh.server
                     )
                 } else if error.contains("usage:") {
                     format!(
-                        "innatical OS there is too old. Run: inn os update {}",
+                        "innaticalOS there is too old. Run: inn os update {}",
                         ssh.server
                     )
                 } else {
@@ -528,7 +528,7 @@ fn read_info(ssh: &Ssh, sudo: &Sudo) -> Result<Info> {
         }
         sleep(Duration::from_secs(1));
     }
-    Err("innatical OS hasn't started. Check: sudo journalctl -u innos".into())
+    Err("innaticalOS hasn't started. Check: sudo journalctl -u innos".into())
 }
 
 fn free_port() -> Result<u16> {
@@ -543,14 +543,14 @@ fn connect(ssh: &mut Ssh, sudo: &Sudo) -> Result<()> {
     if info.mode == Mode::Cloud {
         let address = info
             .address
-            .unwrap_or_else(|| "your innatical Cloud address".into());
-        println!("This server is linked to innatical Cloud. Open https://{address}");
+            .unwrap_or_else(|| "your innaticalCloud address".into());
+        println!("This server is linked to innaticalCloud. Open https://{address}");
         return Ok(());
     }
     let port = free_port()?;
     ssh.forward(port, info.dial)?;
     if !reachable(port) {
-        return Err("the tunnel opened but can't reach innatical OS. Check that the server's sshd allows AllowTcpForwarding.".into());
+        return Err("the tunnel opened but can't reach innaticalOS. Check that the server's sshd allows AllowTcpForwarding.".into());
     }
 
     if info.mode == Mode::Setup {
@@ -565,7 +565,7 @@ fn connect(ssh: &mut Ssh, sudo: &Sudo) -> Result<()> {
                 Ok(Status::Setup) | Err(_) => {}
                 Ok(Status::Local) => break,
                 Ok(Status::Cloud(address)) => {
-                    println!("Linked to innatical Cloud. Your server is at {address}");
+                    println!("Linked to innaticalCloud. Your server is at {address}");
                     println!("You can press Ctrl-C once your browser has taken you there.");
                     ssh.wait();
                     return Ok(());

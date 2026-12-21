@@ -90,13 +90,24 @@ pub struct Gap {
 
 impl Disk {
     pub fn esp(&self) -> Option<&Partition> {
-        self.partitions.iter().find(|p| p.esp && p.fstype.as_deref() == Some("vfat"))
+        self.partitions
+            .iter()
+            .find(|p| p.esp && p.fstype.as_deref() == Some("vfat"))
     }
 
     pub fn gap_after(&self, end: u64) -> Gap {
-        let next = self.partitions.iter().map(|p| p.start).filter(|&s| s >= end).min().unwrap_or(self.last);
+        let next = self
+            .partitions
+            .iter()
+            .map(|p| p.start)
+            .filter(|&s| s >= end)
+            .min()
+            .unwrap_or(self.last);
         let start = align_up(end);
-        Gap { start, size: align_down(next).saturating_sub(start) }
+        Gap {
+            start,
+            size: align_down(next).saturating_sub(start),
+        }
     }
 }
 
@@ -106,7 +117,13 @@ pub fn probe() -> Result<Probe> {
     let systems = os_prober();
     let tree: Value = serde_json::from_str(&output(
         "lsblk",
-        &["-J", "-b", "-p", "-o", "NAME,SIZE,TYPE,MODEL,TRAN,RM,RO,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS"],
+        &[
+            "-J",
+            "-b",
+            "-p",
+            "-o",
+            "NAME,SIZE,TYPE,MODEL,TRAN,RM,RO,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS",
+        ],
     )?)
     .map_err(|e| e.to_string())?;
     let mut disks = Vec::new();
@@ -130,9 +147,18 @@ pub fn probe() -> Result<Probe> {
             None => (None, 512, MIB / 512, size, Vec::new()),
         };
         let is_ours = |uuid: &str| setup.as_ref().is_some_and(|s| uuid.eq_ignore_ascii_case(s));
-        let from_usb = medium.as_deref() == Some(path.as_str()) && !raw.iter().any(|e| is_ours(&e.uuid));
+        let from_usb =
+            medium.as_deref() == Some(path.as_str()) && !raw.iter().any(|e| is_ours(&e.uuid));
         let mut partitions = Vec::new();
-        for Entry { node, number, start, length, kind, uuid } in &raw {
+        for Entry {
+            node,
+            number,
+            start,
+            length,
+            kind,
+            uuid,
+        } in &raw
+        {
             let child = info.get(node);
             let fstype = child.and_then(|c| text(&c["fstype"]));
             let mounted = child.is_some_and(|c| mounted(&c["mountpoints"]));
@@ -188,7 +214,8 @@ pub fn probe() -> Result<Probe> {
     Ok(Probe {
         efi: Path::new("/sys/firmware/efi").exists(),
         secure_boot: secure_boot(),
-        tpm: fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major").is_ok_and(|v| v.trim() == "2"),
+        tpm: fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major")
+            .is_ok_and(|v| v.trim() == "2"),
         min: MIN,
         setup,
         disks,
@@ -197,9 +224,10 @@ pub fn probe() -> Result<Probe> {
 }
 
 fn installed(disk: &str, model: Option<String>, partitions: &[Partition]) -> Option<Install> {
-    let root = partitions
-        .iter()
-        .find(|p| p.label.as_deref() == Some("innatical") && matches!(p.fstype.as_deref(), Some("crypto_LUKS" | "btrfs")))?;
+    let root = partitions.iter().find(|p| {
+        p.label.as_deref() == Some("innos")
+            && matches!(p.fstype.as_deref(), Some("crypto_LUKS" | "btrfs"))
+    })?;
     Some(Install {
         disk: disk.to_owned(),
         model: model.map(|m| m.trim().to_owned()),
@@ -207,9 +235,12 @@ fn installed(disk: &str, model: Option<String>, partitions: &[Partition]) -> Opt
         encrypted: root.fstype.as_deref() == Some("crypto_LUKS"),
         boot: partitions
             .iter()
-            .find(|p| p.partlabel.as_deref() == Some("innatical boot") || p.label.as_deref() == Some("innatical-boot"))
+            .find(|p| p.partlabel.as_deref() == Some("innaticalOS boot"))
             .map(|p| p.path.clone()),
-        esp: partitions.iter().find(|p| p.esp && p.fstype.as_deref() == Some("vfat")).map(|p| p.path.clone()),
+        esp: partitions
+            .iter()
+            .find(|p| p.esp && p.fstype.as_deref() == Some("vfat"))
+            .map(|p| p.path.clone()),
     })
 }
 
@@ -234,7 +265,11 @@ fn partition_table(disk: &str) -> Option<Table> {
     let mut parts = Vec::new();
     for p in table["partitions"].as_array().into_iter().flatten() {
         let node = text(&p["node"])?;
-        let digits: String = node.chars().rev().take_while(char::is_ascii_digit).collect();
+        let digits: String = node
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect();
         let index: u32 = digits.chars().rev().collect::<String>().parse().ok()?;
         parts.push(Entry {
             node,
@@ -257,7 +292,10 @@ pub fn gaps(first: u64, last: u64, used: &[(u64, u64)]) -> Vec<Gap> {
         let begin = align_up(at);
         let end = align_down(start);
         if end > begin && end - begin >= GIB {
-            gaps.push(Gap { start: begin, size: end - begin });
+            gaps.push(Gap {
+                start: begin,
+                size: end - begin,
+            });
         }
         at = at.max(start + size);
     }
@@ -272,12 +310,19 @@ pub fn align_down(n: u64) -> u64 {
     n / MIB * MIB
 }
 
-fn shrinkable(node: &str, fstype: Option<&str>, size: u64) -> std::result::Result<Option<u64>, Blocked> {
+fn shrinkable(
+    node: &str,
+    fstype: Option<&str>,
+    size: u64,
+) -> std::result::Result<Option<u64>, Blocked> {
     let min = match fstype {
         Some("BitLocker") => return Err(Blocked::Bitlocker),
         Some("crypto_LUKS") => return Err(Blocked::Encrypted),
         Some("ntfs") => {
-            let (ok, info) = attempt("ntfsresize", &["--info", "--force", "--no-progress-bar", node]);
+            let (ok, info) = attempt(
+                "ntfsresize",
+                &["--info", "--force", "--no-progress-bar", node],
+            );
             if !ok && hibernated(&info) {
                 return Err(Blocked::Hibernated);
             }
@@ -302,21 +347,37 @@ pub fn fs_min(device: &str, fstype: Option<&str>) -> Option<u64> {
 
 pub fn hibernated(info: &str) -> bool {
     let info = info.to_lowercase();
-    info.contains("hibernat") || info.contains("windows cache") || info.contains("unclean file system")
+    info.contains("hibernat")
+        || info.contains("windows cache")
+        || info.contains("unclean file system")
 }
 
 fn ext_min(node: &str) -> Option<u64> {
     let estimate = crate::run::both("resize2fs", &["-P", node]).ok()?;
-    let blocks: u64 = estimate.lines().find_map(|l| l.split("filesystem:").nth(1))?.trim().parse().ok()?;
+    let blocks: u64 = estimate
+        .lines()
+        .find_map(|l| l.split("filesystem:").nth(1))?
+        .trim()
+        .parse()
+        .ok()?;
     let info = output("tune2fs", &["-l", node]).ok()?;
-    let block: u64 = info.lines().find_map(|l| l.strip_prefix("Block size:"))?.trim().parse().ok()?;
+    let block: u64 = info
+        .lines()
+        .find_map(|l| l.strip_prefix("Block size:"))?
+        .trim()
+        .parse()
+        .ok()?;
     Some(blocks * block)
 }
 
 fn btrfs_min(node: &str) -> Option<u64> {
     let dir = "/run/innos/probe";
     fs::create_dir_all(dir).ok()?;
-    run("mount", &["-t", "btrfs", "-o", "ro,rescue=nologreplay", node, dir]).ok()?;
+    run(
+        "mount",
+        &["-t", "btrfs", "-o", "ro,rescue=nologreplay", node, dir],
+    )
+    .ok()?;
     let min = output("btrfs", &["inspect-internal", "min-dev-size", dir]);
     let _ = run("umount", &[dir]);
     btrfs_bytes(&min.ok()?)
@@ -328,14 +389,21 @@ pub fn btrfs_bytes(text: &str) -> Option<u64> {
 
 pub fn ntfs_min(info: &str) -> Option<u64> {
     let line = info.lines().find(|l| l.contains("You might resize at"))?;
-    line.split("resize at").nth(1)?.split_whitespace().next()?.parse().ok()
+    line.split("resize at")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn os_prober() -> HashMap<String, String> {
     let mut found = HashMap::new();
     for line in output("os-prober", &[]).unwrap_or_default().lines() {
         let fields: Vec<&str> = line.split(':').collect();
-        let Some(device) = fields.first().and_then(|d| d.split('@').next()) else { continue };
+        let Some(device) = fields.first().and_then(|d| d.split('@').next()) else {
+            continue;
+        };
         let name = fields.get(1).filter(|n| !n.is_empty()).or(fields.get(2));
         if let Some(name) = name {
             let name = name.replace("Windows Boot Manager", "Windows");
@@ -350,7 +418,11 @@ fn medium_disk() -> Option<String> {
     let source = source.trim();
     let parent = output("lsblk", &["-npo", "PKNAME", source]).ok()?;
     let parent = parent.lines().next().unwrap_or("").trim();
-    Some(if parent.is_empty() { source.to_owned() } else { parent.to_owned() })
+    Some(if parent.is_empty() {
+        source.to_owned()
+    } else {
+        parent.to_owned()
+    })
 }
 
 fn secure_boot() -> bool {
@@ -359,20 +431,27 @@ fn secure_boot() -> bool {
 }
 
 fn text(v: &Value) -> Option<String> {
-    v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)
+    v.as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn number(v: &Value) -> u64 {
-    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0)
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
 }
 
 fn flag(v: &Value) -> bool {
-    v.as_bool().unwrap_or_else(|| v.as_str() == Some("1") || v.as_u64() == Some(1))
+    v.as_bool()
+        .unwrap_or_else(|| v.as_str() == Some("1") || v.as_u64() == Some(1))
 }
 
 fn mounted(v: &Value) -> bool {
     match v {
-        Value::Array(points) => points.iter().any(|p| p.as_str().is_some_and(|s| !s.is_empty())),
+        Value::Array(points) => points
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| !s.is_empty())),
         Value::String(s) => !s.is_empty(),
         _ => false,
     }
@@ -386,9 +465,21 @@ mod tests {
     fn finds_gaps_between_partitions() {
         let used = [(MIB, 100 * MIB), (101 * MIB, 50 * GIB)];
         let found = gaps(MIB, 120 * GIB, &used);
-        assert_eq!(found, vec![Gap { start: 101 * MIB + 50 * GIB, size: 120 * GIB - (101 * MIB + 50 * GIB) }]);
+        assert_eq!(
+            found,
+            vec![Gap {
+                start: 101 * MIB + 50 * GIB,
+                size: 120 * GIB - (101 * MIB + 50 * GIB)
+            }]
+        );
         assert!(gaps(MIB, 10 * GIB, &[(MIB, 10 * GIB - 2 * MIB)]).is_empty());
-        assert_eq!(gaps(MIB, 32 * GIB, &[]), vec![Gap { start: MIB, size: 32 * GIB - MIB }]);
+        assert_eq!(
+            gaps(MIB, 32 * GIB, &[]),
+            vec![Gap {
+                start: MIB,
+                size: 32 * GIB - MIB
+            }]
+        );
     }
 
     #[test]
@@ -401,13 +492,20 @@ mod tests {
     #[test]
     fn spots_hibernated_windows() {
         assert!(hibernated("Windows is hibernated, refused to mount."));
-        assert!(hibernated("The disk contains an unclean file system (0, 0).\nMetadata kept in Windows cache, refused to mount."));
-        assert!(!hibernated("ERROR(2): Opening '/dev/sda3' as NTFS failed: No such file or directory"));
+        assert!(hibernated(
+            "The disk contains an unclean file system (0, 0).\nMetadata kept in Windows cache, refused to mount."
+        ));
+        assert!(!hibernated(
+            "ERROR(2): Opening '/dev/sda3' as NTFS failed: No such file or directory"
+        ));
     }
 
     #[test]
     fn reads_btrfs_min_dev_size() {
-        assert_eq!(btrfs_bytes("41204768768 bytes (38.38GiB)\n"), Some(41204768768));
+        assert_eq!(
+            btrfs_bytes("41204768768 bytes (38.38GiB)\n"),
+            Some(41204768768)
+        );
         assert_eq!(btrfs_bytes(""), None);
     }
 }

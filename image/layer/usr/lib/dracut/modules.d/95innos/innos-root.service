@@ -1,5 +1,5 @@
 [Unit]
-Description=Assemble the innatical OS root
+Description=Assemble the innaticalOS root
 DefaultDependencies=no
 ConditionKernelCommandLine=innos.installed
 Requires=sysroot.mount
@@ -10,4 +10,4 @@ OnFailure=emergency.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/innatical-root
+ExecStart=/usr/bin/innos-root

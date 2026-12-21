@@ -1,10 +1,6 @@
 use std::{fs, path::Path, process::Command, sync::Arc};
 
-use axum::{
-    Extension, Json, Router,
-    http::StatusCode,
-    routing::get,
-};
+use axum::{Extension, Json, Router, http::StatusCode, routing::get};
 use innos::{
     api::{Person, Server, SignedIn},
     error::{AppError, Result as Answer},
@@ -138,7 +134,9 @@ fn windows_entry_in(vars: &Path) -> Option<String> {
         .flatten()
         .filter_map(|entry| {
             let file = entry.file_name().to_string_lossy().into_owned();
-            let number = file.strip_prefix("Boot")?.strip_suffix(&format!("-{EFI_GLOBAL}"))?;
+            let number = file
+                .strip_prefix("Boot")?
+                .strip_suffix(&format!("-{EFI_GLOBAL}"))?;
             let valid = number.len() == 4 && number.chars().all(|c| c.is_ascii_hexdigit());
             let name = entry_name(&fs::read(entry.path()).ok()?)?;
             (valid && name == WINDOWS).then(|| number.to_owned())
@@ -154,9 +152,13 @@ pub fn windows_entry() -> Option<String> {
 
 // The firmware starts Windows itself next time, so BitLocker sees the boot it expects.
 fn restart_to_windows(entry: &str) -> std::io::Result<()> {
-    let status = Command::new("efibootmgr").args(["-q", "-n", entry]).status()?;
+    let status = Command::new("efibootmgr")
+        .args(["-q", "-n", entry])
+        .status()?;
     if !status.success() {
-        return Err(std::io::Error::other(format!("efibootmgr -n {entry} failed: {status}")));
+        return Err(std::io::Error::other(format!(
+            "efibootmgr -n {entry} failed: {status}"
+        )));
     }
     innos::power::act("reboot")
 }
@@ -204,7 +206,11 @@ async fn power_action(
         innos::api::at_desk_or_admin(&seat, &user)?;
     }
     let windows = body.action == "windows";
-    let verb = if windows { "reboot" } else { command(&body.action).ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_action"))? };
+    let verb = if windows {
+        "reboot"
+    } else {
+        command(&body.action).ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_action"))?
+    };
     if !innos::power::managed() {
         return Err(AppError::Api(StatusCode::CONFLICT, "unmanaged"));
     }
@@ -324,13 +330,26 @@ mod tests {
 
     #[test]
     fn finds_windows_among_the_firmware_boot_entries() {
-        let root = std::env::temp_dir().join(format!("innos-efi-{}", uuid::Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("innos-efi-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&root).unwrap();
         assert_eq!(windows_entry_in(&root), None);
-        fs::write(root.join(format!("Boot0001-{EFI_GLOBAL}")), boot_entry("innatical OS")).unwrap();
-        fs::write(root.join(format!("BootOrder-{EFI_GLOBAL}")), [7, 0, 0, 0, 1, 0]).unwrap();
+        fs::write(
+            root.join(format!("Boot0001-{EFI_GLOBAL}")),
+            boot_entry("innaticalOS"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("BootOrder-{EFI_GLOBAL}")),
+            [7, 0, 0, 0, 1, 0],
+        )
+        .unwrap();
         assert_eq!(windows_entry_in(&root), None);
-        fs::write(root.join(format!("Boot001A-{EFI_GLOBAL}")), boot_entry(WINDOWS)).unwrap();
+        fs::write(
+            root.join(format!("Boot001A-{EFI_GLOBAL}")),
+            boot_entry(WINDOWS),
+        )
+        .unwrap();
         assert_eq!(windows_entry_in(&root).as_deref(), Some("001A"));
         fs::remove_dir_all(&root).unwrap();
     }

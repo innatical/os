@@ -8,7 +8,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "device_connect_failed" => "Couldn't connect. Check the device is on and nearby.",
         "invalid_device" => "That isn't a Bluetooth device.",
         "connect_failed" => "Couldn't join that network. Move closer to it, then try again.",
-        "unmanaged" => "This can only be done on an installed innatical OS.",
+        "unmanaged" => "This can only be done on an installed innaticalOS.",
         "forbidden" => "Only an admin can do that.",
         "tailscale_key_refused" => "Tailscale didn't accept that key. Check it hasn't expired or been used up.",
         "tailscale_client_refused" => "Tailscale didn't accept that OAuth client. Check the ID and secret.",
@@ -21,7 +21,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "note_too_long" => "That note is too long.",
         "already_unlocked" => "These secrets are already unlocked.",
         "no_vault" => "There are no secrets here yet.",
-        "wrong_vault_key" => "The key innatical Cloud sent back doesn't match these secrets.",
+        "wrong_vault_key" => "The key innaticalCloud sent back doesn't match these secrets.",
         "invalid_credentials" => "That username and password don't match.",
         "invalid_username" => "Use lowercase letters, numbers, - and _, starting with a letter.",
         "account_exists" => "There's already an account with that name on this server.",
@@ -33,7 +33,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "invalid_setting" => "One of the settings isn't valid. Check them and try again.",
         "app_exists" => "An app with that name is already installed.",
         "app_not_found" => "That app isn't installed.",
-        "builtin_app" => "This app comes with innatical OS, so it can't be removed.",
+        "builtin_app" => "This app comes with innaticalOS, so it can't be removed.",
         "home_only" => "This app streams its screen, so it only opens on your home network.",
         "embed_failed" => "This app couldn't open here. Make sure it's running, then try again.",
         "project_gone" => "Those containers aren't on this server anymore. Reload the page.",
@@ -89,19 +89,19 @@ pub fn message(code: &str) -> Option<&'static str> {
         "invalid_role" => "Pick Admin or Standard.",
         "owner_email" => "That's the owner's email. They already have access.",
         "already_invited" => "That person is already invited.",
-        "reauthentication_required" => "Sign in to innatical ID again to confirm, then try again.",
+        "reauthentication_required" => "Sign in to innaticalID again to confirm, then try again.",
         "yourself" => "You can't change your own access.",
         "owner" => "The owner always stays an admin.",
-        "not_linked" => "This server isn't linked to innatical Cloud.",
-        "not_signed_in" => "Sign in to your innatical account in Settings first.",
+        "not_linked" => "This server isn't linked to innaticalCloud.",
+        "not_signed_in" => "Sign in to innaticalID in Settings first.",
         "no_account_key" => {
-            "Finish setting up your innatical account on innatical.com, then try again."
+            "Finish setting up your innaticalID on innatical.com, then try again."
         }
         "invalid_token" => {
             "That join token isn't right. Copy a fresh one from a server in the cluster."
         }
         "already_in_cluster" => "That server is already in a cluster.",
-        "already_linked" => "This server is still linked to an innatical account.",
+        "already_linked" => "This server is still linked to innaticalCloud.",
         "address_taken" => "That address was just taken. Start again with another one.",
         "pairing_ended" | "no_pairing" => "That code has ended. Start again.",
         "wrong_clock" => "This server's clock is wrong. Fix its time, then try again.",
@@ -188,7 +188,7 @@ pub fn error_text(error: &api::ApiError) -> String {
     match error.code.as_str() {
         "network" => crate::place::pick(
             "Couldn't reach the server. Check your connection.",
-            "Couldn't reach innatical OS. Try again in a moment.",
+            "Couldn't reach innaticalOS. Try again in a moment.",
         )
         .into(),
         "webhook_failed" => format!(

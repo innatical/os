@@ -14,7 +14,7 @@ done
 [ -n "$device" ] || exit 0
 
 mkdir -p /run/innos
-key=/usr/share/innatical/secure-boot.der
+key=/usr/share/innos/secure-boot.der
 password=inn
 
 open_driver() {

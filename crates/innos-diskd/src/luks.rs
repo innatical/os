@@ -7,7 +7,7 @@ use crate::{
     run::{Result, attempt, input, output, run},
 };
 
-const NAME: &str = "innatical-other";
+const NAME: &str = "innos-other";
 const SECTOR: u64 = 512;
 
 #[derive(Deserialize, Clone)]
@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn reads_the_data_offset() {
-        let status = "/dev/mapper/innatical-other is active.\n  type:    LUKS2\n  cipher:  aes-xts-plain64\n  device:  /dev/nvme0n1p3\n  sector size:  512\n  offset:  32768 sectors\n  size:    976384000 sectors\n  mode:    read/write\n";
+        let status = "/dev/mapper/innos-other is active.\n  type:    LUKS2\n  cipher:  aes-xts-plain64\n  device:  /dev/nvme0n1p3\n  sector size:  512\n  offset:  32768 sectors\n  size:    976384000 sectors\n  mode:    read/write\n";
         assert_eq!(offset(status), Some(16 << 20));
         assert_eq!(offset("nothing"), None);
     }

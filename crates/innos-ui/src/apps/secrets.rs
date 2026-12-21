@@ -473,15 +473,15 @@ impl Secrets {
             ));
         if crate::place::desktop() && !cloud {
             card = card.child(hint(
-                "To unlock them with your innatical account, sign in to it in Settings first.",
+                "To unlock them with innaticalID, sign in to innaticalID in Settings first.",
                 theme,
             ));
         }
         if cloud {
             card = card.child(hint(
                 pick(
-                    "You can also unlock them with your innatical account. innatical Cloud only passes the key along, encrypted, and can't read it.",
-                    "You can also unlock them with your innatical account. innatical only passes the key along, encrypted, and can't read it.",
+                    "You can also unlock them with innaticalID. innaticalCloud only passes the key along, encrypted, and can't read it.",
+                    "You can also unlock them with innaticalID. innaticalID only passes the key along, encrypted, and can't read it.",
                 ),
                 theme,
             ));
@@ -504,7 +504,7 @@ impl Secrets {
                 None => card.child(
                     button(
                         "unlock",
-                        "Unlock with innatical",
+                        "Unlock with innaticalID",
                         Variant::Primary,
                         Size::Default,
                         theme,

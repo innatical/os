@@ -167,8 +167,8 @@ impl std::fmt::Display for Command {
             Command::SeedFrom { tables, .. } => write!(f, "share {} tables", tables.len()),
             Command::SetMode(mode) => write!(f, "run in {mode} mode"),
             Command::Restore(_) => write!(f, "restore the cluster's state"),
-            Command::SetCloud(Some(_)) => write!(f, "share the innatical Cloud link"),
-            Command::SetCloud(None) => write!(f, "forget the innatical Cloud link"),
+            Command::SetCloud(Some(_)) => write!(f, "share the innaticalCloud link"),
+            Command::SetCloud(None) => write!(f, "forget the innaticalCloud link"),
             Command::SetSyncDevice { node, .. } => write!(f, "note {node}'s sync device"),
             Command::SetFolder {
                 id,
@@ -1765,7 +1765,7 @@ async fn keep_cloud(cluster: std::sync::Weak<Cluster>, mut shared: watch::Receiv
             tracing::warn!(%error, "sharing newly shared tables");
         }
         if let Err(error) = strong.sync_cloud().await {
-            tracing::warn!(%error, "keeping the innatical Cloud link in step");
+            tracing::warn!(%error, "keeping the innaticalCloud link in step");
         }
         drop(strong);
         tokio::select! {

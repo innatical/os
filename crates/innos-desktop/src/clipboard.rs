@@ -392,7 +392,7 @@ fn pinned_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state.join("innatical/pinned-clips.json"))
+    Some(state.join("innos/pinned-clips.json"))
 }
 
 fn save_pinned(clips: &[Stored]) {

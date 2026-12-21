@@ -15,10 +15,10 @@ function icon(name) {
   return ICONS[name];
 }
 
-function wordmark(product = "OS") {
-  return `<div class="wordmark"><div class="mark">${ICONS.logo}</div>innatical<div class="seam"></div><span class="product">${product}</span></div>`;
+function wordmark() {
+  return `<div class="wordmark"><div class="mark">${ICONS.logo}</div><span class="name">innatical</span>OS</div>`;
 }
 
 document.querySelectorAll("[data-lines]").forEach((el) => lines(el, JSON.parse(el.dataset.lines || "{}")));
 document.querySelectorAll("[data-icon]").forEach((el) => (el.innerHTML = icon(el.dataset.icon)));
-document.querySelectorAll("[data-wordmark]").forEach((el) => (el.innerHTML = wordmark(el.dataset.wordmark || "OS")));
+document.querySelectorAll("[data-wordmark]").forEach((el) => (el.innerHTML = wordmark()));

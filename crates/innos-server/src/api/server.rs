@@ -2165,7 +2165,7 @@ async fn connect_git(
         .to_owned();
     let path = body
         .path
-        .unwrap_or_else(|| "innatical.toml".into())
+        .unwrap_or_else(|| "innos.toml".into())
         .trim()
         .to_owned();
     if !git::valid_url(&url) {

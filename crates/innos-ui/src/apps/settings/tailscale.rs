@@ -32,7 +32,7 @@ const PROBLEMS: [(&str, &str); 6] = [
         "port_in_use",
         "Something else on the server uses port 443, so tailnet names can't open. An entry server uses it for public sites.",
     ),
-    ("port_denied", "innatical OS isn't allowed to use port 443 on the server."),
+    ("port_denied", "innaticalOS isn't allowed to use port 443 on the server."),
     ("port_failed", "Couldn't open port 443 for the tailnet."),
 ];
 

@@ -19,7 +19,7 @@ pub fn request_as(view: Option<u32>, body: Value, cx: &App) -> impl Future<Outpu
     async move {
         match shell {
             Some(shell) => shell(view, body).await,
-            None => Err("This only works inside innatical OS.".to_owned()),
+            None => Err("This only works inside innaticalOS.".to_owned()),
         }
     }
 }

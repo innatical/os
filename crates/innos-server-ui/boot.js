@@ -33,11 +33,11 @@ init().catch((error) => {
     failed();
     throw error;
 });
-globalThis.innatical = { memoryStats };
+globalThis.innos = { memoryStats };
 
 addEventListener("pagehide", (event) => {
     if (event.persisted) return;
-    delete globalThis.innatical;
+    delete globalThis.innos;
     for (const context of contexts) context.unconfigure?.();
     for (const device of devices) device.destroy();
     for (const canvas of canvases) {

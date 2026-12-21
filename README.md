@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/images/hero.png" alt="innatical OS: Your computer, minus the junk."></p>
+<p align="center"><img src="docs/images/hero.png" alt="innaticalOS: Your computer, minus the junk."></p>
 
 <p align="center"><img src="docs/images/features.png" alt="Private by default. Updates itself. Fits right in."></p>
 
@@ -12,13 +12,13 @@
 curl -fsSL https://innatical.cloud/install | sudo sh
 ```
 
-Then open `http://<your server>:8090` and enter the code from `sudo inn os setup-code`. No account needed. Link innatical Cloud if you want to reach it from anywhere.
+Then open `http://<your server>:8090` and enter the code from `sudo inn os setup-code`. No account needed. Link innaticalCloud if you want to reach it from anywhere.
 
 ## More
 
 - [Running it on a server](docs/server.md): install, update, configure, and open your files from other computers
 - [Security](docs/security.md)
-- [Developing innatical OS](docs/development.md)
+- [Developing innaticalOS](docs/development.md)
 - [The desktop](docs/desktop/README.md)
 
 ## License

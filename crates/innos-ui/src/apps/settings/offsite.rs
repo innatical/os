@@ -598,7 +598,7 @@ impl Bucket {
                             .gap(px(6.))
                             .child(field("Recovery key", self.recovery.clone(), theme))
                             .child(hint(
-                                "Only if this bucket already has innatical OS backups.",
+                                "Only if this bucket already has innaticalOS backups.",
                                 theme,
                             )),
                     )

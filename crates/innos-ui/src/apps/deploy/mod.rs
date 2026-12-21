@@ -88,7 +88,7 @@ impl GitDialog {
         };
         let url = field(cx, "https://github.com/you/infra.git", "", true, false);
         let branch = field(cx, "main", "main", true, false);
-        let path = field(cx, "innatical.toml", "innatical.toml", true, false);
+        let path = field(cx, "innos.toml", "innos.toml", true, false);
         let token = field(cx, "", "", false, true);
         Self {
             url,

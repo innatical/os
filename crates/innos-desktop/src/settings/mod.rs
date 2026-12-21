@@ -76,7 +76,7 @@ fn config_home() -> Option<PathBuf> {
 }
 
 fn config_path() -> Option<PathBuf> {
-    config_home().map(|dir| dir.join("innatical/compositor.json"))
+    config_home().map(|dir| dir.join("innos/compositor.json"))
 }
 
 impl Config {

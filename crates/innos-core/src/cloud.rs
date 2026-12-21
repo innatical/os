@@ -258,7 +258,7 @@ impl Cloud {
 
     async fn get(&self, path: &str) -> Result<(StatusCode, Bytes)> {
         let request = Request::get(format!("{}{path}", self.api_url))
-            .header(header::USER_AGENT, "innatical-os")
+            .header(header::USER_AGENT, "innos")
             .body(Full::default())
             .map_err(|e| failed(&e))?;
         self.send(request, MAX_STORE).await
@@ -305,7 +305,7 @@ impl Cloud {
             .method(Method::POST)
             .uri(format!("{}/oauth2{path}", self.api_url))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::USER_AGENT, "innatical-os")
+            .header(header::USER_AGENT, "innos")
             .body(Full::from(body))
             .map_err(|e| failed(&e))?;
         self.send(request, MAX_BODY).await
@@ -325,7 +325,7 @@ impl Cloud {
     }
 
     pub async fn start_sign_in(self: &Arc<Self>, user: &str) -> Result<AccountView> {
-        let device_name = format!("innatical OS on {}", host_name("a computer"));
+        let device_name = format!("innaticalOS on {}", host_name("a computer"));
         let (status, body) = self
             .form(
                 "/device_authorization",
@@ -467,7 +467,7 @@ impl Cloud {
     async fn user_info(&self, access_token: &str) -> Result<UserInfo> {
         let request = Request::get(format!("{}/oauth2/userinfo", self.api_url))
             .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
-            .header(header::USER_AGENT, "innatical-os")
+            .header(header::USER_AGENT, "innos")
             .body(Full::default())
             .map_err(|e| failed(&e))?;
         let (status, body) = self.send(request, MAX_BODY).await?;
@@ -575,7 +575,7 @@ impl Cloud {
         let request = Request::post(format!("{}/os/desktop/{path}", self.api_url))
             .header(header::AUTHORIZATION, format!("Bearer {access}"))
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::USER_AGENT, "innatical-os")
+            .header(header::USER_AGENT, "innos")
             .body(Full::from(body.to_string()))
             .map_err(|e| failed(&e))?;
         let (status, reply) = self.send(request, MAX_BODY).await?;
@@ -616,7 +616,7 @@ impl Cloud {
         holder: &crate::vault::hybrid::Public,
         vaults: &[String],
     ) -> Result<VaultGrant> {
-        let name = host_name("innatical OS");
+        let name = host_name("innaticalOS");
         let body = serde_json::json!({ "holder": holder, "vaults": vaults, "name": name });
         let reply = self.desktop_call(user, "vault-requests", body).await?;
         let grant: VaultGrant = serde_json::from_slice(&reply).map_err(|e| failed(&e))?;

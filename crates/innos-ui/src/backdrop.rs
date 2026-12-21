@@ -89,10 +89,11 @@ pub fn release(cx: &mut App) {
     }
 }
 
-pub fn wordmark(product: Option<&'static str>, accent: Color) -> impl IntoElement {
+pub fn wordmark(theme: &Theme) -> impl IntoElement {
+    let accent = theme.accent.color;
     let size = 28.0;
     let mark = size * 0.84;
-    let mut row = div()
+    div()
         .flex()
         .items_center()
         .font_family(DISPLAY)
@@ -108,18 +109,6 @@ pub fn wordmark(product: Option<&'static str>, accent: Color) -> impl IntoElemen
                 .mr(px(size * 0.2))
                 .text_color(accent),
         )
-        .child("innatical");
-    if let Some(product) = product {
-        row = row
-            .child(
-                svg()
-                    .path("icons/seam.svg")
-                    .w(px(mark * 9.2 / 23.5))
-                    .h(px(mark))
-                    .mx(px(size * 0.26))
-                    .text_color(accent),
-            )
-            .child(div().font_weight(FontWeight::MEDIUM).child(product));
-    }
-    row
+        .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground.mix_oklch(88.0, accent)).child("innatical"))
+        .child("OS")
 }

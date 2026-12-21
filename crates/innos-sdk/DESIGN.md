@@ -6,7 +6,7 @@ This is the plan the SDK follows, and it changes as apps find gaps in it.
 
 A native app is a WebAssembly component with a manifest (`innapp.toml`), and it can add a container called a daemon. The OS runs the component with wasmtime, which can only reach what the OS gives it, and calls into it to draw screens and widgets, handle input, answer searches and run timers. The daemon is for work a component can't do, like heavy processing or existing Linux software.
 
-The interface is written in WIT (`wit/`), so any language with component tooling works, and Rust gets the `innatical-sdk` crate on top. Store apps that are plain Docker apps keep working as they are.
+The interface is written in WIT (`wit/`), so any language with component tooling works, and Rust gets the `innos-sdk` crate on top. Store apps that are plain Docker apps keep working as they are.
 
 ## Manifest
 
@@ -94,11 +94,11 @@ Each screen also returns `chrome` for its window. `title-style` picks a large ti
 
 ## Daemons
 
-The component calls its daemon with `daemon.call` over a private channel, and the daemon has no published ports. On the same channel, the daemon can message the component (`events.on-daemon`), refresh widgets and send notifications. With `run = "on-demand"` it stops after `idle_stop_minutes` without calls, while `"always"` keeps it running and needs approval at install. It has no network unless `network` lists sites or `["internet"]`, and its volumes are backed up with the app. The `innatical-daemon` crate helps in Rust, though anything that speaks HTTP over a Unix socket works.
+The component calls its daemon with `daemon.call` over a private channel, and the daemon has no published ports. On the same channel, the daemon can message the component (`events.on-daemon`), refresh widgets and send notifications. With `run = "on-demand"` it stops after `idle_stop_minutes` without calls, while `"always"` keeps it running and needs approval at install. It has no network unless `network` lists sites or `["internet"]`, and its volumes are backed up with the app. The `innos-daemon` crate helps in Rust, though anything that speaks HTTP over a Unix socket works.
 
 ## Versions
 
-The WIT package is versioned (`innatical:os@0.1.0`), and the OS keeps running apps built against older versions it still supports.
+The WIT package is versioned (`innos:os@0.1.0`), and the OS keeps running apps built against older versions it still supports.
 
 ## Building and installing
 
@@ -114,7 +114,7 @@ inn os sdk push
 
 ## Built-in apps
 
-Apps that ship with innatical OS, like Notes, live in `apps/`. `apps/build.sh` builds them into `builtin/`, which is embedded in `innos`, and the OS installs any whose version changed at startup. They can't be removed.
+Apps that ship with innaticalOS, like Notes, live in `apps/`. `apps/build.sh` builds them into `builtin/`, which is embedded in `innos`, and the OS installs any whose version changed at startup. They can't be removed.
 
 ## Distribution
 

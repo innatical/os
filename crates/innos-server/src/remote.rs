@@ -155,7 +155,7 @@ impl Key {
 
     fn proof(&self, action: &str, subject: &str) -> Result<Value> {
         let timestamp = now();
-        let message = format!("innatical-os v2\n{action}\n{subject}\n{timestamp}");
+        let message = format!("innos/agent/v1\n{action}\n{subject}\n{timestamp}");
         let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
         let len = self
             .0
@@ -215,7 +215,7 @@ impl Remote {
             .method(Method::POST)
             .uri(format!("{}/os{path}", self.cloud.api_url()))
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::USER_AGENT, "innatical-os")
+            .header(header::USER_AGENT, "innos")
             .body(Full::from(body.to_string()))
             .map_err(|e| failed(&e))?;
         let send = async {
@@ -435,7 +435,7 @@ impl Remote {
         };
         match self.act("servers", &link.server_id, "check").await {
             Err(AppError::Api(StatusCode::NOT_FOUND, "not_found")) => {
-                tracing::info!("this server was removed from its innatical account");
+                tracing::info!("this server was removed from its innaticalID");
                 self.forget().await
             }
             result => result.map(drop),

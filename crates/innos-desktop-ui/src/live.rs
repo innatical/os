@@ -352,7 +352,7 @@ fn layer_window(name: &str) -> WindowOptions {
     WindowOptions {
         titlebar: None,
         focus: false,
-        app_id: Some(format!("innatical-{name}")),
+        app_id: Some(format!("innos-{name}")),
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
@@ -738,7 +738,7 @@ pub fn run() -> Result<()> {
         linux: Vec::new(),
         builtins: Vec::new(),
         system: System::default(),
-        control: ControlState { dark: std::env::var("INNATICAL_THEME").map_or(true, |t| t != "light"), ..Default::default() },
+        control: ControlState { dark: std::env::var("INNOS_THEME").map_or(true, |t| t != "light"), ..Default::default() },
     }));
     #[cfg(target_os = "linux")]
     let http = innos_http();
@@ -750,7 +750,7 @@ pub fn run() -> Result<()> {
     }
     app.run(move |cx: &mut App| {
         ui::set_keys(true, false);
-        let dark = std::env::var("INNATICAL_THEME").map_or(true, |t| t != "light");
+        let dark = std::env::var("INNOS_THEME").map_or(true, |t| t != "light");
         let mode = if dark {
             ui::prefs::Mode::Dark
         } else {

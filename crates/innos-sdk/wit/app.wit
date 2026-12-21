@@ -1,4 +1,4 @@
-package innatical:os@0.1.0;
+package innos:os@0.1.0;
 
 /// What every native app provides.
 interface app {

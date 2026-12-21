@@ -1,20 +1,20 @@
 use std::{path::Path, process::ExitCode};
 
-pub const HELP: &str = "inn: the innatical command-line tool
+pub const HELP: &str = "inn: the innaticalOS command-line tool
 
 Usage:
-  inn os <command>      Install, connect and run innatical OS servers
-  inn os sdk <command>  Build native apps for innatical OS
+  inn os <command>      Install, connect and run innaticalOS servers
+  inn os sdk <command>  Build native apps for innaticalOS
   inn version           Print this tool's version
 
 Run `inn os help` or `inn os sdk help` for their commands.
 ";
 
-pub const OS_HELP: &str = "inn os: install, connect and run innatical OS servers
+pub const OS_HELP: &str = "inn os: install, connect and run innaticalOS servers
 
 From your computer, over ssh:
   inn os install [--beta | --version <v> | --archive <file>] <server>
-                        Install innatical OS on a server
+                        Install innaticalOS on a server
   inn os update [--beta | --version <v> | --archive <file>] [--force] [<server>]
                         Update a server, or this machine without <server>
   inn os connect <server>
@@ -26,7 +26,7 @@ On a server (with sudo):
   inn os setup-code     Print the code for setting up this server
   inn os fingerprint    Print this server's certificate fingerprint
   inn os use-local      Use this server on your home network only
-  inn os use-cloud      Use this server through innatical Cloud
+  inn os use-cloud      Use this server through innaticalCloud
   inn os join <token>   Join a cluster with a token from Settings > Servers
   inn os secret [--mine] list | get <name> | set <name> | rm <name> | status
                         Read and change the server's secrets, or yours with --mine
@@ -127,7 +127,9 @@ pub async fn run() -> ExitCode {
     let rest = args.clone().into_iter().skip(1);
     match command.as_str() {
         "connect" | "install" | "update" | "versions" => {
-            finish(tokio::task::block_in_place(|| crate::client::run(&command, rest)))
+            finish(tokio::task::block_in_place(|| {
+                crate::client::run(&command, rest)
+            }))
         }
         "plan" | "apply" => finish(crate::deploy::run(&command, rest).await),
         "secret" => finish(crate::secret::run(rest).await),
@@ -146,7 +148,9 @@ pub async fn run() -> ExitCode {
 fn on_machine(args: &[String]) -> ExitCode {
     use std::os::unix::process::CommandExt;
     if !Path::new(INNOS).exists() {
-        eprintln!("error: innatical OS isn't installed on this machine. Run this on the server, or use inn os connect <server>.");
+        eprintln!(
+            "error: innaticalOS isn't installed on this machine. Run this on the server, or use inn os connect <server>."
+        );
         return ExitCode::FAILURE;
     }
     let error = std::process::Command::new(INNOS).args(args).exec();

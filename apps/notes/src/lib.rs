@@ -6,13 +6,13 @@ wit_bindgen::generate!({
 mod store;
 mod time;
 
-use exports::innatical::os::{
+use exports::innos::os::{
     app::{self, Context, Screen},
     events,
     search::{self, Found},
     widgets::{self, Size, Widget},
 };
-use innatical::os::ui::{
+use innos::os::ui::{
     Button, Chrome, Editor, Empty, Event, Field, FieldKind, Form, Icon, MenuItem, Node, NodeId,
     Pane, Row, Search, Section, SidebarItem, Size as Gap, Split, Stack, Text, TitleStyle, Tone,
     Tree,

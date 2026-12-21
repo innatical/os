@@ -52,7 +52,7 @@ async fn use_cloud(config: &Config) -> Result<(), Failure> {
         println!("Setup code:  {code}");
         if let Some(listen) = config.listen {
             println!(
-                "Open http://<this server>:{} on your network and choose innatical Cloud.",
+                "Open http://<this server>:{} on your network and choose innaticalCloud.",
                 listen.port()
             );
         }

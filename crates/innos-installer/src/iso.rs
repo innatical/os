@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 const SECTOR: u64 = 2048;
 
@@ -37,10 +37,16 @@ impl Iso {
 
 impl<R: Read + Seek> Iso<R> {
     fn read(source: R) -> Result<Self> {
-        let mut iso = Self { source, skip: 0, files: Vec::new() };
-        let volume = iso.bytes(16 * SECTOR, SECTOR).context("That isn't an innatical OS image.")?;
+        let mut iso = Self {
+            source,
+            skip: 0,
+            files: Vec::new(),
+        };
+        let volume = iso
+            .bytes(16 * SECTOR, SECTOR)
+            .context("That isn't an innaticalOS image.")?;
         if &volume[..6] != b"\x01CD001" {
-            bail!("That isn't an innatical OS image.");
+            bail!("That isn't an innaticalOS image.");
         }
         let root = extent(&volume[156..190]);
         let first = iso.bytes(root.0, SECTOR)?;
@@ -59,7 +65,9 @@ impl<R: Read + Seek> Iso<R> {
             let mut left = len;
             while left > 0 {
                 let want = buf.len().min(left as usize);
-                self.source.read_exact(&mut buf[..want]).context("The image ended early.")?;
+                self.source
+                    .read_exact(&mut buf[..want])
+                    .context("The image ended early.")?;
                 each(&buf[..want])?;
                 left -= want as u64;
             }
@@ -68,7 +76,12 @@ impl<R: Read + Seek> Iso<R> {
     }
 
     pub fn text(&mut self, path: &str) -> Result<String> {
-        let entry = self.files.iter().find(|f| f.path == path).cloned().with_context(|| format!("The image has no {path}."))?;
+        let entry = self
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .cloned()
+            .with_context(|| format!("The image has no {path}."))?;
         let mut out = Vec::new();
         self.copy(&entry, |part| {
             out.extend_from_slice(part);
@@ -99,16 +112,29 @@ impl<R: Read + Seek> Iso<R> {
                 }
                 let raw = &sector[at..at + len];
                 at += len;
-                let Some(record) = self.record(raw)? else { continue };
-                if record.name.is_empty() || record.name.contains(['/', '\\', ':']) || record.name == ".." {
+                let Some(record) = self.record(raw)? else {
+                    continue;
+                };
+                if record.name.is_empty()
+                    || record.name.contains(['/', '\\', ':'])
+                    || record.name == ".."
+                {
                     bail!("The image has a file with an unusable name.");
                 }
-                let path = if parent.is_empty() { record.name } else { format!("{parent}/{}", record.name) };
+                let path = if parent.is_empty() {
+                    record.name
+                } else {
+                    format!("{parent}/{}", record.name)
+                };
                 if record.dir {
                     self.walk(record.extent, &path, depth + 1)?;
                     continue;
                 }
-                let entry = open.get_or_insert_with(|| Entry { path, size: 0, extents: Vec::new() });
+                let entry = open.get_or_insert_with(|| Entry {
+                    path,
+                    size: 0,
+                    extents: Vec::new(),
+                });
                 entry.size += record.extent.1;
                 entry.extents.push(record.extent);
                 if !record.more {
@@ -121,16 +147,28 @@ impl<R: Read + Seek> Iso<R> {
 
     fn record(&mut self, raw: &[u8]) -> Result<Option<Record>> {
         let length = usize::from(raw[32]);
-        let Some(plain) = raw.get(33..33 + length) else { bail!("The image's folders aren't readable.") };
+        let Some(plain) = raw.get(33..33 + length) else {
+            bail!("The image's folders aren't readable.")
+        };
         if matches!(plain, [0] | [1]) {
             return Ok(None);
         }
         let extra = 33 + length + usize::from(length % 2 == 0) + self.skip;
         let name = match self.long_name(raw.get(extra..).unwrap_or_default().to_vec())? {
             Some(name) => name,
-            None => String::from_utf8_lossy(plain).split(';').next().unwrap_or_default().trim_end_matches('.').to_owned(),
+            None => String::from_utf8_lossy(plain)
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_owned(),
         };
-        Ok(Some(Record { name, extent: extent(raw), dir: raw[25] & 2 != 0, more: raw[25] & 0x80 != 0 }))
+        Ok(Some(Record {
+            name,
+            extent: extent(raw),
+            dir: raw[25] & 2 != 0,
+            more: raw[25] & 0x80 != 0,
+        }))
     }
 
     fn long_name(&mut self, mut area: Vec<u8>) -> Result<Option<String>> {
@@ -145,13 +183,17 @@ impl<R: Read + Seek> Iso<R> {
                 }
                 match &rest[..2] {
                     b"NM" if len > 5 => name.extend_from_slice(&rest[5..len]),
-                    b"CE" if len >= 28 => next = Some((word(&rest[4..]), word(&rest[12..]), word(&rest[20..]))),
+                    b"CE" if len >= 28 => {
+                        next = Some((word(&rest[4..]), word(&rest[12..]), word(&rest[20..])))
+                    }
                     b"ST" => break,
                     _ => {}
                 }
                 rest = &rest[len..];
             }
-            let Some((block, offset, len)) = next else { break };
+            let Some((block, offset, len)) = next else {
+                break;
+            };
             if len > 1 << 16 {
                 bail!("The image's folders aren't readable.");
             }
@@ -223,7 +265,11 @@ mod tests {
     #[test]
     fn reads_long_names_folders_and_split_files() {
         let mut iso = Iso::read(Cursor::new(image())).unwrap();
-        let names: Vec<_> = iso.files.iter().map(|f| (f.path.as_str(), f.size)).collect();
+        let names: Vec<_> = iso
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.size))
+            .collect();
         assert_eq!(names, [("live/filesystem.squashfs", 2051), ("README", 5)]);
         assert_eq!(iso.text("README").unwrap(), "hello");
         let big = iso.files[0].clone();

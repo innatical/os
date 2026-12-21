@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::innatical::os::{
+use crate::innos::os::{
     files::{self, Entry},
     identity,
     storage::{self, Value},

@@ -6,7 +6,7 @@ use std::{
 
 use innos_desktop_protocol::UiBuild;
 
-pub const UPDATES: &str = "/var/lib/innatical/shell-ui";
+pub const UPDATES: &str = "/var/lib/innos/shell-ui";
 const BINARY: &str = "innos-desktop-ui";
 
 pub fn candidates(updates: &Path, bundled: OsString) -> Vec<PathBuf> {

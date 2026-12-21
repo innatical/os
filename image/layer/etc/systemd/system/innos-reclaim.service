@@ -1,6 +1,6 @@
 [Unit]
-Description=Give the setup partition's space to innatical OS
-ConditionPathExists=/etc/innatical/setup-partition
+Description=Give the setup partition's space to innaticalOS
+ConditionPathExists=/etc/innos/setup-partition
 ConditionKernelCommandLine=innos.installed
 
 [Service]

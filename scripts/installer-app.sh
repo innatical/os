@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds target/innatical OS Installer.app, with the Liquid Glass icon compiled from AppIcon.icon.
+# Builds target/innaticalOS Installer.app, with the Liquid Glass icon compiled from AppIcon.icon.
 # Pass --universal for Intel and Apple silicon in one app. Set INNOS_SIGN_IDENTITY to sign it with a
 # Developer ID, such as "Developer ID Application: Innatical LLC (BB35NX5M25)".
 set -eu
@@ -9,7 +9,7 @@ build() {
 }
 version=${INNOS_INSTALLER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/innos-installer/Cargo.toml | head -n 1)}
 version=${version#v}
-app="target/innatical OS Installer.app"
+app="target/innaticalOS Installer.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 if [ "${1:-}" = --universal ]; then
@@ -33,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
 	<key>CFBundleExecutable</key><string>innos-installer</string>
 	<key>CFBundleIdentifier</key><string>com.innatical.innos-installer</string>
-	<key>CFBundleName</key><string>innatical OS Installer</string>
+	<key>CFBundleName</key><string>innaticalOS Installer</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>$version</string>
 	<key>CFBundleVersion</key><string>$version</string>

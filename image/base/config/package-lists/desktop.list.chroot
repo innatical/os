@@ -79,3 +79,5 @@ git
 procps
 file
 systemd-boot-efi
+systemd-tpm
+zstd

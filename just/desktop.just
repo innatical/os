@@ -2,7 +2,7 @@ set working-directory := ".."
 
 desktop_crates := "-p innos-desktop -p innos-keyring -p innos-portal -p innos-diskd"
 desktop_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target:/os/target"
-native_mounts := "-v \"" + justfile_directory() + "\":/os -v innatical-native-cargo:/cargo -v innatical-native-target:/os/crates/innos-ui/target"
+native_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-native-cargo:/cargo -v innos-native-target:/os/crates/innos-ui/target"
 
 [private]
 gpui:
@@ -28,7 +28,7 @@ dev-image:
 
 [private]
 native-image: dev-image
-    docker build -q -t innatical-native-dev docker/native >/dev/null
+    docker build -q -t innos-native-dev docker/native >/dev/null
 
 # Build the compositor (Docker)
 build: dev-image
@@ -36,19 +36,19 @@ build: dev-image
 
 # Build the desktop UI for Linux (Docker)
 ui: native-image gpui icons
-    docker run --rm {{native_mounts}} -w /os/crates/innos-ui --entrypoint cargo innatical-native-dev build -p innos-desktop-ui
+    docker run --rm {{native_mounts}} -w /os/crates/innos-ui --entrypoint cargo innos-native-dev build -p innos-desktop-ui
 
 # Build the desktop UI for the ISO
 ui-release out arch="arm64": gpui icons
     #!/usr/bin/env bash
     set -euo pipefail
-    platform="linux/{{arch}}"; base=innos-desktop-dev; image=innatical-native-dev; target=innatical-native-target
-    if [ "{{arch}}" = amd64 ]; then base=innos-desktop-dev-amd64; image=innatical-native-dev-amd64; target=innatical-native-target-amd64; fi
+    platform="linux/{{arch}}"; base=innos-desktop-dev; image=innos-native-dev; target=innos-native-target
+    if [ "{{arch}}" = amd64 ]; then base=innos-desktop-dev-amd64; image=innos-native-dev-amd64; target=innos-native-target-amd64; fi
     docker build -q --platform "$platform" -t "$base" docker/desktop >/dev/null
     docker build -q --platform "$platform" --build-arg BASE="$base" -t "$image" docker/native >/dev/null
     mkdir -p "{{out}}"
     docker run --rm --platform "$platform" -v "$PWD":/os \
-        -v innatical-native-cargo:/cargo -v "$target":/os/crates/innos-ui/target -v "{{out}}":/out -w /os/crates/innos-ui \
+        -v innos-native-cargo:/cargo -v "$target":/os/crates/innos-ui/target -v "{{out}}":/out -w /os/crates/innos-ui \
         --entrypoint sh "$image" -c 'cargo build --release --locked -p innos-desktop-ui && cp target/release/innos-desktop-ui /out/'
     echo "built {{out}}/innos-desktop-ui"
 
@@ -56,9 +56,7 @@ ui-release out arch="arm64": gpui icons
 iso mode="": dev-image iso-files arm-bins
     #!/usr/bin/env bash
     set -euo pipefail
-    keys=""
-    if [ "{{mode}}" = dev ]; then {{just_executable()}} desktop dev-keys; keys="-v $PWD/image/out/authorized_keys:/keys/authorized_keys:ro"
-    elif [ -n "{{mode}}" ]; then echo "use dev or nothing" >&2; exit 1; fi
+    keys=$({{just_executable()}} desktop image-keys "{{mode}}")
     docker build -q -t innos-desktop-image image >/dev/null
     docker run --rm --privileged -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys \
         -v innos-desktop-image-cache:/build/cache innos-desktop-image
@@ -73,6 +71,27 @@ arm-bins: dev-image
     cp target/aarch64-unknown-linux-musl/release/innos target/aarch64-unknown-linux-musl/release/inn image/bin/
     {{just_executable()}} desktop ui-release "$PWD/image/bin" arm64
 
+# Prints the image build's key mounts. Local builds sign the TPM boot policy with a dev key that only unseals disks installed from your own builds.
+[private]
+image-keys mode="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="$HOME/.config/innos"
+    if [ ! -f "$dir/pcr-signing-dev.key" ]; then
+        mkdir -p "$dir"
+        (umask 077 && openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/pcr-signing-dev.key" 2>/dev/null)
+    fi
+    keys="-v $dir/pcr-signing-dev.key:/keys/pcr-signing-dev.key:ro"
+    [ -f "$dir/secure-boot.key" ] && keys="$keys -v $dir/secure-boot.key:/keys/secure-boot.key:ro"
+    if [ "{{mode}}" = dev ]; then
+        {{just_executable()}} desktop dev-keys
+        keys="$keys -v $PWD/image/out/authorized_keys:/keys/authorized_keys:ro"
+    elif [ -n "{{mode}}" ]; then
+        echo "use dev or nothing" >&2
+        exit 1
+    fi
+    echo "$keys"
+
 [private]
 dev-keys:
     mkdir -p image/out
@@ -82,11 +101,7 @@ dev-keys:
 # Build the PC ISO (dev: with ssh)
 iso-pc mode="": iso-files pc-bins
     docker build -q --platform linux/amd64 -t innos-desktop-image-amd64 image >/dev/null
-    key="$HOME/.config/innatical/secure-boot.key"; keys=""; [ -f "$key" ] && keys="-v $key:/keys/secure-boot.key:ro"; \
-    if [ "{{mode}}" = dev ]; then \
-        {{just_executable()}} desktop dev-keys; \
-        keys="$keys -v $PWD/image/out/authorized_keys:/keys/authorized_keys:ro"; \
-    elif [ -n "{{mode}}" ]; then echo "use dev or nothing" >&2; exit 1; fi; \
+    keys=$({{just_executable()}} desktop image-keys "{{mode}}"); \
     docker run --rm --privileged --platform linux/amd64 -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys \
         -v innos-desktop-image-cache-amd64:/build/cache innos-desktop-image-amd64
 
@@ -101,6 +116,10 @@ pc-bins:
     cargo zigbuild --quiet --release --locked -p innos-cli --target x86_64-unknown-linux-musl
     cp target/x86_64-unknown-linux-musl/release/innos target/x86_64-unknown-linux-musl/release/inn image/bin/amd64/
     {{just_executable()}} desktop ui-release "$PWD/image/bin/amd64" amd64
+
+# Install test-signed ISOs in QEMU and check disk encryption: x86, arm64, arm64-debian or all
+vmtest *args:
+    image/vmtest/vmtest.sh {{args}}
 
 ssh := "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
 
@@ -131,10 +150,10 @@ update target="vm":
         x86_64) arch=amd64 platform=linux/amd64 image=innos-desktop-image-amd64 bins=image/bin/amd64; {{just_executable()}} desktop pc-bins ;;
         *) echo "{{target}} is $machine, which there's no image for" >&2; exit 1 ;;
     esac
-    {{just_executable()}} desktop dev-keys iso-files
+    {{just_executable()}} desktop iso-files
+    keys=$({{just_executable()}} desktop image-keys dev)
     docker build -q --platform "$platform" -t "$image" image >/dev/null
-    docker run --rm --privileged --platform "$platform" -v "$PWD":/os:ro -v "$PWD/image/out":/out \
-        -v "$PWD/image/out/authorized_keys":/keys/authorized_keys:ro "$image" layer
+    docker run --rm --privileged --platform "$platform" -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys "$image" layer
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp "image/out/layer-$arch/zz-innos.squashfs" "$bins/innos-diskd" "$stage/"
@@ -154,10 +173,10 @@ usb iso="" *force="":
 
 # Make the Secure Boot signing key
 secure-boot-key:
-    test ! -e "$HOME/.config/innatical/secure-boot.key"
+    test ! -e "$HOME/.config/innos/secure-boot.key"
     umask 077 && openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 36500 \
-        -subj "/CN=innatical Secure Boot module signing/" \
-        -keyout "$HOME/.config/innatical/secure-boot.key" -outform DER -out image/base/secure-boot.der
+        -subj "/CN=innaticalOS Secure Boot module signing/" \
+        -keyout "$HOME/.config/innos/secure-boot.key" -outform DER -out image/base/secure-boot.der
     chmod 644 image/base/secure-boot.der
 
 [private]

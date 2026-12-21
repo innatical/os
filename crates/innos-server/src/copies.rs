@@ -9,7 +9,7 @@ use crate::node::{Hosted, Node};
 use serde_json::{Value, json};
 use tokio::time::{interval, sleep};
 
-use crate::{cluster::Health};
+use crate::cluster::Health;
 use innos::{auth::ADMIN, error::Result, store::User};
 
 use crate::visits::sha256;
@@ -19,7 +19,7 @@ const EVERY: Duration = Duration::from_secs(10 * 60);
 pub(crate) fn robot() -> User {
     User {
         id: "innos".into(),
-        username: "innatical OS".into(),
+        username: "innaticalOS".into(),
         role: ADMIN.into(),
     }
 }
@@ -116,7 +116,12 @@ pub async fn pass(server: &Hosted) -> Result<()> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|b| Some((b["service"].as_str()?.to_owned(), b["id"].as_str()?.to_owned())))
+                .filter_map(|b| {
+                    Some((
+                        b["service"].as_str()?.to_owned(),
+                        b["id"].as_str()?.to_owned(),
+                    ))
+                })
                 .collect(),
         );
     }

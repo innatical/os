@@ -21,7 +21,7 @@ use crate::{
     zonemap::{self, MapView, ZoneMap},
 };
 
-const STEPS: [&str; 5] = ["Terms", "Account", "Region", "Appearance", "innatical account"];
+const STEPS: [&str; 5] = ["Terms", "Account", "Region", "Appearance", "innaticalID"];
 const TERMS: &str = include_str!("terms.md");
 const TERMS_VERSION: &str = "2026-12-06";
 pub(crate) const KEYBOARDS: [(&str, &str); 24] = [
@@ -53,11 +53,11 @@ pub(crate) const KEYBOARDS: [(&str, &str); 24] = [
 
 pub(crate) fn hostname(typed: &str) -> String {
     let typed = typed.trim().to_lowercase();
-    let raw = if typed.is_empty() { "innatical-pc".to_owned() } else { typed };
+    let raw = if typed.is_empty() { "innos-pc".to_owned() } else { typed };
     let cleaned: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let cleaned = cleaned.trim_matches('-');
     let cleaned: String = cleaned.chars().take(63).collect();
-    if cleaned.is_empty() { "innatical-pc".into() } else { cleaned.trim_end_matches('-').to_owned() }
+    if cleaned.is_empty() { "innos-pc".into() } else { cleaned.trim_end_matches('-').to_owned() }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,7 +80,6 @@ pub struct Welcome {
     username: Entity<TextInput>,
     password: Entity<TextInput>,
     again: Entity<TextInput>,
-    computer: Entity<TextInput>,
     agreed: bool,
     machine: Option<Machine>,
     zone: String,
@@ -110,10 +109,9 @@ impl Welcome {
         let username = cx.new(TextInput::new);
         let password = cx.new(|cx| TextInput::new(cx).secret());
         let again = cx.new(|cx| TextInput::new(cx).secret());
-        let computer = cx.new(|cx| TextInput::new(cx).placeholder("innatical-pc"));
         let zone_search = cx.new(|cx| TextInput::new(cx).placeholder("Search cities").leading("magnifying-glass"));
         cx.observe(&zone_search, |_, _, cx| cx.notify()).detach();
-        let fields = [username.clone(), computer.clone(), password.clone(), again.clone()];
+        let fields = [username.clone(), password.clone(), again.clone()];
         let this = cx.entity().downgrade();
         for (index, input) in fields.iter().enumerate() {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
@@ -137,7 +135,6 @@ impl Welcome {
             username,
             password,
             again,
-            computer,
             agreed: false,
             machine: None,
             zone: String::new(),
@@ -172,10 +169,6 @@ impl Welcome {
             self.load_machine(cx);
         }
         cx.notify();
-    }
-
-    fn hostname(&self, cx: &App) -> String {
-        hostname(self.computer.read(cx).value())
     }
 
     fn load_machine(&mut self, cx: &mut Context<Self>) {
@@ -256,7 +249,7 @@ impl Welcome {
         }
         let username = self.username.read(cx).value().trim().to_lowercase();
         let password = self.password.read(cx).value().to_owned();
-        let hostname = self.hostname(cx);
+        let hostname = hostname(&format!("{username}-innos-pc"));
         let (api, code) = (cx.global::<Session>().api.clone(), self.code.clone());
         self.pending = true;
         self.problem = None;
@@ -334,7 +327,6 @@ impl Welcome {
             .flex_col()
             .gap_5()
             .child(field("Username", self.username.clone(), None))
-            .child(field("Computer name", self.computer.clone(), Some(("How this computer shows up on your network.", theme.mist))))
             .child(field("Password", self.password.clone(), Some(("At least 12 characters.", theme.mist))))
             .child(field(
                 "Password again",
@@ -666,7 +658,7 @@ impl Welcome {
                 )
                 .into_any_element()
         } else {
-            div().text_color(theme.mist).child("Asking innatical for a code…").into_any_element()
+            div().text_color(theme.mist).child("Asking innaticalID for a code…").into_any_element()
         };
         card(
             "Approve on another device",
@@ -809,7 +801,7 @@ pub fn page_below(
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
-                .child(div().w_full().p_6().pt(px(24.) + top).child(div().w_full().max_w(px(1152.)).mx_auto().child(wordmark(Some("OS"), theme.accent.color))))
+                .child(div().w_full().p_6().pt(px(24.) + top).child(div().w_full().max_w(px(1152.)).mx_auto().child(wordmark(&theme))))
                 .child(div().flex().flex_1().items_center().justify_center().px_6().pb(px(80.)).child(main)),
         )
         .into_any_element()
@@ -857,8 +849,8 @@ impl Render for Welcome {
                 &theme,
             ),
             Step::Cloud => card(
-                "Sign in to innatical?",
-                Some("Connect this computer to your innatical account. You can skip this.".into()),
+                "Sign in to innaticalID?",
+                Some("Connect this computer to your innaticalID. You can skip this.".into()),
                 vec![steps(&STEPS, 4, &theme)],
                 div()
                     .flex()

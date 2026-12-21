@@ -120,12 +120,12 @@ const SECTIONS: [Entry; 21] = [
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
     (Section::Servers, "Servers", "server", Group::System, true, false),
     (Section::Alerts, "Alerts", "triangle-exclamation", Group::System, true, false),
-    (Section::Cloud, "innatical Cloud", "cloud", Group::Advanced, true, false),
+    (Section::Cloud, "innaticalCloud", "cloud", Group::Advanced, true, false),
     (Section::Tailscale, "Tailscale", "link", Group::Advanced, true, false),
     (Section::Developer, "Developer", "code", Group::Advanced, true, false),
 ];
 
-const DESKTOP_ACCOUNT: Entry = (Section::Cloud, "innatical account", "cloud", Group::Personal, false, false);
+const DESKTOP_ACCOUNT: Entry = (Section::Cloud, "innaticalID", "cloud", Group::Personal, false, false);
 
 pub struct Settings {
     open: Option<Section>,
@@ -162,7 +162,7 @@ const LOCAL_PROBLEMS: [(&str, &str); 5] = [
     ),
     (
         "port_denied",
-        "innatical OS isn't allowed to use port 443 on the server.",
+        "innaticalOS isn't allowed to use port 443 on the server.",
     ),
     ("port_failed", "Couldn't open port 443 on the server."),
     (
@@ -171,7 +171,7 @@ const LOCAL_PROBLEMS: [(&str, &str); 5] = [
     ),
     (
         "publish_failed",
-        "Couldn't reach innatical Cloud to publish the address. It'll try again in a few minutes.",
+        "Couldn't reach innaticalCloud to publish the address. It'll try again in a few minutes.",
     ),
 ];
 

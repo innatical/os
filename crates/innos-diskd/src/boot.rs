@@ -5,10 +5,10 @@ use crate::{
     run::{Result, attempt, output, run},
 };
 
-pub const UKI: &str = "usr/lib/innatical/boot/innos.efi";
-pub const LOADER: &str = "usr/lib/innatical/boot/systemd-boot.efi";
+pub const UKI: &str = "usr/lib/innos/boot/innos.efi";
+pub const LOADER: &str = "usr/lib/innos/boot/systemd-boot.efi";
 const TRIES: u32 = 3;
-const LABEL: &str = "innatical OS";
+const LABEL: &str = "innaticalOS";
 
 pub enum Source<'a> {
     Root(&'a str),
@@ -18,10 +18,15 @@ pub enum Source<'a> {
 impl Source<'_> {
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
         match self {
-            Source::Root(root) => fs::read(format!("{root}/{path}")).map_err(|e| format!("{path}: {e}")),
+            Source::Root(root) => {
+                fs::read(format!("{root}/{path}")).map_err(|e| format!("{path}: {e}"))
+            }
             Source::Layers(layers) => {
                 for layer in layers.iter().rev() {
-                    let out = Command::new("unsquashfs").args(["-cat", layer, path]).output().map_err(|e| e.to_string())?;
+                    let out = Command::new("unsquashfs")
+                        .args(["-cat", layer, path])
+                        .output()
+                        .map_err(|e| e.to_string())?;
                     if out.status.success() && !out.stdout.is_empty() {
                         return Ok(out.stdout);
                     }
@@ -48,7 +53,9 @@ fn place(path: &str, bytes: &[u8]) -> Result<()> {
     }
     let temp = format!("{path}.new");
     fs::write(&temp, bytes).map_err(|e| format!("{path}: {e}"))?;
-    fs::File::open(&temp).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+    fs::File::open(&temp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
     fs::rename(&temp, path).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -58,7 +65,7 @@ pub fn install_loader(source: &Source, esp: &str, removable: bool) -> Result<()>
     let shim = source.read(&format!("usr/lib/shim/shim{arch}.efi.signed"))?;
     let manager = source.read(&format!("usr/lib/shim/mm{arch}.efi.signed"))?;
     let loader = source.read(LOADER)?;
-    let mut dirs = vec![(format!("{esp}/EFI/innatical"), format!("shim{arch}.efi"))];
+    let mut dirs = vec![(format!("{esp}/EFI/innos"), format!("shim{arch}.efi"))];
     if removable {
         dirs.push((format!("{esp}/EFI/BOOT"), format!("BOOT{upper}.EFI")));
     }
@@ -80,17 +87,34 @@ pub const LOADER_CONF: &str = "timeout 0\neditor no\nauto-entries yes\nauto-firm
 pub fn boot_entry(disk: &str, esp_number: u32) -> Result<()> {
     let listing = output("efibootmgr", &[]).unwrap_or_default();
     for line in listing.lines() {
-        let Some(rest) = line.strip_prefix("Boot") else { continue };
-        let Some((number, name)) = rest.split_at_checked(4) else { continue };
+        let Some(rest) = line.strip_prefix("Boot") else {
+            continue;
+        };
+        let Some((number, name)) = rest.split_at_checked(4) else {
+            continue;
+        };
         let name = name.trim_start_matches('*').trim_start();
-        if number.chars().all(|c| c.is_ascii_hexdigit()) && (name == LABEL || name.starts_with(&format!("{LABEL}\t")) || name.starts_with("innatical\t") || name == "innatical") {
+        if number.chars().all(|c| c.is_ascii_hexdigit())
+            && (name == LABEL || name.starts_with(&format!("{LABEL}\t")))
+        {
             let _ = run("efibootmgr", &["-q", "-b", number, "-B"]);
         }
     }
     let (arch, _) = arch();
     run(
         "efibootmgr",
-        &["-q", "-c", "-d", disk, "-p", &esp_number.to_string(), "-L", LABEL, "-l", &format!("\\EFI\\innatical\\shim{arch}.efi")],
+        &[
+            "-q",
+            "-c",
+            "-d",
+            disk,
+            "-p",
+            &esp_number.to_string(),
+            "-L",
+            LABEL,
+            "-l",
+            &format!("\\EFI\\innos\\shim{arch}.efi"),
+        ],
     )
 }
 
@@ -119,33 +143,55 @@ pub fn install_uki(source: &Source, xbootldr: &str, version: &str) -> Result<()>
             let _ = fs::remove_file(format!("{xbootldr}/EFI/Linux/{name}"));
         }
     }
-    place(&format!("{xbootldr}/EFI/Linux/innos-{version}+{TRIES}.efi"), &uki)
+    place(
+        &format!("{xbootldr}/EFI/Linux/innos-{version}+{TRIES}.efi"),
+        &uki,
+    )
 }
 
-const BOOT_COUNT: &str = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+const BOOT_COUNT: &str =
+    "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
 /// systemd-boot counts down tries in the UKI's name; once a start gets this far, drop the counter so it's kept.
 pub fn bless(xbootldr: &str) -> Result<()> {
-    let Ok(raw) = fs::read(BOOT_COUNT) else { return Ok(()) };
-    let units: Vec<u16> = raw.get(4..).unwrap_or_default().as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-    let path = String::from_utf16_lossy(&units).trim_end_matches('\0').to_owned();
+    let Ok(raw) = fs::read(BOOT_COUNT) else {
+        return Ok(());
+    };
+    let units: Vec<u16> = raw
+        .get(4..)
+        .unwrap_or_default()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let path = String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_owned();
     let name = path.rsplit('\\').next().unwrap_or_default();
-    let version = uki_version(name).ok_or_else(|| format!("{path} isn't an innatical OS start"))?;
+    let version = uki_version(name).ok_or_else(|| format!("{path} isn't an innaticalOS start"))?;
     let from = format!("{xbootldr}/EFI/Linux/{name}");
     if !Path::new(&from).exists() {
         return Ok(());
     }
-    fs::rename(&from, format!("{xbootldr}/EFI/Linux/innos-{version}.efi")).map_err(|e| format!("{from}: {e}"))?;
+    fs::rename(&from, format!("{xbootldr}/EFI/Linux/innos-{version}.efi"))
+        .map_err(|e| format!("{from}: {e}"))?;
     run("sync", &["-f", xbootldr])
 }
 
 fn out_of_tries(name: &str) -> bool {
-    name.strip_suffix(".efi").and_then(|stem| stem.split_once('+')).is_some_and(|(_, tries)| tries.split('-').next() == Some("0"))
+    name.strip_suffix(".efi")
+        .and_then(|stem| stem.split_once('+'))
+        .is_some_and(|(_, tries)| tries.split('-').next() == Some("0"))
 }
 
 /// A newer version that used up its tries, which means systemd-boot went back to the one running now.
 pub fn gave_up_on(xbootldr: &str, current: &str) -> Option<String> {
-    ukis(xbootldr).into_iter().filter(|(version, name)| version.as_str() > current && out_of_tries(name)).map(|(version, _)| version).max()
+    ukis(xbootldr)
+        .into_iter()
+        .filter(|(version, name)| version.as_str() > current && out_of_tries(name))
+        .map(|(version, _)| version)
+        .max()
 }
 
 pub fn prune(xbootldr: &str, keep: &[String]) {
@@ -182,9 +228,18 @@ mod tests {
 
     #[test]
     fn reads_versions_with_and_without_boot_counters() {
-        assert_eq!(uki_version("innos-20261220.101500+3.efi"), Some("20261220.101500"));
-        assert_eq!(uki_version("innos-20261220.101500+1-2.efi"), Some("20261220.101500"));
-        assert_eq!(uki_version("innos-20261220.101500.efi"), Some("20261220.101500"));
+        assert_eq!(
+            uki_version("innos-20261220.101500+3.efi"),
+            Some("20261220.101500")
+        );
+        assert_eq!(
+            uki_version("innos-20261220.101500+1-2.efi"),
+            Some("20261220.101500")
+        );
+        assert_eq!(
+            uki_version("innos-20261220.101500.efi"),
+            Some("20261220.101500")
+        );
         assert_eq!(uki_version("other.efi"), None);
     }
 

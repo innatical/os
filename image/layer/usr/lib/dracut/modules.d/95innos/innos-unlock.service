@@ -1,0 +1,14 @@
+[Unit]
+Description=Unlock the innaticalOS disk
+DefaultDependencies=no
+ConditionKernelCommandLine=innos.installed
+Wants=systemd-udev-trigger.service systemd-pcrphase-initrd.service systemd-pcrosseparator.service systemd-tpm2-setup-early.service tpm2.target
+After=systemd-udev-trigger.service systemd-pcrphase-initrd.service systemd-pcrosseparator.service systemd-tpm2-setup-early.service systemd-ask-password-console.path tpm2.target
+Before=sysroot.mount cryptsetup.target initrd-root-device.target
+OnFailure=emergency.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutSec=infinity
+ExecStart=/usr/bin/innos-diskd unlock

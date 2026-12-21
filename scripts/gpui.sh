@@ -11,13 +11,13 @@ if [ "${1:-}" = save ]; then
     git -C .gpui add -A crates
     git -C .gpui diff --cached --binary > patches/gpui.patch
     git -C .gpui reset -q
-    echo "$version $(cksum < patches/gpui.patch)" > .gpui/.git/innatical-stamp
+    echo "$version $(cksum < patches/gpui.patch)" > .gpui/.git/innos-stamp
     echo "Saved patches/gpui.patch"
     exit 0
 fi
 
 stamp="$version $(cksum < patches/gpui.patch)"
-if [ -f .gpui/.git/innatical-stamp ] && [ "$(cat .gpui/.git/innatical-stamp)" = "$stamp" ]; then
+if [ -f .gpui/.git/innos-stamp ] && [ "$(cat .gpui/.git/innos-stamp)" = "$stamp" ]; then
     exit 0
 fi
 
@@ -34,4 +34,4 @@ git -C .gpui -c advice.detachedHead=false checkout -q -f "v$version"
 git -C .gpui clean -qfdx
 git -C .gpui apply ../patches/gpui.patch
 
-echo "$stamp" > .gpui/.git/innatical-stamp
+echo "$stamp" > .gpui/.git/innos-stamp

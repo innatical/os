@@ -786,7 +786,7 @@ async fn fake_innatical(state: Innatical) -> String {
         let public = decode("public_key");
         assert_eq!(public.len(), 1952);
         let message = format!(
-            "innatical-os v2\npair\n{}\n{}\n{}",
+            "innos/agent/v1\npair\n{}\n{}\n{}",
             body["public_key"].as_str().unwrap(),
             body["name"].as_str().unwrap(),
             body["timestamp"]
@@ -2930,7 +2930,7 @@ async fn embedded_services_open_over_https_at_home() {
         .strip_prefix(&format!("https://localhost:{port}"))
         .unwrap()
         .to_owned();
-    assert!(enter.starts_with("/_innatical/enter?ticket="));
+    assert!(enter.starts_with("/_innos/enter?ticket="));
     let entered = send(&enter, None).await;
     assert_eq!(entered.status(), StatusCode::SEE_OTHER);
     let cookie = entered.headers()[header::SET_COOKIE].to_str().unwrap();
@@ -2954,7 +2954,7 @@ async fn embedded_services_open_over_https_at_home() {
     let (_, _, body) = ask().await;
     let url: Value = serde_json::from_slice(&body).unwrap();
     let url = url["url"].as_str().unwrap();
-    assert!(url.starts_with(&format!("wss://localhost:{port}/_innatical/socket?ticket=")));
+    assert!(url.starts_with(&format!("wss://localhost:{port}/_innos/socket?ticket=")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4368,7 +4368,7 @@ async fn signs_a_person_in_to_innatical_once_they_approve_elsewhere() {
 
     async fn device(State(calls): State<Calls>, body: String) -> Json<Value> {
         assert!(body.contains("client_id=innos-desktop"));
-        assert!(body.contains("device_name=innatical%20OS%20on%20"));
+        assert!(body.contains("device_name=innaticalOS%20on%20"));
         calls.lock().unwrap().push("device".into());
         Json(json!({
             "device_code": "secret-device-code", "user_code": "WXYZ-2345",

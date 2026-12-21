@@ -6,17 +6,23 @@ use crate::{
     run::{Result, run},
 };
 
-const DISK: &str = "/run/innatical/disk";
+const DISK: &str = "/run/innos/disk";
 const ISO: &str = "/run/innos/update-iso";
-const ESP: &str = "/boot/efi";
+const ESP: &str = "/efi";
 const XBOOTLDR: &str = "/boot";
 
 pub fn current() -> Option<String> {
-    Some(fs::read_to_string("/run/innatical/image").ok()?.trim().to_owned()).filter(|v| !v.is_empty())
+    Some(
+        fs::read_to_string("/run/innos/image")
+            .ok()?
+            .trim()
+            .to_owned(),
+    )
+    .filter(|v| !v.is_empty())
 }
 
 pub fn apply(iso: &str) -> Result<String> {
-    let current = current().ok_or("this isn't an installed innatical OS")?;
+    let current = current().ok_or("this isn't an installed innaticalOS")?;
     if !Path::new(&format!("{DISK}/@system")).exists() {
         return Err(format!("{DISK} isn't mounted"));
     }
@@ -30,13 +36,20 @@ pub fn apply(iso: &str) -> Result<String> {
         }
         eprintln!("installing {version} next to {current}");
         let mut shown = 0;
-        image::store(DISK, &Image { version: version.clone(), layers }, |done| {
-            let percent = (done * 100.0) as i32;
-            if percent >= shown + 10 {
-                shown = percent;
-                eprintln!("copied {percent}%");
-            }
-        })?;
+        image::store(
+            DISK,
+            &Image {
+                version: version.clone(),
+                layers,
+            },
+            |done| {
+                let percent = (done * 100.0) as i32;
+                if percent >= shown + 10 {
+                    shown = percent;
+                    eprintln!("copied {percent}%");
+                }
+            },
+        )?;
         switch_to(&current, &version)?;
         Ok(version)
     })();
@@ -45,10 +58,15 @@ pub fn apply(iso: &str) -> Result<String> {
 }
 
 pub fn apply_layer(layer: &str) -> Result<String> {
-    let current = current().ok_or("this isn't an installed innatical OS")?;
+    let current = current().ok_or("this isn't an installed innaticalOS")?;
     let from = format!("{DISK}/@system/{current}");
-    let list = fs::read_to_string(format!("{from}/layers")).map_err(|e| format!("{DISK} isn't mounted: {e}"))?;
-    let name = Path::new(layer).file_name().ok_or("bad layer name")?.to_string_lossy().into_owned();
+    let list = fs::read_to_string(format!("{from}/layers"))
+        .map_err(|e| format!("{DISK} isn't mounted: {e}"))?;
+    let name = Path::new(layer)
+        .file_name()
+        .ok_or("bad layer name")?
+        .to_string_lossy()
+        .into_owned();
     if !list.split_whitespace().any(|n| n == name) {
         return Err(format!("{current} has no layer called {name}"));
     }
@@ -62,10 +80,13 @@ pub fn apply_layer(layer: &str) -> Result<String> {
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
     for kept in list.split_whitespace().filter(|n| *n != name) {
-        fs::hard_link(format!("{from}/{kept}"), format!("{partial}/{kept}")).map_err(|e| format!("{kept}: {e}"))?;
+        fs::hard_link(format!("{from}/{kept}"), format!("{partial}/{kept}"))
+            .map_err(|e| format!("{kept}: {e}"))?;
     }
     fs::copy(layer, format!("{partial}/{name}")).map_err(|e| format!("{layer}: {e}"))?;
-    fs::File::open(format!("{partial}/{name}")).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+    fs::File::open(format!("{partial}/{name}"))
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
     image::write_file(&format!("{partial}/layers"), &list)?;
     fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
     switch_to(&current, &version)?;
@@ -73,11 +94,17 @@ pub fn apply_layer(layer: &str) -> Result<String> {
 }
 
 fn switch_to(current: &str, version: &str) -> Result<()> {
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     image::snapshot(DISK, &format!("state-{current}-{stamp}"))?;
     let dir = format!("{DISK}/@system/{version}");
-    let list = fs::read_to_string(format!("{dir}/layers")).map_err(|e| format!("image {version}: {e}"))?;
-    let layers: Vec<String> = list.split_whitespace().map(|l| format!("{dir}/{l}")).collect();
+    let list =
+        fs::read_to_string(format!("{dir}/layers")).map_err(|e| format!("image {version}: {e}"))?;
+    let layers: Vec<String> = list
+        .split_whitespace()
+        .map(|l| format!("{dir}/{l}"))
+        .collect();
     let source = boot::Source::Layers(&layers);
     boot::install_loader(&source, ESP, boot::has_fallback(ESP))?;
     boot::install_uki(&source, XBOOTLDR, version)?;

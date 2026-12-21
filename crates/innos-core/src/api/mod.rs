@@ -148,6 +148,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/update/channel", put(set_update_channel))
         .route("/desktop/session", post(start_desktop).delete(end_desktop))
         .route("/desktop/token", post(desktop_token))
+        .route("/desktop/live", post(live_desktop))
         .route("/desktop/unlock", post(unlock_desktop))
         .route("/desktop/people", get(desktop_people))
         .route("/linux", get(linux_status))
@@ -721,6 +722,24 @@ async fn desktop_token(
         .await?
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "account_not_found"))?;
     let token = state.auth.seat_session(&user).await?;
+    if !state.seats.remember(&seat, &token) {
+        state.auth.logout(&token).await?;
+        return Err(forbidden());
+    }
+    Ok(Json(SignedInResponse { token }))
+}
+
+async fn live_desktop(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+) -> Result<Json<SignedInResponse>> {
+    let Some(Extension(seat @ Seat::Greeter)) = seat else {
+        return Err(forbidden());
+    };
+    if !crate::auth::live_boot() || state.auth.mode().await? != Mode::Local {
+        return Err(forbidden());
+    }
+    let token = state.auth.live_session().await?;
     if !state.seats.remember(&seat, &token) {
         state.auth.logout(&token).await?;
         return Err(forbidden());

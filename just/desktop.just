@@ -187,7 +187,7 @@ secure-boot-key:
 [private]
 iso-files:
     mkdir -p image/bin image/out
-    sed "s/ docker.service//g" packaging/innos.service > image/bin/innos.service
+    awk '{ gsub(/ docker.service/, "") } 1; /^\[Service\]$/ { print "Type=notify" }' packaging/innos.service > image/bin/innos.service
 
 # Boot the ISO in QEMU (no: from disk)
 vm usb="yes":

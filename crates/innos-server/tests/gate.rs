@@ -2,7 +2,8 @@ use innos_server::store::{Hosting as _, Screen, ServiceAccess};
 use std::{
     fs,
     net::SocketAddr,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,7 +18,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
-use innos::{api::CloudUser, cloud::Cloud, store::Store};
+use innos::{accounts::Accounts, api::CloudUser, cloud::Cloud, store::Store};
 use innos_server::{
     docker::Docker,
     gate::{Gate, Via},
@@ -87,6 +88,28 @@ async fn echo(headers: HeaderMap) -> Response {
     ([cookie], Json(Value::Object(seen))).into_response()
 }
 
+fn stub_accounts(dir: &Path) -> Accounts {
+    let etc = dir.join("etc");
+    let bin = dir.join("bin");
+    fs::create_dir_all(etc.join("sudoers.d")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(etc.join("passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+    fs::write(etc.join("login.defs"), "UID_MIN 1000\nUID_MAX 60000\n").unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+for a; do name="$a"; done
+mkdir -p {homes}/"$name"
+echo "$name:x:1001:1001::{homes}/$name:/bin/bash" >> {etc}/passwd
+"#,
+        homes = dir.join("homes").display(),
+        etc = etc.display(),
+    );
+    let useradd = bin.join("useradd");
+    fs::write(&useradd, script).unwrap();
+    fs::set_permissions(&useradd, fs::Permissions::from_mode(0o755)).unwrap();
+    Accounts::at(etc, bin)
+}
+
 async fn world() -> World {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let dir = PathBuf::from("/tmp").join(format!("innos-{}", &id[..12]));
@@ -142,6 +165,7 @@ async fn world() -> World {
     let gate = Gate {
         tailnet: tailnet.subscribe(),
         store: store.clone(),
+        accounts: stub_accounts(&dir),
         remote,
         services: Arc::new(services),
         cluster: innos_server::cluster::Cluster::new(&dir, "127.0.0.1:0".parse().unwrap(), None),
@@ -357,6 +381,107 @@ async fn invited_people_get_in_as_themselves_until_removed() {
 }
 
 #[tokio::test]
+async fn organization_members_get_in_with_their_org_role() {
+    let world = world().await;
+    world
+        .store
+        .add_member("eve@example.com", "standard", "eve")
+        .await
+        .unwrap();
+    let enter = async |changes: &[(&str, Value)]| {
+        let (_, cookie) = world.login(ADDRESS).await;
+        let secret = cookie.split('=').nth(1).unwrap().split('.').next().unwrap();
+        let mut changes = changes.to_vec();
+        changes.push(("aud", json!(ADDRESS)));
+        let token = world.token(secret, &changes);
+        world.finish_at(ADDRESS, &token, &cookie).await
+    };
+    let page = async |reply: Response| {
+        assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+        let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+        let visit = cookie.split(';').next().unwrap().to_owned();
+        body(world.ask(ADDRESS, "/api/x", &[("cookie", &visit)]).await).await
+    };
+    let sudo = world.dir.join("etc/sudoers.d/innos-dev");
+    let dev = |access: Option<&str>| {
+        let mut claims = vec![("sub", json!("u5")), ("email", json!("Dev@Corot.dev"))];
+        if let Some(access) = access {
+            claims.push(("access", json!(access)));
+        }
+        claims
+    };
+
+    let nobody = enter(&dev(None)).await;
+    assert_eq!(nobody.status(), StatusCode::FORBIDDEN);
+    let bogus = enter(&dev(Some("root"))).await;
+    assert_eq!(bogus.status(), StatusCode::FORBIDDEN);
+
+    let standard = enter(&dev(Some("standard"))).await;
+    assert_eq!(page(standard).await, json!("dev@corot.dev standard"));
+    let members = world.store.members().await.unwrap();
+    let member = members.iter().find(|m| m.email == "dev@corot.dev").unwrap();
+    assert!(member.via_org);
+    assert_eq!(member.linux_user, "dev");
+    assert!(
+        fs::read_to_string(world.dir.join("etc/passwd"))
+            .unwrap()
+            .contains("\ndev:")
+    );
+    assert!(!sudo.exists());
+
+    let admin = enter(&dev(Some("admin"))).await;
+    assert_eq!(page(admin).await, json!("dev@corot.dev admin"));
+    assert!(sudo.exists());
+    let back = enter(&dev(Some("standard"))).await;
+    assert_eq!(page(back).await, json!("dev@corot.dev standard"));
+    assert!(!sudo.exists());
+
+    let left = enter(&dev(None)).await;
+    assert_eq!(left.status(), StatusCode::FORBIDDEN, "org access is gone");
+
+    let other = enter(&[
+        ("sub", json!("u6")),
+        ("email", json!("dev@elsewhere.dev")),
+        ("access", json!("standard")),
+    ])
+    .await;
+    assert_eq!(other.status(), StatusCode::SEE_OTHER);
+    let members = world.store.members().await.unwrap();
+    let other = members
+        .iter()
+        .find(|m| m.email == "dev@elsewhere.dev")
+        .unwrap();
+    assert_eq!(other.linux_user, "dev2");
+
+    let eve = enter(&[
+        ("sub", json!("u2")),
+        ("email", json!("eve@example.com")),
+        ("access", json!("admin")),
+    ])
+    .await;
+    assert_eq!(
+        page(eve).await,
+        json!("eve@example.com standard"),
+        "invited people keep their role"
+    );
+
+    let thief = enter(&[
+        ("sub", json!("u7")),
+        ("email", json!("eve@example.com")),
+        ("access", json!("admin")),
+    ])
+    .await;
+    assert_eq!(thief.status(), StatusCode::FORBIDDEN);
+    let owner_email = enter(&[
+        ("sub", json!("u8")),
+        ("email", json!("ada@example.com")),
+        ("access", json!("admin")),
+    ])
+    .await;
+    assert_eq!(owner_email.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn confirming_signs_in_again_in_a_small_window() {
     let world = world().await;
     let html = [("accept", "text/html")];
@@ -515,6 +640,7 @@ async fn websockets_pass_through() {
         .unwrap();
     let gate = Arc::new(Gate {
         store: world.store.clone(),
+        accounts: world.gate.accounts.clone(),
         remote: world.gate.remote.clone(),
         services: Arc::new(Services::new(
             world.dir.join("services"),

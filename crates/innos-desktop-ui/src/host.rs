@@ -16,7 +16,8 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use futures::{AsyncReadExt, channel::oneshot, future::BoxFuture};
 use gpui::{
-    AnyWindowHandle, App, AppContext, WindowBackgroundAppearance, WindowDecorations, WindowOptions,
+    AnyWindowHandle, App, AppContext, Bounds, DEFAULT_WINDOW_SIZE, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
 use http_client::{AsyncBody, HttpClient, Response, Url, http::HeaderValue};
@@ -206,6 +207,8 @@ fn view_of(url: &str) -> View {
 
 fn window_options() -> WindowOptions {
     WindowOptions {
+        // Otherwise gpui opens it full screen or maximized when the window in front is.
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: DEFAULT_WINDOW_SIZE })),
         titlebar: None,
         app_id: Some("innos".into()),
         window_background: WindowBackgroundAppearance::Transparent,

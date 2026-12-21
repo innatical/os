@@ -223,7 +223,7 @@ jobs:
         run: |
           mkdir -p "$BIN" image/out
           tar -xzf dist/innos-desktop-linux-${{ matrix.linux }}.tar.gz -C "$BIN" innos inn
-          sed "s/ docker.service//g" packaging/innos.service > image/bin/innos.service
+          awk '{ gsub(/ docker.service/, "") } 1; /^\[Service\]$/ { print "Type=notify" }' packaging/innos.service > image/bin/innos.service
           cdn="https://cdn.os.innatical.com/shell/builds/$SHELL_BUILD"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/manifest.json" "$cdn/manifest.json"
           curl -fsSL --retry 5 -o "$BIN/innos-desktop-ui" "$cdn/$ARCH/innos-desktop-ui"

@@ -9,7 +9,7 @@ use gpui::{
     Focusable, linear_color_stop, linear_gradient,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Task, Window, div, img,
+    StatefulInteractiveElement, Styled, StyledImage, Task, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
 
@@ -47,9 +47,28 @@ pub fn receive(view: &AnyView, picked: crate::session::Picked, cx: &mut App) -> 
 /// The height of the storage meter at the bottom of the sidebar.
 const USAGE_HEIGHT: f32 = 62.;
 
-pub fn open(cx: &mut App) -> (AnyView, Chrome) {
-    chrome_for(cx.new(Files::new), cx)
+/// Files, in the compositor's window `view`. Its `route` says where it starts: `folder:` and a
+/// folder, or `reveal:` or `open:` and a file to select or preview, with paths as the compositor
+/// writes them.
+pub fn open(view: Option<u32>, route: Option<&str>, cx: &mut App) -> (AnyView, Chrome) {
+    let goto = route.and_then(|r| r.split_once(':')).map(|(how, path)| (how.to_owned(), path.to_owned()));
+    chrome_for(
+        cx.new(|cx| {
+            let mut files = Files::new(cx);
+            files.window = view;
+            files.goto = goto;
+            files
+        }),
+        cx,
+    )
 }
+
+/// The files dragged out of a Files window, as the compositor writes their paths, until the
+/// pointer lets go.
+#[derive(Default)]
+struct DraggedOut(Option<Vec<String>>);
+
+impl gpui::Global for DraggedOut {}
 
 /// Files as the file picker, answering the compositor's request `pick`.
 pub fn open_picker(pick: Pick, cx: &mut App) -> (AnyView, Chrome) {
@@ -461,6 +480,11 @@ pub struct Files {
     sidebar_scroll: ScrollHandle,
     thumbs: Entity<preview::Thumbs>,
     picking: Option<Picking>,
+    /// The compositor's window it's in.
+    window: Option<u32>,
+    goto: Option<(String, String)>,
+    preview: Option<String>,
+    route: Option<String>,
 }
 
 impl Files {
@@ -704,6 +728,10 @@ impl Files {
             sidebar_scroll: ScrollHandle::new(),
             thumbs,
             picking: None,
+            window: None,
+            goto: None,
+            preview: None,
+            route: None,
         };
         files.load_places(cx);
         files
@@ -731,6 +759,50 @@ impl Files {
             .unwrap_or_default()
     }
 
+    /// Whether its files are this computer's, which the dock can keep.
+    fn dockable(&self, cx: &gpui::App) -> bool {
+        self.server.is_none() && self.picking.is_none() && !self.place.trash && shell::present(cx)
+    }
+
+    fn wire(&self, path: &str) -> String {
+        to_wire(path, self.home().as_deref())
+    }
+
+    fn pin(&self, cx: &mut Context<Self>) {
+        for entry in self.picked() {
+            let pin = serde_json::json!({ "kind": "file", "path": self.wire(&entry.path) });
+            shell::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx);
+        }
+    }
+
+    fn take_goto(&mut self) {
+        let Some((how, path)) = self.goto.take() else { return };
+        let Some(path) = crate::picker::from_wire(&path, self.home().as_deref()) else { return };
+        if how == "folder" {
+            self.place.path = Some(path);
+            return;
+        }
+        self.place.path = Some(parent_of(&path));
+        self.selected = vec![path.clone()];
+        self.anchor = Some(path.clone());
+        if how == "open" {
+            self.preview = Some(path);
+        }
+    }
+
+    /// Tells the compositor which folder it's showing, so opening that folder again just brings
+    /// it forward and it reopens there.
+    fn report_route(&mut self, cx: &mut Context<Self>) {
+        if self.window.is_none() || !self.dockable(cx) || self.searching() {
+            return;
+        }
+        let route = format!("folder:{}", self.wire(&self.path()));
+        if self.route.as_ref() != Some(&route) {
+            self.route = Some(route.clone());
+            shell::send_as(self.window, serde_json::json!({ "type": "route", "route": route }), cx);
+        }
+    }
+
     fn admin(&self, cx: &gpui::App) -> bool {
         data::query_ref::<data::Status>(cx)
             .and_then(|s| s.user.clone())
@@ -747,6 +819,7 @@ impl Files {
                 if let Some(folder) = this.picking.as_mut().and_then(|p| p.folder.take()) {
                     this.place.path = crate::picker::from_wire(&folder, home.as_deref()).or(this.place.path.take());
                 }
+                this.take_goto();
                 this.load(true, cx);
             });
         })
@@ -759,6 +832,7 @@ impl Files {
         }
         if fresh {
             self.generation += 1;
+            self.report_route(cx);
         }
         let generation = self.generation;
         let (api, at, path, query, trash) = (
@@ -809,6 +883,11 @@ impl Files {
                 this.found = found;
                 if let Ok(usage) = usage {
                     this.usage = usage;
+                }
+                if let Some(path) = this.preview.take() {
+                    if let Some(entry) = this.items().into_iter().find(|e| e.path == path) {
+                        this.open(&entry, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1544,6 +1623,9 @@ impl Files {
                 .shortcut("F2"),
             );
         }
+        if self.dockable(cx) {
+            items.push(item("Pin to dock", call(|this, cx| this.pin(cx))));
+        }
         items.push(Item::Separator);
         items.push(item("Copy", call(|this, _| this.copy(false))).shortcut(crate::copy_shortcut("C")));
         items.push(item("Cut", call(|this, _| this.copy(true))).shortcut(crate::copy_shortcut("X")));
@@ -1979,9 +2061,16 @@ impl Files {
             1 => entry.name.clone().into(),
             n => format!("{n} items").into(),
         };
+        let home = self.dockable(cx).then(|| self.home());
         let base = base.on_drag(
             Dragged { paths, label, glyph, server: self.server.clone() },
-            |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+            move |dragged, _, _, cx| {
+                if let Some(home) = &home {
+                    let paths = dragged.paths.iter().map(|p| to_wire(p, home.as_deref())).collect();
+                    cx.set_global(DraggedOut(Some(paths)));
+                }
+                cx.new(|_| dragged.clone())
+            },
         );
         let base = if entry.kind == "folder" {
             self.drop_zone(base, Some(entry.path.clone()), theme, cx)
@@ -2577,6 +2666,7 @@ impl Render for Files {
             .flex()
             .gap_x_3()
             .child(self.width.probe(cx.entity_id()))
+            .child(canvas(|_, _, _| {}, |_, _, window, _| window.on_mouse_event(drop_on_dock)).absolute().size_0())
             .child(
                 div()
                     .relative()
@@ -2654,6 +2744,17 @@ impl Render for Files {
                     )
                     .children(footer.map(|footer| div().pb_3().child(footer))),
             )
+    }
+}
+
+/// Asks the compositor to keep files dragged out of Files in the dock, if they were let go of over it.
+fn drop_on_dock(_: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _: &mut Window, cx: &mut App) {
+    if phase != gpui::DispatchPhase::Bubble {
+        return;
+    }
+    if let Some(paths) = cx.try_global::<DraggedOut>().and_then(|d| d.0.clone()) {
+        cx.set_global(DraggedOut(None));
+        shell::send(serde_json::json!({ "type": "drop_on_dock", "paths": paths }), cx);
     }
 }
 

@@ -1,7 +1,7 @@
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, InputTime, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
-        PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent,
     },
     input::{
         keyboard::{FilterResult, KeyboardSource, Keysym, ModifiersState},
@@ -179,6 +179,16 @@ impl State {
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.axis(self, frame);
                 pointer.frame(self);
+            }
+            InputEvent::SwitchToggle { event } if event.switch() == Some(Switch::Lid) => {
+                let closed = event.state() == SwitchState::On;
+                if closed != self.lid_closed {
+                    tracing::info!(closed, "lid");
+                    self.lid_closed = closed;
+                    if let Some(rescan) = self.rescan.clone() {
+                        rescan(self);
+                    }
+                }
             }
             _ => {}
         }

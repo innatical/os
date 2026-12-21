@@ -183,7 +183,7 @@ impl Base {
         {
             tracing::warn!(%error, "the inn os secret command and desktop keyring won't work");
         }
-        let app = api::router(server, extra);
+        let app = api::router(server.clone(), extra);
         let listening = started(&self.config, &app)?;
         let front = Arc::new(Front { dashboard: app });
         fs::write(
@@ -197,7 +197,7 @@ impl Base {
                     tracing::info!(socket = %config.admin_socket.display(), "listening for root on this machine");
                     tokio::spawn(front.clone().serve_admin(listener));
                 }
-                Err(error) => tracing::error!(%error, "first boot setup can't reach innos"),
+                Err(error) => tracing::error!(%error, "the admin socket is unavailable"),
             }
             if let Some(opened) = self.opened_seats {
                 tokio::spawn(front.clone().serve_seats(opened));
@@ -205,7 +205,13 @@ impl Base {
             if let Err(error) = self.seats.open(crate::seats::Seat::Greeter) {
                 tracing::error!(%error, "the sign-in screen can't reach innos");
             }
+            if crate::auth::live_boot()
+                && let Err(error) = server.auth.live_user().await
+            {
+                tracing::error!(%error, "couldn't make the live USB's account");
+            }
         }
+        ready();
         let served = async {
             match listening {
                 Some(listening) => listening.await,
@@ -217,6 +223,23 @@ impl Base {
             () = shutdown() => {}
         }
         Ok(())
+    }
+}
+
+fn ready() {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    let sent = (|| {
+        let socket = std::os::unix::net::UnixDatagram::unbound()?;
+        #[cfg(target_os = "linux")]
+        if let Some(name) = path.as_encoded_bytes().strip_prefix(b"@") {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+            return socket.send_to_addr(b"READY=1", &addr);
+        }
+        socket.send_to(b"READY=1", &path)
+    })();
+    if let Err(error) = sent {
+        tracing::warn!(%error, "couldn't tell systemd innos is ready");
     }
 }
 

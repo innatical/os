@@ -16,7 +16,7 @@ enum Held {
     Confined(Option<RegionAttributes>),
 }
 
-fn root(surface: &WlSurface) -> WlSurface {
+pub(crate) fn root(surface: &WlSurface) -> WlSurface {
     let mut root = surface.clone();
     while let Some(parent) = get_parent(&root) {
         root = parent;

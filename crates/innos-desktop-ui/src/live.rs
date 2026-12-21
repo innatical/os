@@ -2,12 +2,12 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext, Bounds, Entity, Pixels, WindowBackgroundAppearance,
+    App, AppContext, Bounds, Entity, Pixels, SharedString, WindowBackgroundAppearance,
     WindowDecorations, WindowOptions, prelude::*,
 };
 use gpui_platform::application;
 use innos_desktop_protocol::{
-    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Primary, Request, Sound,
+    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Pin, Primary, Request, Sound,
     WindowState,
 };
 use serde::Deserialize;
@@ -52,6 +52,8 @@ enum Waiting {
     Picture(u64),
     Sound,
     Brightness,
+    Pins,
+    OpenFile { path: String, from: Option<Area> },
 }
 
 struct Live {
@@ -75,6 +77,9 @@ struct Live {
     builtins: Vec<Builtin>,
     system: System,
     control: ControlState,
+    pins: Vec<Pin>,
+    /// How each file or folder kept in the dock looks, by its path.
+    pin_icons: HashMap<String, DockIcon>,
 }
 
 impl Live {
@@ -236,23 +241,72 @@ impl Live {
                     .into(),
             ),
         };
+        let pin = match (builtin, w.app.as_ref()) {
+            (Some(app), _) => Some(app.key().to_owned()),
+            (None, Some(app)) if linux.is_some() => Some(format!("{LINUX}{app}")),
+            _ => None,
+        };
         DockWindow {
-            key: w.key.clone().into(),
-            name: name.into(),
-            icon,
-            minimized: w.minimized,
+            pin: pin.map(|key| Pin::App { key }),
+            ..DockWindow::window(w.key.clone().into(), name.into(), icon, w.minimized)
         }
     }
 
-    fn dock_state(&self) -> DockState {
+    fn set_pins(&mut self, pins: Vec<Pin>, cx: &App) {
+        self.pin_icons = pins
+            .iter()
+            .filter_map(|pin| match pin {
+                Pin::File { path, mime } => Some((path.clone(), ui::file_icon(path, mime, cx))),
+                Pin::App { .. } => None,
+            })
+            .collect();
+        self.pins = pins;
+    }
+
+    /// What's kept in the dock, each with its window if it has one, then the other windows.
+    fn dock_buttons(&self, items: &[SearchItem]) -> Vec<DockWindow> {
         let mut sorted: Vec<&WindowState> = self.windows.iter().filter(|w| !w.key.starts_with("picker/")).collect();
         sorted.sort_by_key(|w| w.id);
+        let mut windows: Vec<DockWindow> = sorted.into_iter().map(|w| self.dock_window(w)).collect();
+        let mut buttons = Vec::new();
+        for pin in &self.pins {
+            let kept = |key: String, name: SharedString, icon: DockIcon| DockWindow {
+                open: false,
+                pin: Some(pin.clone()),
+                pinned: true,
+                ..DockWindow::window(key.into(), name, icon, false)
+            };
+            match pin {
+                Pin::App { key } => {
+                    if let Some(at) = windows.iter().position(|w| w.pin.as_ref().is_some_and(|p| p.same(pin))) {
+                        buttons.push(DockWindow { pinned: true, ..windows.remove(at) });
+                    } else if let Some(item) = items.iter().find(|i| *i.key == **key) {
+                        buttons.push(kept(key.clone(), item.name.clone(), item.icon.clone()));
+                    }
+                }
+                Pin::File { path, .. } => {
+                    let Some(icon) = self.pin_icons.get(path) else { continue };
+                    let name = match path.trim_end_matches('/').rsplit('/').next() {
+                        Some("~") => "Home",
+                        Some("") | None => "Computer",
+                        Some(name) => name,
+                    };
+                    buttons.push(kept(format!("file:{path}"), name.to_owned().into(), icon.clone()));
+                }
+            }
+        }
+        buttons.extend(windows);
+        buttons
+    }
+
+    fn dock_state(&self) -> DockState {
         let front = self
             .focused
             .and_then(|id| self.windows.iter().find(|w| w.id == id));
+        let items = self.items();
         DockState {
-            windows: sorted.into_iter().map(|w| self.dock_window(w)).collect(),
-            items: self.items(),
+            windows: self.dock_buttons(&items),
+            items,
             front: front.map(|w| w.key.clone().into()),
             hidden: front.is_some_and(|w| w.layout == Layout::Max || w.fullscreen),
             live: self.system.live,
@@ -261,6 +315,7 @@ impl Live {
             clips: if self.clipboard { self.clip_items() } else { Vec::new() },
             clip_history: self.keys.clipboard_history,
             search_key: Some(ui::super_shortcut("Space").into()),
+            pinning: true,
         }
     }
 
@@ -277,6 +332,21 @@ impl Live {
     }
 
     fn open(&mut self, key: &str, from: Option<Area>) {
+        self.open_at(key, None, from);
+    }
+
+    /// Opens Files at a file or folder, `how` saying what to do there.
+    fn open_in_files(&mut self, how: &str, path: &str, from: Option<Area>) {
+        self.open_at(Builtin::Files.key(), Some(format!("{how}:{path}")), from);
+    }
+
+    /// Shows a file or folder kept in the dock in Files, for when no app opens it.
+    fn open_kept(&mut self, path: &str, from: Option<Area>) {
+        let folder = self.pins.iter().any(|p| p.folder() && matches!(p, Pin::File { path: kept, .. } if kept == path));
+        self.open_in_files(if folder { "folder" } else { "open" }, path, from);
+    }
+
+    fn open_at(&mut self, key: &str, route: Option<String>, from: Option<Area>) {
         if let Some(id) = key.strip_prefix(LINUX) {
             self.bridge
                 .send(None, Request::Launch { id: id.to_owned() });
@@ -287,18 +357,30 @@ impl Live {
             .find("://")
             .and_then(|at| home[at + 3..].find('/').map(|end| &home[..at + 3 + end]))
             .unwrap_or(home);
-        let url = format!("{origin}/?window={key}");
+        let mut url = format!("{origin}/?window={}", ui::session::encode(key));
+        if let Some(route) = &route {
+            url.push_str(&format!("&route={}", ui::session::encode(route)));
+        }
         self.bridge.send(
             None,
             Request::Open {
                 key: key.to_owned(),
                 url,
-                route: None,
+                route,
                 state: None,
                 from,
             },
         );
     }
+}
+
+fn launch_origin(cx: &mut App) -> Option<Area> {
+    ui::take_launch_origin(cx).map(|r| Area {
+        x: f32::from(r.origin.x).round() as i32,
+        y: f32::from(r.origin.y).round() as i32,
+        w: f32::from(r.size.width).round() as i32,
+        h: f32::from(r.size.height).round() as i32,
+    })
 }
 
 fn apply_look(look: &Look, cx: &mut App) {
@@ -350,6 +432,7 @@ fn control_input(open: bool) -> Vec<Area> {
 
 fn layer_window(name: &str) -> WindowOptions {
     WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds { origin: Default::default(), size: gpui::DEFAULT_WINDOW_SIZE })),
         titlebar: None,
         focus: false,
         app_id: Some(format!("innos-{name}")),
@@ -502,12 +585,7 @@ impl Views {
             let mut l = self.live.borrow_mut();
             match event {
                 DockEvent::Activate { key, front } => {
-                    let from = ui::take_launch_origin(cx).map(|r| Area {
-                        x: f32::from(r.origin.x).round() as i32,
-                        y: f32::from(r.origin.y).round() as i32,
-                        w: f32::from(r.size.width).round() as i32,
-                        h: f32::from(r.size.height).round() as i32,
-                    });
+                    let from = launch_origin(cx);
                     if let Some(id) = l.windows.iter().find(|w| *w.key == *key).map(|w| w.id) {
                         l.bridge.send(
                             None,
@@ -526,12 +604,7 @@ impl Views {
                 DockEvent::CloseSearch => l.set_searching(false),
                 DockEvent::Open { key } => {
                     l.set_searching(false);
-                    let from = ui::take_launch_origin(cx).map(|r| Area {
-                        x: f32::from(r.origin.x).round() as i32,
-                        y: f32::from(r.origin.y).round() as i32,
-                        w: f32::from(r.size.width).round() as i32,
-                        h: f32::from(r.size.height).round() as i32,
-                    });
+                    let from = launch_origin(cx);
                     l.open(&key, from);
                 }
                 DockEvent::CloseClipboard => l.set_clipboard(false),
@@ -555,6 +628,28 @@ impl Views {
                             request: json!({ "type": "mode", "mode": "install" }),
                         },
                     );
+                }
+                DockEvent::Pin { pin, before } => {
+                    let at = before.and_then(|before| l.pins.iter().position(|p| p.same(&before)));
+                    l.bridge.send(None, Request::AddPin { pin, at });
+                }
+                DockEvent::Unpin { pin } => {
+                    l.bridge.send(None, Request::RemovePin { pin });
+                }
+                DockEvent::OpenFile { path } => {
+                    let from = launch_origin(cx);
+                    l.ask(Request::OpenFile { path: path.clone() }, Waiting::OpenFile { path, from });
+                }
+                DockEvent::ShowInFiles { path } => l.open_in_files("reveal", &path, None),
+                DockEvent::Menu { open } => {
+                    let take = open || l.searching || l.clipboard;
+                    let view = l.layer("dock");
+                    l.bridge.send(view, Request::Keyboard { take });
+                }
+                DockEvent::Close { key } => {
+                    if let Some(id) = l.windows.iter().find(|w| *w.key == *key).map(|w| w.id) {
+                        l.bridge.send(None, Request::Close { id: Some(id) });
+                    }
                 }
             }
         }
@@ -589,6 +684,16 @@ impl Views {
                             self.live.borrow_mut().control.brightness = brightness.available.then_some(brightness.level);
                         }
                     }
+                    Some(Waiting::Pins) => {
+                        if let Ok(pins) = serde_json::from_value::<Vec<Pin>>(ok) {
+                            self.live.borrow_mut().set_pins(pins, cx);
+                        }
+                    }
+                    Some(Waiting::OpenFile { path, from }) => {
+                        if ok.as_bool() != Some(true) {
+                            self.live.borrow_mut().open_kept(&path, from);
+                        }
+                    }
                     Some(Waiting::Picture(id)) => {
                         let picture = ok.as_str().and_then(ui::image_from_data_url);
                         let mut l = self.live.borrow_mut();
@@ -604,7 +709,12 @@ impl Views {
                 return self.refresh(cx);
             }
             Outgoing::Error { seq, error } => {
-                self.live.borrow_mut().waiting.remove(&seq);
+                let mut l = self.live.borrow_mut();
+                if let Some(Waiting::OpenFile { path, from }) = l.waiting.remove(&seq) {
+                    log::info!("couldn't open {path} with an app, so Files shows it: {error}");
+                    l.open_kept(&path, from);
+                    return;
+                }
                 log::warn!("compositor said no: {error}");
                 return;
             }
@@ -699,6 +809,7 @@ impl Views {
                     }
                 }
                 Event::Clipboard { clips } => l.got_clips(clips),
+                Event::Pins { pins } => l.set_pins(pins, cx),
                 Event::Keys(keys) => {
                     ui::set_keys(keys.primary == Primary::Super, keys.apple_keyboard);
                     l.keys = keys;
@@ -738,6 +849,8 @@ pub fn run() -> Result<()> {
         linux: Vec::new(),
         builtins: Vec::new(),
         system: System::default(),
+        pins: Vec::new(),
+        pin_icons: HashMap::new(),
         control: ControlState { dark: std::env::var("INNOS_THEME").map_or(true, |t| t != "light"), ..Default::default() },
     }));
     #[cfg(target_os = "linux")]
@@ -848,6 +961,7 @@ pub fn run() -> Result<()> {
             l.ask(Request::System, Waiting::System);
             l.ask(Request::Apps, Waiting::Apps);
             l.ask(Request::Keys, Waiting::Keys);
+            l.ask(Request::Pins, Waiting::Pins);
         }
         cx.spawn(async move |cx| {
             while let Ok(message) = inbox.recv().await {

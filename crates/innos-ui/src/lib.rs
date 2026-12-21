@@ -69,13 +69,15 @@ pub use bar::{Bar, BarState};
 pub use clipboard::ClipItem;
 pub use desktop::Desktop;
 pub use dock::{
-    Dock, DockEvent, DockIcon, DockState, DockWindow, SearchItem, icon_element, image_from_data_url,
+    Dock, DockDrag, DockEvent, DockIcon, DockState, DockWindow, SearchItem, file_icon, icon_element,
+    image_from_data_url,
 };
 pub use icon::{Builtin, Icons};
 pub use launch::{builtins, keep_builtins};
 pub use apps::gallery::GalleryPreview;
 pub use preview::Preview;
 pub use session::Session;
+pub use standalone::MockWindow;
 pub use theme::{Accent, Theme, Wallpaper};
 pub use wm::take_launch_origin;
 

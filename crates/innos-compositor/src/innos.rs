@@ -9,7 +9,6 @@ use innos_desktop_protocol::channel::Channel;
 use serde_json::{Value, json};
 
 const LISTEN_FDS_START: RawFd = 3;
-const DEMO: (&str, &str) = ("demo", "innos-demo");
 
 static CHANNEL: OnceLock<Channel> = OnceLock::new();
 static TOKEN: Mutex<Option<String>> = Mutex::new(None);
@@ -122,7 +121,7 @@ pub fn session_token(greeter_unit: bool, live: bool) -> Option<String> {
     if held.is_none() {
         *held = match (greeter_unit, live) {
             (false, _) => token_from(ask("POST", "/api/desktop/token", Value::Null)),
-            (true, true) => token_from(ask("POST", "/api/login", json!({ "username": DEMO.0, "password": DEMO.1 }))),
+            (true, true) => token_from(ask("POST", "/api/desktop/live", Value::Null)),
             (true, false) => None,
         };
     }

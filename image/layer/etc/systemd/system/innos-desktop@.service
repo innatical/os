@@ -1,7 +1,7 @@
 [Unit]
 Description=innaticalOS desktop for %i
-After=systemd-user-sessions.service getty@tty1.service innos-first-boot.service innos-gpu.service
-Requires=innos-first-boot.service
+After=systemd-user-sessions.service getty@tty1.service innos.service innos-gpu.service
+Wants=innos.service
 Conflicts=getty@tty1.service innos-desktop.service
 
 [Service]

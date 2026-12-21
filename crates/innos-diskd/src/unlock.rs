@@ -236,18 +236,22 @@ fn works(root: &str, key: &str) -> bool {
 }
 
 pub fn normalize(typed: &str) -> String {
-    typed.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase()
+    crate::recovery::normalize(typed)
 }
 
 fn ask(root: &str) -> Result<String> {
-    let mut prompt = "Enter the recovery key for innaticalOS:";
+    let mut prompt = "Enter the recovery key for innaticalOS:".to_owned();
     loop {
-        let typed = output("systemd-ask-password", &["--timeout=0", "--id=innos:recovery", prompt])?;
+        let typed = output("systemd-ask-password", &["--timeout=0", "--id=innos:recovery", &prompt])?;
         let key = normalize(&typed);
+        if let Some(word) = crate::recovery::unknown_word(&key) {
+            prompt = format!("\"{word}\" isn't one of the recovery key words. Try again:");
+            continue;
+        }
         if !key.is_empty() && works(root, &key) {
             return Ok(key);
         }
-        prompt = "That recovery key didn't work. Try again:";
+        prompt = "That recovery key didn't work. Try again:".to_owned();
     }
 }
 

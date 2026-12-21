@@ -4,6 +4,7 @@ mod eventlog;
 mod image;
 mod install;
 mod luks;
+mod recovery;
 mod repair;
 mod run;
 mod setup;
@@ -65,6 +66,16 @@ fn main() {
         }
         if let Err(error) = boot::bless("/boot") {
             eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("recovery-key") {
+        let Some(out) = args.get(2) else {
+            eprintln!("usage: innos-diskd recovery-key <reply file>");
+            std::process::exit(2);
+        };
+        if !recovery::replace_into(out) {
             std::process::exit(1);
         }
         return;

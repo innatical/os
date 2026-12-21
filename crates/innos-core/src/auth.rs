@@ -26,6 +26,8 @@ pub const ADMIN: &str = "admin";
 pub const STANDARD: &str = "standard";
 const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// The account a live USB is used as. It has no password, so only the screen can sign in to it.
+pub const LIVE_USER: &str = "demo";
 
 static HASHING: Semaphore = Semaphore::const_new(2);
 static DUMMY: LazyLock<String> = LazyLock::new(|| {
@@ -38,6 +40,12 @@ pub struct Auth {
     store: Store,
     data_dir: PathBuf,
     accounts: Accounts,
+    live: tokio::sync::Mutex<()>,
+}
+
+/// Whether this is a live USB rather than an installed system.
+pub fn live_boot() -> bool {
+    fs::read_to_string("/proc/cmdline").is_ok_and(|line| line.split_whitespace().any(|arg| arg == "boot=live"))
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -130,6 +138,7 @@ impl Auth {
             store,
             data_dir: data_dir.to_owned(),
             accounts,
+            live: tokio::sync::Mutex::new(()),
         };
         if !auth.setup_required().await? {
             auth.remove_code()?;
@@ -266,6 +275,35 @@ impl Auth {
             Mode::Local => self.store.user_named(linux).await,
             Mode::Setup | Mode::Cloud => Ok(None),
         }
+    }
+
+    pub async fn live_session(&self) -> Result<String> {
+        let user = self.live_user().await?;
+        self.start_session(&user.id).await
+    }
+
+    /// A live USB's account, made the first time it's needed.
+    pub async fn live_user(&self) -> Result<User> {
+        let _making = self.live.lock().await;
+        Ok(match self.store.user_named(LIVE_USER).await? {
+            Some(user) => user,
+            None => {
+                if self.accounts.find(LIVE_USER).is_none() {
+                    self.accounts.create(LIVE_USER, "Live", None).await?;
+                    self.accounts.allow_admin(LIVE_USER, true)?;
+                }
+                let unknowable = URL_SAFE_NO_PAD.encode(random::<32>()?);
+                let hash = hash(unknowable).await?;
+                let user = self
+                    .store
+                    .create_first_user(LIVE_USER, &hash, ADMIN)
+                    .await?
+                    .ok_or(AppError::Api(StatusCode::CONFLICT, "already_set_up"))?;
+                self.store.set_linux_user(LIVE_USER).await?;
+                self.remove_code()?;
+                user
+            }
+        })
     }
 
     pub async fn seat_session(&self, user: &User) -> Result<String> {

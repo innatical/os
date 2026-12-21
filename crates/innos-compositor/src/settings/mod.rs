@@ -1,8 +1,9 @@
 mod brightness;
-mod defaults;
+pub(crate) mod defaults;
 mod displays;
 mod edid;
 mod keys;
+mod layout;
 mod pointer;
 mod sound;
 
@@ -22,7 +23,8 @@ use smithay::{
 };
 
 pub use displays::{display_mode, init, logical_size};
-pub use edid::parse as edid;
+pub use layout::{identify, identity, identity_of};
+pub use edid::{Hdr, hdr, parse as edid};
 
 use crate::state::State;
 
@@ -30,6 +32,7 @@ use crate::state::State;
 #[serde(default)]
 pub struct Config {
     pub displays: BTreeMap<String, DisplayConfig>,
+    pub layouts: BTreeMap<String, layout::Arrangement>,
     pub pointer: PointerConfig,
     pub keys: KeysConfig,
 }
@@ -52,6 +55,8 @@ impl Default for KeysConfig {
 pub struct DisplayConfig {
     pub mode: Option<DisplayMode>,
     pub scale: Option<f64>,
+    pub hdr: bool,
+    pub sdr_white: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -68,7 +73,7 @@ impl Default for PointerConfig {
     }
 }
 
-fn config_home() -> Option<PathBuf> {
+pub(crate) fn config_home() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -96,8 +101,19 @@ impl Config {
         }
     }
 
-    pub fn mode(&self, name: &str) -> Option<DisplayMode> {
-        self.displays.get(name).and_then(|d| d.mode)
+    pub fn mode(&self, id: &str) -> Option<DisplayMode> {
+        self.displays.get(id).and_then(|d| d.mode)
+    }
+
+    /// Moves settings saved under a connector's name, from before displays were told apart, to the display now on it.
+    pub fn adopt(&mut self, id: &str, connector: &str) {
+        if id == connector || self.displays.contains_key(id) {
+            return;
+        }
+        if let Some(saved) = self.displays.remove(connector) {
+            tracing::info!(id, connector, "display settings now follow the display");
+            self.displays.insert(id.to_owned(), saved);
+        }
     }
 }
 
@@ -114,18 +130,30 @@ pub fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
 }
 
 pub type Modeset = Box<dyn FnMut(&Output, DisplayMode) -> Result<Mode, String>>;
+/// Switches a display's signal between SDR and HDR.
+pub type Signal = Box<dyn FnMut(&Output, crate::hdr::Screen) -> Result<(), String>>;
 
 pub struct Settings {
     pub config: Config,
     pub devices: Vec<Device>,
     pub modeset: Option<Modeset>,
+    pub signal: Option<Signal>,
+    /// What each HDR display can show, by output name.
+    pub hdr: std::collections::HashMap<String, Hdr>,
     /// Whether an Apple keyboard was plugged in when last told.
     pub apple_keyboard: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { config: Config::load(), devices: Vec::new(), modeset: None, apple_keyboard: false }
+        Self {
+            config: Config::load(),
+            devices: Vec::new(),
+            modeset: None,
+            signal: None,
+            hdr: Default::default(),
+            apple_keyboard: false,
+        }
     }
 }
 
@@ -158,7 +186,14 @@ impl State {
     pub fn settings_request(&mut self, request: Request) -> Result<Value, String> {
         match request {
             Request::Displays => json(self.displays()),
-            Request::SetDisplay { name, mode, scale } => self.set_display(&name, mode, scale).map(|()| Value::Null),
+            Request::SetDisplay { name, mode, scale, hdr, sdr_white } => {
+                self.set_display(&name, mode, scale).and_then(|()| self.set_hdr(&name, hdr, sdr_white)).map(|()| Value::Null)
+            }
+            Request::SetLayout { primary, screens } => self.set_layout(&primary, &screens).map(|()| Value::Null),
+            Request::HighlightDisplay { name, color } => {
+                self.highlight = Some((name, color, std::time::Instant::now()));
+                Ok(Value::Null)
+            }
             Request::Pointer => json(self.pointer()),
             Request::SetPointer { speed, natural, tap } => self.set_pointer(speed, natural, tap).map(|()| Value::Null),
             Request::Keys => json(self.keys()),
@@ -167,5 +202,25 @@ impl State {
             }
             _ => Err("that isn't a settings request".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_saved_under_a_connector_follow_its_display() {
+        let scaled = DisplayConfig { scale: Some(1.5), ..Default::default() };
+        let mut config = Config::default();
+        config.displays.insert("DP-1".into(), scaled);
+        config.adopt("Dell U2720Q A1", "DP-1");
+        assert_eq!(config.displays.get("Dell U2720Q A1").and_then(|d| d.scale), Some(1.5));
+        assert!(!config.displays.contains_key("DP-1"));
+
+        config.displays.insert("DP-2".into(), DisplayConfig { scale: Some(2.0), ..Default::default() });
+        config.adopt("Dell U2720Q A1", "DP-2");
+        assert_eq!(config.displays.get("Dell U2720Q A1").and_then(|d| d.scale), Some(1.5));
+        assert!(config.displays.contains_key("DP-2"));
     }
 }

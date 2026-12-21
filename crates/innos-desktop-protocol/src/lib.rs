@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 pub mod channel;
+pub mod layout;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,6 +174,21 @@ pub enum Request {
         mode: Option<DisplayMode>,
         #[serde(default)]
         scale: Option<f64>,
+        #[serde(default)]
+        hdr: Option<bool>,
+        /// How bright ordinary content is while HDR is on, in nits.
+        #[serde(default)]
+        sdr_white: Option<u32>,
+    },
+    /// Places every display at once; positions are logical and the primary ends up at the origin.
+    SetLayout {
+        primary: String,
+        screens: Vec<Placement>,
+    },
+    /// Outlines a display for a moment so it can be told apart from the others.
+    HighlightDisplay {
+        name: String,
+        color: [f32; 4],
     },
     Pointer,
     SetPointer {
@@ -212,6 +228,51 @@ pub enum Request {
         #[serde(default)]
         filter: Option<usize>,
     },
+    /// Answers with what's kept in the dock. It also arrives as [`Event::Pins`] whenever it changes.
+    Pins,
+    /// Keeps something in the dock at `at`, or moves it there if it's already kept. Without `at`,
+    /// something new goes at the end and something kept stays where it is.
+    AddPin {
+        pin: Pin,
+        #[serde(default)]
+        at: Option<usize>,
+    },
+    RemovePin { pin: Pin },
+    /// From a window whose files were dragged and let go of: keeps them in the dock if the pointer
+    /// is over it. Answers whether it was.
+    DropOnDock { paths: Vec<String> },
+    /// Opens a file or folder with its default app. Answers false when there isn't one.
+    OpenFile { path: String },
+}
+
+/// Something kept in the dock. Paths are absolute, or start with `~/` for the person's home.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Pin {
+    /// An app by the key it opens with: a built-in app's key, or `linux/` and a Linux app's id.
+    App { key: String },
+    File {
+        path: String,
+        /// Filled in by the compositor; `inode/directory` for a folder.
+        #[serde(default)]
+        mime: String,
+    },
+}
+
+impl Pin {
+    pub const FOLDER: &str = "inode/directory";
+
+    pub fn same(&self, other: &Pin) -> bool {
+        match (self, other) {
+            (Pin::App { key: a }, Pin::App { key: b }) => a == b,
+            (Pin::File { path: a, .. }, Pin::File { path: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    pub fn folder(&self) -> bool {
+        matches!(self, Pin::File { mime, .. } if mime == Self::FOLDER)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -315,6 +376,24 @@ pub struct Display {
     pub scale: f64,
     pub modes: Vec<DisplayMode>,
     pub builtin: bool,
+    /// Whether HDR is on, or none when the display can't show it.
+    #[serde(default)]
+    pub hdr: Option<bool>,
+    #[serde(default)]
+    pub sdr_white: u32,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Placement {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -459,6 +538,7 @@ pub enum Event {
     Keys(Keys),
     Locked { locked: bool },
     Appearance { dark: bool },
+    Pins { pins: Vec<Pin> },
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -466,12 +546,17 @@ pub struct FrameState {
     pub title: Option<String>,
     pub app_id: Option<String>,
     pub app: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     pub max: bool,
     #[serde(default)]
     pub square: bool,
     #[serde(default)]
     pub fullscreen: bool,
     pub focused: bool,
+    /// Belongs to another window, like a dialog, so it can only be closed.
+    #[serde(default)]
+    pub child: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

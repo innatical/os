@@ -1,19 +1,20 @@
 use std::time::Duration;
 
-use api::{ApiError, Machine, MachineChange, System};
+use api::{ApiError, DiskEncryption, Machine, MachineChange, System};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px,
 };
 
 use serde::Deserialize;
 
 use super::kit::{ask, setting};
 use crate::{
+    dialog,
     errors::error_text,
     format,
-    parts::{display, facts, meter, pending, problem, section, tabular},
+    parts::{display, facts, meter, pending, problem, recovery_words, section, tabular},
     select::Select,
     session::Session,
     theme::Theme,
@@ -54,6 +55,8 @@ pub struct Computer {
     /// The shell's shortcut key and clipboard settings, when running in the shell.
     keys: Option<Result<Keys, String>>,
     cleared: bool,
+    encryption: Option<DiskEncryption>,
+    replacing: bool,
 }
 
 impl Computer {
@@ -106,6 +109,15 @@ impl Computer {
             }
         })
         .detach();
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let encryption = api.disk_encryption().await.ok();
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.encryption = encryption;
+                cx.notify();
+            });
+        })
+        .detach();
         if crate::shell::present(cx) {
             ask(serde_json::json!({ "type": "keys" }), cx, |this: &mut Self, keys, _| {
                 this.keys = Some(keys);
@@ -123,6 +135,8 @@ impl Computer {
             problem: None,
             keys: None,
             cleared: false,
+            encryption: None,
+            replacing: false,
         }
     }
 
@@ -365,6 +379,75 @@ impl Computer {
         );
     }
 
+    fn ask_new_recovery_key(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        dialog::confirm(
+            "Make a new recovery key?",
+            "The current recovery key stops working right away. Write down the new one before you close it.",
+            "Make new key",
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.new_recovery_key(cx));
+            },
+            cx,
+        );
+    }
+
+    fn new_recovery_key(&mut self, cx: &mut Context<Self>) {
+        if self.replacing {
+            return;
+        }
+        let api = cx.global::<Session>().api.clone();
+        self.replacing = true;
+        self.problem = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = api.new_disk_recovery_key().await;
+            let _ = this.update(cx, |this, cx| {
+                this.replacing = false;
+                match result {
+                    Ok(key) => NewRecoveryKey::show(key, cx),
+                    Err(error) => this.problem = Some(error_text(&error).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn encryption(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let encryption = self.encryption.filter(|e| e.encrypted)?;
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(theme.mist)
+                    .child(if encryption.replaceable {
+                        "The disk is encrypted and unlocks itself on this computer. If it ever can't, it asks for the 8-word recovery key. Make a new one if you lost it or someone else has seen it."
+                    } else {
+                        "The disk is encrypted and unlocks itself on this computer. It was installed before recovery keys could be replaced, so reinstall innaticalOS to get a new one."
+                    }),
+            )
+            .when(encryption.replaceable, |el| {
+                el.child(
+                    div().child(
+                        button(
+                            "new-recovery-key",
+                            if self.replacing { "Making a new key…" } else { "New recovery key" },
+                            Variant::Ghost,
+                            Size::Default,
+                            theme,
+                        )
+                        .when(self.replacing, |el| el.opacity(0.5))
+                        .on_click(cx.listener(|this, _, _, cx| this.ask_new_recovery_key(cx))),
+                    ),
+                )
+            });
+        Some(section("Encryption", None, body).into_any_element())
+    }
+
     fn current(&self) -> Option<&Machine> {
         self.machine.as_ref().and_then(|m| m.as_ref().ok())
     }
@@ -525,6 +608,7 @@ impl Computer {
             })
             .child(section("Details", None, details))
             .children(storage)
+            .children(self.encryption(theme, cx))
             .into_any_element()
     }
 
@@ -712,6 +796,49 @@ impl Computer {
                 theme,
             ),
         }
+    }
+}
+
+struct NewRecoveryKey {
+    key: String,
+    copied: bool,
+}
+
+impl NewRecoveryKey {
+    fn show(key: String, cx: &mut App) {
+        let view = cx.new(|_| Self { key, copied: false });
+        dialog::show(view, cx);
+    }
+}
+
+impl Render for NewRecoveryKey {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        dialog::card(576., &theme)
+            .child(dialog::header(
+                "New recovery key",
+                "The old key no longer works. Write these 8 words down in order and keep them somewhere other than this computer.",
+                &theme,
+            ))
+            .child(recovery_words(&self.key, &theme))
+            .child(dialog::footer([
+                button(
+                    "copy-disk-recovery-key",
+                    if self.copied { "Copied" } else { "Copy" },
+                    Variant::Ghost,
+                    Size::Default,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(this.key.replace('-', " ")));
+                    this.copied = true;
+                    cx.notify();
+                }))
+                .into_any_element(),
+                button("saved-disk-recovery-key", "I wrote it down", Variant::Primary, Size::Default, &theme)
+                    .on_click(|_, _, cx| dialog::close(cx))
+                    .into_any_element(),
+            ]))
     }
 }
 

@@ -213,6 +213,13 @@ impl Native {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ClientKind {
+    Chromium,
+    X11,
+    Other,
+}
+
 pub struct Departed {
     pub frame: Vec<std::rc::Rc<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>>>,
     /// The title bar it had from here, if any.
@@ -220,6 +227,7 @@ pub struct Departed {
     pub rect: Rect,
     /// Whether it had its background and outline from here.
     pub panel: bool,
+    pub square: bool,
     /// The part its app drew in, for windows with our frame.
     pub clip: Option<Rect>,
     pub at: std::time::Instant,
@@ -300,8 +308,7 @@ pub struct State {
     pub decorations: HashMap<ObjectId, bool>,
     /// Surfaces whose apps asked to draw their own title bar, or none.
     pub asked_own: std::collections::HashSet<ObjectId>,
-    /// Whether each client is a Chromium or Electron app.
-    chromium: HashMap<smithay::reexports::wayland_server::backend::ClientId, bool>,
+    clients: HashMap<smithay::reexports::wayland_server::backend::ClientId, ClientKind>,
     pub kde_decoration_state: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     next_id: u32,
     pub(crate) bridge: Bridge,
@@ -315,6 +322,9 @@ pub struct State {
     pub dirty: bool,
     /// Draws a screen now, rather than at its next tick.
     pub redraw: Option<std::rc::Rc<dyn Fn(&mut State, &Output)>>,
+    /// Looks again at which screens are plugged in and which of them to use.
+    pub rescan: Option<std::rc::Rc<dyn Fn(&mut State)>>,
+    pub lid_closed: bool,
     redraw_queued: bool,
     /// Where each window's button in the dock is, by window id.
     pub dock_spots: HashMap<u32, Rect>,
@@ -343,6 +353,7 @@ pub struct State {
     pub settings: crate::settings::Settings,
     pub(crate) pickers: crate::picker::Pickers,
     pub(crate) clipboard: crate::clipboard::Clipboard,
+    pub(crate) pins: Vec<innos_desktop_protocol::Pin>,
     /// Keys whose press went to the app as Ctrl+key, so their release does too.
     pub(crate) remapped: std::collections::HashSet<smithay::input::keyboard::Keycode>,
 
@@ -357,6 +368,8 @@ pub struct State {
     pub pacing: crate::pacing::Pacing,
     pub inhibit: crate::inhibit::Inhibit,
     pub leasing: Option<crate::lease::Leasing>,
+    pub color: crate::hdr::Color,
+    pub highlight: Option<(String, [f32; 4], std::time::Instant)>,
     pub seat_state: SeatState<State>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -439,6 +452,8 @@ impl State {
             pacing: crate::pacing::Pacing::new(&dh),
             inhibit: crate::inhibit::Inhibit::new(&dh, event_loop.handle()),
             leasing: None,
+            color: crate::hdr::Color::new(&dh),
+            highlight: None,
             data_device_state: DataDeviceState::new::<Self>(&dh),
             popups: PopupManager::default(),
             seat_state,
@@ -458,7 +473,7 @@ impl State {
             preview: None,
             decorations: HashMap::new(),
             asked_own: Default::default(),
-            chromium: HashMap::new(),
+            clients: HashMap::new(),
             kde_decoration_state,
             next_id: 1,
             bridge,
@@ -491,12 +506,15 @@ impl State {
             locked: false,
             reveal: false,
             redraw: None,
+            rescan: None,
+            lid_closed: false,
             redraw_queued: false,
             blur: Default::default(),
             settings: Default::default(),
             remapped: Default::default(),
             pickers: Default::default(),
             clipboard: crate::clipboard::Clipboard::new(&handle),
+            pins: crate::pins::load(),
         })
     }
 
@@ -641,17 +659,17 @@ impl State {
     fn frame_state(&self, owner: u32) -> Option<FrameState> {
         let native = self.native(owner)?;
         let info = native.info.as_ref();
+        let app = info.and_then(|i| i.app_id.as_deref()).and_then(|app_id| self.apps.iter().find(|a| a.matches(app_id)));
         Some(FrameState {
             title: info.and_then(|i| i.title.clone()),
             app_id: info.and_then(|i| i.app_id.clone()),
-            app: info
-                .and_then(|i| i.app_id.as_deref())
-                .and_then(|app_id| self.apps.iter().find(|a| a.matches(app_id)))
-                .map(|a| a.id.clone()),
+            app: app.map(|a| a.id.clone()),
+            name: app.map(|a| a.name.clone()),
             max: native.max,
             square: native.square,
             fullscreen: native.fullscreen,
             focused: self.focused_window() == Some(owner),
+            child: native.window.toplevel().is_some_and(|t| t.parent().is_some()),
         })
     }
 
@@ -688,7 +706,8 @@ impl State {
             }
             Request::Launch { id } => {
                 let app = self.apps.iter().find(|a| a.id == id).ok_or("no such app")?;
-                app.launch(&self.socket, self.x11.as_deref())?;
+                let hdr = self.color.screens.values().any(|s| matches!(s, crate::hdr::Screen::Hdr { .. }));
+                app.launch(&self.socket, self.x11.as_deref(), hdr)?;
             }
             Request::Open { key, url, route, state, from } => return Ok(self.open(key, url, route, state, from)),
             Request::OpenLayer { name } => {
@@ -770,8 +789,55 @@ impl State {
             Request::Picked { id, paths, filter } => {
                 self.finish_pick(id, paths.map(|paths| innos_desktop_protocol::Picked { paths, filter }));
             }
+            Request::Pins => return serde_json::to_value(&self.pins).map_err(|e| e.to_string()),
+            Request::AddPin { pin, at } => {
+                if crate::pins::add(&mut self.pins, pin, at) {
+                    self.pins_changed()?;
+                }
+            }
+            Request::RemovePin { pin } => {
+                if crate::pins::remove(&mut self.pins, &pin) {
+                    self.pins_changed()?;
+                }
+            }
+            Request::DropOnDock { paths } => {
+                let Some(at) = self.seat.get_pointer().map(|p| p.current_location()) else { return Ok(json!(false)) };
+                let origin = self.screen(0).map_or_else(Point::default, |(area, ..)| area.loc);
+                let over = self
+                    .layers
+                    .iter()
+                    .find(|l| l.name == "dock" && self.layer_shown(l))
+                    .is_some_and(|dock| dock.input.iter().any(|r| Rectangle::new(r.loc + origin, r.size).to_f64().contains(at)));
+                if !over {
+                    return Ok(json!(false));
+                }
+                let mut changed = false;
+                for path in paths {
+                    changed |= crate::pins::add(&mut self.pins, innos_desktop_protocol::Pin::File { path, mime: String::new() }, None);
+                }
+                if changed {
+                    self.pins_changed()?;
+                }
+                return Ok(json!(true));
+            }
+            Request::OpenFile { path } => {
+                let local = crate::pins::local(&path).ok_or("that isn't a path on this computer")?;
+                if !local.exists() {
+                    return Err(format!("{} isn't there anymore", local.display()));
+                }
+                if self.apps.is_empty() {
+                    self.apps = apps::scan();
+                }
+                let mime = crate::pins::mime_of(&local);
+                let Some(app) = crate::settings::defaults::app_for(&mime, &self.apps) else { return Ok(json!(false)) };
+                let hdr = self.color.screens.values().any(|s| matches!(s, crate::hdr::Screen::Hdr { .. }));
+                app.open(&self.socket, self.x11.as_deref(), hdr, &local)?;
+                return Ok(json!(true));
+            }
             Request::Displays
             | Request::SetDisplay { .. }
+            | Request::SetLayout { .. }
+            | Request::HighlightDisplay { .. }
             | Request::Pointer
             | Request::SetPointer { .. }
             | Request::Keys
@@ -837,6 +903,15 @@ impl State {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    fn pins_changed(&mut self) -> Result<(), String> {
+        let event = Event::Pins { pins: self.pins.clone() };
+        self.bridge.event(&event);
+        if let Some(native) = self.native_bridge.as_mut() {
+            native.event(&event);
+        }
+        crate::pins::save(&self.pins)
     }
 
     pub(crate) fn open(&mut self, key: String, url: String, route: Option<String>, saved: Option<Saved>, from: Option<Area>) -> Value {
@@ -1125,23 +1200,37 @@ impl State {
     }
 
     /// Whether a surface belongs to a Chromium or Electron app, which can draw its own title bar
-    /// well, in the GTK theme's style. Told apart by the files every Chromium build ships
-    /// beside its program, rather than by name, so it covers any of them, packaged any way.
+    /// well, in the GTK theme's style.
     pub fn draws_own_title_bar(&mut self, surface: &WlSurface) -> bool {
-        let Some(client) = surface.client() else { return false };
-        if let Some(&known) = self.chromium.get(&client.id()) {
+        self.client_kind(surface) == ClientKind::Chromium
+    }
+
+    /// Whether a surface's app gets the title bar it asks for. X11 apps ask through
+    /// xwayland-satellite, which asks for none when the app draws its own, like Steam does.
+    pub fn may_draw_own_title_bar(&mut self, surface: &WlSurface) -> bool {
+        self.client_kind(surface) != ClientKind::Other
+    }
+
+    /// Chromium is told apart by the files every build ships beside its program, rather than by
+    /// name, so it covers any of them, packaged any way.
+    fn client_kind(&mut self, surface: &WlSurface) -> ClientKind {
+        let Some(client) = surface.client() else { return ClientKind::Other };
+        if let Some(&known) = self.clients.get(&client.id()) {
             return known;
         }
-        let found = client.get_credentials(&self.display).ok().is_some_and(|c| {
+        let kind = client.get_credentials(&self.display).ok().map_or(ClientKind::Other, |c| {
             let root = std::path::PathBuf::from(format!("/proc/{}/root", c.pid));
-            let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", c.pid)) else { return false };
-            let Some(dir) = exe.parent() else { return false };
+            let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", c.pid)) else { return ClientKind::Other };
+            if exe.file_name().is_some_and(|name| name == "xwayland-satellite") {
+                return ClientKind::X11;
+            }
+            let Some(dir) = exe.parent() else { return ClientKind::Other };
             let dir = root.join(dir.strip_prefix("/").unwrap_or(dir));
             let snapshot = dir.join("v8_context_snapshot.bin").exists() || dir.join("snapshot_blob.bin").exists();
-            snapshot && dir.join("resources.pak").exists()
+            if snapshot && dir.join("resources.pak").exists() { ClientKind::Chromium } else { ClientKind::Other }
         });
-        self.chromium.insert(client.id(), found);
-        found
+        self.clients.insert(client.id(), kind);
+        kind
     }
 
     fn open_header(&mut self, owner: u32) {
@@ -1383,7 +1472,8 @@ impl State {
                     frame: std::mem::take(&mut native.last_frame),
                     header,
                     rect,
-                    panel: (native.view || framed) && !native.square,
+                    panel: native.view || (framed && !native.square),
+                    square: native.square,
                     clip: (framed && !native.square).then(|| crate::frame::content(rect)),
                     at: std::time::Instant::now(),
                 });

@@ -235,6 +235,10 @@ impl Settings {
         }
     }
 
+    pub fn show(&mut self, name: &str) {
+        self.open = SECTIONS.iter().find(|entry| entry.1.eq_ignore_ascii_case(name)).map(|entry| entry.0);
+    }
+
     fn admin(&self) -> bool {
         self.status
             .as_ref()

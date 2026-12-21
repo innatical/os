@@ -96,6 +96,30 @@ struct Wallpapers {
 
 impl gpui::Global for Wallpapers {}
 
+#[derive(Default)]
+struct Thumbnail(Option<(Theme, Arc<Image>)>);
+
+impl gpui::Global for Thumbnail {}
+
+pub fn thumbnail(cx: &mut App) -> Arc<Image> {
+    let theme = *cx.global::<Theme>();
+    if theme.wallpaper == Wallpaper::Custom
+        && let Some(image) = custom_image(cx)
+    {
+        return image;
+    }
+    if let Some((t, image)) = &cx.default_global::<Thumbnail>().0
+        && *t == theme
+    {
+        return image.clone();
+    }
+    let image = Arc::new(Image::from_bytes(ImageFormat::Svg, wallpaper_svg(&theme, 480.0).into_bytes()));
+    if let Some((_, old)) = cx.global_mut::<Thumbnail>().0.replace((theme, image.clone())) {
+        old.remove_asset(cx);
+    }
+    image
+}
+
 // GPUI rasterizes SVG images at twice their declared size.
 pub(crate) fn raster_width(window: &Window, width: f32, height: f32) -> f32 {
     let viewport = window.viewport_size();

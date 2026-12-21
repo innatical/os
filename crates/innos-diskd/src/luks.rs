@@ -60,6 +60,9 @@ pub fn open(node: &str, passphrase: &Secret, readonly: bool) -> Result<Opened> {
 
 pub fn attach(name: &str, node: &str, recovery_key: &Secret, readonly: bool) -> Result<()> {
     let key = crate::unlock::normalize(&recovery_key.0);
+    if let Some(word) = crate::recovery::unknown_word(&key) {
+        return Err(format!("\"{word}\" isn't one of the recovery key words."));
+    }
     let mut args = vec!["open", "--type", "luks", "--allow-discards", "--key-file=-"];
     if readonly {
         args.push("--readonly");

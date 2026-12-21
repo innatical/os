@@ -65,6 +65,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
             let damage = match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
                     let elements = state.render_elements(renderer, &output);
+                    let elements = state.colored(&output, elements, false);
                     match damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, [0.05, 0.05, 0.06, 1.0]) {
                         Ok(result) => {
                             state.post_repaint(&output, &result.states);

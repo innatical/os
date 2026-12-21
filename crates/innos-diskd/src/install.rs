@@ -13,7 +13,8 @@ use crate::{
     disks::{self, BOOT, Disk, ESP, Gap, MIB, align_down, align_up},
     eventlog, image,
     luks::{self, Secret},
-    run::{Result, both, chroot, input, output, run},
+    recovery,
+    run::{Result, chroot, input, output, run},
     setup, unlock,
 };
 
@@ -167,10 +168,12 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
         run("mkfs.vfat", &["-F", "32", "-n", "EFI", &layout.esp])?;
     }
     run("mkfs.vfat", &["-F", "32", "-n", "INNOS-BOOT", &layout.boot])?;
+    let mut disk_key = None;
     let device = if encrypted {
         job.step("Encrypting the disk", 0.05);
-        let key = encrypt(&layout.root)?;
-        job.status.lock().unwrap().recovery_key = Some(key);
+        let (recovery, key) = encrypt(&layout.root)?;
+        job.status.lock().unwrap().recovery_key = Some(recovery);
+        disk_key = Some(key);
         format!("/dev/mapper/{MAPPER}")
     } else {
         layout.root.clone()
@@ -243,6 +246,11 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     run("mount", &[&layout.esp, &esp])?;
 
     configure(&layout)?;
+    if let Some(key) = disk_key.as_mut() {
+        let stored = recovery::store_disk_key(TARGET, key.as_slice());
+        key.fill(0);
+        stored?;
+    }
     if let Some(partition) = probe
         .setup
         .as_ref()
@@ -435,9 +443,8 @@ fn settle(disk: &str) {
     thread::sleep(Duration::from_millis(300));
 }
 
-/// The TPM isn't enrolled here: the live USB's boot chain isn't the installed one. The first boot enrolls it against the
-/// real measurements and removes the first-boot passphrase, before any personal data is on the disk.
-fn encrypt(root: &str) -> Result<String> {
+/// The TPM isn't enrolled against this USB's boot chain; the disk key stays so an admin can replace the recovery key.
+fn encrypt(root: &str) -> Result<(String, [u8; 64])> {
     let key = "/run/innos/install.key";
     let mut bytes = [0u8; 64];
     fs::File::open("/dev/urandom")
@@ -461,22 +468,17 @@ fn encrypt(root: &str) -> Result<String> {
                 root,
             ],
         )?;
-        let printed = both("systemd-cryptenroll", &[&unlock, "--recovery-key", root])?;
-        let recovery = recovery_key(&printed).ok_or("couldn't read the recovery key")?;
+        let recovery = recovery::enroll(root, key)?;
         seal_predicted(root, &unlock, &public);
         run(
             "cryptsetup",
             &["open", "--key-file", key, "--allow-discards", root, MAPPER],
         )?;
-        run(
-            "cryptsetup",
-            &["luksRemoveKey", "--batch-mode", "--key-file", key, root],
-        )?;
         Ok(recovery)
     })();
     let _ = fs::write(key, [0u8; 64]);
     let _ = fs::remove_file(key);
-    result
+    result.map(|recovery| (recovery, bytes))
 }
 
 /// Seals the key to the PCR values the installed system will have, so there's no gap before its first start.
@@ -513,29 +515,6 @@ fn seal_predicted(root: &str, unlock: &str, public: &str) {
             eprintln!("innos: couldn't seal to the TPM at install: {e}");
         }
     }
-}
-
-pub fn recovery_key(text: &str) -> Option<String> {
-    let mut plain = String::new();
-    let mut escape = false;
-    for c in text.chars() {
-        match (escape, c) {
-            (false, '\x1b') => escape = true,
-            (true, c) if c.is_ascii_alphabetic() => escape = false,
-            (true, _) => {}
-            (false, c) => plain.push(c),
-        }
-    }
-    plain
-        .split_whitespace()
-        .find(|word| {
-            let groups: Vec<&str> = word.split('-').collect();
-            groups.len() == 8
-                && groups
-                    .iter()
-                    .all(|g| g.len() == 8 && g.chars().all(|c| "cbdefghijklnrtuv".contains(c)))
-        })
-        .map(str::to_owned)
 }
 
 fn uuid(device: &str) -> Result<String> {
@@ -606,15 +585,5 @@ mod tests {
         );
         assert_eq!(gpu_choice("innos.gpu=auto"), None);
         assert_eq!(gpu_choice("quiet"), None);
-    }
-
-    #[test]
-    fn reads_recovery_key() {
-        let printed = "A secret recovery key has been generated for this volume:\n\n    🔐 \x1b[1mcbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv\x1b[0m\n";
-        assert_eq!(
-            recovery_key(printed).as_deref(),
-            Some("cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv")
-        );
-        assert_eq!(recovery_key("nothing here"), None);
     }
 }

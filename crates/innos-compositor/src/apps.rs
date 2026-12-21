@@ -12,6 +12,7 @@ use serde::Serialize;
 const ICON_LIMIT: u64 = 512 * 1024;
 const SIZES: [&str; 8] = ["256x256", "512x512", "scalable", "192x192", "128x128", "96x96", "64x64", "48x48"];
 const THEMES: [&str; 2] = ["hicolor", "Adwaita"];
+const STEAM: &str = "com.valvesoftware.Steam";
 
 #[derive(Serialize, Clone)]
 pub struct App {
@@ -49,9 +50,26 @@ impl App {
             .any(|name| name.eq_ignore_ascii_case(app_id) || name.rsplit('.').next().is_some_and(|n| n.eq_ignore_ascii_case(app_id)))
     }
 
-    pub fn launch(&self, wayland: &std::ffi::OsStr, x11: Option<&str>) -> Result<(), String> {
+    /// Starts the app. With `hdr`, Steam runs its games through Wine's Wayland driver, the
+    /// only way Proton games reach an HDR screen.
+    pub fn launch(&self, wayland: &std::ffi::OsStr, x11: Option<&str>, hdr: bool) -> Result<(), String> {
+        self.start(wayland, x11, hdr, None)
+    }
+
+    pub fn open(&self, wayland: &std::ffi::OsStr, x11: Option<&str>, hdr: bool, file: &Path) -> Result<(), String> {
+        self.start(wayland, x11, hdr, Some(file))
+    }
+
+    fn start(&self, wayland: &std::ffi::OsStr, x11: Option<&str>, hdr: bool, file: Option<&Path>) -> Result<(), String> {
         let (program, args) = self.exec.split_first().ok_or("the app has no command")?;
+        let mut args = expand(args, file);
         let mut command = Command::new(program);
+        if hdr && self.id == STEAM {
+            command.env("PROTON_ENABLE_WAYLAND", "1").env("PROTON_ENABLE_HDR", "1");
+            if let Some(run) = args.iter().position(|a| a == "run").filter(|_| program.ends_with("flatpak")) {
+                args.insert(run + 1, "--socket=wayland".into());
+            }
+        }
         match x11 {
             Some(display) => command.env("DISPLAY", display),
             None => command.env_remove("DISPLAY"),
@@ -149,7 +167,7 @@ fn parse(id: &str, text: &str, dirs: &[PathBuf]) -> Option<App> {
         }
     }
     let exec = split_exec(fields.get("Exec")?);
-    if !exec.first().is_some_and(|p| on_path(p)) {
+    if !exec.first().is_some_and(|p| !field_code(p) && on_path(p)) {
         return None;
     }
     Some(App {
@@ -206,10 +224,48 @@ fn split_exec(exec: &str) -> Vec<String> {
     if started {
         args.push(current);
     }
-    args.into_iter()
-        .filter(|arg| !(arg.len() == 2 && arg.starts_with('%') && arg != "%%"))
-        .map(|arg| arg.replace("%%", "%"))
-        .collect()
+    args
+}
+
+fn field_code(arg: &str) -> bool {
+    arg.len() == 2 && arg.starts_with('%') && arg != "%%"
+}
+
+/// Fills in an Exec line's field codes, giving the app `file` where it takes one.
+fn expand(args: &[String], file: Option<&Path>) -> Vec<String> {
+    let mut given = file.is_none();
+    let mut out = Vec::new();
+    for arg in args {
+        match (arg.as_str(), file) {
+            ("%f" | "%F", Some(file)) => {
+                out.push(file.to_string_lossy().into_owned());
+                given = true;
+            }
+            ("%u" | "%U", Some(file)) => {
+                out.push(file_uri(file));
+                given = true;
+            }
+            (code, _) if field_code(code) => {}
+            (arg, _) => out.push(arg.replace("%%", "%")),
+        }
+    }
+    if let (false, Some(file)) = (given, file) {
+        out.push(file.to_string_lossy().into_owned());
+    }
+    out
+}
+
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
 }
 
 fn find_icon(name: &str, dirs: &[PathBuf]) -> Option<String> {
@@ -259,5 +315,16 @@ mod tests {
         assert_eq!(names, ["Foot", "LibreOffice", "LibreOffice Writer"]);
         assert!(apps[0].matches("footclient"));
         assert!(apps[0].matches("foot-server"));
+    }
+
+    #[test]
+    fn a_file_goes_where_the_app_takes_one() {
+        let file = Path::new("/home/me/My Notes.txt");
+        let exec = split_exec("flatpak run --file-forwarding org.app @@u %U @@");
+        assert_eq!(expand(&exec, Some(file))[4..], ["@@u", "file:///home/me/My%20Notes.txt", "@@"]);
+        assert_eq!(expand(&exec, None)[4..], ["@@u", "@@"]);
+        assert_eq!(expand(&split_exec("edit --new %f %i"), Some(file)), ["edit", "--new", "/home/me/My Notes.txt"]);
+        assert_eq!(expand(&split_exec("viewer"), Some(file)), ["viewer", "/home/me/My Notes.txt"]);
+        assert_eq!(expand(&split_exec("echo 100%%"), None), ["echo", "100%"]);
     }
 }

@@ -298,6 +298,7 @@ fn hosting(
     tokio::spawn(node.tailscale.clone().run());
     let gate = Arc::new(Gate {
         store: store.clone(),
+        accounts: innos::accounts::Accounts::system(),
         remote: remote.clone(),
         services: node.services.clone(),
         cluster: node.cluster.clone(),

@@ -9,10 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    MONO,
     color::Color,
     format::bytes,
-    parts::{problem, qr},
+    parts::{problem, recovery_words},
     theme::Theme,
     welcome::{card, page, steps, text_button},
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon},
@@ -1108,19 +1107,11 @@ impl Installer {
     }
 
     fn recovery_card(&self, code: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let groups = code.split('-').map(|g| div().py_3().rounded(px(12.)).bg(theme.raised).text_center().child(g.to_owned()));
         let body = div()
             .flex()
             .flex_col()
             .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(div().flex_1().grid().grid_cols(4).gap_2().font_family(MONO).text_size(px(16.)).children(groups))
-                    .child(qr(code, 108., theme)),
-            )
+            .child(recovery_words(code, theme))
             .child(
                 div()
                     .id("installer-saved")
@@ -1131,7 +1122,7 @@ impl Installer {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .child(checkbox("installer-saved-box", self.saved, theme.primary, theme))
-                    .child("I saved this key somewhere other than this computer.")
+                    .child("I wrote these words down somewhere other than this computer.")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.saved = !this.saved;
                         cx.notify();
@@ -1149,7 +1140,7 @@ impl Installer {
             );
         card(
             "Save your recovery key",
-            Some("If this computer ever can't unlock its disk by itself, for example after a firmware update, you'll need this key. Write it down or take a photo of the code.".into()),
+            Some("If this computer ever can't unlock its disk by itself, for example after a firmware update, you'll need these 8 words. Write them down in order and keep them somewhere safe.".into()),
             self.top(None, theme, cx),
             body.into_any_element(),
             theme,

@@ -36,6 +36,10 @@ impl Leasing {
         Some(leasing)
     }
 
+    pub fn crtcs(&self) -> Vec<crtc::Handle> {
+        self.leases.iter().flat_map(|l| l.crtcs().copied()).collect()
+    }
+
     /// Offers plugged in headsets to apps, and takes back unplugged ones.
     pub fn scan(&mut self) {
         let backend = self.backend.borrow();

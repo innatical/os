@@ -8,15 +8,18 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    canvas, div, img, prelude::FluentBuilder, px, relative, svg, AnimationExt, AnyElement, App,
+    canvas, div, img, prelude::FluentBuilder, px, relative, svg, AnimationExt, AnyElement, App, AppContext,
     Bounds, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
+use innos_desktop_protocol::Pin;
+
 use crate::{
     color::Color,
     icon::{Builtin, Icons, BLEED},
+    menu::{item, Item},
     motion::{self, Change},
     theme::Theme,
 };
@@ -59,12 +62,38 @@ impl PartialEq for DockIcon {
     }
 }
 
+/// A button in the dock: a window, something kept in the dock, or both.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockWindow {
+    /// The window's key, or for something kept in the dock with no window, what it opens.
     pub key: SharedString,
     pub name: SharedString,
     pub icon: DockIcon,
     pub minimized: bool,
+    pub open: bool,
+    /// What keeping it in the dock keeps, if it can be kept.
+    pub pin: Option<Pin>,
+    pub pinned: bool,
+}
+
+impl DockWindow {
+    pub fn window(key: SharedString, name: SharedString, icon: DockIcon, minimized: bool) -> Self {
+        Self { key, name, icon, minimized, open: true, pin: None, pinned: false }
+    }
+}
+
+/// What's dragged onto the dock to keep it there.
+#[derive(Clone)]
+pub struct DockDrag {
+    pub pin: Pin,
+    pub icon: DockIcon,
+}
+
+impl Render for DockDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        div().opacity(0.85).child(icon_element(&self.icon, ITEM_ICON, &theme, cx))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +119,8 @@ pub struct DockState {
     pub clip_history: bool,
     /// The shortcut that opens search, when it isn't ⌘K or Ctrl K.
     pub search_key: Option<SharedString>,
+    /// Whether things can be kept in the dock.
+    pub pinning: bool,
 }
 
 pub enum DockEvent {
@@ -103,6 +134,15 @@ pub enum DockEvent {
     PinClip { id: u64, pinned: bool },
     RemoveClip { id: u64 },
     ClearClips,
+    /// Keeps something in the dock where `before` is, or at the end.
+    Pin { pin: Pin, before: Option<Pin> },
+    Unpin { pin: Pin },
+    OpenFile { path: String },
+    ShowInFiles { path: String },
+    Close { key: SharedString },
+    /// A dock button's menu opened or closed, which takes the keyboard while it's open so it
+    /// closes when something else is clicked.
+    Menu { open: bool },
 }
 
 type Handler = Rc<dyn Fn(DockEvent, &mut Window, &mut App)>;
@@ -120,8 +160,8 @@ pub struct Dock {
     /// The window buttons' bounds as last reported to `on_spots`.
     reported_spots: Rc<RefCell<Vec<(SharedString, Bounds<Pixels>)>>>,
     bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
-    /// The menu a right-click on a search result opened, and where.
-    menu: Option<(gpui::Point<Pixels>, Vec<crate::menu::Item>)>,
+    /// The menu a right-click opened, where, and whether it was on a search result.
+    menu: Option<(gpui::Point<Pixels>, Vec<Item>, bool)>,
     nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: Option<FocusHandle>,
     query: String,
@@ -141,6 +181,38 @@ const COMPACT: f32 = 640.0;
 const COLUMNS: usize = 5;
 const PANEL_WIDTH: f32 = 544.0;
 const PANEL_HEIGHT: f32 = 480.0;
+
+/// How a file or folder kept in the dock looks: its kind's glyph on a tile like an app's.
+pub fn file_icon(path: &str, mime: &str, cx: &App) -> DockIcon {
+    use base64::Engine;
+    let folder = mime == Pin::FOLDER;
+    let glyph = crate::apps::files::glyph_for(if folder { "folder" } else { "file" }, mime);
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+    let image = cx
+        .asset_source()
+        .load(&format!("icons/fa/{glyph}.svg"))
+        .ok()
+        .flatten()
+        .map(|svg| {
+            let svg = base64::engine::general_purpose::STANDARD.encode(svg);
+            SharedString::from(format!("data:image/svg+xml;base64,{svg}"))
+        });
+    let hue = match mime.split('/').next() {
+        _ if folder => None,
+        _ if mime == "application/pdf" => Some("#e5484d"),
+        Some("image") => Some("#8e4ec6"),
+        Some("video") => Some("#e54d2e"),
+        Some("audio") => Some("#d6409f"),
+        Some("text") => Some("#0090ff"),
+        _ => Some("#6e7b8b"),
+    };
+    DockIcon::App {
+        name: name.to_owned().into(),
+        glyph: image.is_some(),
+        image,
+        hue: hue.map(Into::into),
+    }
+}
 
 pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     match icon {
@@ -252,7 +324,24 @@ impl Dock {
             .collect()
     }
 
+    fn dock_menu(&self) -> bool {
+        self.menu.as_ref().is_some_and(|(.., search)| !search)
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.bounds.borrow_mut()[2] = None;
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> Option<DockEvent> {
+        if self.dock_menu() && !self.state.searching && !self.state.clipboard {
+            if event.keystroke.key == "escape" {
+                self.close_menu(cx);
+                return Some(DockEvent::Menu { open: false });
+            }
+            return None;
+        }
         if self.state.clipboard {
             let event = self.clip.key(event, &self.state.clips);
             cx.notify();
@@ -450,6 +539,9 @@ impl Dock {
                 )
                 .child(crate::wm::track_bounds(bounds.clone()));
             let linux = item.linux.clone();
+            let pin = Pin::App { key: item.key.to_string() };
+            let pin_item = self.pin_item(&pin);
+            let drag = DockDrag { pin, icon: item.icon.clone() };
             let row = div()
                 .id(ElementId::NamedInteger("result".into(), n as u64))
                 .flex()
@@ -471,17 +563,22 @@ impl Dock {
                 .on_mouse_down(gpui::MouseButton::Right, {
                     let dock = dock.clone();
                     move |event, _, cx| {
-                        let Some(app) = &linux else { return };
-                        let items = crate::linux::menu(app);
+                        let mut items = linux.as_ref().map(crate::linux::menu).unwrap_or_default();
+                        if let Some(pin_item) = pin_item.clone() {
+                            items.insert(items.len().min(1), pin_item);
+                        }
                         if items.is_empty() {
                             return;
                         }
                         cx.stop_propagation();
                         let _ = dock.update(cx, |dock, cx| {
-                            dock.menu = Some((event.position, items));
+                            dock.menu = Some((event.position, items, true));
                             cx.notify();
                         });
                     }
+                })
+                .when(self.state.pinning, |el| {
+                    el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(bounds) = bounds.get() {
@@ -676,15 +773,60 @@ impl Dock {
         }
     }
 
+    fn pinned(&self, pin: &Pin) -> bool {
+        self.state.windows.iter().any(|w| w.pinned && w.pin.as_ref().is_some_and(|p| p.same(pin)))
+    }
+
+    fn act(&self, label: &'static str, event: impl Fn() -> DockEvent + 'static) -> Item {
+        let on = self.on.clone();
+        item(label, move |window, cx| on(event(), window, cx))
+    }
+
+    fn pin_item(&self, pin: &Pin) -> Option<Item> {
+        if !self.state.pinning {
+            return None;
+        }
+        let pin = pin.clone();
+        Some(if self.pinned(&pin) {
+            self.act("Unpin from dock", move || DockEvent::Unpin { pin: pin.clone() })
+        } else {
+            self.act("Pin to dock", move || DockEvent::Pin { pin: pin.clone(), before: None })
+        })
+    }
+
+    fn button_menu(&self, win: &DockWindow) -> Vec<Item> {
+        let mut items = Vec::new();
+        if let Some(Pin::File { path, .. }) = &win.pin {
+            let (open, show) = (path.clone(), path.clone());
+            items.push(self.act("Open", move || DockEvent::OpenFile { path: open.clone() }));
+            items.push(self.act("Show in Files", move || DockEvent::ShowInFiles { path: show.clone() }));
+        }
+        if let Some(pin_item) = win.pin.as_ref().and_then(|pin| self.pin_item(pin)) {
+            if !items.is_empty() {
+                items.push(Item::Separator);
+            }
+            items.push(pin_item);
+        }
+        if win.open {
+            if !items.is_empty() {
+                items.push(Item::Separator);
+            }
+            let key = win.key.clone();
+            items.push(self.act("Close", move || DockEvent::Close { key: key.clone() }));
+        }
+        items
+    }
+
     fn window_button(
         &self,
         index: usize,
         win: &DockWindow,
         bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        dock: WeakEntity<Self>,
         theme: &Theme,
         cx: &mut App,
     ) -> impl IntoElement {
-        let active = self.state.front.as_ref() == Some(&win.key);
+        let active = win.open && self.state.front.as_ref() == Some(&win.key);
         let icon = icon_element(&win.icon, ICON, theme, cx);
         let on = self.on.clone();
         let key = win.key.clone();
@@ -697,18 +839,30 @@ impl Dock {
             .rounded_full()
             .bg(theme.foreground)
             .when(win.minimized, |el| el.opacity(0.4));
-        let indicator = if changed {
-            indicator
-                .w(px(from))
-                .with_animation(
-                    ElementId::NamedInteger(win.key.clone(), self.front.generation as u64),
-                    motion::ease(),
-                    move |el, t| el.w(px(from + (to - from) * t)),
-                )
-                .into_any_element()
+        let indicator = if !win.open {
+            None
+        } else if changed {
+            Some(
+                indicator
+                    .w(px(from))
+                    .with_animation(
+                        ElementId::NamedInteger(win.key.clone(), self.front.generation as u64),
+                        motion::ease(),
+                        move |el, t| el.w(px(from + (to - from) * t)),
+                    )
+                    .into_any_element(),
+            )
         } else {
-            indicator.w(px(to)).into_any_element()
+            Some(indicator.w(px(to)).into_any_element())
         };
+        let open = win.open;
+        let pin = win.pin.clone();
+        let menu = self.button_menu(win);
+        let drag = (self.state.pinning)
+            .then(|| win.pin.clone().map(|pin| DockDrag { pin, icon: win.icon.clone() }))
+            .flatten();
+        let before = win.pinned.then(|| win.pin.clone()).flatten();
+        let lit = theme.foreground.alpha(0.1);
         div()
             .id(ElementId::Name(win.key.clone()))
             .relative()
@@ -722,23 +876,48 @@ impl Dock {
             .hover(|s| s.bg(theme.foreground.alpha(0.05)))
             .on_click({
                 let bounds = bounds.clone();
+                let on = on.clone();
                 move |_, window, cx| {
                     if let Some(bounds) = bounds.get().filter(|_| !active) {
                         crate::wm::launch_from(bounds, cx);
                     }
-                    on(
-                        DockEvent::Activate {
-                            key: key.clone(),
-                            front: active,
-                        },
-                        window,
-                        cx,
-                    )
+                    let event = match (&pin, open) {
+                        (_, true) => DockEvent::Activate { key: key.clone(), front: active },
+                        (Some(Pin::File { path, .. }), false) => DockEvent::OpenFile { path: path.clone() },
+                        (Some(Pin::App { key }), false) => DockEvent::Open { key: key.clone().into() },
+                        (None, false) => return,
+                    };
+                    on(event, window, cx)
                 }
+            })
+            .on_mouse_down(gpui::MouseButton::Right, {
+                let on = on.clone();
+                move |event, window, cx| {
+                    if menu.is_empty() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let items = menu.clone();
+                    let _ = dock.update(cx, |dock, cx| {
+                        dock.menu = Some((event.position, items, false));
+                        cx.notify();
+                    });
+                    on(DockEvent::Menu { open: true }, window, cx);
+                }
+            })
+            .when_some(drag, |el, drag| {
+                el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
+            .when(self.state.pinning, |el| {
+                el.drag_over::<DockDrag>(move |s, _, _, _| s.bg(lit))
+                    .on_drop(move |drag: &DockDrag, window, cx| {
+                        cx.stop_propagation();
+                        on(DockEvent::Pin { pin: drag.pin.clone(), before: before.clone() }, window, cx)
+                    })
             })
             .child(icon)
             .child(crate::wm::track_bounds(bounds))
-            .child(indicator)
+            .children(indicator)
     }
 
     fn install(&self, theme: &Theme) -> impl IntoElement {
@@ -780,10 +959,16 @@ impl Render for Dock {
         }
         let clipboard = self.state.clipboard;
         self.clip_opened.track(clipboard);
-        if (searching || clipboard) && !focus.is_focused(window) {
+        let dock_menu = self.dock_menu();
+        if (searching || clipboard || dock_menu) && !focus.is_focused(window) {
             window.focus(&focus, cx);
         }
         let active = window.is_window_active();
+        if dock_menu && !searching && !clipboard && self.was_active && !active {
+            self.close_menu(cx);
+            let on = self.on.clone();
+            window.defer(cx, move |window, cx| on(DockEvent::Menu { open: false }, window, cx));
+        }
         if (searching || clipboard) && self.was_active && !active {
             let on = self.on.clone();
             let close = if clipboard {
@@ -796,8 +981,10 @@ impl Render for Dock {
         self.was_active = active;
         if !searching && !clipboard {
             self.bounds.borrow_mut()[1] = None;
-            self.bounds.borrow_mut()[2] = None;
-            self.menu = None;
+            if self.menu.as_ref().is_none_or(|(.., search)| *search) {
+                self.bounds.borrow_mut()[2] = None;
+                self.menu = None;
+            }
         }
 
         let compact = self.state.front.is_some() && window.viewport_size().width < px(COMPACT);
@@ -811,6 +998,7 @@ impl Render for Dock {
         self.previous_front = self.front.track(front).flatten();
 
         let weak = cx.entity().downgrade();
+        let dock = weak.clone();
         let panel = if clipboard {
             Some(self.clip_panel(weak, &theme, window, cx))
         } else {
@@ -827,22 +1015,34 @@ impl Render for Dock {
             .relative()
             .children(panel)
             .child(self.search(&theme))
-            .when(self.state.live, |el| el.child(self.install(&theme)));
+            .when(self.state.live, |el| el.child(self.install(&theme)))
+            .when(self.state.pinning, |el| {
+                let on = self.on.clone();
+                el.on_drop(move |drag: &DockDrag, window, cx| {
+                    on(DockEvent::Pin { pin: drag.pin.clone(), before: None }, window, cx)
+                })
+            });
+        let divider = || {
+            div()
+                .mx(px(6.))
+                .h_6()
+                .w(px(1.))
+                .bg(theme.foreground.alpha(0.1))
+        };
         if !self.state.windows.is_empty() {
-            nav = nav.child(
-                div()
-                    .mx(px(6.))
-                    .h_6()
-                    .w(px(1.))
-                    .bg(theme.foreground.alpha(0.1)),
-            );
+            nav = nav.child(divider());
         }
         let windows: Vec<_> = self.state.windows.clone();
         let mut spots = Vec::new();
         for (index, win) in windows.iter().enumerate() {
+            if index > 0 && windows[index - 1].pinned && !win.pinned {
+                nav = nav.child(divider());
+            }
             let bounds = Rc::new(Cell::new(None));
-            spots.push((win.key.clone(), bounds.clone()));
-            nav = nav.child(self.window_button(index, win, bounds, &theme, cx));
+            if win.open {
+                spots.push((win.key.clone(), bounds.clone()));
+            }
+            nav = nav.child(self.window_button(index, win, bounds, dock.clone(), &theme, cx));
         }
         if let Some(report) = self.on_spots.clone() {
             let reported = self.reported_spots.clone();
@@ -930,27 +1130,31 @@ impl Render for Dock {
             .size_full()
             .relative()
             .font_family(crate::FONT)
-            .when(searching || clipboard, |el| el.track_focus(&focus))
+            .when(searching || clipboard || dock_menu, |el| el.track_focus(&focus))
             .on_key_down(move |event, window, cx| {
                 if let Some(Some(event)) = this.update(cx, |dock, cx| dock.key(event, cx)).ok() {
                     on(event, window, cx);
                 }
             })
             .child(row)
-            .children(self.menu.clone().map(|(at, items)| {
+            .children(self.menu.clone().map(|(at, items, search)| {
                 let report = self.report_bounds();
                 let report = Rc::new(report);
                 let (weak, closed) = (cx.entity().downgrade(), report.clone());
+                let on = self.on.clone();
                 crate::menu::menu_reporting(
                     at,
                     items,
                     &theme,
-                    move |_, cx| {
+                    move |window, cx| {
                         closed(2, None, cx);
                         let _ = weak.update(cx, |dock, cx| {
                             dock.menu = None;
                             cx.notify();
                         });
+                        if !search {
+                            on(DockEvent::Menu { open: false }, window, cx);
+                        }
                     },
                     Some(Rc::new(move |bounds, cx| report(2, Some(bounds), cx))),
                 )

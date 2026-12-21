@@ -11,7 +11,10 @@ use aws_lc_rs::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 
-use innos::error::{AppError, Result};
+use innos::{
+    auth::{ADMIN, STANDARD},
+    error::{AppError, Result},
+};
 
 use crate::store::Link;
 
@@ -40,6 +43,7 @@ pub struct Visitor {
     pub account_id: String,
     pub email: Option<String>,
     pub auth_at: Option<i64>,
+    pub access: Option<String>,
 }
 
 #[derive(Default)]
@@ -102,6 +106,10 @@ impl Keys {
             account_id: claims["sub"].as_str()?.to_owned(),
             email: claims["email"].as_str().map(str::to_lowercase),
             auth_at: claims["auth_time"].as_i64(),
+            access: claims["access"]
+                .as_str()
+                .filter(|access| [ADMIN, STANDARD].contains(access))
+                .map(str::to_owned),
         })
     }
 

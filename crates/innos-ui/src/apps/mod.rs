@@ -34,7 +34,7 @@ pub fn receive_files(view: &AnyView, picked: crate::session::Picked, cx: &mut Ap
     files::receive(view, picked, cx)
 }
 
-pub fn open(key: &str, _: &mut Window, cx: &mut App) -> Option<Opened> {
+pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
     if let Some(rest) = key.strip_prefix("app/") {
         let (id, route) = rest.split_once('#').unwrap_or((rest, "/"));
         let app = crate::data::query_ref::<crate::data::Native>(cx)?
@@ -77,9 +77,11 @@ pub fn open(key: &str, _: &mut Window, cx: &mut App) -> Option<Opened> {
             chrome: None,
         });
     }
+    let (key, route) = key.split_once('#').unwrap_or((key, ""));
     let app = Builtin::ALL.into_iter().find(|b| b.key() == key)?;
     if app == Builtin::Files {
-        let (view, chrome) = files::open(cx);
+        let route = Some(route).filter(|r| !r.is_empty());
+        let (view, chrome) = files::open(crate::shell::view_of(window, cx), route, cx);
         return Some(Opened {
             title: app.name().into(),
             icon: DockIcon::Builtin(app),

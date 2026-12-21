@@ -32,6 +32,7 @@ pub struct Member {
     pub role: String,
     pub linux_user: String,
     pub invited_at: i64,
+    pub via_org: bool,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -124,6 +125,13 @@ pub trait Hosting {
     fn delete_visit(&self, token_hash: &[u8]) -> impl Future<Output = Result<()>> + Send;
     fn prune_visits(&self) -> impl Future<Output = Result<()>> + Send;
     fn add_member(&self, email: &str, role: &str, linux_user: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn add_org_member(
+        &self,
+        email: &str,
+        role: &str,
+        linux_user: &str,
+        account_id: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn save_link(
         &self,
         server_id: &str,
@@ -211,6 +219,29 @@ impl Hosting for Store {
         .bind(email)
         .bind(role)
         .bind(linux_user)
+        .execute(&self.pool())
+        .await?
+        .rows_affected()
+            > 0;
+        self.touched("members", "email", email);
+        Ok(added)
+    }
+
+    async fn add_org_member(
+        &self,
+        email: &str,
+        role: &str,
+        linux_user: &str,
+        account_id: &str,
+    ) -> Result<bool> {
+        let added = sqlx::query(
+            "INSERT INTO members (email, role, linux_user, invited_at, account_id, via_org)
+             VALUES ($1, $2, $3, unixepoch(), $4, 1) ON CONFLICT DO NOTHING",
+        )
+        .bind(email)
+        .bind(role)
+        .bind(linux_user)
+        .bind(account_id)
         .execute(&self.pool())
         .await?
         .rows_affected()
@@ -597,7 +628,8 @@ impl Hosting for Store {
 
     async fn members(&self) -> Result<Vec<Member>> {
         Ok(sqlx::query_as(
-            "SELECT email, account_id, role, linux_user, invited_at FROM members ORDER BY invited_at",
+            "SELECT email, account_id, role, linux_user, invited_at, via_org FROM members
+             ORDER BY invited_at",
         )
         .fetch_all(&self.pool())
         .await?)
@@ -644,7 +676,7 @@ impl Hosting for Store {
 
     async fn member(&self, account_id: &str) -> Result<Option<Member>> {
         Ok(sqlx::query_as(
-            "SELECT email, account_id, role, linux_user, invited_at FROM members
+            "SELECT email, account_id, role, linux_user, invited_at, via_org FROM members
              WHERE account_id = $1",
         )
         .bind(account_id)
@@ -655,7 +687,7 @@ impl Hosting for Store {
     async fn claim_member(&self, email: &str, account_id: &str) -> Result<Option<Member>> {
         Ok(sqlx::query_as(
             "UPDATE members SET account_id = $2 WHERE email = $1 AND account_id IS NULL
-             RETURNING email, account_id, role, linux_user, invited_at",
+             RETURNING email, account_id, role, linux_user, invited_at, via_org",
         )
         .bind(email)
         .bind(account_id)

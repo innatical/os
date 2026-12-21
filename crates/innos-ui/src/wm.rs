@@ -264,8 +264,7 @@ pub struct Standalone {
     pub max: bool,
     pub square: bool,
     pub fullscreen: bool,
-    /// Only the title bar of another program's window, which the compositor draws beneath.
-    pub frame: bool,
+    pub child: bool,
     pub act: Rc<dyn Fn(serde_json::Value, &mut App)>,
 }
 
@@ -274,6 +273,7 @@ impl Standalone {
         self.max = state["max"].as_bool().unwrap_or(false);
         self.fullscreen = state["fullscreen"].as_bool().unwrap_or(false);
         self.square = state["square"].as_bool().unwrap_or(self.max);
+        self.child = state["child"].as_bool().unwrap_or(false);
     }
 }
 
@@ -636,7 +636,7 @@ impl WindowManager {
             return;
         };
         if event.click_count == 2 {
-            if !win.key.starts_with("picker#") {
+            if !win.key.starts_with("picker#") && !self.standalone.as_ref().is_some_and(|s| s.child) {
                 self.toggle_max(&key, cx);
             }
             return;
@@ -929,6 +929,7 @@ impl WindowManager {
         let p = if large { (offset / TRAVEL).clamp(0.0, 1.0) } else { 1.0 };
         let lerp = |large: f32, small: f32| large + (small - large) * p;
         let dialog = win.key.starts_with("picker#");
+        let child = self.standalone.as_ref().is_some_and(|s| s.child);
         let controls = div()
             .absolute()
             .top(px((BAR - 32.0) / 2.0))
@@ -936,7 +937,7 @@ impl WindowManager {
             .flex()
             .items_center()
             .gap_1()
-            .child(
+            .when(!child, |el| el.child(
                 div()
                     .relative()
                     .flex()
@@ -958,7 +959,11 @@ impl WindowManager {
                                 let _ = this.update(cx, |wm, cx| {
                                     if event.click_count() >= 2 {
                                         wm.arrange = None;
-                                        wm.toggle_max(&key, cx);
+                                        if wm.standalone.is_some() {
+                                            wm.toggle_fullscreen(&key, cx);
+                                        } else {
+                                            wm.toggle_max(&key, cx);
+                                        }
                                     } else if wm.dismissed.take().is_none_or(|at| at.elapsed() > Duration::from_millis(400)) {
                                         wm.arrange = if wm.arrange.as_ref() == Some(&key) { None } else { Some(key.clone()) };
                                         cx.notify();
@@ -967,7 +972,7 @@ impl WindowManager {
                             }
                         }))
                     }),
-            )
+            ))
             .child({
                 let destructive = theme.destructive;
                 div()
@@ -1031,7 +1036,7 @@ impl WindowManager {
                 .absolute()
                 .inset_0()
             })
-            .when(!dialog, |el| el.context_menu({
+            .when(!dialog && !child, |el| el.context_menu({
                 let (this, key) = (this.clone(), key.clone());
                 move |_, _, _| {
                     let act = |f: fn(&mut WindowManager, &str, &mut Context<WindowManager>)| {
@@ -1084,11 +1089,11 @@ impl WindowManager {
             Some(chrome) => header
                 .h(px(BAR))
                 .when(page.is_some(), |el| el.pl(px(52.)))
-                .pr(px(if dialog { 20. } else { 116. }))
+                .pr(px(if dialog { 20. } else if child { 52. } else { 116. }))
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(title.flex_none().text_size(px(24.)).line_height(px(28.)))
+                .child(title.flex_initial().min_w_0().text_size(px(24.)).line_height(px(28.)))
                 .child(
                     div()
                         .flex()
@@ -1175,7 +1180,7 @@ impl WindowManager {
                 .child(div().h_3().flex_none())
         };
         let shadow = Color::BLACK.alpha(0.4);
-        let framed_by_compositor = self.standalone.as_ref().is_some_and(|s| !square || s.frame);
+        let framed_by_compositor = self.standalone.is_some();
         div()
             .id(ElementId::Name(win.key.clone()))
             .when(!win.minimized, |el| el.occlude())

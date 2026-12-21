@@ -247,6 +247,35 @@ pub fn link(
         .child(text.into())
 }
 
+pub fn recovery_words(key: &str, theme: &Theme) -> impl IntoElement + use<> {
+    let words = key.split('-').enumerate().map(|(index, word)| {
+        div()
+            .flex()
+            .items_baseline()
+            .gap_2()
+            .px_3()
+            .py_3()
+            .rounded(px(12.))
+            .bg(theme.raised)
+            .child(
+                div()
+                    .w(px(14.))
+                    .text_size(px(12.))
+                    .font_features(tabular())
+                    .text_color(theme.mist)
+                    .child((index + 1).to_string()),
+            )
+            .child(word.to_owned())
+    });
+    div()
+        .grid()
+        .grid_cols(4)
+        .gap_2()
+        .text_size(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .children(words)
+}
+
 pub fn qr(text: &str, side: f32, theme: &Theme) -> AnyElement {
     let frame = div()
         .flex_none()

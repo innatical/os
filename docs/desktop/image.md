@@ -9,7 +9,7 @@ just desktop iso
 just desktop vm      # vnc://localhost:5901
 ```
 
-"Try innaticalOS" in the boot menu skips the installer, signed in as `demo` / `innos-demo`. The desktop comes from the frontend checkout next to this repo. There's no Docker yet.
+"Try innaticalOS" in the boot menu skips the installer and signs in to a live account with no password. The desktop comes from the frontend checkout next to this repo. There's no Docker yet.
 
 In UTM, make a Linux VM with Virtualize, turn Apple Virtualization off and give it 4 GB of memory.
 

@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window,
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, StyledImage, Window,
     div,
 };
 use serde_json::{Value, json};
@@ -14,8 +14,8 @@ use crate::{
     wm::{BAR, Chrome, Opened, Standalone, WindowManager},
 };
 
-fn standalone(view: Option<u32>, frame: bool) -> Standalone {
-    Standalone { max: false, square: false, fullscreen: false, frame, act: Rc::new(move |body, cx| shell::send_as(view, body, cx)) }
+fn standalone(view: Option<u32>) -> Standalone {
+    Standalone { max: false, square: false, fullscreen: false, child: false, act: Rc::new(move |body, cx| shell::send_as(view, body, cx)) }
 }
 
 pub struct StandaloneWindow {
@@ -30,9 +30,10 @@ pub struct StandaloneWindow {
 
 impl StandaloneWindow {
     pub fn new(key: String, route: String, view: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        shell::set_view(window, view, cx);
         let wm = cx.new(|_| {
             let mut wm = WindowManager::new(Rc::new(apps::open));
-            wm.standalone = Some(standalone(view, false));
+            wm.standalone = Some(standalone(view));
             wm
         });
         let dialogs = cx.new(|_| Dialogs::default());
@@ -52,7 +53,12 @@ impl StandaloneWindow {
                 });
             }
             Some("route") => {
-                this.route = event["route"].as_str().unwrap_or("/").to_owned();
+                let route = event["route"].as_str().unwrap_or("/").to_owned();
+                // Files reports where it is, so opening it plainly just brings it forward.
+                if this.key == "files" && route == "/" {
+                    return;
+                }
+                this.route = route;
                 this.wm.update(cx, |wm, cx| {
                     wm.windows.clear();
                     cx.notify();
@@ -80,7 +86,7 @@ impl StandaloneWindow {
         if self.key == "picker" {
             return format!("picker#{}", self.route);
         }
-        if self.key.starts_with("app/") && self.route != "/" {
+        if (self.key.starts_with("app/") || self.key == "files") && self.route != "/" {
             format!("{}#{}", self.key, self.route)
         } else {
             self.key.clone()
@@ -149,7 +155,7 @@ impl FrameView {
                 })
             });
             let mut wm = WindowManager::new(opened);
-            wm.standalone = Some(standalone(view, true));
+            wm.standalone = Some(standalone(view));
             wm
         });
         wm.update(cx, |wm, cx| wm.open("frame", window, cx));
@@ -173,10 +179,10 @@ impl FrameView {
         if !frame.is_object() {
             return;
         }
-        let title: SharedString = frame["title"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .or_else(|| frame["app_id"].as_str())
+        let text = |key: &str| frame[key].as_str().filter(|t| !t.is_empty());
+        let title: SharedString = text("name")
+            .or_else(|| text("title"))
+            .or_else(|| text("app_id"))
             .unwrap_or("App")
             .to_owned()
             .into();
@@ -207,5 +213,49 @@ impl Render for FrameView {
             }
         }
         div().size_full().font_family(FONT).child(self.wm.clone())
+    }
+}
+
+pub struct MockWindow {
+    wm: Entity<WindowManager>,
+    dialogs: Entity<Dialogs>,
+    menus: Entity<crate::context_menu::ContextMenus>,
+}
+
+impl MockWindow {
+    pub fn new(key: &str, section: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let wm = cx.new(|_| {
+            let mut wm = WindowManager::new(Rc::new(apps::open));
+            wm.standalone = Some(standalone(None));
+            wm
+        });
+        wm.update(cx, |wm, cx| wm.open(key, window, cx));
+        if let Some(section) = section
+            && let Some(settings) = wm.read(cx).windows.first().and_then(|w| w.view.clone().downcast::<apps::settings::Settings>().ok())
+        {
+            settings.update(cx, |settings, cx| {
+                settings.show(section);
+                cx.notify();
+            });
+        }
+        let dialogs = cx.new(|_| Dialogs::default());
+        crate::dialog::register(&dialogs, cx);
+        let menus = cx.new(|_| crate::context_menu::ContextMenus::default());
+        crate::context_menu::register(&menus, cx);
+        Self { wm, dialogs, menus }
+    }
+}
+
+impl Render for MockWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wallpaper = crate::wallpaper::thumbnail(cx);
+        div()
+            .size_full()
+            .relative()
+            .font_family(FONT)
+            .child(gpui::img(wallpaper).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover))
+            .child(div().absolute().inset_0().child(self.wm.clone()))
+            .child(div().absolute().inset_0().child(self.menus.clone()))
+            .child(div().absolute().inset_0().child(self.dialogs.clone()))
     }
 }

@@ -24,6 +24,22 @@ pub fn request_as(view: Option<u32>, body: Value, cx: &App) -> impl Future<Outpu
     }
 }
 
+/// Which of the compositor's windows each of this program's windows draws.
+#[derive(Default)]
+struct Views(std::collections::HashMap<gpui::WindowId, u32>);
+
+impl gpui::Global for Views {}
+
+pub fn set_view(window: &gpui::Window, view: Option<u32>, cx: &mut App) {
+    if let Some(view) = view {
+        cx.default_global::<Views>().0.insert(window.window_handle().window_id(), view);
+    }
+}
+
+pub fn view_of(window: &gpui::Window, cx: &App) -> Option<u32> {
+    cx.try_global::<Views>()?.0.get(&window.window_handle().window_id()).copied()
+}
+
 pub fn send(body: Value, cx: &App) {
     send_as(None, body, cx)
 }

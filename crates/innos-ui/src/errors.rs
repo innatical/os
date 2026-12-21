@@ -199,6 +199,10 @@ pub fn error_text(error: &api::ApiError) -> String {
             .detail
             .clone()
             .unwrap_or_else(|| "Docker couldn't do that.".into()),
+        "recovery_key_failed" => error
+            .detail
+            .clone()
+            .unwrap_or_else(|| "Couldn't make a new recovery key.".into()),
         "git_failed" => match &error.detail {
             Some(detail) => {
                 let mut chars = detail.chars();

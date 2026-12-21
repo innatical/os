@@ -48,7 +48,7 @@ install -D -m 0644 /os/image/bin/innos.service "$layer/etc/systemd/system/innos.
 install -d "$layer/usr/lib/innos" "$layer/usr/share/innos"
 date -u +%Y%m%d.%H%M%S > "$layer/usr/lib/innos/version"
 install -m 0644 /os/image/base/secure-boot.der "$layer/usr/share/innos/secure-boot.der"
-for unit in innos innos-first-boot innos-gpu innos-reclaim; do
+for unit in innos innos-gpu innos-reclaim; do
     install -d "$layer/etc/systemd/system/multi-user.target.wants"
     ln -sf "/etc/systemd/system/$unit.service" "$layer/etc/systemd/system/multi-user.target.wants/$unit.service"
 done

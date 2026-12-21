@@ -306,8 +306,8 @@ impl State {
     }
 }
 
-// Chromium and Electron apps draw their own title bar, styled by the GTK theme, when they ask to;
-// asking for a system title bar, or any other app, gets ours.
+// Chromium and Electron apps, and X11 apps with their own frame, draw their own title bar when
+// they ask to; asking for a system title bar, or any other app, gets ours.
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         let own = self.draws_own_title_bar(toplevel.wl_surface());
@@ -325,7 +325,7 @@ impl XdgDecorationHandler for State {
         if fixed && mode == DecorationMode::ClientSide {
             return self.set_decoration(&toplevel, true);
         }
-        let own = mode == DecorationMode::ClientSide && self.draws_own_title_bar(toplevel.wl_surface());
+        let own = mode == DecorationMode::ClientSide && self.may_draw_own_title_bar(toplevel.wl_surface());
         self.set_decoration(&toplevel, own);
     }
 

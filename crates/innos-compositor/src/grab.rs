@@ -11,9 +11,11 @@ use crate::{
 };
 
 const GRIP: f64 = 40.0;
+/// How far the pointer goes before a press on a title bar becomes a move, so clicks don't.
+const SLOP: f64 = 4.0;
 
 pub enum Grab {
-    Move { id: u32, from: Rect, start: Point<f64, Logical>, size: Size<i32, Logical>, grip: (f64, f64), loose: bool },
+    Move { id: u32, from: Rect, start: Point<f64, Logical>, size: Size<i32, Logical>, grip: (f64, f64), loose: bool, moved: bool },
     Resize { id: u32, edges: ResizeEdge, from: Rect, start: Point<f64, Logical> },
 }
 
@@ -67,7 +69,7 @@ impl State {
             (false, false) => wm::frame_for(native.float, native.free, area.size, bars).size,
         };
         let grip = ((start.x - from.loc.x as f64) / from.size.w as f64, (start.y - from.loc.y as f64).min(GRIP));
-        self.grab = Some(Grab::Move { id, from, start, size, grip, loose });
+        self.grab = Some(Grab::Move { id, from, start, size, grip, loose, moved: false });
     }
 
     pub fn start_resize(&mut self, id: u32, edges: ResizeEdge, start: Point<f64, Logical>) {
@@ -90,6 +92,13 @@ impl State {
     pub fn grab_motion(&mut self, location: Point<f64, Logical>) {
         let Some((area, bars, output)) = self.screen(self.screen_at(location)) else { return };
         let output = output.clone();
+        if let Some(Grab::Move { start, moved: moved @ false, .. }) = &mut self.grab {
+            let delta = location - *start;
+            if delta.x.hypot(delta.y) < SLOP {
+                return;
+            }
+            *moved = true;
+        }
         let Some(grab) = &self.grab else { return };
         let own = self.native(grab.id()).is_some_and(|n| n.natural || n.fixed());
         let on_screen = |rect: Rect| {
@@ -98,7 +107,7 @@ impl State {
             Rectangle::new(local.loc + area.loc, local.size)
         };
         let (id, rect, resized) = match *grab {
-            Grab::Move { id, from, start, size, grip, loose } => {
+            Grab::Move { id, from, start, size, grip, loose, .. } => {
                 let rect = if loose {
                     Rectangle::new(from.loc + (location - start).to_i32_round(), from.size)
                 } else {
@@ -136,6 +145,9 @@ impl State {
     pub fn grab_release(&mut self, location: Point<f64, Logical>) {
         let Some(grab) = self.grab.take() else { return };
         self.preview = None;
+        if let Grab::Move { moved: false, .. } = grab {
+            return;
+        }
         let id = grab.id();
         let Some(native) = self.native(id) else { return };
         let Some(rect) = native.rect else { return };

@@ -21,7 +21,7 @@ use smithay::{
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
         compositor::SurfaceData,
         fifo::{FifoBarrierCachedState, FifoManagerState},
-        presentation::PresentationState,
+        presentation::{PresentationFeedbackCachedState, PresentationState},
     },
 };
 
@@ -97,7 +97,7 @@ impl State {
         self.unblock(clients);
     }
 
-    /// Records which surfaces made it to this screen, and releases their FIFO barriers.
+    /// Records which surfaces made it to this screen, releases their FIFO barriers, and tells apps no screen showed their hidden frames.
     pub fn post_repaint(&mut self, output: &Output, states: &RenderElementStates) {
         let mut clients = HashMap::new();
         self.each_paced_surface(|surface, data| {
@@ -111,6 +111,10 @@ impl State {
             );
             if primary.as_ref().is_some_and(|o| o != output) {
                 return;
+            }
+            if primary.is_none() {
+                let unseen = std::mem::take(&mut data.cached_state.get::<PresentationFeedbackCachedState>().current().callbacks);
+                unseen.into_iter().for_each(|callback| callback.discarded());
             }
             let barrier = data.cached_state.get::<FifoBarrierCachedState>().current().barrier.take();
             if let Some(barrier) = barrier {

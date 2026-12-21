@@ -2854,6 +2854,7 @@ dependencies = [
  "gpui",
  "gpui_http_client",
  "image",
+ "innos-desktop-protocol",
  "innos-look",
  "innos-ui-client",
  "jiff 0.2.15",

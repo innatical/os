@@ -4,7 +4,7 @@ use smithay::{
     backend::{
         renderer::{
             element::{
-                AsRenderElements, Kind,
+                AsRenderElements, Element as _, Kind,
                 memory::MemoryRenderBufferRenderElement,
                 utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
                 render_elements,
@@ -36,12 +36,21 @@ render_elements! {
 
 pub type OutputElement = RelocateRenderElement<Element>;
 
+render_elements! {
+    pub Final<=GlesRenderer>;
+    Plain=OutputElement,
+    Colored=crate::hdr::Colored<OutputElement>,
+    Composite=crate::hdr::Composite,
+}
+
 /// How long a window takes to zoom and fade in once it first has something to show.
 const APPEAR: Duration = Duration::from_millis(300);
 /// How long a window takes to grow out of the icon it was opened from.
 const GROW: Duration = Duration::from_millis(420);
 /// How long a minimizing window takes to shrink into its dock button.
 pub const COLLAPSE: Duration = Duration::from_millis(320);
+const HIGHLIGHT: Duration = Duration::from_millis(2000);
+const HIGHLIGHT_FADE: f32 = 0.4;
 /// How long an app window that hasn't drawn at its new size is given before it's asked again.
 const NUDGE: Duration = Duration::from_millis(500);
 /// How long a window takes to fade away once it's gone.
@@ -93,7 +102,7 @@ impl State {
             elements.extend(departed.frame.iter().map(|inner| Element::Ghost(shaders.ghost(inner.clone(), physical, grow, fade, clip))));
             if let (true, Some(chrome)) = (departed.panel, &self.chrome) {
                 let fitted = fit(departed.rect);
-                let pieces = frame::faded(&shaders, chrome, fitted, false, fade);
+                let pieces = frame::faded(&shaders, chrome, fitted, departed.square, fade);
                 elements.push(Element::Pixel(pieces.panel));
                 elements.extend(pieces.shadow.map(Element::Pixel));
             }
@@ -133,6 +142,7 @@ impl State {
             shown.truncate(front + 1);
         }
         let mut elements: Vec<Element> = self.cursor_elements(renderer, scale);
+        elements.extend(self.highlight_element(output).map(Element::Pixel));
         for &index in &shown {
             elements.extend(self.popup_elements(renderer, index, scale));
         }
@@ -185,6 +195,16 @@ impl State {
             self.blur.insert(renderer, &output.name(), mode.size, scale, &mut elements, at, &wanted);
         }
         elements
+    }
+
+    fn highlight_element(&self, output: &Output) -> Option<PixelShaderElement> {
+        let (name, color, at) = self.highlight.as_ref()?;
+        let left = HIGHLIGHT.saturating_sub(at.elapsed()).as_secs_f32();
+        if *name != output.name() || left <= 0.0 {
+            return None;
+        }
+        let area = Rectangle::new(output.current_location(), crate::settings::logical_size(output)?);
+        Some(frame::outline(self.shaders.as_ref()?, area, *color, (left / HIGHLIGHT_FADE).min(1.0)))
     }
 
     fn cursor_elements(&self, renderer: &mut GlesRenderer, scale: Scale<f64>) -> Vec<Element> {
@@ -246,7 +266,7 @@ impl State {
         let has_content = !content.is_empty();
         let framed_view = {
             let native = &self.natives[index];
-            native.view && !native.square && native.rect.is_some() && self.chrome.is_some() && self.shaders.is_some()
+            native.view && native.rect.is_some() && self.chrome.is_some() && self.shaders.is_some()
         };
         if has_content {
             // Kept so the window can still fade away if its app quits without being asked.
@@ -422,9 +442,9 @@ impl State {
             if framed_view {
                 let Some(chrome) = &self.chrome else { return elements };
                 let pieces = if animating {
-                    frame::faded(shaders, chrome, fit(rect), false, alpha)
+                    frame::faded(shaders, chrome, fit(rect), max, alpha)
                 } else {
-                    self.natives[index].painted.entry(scale.x.to_bits()).or_default().elements(shaders, chrome, rect, false, scale.x)
+                    self.natives[index].painted.entry(scale.x.to_bits()).or_default().elements(shaders, chrome, rect, max, scale.x)
                 };
                 elements.push(Element::Pixel(pieces.panel));
                 elements.extend(pieces.shadow.map(Element::Pixel));
@@ -435,11 +455,12 @@ impl State {
         }
         if framed_view {
             let (Some(chrome), Some(shaders), Some(rect)) = (&self.chrome, &self.shaders, native.rect) else { return elements };
+            let square = native.square;
             elements.extend(content.into_iter().map(Element::Moved));
             let pieces = if animating {
-                frame::faded(shaders, chrome, fit(rect), false, alpha)
+                frame::faded(shaders, chrome, fit(rect), square, alpha)
             } else {
-                self.natives[index].painted.entry(scale.x.to_bits()).or_default().elements(shaders, chrome, rect, false, scale.x)
+                self.natives[index].painted.entry(scale.x.to_bits()).or_default().elements(shaders, chrome, rect, square, scale.x)
             };
             elements.push(Element::Pixel(pieces.panel));
             elements.extend(pieces.shadow.map(Element::Pixel));
@@ -508,6 +529,32 @@ impl State {
         elements.push(Element::Pixel(pieces.panel));
         elements.extend(pieces.shadow.map(Element::Pixel));
         elements
+    }
+
+    /// Converts app pixels drawn in other colour spaces for this screen. When the screen passes
+    /// a game's PQ signal straight through, everything else is encoded to match it instead.
+    pub fn colored(&self, output: &Output, elements: Vec<OutputElement>, through: bool) -> Vec<Final> {
+        let Some(program) = self.shaders.as_ref().map(|s| s.color.clone()) else {
+            return elements.into_iter().map(Final::Plain).collect();
+        };
+        let screen = self.color.screen(output);
+        let descriptions = self.descriptions();
+        let encode = screen.encode().filter(|_| through);
+        elements
+            .into_iter()
+            .map(|element| {
+                let description = descriptions.get(element.id());
+                let params = match encode {
+                    Some(_) if description.is_some_and(|d| screen.matches(d)) => None,
+                    Some(encode) => Some(encode),
+                    None => description.and_then(|d| screen.decode(d)),
+                };
+                match params {
+                    Some(params) => Final::Colored(crate::hdr::Colored::new(element, params, program.clone())),
+                    None => Final::Plain(element),
+                }
+            })
+            .collect()
     }
 
     pub fn send_frames(&self, output: &Output) {

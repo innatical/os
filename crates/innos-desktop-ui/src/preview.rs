@@ -80,13 +80,17 @@ fn save(key: &str, value: Option<String>) {
     }
 }
 
-pub fn run(server: String) {
+pub fn http() -> Arc<dyn HttpClient> {
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(5)))
         .build()
         .into();
-    let http: Arc<dyn HttpClient> = Arc::new(Http { agent });
+    Arc::new(Http { agent })
+}
+
+pub fn run(server: String) {
+    let http = http();
     let token_key = format!("{TOKEN}:{server}");
     application().with_http_client(http.clone()).with_assets(Assets).run(move |cx: &mut App| {
         let saved = read_saved();

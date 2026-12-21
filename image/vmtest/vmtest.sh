@@ -368,6 +368,18 @@ EOF
     [ $blessed = 1 ] || fail "the start wasn't blessed"
     ok "the start is blessed"
 
+    cp "$D/recovery.txt" "$D/recovery.old"
+    vssh 'systemctl start innos-recovery-key.service; cat /run/innos/recovery-key.json; rm -f /run/innos/recovery-key.json' >"$D/replaced.json" || true
+    python3 - "$D/replaced.json" "$D/recovery.txt" <<'EOF' || fail "replacing the recovery key failed: $(cat "$D/replaced.json")"
+import json, sys
+key = json.load(open(sys.argv[1]))["key"]
+assert len(key.split("-")) == 8, key
+open(sys.argv[2], "w").write(key)
+EOF
+    vssh 'cryptsetup open --test-passphrase --key-file=- /dev/vda3' <"$D/recovery.old" && fail "the old recovery key still works"
+    vssh 'cryptsetup open --test-passphrase --key-file=- /dev/vda3' <"$D/recovery.txt" || fail "the new recovery key doesn't work"
+    ok "the recovery key can be replaced on a running install"
+
     restart
     expect_tpm_unlock "second start unlocks with the TPM"
 

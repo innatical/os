@@ -238,6 +238,12 @@ pub struct EditionState {
     pub edition: String,
 }
 
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct DiskEncryption {
+    pub encrypted: bool,
+    pub replaceable: bool,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Cluster {
     pub id: String,

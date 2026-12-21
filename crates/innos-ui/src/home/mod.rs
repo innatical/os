@@ -1276,18 +1276,20 @@ impl Render for HomeScreen {
                     .flex()
                     .flex_col()
                     .gap_10()
-                    .child(
-                        div()
-                            .mx_auto()
-                            .w_full()
-                            .max_w(px(BAND))
-                            .flex()
-                            .flex_col()
-                            .gap_10()
-                            .children(self.unsealed.clone().map(|why| disk_not_sealed(why, &theme)))
-                            .children(self.update_didnt_start.clone().map(|version| update_didnt_start(version, &theme)))
-                            .when(self.nvidia, |el| el.child(nvidia_setup(&theme))),
-                    )
+                    .when(self.unsealed.is_some() || self.update_didnt_start.is_some() || self.nvidia, |el| {
+                        el.child(
+                            div()
+                                .mx_auto()
+                                .w_full()
+                                .max_w(px(BAND))
+                                .flex()
+                                .flex_col()
+                                .gap_10()
+                                .children(self.unsealed.clone().map(|why| disk_not_sealed(why, &theme)))
+                                .children(self.update_didnt_start.clone().map(|version| update_didnt_start(version, &theme)))
+                                .when(self.nvidia, |el| el.child(nvidia_setup(&theme))),
+                        )
+                    })
                     .child(
                         div()
                             .relative()

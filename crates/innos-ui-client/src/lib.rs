@@ -530,6 +530,18 @@ impl Api {
             .map(drop)
     }
 
+    pub async fn disk_encryption(&self) -> Result<DiskEncryption> {
+        self.get("/disk/recovery-key").await
+    }
+
+    pub async fn new_disk_recovery_key(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Made {
+            key: String,
+        }
+        self.post::<Made>("/disk/recovery-key", serde_json::json!({})).await.map(|made| made.key)
+    }
+
     pub async fn has_windows(&self) -> Result<bool> {
         #[derive(serde::Deserialize)]
         struct Found {

@@ -101,6 +101,15 @@ void main() {
 }
 "#;
 
+const OUTLINE: &str = r#"
+void main() {
+    vec2 p = v_coords * size - size * 0.5;
+    float d = rounded(p, size * 0.5, radius);
+    float a = stroke.a * clamp(0.5 - d, 0.0, 1.0) * clamp(d + width + 0.5, 0.0, 1.0);
+    gl_FragColor = vec4(stroke.rgb * a, a) * alpha;
+}
+"#;
+
 const SHADOW: &str = r#"
 void main() {
     vec2 p = v_coords * size - size * 0.5;
@@ -132,12 +141,14 @@ uniform float radius;
 uniform float height;
 uniform float flip;
 uniform float fade;
+//_COLOR_
 
 void main() {
     vec4 color = texture2D(tex, v_coords);
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
+    color = cm(color);
     float y = flip > 0.5 ? height - gl_FragCoord.y : gl_FragCoord.y;
     vec2 p = vec2(gl_FragCoord.x, y) - clip.xy;
     float keep = (p.x < 0.0 || p.y < 0.0 || p.x > clip.z || p.y > clip.w) ? 0.0 : 1.0;
@@ -169,12 +180,14 @@ varying vec2 v_coords;
 uniform float tint;
 #endif
 uniform float fade;
+//_COLOR_
 
 void main() {
     vec4 color = texture2D(tex, v_coords);
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
+    color = cm(color);
     gl_FragColor = color * alpha * fade;
 }
 "#;
@@ -182,9 +195,11 @@ void main() {
 #[derive(Clone)]
 pub struct Shaders {
     panel: GlesPixelProgram,
+    outline: GlesPixelProgram,
     shadow: GlesPixelProgram,
     clip: GlesTexProgram,
     fade: GlesTexProgram,
+    pub color: GlesTexProgram,
 }
 
 impl Shaders {
@@ -200,22 +215,24 @@ impl Shaders {
                 .compile_custom_pixel_shader(format!("{PREAMBLE}{body}"), &uniforms)
                 .map_err(|e| format!("frame shader: {e:?}"))
         };
+        let mut clip_uniforms = vec![
+            UniformName::new("clip", UniformType::_4f),
+            UniformName::new("radius", UniformType::_1f),
+            UniformName::new("height", UniformType::_1f),
+            UniformName::new("flip", UniformType::_1f),
+            UniformName::new("fade", UniformType::_1f),
+        ];
+        clip_uniforms.extend(crate::hdr::names());
         let clip = renderer
-            .compile_custom_texture_shader(
-                CLIP,
-                &[
-                    UniformName::new("clip", UniformType::_4f),
-                    UniformName::new("radius", UniformType::_1f),
-                    UniformName::new("height", UniformType::_1f),
-                    UniformName::new("flip", UniformType::_1f),
-                    UniformName::new("fade", UniformType::_1f),
-                ],
-            )
+            .compile_custom_texture_shader(crate::hdr::shader(CLIP), &clip_uniforms)
             .map_err(|e| format!("clip shader: {e:?}"))?;
+        let mut fade_uniforms = vec![UniformName::new("fade", UniformType::_1f)];
+        fade_uniforms.extend(crate::hdr::names());
         let fade = renderer
-            .compile_custom_texture_shader(FADE, &[UniformName::new("fade", UniformType::_1f)])
+            .compile_custom_texture_shader(crate::hdr::shader(FADE), &fade_uniforms)
             .map_err(|e| format!("fade shader: {e:?}"))?;
-        Ok(Self { panel: compile(renderer, PANEL)?, shadow: compile(renderer, SHADOW)?, clip, fade })
+        let color = crate::hdr::compile(renderer).map_err(|e| format!("color shader: {e:?}"))?;
+        Ok(Self { panel: compile(renderer, PANEL)?, outline: compile(renderer, OUTLINE)?, shadow: compile(renderer, SHADOW)?, clip, fade, color })
     }
 
     pub fn rounded(
@@ -324,6 +341,8 @@ impl RenderElement<GlesRenderer> for Ghost {
             }
             None => vec![Uniform::new("fade", UniformValue::_1f(self.fade))],
         };
+        let mut uniforms = uniforms;
+        uniforms.extend(crate::hdr::uniforms(crate::hdr::active()));
         frame.override_default_tex_program(self.program.clone(), uniforms);
         let result = RenderElement::<GlesRenderer>::draw(&*self.inner, frame, src, dst, damage, opaque_regions, cache);
         frame.clear_tex_program_override();
@@ -402,16 +421,15 @@ impl RenderElement<GlesRenderer> for Rounded {
     ) -> Result<(), GlesError> {
         let flip = if smithay::backend::renderer::Frame::transformation(frame) == Transform::Flipped180 { 1.0 } else { 0.0 };
         let c = self.clip;
-        frame.override_default_tex_program(
-            self.program.clone(),
-            vec![
-                Uniform::new("clip", UniformValue::_4f(c.loc.x as f32, c.loc.y as f32, c.size.w as f32, c.size.h as f32)),
-                Uniform::new("radius", UniformValue::_1f(self.radius)),
-                Uniform::new("height", UniformValue::_1f(self.height as f32)),
-                Uniform::new("flip", UniformValue::_1f(flip)),
-                Uniform::new("fade", UniformValue::_1f(1.0)),
-            ],
-        );
+        let mut uniforms = vec![
+            Uniform::new("clip", UniformValue::_4f(c.loc.x as f32, c.loc.y as f32, c.size.w as f32, c.size.h as f32)),
+            Uniform::new("radius", UniformValue::_1f(self.radius)),
+            Uniform::new("height", UniformValue::_1f(self.height as f32)),
+            Uniform::new("flip", UniformValue::_1f(flip)),
+            Uniform::new("fade", UniformValue::_1f(1.0)),
+        ];
+        uniforms.extend(crate::hdr::uniforms(crate::hdr::active()));
+        frame.override_default_tex_program(self.program.clone(), uniforms);
         let result = RenderElement::<GlesRenderer>::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
         frame.clear_tex_program_override();
         result
@@ -490,6 +508,17 @@ pub fn faded_shadow(shaders: &Shaders, frame: Rectangle<i32, Logical>, alpha: f3
         Uniform::new("width", UniformValue::_1f(SHADOW_BLUR as f32)),
     ];
     PixelShaderElement::new(shaders.shadow.clone(), area, None, alpha, uniforms, Kind::Unspecified)
+}
+
+pub fn outline(shaders: &Shaders, area: Rectangle<i32, Logical>, color: [f32; 4], alpha: f32) -> PixelShaderElement {
+    let [r, g, b, a] = color;
+    let uniforms = vec![
+        Uniform::new("fill", UniformValue::_4f(r, g, b, 0.0)),
+        Uniform::new("stroke", UniformValue::_4f(r, g, b, a)),
+        Uniform::new("radius", UniformValue::_1f(0.0)),
+        Uniform::new("width", UniformValue::_1f(8.0)),
+    ];
+    PixelShaderElement::new(shaders.outline.clone(), area, None, alpha, uniforms, Kind::Unspecified)
 }
 
 pub fn preview(shaders: &Shaders, chrome: &Chrome, area: Rectangle<i32, Logical>) -> PixelShaderElement {

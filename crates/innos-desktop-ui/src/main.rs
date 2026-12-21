@@ -4,6 +4,7 @@ mod bridge;
 mod host;
 #[cfg(unix)]
 mod live;
+mod mock;
 mod preview;
 
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
@@ -31,6 +32,7 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("displays") => mock::run(&args[1..]),
         Some("gallery" | "mock") => design(args),
         server => preview::run(server.unwrap_or("http://localhost:8090").to_owned()),
     }

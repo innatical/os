@@ -665,7 +665,13 @@ impl Home {
             | DockEvent::UseClip { .. }
             | DockEvent::PinClip { .. }
             | DockEvent::RemoveClip { .. }
-            | DockEvent::ClearClips => {}
+            | DockEvent::ClearClips
+            | DockEvent::Pin { .. }
+            | DockEvent::Unpin { .. }
+            | DockEvent::OpenFile { .. }
+            | DockEvent::ShowInFiles { .. }
+            | DockEvent::Close { .. }
+            | DockEvent::Menu { .. } => {}
         }
         self.sync(cx);
     }
@@ -794,12 +800,7 @@ impl Home {
             windows: wm
                 .windows
                 .iter()
-                .map(|w| DockWindow {
-                    key: w.key.clone(),
-                    name: w.title.clone(),
-                    icon: w.icon.clone(),
-                    minimized: w.minimized,
-                })
+                .map(|w| DockWindow::window(w.key.clone(), w.title.clone(), w.icon.clone(), w.minimized))
                 .collect(),
             items,
             front: front.map(|w| w.key.clone()),

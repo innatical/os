@@ -31,6 +31,7 @@ use crate::{
     services::{Services, Target},
 };
 use innos::{
+    accounts::Accounts,
     api::CloudUser,
     error::{AppError, Result},
     store::{Store, User},
@@ -75,6 +76,7 @@ struct Ask {
 
 pub struct Gate {
     pub store: Store,
+    pub accounts: Accounts,
     pub remote: Arc<Remote>,
     pub services: Arc<Services>,
     pub cluster: Arc<Cluster>,
@@ -598,7 +600,7 @@ impl Gate {
         let Some(visitor) = self.remote.visitor(token, host, link, secret).await else {
             return Ok(refused());
         };
-        if !people::admit(&self.store, link, &visitor).await? {
+        if !people::admit(&self.store, &self.accounts, link, &visitor).await? {
             return Ok(page(
                 StatusCode::FORBIDDEN,
                 "You don't have access to this server. Ask its owner to invite you.",

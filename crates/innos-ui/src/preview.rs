@@ -34,12 +34,7 @@ fn sample_windows() -> Vec<DockWindow> {
         Builtin::Settings,
     ]
     .into_iter()
-    .map(|icon| DockWindow {
-        key: icon.key().into(),
-        name: icon.name().into(),
-        icon: DockIcon::Builtin(icon),
-        minimized: false,
-    })
+    .map(|icon| DockWindow::window(icon.key().into(), icon.name().into(), DockIcon::Builtin(icon), false))
     .collect()
 }
 
@@ -90,12 +85,12 @@ impl Preview {
                             state.searching = false;
                             if !state.windows.iter().any(|w| w.key == key) {
                                 if let Some(item) = state.items.iter().find(|i| i.key == key) {
-                                    state.windows.push(DockWindow {
-                                        key: key.clone(),
-                                        name: item.name.clone(),
-                                        icon: item.icon.clone(),
-                                        minimized: false,
-                                    });
+                                    state.windows.push(DockWindow::window(
+                                        key.clone(),
+                                        item.name.clone(),
+                                        item.icon.clone(),
+                                        false,
+                                    ));
                                 }
                             }
                             state.front = Some(key);
@@ -109,6 +104,12 @@ impl Preview {
                         }
                         DockEvent::RemoveClip { id } => state.clips.retain(|c| c.id != id),
                         DockEvent::ClearClips => state.clips.retain(|c| c.pinned),
+                        DockEvent::Pin { .. }
+                        | DockEvent::Unpin { .. }
+                        | DockEvent::OpenFile { .. }
+                        | DockEvent::ShowInFiles { .. }
+                        | DockEvent::Close { .. }
+                        | DockEvent::Menu { .. } => {}
                     }
                     dock.set_state(state, cx);
                 });

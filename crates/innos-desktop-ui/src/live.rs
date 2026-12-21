@@ -254,7 +254,7 @@ impl Live {
             windows: sorted.into_iter().map(|w| self.dock_window(w)).collect(),
             items: self.items(),
             front: front.map(|w| w.key.clone().into()),
-            hidden: front.is_some_and(|w| w.layout == Layout::Max),
+            hidden: front.is_some_and(|w| w.layout == Layout::Max || w.fullscreen),
             live: self.system.live,
             searching: self.searching,
             clipboard: self.clipboard,

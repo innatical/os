@@ -2708,12 +2708,17 @@ async fn reports_updates_and_refuses_them_outside_systemd() {
             json!({ "channel": "dev" }),
         )
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let view = server.get("/api/update", &token).await.1;
-    assert_eq!(
-        (view["channel"].as_str(), view["beta"].as_bool()),
-        (Some("dev"), Some(true))
-    );
+    if innos::update::dev_build() {
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let view = server.get("/api/update", &token).await.1;
+        assert_eq!(
+            (view["channel"].as_str(), view["beta"].as_bool()),
+            (Some("dev"), Some(true))
+        );
+    } else {
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(server.get("/api/update", &token).await.1["channel"], "beta");
+    }
 
     let (status, body) = server
         .call(

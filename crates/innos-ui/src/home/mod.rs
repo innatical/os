@@ -7,12 +7,13 @@ use web_time::Instant;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    prelude::FluentBuilder, px,
 };
 
 use grid::{
-    Chosen, Layout, Placed, SIZES, Size, arrange, bottom, columns, first_free, put, reading_order,
-    span, spots_for, to_spots,
+    Chosen, Grid, Layout, Placed, SIZES, Size, arrange, bottom, columns, first_free, on_top, put,
+    reading_order, span, spots_for, to_spots,
 };
 
 use crate::{
@@ -36,14 +37,17 @@ use crate::{
 };
 
 const ROW: f32 = 136.;
+const BAND: f32 = 976.;
 const GAP_X: f32 = 20.;
 const GAP_Y: f32 = 24.;
 pub(crate) const ICON: f32 = 80.;
 const KEEP: usize = 60;
 const SLOP: f32 = 6.;
+const GREETING: &str = "widget/greeting";
 
 #[derive(Clone, PartialEq)]
 enum Widget {
+    Greeting,
     Storage,
     System,
     Native { app: api::NativeApp, name: String },
@@ -68,6 +72,7 @@ fn size_name(size: Size) -> &'static str {
 
 fn defs(cx: &App) -> Vec<Def> {
     let mut found = vec![
+        Def { id: GREETING.into(), title: "Greeting".into(), from: "Built in".into(), widget: Widget::Greeting, sizes: vec![Size::Medium] },
         Def { id: "widget/storage".into(), title: "Storage".into(), from: "Stats".into(), widget: Widget::Storage, sizes: SIZES.to_vec() },
         Def { id: "widget/system".into(), title: "CPU and memory".into(), from: "Stats".into(), widget: Widget::System, sizes: SIZES.to_vec() },
     ];
@@ -97,8 +102,13 @@ fn kept(id: &str, cx: &App) -> bool {
     def(id, cx).is_some() || (id.starts_with("widget/native/") && data::query_ref::<data::Native>(cx).is_none())
 }
 
+fn extent(id: &str, size: Size, grid: Grid) -> (i32, i32) {
+    if id == GREETING { (grid.cols, 1) } else { span(Some(size), grid) }
+}
+
 fn def_icon(def: &Def, theme: &Theme, cx: &mut App) -> AnyElement {
     match &def.widget {
+        Widget::Greeting => icon("sun").size(px(16.)).text_color(theme.primary).into_any_element(),
         Widget::Storage => icon("hard-drive").size(px(16.)).text_color(theme.primary).into_any_element(),
         Widget::System => icon("microchip").size(px(16.)).text_color(theme.primary).into_any_element(),
         Widget::Native { app, .. } => crate::dock::app_art(&app.name, app.icon.as_deref(), app.icon_style == "glyph", app.hue.as_deref(), 20., theme, cx),
@@ -128,6 +138,7 @@ pub struct HomeScreen {
     on_go: OnGo,
     width: Width,
     laid_out: (f32, i32),
+    tuning: bool,
     editing: bool,
     drag: Option<Drag>,
     history: (Vec<f64>, Vec<f64>),
@@ -173,6 +184,7 @@ impl HomeScreen {
             on_go: Rc::new(on_go),
             width: Width::default(),
             laid_out: (0., 0),
+            tuning: false,
             editing: false,
             drag: None,
             history: (Vec::new(), Vec::new()),
@@ -218,16 +230,16 @@ impl HomeScreen {
     /// What the context menu offers for a tile, or for the home screen itself.
     fn menu_items(&mut self, target: Option<String>, window: &Window, cx: &mut Context<Self>) -> Vec<Item> {
         let this = cx.entity().downgrade();
-        let cols = columns(f32::from(window.viewport_size().width));
+        let grid = self.grid(window);
         let launchers = launch::launchers(cx);
-        let settled = self.settled(&launchers, cols, cx);
+        let settled = self.settled(&launchers, grid, cx);
         let sizes: HashMap<String, Size> = self.chosen(cx).into_iter().map(|c| (c.id, c.size)).collect();
         let by_key: HashMap<String, Launcher> =
             launchers.iter().map(|l| (l.key.to_string(), l.clone())).collect();
         let items = match target.as_deref() {
                 Some(id) if def(id, cx).is_some() => {
                     let size = sizes.get(id).copied().unwrap_or(Size::Medium);
-                    self.widget_menu(id, size, settled.clone(), cols, cx)
+                    self.widget_menu(id, size, settled.clone(), grid, cx)
                 }
                 Some(id) => {
                     let mut items = Vec::new();
@@ -278,10 +290,14 @@ impl HomeScreen {
     }
 
     fn chosen(&self, cx: &App) -> Vec<Chosen> {
+        let layout = self.layout(cx);
+        let mut widgets = layout.widgets.unwrap_or_default();
+        let off = crate::greeting::turned_off(&cx.global::<crate::prefs::Prefs>().look.greeting);
+        if !layout.greeted && !off && !widgets.iter().any(|c| c.id == GREETING) {
+            widgets.insert(0, Chosen { id: GREETING.into(), size: Size::Medium });
+        }
         let mut seen = Vec::new();
-        self.layout(cx)
-            .widgets
-            .unwrap_or_default()
+        widgets
             .into_iter()
             .filter(|c| {
                 kept(&c.id, cx) && !seen.contains(&c.id) && {
@@ -292,22 +308,26 @@ impl HomeScreen {
             .collect()
     }
 
-    fn settled(&self, launchers: &[Launcher], cols: i32, cx: &App) -> Vec<Placed> {
+    fn settled(&self, launchers: &[Launcher], grid: Grid, cx: &App) -> Vec<Placed> {
         let layout = self.layout(cx);
         let mut boxes: Vec<(String, i32, i32)> = self
             .chosen(cx)
             .into_iter()
             .map(|c| {
-                let (w, h) = span(Some(c.size), cols);
+                let (w, h) = extent(&c.id, c.size, grid);
                 (c.id, w, h)
             })
             .collect();
         boxes.extend(launchers.iter().map(|l| (l.key.to_string(), 1, 1)));
-        let (spots, exact) = spots_for(&layout, cols);
+        let (mut spots, exact) = spots_for(&layout, grid);
+        let greeting = boxes.iter().any(|b| b.0 == GREETING);
+        if !layout.greeted && greeting && !spots.is_empty() && !spots.contains_key(GREETING) {
+            spots = on_top(&spots, GREETING, 1);
+        }
         if exact {
-            arrange(&boxes, &spots, cols)
+            arrange(&boxes, &spots, grid)
         } else {
-            arrange(&reading_order(&boxes, &spots), &Default::default(), cols)
+            arrange(&reading_order(&boxes, &spots), &Default::default(), grid)
         }
     }
 
@@ -315,12 +335,13 @@ impl HomeScreen {
         &mut self,
         placed: Vec<Placed>,
         widgets: Option<Vec<Chosen>>,
-        cols: i32,
+        grid: Grid,
         cx: &mut Context<Self>,
     ) {
         let mut layout = self.layout(cx);
         layout.widgets = Some(widgets.unwrap_or_else(|| self.chosen(cx)));
-        layout.spots.insert(cols.to_string(), to_spots(&placed));
+        layout.greeted = true;
+        layout.spots.insert(grid.band.to_string(), to_spots(&placed, grid));
         self.saved = Some(layout.clone());
         let value = serde_json::to_value(&layout).unwrap_or_default();
         data::set::<data::HomeLayout>(value.clone(), cx);
@@ -338,14 +359,24 @@ impl HomeScreen {
         cx.notify();
     }
 
-    fn pitch(&self, cols: i32) -> (f32, f32, f32) {
-        let width = self.width.get();
-        let col = ((width - GAP_X * (cols - 1) as f32) / cols as f32).max(1.);
+    fn col(&self, band: i32) -> f32 {
+        let width = self.width.get().min(BAND);
+        ((width - GAP_X * (band - 1) as f32) / band as f32).max(1.)
+    }
+
+    fn grid(&self, window: &Window) -> Grid {
+        let band = columns(f32::from(window.viewport_size().width));
+        let fit = ((self.width.get() + GAP_X) / (self.col(band) + GAP_X)).floor() as i32;
+        Grid::new(band, fit)
+    }
+
+    fn pitch(&self, grid: Grid) -> (f32, f32, f32) {
+        let col = self.col(grid.band);
         (col, col + GAP_X, ROW + GAP_Y)
     }
 
-    fn rect(&self, p: &Placed, cols: i32) -> (f32, f32, f32, f32) {
-        let (col, pitch_x, pitch_y) = self.pitch(cols);
+    fn rect(&self, p: &Placed, grid: Grid) -> (f32, f32, f32, f32) {
+        let (col, pitch_x, pitch_y) = self.pitch(grid);
         (
             p.x as f32 * pitch_x,
             p.y as f32 * pitch_y,
@@ -376,8 +407,8 @@ impl HomeScreen {
         cx.notify();
     }
 
-    fn drag_to(&mut self, position: Point<Pixels>, cols: i32, cx: &mut Context<Self>) {
-        let (_, pitch_x, pitch_y) = self.pitch(cols);
+    fn drag_to(&mut self, position: Point<Pixels>, grid: Grid, cx: &mut Context<Self>) {
+        let (_, pitch_x, pitch_y) = self.pitch(grid);
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
@@ -405,7 +436,7 @@ impl HomeScreen {
                 y,
                 ..drag.me.clone()
             },
-            cols,
+            grid,
         );
         cx.notify();
     }
@@ -432,7 +463,7 @@ impl HomeScreen {
         }
     }
 
-    fn moved_to(&mut self, at: Point<Pixels>, cols: i32, cx: &mut Context<Self>) {
+    fn moved_to(&mut self, at: Point<Pixels>, grid: Grid, cx: &mut Context<Self>) {
         if let Some((start, _)) = &self.press {
             let (dx, dy) = (f32::from(at.x - start.x), f32::from(at.y - start.y));
             if dx.hypot(dy) >= SLOP {
@@ -440,7 +471,7 @@ impl HomeScreen {
             }
         }
         if self.drag.is_some() {
-            self.drag_to(at, cols, cx);
+            self.drag_to(at, grid, cx);
             if !self.editing && self.drag.as_ref().is_some_and(|d| d.moved) {
                 self.set_editing(true, cx);
             }
@@ -451,12 +482,12 @@ impl HomeScreen {
         !std::mem::take(&mut self.swallow_click)
     }
 
-    fn drop(&mut self, cols: i32, cx: &mut Context<Self>) {
+    fn drop(&mut self, grid: Grid, cx: &mut Context<Self>) {
         self.press = None;
         let Some(drag) = self.drag.take() else { return };
         if drag.moved {
             self.swallow_click = true;
-            self.commit(drag.layout, None, cols, cx);
+            self.commit(drag.layout, None, grid, cx);
         }
         cx.notify();
     }
@@ -466,44 +497,51 @@ impl HomeScreen {
         id: &str,
         size: Size,
         settled: Vec<Placed>,
-        cols: i32,
+        grid: Grid,
         cx: &mut Context<Self>,
     ) {
         let Some(me) = settled.iter().find(|p| p.id == id).cloned() else {
             return;
         };
-        let (w, h) = span(Some(size), cols);
-        let placed = put(&settled, Placed { w, h, ..me }, cols);
+        let (w, h) = extent(id, size, grid);
+        let placed = put(&settled, Placed { w, h, ..me }, grid);
         let widgets = self
             .chosen(cx)
             .into_iter()
             .map(|c| if c.id == id { Chosen { size, ..c } } else { c })
             .collect();
-        self.commit(placed, Some(widgets), cols, cx);
+        self.commit(placed, Some(widgets), grid, cx);
     }
 
-    fn remove(&mut self, id: &str, settled: Vec<Placed>, cols: i32, cx: &mut Context<Self>) {
+    fn remove(&mut self, id: &str, settled: Vec<Placed>, grid: Grid, cx: &mut Context<Self>) {
         let placed = settled.into_iter().filter(|p| p.id != id).collect();
         let widgets = self.chosen(cx).into_iter().filter(|c| c.id != id).collect();
-        self.commit(placed, Some(widgets), cols, cx);
+        self.commit(placed, Some(widgets), grid, cx);
     }
 
     pub fn add(&mut self, widget: &str, window: &Window, cx: &mut Context<Self>) {
-        let cols = columns(f32::from(window.viewport_size().width));
+        let grid = self.grid(window);
         let launchers = launch::launchers(cx);
-        let settled = self.settled(&launchers, cols, cx);
+        let settled = self.settled(&launchers, grid, cx);
         let sizes = def(widget, cx).map(|d| d.sizes).unwrap_or_default();
         let size = if sizes.contains(&Size::Medium) { Size::Medium } else { sizes.first().copied().unwrap_or(Size::Medium) };
-        let (w, h) = span(Some(size), cols);
-        let at = first_free(&settled, widget, w, h, cols);
+        let (w, h) = extent(widget, size, grid);
         let mut placed = settled;
-        placed.push(at);
+        if w >= grid.cols {
+            for p in &mut placed {
+                p.y += h;
+            }
+            placed.push(Placed { id: widget.into(), w, h, x: 0, y: 0 });
+        } else {
+            let at = first_free(&placed, widget, w, h, grid);
+            placed.push(at);
+        }
         let mut widgets = self.chosen(cx);
         widgets.push(Chosen {
             id: widget.into(),
             size,
         });
-        self.commit(placed, Some(widgets), cols, cx);
+        self.commit(placed, Some(widgets), grid, cx);
     }
 
     fn available(&self, cx: &App) -> Vec<Def> {
@@ -853,23 +891,94 @@ impl HomeScreen {
         }
     }
 
+    fn options(&self, id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = id.to_owned();
+        let menu_id = id.clone();
+        div()
+            .id(SharedString::from(format!("options-{id}")))
+            .absolute()
+            .top(px(-8.))
+            .left(px(-8.))
+            .flex()
+            .size_8()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(theme.foreground.alpha(0.15))
+            .bg(theme.panel)
+            .shadow_md()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                let items = this.menu_items(Some(menu_id.clone()), window, cx);
+                context_menu::show(event.position(), items, cx);
+            }))
+            .child(icon("ellipsis").size(px(14.)).text_color(theme.foreground))
+            .into_any_element()
+    }
+
+    fn tuner(&self, across: f32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let width = 380.;
+        div()
+            .absolute()
+            .top_full()
+            .left(px((across - width) / 2.))
+            .child(
+                deferred(
+                    anchored().snap_to_window_with_margin(px(8.)).child(
+                        div()
+                            .id("greeting-editor")
+                            .occlude()
+                            .mt_2()
+                            .w(px(width))
+                            .p_5()
+                            .rounded(px(24.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.panel)
+                            .shadow_lg()
+                            .text_color(theme.foreground)
+                            .text_size(px(14.))
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.tuning = false;
+                                cx.notify();
+                            }))
+                            .child(crate::greeting::editor(theme, cx)),
+                    ),
+                )
+                .with_priority(1),
+            )
+            .into_any_element()
+    }
+
     fn widget_menu(
         &self,
         id: &str,
         size: Size,
         settled: Vec<Placed>,
-        cols: i32,
+        grid: Grid,
         cx: &mut Context<Self>,
     ) -> Vec<Item> {
         let this = cx.entity().downgrade();
         let mut items = Vec::new();
+        if id == GREETING {
+            let this = this.clone();
+            items.push(item("Edit greeting", move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.tuning = true;
+                    cx.notify();
+                });
+            }));
+        }
         let allowed = def(id, cx).map(|d| d.sizes).unwrap_or_else(|| SIZES.to_vec());
+        let allowed = if allowed.len() > 1 { allowed } else { Vec::new() };
         for (option, name) in SIZES.into_iter().zip(["Small", "Medium", "Large"]).filter(|(o, _)| allowed.contains(o)) {
             let (this, id, settled) = (this.clone(), id.to_owned(), settled.clone());
             items.push(
                 item(name, move |_, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.resize(&id, option, settled.clone(), cols, cx)
+                        this.resize(&id, option, settled.clone(), grid, cx)
                     });
                 })
                 .checked(option == size),
@@ -885,7 +994,7 @@ impl HomeScreen {
         let (id, settled) = (id.to_owned(), settled);
         items.push(
             item("Remove widget", move |_, cx| {
-                let _ = this.update(cx, |this, cx| this.remove(&id, settled.clone(), cols, cx));
+                let _ = this.update(cx, |this, cx| this.remove(&id, settled.clone(), grid, cx));
             })
             .destructive(),
         );
@@ -901,11 +1010,11 @@ impl Render for HomeScreen {
             window.defer(cx, move |window, cx| on_go(Go::Window(key.into()), window, cx));
         }
         self.check_hold(window, cx);
-        let cols = columns(f32::from(window.viewport_size().width));
+        let grid = self.grid(window);
         let launchers = launch::launchers(cx);
         let ready = data::query::<data::HomeLayout>(cx).read(cx).data.is_some()
             || data::query::<data::HomeLayout>(cx).read(cx).error.is_some();
-        let settled = self.settled(&launchers, cols, cx);
+        let settled = self.settled(&launchers, grid, cx);
         let placed = if !ready {
             Vec::new()
         } else {
@@ -926,23 +1035,24 @@ impl Render for HomeScreen {
         let rows = bottom(&placed) + if self.editing { 1 } else { 0 };
         let height = (rows as f32 * (ROW + GAP_Y) - GAP_Y).max(0.);
         let editing = self.editing;
+        let (col, pitch_x, _) = self.pitch(grid);
         let mut area = div()
             .id("home-grid")
             .relative()
-            .w_full()
-            .h(px(height))
-            .child(self.width.probe(cx.entity_id()));
+            .mx_auto()
+            .w(px((grid.cols as f32 * pitch_x - GAP_X).max(col)))
+            .h(px(height));
         if editing {
-            for i in 0..rows * cols {
+            for i in 0..rows * grid.cols {
                 let (left, top, w, h) = self.rect(
                     &Placed {
                         id: String::new(),
                         w: 1,
                         h: 1,
-                        x: i % cols,
-                        y: i / cols,
+                        x: i % grid.cols,
+                        y: i / grid.cols,
                     },
-                    cols,
+                    grid,
                 );
                 area = area.child(
                     div()
@@ -961,14 +1071,14 @@ impl Render for HomeScreen {
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
         let ease = Duration::from_millis(200);
-        let resized = std::mem::replace(&mut self.laid_out, (self.width.get(), cols)) != (self.width.get(), cols);
+        let resized = std::mem::replace(&mut self.laid_out, (self.width.get(), grid.cols)) != (self.width.get(), grid.cols);
         let mut moving = false;
         let mut shown = HashMap::new();
         for p in &placed {
-            let (mut left, mut top, w, h) = self.rect(p, cols);
+            let (mut left, mut top, w, h) = self.rect(p, grid);
             let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
             if let Some(drag) = self.drag.as_ref().filter(|_| dragging) {
-                let (fl, ft, _, _) = self.rect(&drag.me, cols);
+                let (fl, ft, _, _) = self.rect(&drag.me, grid);
                 left = fl + f32::from(drag.now.x - drag.start.x);
                 top = ft + f32::from(drag.now.y - drag.start.y);
             }
@@ -989,7 +1099,7 @@ impl Render for HomeScreen {
             .filter(|d| d.moved)
             .and_then(|drag| placed.iter().find(|p| p.id == drag.id))
             .map(|landing| {
-                let (left, top, w, h) = self.rect(landing, cols);
+                let (left, top, w, h) = self.rect(landing, grid);
                 [left, top, w, h]
             });
         match landing_rect {
@@ -1055,6 +1165,24 @@ impl Render for HomeScreen {
                         on_go(go, window, cx);
                     }));
                 }
+            } else if p.id == GREETING {
+                piece = piece
+                    .flex()
+                    .items_center()
+                    .child(self.greeting.clone())
+                    .when(editing, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(28.))
+                                .border_1()
+                                .border_dashed()
+                                .border_color(theme.foreground.alpha(0.25)),
+                        )
+                        .child(self.options(&id, &theme, cx))
+                    })
+                    .when(self.tuning, |el| el.child(self.tuner(w, &theme, cx)));
             } else if let (Some(found), Some(size)) =
                 (def(&p.id, cx), sizes.get(&p.id).copied())
             {
@@ -1063,6 +1191,7 @@ impl Render for HomeScreen {
                     Widget::Storage => self.storage(size, &theme, cx),
                     Widget::System => self.system(size, &theme, cx),
                     Widget::Native { app, name } => self.native(&p.id, app, name, size, &theme, cx),
+                    Widget::Greeting => div().into_any_element(),
                 };
                 let hover = theme.foreground.alpha(0.2);
                 let on_go = self.on_go.clone();
@@ -1093,30 +1222,7 @@ impl Render for HomeScreen {
                     }));
                 }
                 if editing {
-                    let menu_id = id.clone();
-                    piece = piece.child(
-                        div()
-                            .id(SharedString::from(format!("options-{id}")))
-                            .absolute()
-                            .top(px(-8.))
-                            .left(px(-8.))
-                            .flex()
-                            .size_8()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme.foreground.alpha(0.15))
-                            .bg(theme.panel)
-                            .shadow_md()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                                let items = this.menu_items(Some(menu_id.clone()), window, cx);
-                                context_menu::show(event.position(), items, cx);
-                            }))
-                            .child(icon("ellipsis").size(px(14.)).text_color(theme.foreground)),
-                    );
+                    piece = piece.child(self.options(&id, &theme, cx));
                 }
             }
             {
@@ -1150,36 +1256,45 @@ impl Render for HomeScreen {
                 cx.listener(|this, event: &MouseDownEvent, _, cx| this.hold(event.position, cx)),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                this.moved_to(event.position, cols, cx)
+                this.moved_to(event.position, grid, cx)
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.drop(cols, cx)),
+                cx.listener(move |this, _, _, cx| this.drop(grid, cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.drop(cols, cx)),
+                cx.listener(move |this, _, _, cx| this.drop(grid, cx)),
             )
             .context_menu(context_menu::items(cx, |this, _, window, cx| this.menu_items(None, window, cx)))
             .child(
                 div()
-                    .relative()
-                    .mx_auto()
                     .w_full()
-                    .max_w(px(1024.))
                     .px_6()
                     .pt(px(top))
                     .pb(px(112.))
                     .flex()
                     .flex_col()
                     .gap_10()
-                    .children(self.unsealed.clone().map(|why| disk_not_sealed(why, &theme)))
-                    .children(self.update_didnt_start.clone().map(|version| update_didnt_start(version, &theme)))
-                    .when(self.nvidia, |el| el.child(nvidia_setup(&theme)))
-                    .when(!crate::greeting::hidden(&cx.global::<crate::prefs::Prefs>().look.greeting), |el| {
-                        el.child(self.greeting.clone())
-                    })
-                    .child(area),
+                    .child(
+                        div()
+                            .mx_auto()
+                            .w_full()
+                            .max_w(px(BAND))
+                            .flex()
+                            .flex_col()
+                            .gap_10()
+                            .children(self.unsealed.clone().map(|why| disk_not_sealed(why, &theme)))
+                            .children(self.update_didnt_start.clone().map(|version| update_didnt_start(version, &theme)))
+                            .when(self.nvidia, |el| el.child(nvidia_setup(&theme))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(self.width.probe(cx.entity_id()))
+                            .child(area),
+                    ),
             )
     }
 }

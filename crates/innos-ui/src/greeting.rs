@@ -2,19 +2,26 @@ use std::time::Duration;
 
 use api::GreetingPrefs;
 use gpui::{
-    Context, Div, FontWeight, IntoElement, ParentElement, Render, Styled, Window, div,
+    App, AppContext, Context, Div, ElementId, Entity, FontWeight, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 
-use crate::{DISPLAY, FONT, MONO, color::Color, prefs::Prefs, theme::Theme};
+use crate::{
+    DISPLAY, FONT, MONO,
+    apps::settings::appearance::chip,
+    color::Color,
+    input::TextInput,
+    prefs::{self, Prefs},
+    theme::Theme,
+};
 
-pub const TEXTS: [(&str, &str); 6] = [
+pub const TEXTS: [(&str, &str); 5] = [
     ("greeting", "Greeting"),
     ("name", "Greeting and name"),
     ("time", "Time"),
     ("date", "Date"),
     ("custom", "Your own words"),
-    ("none", "Nothing"),
 ];
 
 pub const FONTS: [(&str, &str); 4] = [
@@ -50,14 +57,14 @@ pub fn greeting(hour: i8) -> &'static str {
     }
 }
 
-pub fn hidden(prefs: &GreetingPrefs) -> bool {
-    chosen(&prefs.text, &TEXTS) == "none"
+pub fn turned_off(prefs: &GreetingPrefs) -> bool {
+    prefs.text == "none"
 }
 
-fn words(prefs: &GreetingPrefs, name: Option<&str>) -> Option<String> {
+fn words(prefs: &GreetingPrefs, name: Option<&str>) -> String {
     let now = jiff::Zoned::now();
     let hello = greeting(now.hour());
-    Some(match chosen(&prefs.text, &TEXTS) {
+    match chosen(&prefs.text, &TEXTS) {
         "name" => match name.map(first_name).filter(|n| !n.is_empty()) {
             Some(name) => {
                 let mut chars = name.chars();
@@ -72,9 +79,8 @@ fn words(prefs: &GreetingPrefs, name: Option<&str>) -> Option<String> {
             "" => hello.to_owned(),
             text => text.to_owned(),
         },
-        "none" => return None,
         _ => hello.to_owned(),
-    })
+    }
 }
 
 fn ink(light_behind: bool) -> Color {
@@ -86,8 +92,8 @@ fn first_name(name: &str) -> &str {
     local.split(['.', '_', '+']).next().unwrap_or(local)
 }
 
-pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool>, theme: &Theme, scale: f32) -> Option<Div> {
-    let text = words(prefs, name)?;
+pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool>, theme: &Theme) -> Div {
+    let text = words(prefs, name);
     let (family, weight) = match chosen(&prefs.font, &FONTS) {
         "soft" => (DISPLAY, FontWeight::MEDIUM),
         "clean" => (FONT, FontWeight::SEMIBOLD),
@@ -98,7 +104,7 @@ pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool
         "small" => 40.,
         "large" => 84.,
         _ => 60.,
-    } * scale;
+    };
     let color = match (chosen(&prefs.color, &COLORS), light_behind) {
         ("accent", None) => theme.primary,
         ("accent", Some(light)) => {
@@ -111,19 +117,84 @@ pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool
         (_, Some(light)) => ink(light),
     };
     let left = chosen(&prefs.align, &ALIGNS) == "left";
-    Some(
-        div()
-            .flex()
-            .w_full()
-            .when(left, |el| el.justify_start().text_left())
-            .when(!left, |el| el.justify_center().text_center())
-            .font_family(family)
-            .font_weight(weight)
-            .text_size(px(size))
-            .line_height(px(size * 1.05))
-            .text_color(color)
-            .child(text),
-    )
+    div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .when(left, |el| el.justify_start().text_left())
+        .when(!left, |el| el.justify_center().text_center())
+        .font_family(family)
+        .font_weight(weight)
+        .text_size(px(size))
+        .line_height(px(size * 1.05))
+        .text_color(color)
+        .child(div().min_w_0().truncate().child(text))
+}
+
+struct CustomWords(Entity<TextInput>);
+
+impl gpui::Global for CustomWords {}
+
+fn custom_words(saved: &str, cx: &mut App) -> Entity<TextInput> {
+    if let Some(words) = cx.try_global::<CustomWords>() {
+        return words.0.clone();
+    }
+    let input = cx.new(|cx| {
+        let mut input = TextInput::new(cx).placeholder("Say anything");
+        input.set_value(saved, cx);
+        input
+    });
+    let typed = input.downgrade();
+    input.update(cx, |input, _| {
+        input.on_change(move |_, cx| {
+            let Some(text) = typed.upgrade().map(|t| t.read(cx).value().to_owned()) else { return };
+            let text: String = text.chars().take(CUSTOM_LIMIT).collect();
+            prefs::set_look(|look| look.greeting.custom = text, cx);
+        });
+    });
+    cx.set_global(CustomWords(input.clone()));
+    input
+}
+
+fn option_row(
+    label: &'static str,
+    options: &'static [(&'static str, &'static str)],
+    current: &str,
+    set: fn(&mut GreetingPrefs, String),
+    theme: &Theme,
+) -> impl IntoElement {
+    let current = chosen(current, options);
+    let mut chips = div().flex().flex_wrap().gap_2();
+    for (id, name) in options {
+        let id: &'static str = id;
+        chips = chips.child(
+            chip(ElementId::Name(format!("greeting-{label}-{id}").into()), current == id, theme)
+                .px_4()
+                .on_click(move |_, _, cx| prefs::set_look(|look| set(&mut look.greeting, id.into()), cx))
+                .child(*name),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_size(px(13.)).text_color(theme.mist).child(label))
+        .child(chips)
+}
+
+pub fn editor(theme: &Theme, cx: &mut App) -> impl IntoElement {
+    let prefs = cx.global::<Prefs>().look.greeting.clone();
+    let custom = (chosen(&prefs.text, &TEXTS) == "custom").then(|| custom_words(&prefs.custom, cx));
+    div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(option_row("Shows", &TEXTS, &prefs.text, |g, v| g.text = v, theme))
+        .children(custom)
+        .child(option_row("Font", &FONTS, &prefs.font, |g, v| g.font = v, theme))
+        .child(option_row("Size", &SIZES, &prefs.size, |g, v| g.size = v, theme))
+        .child(option_row("Color", &COLORS, &prefs.color, |g, v| g.color = v, theme))
+        .child(option_row("Position", &ALIGNS, &prefs.align, |g, v| g.align = v, theme))
 }
 
 pub struct Greeting;
@@ -155,7 +226,7 @@ impl Render for Greeting {
         let prefs = cx.global::<Prefs>().look.greeting.clone();
         let name = username(cx);
         let light = crate::palette::light_behind_greeting(cx);
-        view(&prefs, name.as_deref(), light, &theme, 1.).unwrap_or_else(div)
+        view(&prefs, name.as_deref(), light, &theme)
     }
 }
 

@@ -1007,11 +1007,15 @@ impl Cluster {
             address: request.address,
             fingerprint: credentials.fingerprint,
         };
-        running
-            .raft
-            .add_learner(request.id, member, false)
-            .await
-            .map_err(write_error)?;
+        retry(|| async {
+            running
+                .raft
+                .add_learner(request.id, member.clone(), false)
+                .await
+                .map(drop)
+                .map_err(write_error)
+        })
+        .await?;
         if let Some(ticket) = made {
             running
                 .raft

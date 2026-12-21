@@ -267,7 +267,7 @@ fn toolbar(ui: &mut Ui, state: &State, large: bool) {
     ui.note(state);
     ui.text(
         if large {
-            "A large title with a toolbar: the toolbar starts under the title and docks into the header as you scroll."
+            "A large title with a toolbar. In a narrow window, the toolbar starts under the title and docks into the header as you scroll."
         } else {
             "A toolbar makes the title small from the start, with the buttons beside it. Make the window narrow to watch them shrink and drop below."
         },
@@ -332,7 +332,7 @@ fn empty(ui: &mut Ui, state: &State) {
 fn tints(ui: &mut Ui, state: &State) {
     ui.chrome.tint = state.tint.clone();
     ui.heading("Pick a tint");
-    ui.text("The wash behind the large title follows the colour you pick.", Tone::Muted, Gap::Medium, false);
+    ui.text("The wash behind the title follows the colour you pick.", Tone::Muted, Gap::Medium, false);
     let mut buttons: Vec<NodeId> = TINTS
         .iter()
         .map(|(name, hex)| {
@@ -348,7 +348,7 @@ fn tints(ui: &mut Ui, state: &State) {
 fn plain(ui: &mut Ui, state: &State) {
     ui.heading("No sidebar, no toolbar");
     ui.note(state);
-    ui.text("The default window: a large title over plain content.", Tone::Muted, Gap::Medium, false);
+    ui.text("The default window: a title over plain content. Make the window narrow to get a large title that shrinks into the bar as you scroll.", Tone::Muted, Gap::Medium, false);
     let back = ui.button("Back to the overview", "go:/", Tone::Primary);
     ui.row_of(vec![back]);
     ui.rows(8, "Plain row");

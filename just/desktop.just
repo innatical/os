@@ -1,12 +1,17 @@
 set working-directory := ".."
 
-desktop_crates := "-p innos-desktop -p innos-keyring -p innos-portal -p innos-diskd"
+desktop_crates := "-p innos-keyring -p innos-portal -p innos-diskd"
+compositor := "--manifest-path crates/innos-compositor/Cargo.toml --target-dir target"
 desktop_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target:/os/target"
 native_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-native-cargo:/cargo -v innos-native-target:/os/crates/innos-ui/target"
 
 [private]
 gpui:
     ./scripts/gpui.sh
+
+[private]
+smithay:
+    ./scripts/smithay.sh
 
 [private]
 icons:
@@ -31,8 +36,8 @@ native-image: dev-image
     docker build -q -t innos-native-dev docker/native >/dev/null
 
 # Build the compositor (Docker)
-build: dev-image
-    docker run --rm {{desktop_mounts}} --entrypoint cargo innos-desktop-dev build --locked {{desktop_crates}}
+build: dev-image smithay
+    docker run --rm {{desktop_mounts}} --entrypoint sh innos-desktop-dev -c 'cargo build --locked {{desktop_crates}} && cargo build --locked {{compositor}}'
 
 # Build the desktop UI for Linux (Docker)
 ui: native-image gpui icons
@@ -62,11 +67,11 @@ iso mode="": dev-image iso-files arm-bins
         -v innos-desktop-image-cache:/build/cache innos-desktop-image
 
 [private]
-arm-bins: dev-image
+arm-bins: dev-image smithay
     mkdir -p image/bin
     docker run --rm {{desktop_mounts}} --entrypoint sh innos-desktop-dev -c \
-        'cargo build --release --locked {{desktop_crates}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite image/bin/'
-    cargo zigbuild --quiet --release --locked -p innos-desktop --no-default-features --features daemon --bin innos --target aarch64-unknown-linux-musl
+        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite image/bin/'
+    cargo zigbuild --quiet --release --locked -p innos-desktop --bin innos --target aarch64-unknown-linux-musl
     cargo zigbuild --quiet --release --locked -p innos-cli --target aarch64-unknown-linux-musl
     cp target/aarch64-unknown-linux-musl/release/innos target/aarch64-unknown-linux-musl/release/inn image/bin/
     {{just_executable()}} desktop ui-release "$PWD/image/bin" arm64
@@ -106,13 +111,13 @@ iso-pc mode="": iso-files pc-bins
         -v innos-desktop-image-cache-amd64:/build/cache innos-desktop-image-amd64
 
 [private]
-pc-bins:
+pc-bins: smithay
     mkdir -p image/bin/amd64
     docker build -q --platform linux/amd64 -t innos-desktop-dev-amd64 docker/desktop >/dev/null
     docker run --rm --platform linux/amd64 -v "$PWD":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target-amd64:/os/target \
         --entrypoint sh innos-desktop-dev-amd64 -c \
-        'cargo build --release --locked {{desktop_crates}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite image/bin/amd64/'
-    cargo zigbuild --quiet --release --locked -p innos-desktop --no-default-features --features daemon --bin innos --target x86_64-unknown-linux-musl
+        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite image/bin/amd64/'
+    cargo zigbuild --quiet --release --locked -p innos-desktop --bin innos --target x86_64-unknown-linux-musl
     cargo zigbuild --quiet --release --locked -p innos-cli --target x86_64-unknown-linux-musl
     cp target/x86_64-unknown-linux-musl/release/innos target/x86_64-unknown-linux-musl/release/inn image/bin/amd64/
     {{just_executable()}} desktop ui-release "$PWD/image/bin/amd64" amd64

@@ -215,7 +215,7 @@ fn draw_below(renderer: &mut GlesRenderer, target: &GlesTexture, below: &[Output
         if dst.is_empty() {
             continue;
         }
-        element.draw(&mut frame, element.src(), dst, &[Rectangle::from_size(dst.size)], &[])?;
+        element.draw(&mut frame, element.src(), dst, &[Rectangle::from_size(dst.size)], &[], None)?;
     }
     let _ = frame.finish()?;
     Ok(())
@@ -304,6 +304,7 @@ impl RenderElement<GlesRenderer> for Shown {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), GlesError> {
         let size = self.texture.size().to_f64();
         let start = src.loc.x / size.w;

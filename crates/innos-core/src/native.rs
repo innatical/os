@@ -35,7 +35,7 @@ wasmtime::component::bindgen!({
 });
 
 use exports::innos::os::{app, widgets};
-use innos::os::{
+use self::innos::os::{
     daemon, files as folder, identity, locale, log, notify, schedule, settings, storage, ui,
 };
 

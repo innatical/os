@@ -7,16 +7,17 @@
 | `crates/innos-core` | Code the server and desktop share |
 | `crates/innos-cli` | The `inn` command-line tool, on servers, desktops and Macs |
 | `crates/innos-server` | The server (the `innos` binary) |
-| `crates/innos-desktop` | The desktop's compositor, and its own `innos` service built with `--features daemon` |
+| `crates/innos-compositor` | The desktop's compositor (the `innos-desktop` binary) |
+| `crates/innos-desktop` | The desktop's own `innos` service |
 | `crates/innos-desktop-protocol`, `-diskd`, `-keyring`, `-portal` | The protocol between the compositor and desktop UI, and the desktop's system services (Linux) |
 | `crates/innos-ui`, `-ui-client`, `-desktop-ui`, `-server-ui` | The GPUI desktop, its client for innos, and its native and browser front ends |
 | `crates/innos-installer` | The installer app: makes USB installers, and installs next to Windows |
 | `crates/innos-sdk`, `apps/` | The native app SDK (MIT) and built-in apps |
 | `image/` | The live and installer ISO |
-| `scripts/`, `patches/` | Build scripts and the gpui patch |
+| `scripts/`, `patches/` | Build scripts and the gpui and smithay patches |
 | `docker/`, `packaging/` | Build and test containers, release packaging |
 
-There are two Cargo workspaces. The root one builds `innos-core` and `innos-server` by default. The GPUI crates have their own, rooted at `crates/innos-ui`: run cargo inside one, or pass `--manifest-path crates/innos-ui/Cargo.toml`. They need `.gpui`, which `just gpui` makes from crates.io plus `patches/gpui.patch`.
+There are three Cargo workspaces. The root one builds `innos-core` and `innos-server` by default. The GPUI crates have their own, rooted at `crates/innos-ui`: run cargo inside one, or pass `--manifest-path crates/innos-ui/Cargo.toml`. They need `.gpui`, which `just gpui` makes from crates.io plus `patches/gpui.patch`. The compositor has its own too, in `crates/innos-compositor`. It needs `.smithay`, which `just smithay` makes from a smithay commit plus `patches/smithay.patch`.
 
 ## Build
 
@@ -26,7 +27,7 @@ You need stable Rust.
 cargo build --release --locked
 ```
 
-This makes the server at `target/release/innos`. The desktop ISO's service comes from `cargo build -p innos-desktop --no-default-features --features daemon --bin innos`, which has no clustering, services, deploys, file sharing or Cloud link, because a desktop never joins a cluster. `inn` is its own binary, built with `cargo build -p innos-cli`. It manages servers over ssh, deploys, builds native apps and reads secrets, and passes on-machine commands like `setup-code` to the local `innos`. Every release archive includes it, and the Mac release is only `inn`.
+This makes the server at `target/release/innos`. The desktop ISO's service comes from `cargo build -p innos-desktop --bin innos`, which has no clustering, services, deploys, file sharing or Cloud link, because a desktop never joins a cluster. `inn` is its own binary, built with `cargo build -p innos-cli`. It manages servers over ssh, deploys, builds native apps and reads secrets, and passes on-machine commands like `setup-code` to the local `innos`. Every release archive includes it, and the Mac release is only `inn`.
 
 ## Develop
 

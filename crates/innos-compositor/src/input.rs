@@ -1,10 +1,10 @@
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+        AbsolutePositionEvent, InputTime, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
         PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
-        keyboard::{FilterResult, Keysym, ModifiersState},
+        keyboard::{FilterResult, KeyboardSource, Keysym, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
@@ -26,6 +26,7 @@ enum Shortcut {
     Search,
     Clipboard,
     Lock,
+    Fullscreen,
     Left,
     Right,
     Up,
@@ -45,6 +46,7 @@ fn shortcut(modifiers: &ModifiersState, sym: Keysym, latin: Keysym) -> Option<Sh
         return match (alone, sym, latin) {
             (true, Keysym::space, _) => Some(Shortcut::Search),
             (true, _, Keysym::l | Keysym::L) => Some(Shortcut::Lock),
+            (false, _, Keysym::f | Keysym::F) if modifiers.ctrl && !modifiers.alt && !modifiers.shift => Some(Shortcut::Fullscreen),
             _ => None,
         };
     }
@@ -90,11 +92,11 @@ impl State {
         match event {
             InputEvent::Keyboard { event } => {
                 let keyboard = self.seat.get_keyboard().unwrap();
-                let (code, state, time) = (event.key_code(), event.state(), event.time_msec());
+                let (code, state, time) = (event.key_code(), event.state(), event.time());
                 let serial = SERIAL_COUNTER.next_serial();
                 let pressed = state == KeyState::Pressed;
                 if !pressed && self.remapped.remove(&code) {
-                    let ((), _) = keyboard.input_intercept(self, code, state, |_, _, _| ());
+                    let _ = keyboard.input_intercept(KeyboardSource::MAIN, self, code, state, |_, _, _| ());
                     keyboard.input_forward(self, code, state, serial, time, true);
                     return;
                 }
@@ -124,11 +126,10 @@ impl State {
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 let Some((area, ..)) = self.screen(0) else { return };
-                self.pointer_to(event.position_transformed(area.size) + area.loc.to_f64(), event.time_msec());
+                self.pointer_to(event.position_transformed(area.size) + area.loc.to_f64(), event.time());
             }
             InputEvent::PointerMotion { event } => {
-                let at = self.seat.get_pointer().unwrap().current_location() + event.delta();
-                self.pointer_to(self.keep_on_screen(at), event.time_msec());
+                self.pointer_moved(event.delta(), event.delta_unaccel(), event.time());
             }
             InputEvent::PointerButton { event } => {
                 let pointer = self.seat.get_pointer().unwrap();
@@ -147,13 +148,13 @@ impl State {
                 }
                 pointer.button(
                     self,
-                    &ButtonEvent { button: event.button_code(), state: event.state(), serial, time: event.time_msec() },
+                    &ButtonEvent { button: event.button_code(), state: event.state(), serial, time: event.time() },
                 );
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event } => {
                 let source = event.source();
-                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                let mut frame = AxisFrame::new(event.time()).source(source);
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let discrete = event.amount_v120(axis);
                     let amount = event.amount(axis).unwrap_or_else(|| discrete.unwrap_or(0.0) * 15.0 / 120.0);
@@ -185,7 +186,8 @@ impl State {
         })
     }
 
-    fn pointer_to(&mut self, location: Point<f64, Logical>, time: u32) {
+    pub(crate) fn pointer_to(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        self.update_reveal(location);
         let hit = self.under(location);
         let under = hit.and_then(|(_, surface)| surface);
         if self.seat.get_pointer().is_some_and(|p| !p.is_grabbed()) {
@@ -195,6 +197,7 @@ impl State {
         let pointer = self.seat.get_pointer().unwrap();
         pointer.motion(self, under, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
+        self.constrain();
     }
 
     fn frame_press(&mut self, id: u32, part: Part, location: Point<f64, Logical>) {
@@ -244,6 +247,10 @@ impl State {
             return;
         }
         let Some(id) = self.focused_window() else { return };
+        if let Shortcut::Fullscreen = shortcut {
+            let on = self.native(id).is_some_and(|n| !n.fullscreen);
+            return self.set_fullscreen(id, on);
+        }
         let Some(layout) = self.native(id).map(|n| n.layout) else { return };
         match shortcut {
             Shortcut::Left => self.snap(id, layout.side(false)),
@@ -260,7 +267,7 @@ impl State {
                     n.back = None;
                 }),
             },
-            Shortcut::Search | Shortcut::Clipboard | Shortcut::Lock | Shortcut::Vt(_) => {}
+            Shortcut::Search | Shortcut::Clipboard | Shortcut::Lock | Shortcut::Fullscreen | Shortcut::Vt(_) => {}
         }
     }
 }

@@ -9,7 +9,7 @@ use crate::{
     sticky::sticky,
     theme::Theme,
     widgets::icon,
-    wm::{BAR, TRAVEL},
+    wm::BAR,
 };
 
 pub fn sidebar_item(
@@ -188,7 +188,7 @@ pub fn split_with(
                 "sidebar",
                 div().flex().flex_col().gap_1().w(px(176.)).pb_4().children(sidebar),
                 BAR + 6.0,
-                TRAVEL,
+                0.0,
             )),
         )
         .child(panel)

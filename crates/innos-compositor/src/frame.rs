@@ -309,6 +309,7 @@ impl RenderElement<GlesRenderer> for Ghost {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), GlesError> {
         let uniforms = match self.clip {
             Some((c, radius, height)) => {
@@ -324,7 +325,7 @@ impl RenderElement<GlesRenderer> for Ghost {
             None => vec![Uniform::new("fade", UniformValue::_1f(self.fade))],
         };
         frame.override_default_tex_program(self.program.clone(), uniforms);
-        let result = RenderElement::<GlesRenderer>::draw(&*self.inner, frame, src, dst, damage, opaque_regions);
+        let result = RenderElement::<GlesRenderer>::draw(&*self.inner, frame, src, dst, damage, opaque_regions, cache);
         frame.clear_tex_program_override();
         result
     }
@@ -397,6 +398,7 @@ impl RenderElement<GlesRenderer> for Rounded {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), GlesError> {
         let flip = if smithay::backend::renderer::Frame::transformation(frame) == Transform::Flipped180 { 1.0 } else { 0.0 };
         let c = self.clip;
@@ -410,7 +412,7 @@ impl RenderElement<GlesRenderer> for Rounded {
                 Uniform::new("fade", UniformValue::_1f(1.0)),
             ],
         );
-        let result = RenderElement::<GlesRenderer>::draw(&self.inner, frame, src, dst, damage, opaque_regions);
+        let result = RenderElement::<GlesRenderer>::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
         frame.clear_tex_program_override();
         result
     }

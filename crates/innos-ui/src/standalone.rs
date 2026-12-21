@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn standalone(view: Option<u32>, frame: bool) -> Standalone {
-    Standalone { max: false, frame, act: Rc::new(move |body, cx| shell::send_as(view, body, cx)) }
+    Standalone { max: false, square: false, fullscreen: false, frame, act: Rc::new(move |body, cx| shell::send_as(view, body, cx)) }
 }
 
 pub struct StandaloneWindow {
@@ -44,10 +44,9 @@ impl StandaloneWindow {
         cx.observe_in(&native, window, |this, _, window, cx| this.open(window, cx)).detach();
         shell::listen_as(view, cx, |this: &mut Self, event: &Value, cx| match event["type"].as_str() {
             Some("state") => {
-                let max = event["max"].as_bool().unwrap_or(false);
                 this.wm.update(cx, |wm, cx| {
                     if let Some(standalone) = wm.standalone.as_mut() {
-                        standalone.max = max;
+                        standalone.adopt(event);
                     }
                     cx.notify();
                 });
@@ -181,13 +180,12 @@ impl FrameView {
             .unwrap_or("App")
             .to_owned()
             .into();
-        let max = frame["max"].as_bool().unwrap_or(false);
         self.wm.update(cx, |wm, cx| {
             if let Some(win) = wm.windows.first_mut() {
                 win.title = title;
             }
             if let Some(standalone) = wm.standalone.as_mut() {
-                standalone.max = max;
+                standalone.adopt(frame);
             }
             cx.notify();
         });

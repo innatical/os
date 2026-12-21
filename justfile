@@ -18,6 +18,14 @@ gpui:
 gpui-save:
     ./scripts/gpui.sh save
 
+# Fetch and patch smithay
+smithay:
+    ./scripts/smithay.sh
+
+# Save .smithay edits to the patch
+smithay-save:
+    ./scripts/smithay.sh save
+
 # Generate Font Awesome icons
 icons:
     ./scripts/icons.sh

@@ -231,11 +231,12 @@ jobs:
           echo "$want  $BIN/innos-desktop-ui" | sha256sum -c -
       - name: Build the desktop
         run: |
+          sh scripts/smithay.sh
           docker build -q -t innos-desktop-dev docker/desktop
           mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
           docker run --rm -v "$PWD":/os -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/os/target \
             -e BIN --entrypoint sh innos-desktop-dev -c \
-            'cargo build --release --locked -p innos-desktop -p innos-keyring -p innos-portal -p innos-diskd && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite "$BIN/"'
+            'cargo build --release --locked -p innos-keyring -p innos-portal -p innos-diskd && cargo build --release --locked --manifest-path crates/innos-compositor/Cargo.toml --target-dir target && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite "$BIN/"'
       - name: Restore the base image
         run: |
           docker build -q -t innos-desktop-image image

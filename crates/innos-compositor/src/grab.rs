@@ -32,7 +32,7 @@ impl State {
             return None;
         }
         let native = self.natives.iter().find(|n| n.window.toplevel() == Some(surface))?;
-        if native.framed {
+        if native.headed() {
             return None;
         }
         Some((native.id, pointer.current_location()))
@@ -57,7 +57,7 @@ impl State {
         let Some(native) = self.native(id) else { return };
         let Some((area, bars, _)) = self.screen(native.screen) else { return };
         let Some(from) = native.rect else { return };
-        if wm::compact(area.size) {
+        if wm::compact(area.size) || native.fullscreen {
             return;
         }
         let loose = native.layout.loose();
@@ -75,7 +75,7 @@ impl State {
             return;
         }
         let Some(native) = self.native(id) else { return };
-        if native.max || native.fixed() {
+        if native.max || native.fullscreen || native.fixed() {
             return;
         }
         let (Some(from), Some(toplevel)) = (native.rect, native.window.toplevel()) else { return };
@@ -119,10 +119,11 @@ impl State {
         let Some(native) = self.natives.iter_mut().find(|n| n.id == id) else { return };
         let was = native.content().map(|c| c.size);
         native.rect = Some(rect);
-        if native.max {
+        if native.max || native.square {
             native.max = false;
+            native.square = false;
             if native.view {
-                self.send_to(id, &Event::State { max: false });
+                self.send_to(id, &Event::State { max: false, square: false, fullscreen: false });
             }
         }
         let Some(native) = self.natives.iter().find(|n| n.id == id) else { return };

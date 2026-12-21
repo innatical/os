@@ -29,7 +29,8 @@ pub const MIN: (f32, f32) = (380.0, 300.0);
 pub const COMPACT: f32 = 640.0;
 pub const HEADER: f32 = 114.0;
 pub const BAR: f32 = 56.0;
-/// How far a large title's content scrolls while the title collapses into the bar.
+/// How far a large title's content scrolls while the title collapses into the bar. Only
+/// windows narrower than [`COMPACT`] have a large title.
 pub const TRAVEL: f32 = HEADER + 6.0 - BAR;
 const RADIUS: f32 = 26.0;
 const EDGE: f32 = 12.0;
@@ -261,9 +262,19 @@ pub type Opener = Rc<dyn Fn(&str, &mut Window, &mut App) -> Option<Opened>>;
 
 pub struct Standalone {
     pub max: bool,
+    pub square: bool,
+    pub fullscreen: bool,
     /// Only the title bar of another program's window, which the compositor draws beneath.
     pub frame: bool,
     pub act: Rc<dyn Fn(serde_json::Value, &mut App)>,
+}
+
+impl Standalone {
+    pub fn adopt(&mut self, state: &serde_json::Value) {
+        self.max = state["max"].as_bool().unwrap_or(false);
+        self.fullscreen = state["fullscreen"].as_bool().unwrap_or(false);
+        self.square = state["square"].as_bool().unwrap_or(self.max);
+    }
 }
 
 pub struct WindowManager {
@@ -341,6 +352,12 @@ impl WindowManager {
         cx.notify();
     }
 
+    pub fn toggle_fullscreen(&mut self, _key: &str, cx: &mut Context<Self>) {
+        self.arrange = None;
+        self.act(serde_json::json!({ "type": "fullscreen" }), cx);
+        cx.notify();
+    }
+
     pub fn restore(&mut self, key: &str, cx: &mut Context<Self>) {
         self.arrange = None;
         if !self.act(serde_json::json!({ "type": "restore" }), cx) {
@@ -401,7 +418,8 @@ impl WindowManager {
                 .child(screen(zone, true, on, theme))
                 .child(label)
         };
-        let (fill_key, normal_key) = (win.key.clone(), win.key.clone());
+        let (fill_key, normal_key, full_key) = (win.key.clone(), win.key.clone(), win.key.clone());
+        let fullscreen = self.standalone.as_ref().map(|s| s.fullscreen);
         div()
             .id("arrange")
             .occlude()
@@ -435,9 +453,13 @@ impl WindowManager {
                             .on_click(cx.listener(move |wm, _, _, cx| wm.snap(&fill_key, Layout::Max, cx))),
                     )
                     .child(
-                        wide("normal", [0.2, 0.2, 0.6, 0.6], "Normal size", normal)
+                        wide("normal", [0.2, 0.2, 0.6, 0.6], "Normal size", normal && fullscreen != Some(true))
                             .on_click(cx.listener(move |wm, _, _, cx| wm.restore(&normal_key, cx))),
-                    ),
+                    )
+                    .children(fullscreen.map(|on| {
+                        wide("fullscreen", [0.0, 0.0, 1.0, 1.0], if on { "Exit full screen" } else { "Full screen" }, on)
+                            .on_click(cx.listener(move |wm, _, _, cx| wm.toggle_fullscreen(&full_key, cx)))
+                    })),
             )
     }
 
@@ -829,9 +851,12 @@ impl WindowManager {
         let [x, y, w, h, opacity, lift] = win.motion.value(now);
         let frame = rect(x, y + lift, w, h);
         let hidden = win.minimized && !win.motion.moving(now);
-        let max = match &self.standalone {
-            Some(standalone) => standalone.max,
-            None => viewport.0 < COMPACT || win.layout == Layout::Max,
+        let (max, square, fullscreen) = match &self.standalone {
+            Some(standalone) => (standalone.max, standalone.square, Some(standalone.fullscreen)),
+            None => {
+                let max = viewport.0 < COMPACT || win.layout == Layout::Max;
+                (max, max, None)
+            }
         };
         let owner = win.view.entity_id();
         let page = sidebar::layout(owner, win.motion.target()[2], &win.scroll, cx);
@@ -894,12 +919,14 @@ impl WindowManager {
             div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(radius))))
         };
         let collapsed = win.chrome.is_some();
+        let large = !collapsed && win.motion.target()[2] < COMPACT;
+        let top = if large { HEADER } else { BAR };
         let offset = if collapsed {
             0.0
         } else {
             (-f32::from(win.scroll.offset().y)).clamp(0.0, f32::from(win.scroll.max_offset().y))
         };
-        let p = if collapsed { 1.0 } else { (offset / TRAVEL).clamp(0.0, 1.0) };
+        let p = if large { (offset / TRAVEL).clamp(0.0, 1.0) } else { 1.0 };
         let lerp = |large: f32, small: f32| large + (small - large) * p;
         let dialog = win.key.starts_with("picker#");
         let controls = div()
@@ -1013,11 +1040,15 @@ impl WindowManager {
                             let _ = this.update(cx, |wm, cx| f(wm, &key, cx));
                         }
                     };
-                    vec![
+                    let mut items = vec![
                         item("Minimize", act(|wm, key, cx| wm.minimize(key, cx))),
                         item(if max { "Restore" } else { "Maximize" }, act(|wm, key, cx| wm.toggle_max(key, cx))),
-                        item("Close", act(|wm, key, cx| wm.close(key, cx))),
-                    ]
+                    ];
+                    if let Some(on) = fullscreen {
+                        items.push(item(if on { "Exit Full Screen" } else { "Full Screen" }, act(|wm, key, cx| wm.toggle_fullscreen(key, cx))));
+                    }
+                    items.push(item("Close", act(|wm, key, cx| wm.close(key, cx))));
+                    items
                 }
             }));
         let title = div()
@@ -1086,9 +1117,9 @@ impl WindowManager {
                         .iter()
                         .any(|s| f32::from(s.max_offset().y) > 0.0 && f32::from(s.offset().y) < 0.0)
                 });
-        let veil_height = if collapsed { BAR } else { (HEADER + 6.0 - offset).max(BAR) };
+        let veil_height = if collapsed { BAR } else { (top + 6.0 - offset).max(BAR) };
         let veil = scrolled.then(|| {
-            let corner = px(if max { 0.0 } else { RADIUS - 1.0 });
+            let corner = px(if square { 0.0 } else { RADIUS - 1.0 });
             let corners = Corners {
                 top_left: corner,
                 top_right: corner,
@@ -1132,7 +1163,7 @@ impl WindowManager {
                 .top_0()
                 .track_scroll(&win.scroll)
                 .overflow_y_scroll()
-                .child(div().h(px(HEADER + 6.0)).flex_none())
+                .child(div().h(px(top + 6.0)).flex_none())
                 .child(
                     div()
                         .flex()
@@ -1144,7 +1175,7 @@ impl WindowManager {
                 .child(div().h_3().flex_none())
         };
         let shadow = Color::BLACK.alpha(0.4);
-        let framed_by_compositor = self.standalone.as_ref().is_some_and(|s| !max || s.frame);
+        let framed_by_compositor = self.standalone.as_ref().is_some_and(|s| !square || s.frame);
         div()
             .id(ElementId::Name(win.key.clone()))
             .when(!win.minimized, |el| el.occlude())
@@ -1160,8 +1191,8 @@ impl WindowManager {
             .text_color(theme.foreground)
             // In the compositor, it draws a window's background, outline and shadow.
             .when(!framed_by_compositor, |el| el.bg(theme.panel))
-            .when(!max, |el| el.rounded(px(radius)).circular_corners())
-            .when(!max && !framed_by_compositor, |el| {
+            .when(!square, |el| el.rounded(px(radius)).circular_corners())
+            .when(!square && !framed_by_compositor, |el| {
                 el.border_1().border_color(theme.foreground.alpha(0.1)).shadow(vec![
                     BoxShadow::new(px(0.), px(25.), shadow.into())
                         .blur_radius(px(50.))
@@ -1177,7 +1208,7 @@ impl WindowManager {
                     }
                 }
             })
-            .when(!max, |el| el.child(window_clip(radius - 1.0, false)))
+            .when(!square, |el| el.child(window_clip(radius - 1.0, false)))
             .when(!collapsed, |el| el.child(crate::sticky::scroll_area(win.key.clone(), win.scroll.clone())))
             .child(content)
             .children(veil)
@@ -1185,8 +1216,8 @@ impl WindowManager {
             .children(back)
             .when(!dialog, |el| el.child(controls))
             .children(cover)
-            .when(!max, |el| el.child(window_clip(radius - 1.0, true)))
-            .when(!max && !win.minimized, |el| {
+            .when(!square, |el| el.child(window_clip(radius - 1.0, true)))
+            .when(!max && !square && !win.minimized, |el| {
                 el.children(EDGES.map(|(edge, cursor)| {
                     let (this, key) = (this.clone(), key.clone());
                     let handle = div().id(edge).absolute().cursor(cursor).on_mouse_down(

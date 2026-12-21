@@ -66,6 +66,9 @@ pub struct Native {
     pub route: Option<String>,
     pub info: Option<Info>,
     pub max: bool,
+    /// Drawn edge to edge with square corners, without a shadow.
+    pub square: bool,
+    pub fullscreen: bool,
     pub framed: bool,
     pub view: bool,
     pub painted: HashMap<u64, Painted>,
@@ -108,6 +111,8 @@ impl Native {
             route: None,
             info: None,
             max: false,
+            square: false,
+            fullscreen: false,
             framed: false,
             view: false,
             painted: HashMap::new(),
@@ -125,7 +130,7 @@ impl Native {
     }
 
     pub fn sized_by_app(&self) -> bool {
-        (self.natural || self.fixed()) && self.layout.loose() && !self.max
+        (self.natural || self.fixed()) && self.layout.loose() && !self.max && !self.fullscreen
     }
 
     /// Whether the app keeps its window one size, like an updater or a splash screen.
@@ -148,7 +153,12 @@ impl Native {
     }
 
     pub fn content(&self) -> Option<Rect> {
-        self.rect.map(|rect| if self.framed { frame::content(rect) } else { rect })
+        self.rect.map(|rect| if self.headed() { frame::content(rect) } else { rect })
+    }
+
+    /// Whether it has our title bar now, which it doesn't while full screen.
+    pub fn headed(&self) -> bool {
+        self.framed && !self.fullscreen
     }
 
     /// Where the window is drawn now, part of the way through gliding to a new place.
@@ -183,13 +193,15 @@ impl Native {
         if content.is_none() && !own {
             return;
         }
-        let max = self.max;
+        let (max, fullscreen) = (self.max, self.fullscreen);
         toplevel.with_pending_state(|state| {
             state.size = if own { None } else { content.map(|c| c.size) };
-            if max {
-                state.states.set(xdg_toplevel::State::Maximized);
-            } else {
-                state.states.unset(xdg_toplevel::State::Maximized);
+            for (on, flag) in [(max, xdg_toplevel::State::Maximized), (fullscreen, xdg_toplevel::State::Fullscreen)] {
+                if on {
+                    state.states.set(flag);
+                } else {
+                    state.states.unset(flag);
+                }
             }
         });
         if toplevel.is_initial_configure_sent() {
@@ -301,6 +313,9 @@ pub struct State {
     look: Option<innos_desktop_protocol::Look>,
     wanted_layers: Vec<String>,
     pub dirty: bool,
+    /// Draws a screen now, rather than at its next tick.
+    pub redraw: Option<std::rc::Rc<dyn Fn(&mut State, &Output)>>,
+    redraw_queued: bool,
     /// Where each window's button in the dock is, by window id.
     pub dock_spots: HashMap<u32, Rect>,
     /// Windows whose apps quit on their own, fading away from their last frame.
@@ -322,6 +337,8 @@ pub struct State {
     installer: Sender<(bool, u64, Result<Value, String>)>,
     unlocks: Sender<(bool, u64, Result<(), String>)>,
     pub locked: bool,
+    /// Whether the top bar is shown over a full screen window.
+    pub reveal: bool,
     pub blur: crate::blur::Blur,
     pub settings: crate::settings::Settings,
     pub(crate) pickers: crate::picker::Pickers,
@@ -335,6 +352,8 @@ pub struct State {
     pub shm_state: ShmState,
     _output_state: OutputManagerState,
     _viewporter: smithay::wayland::viewporter::ViewporterState,
+    _relative_pointer: smithay::wayland::relative_pointer::RelativePointerManagerState,
+    _pointer_constraints: smithay::wayland::pointer_constraints::PointerConstraintsState,
     pub seat_state: SeatState<State>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -409,6 +428,11 @@ impl State {
             shm_state: ShmState::new::<Self>(&dh, vec![]),
             _output_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh),
+            _relative_pointer: smithay::wayland::relative_pointer::RelativePointerManagerState::new::<Self>(&dh),
+            _pointer_constraints: {
+                crate::tearing::init(&dh);
+                smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(&dh)
+            },
             data_device_state: DataDeviceState::new::<Self>(&dh),
             popups: PopupManager::default(),
             seat_state,
@@ -459,6 +483,9 @@ impl State {
             installer,
             unlocks,
             locked: false,
+            reveal: false,
+            redraw: None,
+            redraw_queued: false,
             blur: Default::default(),
             settings: Default::default(),
             remapped: Default::default(),
@@ -616,6 +643,8 @@ impl State {
                 .and_then(|app_id| self.apps.iter().find(|a| a.matches(app_id)))
                 .map(|a| a.id.clone()),
             max: native.max,
+            square: native.square,
+            fullscreen: native.fullscreen,
             focused: self.focused_window() == Some(owner),
         })
     }
@@ -681,11 +710,17 @@ impl State {
             Request::Close { id } => self.close(self.target(from, id)?),
             Request::Minimize { id } => self.minimize(self.target(from, id)?),
             Request::Maximize { id } => self.toggle_max(self.target(from, id)?),
+            Request::Fullscreen { id } => {
+                let id = self.target(from, id)?;
+                let on = self.native(id).is_some_and(|n| !n.fullscreen);
+                self.set_fullscreen(id, on);
+            }
             Request::Restore { id } => {
                 let id = self.target(from, id)?;
                 self.change(id, |n| {
                     n.layout = n.float;
                     n.back = None;
+                    n.fullscreen = false;
                 });
             }
             Request::Snap { id, layout } => {
@@ -897,7 +932,52 @@ impl State {
     }
 
     pub fn layer_shown(&self, layer: &Layer) -> bool {
-        self.wanted_layers.contains(&layer.name)
+        if !self.wanted_layers.contains(&layer.name) {
+            return false;
+        }
+        if !self.covered() {
+            return true;
+        }
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        let has_keys = layer.window.toplevel().is_some_and(|t| focused.as_ref() == Some(t.wl_surface()));
+        has_keys || (self.reveal && matches!(layer.name.as_str(), "bar" | "control"))
+    }
+
+    /// Shows a full screen window's new frame as soon as it's drawn, so games aren't held to the
+    /// screen's ticks, which matters most with a variable refresh rate.
+    pub fn committed_fullscreen(&mut self, root: &WlSurface) {
+        let Some(index) = self.natives.iter().position(|n| n.fullscreen && n.surface() == root) else { return };
+        if self.redraw_queued || self.redraw.is_none() {
+            return;
+        }
+        let Some(output) = self.output_of(index) else { return };
+        self.redraw_queued = true;
+        self.handle.insert_idle(move |state| {
+            state.redraw_queued = false;
+            if let Some(redraw) = state.redraw.clone() {
+                redraw(state, &output);
+            }
+        });
+    }
+
+    /// Whether a full screen window is in front on the screen with the top bar and dock.
+    pub fn covered(&self) -> bool {
+        let primary = |n: &&Native| n.screen == 0 || n.screen >= self.outputs.len();
+        !self.locked && self.natives.iter().rev().filter(|n| n.shown()).find(primary).is_some_and(|n| n.fullscreen)
+    }
+
+    /// Shows the top bar over a full screen window while the pointer is at the top of the screen.
+    pub fn update_reveal(&mut self, at: Point<f64, Logical>) {
+        let Some((area, ..)) = self.screen(0) else { return };
+        let local = at - area.loc.to_f64();
+        let near = |l: &Layer| matches!(l.name.as_str(), "bar" | "control") && l.input.iter().any(|r| r.to_f64().contains(local));
+        let reveal = self.covered()
+            && area.to_f64().contains(at)
+            && (local.y < 1.0 || (self.reveal && (local.y < (wm::TOP + 8) as f64 || self.layers.iter().any(near))));
+        if reveal != self.reveal {
+            self.reveal = reveal;
+            self.dirty = true;
+        }
     }
 
     fn is_native_client(&self, surface: &WlSurface) -> bool {
@@ -986,12 +1066,18 @@ impl State {
         let parent = self.parent_rect(index).map(|r| Rectangle::new(r.loc - area.loc, r.size));
         let native = &mut self.natives[index];
         let (before, shown_before, was_own) = (native.rect, native.displayed(), native.sized_by_app());
-        let max = native.layout == Layout::Max || wm::compact(area.size);
-        if native.view && max != native.max {
-            self.bridge.event_for(native.id, &Event::State { max });
+        let compact = wm::compact(area.size);
+        let max = native.layout == Layout::Max || compact;
+        let square = compact || native.fullscreen;
+        if native.view && (max, square) != (native.max, native.square) {
+            let fullscreen = native.fullscreen;
+            self.bridge.event_for(native.id, &Event::State { max, square, fullscreen });
         }
         native.max = max;
-        let local = if native.sized_by_app() {
+        native.square = square;
+        let local = if native.fullscreen {
+            Some(Rectangle::from_size(area.size))
+        } else if native.sized_by_app() {
             let at = native.free.filter(|_| native.layout == Layout::Free);
             native.natural_size().map(|size| wm::natural(size, at, parent, area.size, bars))
         } else {
@@ -1152,6 +1238,7 @@ impl State {
             return;
         }
         self.change(id, |n| {
+            n.fullscreen = false;
             if n.layout == Layout::Max {
                 n.layout = n.back.take().unwrap_or(n.float);
             } else {
@@ -1168,7 +1255,25 @@ impl State {
         self.change(id, |n| {
             n.back = (layout == Layout::Max).then_some(n.float);
             n.layout = layout;
+            n.fullscreen = false;
         });
+    }
+
+    /// Fills the whole screen with the window, with no title bar, top bar or dock, until its app
+    /// or the person asks for it back.
+    pub fn set_fullscreen(&mut self, id: u32, on: bool) {
+        if self.native(id).is_none_or(|n| n.fullscreen == on) {
+            return;
+        }
+        self.change(id, |n| n.fullscreen = on);
+        if let Some(n) = self.native(id).filter(|n| n.view) {
+            let state = Event::State { max: n.max, square: n.square, fullscreen: n.fullscreen };
+            self.bridge.event_for(id, &state);
+        }
+        if on {
+            self.raise(id);
+        }
+        self.reveal = false;
     }
 
     pub fn place_free(&mut self, id: u32, rect: Rect) {
@@ -1177,6 +1282,7 @@ impl State {
             n.float = Layout::Free;
             n.free = Some(rect);
             n.back = None;
+            n.fullscreen = false;
         });
     }
 
@@ -1225,6 +1331,7 @@ impl State {
                 back: n.back,
                 minimized: n.minimized,
                 frame: n.rect.map(area),
+                fullscreen: n.fullscreen,
             })
             .collect();
         Event::Windows { windows, focused: self.focused_window() }
@@ -1262,7 +1369,7 @@ impl State {
                 let header = self
                     .headers
                     .iter_mut()
-                    .find(|h| h.owner == native.id)
+                    .find(|h| h.owner == native.id && native.headed())
                     .map(|h| std::mem::take(&mut h.last_frame))
                     .unwrap_or_default();
                 let framed = native.framed && self.chrome.is_some();
@@ -1270,8 +1377,8 @@ impl State {
                     frame: std::mem::take(&mut native.last_frame),
                     header,
                     rect,
-                    panel: (native.view || framed) && !native.max,
-                    clip: (framed && !native.max).then(|| crate::frame::content(rect)),
+                    panel: (native.view || framed) && !native.square,
+                    clip: (framed && !native.square).then(|| crate::frame::content(rect)),
                     at: std::time::Instant::now(),
                 });
             }
@@ -1436,7 +1543,7 @@ impl State {
             }
         }
         for native in shown() {
-            if let (true, Some(rect)) = (native.framed, native.rect) {
+            if let (true, Some(rect)) = (native.headed(), native.rect) {
                 if let Some(header) = self.headers.iter().find(|h| h.owner == native.id) {
                     let local = pos - rect.loc.to_f64();
                     if header.input.iter().any(|r| r.to_f64().contains(local)) {
@@ -1447,7 +1554,7 @@ impl State {
                     }
                 }
             }
-            let inside = if native.framed {
+            let inside = if native.headed() {
                 native.rect.and_then(|rect| frame::part(rect, native.max, pos)).is_some()
             } else if native.view || native.decorated() {
                 native.rect.is_some_and(|r| r.to_f64().contains(pos))
@@ -1477,7 +1584,7 @@ impl State {
     }
 
     fn frame_under(&self, native: &Native, pos: Point<f64, Logical>) -> Option<Hit> {
-        if native.framed {
+        if native.headed() {
             let part = frame::part(native.rect?, native.max, pos)?;
             if part != Part::Content {
                 return Some((Target::Frame(native.id, part), None));
@@ -1567,6 +1674,8 @@ impl State {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         }
+        self.release_pointer();
+        self.constrain();
     }
 }
 

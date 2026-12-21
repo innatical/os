@@ -9,11 +9,12 @@ use smithay::{
         drm::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
             compositor::{DrmCompositor, FrameFlags},
+            VrrSupport,
             exporter::gbm::GbmFramebufferExporter,
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{ImportDma, gles::GlesRenderer},
+        renderer::{ImportDma, PresentationMode, gles::GlesRenderer},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{all_gpus, primary_gpu},
     },
@@ -44,6 +45,8 @@ struct Screen {
     output: Output,
     compositor: Compositor,
     crtc: crtc::Handle,
+    /// Whether the screen can change its refresh rate to match a full screen game, and does now.
+    vrr: Option<bool>,
     pending: bool,
     modes: Vec<control::Mode>,
 }
@@ -70,8 +73,23 @@ impl Backend {
         if screen.pending {
             return;
         }
+        let covered = state.cover(&screen.output).is_some();
+        if let Some(vrr) = screen.vrr.filter(|on| *on != covered) {
+            match screen.compositor.use_vrr(!vrr) {
+                Ok(()) => screen.vrr = Some(!vrr),
+                Err(e) => {
+                    tracing::warn!("couldn't change the refresh rate: {e:?}");
+                    screen.vrr = None;
+                }
+            }
+        }
+        let (flags, mode) = match (covered, state.tears(&screen.output)) {
+            (true, true) => (FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY, PresentationMode::Async),
+            (true, false) => (FrameFlags::DEFAULT, PresentationMode::VSync),
+            (false, _) => (FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT, PresentationMode::VSync),
+        };
         let elements = state.render_elements(&mut self.renderer, &screen.output);
-        match screen.compositor.render_frame(&mut self.renderer, &elements, CLEAR, FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT) {
+        match screen.compositor.render_frame(&mut self.renderer, &elements, CLEAR, flags, mode) {
             Ok(frame) if !frame.is_empty => match screen.compositor.queue_frame(()) {
                 Ok(()) => screen.pending = true,
                 Err(e) => tracing::warn!("queue frame failed: {e}"),
@@ -191,6 +209,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
                 subpixel: Subpixel::Unknown,
                 make: make.unwrap_or_else(|| "Unknown".into()),
                 model: model.unwrap_or_else(|| "Unknown".into()),
+                serial_number: "Unknown".into(),
             },
         );
         let output_mode = Mode::from(mode);
@@ -207,15 +226,24 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
             surface,
             None,
             GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
-            GbmFramebufferExporter::new(gbm.clone(), render_node),
+            GbmFramebufferExporter::new(gbm.clone(), render_node.into()),
             [Fourcc::Argb8888, Fourcc::Xrgb8888],
             renderer.egl_context().dmabuf_render_formats().clone(),
             drm.cursor_size(),
             Some(gbm.clone()),
         )?;
+        let vrr = matches!(compositor.vrr_supported(connector.handle()), Ok(VrrSupport::Supported)).then_some(false);
+        tracing::info!(name, vrr = vrr.is_some(), "variable refresh rate");
         x += crate::settings::logical_size(&output).map_or(0, |s| s.w);
         used.push(crtc);
-        screens.push(Screen { output, compositor, crtc, pending: false, modes: connector.modes().to_vec() });
+        screens.push(Screen {
+            output,
+            compositor,
+            crtc,
+            vrr,
+            pending: false,
+            modes: connector.modes().to_vec(),
+        });
     }
     if screens.is_empty() {
         return Err("couldn't drive any screen".into());
@@ -240,6 +268,13 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     state.session = Some(session);
 
     let backend = Rc::new(RefCell::new(Backend { drm, renderer, screens }));
+    let redraws = backend.clone();
+    state.redraw = Some(Rc::new(move |state, output| {
+        let mut backend = redraws.borrow_mut();
+        if let Some(index) = backend.screens.iter().position(|s| s.output == *output) {
+            backend.render_screen(index, state);
+        }
+    }));
     let importer = backend.clone();
     state.import_dmabuf = Some(Box::new(move |dmabuf| importer.borrow_mut().renderer.import_dmabuf(dmabuf, None).is_ok()));
 

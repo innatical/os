@@ -101,16 +101,37 @@ impl State {
         elements
     }
 
+    /// The full screen window that covers all of `output` and has settled there, so nothing behind
+    /// it needs drawing and what it draws can go to the screen as it is.
+    pub fn cover(&self, output: &Output) -> Option<u32> {
+        let area = Rectangle::new(output.current_location(), crate::settings::logical_size(output)?);
+        let front = self.natives.iter().rev().find(|n| n.shown() && n.rect.is_some_and(|r| r.overlaps(area)))?;
+        let settled = front.glide.is_none_or(|(_, at)| at.elapsed() >= crate::state::GLIDE)
+            && front.appeared.is_some_and(|at| at.elapsed() >= GROW.max(APPEAR))
+            && front.shown_at.is_some_and(|at| at.elapsed() >= REVEAL);
+        (!self.locked && front.fullscreen && front.rect == Some(area) && settled).then_some(front.id)
+    }
+
+    /// Whether the game covering `output` asked to tear rather than wait for the screen.
+    pub fn tears(&self, output: &Output) -> bool {
+        let Some(native) = self.cover(output).and_then(|id| self.native(id)) else { return false };
+        native.window.toplevel().is_some_and(|t| crate::tearing::wants_tearing(t.wl_surface()))
+    }
+
     pub fn render_elements(&mut self, renderer: &mut GlesRenderer, output: &Output) -> Vec<OutputElement> {
         let scale = Scale::from(output.current_scale().fractional_scale());
         let origin = output.current_location();
         let primary = self.outputs.first() == Some(output);
         let collapsing = |n: &crate::state::Native| n.collapsing.is_some_and(|at| at.elapsed() < COLLAPSE);
         let locked = self.locked;
-        let shown: Vec<usize> = (0..self.natives.len())
+        let cover = self.cover(output);
+        let mut shown: Vec<usize> = (0..self.natives.len())
             .rev()
             .filter(|&i| !locked && (self.natives[i].shown() || collapsing(&self.natives[i])))
             .collect();
+        if let Some(front) = cover.and_then(|id| shown.iter().position(|&i| self.natives[i].id == id)) {
+            shown.truncate(front + 1);
+        }
         let mut elements: Vec<Element> = self.cursor_elements(renderer, scale);
         for &index in &shown {
             elements.extend(self.popup_elements(renderer, index, scale));
@@ -134,11 +155,11 @@ impl State {
         for &index in &shown {
             elements.extend(self.native_elements(renderer, index, scale, (origin, height)));
         }
-        if let (Some(shell), true) = (&self.shell, primary) {
+        if let (Some(shell), true, None) = (&self.shell, primary, cover) {
             elements.extend(fullscreen_elements(shell, renderer, origin, scale).into_iter().map(Element::Surface));
         }
 
-        let size = crate::settings::logical_size(output);
+        let size = crate::settings::logical_size(output).filter(|_| cover.is_none());
         if let (Some(wallpaper), Some(size)) = (&self.wallpaper, size) {
             let (w, h) = (wallpaper.size.w as f64, wallpaper.size.h as f64);
             let cover = (size.w as f64 / w).max(size.h as f64 / h);
@@ -225,7 +246,7 @@ impl State {
         let has_content = !content.is_empty();
         let framed_view = {
             let native = &self.natives[index];
-            native.view && !native.max && native.rect.is_some() && self.chrome.is_some() && self.shaders.is_some()
+            native.view && !native.square && native.rect.is_some() && self.chrome.is_some() && self.shaders.is_some()
         };
         if has_content {
             // Kept so the window can still fade away if its app quits without being asked.
@@ -243,7 +264,7 @@ impl State {
         }
         let header_drawn = {
             let native = &self.natives[index];
-            !native.framed
+            !native.headed()
                 || self.headers.iter().any(|h| h.owner == native.id && h.drawn && native.rect.is_some_and(|r| h.window.geometry().size == r.size))
         };
         let native = &mut self.natives[index];
@@ -358,7 +379,7 @@ impl State {
         };
         let content_rect = native.content();
         let surface_size = native.window.geometry().size;
-        let framed = native.framed;
+        let framed = native.headed();
         let moved = move |element: WaylandSurfaceRenderElement<GlesRenderer>| -> frame::Moved {
             match (gliding.or(held), content_rect) {
                 (Some(shown), Some(content)) => {
@@ -396,7 +417,7 @@ impl State {
         };
         if let (true, Some(shaders), Some(rect)) = (cropping, &self.shaders, native.rect) {
             let rect = held.unwrap_or(rect);
-            let max = native.max;
+            let max = native.square;
             elements.extend(cut(content, shaders, fit(rect), !max));
             if framed_view {
                 let Some(chrome) = &self.chrome else { return elements };
@@ -424,12 +445,12 @@ impl State {
             elements.extend(pieces.shadow.map(Element::Pixel));
             return elements;
         }
-        if let (true, false, Some(shaders), Some(rect)) = (native.view, native.max, &self.shaders, native.rect) {
+        if let (true, false, Some(shaders), Some(rect)) = (native.view, native.square, &self.shaders, native.rect) {
             elements.extend(content.into_iter().map(Element::Moved));
             elements.push(Element::Pixel(frame::faded_shadow(shaders, fit(rect), alpha)));
             return elements;
         }
-        let (Some(chrome), Some(shaders), true, Some(frame)) = (&self.chrome, &self.shaders, native.framed, native.rect) else {
+        let (Some(chrome), Some(shaders), true, Some(frame)) = (&self.chrome, &self.shaders, native.headed(), native.rect) else {
             elements.extend(content.into_iter().map(Element::Moved));
             return elements;
         };
@@ -466,7 +487,7 @@ impl State {
                 .collect();
             self.headers[at_header].last_frame = kept;
         }
-        let max = native.max;
+        let max = native.square;
         let clip = frame::content(fit(frame)).to_physical_precise_round(scale);
         let (origin, height) = screen;
         let local = Rectangle::new(clip.loc - origin.to_physical_precise_round(scale), clip.size);
@@ -494,7 +515,10 @@ impl State {
             return;
         };
         let area = Rectangle::new(output.current_location(), size);
-        let visible = |n: &&crate::state::Native| n.shown() && n.rect.is_some_and(|r| r.overlaps(area));
+        let cover = self.cover(output);
+        let visible = |n: &&crate::state::Native| {
+            n.shown() && n.rect.is_some_and(|r| r.overlaps(area)) && cover.is_none_or(|id| n.id == id)
+        };
         let headers = self
             .headers
             .iter()
@@ -502,7 +526,9 @@ impl State {
             .map(|h| &h.window);
         let placed = self.natives.iter().filter(visible).map(|n| &n.window).chain(headers);
         let primary = self.outputs.first() == Some(output);
-        let fullscreen = self.shell.iter().chain(self.layers.iter().map(|l| &l.window)).filter(|_| primary);
+        let shell = self.shell.iter().filter(|_| cover.is_none());
+        let layers = self.layers.iter().filter(|l| cover.is_none() || self.layer_shown(l)).map(|l| &l.window);
+        let fullscreen = shell.chain(layers).filter(|_| primary);
         for window in fullscreen.chain(placed) {
             window.send_frame(output, self.start.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
         }

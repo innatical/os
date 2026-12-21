@@ -121,6 +121,7 @@ pub enum Request {
     Close { id: Option<u32> },
     Minimize { id: Option<u32> },
     Maximize { id: Option<u32> },
+    Fullscreen { id: Option<u32> },
     Restore { id: Option<u32> },
     Snap { id: Option<u32>, layout: Layout },
     Move,
@@ -433,13 +434,22 @@ pub struct WindowState {
     pub back: Option<Layout>,
     pub minimized: bool,
     pub frame: Option<Area>,
+    #[serde(default)]
+    pub fullscreen: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Windows { windows: Vec<WindowState>, focused: Option<u32> },
-    State { max: bool },
+    State {
+        max: bool,
+        /// Drawn edge to edge with square corners, like when it's full screen or the screen is small.
+        #[serde(default)]
+        square: bool,
+        #[serde(default)]
+        fullscreen: bool,
+    },
     Route { route: String },
     Shortcut { name: String },
     Layer { name: String, id: u32 },
@@ -457,6 +467,10 @@ pub struct FrameState {
     pub app_id: Option<String>,
     pub app: Option<String>,
     pub max: bool,
+    #[serde(default)]
+    pub square: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
     pub focused: bool,
 }
 

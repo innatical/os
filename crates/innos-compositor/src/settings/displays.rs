@@ -1,6 +1,5 @@
 use innos_desktop_protocol::{Display, DisplayMode};
 use smithay::{
-    delegate_fractional_scale,
     output::{Mode, Output, Scale as OutputScale},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Physical, Size},
@@ -128,7 +127,6 @@ impl FractionalScaleHandler for State {
     }
 }
 
-delegate_fractional_scale!(State);
 
 #[cfg(test)]
 mod tests {

@@ -10,6 +10,7 @@ dist
 /packaging/sign/node_modules
 /scripts/sign/node_modules
 /.gpui
+/.smithay
 /crates/innos-ui/target
 /.icons
 /crates/innos-ui/src/fa_icons.rs

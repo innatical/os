@@ -68,7 +68,7 @@ case "${target:-linux-$(uname -m)}" in
 esac
 case "${INNOS_FLAVOR:-server}" in
     server) archive=innos-server-linux-$arch.tar.gz flags="-p innos-server" ;;
-    desktop) archive=innos-desktop-linux-$arch.tar.gz flags="-p innos-desktop --no-default-features --features daemon --bin innos" ;;
+    desktop) archive=innos-desktop-linux-$arch.tar.gz flags="-p innos-desktop --bin innos" ;;
     *) echo "INNOS_FLAVOR is server or desktop" >&2; exit 1 ;;
 esac
 image=innos-release-build

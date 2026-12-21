@@ -32,10 +32,13 @@ impl Bars {
 
 pub fn frame_for(layout: Layout, free: Option<Rect>, view: Size<i32, Logical>, bars: Bars) -> Rect {
     let (vw, vh) = (view.w, view.h);
-    if compact(view) || layout == Layout::Max {
+    if compact(view) {
         return rect(0, bars.top, vw, vh - bars.top);
     }
     let top = bars.top.max(GAP);
+    if layout == Layout::Max {
+        return rect(GAP, top, vw - GAP * 2, vh - top - GAP);
+    }
     let half = (vw - GAP * 3) / 2;
     let tall = vh - top - bars.dock;
     let short = (tall - GAP) / 2;

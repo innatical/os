@@ -3,10 +3,12 @@ use smithay::{
         allocator::dmabuf::Dmabuf,
         renderer::{sync::Fence, utils::on_commit_buffer_handler},
     },
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_drm_syncobj, delegate_output, delegate_seat, delegate_shm,
-    delegate_kde_decoration, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
-    input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
+    input::{
+        Seat, SeatHandler, SeatState,
+        dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
+        pointer::{CursorImageStatus, Focus},
+    },
     reexports::{
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
@@ -18,7 +20,7 @@ use smithay::{
         wayland_server::WEnum,
         wayland_server::{
             Client, Resource,
-            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
     utils::Serial,
@@ -34,7 +36,7 @@ use smithay::{
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
-                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
                 set_data_device_focus,
             },
         },
@@ -90,6 +92,7 @@ impl CompositorHandler for State {
             if let Some(window) = self.window_for_root(&root) {
                 window.on_commit();
             }
+            self.committed_fullscreen(&root);
         }
 
         if let Some(header) = self.headers.iter_mut().find(|h| h.window.toplevel().is_some_and(|t| t.wl_surface() == surface)) {
@@ -171,13 +174,24 @@ impl SelectionHandler for State {
 }
 
 impl DataDeviceHandler for State {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
     }
 }
 
-impl ClientDndGrabHandler for State {}
-impl ServerDndGrabHandler for State {}
+impl WaylandDndGrabHandler for State {
+    fn dnd_requested<S: Source>(&mut self, source: S, _icon: Option<WlSurface>, seat: Seat<Self>, serial: Serial, type_: GrabType) {
+        let pointer = seat.get_pointer().filter(|_| matches!(type_, GrabType::Pointer));
+        let Some((pointer, start)) = pointer.and_then(|p| p.grab_start_data().map(|start| (p, start))) else {
+            source.cancel();
+            return;
+        };
+        pointer.set_grab(self, DnDGrab::new_pointer(&self.display, start, source, seat), serial, Focus::Keep);
+    }
+}
+
+impl DndGrabHandler for State {}
+
 impl OutputHandler for State {}
 
 impl XdgShellHandler for State {
@@ -231,6 +245,24 @@ impl XdgShellHandler for State {
     fn minimize_request(&mut self, surface: ToplevelSurface) {
         self.wants(&surface, "minimize");
     }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<wl_output::WlOutput>) {
+        let screen = output.and_then(|o| smithay::output::Output::from_resource(&o)).and_then(|o| self.outputs.iter().position(|x| *x == o));
+        if let (Some(screen), Some(native)) = (screen, self.natives.iter_mut().find(|n| n.window.toplevel() == Some(&surface))) {
+            native.screen = screen;
+        }
+        self.wants(&surface, "fullscreen");
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.wants(&surface, "unfullscreen");
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
 }
 
 impl State {
@@ -262,6 +294,8 @@ impl State {
             "minimize" => self.minimize(id),
             "maximize" if !max => self.toggle_max(id),
             "unmaximize" if max => self.toggle_max(id),
+            "fullscreen" => self.set_fullscreen(id, true),
+            "unfullscreen" => self.set_fullscreen(id, false),
             _ => {}
         }
     }
@@ -299,6 +333,12 @@ impl XdgDecorationHandler for State {
         self.asked_own.remove(&toplevel.wl_surface().id());
         let own = self.draws_own_title_bar(toplevel.wl_surface());
         self.set_decoration(&toplevel, own);
+    }
+
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        self.asked_own.remove(&toplevel.wl_surface().id());
+        let own = self.draws_own_title_bar(toplevel.wl_surface());
+        self.decorate(toplevel.wl_surface(), !own);
     }
 }
 
@@ -341,14 +381,4 @@ impl DrmSyncobjHandler for State {
     }
 }
 
-delegate_compositor!(State);
-delegate_drm_syncobj!(State);
-delegate_shm!(State);
-delegate_dmabuf!(State);
-delegate_seat!(State);
-delegate_data_device!(State);
-delegate_output!(State);
-delegate_xdg_shell!(State);
-delegate_xdg_decoration!(State);
-delegate_kde_decoration!(State);
-delegate_viewporter!(State);
+smithay::delegate_dispatch2!(State);

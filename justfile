@@ -14,7 +14,7 @@ default:
 gpui:
     ./scripts/gpui.sh
 
-# Save .gpui edits to the patch
+# Save .gpui commits to patches/gpui
 gpui-save:
     ./scripts/gpui.sh save
 
@@ -22,7 +22,7 @@ gpui-save:
 smithay:
     ./scripts/smithay.sh
 
-# Save .smithay edits to the patch
+# Save .smithay commits to patches/smithay
 smithay-save:
     ./scripts/smithay.sh save
 

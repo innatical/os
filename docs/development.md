@@ -17,7 +17,9 @@
 | `scripts/`, `patches/` | Build scripts and the gpui and smithay patches |
 | `docker/`, `packaging/` | Build and test containers, release packaging |
 
-There are three Cargo workspaces. The root one builds `innos-core` and `innos-server` by default. The GPUI crates have their own, rooted at `crates/innos-ui`: run cargo inside one, or pass `--manifest-path crates/innos-ui/Cargo.toml`. They need `.gpui`, which `just gpui` makes from crates.io plus `patches/gpui.patch`. The compositor has its own too, in `crates/innos-compositor`. It needs `.smithay`, which `just smithay` makes from a smithay commit plus `patches/smithay.patch`.
+There are three Cargo workspaces. The root one builds `innos-core` and `innos-server` by default. The GPUI crates have their own, rooted at `crates/innos-ui`: run cargo inside one, or pass `--manifest-path crates/innos-ui/Cargo.toml`. They need `.gpui`, which `just gpui` makes from the pinned gpui release plus the patches in `patches/gpui`. The compositor has its own too, in `crates/innos-compositor`. It needs `.smithay`, which `just smithay` makes from a smithay commit plus the patches in `patches/smithay`.
+
+Each patch is one commit in `.gpui` or `.smithay`, so a change stays separate from the others. Commit your edits there, then run `just gpui-save` or `just smithay-save` to write every commit back as its own patch. Saving refuses uncommitted edits.
 
 ## Build
 

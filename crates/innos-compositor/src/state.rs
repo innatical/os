@@ -354,6 +354,9 @@ pub struct State {
     _viewporter: smithay::wayland::viewporter::ViewporterState,
     _relative_pointer: smithay::wayland::relative_pointer::RelativePointerManagerState,
     _pointer_constraints: smithay::wayland::pointer_constraints::PointerConstraintsState,
+    pub pacing: crate::pacing::Pacing,
+    pub inhibit: crate::inhibit::Inhibit,
+    pub leasing: Option<crate::lease::Leasing>,
     pub seat_state: SeatState<State>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -433,6 +436,9 @@ impl State {
                 crate::tearing::init(&dh);
                 smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(&dh)
             },
+            pacing: crate::pacing::Pacing::new(&dh),
+            inhibit: crate::inhibit::Inhibit::new(&dh, event_loop.handle()),
+            leasing: None,
             data_device_state: DataDeviceState::new::<Self>(&dh),
             popups: PopupManager::default(),
             seat_state,

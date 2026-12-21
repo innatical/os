@@ -27,6 +27,8 @@ enum Shortcut {
     Clipboard,
     Lock,
     Fullscreen,
+    /// Takes the desktop's shortcuts back from an app that captures every key.
+    Release,
     Left,
     Right,
     Up,
@@ -37,20 +39,22 @@ const VT_ACTIVATE: libc::c_ulong = 0x5606;
 const VT_FIRST: u32 = 0x1008_fe01;
 const VT_LAST: u32 = 0x1008_fe0c;
 
-fn shortcut(modifiers: &ModifiersState, sym: Keysym, latin: Keysym) -> Option<Shortcut> {
+fn shortcut(modifiers: &ModifiersState, sym: Keysym, latin: Keysym, inhibited: bool) -> Option<Shortcut> {
     if (VT_FIRST..=VT_LAST).contains(&sym.raw()) {
         return Some(Shortcut::Vt((sym.raw() - VT_FIRST + 1) as i32));
     }
     if modifiers.logo {
         let alone = !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
         return match (alone, sym, latin) {
-            (true, Keysym::space, _) => Some(Shortcut::Search),
+            (true, Keysym::Escape, _) => Some(Shortcut::Release),
             (true, _, Keysym::l | Keysym::L) => Some(Shortcut::Lock),
+            _ if inhibited => None,
+            (true, Keysym::space, _) => Some(Shortcut::Search),
             (false, _, Keysym::f | Keysym::F) if modifiers.ctrl && !modifiers.alt && !modifiers.shift => Some(Shortcut::Fullscreen),
             _ => None,
         };
     }
-    if !modifiers.ctrl || !modifiers.alt || modifiers.shift {
+    if inhibited || !modifiers.ctrl || !modifiers.alt || modifiers.shift {
         return None;
     }
     Some(match sym {
@@ -89,6 +93,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 impl State {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }) {
+            self.active();
+        }
         match event {
             InputEvent::Keyboard { event } => {
                 let keyboard = self.seat.get_keyboard().unwrap();
@@ -100,10 +107,11 @@ impl State {
                     keyboard.input_forward(self, code, state, serial, time, true);
                     return;
                 }
-                let copy = self.copy_with_super();
+                let inhibited = self.shortcuts_inhibited();
+                let copy = self.copy_with_super() && !inhibited;
                 let result = keyboard.input::<Pressed, _>(self, code, state, serial, time, |_, modifiers, handle| {
                     let latin = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(handle.modified_sym());
-                    match shortcut(modifiers, handle.modified_sym(), latin) {
+                    match shortcut(modifiers, handle.modified_sym(), latin, inhibited) {
                         Some(shortcut) => FilterResult::Intercept(Pressed::Shortcut(pressed.then_some(shortcut))),
                         None if copy && pressed && copy_key(modifiers, latin) => FilterResult::Intercept(Pressed::Copy(*modifiers)),
                         None => FilterResult::Forward,
@@ -247,6 +255,9 @@ impl State {
             return;
         }
         let Some(id) = self.focused_window() else { return };
+        if let Shortcut::Release = shortcut {
+            return self.toggle_shortcuts_inhibit();
+        }
         if let Shortcut::Fullscreen = shortcut {
             let on = self.native(id).is_some_and(|n| !n.fullscreen);
             return self.set_fullscreen(id, on);
@@ -267,7 +278,7 @@ impl State {
                     n.back = None;
                 }),
             },
-            Shortcut::Search | Shortcut::Clipboard | Shortcut::Lock | Shortcut::Fullscreen | Shortcut::Vt(_) => {}
+            Shortcut::Search | Shortcut::Clipboard | Shortcut::Lock | Shortcut::Fullscreen | Shortcut::Release | Shortcut::Vt(_) => {}
         }
     }
 }

@@ -40,9 +40,9 @@ previous() {
 
 common='crates/innos-(core|sdk)/|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
 server_inputs="^($common|crates/innos-(server|cli)/)"
-desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd)/|docker/desktop/|image/|patches/smithay\.patch$|scripts/(r2|smithay)\.sh$)"
+desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
 client_inputs='^(crates/innos-(cli|core)/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/release\.sh$|\.github/workflows/release\.yml$)'
-installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|crates/innos-core/src/os\.pub$|patches/gpui\.patch$|scripts/(gpui|icons|installer-)|rust-toolchain\.toml$|packaging/sign/|\.github/workflows/installer\.yml$)'
+installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|crates/innos-core/src/os\.pub$|patches/gpui/|scripts/(gpui|icons|installer-)|rust-toolchain\.toml$|packaging/sign/|\.github/workflows/installer\.yml$)'
 elsewhere='^(docs/|dev/|just/|justfile$|compose\.yaml$|[^/]*\.md$|crates/innos-(ui|ui-client|desktop-ui|server-ui)/|docker/(native/|build-local\.sh$|cluster\.sh$|start\.sh$)|scripts/|\.github/)'
 
 unknown() {

@@ -74,7 +74,7 @@ void main() {
     vec4 color = texture2D(tex, v_coords);
     float grey = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
     color.rgb = mix(vec3(grey), color.rgb, saturate);
-    float keep = edge.y > 0.0 ? clamp((v_coords.x - edge.x) / edge.y, 0.0, 1.0) : 1.0;
+    float keep = edge.y > 0.0 ? clamp((edge.x - v_coords.x) / edge.y, 0.0, 1.0) : 1.0;
     keep = keep * keep * (3.0 - 2.0 * keep);
     gl_FragColor = vec4(color.rgb, 1.0) * alpha * keep;
 }
@@ -307,7 +307,7 @@ impl RenderElement<GlesRenderer> for Shown {
         _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), GlesError> {
         let size = self.texture.size().to_f64();
-        let start = src.loc.x / size.w;
+        let end = (src.loc.x + src.size.w) / size.w;
         let feather = if self.area.size.w > 0 { self.feather as f64 * (src.size.w / size.w) / self.area.size.w as f64 } else { 0.0 };
         frame.render_texture_from_to(
             &self.texture,
@@ -320,7 +320,7 @@ impl RenderElement<GlesRenderer> for Shown {
             Some(&self.program),
             &[
                 Uniform::new("saturate", UniformValue::_1f(self.saturate)),
-                Uniform::new("edge", UniformValue::_2f(start as f32, feather as f32)),
+                Uniform::new("edge", UniformValue::_2f(end as f32, feather as f32)),
             ],
         )
     }

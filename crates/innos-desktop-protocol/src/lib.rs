@@ -382,7 +382,7 @@ pub struct DockSpot {
     pub area: Area,
 }
 
-/// Blurs what's behind `area`, fading in over `feather` pixels from its left edge.
+/// Blurs what's behind `area`, fading in over `feather` pixels from its right edge.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub struct Backdrop {
     pub area: Area,

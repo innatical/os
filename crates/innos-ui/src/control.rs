@@ -20,8 +20,8 @@ use crate::{
 };
 
 pub const WIDTH: f32 = 380.;
-pub const RIGHT: f32 = 28.;
-/// How far from the right edge the blur behind is at full strength, and where it has faded out.
+pub const LEFT: f32 = 28.;
+/// How far from the left edge the blur behind is at full strength, and where it has faded out.
 pub const BLUR_SOLID: f32 = 412.;
 pub const BLUR_GONE: f32 = 520.;
 pub const BLUR: f32 = 18.;
@@ -621,17 +621,17 @@ impl Render for ControlCenter {
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let reach = BLUR_GONE.min(width);
-        self.blur(Some(Bounds::new(point(px(width - reach), px(0.)), gpui::size(px(reach), viewport.height))), cx);
+        self.blur(Some(Bounds::new(point(px(0.), px(0.)), gpui::size(px(reach), viewport.height))), cx);
         let tint = theme.background.alpha(if theme.dark { 0.30 } else { 0.26 });
         let reach = TINT_GONE.min(width);
         let veil = div()
             .absolute()
             .top_0()
             .bottom_0()
-            .right_0()
+            .left_0()
             .w(px(reach))
             .bg(linear_gradient(
-                90.,
+                270.,
                 linear_color_stop(tint.alpha(0.), 0.),
                 linear_color_stop(tint, (reach - TINT_SOLID) / reach),
             ));
@@ -641,13 +641,13 @@ impl Render for ControlCenter {
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .right_0()
+                .left_0()
                 .w(px(BLUR_GONE.min(width)))
                 .child(
                     gpui::canvas(
                         |_, _, _| {},
                         move |bounds, _, window, _| {
-                            window.paint_backdrop_blur_faded(bounds, gpui::Corners::default(), px(BLUR), px(0.), px(fade))
+                            window.paint_backdrop_blur_faded(bounds, gpui::Corners::default(), px(BLUR), px(0.), px(-fade))
                         },
                     )
                     .size_full(),
@@ -658,7 +658,7 @@ impl Render for ControlCenter {
             .absolute()
             .top(px(TOP))
             .bottom(px(BOTTOM))
-            .right(px(RIGHT))
+            .left(px(LEFT))
             .w(px(WIDTH))
             .flex()
             .flex_col()
@@ -672,7 +672,7 @@ impl Render for ControlCenter {
             .child(self.toggles(&theme, cx))
             .children(self.sliders(&theme, window, cx))
             .child(div().mt_2().flex_1().min_h_0().flex().flex_col().child(self.notifications(&theme, cx)));
-        let slide = |el: gpui::Stateful<gpui::Div>, t: f32| el.opacity(t).mr(px(-24. * (1. - t)));
+        let slide = |el: gpui::Stateful<gpui::Div>, t: f32| el.opacity(t).ml(px(-24. * (1. - t)));
         let column = if self.opened.moved() {
             slide(column, 0.)
                 .with_animation(("control-in", self.opened.generation), motion::spring(), move |el, t| slide(el, t))
@@ -688,7 +688,7 @@ impl Render for ControlCenter {
                     cx.notify();
                 });
             };
-            let at = point(viewport.width - px(RIGHT), px(TOP + 48.));
+            let at = point(px(LEFT + WIDTH - 224.), px(TOP + 48.));
             div()
                 .absolute()
                 .inset_0()

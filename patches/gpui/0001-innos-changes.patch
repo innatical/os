@@ -1,3 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: innos <innos@localhost>
+Date: Sun, 20 Dec 2026 19:53:23 -0800
+Subject: [PATCH] innos changes
+
+Backdrop blur, gestures, Wayland window and web event changes for innos.
+---
+ crates/gpui/src/color.rs                      |   5 +
+ crates/gpui/src/gestures.rs                   |  14 +-
+ crates/gpui/src/scene.rs                      | 119 ++-
+ crates/gpui/src/style.rs                      |  21 +-
+ crates/gpui/src/styled.rs                     |   6 +
+ crates/gpui/src/window.rs                     | 277 ++++-
+ crates/gpui_platform_apple/Cargo.toml         |   1 +
+ .../src/gpui_platform_apple.rs                |   1 +
+ crates/gpui_platform_apple/src/metal_blur.rs  | 488 +++++++++
+ .../gpui_platform_apple/src/metal_renderer.rs | 631 ++++++++++--
+ crates/gpui_platform_apple/src/shaders.metal  | 178 +++-
+ .../src/linux/wayland/client.rs               |  39 +-
+ .../src/linux/wayland/window.rs               | 302 ++++--
+ crates/gpui_platform_web/src/events.rs        |  17 +-
+ crates/gpui_platform_web/src/window.rs        |   9 +
+ .../src/directx_renderer.rs                   |   2 +
+ crates/gpui_renderer_wgpu/src/blur.wgsl       | 220 ++++
+ .../src/gpui_renderer_wgpu.rs                 |   1 +
+ crates/gpui_renderer_wgpu/src/shaders.wgsl    |  51 +-
+ crates/gpui_renderer_wgpu/src/wgpu_blur.rs    | 635 ++++++++++++
+ crates/gpui_renderer_wgpu/src/wgpu_context.rs |   6 +-
+ .../gpui_renderer_wgpu/src/wgpu_renderer.rs   | 971 +++++++++++++++---
+ 22 files changed, 3623 insertions(+), 371 deletions(-)
+ create mode 100644 crates/gpui_platform_apple/src/metal_blur.rs
+ create mode 100644 crates/gpui_renderer_wgpu/src/blur.wgsl
+ create mode 100644 crates/gpui_renderer_wgpu/src/wgpu_blur.rs
+
 diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
 index 3bd893f..1f8b023 100644
 --- a/crates/gpui/src/color.rs
@@ -76,7 +110,7 @@ index 24062d2..d688fdd 100644
              return Point::default();
          };
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
-index b9f2d82..5419e8c 100644
+index b9f2d82..a226039 100644
 --- a/crates/gpui/src/scene.rs
 +++ b/crates/gpui/src/scene.rs
 @@ -64,6 +64,8 @@ pub struct Scene {
@@ -261,7 +295,7 @@ index b9f2d82..5419e8c 100644
          }
      }
  }
-@@ -880,6 +936,64 @@ impl From<Quad> for Primitive {
+@@ -880,6 +936,65 @@ impl From<Quad> for Primitive {
      }
  }
  
@@ -269,7 +303,8 @@ index b9f2d82..5419e8c 100644
 +/// `fade`, the blur weakens to nothing over that distance above the bottom of its bounds (or,
 +/// when negative, below the top),
 +/// halving in radius at even steps, like stacked CSS blur layers doubling toward the top.
-+/// A nonzero `fade_left` also weakens it to nothing over that distance toward its left edge.
++/// A nonzero `fade_left` also weakens it to nothing over that distance toward its left edge (or,
++/// when negative, its right edge).
 +#[derive(Debug, Copy, Clone)]
 +#[repr(C)]
 +#[expect(missing_docs)]
@@ -416,7 +451,7 @@ index b9c7cc8..633ad6e 100644
      fn border_dashed(mut self) -> Self {
          self.style().border_style = Some(BorderStyle::Dashed);
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 1e993e6..76fe6df 100644
+index 1e993e6..0b21680 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,6 +8,7 @@ use crate::subscription::SingleSubscriberSet;
@@ -529,7 +564,7 @@ index 1e993e6..76fe6df 100644
 +    }
 +
 +    /// Like [`Self::paint_backdrop_blur`], also weakening the blur to nothing over `fade_left`
-+    /// toward the left edge of its bounds.
++    /// toward the left edge of its bounds, or toward the right edge when negative.
 +    pub fn paint_backdrop_blur_faded(
 +        &mut self,
 +        bounds: Bounds<Pixels>,
@@ -2866,10 +2901,10 @@ index 56c05c8..52eb286 100644
                  format!(
 diff --git a/crates/gpui_renderer_wgpu/src/blur.wgsl b/crates/gpui_renderer_wgpu/src/blur.wgsl
 new file mode 100644
-index 0000000..56373b5
+index 0000000..da9f5e6
 --- /dev/null
 +++ b/crates/gpui_renderer_wgpu/src/blur.wgsl
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,220 @@
 +// Dual Kawase backdrop blur: halving downsamples, doubling upsamples, and a
 +// final upsample that composites into the frame through a rounded rectangle.
 +
@@ -3032,6 +3067,8 @@ index 0000000..56373b5
 +    }
 +    if (params.fade_left > 0.0) {
 +        strength *= saturate((position.x - params.bounds.x) / params.fade_left);
++    } else if (params.fade_left < 0.0) {
++        strength *= saturate((params.bounds.x + params.bounds.z - position.x) / -params.fade_left);
 +    }
 +    return strength * params.levels;
 +}

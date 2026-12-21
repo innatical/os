@@ -1,4 +1,4 @@
-use std::{cell::RefCell, error::Error, rc::Rc};
+use std::{cell::RefCell, error::Error, rc::Rc, time::Duration};
 
 use smithay::{
     backend::{
@@ -7,12 +7,17 @@ use smithay::{
         winit::{self, WinitEvent},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
-    reexports::calloop::EventLoop,
+    reexports::{
+        calloop::EventLoop,
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+    },
     utils::Transform,
-    wayland::dmabuf::DmabufFeedbackBuilder,
+    wayland::{dmabuf::DmabufFeedbackBuilder, presentation::Refresh},
 };
 
 use crate::{frame::Shaders, state::State};
+
+const FRAME: Duration = Duration::from_micros(16_667);
 
 pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<dyn Error>> {
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
@@ -56,11 +61,15 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         WinitEvent::Redraw => {
             let mut backend = backend.borrow_mut();
             let age = backend.buffer_age().unwrap_or(0);
+            state.pre_repaint(state.pacing.clock.now() + FRAME);
             let damage = match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
                     let elements = state.render_elements(renderer, &output);
                     match damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, [0.05, 0.05, 0.06, 1.0]) {
-                        Ok(result) => result.damage.cloned(),
+                        Ok(result) => {
+                            state.post_repaint(&output, &result.states);
+                            result.damage.cloned().map(|damage| (damage, state.presentation_feedback(&output, &result.states)))
+                        }
                         Err(e) => {
                             tracing::warn!("render failed: {e:?}");
                             None
@@ -72,9 +81,10 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
                     None
                 }
             };
-            if let Some(damage) = damage {
-                if let Err(e) = backend.submit(Some(&damage)) {
-                    tracing::warn!("submit failed: {e}");
+            if let Some((damage, mut feedback)) = damage {
+                match backend.submit(Some(&damage)) {
+                    Ok(()) => feedback.presented(state.pacing.clock.now(), Refresh::Fixed(FRAME), 0, Kind::empty()),
+                    Err(e) => tracing::warn!("submit failed: {e}"),
                 }
             }
             state.send_frames(&output);

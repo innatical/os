@@ -7,7 +7,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
             compositor::{DrmCompositor, FrameFlags},
             VrrSupport,
             exporter::gbm::GbmFramebufferExporter,
@@ -16,8 +16,9 @@ use smithay::{
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{ImportDma, PresentationMode, gles::GlesRenderer},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
-        udev::{all_gpus, primary_gpu},
+        udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
     },
+    desktop::utils::OutputPresentationFeedback,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
@@ -25,11 +26,13 @@ use smithay::{
             timer::{TimeoutAction, Timer},
         },
         drm::control::{self, Device as _, ModeTypeFlags, connector, crtc},
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
         input::Libinput,
         rustix::fs::OFlags,
     },
-    utils::{DeviceFd, Size, Transform},
+    utils::{DeviceFd, Monotonic, Size, Time, Transform},
     wayland::{
+        presentation::Refresh,
         dmabuf::DmabufFeedbackBuilder,
         drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
     },
@@ -37,24 +40,26 @@ use smithay::{
 
 use crate::{cursor, frame::Shaders, state::State};
 
-type Compositor = DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+type Compositor = DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Option<OutputPresentationFeedback>, DrmDeviceFd>;
 
 const CLEAR: [f32; 4] = [0.05, 0.05, 0.06, 1.0];
 
-struct Screen {
+pub(crate) struct Screen {
     output: Output,
     compositor: Compositor,
-    crtc: crtc::Handle,
+    pub(crate) crtc: crtc::Handle,
     /// Whether the screen can change its refresh rate to match a full screen game, and does now.
     vrr: Option<bool>,
     pending: bool,
+    /// When the last frame reached the screen.
+    last: Option<Time<Monotonic>>,
     modes: Vec<control::Mode>,
 }
 
-struct Backend {
-    drm: DrmDevice,
+pub(crate) struct Backend {
+    pub(crate) drm: DrmDevice,
     renderer: GlesRenderer,
-    screens: Vec<Screen>,
+    pub(crate) screens: Vec<Screen>,
 }
 
 impl Backend {
@@ -88,13 +93,20 @@ impl Backend {
             (true, false) => (FrameFlags::DEFAULT, PresentationMode::VSync),
             (false, _) => (FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT, PresentationMode::VSync),
         };
+        let target = crate::pacing::next_frame(state.pacing.clock.now(), screen.last, frame_time(&screen.output));
+        state.pre_repaint(target);
         let elements = state.render_elements(&mut self.renderer, &screen.output);
         match screen.compositor.render_frame(&mut self.renderer, &elements, CLEAR, flags, mode) {
-            Ok(frame) if !frame.is_empty => match screen.compositor.queue_frame(()) {
-                Ok(()) => screen.pending = true,
-                Err(e) => tracing::warn!("queue frame failed: {e}"),
-            },
-            Ok(_) => {}
+            Ok(frame) => {
+                state.post_repaint(&screen.output, &frame.states);
+                if !frame.is_empty {
+                    let feedback = state.presentation_feedback(&screen.output, &frame.states);
+                    match screen.compositor.queue_frame(Some(feedback)) {
+                        Ok(()) => screen.pending = true,
+                        Err(e) => tracing::warn!("queue frame failed: {e}"),
+                    }
+                }
+            }
             Err(e) => tracing::warn!("render failed: {e:?}"),
         }
         state.send_frames(&screen.output);
@@ -103,18 +115,32 @@ impl Backend {
     }
 }
 
-fn edid(drm: &DrmDevice, connector: connector::Handle) -> Option<Vec<u8>> {
-    let properties = drm.get_properties(connector).ok()?;
-    let blob = properties
-        .iter()
-        .find_map(|(handle, value)| drm.get_property(*handle).ok().filter(|p| p.name().to_bytes() == b"EDID").map(|_| *value))?;
-    if blob == 0 {
-        return None;
+fn frame_time(output: &Output) -> Duration {
+    output
+        .current_mode()
+        .map_or(Duration::from_millis(16), |mode| Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1000) as u64))
+}
+
+fn flip_time(metadata: &Option<DrmEventMetadata>) -> Option<Time<Monotonic>> {
+    match metadata.as_ref()?.time {
+        DrmEventTime::Monotonic(time) if !time.is_zero() => Some(time.into()),
+        _ => None,
     }
+}
+
+pub(crate) fn property(drm: &DrmDevice, connector: connector::Handle, name: &[u8]) -> Option<u64> {
+    let properties = drm.get_properties(connector).ok()?;
+    properties
+        .iter()
+        .find_map(|(handle, value)| drm.get_property(*handle).ok().filter(|p| p.name().to_bytes() == name).map(|_| *value))
+}
+
+pub(crate) fn edid(drm: &DrmDevice, connector: connector::Handle) -> Option<Vec<u8>> {
+    let blob = property(drm, connector, b"EDID").filter(|blob| *blob != 0)?;
     drm.get_property_blob(blob).ok()
 }
 
-fn connector_name(connector: &connector::Info) -> String {
+pub(crate) fn connector_name(connector: &connector::Info) -> String {
     format!("{}-{}", connector.interface().as_str(), connector.interface_id())
 }
 
@@ -152,6 +178,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         .iter()
         .filter_map(|c| drm.get_connector(*c, false).ok())
         .filter(|c| c.state() == connector::State::Connected && !c.modes().is_empty())
+        .filter(|c| !crate::lease::headset(&drm, c.handle()))
         .collect();
     if connectors.is_empty() {
         return Err("no screen is connected".into());
@@ -242,6 +269,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
             crtc,
             vrr,
             pending: false,
+            last: None,
             modes: connector.modes().to_vec(),
         });
     }
@@ -268,6 +296,7 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     state.session = Some(session);
 
     let backend = Rc::new(RefCell::new(Backend { drm, renderer, screens }));
+    state.leasing = node.and_then(|node| crate::lease::Leasing::new(&state.display, node, backend.clone()));
     let redraws = backend.clone();
     state.redraw = Some(Rc::new(move |state, output| {
         let mut backend = redraws.borrow_mut();
@@ -299,14 +328,31 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     }));
 
     let flips = backend.clone();
-    handle.insert_source(drm_events, move |event, _, state| match event {
+    handle.insert_source(drm_events, move |event, metadata, state| match event {
         DrmEvent::VBlank(crtc) => {
             let mut backend = flips.borrow_mut();
             let Some(index) = backend.screens.iter().position(|s| s.crtc == crtc) else { return };
             let screen = &mut backend.screens[index];
-            if let Err(e) = screen.compositor.frame_submitted() {
-                tracing::warn!("frame submission failed: {e}");
+            let shown = flip_time(metadata);
+            let time = shown.unwrap_or_else(|| state.pacing.clock.now());
+            match screen.compositor.frame_submitted() {
+                Ok(Some(mut feedback)) => {
+                    let refresh = frame_time(&screen.output);
+                    let refresh = match screen.vrr {
+                        Some(true) => Refresh::Variable(refresh),
+                        _ => Refresh::Fixed(refresh),
+                    };
+                    let kind = match shown {
+                        Some(_) => Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
+                        None => Kind::Vsync,
+                    };
+                    let sequence = metadata.as_ref().map_or(0, |m| m.sequence as u64);
+                    feedback.presented(time, refresh, sequence, kind);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("frame submission failed: {e}"),
             }
+            screen.last = Some(time);
             screen.pending = false;
             backend.render_screen(index, state);
         }
@@ -319,11 +365,29 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         TimeoutAction::ToDuration(refresh)
     })?;
 
+    match UdevBackend::new(&seat) {
+        Ok(udev) => {
+            let device = node.map(|n| n.dev_id());
+            handle.insert_source(udev, move |event, _, state| {
+                if let UdevEvent::Changed { device_id } = event
+                    && Some(device_id) == device
+                    && let Some(leasing) = state.leasing.as_mut()
+                {
+                    leasing.scan();
+                }
+            })?;
+        }
+        Err(e) => tracing::warn!("won't notice headsets plugged in later: {e}"),
+    }
+
     let sessions = backend;
     handle.insert_source(notifier, move |event, _, state| match event {
         SessionEvent::PauseSession => {
             tracing::info!("session paused");
             libinput.suspend();
+            if let Some(leasing) = state.leasing.as_mut() {
+                leasing.suspend();
+            }
             sessions.borrow_mut().drm.pause();
         }
         SessionEvent::ActivateSession => {
@@ -342,6 +406,10 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
                 screen.pending = false;
             }
             backend.render(state);
+            drop(backend);
+            if let Some(leasing) = state.leasing.as_mut() {
+                leasing.resume();
+            }
         }
     })?;
     Ok(())

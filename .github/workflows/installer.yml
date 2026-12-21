@@ -71,7 +71,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .gpui
-          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui.patch') }}
+          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui/**') }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: setup-windows
@@ -107,7 +107,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .gpui
-          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui.patch') }}
+          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui/**') }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: setup-macos
@@ -165,7 +165,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .gpui
-          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui.patch') }}
+          key: gpui-${{ hashFiles('crates/innos-ui/Cargo.toml', 'patches/gpui/**') }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: setup-linux-${{ matrix.arch }}

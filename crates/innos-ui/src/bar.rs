@@ -10,7 +10,6 @@ use crate::{
     clock::Clock,
     motion::{self, Change},
     theme::Theme,
-    widgets::icon,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,7 +42,7 @@ impl Bar {
         }
     }
 
-    /// Shows a button for opening the control center.
+    /// Makes the logo a button for opening the control center.
     pub fn on_status(&mut self, open: impl Fn(&mut App) + 'static) {
         self.on_status = Some(Rc::new(open));
     }
@@ -107,6 +106,42 @@ impl Render for Bar {
                 .child(name)
         });
 
+        let mark = svg()
+            .path("icons/logo.svg")
+            .w(px(LOGO_WIDTH))
+            .h(px(LOGO_HEIGHT))
+            .text_color(logo_color);
+        let logo = match self.on_status.clone() {
+            Some(open) => div()
+                .id("bar-controls")
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(28.))
+                .px(px(8.))
+                .mx(px(-8.))
+                .rounded_full()
+                .cursor_pointer()
+                .when(self.state.control_open, |el| el.bg(theme.foreground.alpha(0.12)))
+                .hover(|s| s.bg(theme.foreground.alpha(0.12)))
+                .on_click(move |_, _, cx| open(cx))
+                .child(mark)
+                .when(self.state.attention, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(3.))
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(theme.destructive),
+                    )
+                })
+                .into_any_element(),
+            None => mark.into_any_element(),
+        };
+
         // Blurs whatever slides under the bar, strongest at the top edge like the window headers.
         let blur = under.then(|| {
             div()
@@ -133,13 +168,7 @@ impl Render for Bar {
                     .h_9()
                     .items_center()
                     .px_4()
-                    .child(
-                        svg()
-                            .path("icons/logo.svg")
-                            .w(px(LOGO_WIDTH))
-                            .h(px(LOGO_HEIGHT))
-                            .text_color(logo_color),
-                    )
+                    .child(logo)
                     .child(
                         div()
                             .ml_auto()
@@ -151,34 +180,7 @@ impl Render for Bar {
                             .text_color(theme.chip_foreground)
                             .children(host)
                             .items_center()
-                            .child(self.clock.clone())
-                            .children(self.on_status.clone().map(|open| {
-                                div()
-                                    .id("bar-controls")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(26.))
-                                    .mx(px(-6.))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .when(self.state.control_open, |el| el.bg(theme.foreground.alpha(0.12)))
-                                    .hover(|s| s.bg(theme.foreground.alpha(0.12)))
-                                    .on_click(move |_, _, cx| open(cx))
-                                    .relative()
-                                    .child(icon("sliders").size(px(13.)).text_color(theme.chip_foreground))
-                                    .when(self.state.attention, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .top(px(3.))
-                                                .right(px(3.))
-                                                .size(px(7.))
-                                                .rounded_full()
-                                                .bg(theme.destructive),
-                                        )
-                                    })
-                            })),
+                            .child(self.clock.clone()),
                     ),
             )
     }

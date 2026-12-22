@@ -537,3 +537,32 @@ impl Api {
         self.delete(&format!("/dev/tokens/{id}")).await
     }
 }
+
+impl Api {
+    pub async fn terminals(&self, server: Option<&str>) -> Result<Vec<crate::TerminalSession>> {
+        self.get(&self.on(server, "/terminals")).await
+    }
+
+    pub async fn open_terminal(&self, server: Option<&str>, cols: u16, rows: u16) -> Result<crate::TerminalSession> {
+        self.post(&self.on(server, "/terminals"), json!({ "cols": cols, "rows": rows })).await
+    }
+
+    pub async fn close_terminal(&self, server: Option<&str>, id: &str) -> Result<()> {
+        self.delete::<Value>(&self.on(server, &format!("/terminals/{}", encode(id)))).await.map(drop)
+    }
+
+    pub async fn terminal_socket(&self, server: Option<&str>, id: &str, cols: u16, rows: u16) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Ticket {
+            ticket: String,
+        }
+        let ticket: Ticket = self.post("/terminals/ticket", Value::Null).await?;
+        let path = self.on(server, &format!("/terminals/{}/socket", encode(id)));
+        let url = self.url(&format!("/api{path}?ticket={}&cols={cols}&rows={rows}", encode(&ticket.ticket)));
+        Ok(match url.split_once("://") {
+            Some(("https", rest)) => format!("wss://{rest}"),
+            Some(("http", rest)) => format!("ws://{rest}"),
+            _ => url,
+        })
+    }
+}

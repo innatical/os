@@ -111,7 +111,7 @@ impl Accounts {
         }
     }
 
-    fn program(&self, name: &str) -> Option<PathBuf> {
+    pub fn program(&self, name: &str) -> Option<PathBuf> {
         if let Some(bin) = &self.bin {
             return Some(bin.join(name)).filter(|path| path.is_file());
         }

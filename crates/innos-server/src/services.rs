@@ -775,6 +775,17 @@ impl Services {
         args: &[&str],
         input: &str,
     ) -> Result<(bool, String)> {
+        self.database_feed_within(name, args, input, Duration::from_secs(45))
+            .await
+    }
+
+    async fn database_feed_within(
+        &self,
+        name: &str,
+        args: &[&str],
+        input: &str,
+        wait: Duration,
+    ) -> Result<(bool, String)> {
         use std::process::Stdio;
         use tokio::io::AsyncWriteExt;
         let mut full = vec!["exec", "-T", crate::databases::SERVICE];
@@ -789,7 +800,7 @@ impl Services {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input.as_bytes()).await?;
         }
-        let output = timeout(Duration::from_secs(45), child.wait_with_output())
+        let output = timeout(wait, child.wait_with_output())
             .await
             .map_err(|_| AppError::Api(StatusCode::GATEWAY_TIMEOUT, "query_timed_out"))??;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -863,6 +874,86 @@ impl Services {
             return Err(crate::failed::compose(text.trim().to_owned()));
         }
         Ok(database.parse_tables(&text))
+    }
+
+    async fn importing(&self, name: &str, inside: &str) -> Result<()> {
+        self.service_dir(name)?;
+        let database = self
+            .database(name)
+            .await
+            .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+        if database.engine != crate::databases::Engine::Postgres {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "postgres_only"));
+        }
+        if !inside.is_empty() && !crate::databases::valid_inside(inside) {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+        }
+        if !self.writing(name, &database).await {
+            return Err(AppError::Api(StatusCode::CONFLICT, "not_the_writer"));
+        }
+        Ok(())
+    }
+
+    async fn run_import(
+        &self,
+        name: &str,
+        script: &str,
+        input: &str,
+        wait: Duration,
+    ) -> Result<String> {
+        let (ok, text) = self
+            .database_feed_within(name, &["sh", "-c", script], input, wait)
+            .await?;
+        match crate::databases::import::failure(&text) {
+            Some((code, detail)) => Err(crate::databases::import::error(&code, detail)),
+            None if !ok => Err(crate::failed::compose(text.trim().to_owned())),
+            None => Ok(text),
+        }
+    }
+
+    pub async fn database_import(
+        &self,
+        name: &str,
+        inside: &str,
+        from: &str,
+        full_identity: bool,
+    ) -> Result<()> {
+        self.importing(name, inside).await?;
+        let from = from.trim();
+        if !(from.starts_with("postgres://") || from.starts_with("postgresql://"))
+            || from.contains(['\n', '\r'])
+        {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_source"));
+        }
+        let script = crate::databases::import::start_script(inside, full_identity);
+        self.run_import(name, &script, &format!("{from}\n"), Duration::from_secs(30 * 60))
+            .await
+            .map(drop)
+    }
+
+    pub async fn database_imports(&self, name: &str) -> Result<Vec<crate::databases::import::Import>> {
+        self.importing(name, "").await?;
+        let script = crate::databases::import::status_script();
+        let text = self
+            .run_import(name, &script, "", Duration::from_secs(60))
+            .await?;
+        Ok(crate::databases::import::parse_status(&text))
+    }
+
+    pub async fn database_cutover(&self, name: &str, inside: &str) -> Result<()> {
+        self.importing(name, inside).await?;
+        let script = crate::databases::import::cutover_script(inside);
+        self.run_import(name, &script, "", Duration::from_secs(10 * 60))
+            .await
+            .map(drop)
+    }
+
+    pub async fn database_import_abort(&self, name: &str, inside: &str) -> Result<()> {
+        self.importing(name, inside).await?;
+        let script = crate::databases::import::abort_script(inside);
+        self.run_import(name, &script, "", Duration::from_secs(2 * 60))
+            .await
+            .map(drop)
     }
 
     async fn writing(&self, name: &str, database: &crate::databases::Database) -> bool {

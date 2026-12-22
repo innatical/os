@@ -299,11 +299,6 @@ pub struct Tailscale {
     #[serde(default)]
     pub https: bool,
     #[serde(default)]
-    pub tagged: bool,
-    pub tag: Option<String>,
-    #[serde(default)]
-    pub automated: bool,
-    #[serde(default)]
     pub services: Vec<TailnetService>,
     pub problem: Option<String>,
 }
@@ -311,8 +306,11 @@ pub struct Tailscale {
 #[derive(Deserialize, Clone, Debug)]
 pub struct TailnetService {
     pub service: String,
+    pub port: Option<u16>,
     pub host: Option<String>,
+    pub login_url: Option<String>,
     pub state: String,
+    pub problem: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1946,4 +1944,13 @@ pub struct BluetoothDevice {
     pub paired: bool,
     #[serde(default)]
     pub connected: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct TerminalSession {
+    pub id: String,
+    pub account: String,
+    pub started: u64,
+    #[serde(default)]
+    pub attached: bool,
 }

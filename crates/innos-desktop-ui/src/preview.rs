@@ -106,6 +106,7 @@ pub fn run(server: String) {
         ui::init(cx, prefs).expect("fonts load");
         let api = api::Api::new(&server, http.clone());
         api.set_token(saved.get(&token_key).cloned());
+        cx.set_global(ui::term::local());
         cx.set_global(Session {
             api,
             host: Url::parse(&server)

@@ -37,8 +37,8 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/tailscale/connect", post(connect_tailscale))
         .route("/tailscale/disconnect", post(disconnect_tailscale))
         .route(
-            "/tailscale/automation",
-            put(automate_tailscale).delete(stop_automating_tailscale),
+            "/tailscale/services/{name}",
+            put(add_to_tailnet).delete(remove_from_tailnet),
         )
         .route("/remote/cancel", post(cancel_pairing))
         .route("/services", get(list_services).post(install_service))
@@ -70,6 +70,13 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/folders/status", get(folder_status))
         .route("/folders/{id}", put(change_folder).delete(stop_replicating))
         .route("/servers/{server}/{*rest}", any(relay_to_server))
+        .route(
+            "/terminals",
+            get(crate::terminal::list).post(crate::terminal::open),
+        )
+        .route("/terminals/ticket", post(crate::terminal::ticket))
+        .route("/terminals/{id}", delete(crate::terminal::close))
+        .route("/terminals/{id}/socket", get(crate::terminal::socket))
         .route(
             "/cluster",
             get(cluster).post(create_cluster).put(rename_cluster),
@@ -106,6 +113,18 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route(
             "/services/{name}/database/tables",
             get(service_database_tables),
+        )
+        .route(
+            "/services/{name}/database/imports",
+            get(database_imports).post(start_database_import),
+        )
+        .route(
+            "/services/{name}/database/imports/{inside}",
+            delete(abort_database_import),
+        )
+        .route(
+            "/services/{name}/database/imports/{inside}/cutover",
+            post(cut_over_database_import),
         )
         .route(
             "/services/{name}/database/rewind",
@@ -346,19 +365,20 @@ async fn disconnect_tailscale(State(state): State<AppState>, _: Admin) -> Result
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn automate_tailscale(
+async fn add_to_tailnet(
     State(state): State<AppState>,
     _: Admin,
-    Json(body): Json<crate::tailscale::Automation>,
+    Path(name): Path<String>,
 ) -> Result<Json<crate::tailscale::Snapshot>> {
-    Ok(Json(state.tailscale.automate(Some(body)).await?))
+    Ok(Json(state.tailscale.add(&name).await?))
 }
 
-async fn stop_automating_tailscale(
+async fn remove_from_tailnet(
     State(state): State<AppState>,
     _: Admin,
+    Path(name): Path<String>,
 ) -> Result<Json<crate::tailscale::Snapshot>> {
-    Ok(Json(state.tailscale.automate(None).await?))
+    Ok(Json(state.tailscale.remove(&name).await?))
 }
 
 #[derive(Deserialize)]
@@ -1379,18 +1399,24 @@ async fn relay_to_server(
 ) -> Result<Response> {
     let (mut parts, body) = request.into_parts();
     let query = parts.uri.query().unwrap_or_default().to_owned();
-    let key = files::query_values(&query, "key").and_then(|keys| keys.into_iter().next());
-    let person = match key {
-        Some(key) => state
+    let first = |name| files::query_values(&query, name).and_then(|v| v.into_iter().next());
+    let terminal = rest.starts_with("terminals/");
+    let ticket = first("ticket").filter(|_| terminal);
+    let person = match (first("key"), ticket) {
+        (_, Some(ticket)) => state
+            .terminals
+            .redeem(&ticket)
+            .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?,
+        (Some(key), None) => state
             .auth
             .media_user(&key)
             .await?
             .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?,
-        None => current_user(&mut parts, &state.core).await?,
+        (None, None) => current_user(&mut parts, &state.core).await?,
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with("key="))
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("key=") && !(terminal && pair.starts_with("ticket=")))
         .collect();
     let uri = if kept.is_empty() {
         format!("/api/{rest}")
@@ -2356,6 +2382,57 @@ async fn service_database_query(
     Ok(Json(answer))
 }
 
+async fn database_imports(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<crate::databases::import::Import>>> {
+    Ok(Json(state.services.database_imports(&name).await?))
+}
+
+#[derive(Deserialize)]
+struct StartImport {
+    database: String,
+    from: String,
+    #[serde(default)]
+    full_identity: bool,
+}
+
+async fn start_database_import(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(name): Path<String>,
+    Json(body): Json<StartImport>,
+) -> Result<StatusCode> {
+    to_completion(async move {
+        state
+            .services
+            .database_import(&name, &body.database, &body.from, body.full_identity)
+            .await
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cut_over_database_import(
+    State(state): State<AppState>,
+    _: Admin,
+    Path((name, inside)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    to_completion(async move { state.services.database_cutover(&name, &inside).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn abort_database_import(
+    State(state): State<AppState>,
+    _: Admin,
+    Path((name, inside)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    to_completion(async move { state.services.database_import_abort(&name, &inside).await })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn service_rewind_window(
     State(state): State<AppState>,
     _: Admin,
@@ -2549,10 +2626,7 @@ async fn database_login(
         .map(|(value, _)| value.clone())
         .ok_or(AppError::Api(StatusCode::CONFLICT, "database_not_ready"))?;
     let snapshot = state.tailscale.view();
-    let host = wanted
-        .tailnet
-        .then(|| snapshot.host_of(&name).map(str::to_owned))
-        .flatten();
+    let host = snapshot.host_of(&name).map(str::to_owned);
     let port = engine.port();
     let scheme = match engine {
         crate::databases::Engine::Mysql => "mysql",

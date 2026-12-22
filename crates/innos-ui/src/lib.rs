@@ -32,6 +32,7 @@ mod greeter;
 mod greeting;
 mod signin;
 mod standalone;
+pub mod term;
 pub mod theme;
 mod wallpaper;
 mod welcome;

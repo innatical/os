@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod accounts;
+pub mod import;
 pub mod tls;
 
 pub const LABEL: &str = "innos.database";

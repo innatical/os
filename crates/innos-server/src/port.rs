@@ -194,6 +194,7 @@ impl Port {
             .timer(TokioTimer::new())
             .header_read_timeout(Duration::from_secs(60))
             .serve_connection(TokioIo::new(socket), service)
+            .with_upgrades()
             .await
             .map_err(|e| e.to_string())
     }

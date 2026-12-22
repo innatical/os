@@ -36,6 +36,7 @@ pub mod store;
 pub mod sync;
 pub mod tailscale;
 pub mod template;
+pub mod terminal;
 pub mod tls;
 pub mod tunnel;
 pub mod vaults;

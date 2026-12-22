@@ -43,6 +43,103 @@ mod web {
         )
     }
 
+    struct Socket {
+        socket: web_sys::WebSocket,
+        queued: std::cell::RefCell<Vec<Result<Vec<u8>, String>>>,
+        _handlers: Vec<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>>,
+    }
+
+    impl Socket {
+        fn send(&self, message: Result<Vec<u8>, String>) {
+            if self.socket.ready_state() == web_sys::WebSocket::CONNECTING {
+                self.queued.borrow_mut().push(message);
+                return;
+            }
+            let _ = match message {
+                Ok(bytes) => self.socket.send_with_array_buffer_view(&js_sys::Uint8Array::from(&bytes[..])),
+                Err(text) => self.socket.send_with_str(&text),
+            };
+        }
+    }
+
+    impl ui::term::PtyLink for Socket {
+        fn write(&self, data: &[u8]) {
+            self.send(Ok(data.to_vec()));
+        }
+
+        fn resize(&self, cols: u16, rows: u16) {
+            self.send(Err(format!(r#"{{"cols":{cols},"rows":{rows}}}"#)));
+        }
+
+        fn close(&self) {
+            let _ = self.socket.close();
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            let _ = self.socket.close();
+        }
+    }
+
+    struct Closed;
+
+    impl ui::term::PtyLink for Closed {
+        fn write(&self, _: &[u8]) {}
+        fn resize(&self, _: u16, _: u16) {}
+        fn close(&self) {}
+    }
+
+    fn terminals() -> ui::term::Host {
+        use ui::term::PtyEvent;
+        use wasm_bindgen::{JsCast, closure::Closure};
+        ui::term::Host::Remote(Rc::new(|url, events| {
+            let Ok(socket) = web_sys::WebSocket::new(&url) else {
+                let _ = events.unbounded_send(PtyEvent::Lost("Couldn't connect to the terminal.".into()));
+                return Rc::new(Closed);
+            };
+            socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
+            let exited = Rc::new(std::cell::Cell::new(false));
+            let on_message = {
+                let (events, exited) = (events.clone(), exited.clone());
+                Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+                    let Ok(message) = event.dyn_into::<web_sys::MessageEvent>() else { return };
+                    let data = message.data();
+                    if let Some(text) = data.as_string() {
+                        let code = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|v| v["exit"].as_i64());
+                        if let Some(code) = code {
+                            exited.set(true);
+                            let _ = events.unbounded_send(PtyEvent::Exit(code as i32));
+                        }
+                    } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
+                        let _ = events.unbounded_send(PtyEvent::Output(js_sys::Uint8Array::new(&buffer).to_vec()));
+                    }
+                })
+            };
+            let on_close = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                if !exited.get() {
+                    let _ = events.unbounded_send(PtyEvent::Lost("The connection to this terminal closed.".into()));
+                }
+            });
+            socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+            socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+            Rc::new_cyclic(|weak: &std::rc::Weak<Socket>| {
+                let weak = weak.clone();
+                let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                    if let Some(link) = weak.upgrade() {
+                        for message in link.queued.take() {
+                            link.send(message);
+                        }
+                    }
+                });
+                socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+                Socket { socket, queued: Default::default(), _handlers: vec![on_message, on_close, on_open] }
+            })
+        }))
+    }
+
     fn reauth() -> ui::session::Reauth {
         Rc::new(|| {
             use wasm_bindgen::{JsCast, closure::Closure};
@@ -472,6 +569,7 @@ mod web {
                     drops: drops(),
                     view,
                 });
+                cx.set_global(terminals());
                 let opened = cx.open_window(WindowOptions::default(), move |window, cx| {
                     reveal(window);
                     cx.new(|cx| {

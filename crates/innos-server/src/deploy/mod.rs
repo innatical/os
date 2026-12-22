@@ -63,8 +63,6 @@ pub struct ServiceSpec {
     pub numbered: bool,
     #[serde(default)]
     pub surge: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tailnet: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub logins: BTreeMap<String, Grant>,
 }
@@ -270,8 +268,6 @@ struct RawDatabase {
     #[serde(default)]
     settings: BTreeMap<String, toml::Value>,
     tls: Option<bool>,
-    #[serde(default)]
-    tailnet: bool,
     #[serde(default)]
     logins: BTreeMap<String, RawGrant>,
 }
@@ -771,7 +767,6 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             tls: false,
             numbered: raw.numbered,
             surge: stateless && !raw.numbered && raw.surge != Some(false),
-            tailnet: false,
             logins: BTreeMap::new(),
         }),
         _ => Err(problems),
@@ -1024,12 +1019,6 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             "Set copies = 2 so there's a standby to wait for.",
         ));
     }
-    if raw.tailnet && engine == Engine::Redis {
-        problems.push(Problem::service(
-            name,
-            "Only Postgres and MySQL can open on the tailnet so far. Remove tailnet.",
-        ));
-    }
     if !raw.logins.is_empty() && engine == Engine::Redis {
         problems.push(Problem::service(
             name,
@@ -1078,7 +1067,6 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             settings: tuned,
             tls,
             surge: false,
-            tailnet: raw.tailnet,
             logins,
             ..service
         }),
@@ -1176,12 +1164,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn databases_open_on_the_tailnet_with_their_own_logins() {
+    fn databases_have_their_own_logins() {
         let spec = parse_toml(
             r#"
             [databases.main]
             engine = "postgres"
-            tailnet = true
             logins = { analyst = { name = "shop", access = "read", hide = ["sessions"], connections = 3 }, admin = "shop" }
 
             [services.api]
@@ -1191,8 +1178,6 @@ mod tests {
             "#,
         )
         .unwrap();
-        let main = &spec.services["main"];
-        assert!(main.tailnet);
         let logins = spec.logins("main");
         assert_eq!(logins.len(), 3);
         assert_eq!(logins["analyst"].access, Access::Read);
@@ -1209,7 +1194,6 @@ mod tests {
                 .map(|p| p.message)
                 .collect()
         };
-        assert!(about("[databases.c]\nengine = \"redis\"\ntailnet = true")[0].contains("Only Postgres and MySQL"));
         assert!(about("[databases.c]\nengine = \"redis\"\nlogins = { a = \"x\" }")[0].contains("can't have its own logins"));
         assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { access = \"read\" } }")[0].contains("Say which database"));
         assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { name = \"shop\", hide = [\"x\"] } }")[0].contains("only go with access"));

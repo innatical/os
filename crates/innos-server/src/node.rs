@@ -36,6 +36,7 @@ pub struct Hosted {
     pub deployer: crate::deploy::run::Deployer,
     pub packages: Arc<crate::packages::Packages>,
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    pub terminals: Arc<crate::terminal::Terminals>,
 }
 
 impl Node {

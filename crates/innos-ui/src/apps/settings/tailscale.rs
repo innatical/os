@@ -3,7 +3,7 @@ use std::time::Duration;
 use api::{ApiError, Tailscale as State};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::{
@@ -15,14 +15,10 @@ use crate::{
     widgets::{Disable, Size, TextInput, Variant, button},
 };
 
-const PROBLEMS: [(&str, &str); 6] = [
+const PROBLEMS: [(&str, &str); 5] = [
     (
-        "not_tagged",
-        "This server doesn't have its tag yet. Check that the OAuth client can use the tag, then save it again.",
-    ),
-    (
-        "automation_refused",
-        "Tailscale stopped accepting the OAuth client. It may have been deleted.",
+        "join_failed",
+        "Couldn't ask Tailscale for a sign-in link. Turn Tailscale off and on again.",
     ),
     (
         "container_failed",
@@ -30,9 +26,12 @@ const PROBLEMS: [(&str, &str); 6] = [
     ),
     (
         "port_in_use",
-        "Something else on the server uses port 443, so tailnet names can't open. An entry server uses it for public sites.",
+        "Something else on the server uses port 443, so the control panel can't open at its tailnet name. An entry server uses it for public sites.",
     ),
-    ("port_denied", "innaticalOS isn't allowed to use port 443 on the server."),
+    (
+        "port_denied",
+        "innaticalOS isn't allowed to use port 443 on the server.",
+    ),
     ("port_failed", "Couldn't open port 443 for the tailnet."),
 ];
 
@@ -42,9 +41,6 @@ pub struct Tailscale {
     pending: bool,
     keyed: bool,
     key: Entity<TextInput>,
-    client_id: Entity<TextInput>,
-    client_secret: Entity<TextInput>,
-    tag: Entity<TextInput>,
 }
 
 impl Tailscale {
@@ -64,13 +60,6 @@ impl Tailscale {
             pending: false,
             keyed: false,
             key: cx.new(|cx| TextInput::new(cx).placeholder("tskey-auth-…").secret()),
-            client_id: cx.new(|cx| TextInput::new(cx).placeholder("OAuth client ID")),
-            client_secret: cx.new(|cx| TextInput::new(cx).placeholder("tskey-client-…").secret()),
-            tag: cx.new(|cx| {
-                let mut input = TextInput::new(cx).placeholder("tag:innos");
-                input.set_value("tag:innos", cx);
-                input
-            }),
         };
         this.refresh(cx);
         this
@@ -97,6 +86,7 @@ impl Tailscale {
         &mut self,
         cx: &mut Context<Self>,
         action: impl AsyncFnOnce(api::Api) -> Result<Option<State>, ApiError> + 'static,
+        opens: Option<String>,
     ) {
         if self.pending {
             return;
@@ -112,7 +102,15 @@ impl Tailscale {
                 this.pending = false;
                 match result {
                     Ok(Some(state)) => {
-                        if let Some(url) = &state.login_url {
+                        let url = match &opens {
+                            Some(service) => state
+                                .services
+                                .iter()
+                                .find(|named| &named.service == service)
+                                .and_then(|named| named.login_url.as_ref()),
+                            None => state.login_url.as_ref(),
+                        };
+                        if let Some(url) = url {
                             cx.open_url(url);
                         }
                         this.state = Some(Ok(state));
@@ -131,20 +129,20 @@ impl Tailscale {
         if key.is_some() {
             self.key.update(cx, |input, cx| input.set_value("", cx));
         }
-        self.run(cx, async move |api| {
-            Ok(Some(api.connect_tailscale(key).await?))
-        });
+        self.run(
+            cx,
+            async move |api| Ok(Some(api.connect_tailscale(key).await?)),
+            None,
+        );
     }
 
-    fn automate(&mut self, cx: &mut Context<Self>) {
-        let id = self.client_id.read(cx).value().trim().to_owned();
-        let secret = self.client_secret.read(cx).value().trim().to_owned();
-        let tag = self.tag.read(cx).value().trim().to_owned();
-        self.client_secret
-            .update(cx, |input, cx| input.set_value("", cx));
-        self.run(cx, async move |api| {
-            Ok(Some(api.automate_tailscale(&id, &secret, &tag).await?))
-        });
+    fn add(&mut self, service: String, cx: &mut Context<Self>) {
+        let opens = Some(service.clone());
+        self.run(
+            cx,
+            async move |api| Ok(Some(api.add_to_tailnet(&service).await?)),
+            opens,
+        );
     }
 
     fn row(
@@ -266,14 +264,18 @@ impl Tailscale {
                 let this = this.clone();
                 dialog::confirm(
                     "Turn off Tailscale?",
-                    "Your servers leave your tailnet, and their tailnet names stop working.",
+                    "Your servers leave your tailnet. Services you added keep their own tailnet names.",
                     "Turn off",
                     move |_, cx| {
                         let _ = this.update(cx, |this, cx| {
-                            this.run(cx, async move |api| {
-                                api.disconnect_tailscale().await?;
-                                Ok(None)
-                            });
+                            this.run(
+                                cx,
+                                async move |api| {
+                                    api.disconnect_tailscale().await?;
+                                    Ok(None)
+                                },
+                                None,
+                            );
                         });
                     },
                     cx,
@@ -295,94 +297,87 @@ impl Tailscale {
                 "Turn on HTTPS certificates in your tailnet's DNS settings to open the control panel at this name.",
             )
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(Self::row(title, detail, self.stop(theme, cx), theme))
-            .child(self.names(state, theme, cx))
-            .into_any_element()
+        Self::row(title, detail, self.stop(theme, cx), theme).into_any_element()
     }
 
-    fn names(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if !state.automated {
-            let field = |label: &'static str, input: Entity<TextInput>| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.mist)
-                            .child(label),
-                    )
-                    .child(input)
-            };
-            let save = button(
-                "ts-automate",
-                "Name services",
-                Variant::Primary,
-                Size::Default,
-                theme,
-            )
-            .disabled(self.pending)
-            .on_click(cx.listener(|this, _, _, cx| this.automate(cx)));
-            return div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .max_w(px(520.))
-                .child(Self::row(
-                    "Service names",
-                    "Give each service its own MagicDNS name, like jellyfin.your-tailnet.ts.net, which anyone on your tailnet can open without signing in. Your other servers also use this OAuth client to join the tailnet. Create one in Tailscale with write access to Services, Devices Core and Auth Keys, and let it use the tag below.",
-                    div(),
-                    theme,
-                ))
-                .child(field("Client ID", self.client_id.clone()))
-                .child(field("Client secret", self.client_secret.clone()))
-                .child(field("Tag", self.tag.clone()))
-                .child(div().flex().child(save))
-                .into_any_element();
-        }
-        let stop = self
-            .outline("ts-stop-names", "Stop naming", theme)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.run(cx, async move |api| {
-                    Ok(Some(api.stop_automating_tailscale().await?))
-                });
-            }));
-        let tag = state.tag.clone().unwrap_or_default();
+    fn services(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().flex().flex_col().gap_3();
         if state.services.is_empty() {
-            list = list.child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("Services with a web page get a name here within a minute."),
-            );
+            list =
+                list.child(div().text_size(px(14.)).text_color(theme.mist).child(
+                    "Services with a web page, and Postgres or MySQL databases, show up here.",
+                ));
         }
-        for named in &state.services {
-            let detail = match named.state.as_str() {
-                "ready" => "Ready on your tailnet.".to_owned(),
-                "approval" => {
-                    "Approve this service for this server in the Tailscale admin console."
-                        .to_owned()
-                }
-                "setting" => "Setting up…".to_owned(),
-                "taken" => "Another device already uses this name.".to_owned(),
-                _ => "Couldn't set up this name. Trying again.".to_owned(),
+        for (index, named) in state.services.iter().enumerate() {
+            let address = match (&named.host, named.port) {
+                (Some(host), Some(port)) => Some(format!("{host}:{port}")),
+                (host, _) => host.clone(),
             };
-            let title = named.host.clone().unwrap_or_else(|| named.service.clone());
-            let title = div()
-                .when(named.state == "ready", |el| el.text_color(theme.primary))
-                .child(title);
-            list = list.child(Self::row(title, detail, div(), theme));
+            let detail = match (named.state.as_str(), named.problem.as_deref()) {
+                ("off", _) => "Not on your tailnet.",
+                ("starting", _) => "Starting its Tailscale device…",
+                ("needs_login", _) => "Open Tailscale and approve it to add it to your tailnet.",
+                ("ready", _) if named.port.is_some() => {
+                    "Connect to this address from any device on your tailnet."
+                }
+                ("ready", _) => "Open this address from any device on your tailnet.",
+                (_, Some("https_off")) => {
+                    "Turn on HTTPS certificates in your tailnet's DNS settings so it can open."
+                }
+                (_, Some("needs_approval")) => {
+                    "An admin needs to approve it in the Tailscale admin console."
+                }
+                (_, Some("service_missing")) => {
+                    "This service isn't deployed anymore. Remove it from your tailnet."
+                }
+                (_, Some("container_failed")) => {
+                    "Couldn't start its Tailscale device. Trying again."
+                }
+                _ => "Couldn't serve it on your tailnet. Trying again.",
+            };
+            let title = match (named.state.as_str(), address) {
+                ("ready", Some(address)) => div().text_color(theme.primary).child(address),
+                (_, Some(address)) => div().child(address),
+                _ => div().child(named.service.clone()),
+            };
+            let mut actions = div().flex().gap_2();
+            if named.state != "off" {
+                actions = actions.child(self.leave(index, named.service.clone(), theme, cx));
+            }
+            match (named.state.as_str(), named.login_url.clone()) {
+                ("off", _) => {
+                    let service = named.service.clone();
+                    actions = actions.child(
+                        button(
+                            ("ts-add", index),
+                            "Add to tailnet",
+                            Variant::Primary,
+                            Size::Default,
+                            theme,
+                        )
+                        .disabled(self.pending)
+                        .on_click(cx.listener(move |this, _, _, cx| this.add(service.clone(), cx))),
+                    );
+                }
+                ("needs_login", Some(url)) => {
+                    actions = actions.child(
+                        button(
+                            ("ts-approve", index),
+                            "Open Tailscale",
+                            Variant::Primary,
+                            Size::Default,
+                            theme,
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                    );
+                }
+                _ => {}
+            }
+            list = list.child(Self::row(title, detail, actions, theme));
         }
         section(
-            "Service names",
-            Some(stop.into_any_element()),
+            "Services",
+            None,
             div()
                 .flex()
                 .flex_col()
@@ -391,12 +386,50 @@ impl Tailscale {
                     div()
                         .text_size(px(14.))
                         .text_color(theme.mist)
-                        .child(format!(
-                            "Named with {tag} through your OAuth client. If your tailnet has its own access rules, add a grant that lets people reach {tag}."
-                        )),
+                        .child("Each service you add joins your tailnet as its own device, named after this cluster and the service. Anyone on your tailnet can open it without signing in."),
                 )
                 .child(list),
         )
+        .into_any_element()
+    }
+
+    fn leave(
+        &self,
+        index: usize,
+        service: String,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.entity().downgrade();
+        button(
+            ("ts-remove", index),
+            "Remove",
+            Variant::Ghost,
+            Size::Default,
+            theme,
+        )
+        .border_1()
+        .border_color(theme.border)
+        .disabled(self.pending)
+        .on_click(move |_, _, cx| {
+            let (this, service) = (this.clone(), service.clone());
+            dialog::confirm(
+                format!("Remove {service} from your tailnet?"),
+                "Its device signs out of Tailscale, and its tailnet name stops working.",
+                "Remove",
+                move |_, cx| {
+                    let service = service.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.run(
+                            cx,
+                            async move |api| Ok(Some(api.remove_from_tailnet(&service).await?)),
+                            None,
+                        );
+                    });
+                },
+                cx,
+            );
+        })
         .into_any_element()
     }
 }
@@ -422,11 +455,18 @@ impl Render for Tailscale {
                 {
                     page = page.child(problem(text, &theme));
                 }
-                match (state.on, state.phase.as_str()) {
+                let machine = match (state.on, state.phase.as_str()) {
                     (false, _) => self.off(&theme, cx),
                     (true, "connected") => self.connected(&state, &theme, cx),
                     (true, _) => self.joining(&state, &theme, cx),
-                }
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .child(machine)
+                    .child(self.services(&state, &theme, cx))
+                    .into_any_element()
             }
         };
         page.child(body)

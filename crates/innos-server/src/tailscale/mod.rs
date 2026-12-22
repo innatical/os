@@ -1,10 +1,10 @@
-mod api;
+mod devices;
 
 use std::{
     collections::BTreeMap,
     fmt, fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,13 +12,14 @@ use std::{
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    net::TcpListener,
     sync::{Mutex, watch},
-    task::JoinHandle,
     time::{sleep, timeout},
 };
 
-use innos::error::{AppError, Result};
+use innos::{
+    error::{AppError, Result},
+    vault::Vaults,
+};
 
 use crate::{cluster::Cluster, services::Services, tls::Tls};
 
@@ -29,7 +30,6 @@ const STATE: &str = "/var/lib/tailscale";
 const KEY_FILE: &str = "auth-key";
 const EVERY: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(60);
-const SERVICES_EVERY: Duration = Duration::from_secs(60);
 const CERT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const CERT_RETRY: Duration = Duration::from_secs(10 * 60);
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
@@ -39,31 +39,24 @@ const JOIN_RETRY: Duration = Duration::from_secs(5 * 60);
 #[serde(default)]
 pub struct Settings {
     on: bool,
-    automation: Option<Automation>,
-    owner: String,
+    devices: BTreeMap<String, Device>,
 }
 
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Settings")
             .field("on", &self.on)
-            .field("automated", &self.automation.is_some())
-            .field("owner", &self.owner)
+            .field("devices", &self.devices.keys().collect::<Vec<_>>())
             .finish()
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Automation {
-    pub client_id: String,
-    pub client_secret: String,
-    pub tag: String,
-}
-
-impl Automation {
-    fn key(&self) -> String {
-        format!("{}?preauthorized=true&ephemeral=false", self.client_secret)
-    }
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Device {
+    host: Option<String>,
+    login_url: Option<String>,
+    problem: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -81,18 +74,21 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Naming {
-    Setting,
-    Approval,
+    Off,
+    Starting,
+    NeedsLogin,
     Ready,
-    Taken,
     Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Named {
     pub service: String,
+    pub port: Option<u16>,
     pub host: Option<String>,
+    pub login_url: Option<String>,
     pub state: Naming,
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -103,9 +99,6 @@ pub struct Snapshot {
     pub ip: Option<Ipv4Addr>,
     pub name: Option<String>,
     pub https: bool,
-    pub tagged: bool,
-    pub tag: Option<String>,
-    pub automated: bool,
     pub services: Vec<Named>,
     pub problem: Option<&'static str>,
 }
@@ -124,7 +117,7 @@ impl Snapshot {
     pub fn service_at(&self, host: &str) -> Option<&str> {
         self.services
             .iter()
-            .find(|named| named.host.as_deref() == Some(host))
+            .find(|named| named.state == Naming::Ready && named.host.as_deref() == Some(host))
             .map(|named| named.service.as_str())
     }
 
@@ -147,19 +140,29 @@ struct Status {
     ips: Option<Vec<IpAddr>>,
     #[serde(rename = "Self")]
     me: Option<Peer>,
-    #[serde(rename = "MagicDNSSuffix")]
-    suffix: String,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Peer {
-    #[serde(rename = "ID")]
-    id: String,
     #[serde(rename = "DNSName")]
     dns_name: String,
-    #[serde(rename = "Tags")]
-    tags: Option<Vec<String>>,
+    #[serde(rename = "HostName")]
+    host_name: String,
+}
+
+impl Status {
+    fn login_url(&self) -> Option<String> {
+        Some(self.auth_url.clone())
+            .filter(|url| self.backend_state == "NeedsLogin" && url.starts_with("https://"))
+    }
+
+    fn dns_name(&self) -> Option<String> {
+        self.me
+            .as_ref()
+            .map(|me| me.dns_name.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -168,37 +171,23 @@ struct Loop {
     join_problem: Option<&'static str>,
     cert: Option<(String, Instant)>,
     https: bool,
-    served: Option<BTreeMap<String, String>>,
-    tcp: BTreeMap<String, u16>,
-    services_at: Option<Instant>,
-    named: Vec<Named>,
-    problem: Option<&'static str>,
 }
 
 pub struct Tailscale {
     dir: PathBuf,
     services: Arc<Services>,
     cluster: Arc<Cluster>,
+    vaults: Arc<Vaults>,
     pub tls: Arc<Tls>,
     serve_to: SocketAddr,
-    api: api::Api,
     pub snapshot: watch::Sender<Snapshot>,
     pub port_problem: watch::Sender<Option<&'static str>>,
     wake: watch::Sender<()>,
     acting: Mutex<()>,
     state: Mutex<Loop>,
-    forwards: std::sync::Mutex<BTreeMap<String, Forward>>,
-}
-
-struct Forward {
-    local: u16,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Forward {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    devices: Mutex<BTreeMap<String, devices::Held>>,
+    forwards: std::sync::Mutex<BTreeMap<String, devices::Forward>>,
+    swept: std::sync::Mutex<Option<Instant>>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -225,15 +214,16 @@ fn split_pem(text: &str) -> (String, String) {
     (chain, key)
 }
 
-fn label(address: &str) -> String {
-    let label: String = address
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .bytes()
-        .filter(|b| b.is_ascii_alphanumeric() || *b == b'-')
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
+fn label(text: &str) -> String {
+    let mut label = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            label.push(c.to_ascii_lowercase());
+        } else if !label.is_empty() && !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    label.truncate(63);
     let label = label.trim_matches('-');
     if label.is_empty() {
         "innos".into()
@@ -243,18 +233,22 @@ fn label(address: &str) -> String {
 }
 
 fn host_label() -> String {
-    label(&sysinfo::System::host_name().unwrap_or_default())
-}
-
-fn valid_tag(tag: &str) -> bool {
-    tag.strip_prefix("tag:").is_some_and(|name| {
-        (1..=63).contains(&name.len())
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    let host = sysinfo::System::host_name().unwrap_or_default();
+    label(host.split('.').next().unwrap_or_default())
 }
 
 fn refused() -> AppError {
     AppError::Api(StatusCode::BAD_REQUEST, "tailscale_key_refused")
+}
+
+fn phase(backend: &str) -> Phase {
+    match backend {
+        "Running" => Phase::Connected,
+        "NeedsLogin" => Phase::NeedsLogin,
+        "NeedsMachineAuth" => Phase::NeedsApproval,
+        "Stopped" => Phase::Stopped,
+        _ => Phase::Starting,
+    }
 }
 
 impl Tailscale {
@@ -262,24 +256,26 @@ impl Tailscale {
         data_dir: &std::path::Path,
         services: Arc<Services>,
         cluster: Arc<Cluster>,
+        vaults: Arc<Vaults>,
         tls: Arc<Tls>,
         serve_to: SocketAddr,
-    ) -> Result<Self> {
-        let http = innos::cloud::http_client(None).map_err(AppError::internal)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             dir: data_dir.join("tailscale"),
             services,
             cluster,
+            vaults,
             tls,
             serve_to,
-            api: api::Api::new(http),
             snapshot: watch::Sender::default(),
             port_problem: watch::Sender::new(None),
             wake: watch::Sender::new(()),
             acting: Mutex::default(),
             state: Mutex::default(),
+            devices: Mutex::default(),
             forwards: std::sync::Mutex::default(),
-        })
+            swept: std::sync::Mutex::default(),
+        }
     }
 
     fn local_settings(&self) -> Settings {
@@ -319,10 +315,7 @@ impl Tailscale {
         }
     }
 
-    async fn save(&self, mut settings: Settings) -> Result<Settings> {
-        if settings.owner.is_empty() {
-            settings.owner = crate::visits::random()?;
-        }
+    async fn save(&self, settings: Settings) -> Result<Settings> {
         self.save_local(&settings)?;
         if self.cluster.me().await.is_some() {
             self.cluster.set_tailscale(settings.clone()).await?;
@@ -338,24 +331,29 @@ impl Tailscale {
         self.services.docker(args).await
     }
 
-    async fn cli(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut full = vec!["exec", CONTAINER, "tailscale"];
+    async fn cli_in(&self, container: &str, args: &[&str]) -> Result<Vec<u8>> {
+        let mut full = vec!["exec", container, "tailscale"];
         full.extend_from_slice(args);
         self.docker(&full).await
     }
 
-    async fn ensure(&self) -> Result<()> {
-        let state = self.state_dir();
-        fs::create_dir_all(&state)?;
+    async fn cli(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.cli_in(CONTAINER, args).await
+    }
+
+    async fn ensure_container(&self, name: &str, state: &Path, userspace: bool) -> Result<()> {
+        fs::create_dir_all(state)?;
         let state = state.to_string_lossy().into_owned();
-        let spec = hex(&crate::visits::sha256(&format!("{IMAGE}\n{state}")));
+        let spec = hex(&crate::visits::sha256(&format!(
+            "{IMAGE}\n{state}\n{userspace}"
+        )));
         let format = format!("{{{{.Label \"{SPEC_LABEL}\"}}}}\t{{{{.State}}}}");
         let listed = self
             .docker(&[
                 "ps",
                 "--all",
                 "--filter",
-                &format!("name=^{CONTAINER}$"),
+                &format!("name=^{name}$"),
                 "--format",
                 &format,
             ])
@@ -365,42 +363,48 @@ impl Tailscale {
         match (parts.next(), parts.next()) {
             (Some(have), Some("running")) if have == spec => return Ok(()),
             (Some(have), Some(_)) if have == spec => {
-                self.docker(&["start", CONTAINER]).await?;
+                self.docker(&["start", name]).await?;
                 return Ok(());
             }
             (Some(have), _) if !have.is_empty() => {
-                self.docker(&["rm", "--force", CONTAINER]).await?;
+                self.docker(&["rm", "--force", name]).await?;
             }
             _ => {}
         }
-        self.docker(&[
-            "run",
-            "--detach",
-            "--name",
-            CONTAINER,
-            "--network",
-            "host",
-            "--cap-add",
-            "NET_ADMIN",
-            "--cap-add",
-            "NET_RAW",
-            "--device",
-            "/dev/net/tun:/dev/net/tun",
+        let volume = format!("{state}:{STATE}");
+        let label = format!("{SPEC_LABEL}={spec}");
+        let state_file = format!("--state={STATE}/tailscaled.state");
+        let state_dir = format!("--statedir={STATE}");
+        let mut args = vec!["run", "--detach", "--name", name, "--network", "host"];
+        if !userspace {
+            args.extend([
+                "--cap-add",
+                "NET_ADMIN",
+                "--cap-add",
+                "NET_RAW",
+                "--device",
+                "/dev/net/tun:/dev/net/tun",
+            ]);
+        }
+        args.extend([
             "--volume",
-            &format!("{state}:{STATE}"),
+            &volume,
             "--restart",
             "unless-stopped",
             "--label",
-            &format!("{SPEC_LABEL}={spec}"),
+            &label,
             "--entrypoint",
             "tailscaled",
             IMAGE,
-            &format!("--state={STATE}/tailscaled.state"),
-            &format!("--statedir={STATE}"),
-        ])
-        .await?;
+            &state_file,
+            &state_dir,
+        ]);
+        if userspace {
+            args.push("--tun=userspace-networking");
+        }
+        self.docker(&args).await?;
         for _ in 0..20 {
-            if self.cli(&["status", "--json"]).await.is_ok() {
+            if self.cli_in(name, &["status", "--json"]).await.is_ok() {
                 break;
             }
             sleep(Duration::from_millis(250)).await;
@@ -408,8 +412,8 @@ impl Tailscale {
         Ok(())
     }
 
-    async fn status(&self) -> Result<Status> {
-        let out = self.cli(&["status", "--json"]).await?;
+    async fn status_in(&self, container: &str) -> Result<Status> {
+        let out = self.cli_in(container, &["status", "--json"]).await?;
         serde_json::from_slice(&out).map_err(AppError::internal)
     }
 
@@ -426,52 +430,22 @@ impl Tailscale {
     }
 
     fn read(&self, status: &Status, settings: &Settings) -> Snapshot {
-        let phase = match status.backend_state.as_str() {
-            "Running" => Phase::Connected,
-            "NeedsLogin" => Phase::NeedsLogin,
-            "NeedsMachineAuth" => Phase::NeedsApproval,
-            "Stopped" => Phase::Stopped,
-            _ => Phase::Starting,
-        };
-        let me = status.me.as_ref();
-        let tag = settings.automation.as_ref().map(|a| a.tag.clone());
-        let tags = me.and_then(|me| me.tags.as_deref()).unwrap_or_default();
         Snapshot {
             on: settings.on,
-            phase,
-            login_url: Some(status.auth_url.clone())
-                .filter(|url| phase == Phase::NeedsLogin && url.starts_with("https://")),
+            phase: phase(&status.backend_state),
+            login_url: status.login_url(),
             ip: status.ips.iter().flatten().find_map(|ip| match ip {
                 IpAddr::V4(ip) => Some(*ip),
                 IpAddr::V6(_) => None,
             }),
-            name: me
-                .map(|me| me.dns_name.trim_end_matches('.').to_ascii_lowercase())
-                .filter(|name| !name.is_empty()),
-            tagged: tag
-                .as_ref()
-                .map_or(!tags.is_empty(), |tag| tags.contains(tag)),
-            automated: settings.automation.is_some(),
-            tag,
+            name: status.dns_name(),
             ..Snapshot::default()
         }
     }
 
-    async fn up(&self, key: Option<&str>, tag: Option<&str>, again: bool) -> Result<()> {
-        let host = host_label();
-        let mut args = vec![
-            "up".to_owned(),
-            "--reset".into(),
-            format!("--hostname={host}"),
-            "--accept-dns=false".into(),
-        ];
-        if let Some(tag) = tag {
-            args.push(format!("--advertise-tags={tag}"));
-        }
-        if again {
-            args.push("--force-reauth".into());
-        }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    async fn up(&self, key: Option<&str>) -> Result<()> {
+        let hostname = format!("--hostname={}", host_label());
+        let args = ["up", "--reset", &hostname, "--accept-dns=false"];
         let Some(key) = key else {
             let mut detached = vec!["exec", "--detach", CONTAINER, "tailscale"];
             detached.extend_from_slice(&args);
@@ -480,7 +454,7 @@ impl Tailscale {
         let file = self.state_dir().join(KEY_FILE);
         innos::write_private(&file, key)?;
         let pointer = format!("--auth-key=file:{STATE}/{KEY_FILE}");
-        let mut keyed = args.clone();
+        let mut keyed = args.to_vec();
         keyed.extend([pointer.as_str(), "--timeout=60s"]);
         let result = timeout(Duration::from_secs(75), self.cli(&keyed)).await;
         if let Err(error) = fs::remove_file(&file)
@@ -509,25 +483,22 @@ impl Tailscale {
         let mut settings = self.settings().await;
         settings.on = true;
         let settings = self.save(settings).await?;
-        self.ensure().await?;
-        let automation = settings.automation.as_ref();
-        let tag = automation.map(|a| a.tag.as_str());
-        match (key.as_deref(), automation) {
-            (Some(key), _) => self.up(Some(key), tag, false).await?,
-            (None, Some(automation)) => self.up(Some(&automation.key()), tag, false).await?,
-            (None, None) => self.up(None, None, false).await?,
-        }
+        self.ensure_container(CONTAINER, &self.state_dir(), false)
+            .await?;
+        self.up(key.as_deref()).await?;
         self.state.lock().await.joined = Some(Instant::now());
         let deadline = Instant::now() + LOGIN_WAIT;
         loop {
-            let snapshot = match self.status().await {
+            let snapshot = match self.status_in(CONTAINER).await {
                 Ok(status) => self.read(&status, &settings),
                 Err(_) => Snapshot::default(),
             };
             if snapshot.login_url.is_some() || snapshot.connected() || Instant::now() > deadline {
                 self.wake.send_replace(());
+                let held = self.view();
                 return Ok(Snapshot {
-                    https: self.view().https,
+                    https: held.https,
+                    services: held.services,
                     ..snapshot
                 });
             }
@@ -535,51 +506,17 @@ impl Tailscale {
         }
     }
 
-    pub async fn automate(&self, automation: Option<Automation>) -> Result<Snapshot> {
-        let _acting = self.acting.lock().await;
-        let mut settings = self.settings().await;
-        if let Some(automation) = &automation {
-            if !valid_tag(&automation.tag) || automation.client_id.trim().is_empty() {
-                return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_tag"));
-            }
-            self.api.token(automation).await?;
-        } else if let Some(old) = &settings.automation {
-            self.release_all(old, &settings.owner).await;
-        }
-        settings.automation = automation.clone();
-        let settings = self.save(settings).await?;
-        {
-            let mut state = self.state.lock().await;
-            state.services_at = None;
-            state.named.clear();
-        }
-        if let Some(automation) = &automation
-            && settings.on
-            && let Ok(status) = self.status().await
-            && !self.read(&status, &settings).tagged
-        {
-            self.up(Some(&automation.key()), Some(&automation.tag), true)
-                .await?;
-        }
-        self.wake.send_replace(());
-        Ok(self.view())
-    }
-
     pub async fn disconnect(&self) -> Result<()> {
         let _acting = self.acting.lock().await;
         let mut settings = self.settings().await;
         settings.on = false;
-        let settings = self.save(settings).await?;
-        self.teardown(&settings).await;
+        self.save(settings).await?;
+        self.teardown().await;
         self.wake.send_replace(());
         Ok(())
     }
 
-    async fn teardown(&self, settings: &Settings) {
-        if let Some(automation) = &settings.automation {
-            self.release_all(automation, &settings.owner).await;
-        }
-        let _ = self.cli(&["serve", "reset"]).await;
+    async fn teardown(&self) {
         let _ = self.cli(&["logout"]).await;
         let _ = self.docker(&["rm", "--force", CONTAINER]).await;
         if let Err(error) = fs::remove_dir_all(self.state_dir())
@@ -588,140 +525,82 @@ impl Tailscale {
             tracing::warn!(%error, "removing the Tailscale state");
         }
         *self.state.lock().await = Loop::default();
-        self.forwards.lock().unwrap().clear();
         self.tls.clear_magic();
-    }
-
-    async fn release_all(&self, automation: &Automation, owner: &str) {
-        let served = self.state.lock().await.served.clone().unwrap_or_default();
-        let Ok(token) = self.api.token(automation).await else {
-            return;
-        };
-        let me = self.status().await.ok().and_then(|s| s.me).map(|me| me.id);
-        for service in served.values() {
-            self.retire(service).await;
-            self.release(&token, service, owner, me.as_deref()).await;
-        }
-    }
-
-    async fn release(&self, token: &str, service: &str, owner: &str, me: Option<&str>) {
-        let ours = self.api.comment(token, service).await.ok().flatten();
-        if ours.as_deref() != Some(&marker(owner)) {
-            return;
-        }
-        let others = self
-            .api
-            .hosts(token, service)
-            .await
-            .map(|hosts| hosts.iter().any(|host| Some(host.id.as_str()) != me))
-            .unwrap_or(true);
-        if !others && let Err(error) = self.api.delete(token, service).await {
-            tracing::warn!(%error, "removing a Tailscale service");
-        }
     }
 
     pub async fn run(self: Arc<Self>) {
         let mut wake = self.wake.subscribe();
         loop {
             wake.mark_unchanged();
-            let wait = match self.tick().await {
-                Ok(true) => EVERY,
-                Ok(false) => IDLE,
-                Err(error) => {
-                    tracing::warn!(%error, "keeping Tailscale connected");
-                    self.snapshot.send_modify(|snapshot| {
-                        snapshot.problem = Some("container_failed");
-                    });
-                    EVERY
-                }
-            };
+            let busy = self.tick().await;
+            let changed = self.cluster.tailscale_changed();
             tokio::select! {
-                () = sleep(wait) => {}
+                () = sleep(if busy { EVERY } else { IDLE }) => {}
                 _ = wake.changed() => {}
+                () = changed => {}
             }
         }
     }
 
-    async fn tick(&self) -> Result<bool> {
+    async fn tick(&self) -> bool {
         let _acting = self.acting.lock().await;
         let settings = self.settings().await;
-        if !settings.on {
-            if self.state_dir().exists() {
-                self.teardown(&settings).await;
-            }
-            self.tls.clear_magic();
-            self.show(Snapshot::default());
-            return Ok(false);
-        }
-        self.ensure().await?;
-        let mut status = self.status().await?;
-        let mut state = self.state.lock().await;
-        if self
-            .join(&mut state, &self.read(&status, &settings), &settings)
-            .await
-        {
-            status = self.status().await?;
-        }
-        let mut snapshot = self.read(&status, &settings);
-        state.problem = None;
-        if snapshot.connected() {
-            if let Some(name) = &snapshot.name {
-                self.machine_cert(&mut state, name).await;
-            }
-            match &settings.automation {
-                Some(automation) if snapshot.tagged => {
-                    let me = status.me.as_ref().map_or("", |me| me.id.as_str());
-                    self.sync_services(&mut state, automation, me, &status.suffix, &settings.owner)
-                        .await;
-                }
-                Some(_) => {
-                    state.named.clear();
-                    state.problem = Some("not_tagged");
-                }
-                None => {
-                    for service in state.served.take().unwrap_or_default().values() {
-                        self.retire(service).await;
-                    }
-                    state.named.clear();
+        let mut snapshot = match self.machine(&settings).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%error, "keeping Tailscale connected");
+                Snapshot {
+                    on: settings.on,
+                    problem: Some("container_failed"),
+                    ..Snapshot::default()
                 }
             }
-        }
-        snapshot.https = state.https;
-        snapshot.services = state.named.clone();
-        snapshot.problem = state
-            .problem
-            .or(state.join_problem)
-            .or(*self.port_problem.borrow());
+        };
+        let (services, busy) = self.keep_devices(&settings).await;
+        snapshot.services = services;
         self.show(snapshot);
-        Ok(true)
+        settings.on || busy
     }
 
-    async fn join(&self, state: &mut Loop, snapshot: &Snapshot, settings: &Settings) -> bool {
-        if state.joined.is_some_and(|at| at.elapsed() < JOIN_RETRY) {
+    async fn machine(&self, settings: &Settings) -> Result<Snapshot> {
+        if !settings.on {
+            if self.state_dir().exists() {
+                self.teardown().await;
+            }
+            self.tls.clear_magic();
+            return Ok(Snapshot::default());
+        }
+        self.ensure_container(CONTAINER, &self.state_dir(), false)
+            .await?;
+        let mut status = self.status_in(CONTAINER).await?;
+        let mut state = self.state.lock().await;
+        if self.join(&mut state, &self.read(&status, settings)).await {
+            status = self.status_in(CONTAINER).await?;
+        }
+        let mut snapshot = self.read(&status, settings);
+        if snapshot.connected()
+            && let Some(name) = &snapshot.name
+        {
+            self.machine_cert(&mut state, name).await;
+        }
+        snapshot.https = state.https;
+        snapshot.problem = state.join_problem.or(*self.port_problem.borrow());
+        Ok(snapshot)
+    }
+
+    async fn join(&self, state: &mut Loop, snapshot: &Snapshot) -> bool {
+        if state.joined.is_some_and(|at| at.elapsed() < JOIN_RETRY)
+            || !matches!(snapshot.phase, Phase::NeedsLogin | Phase::Stopped)
+            || snapshot.login_url.is_some()
+        {
             return false;
         }
-        let joined = match &settings.automation {
-            Some(automation) if !snapshot.connected() || !snapshot.tagged => {
-                self.up(
-                    Some(&automation.key()),
-                    Some(&automation.tag),
-                    snapshot.connected(),
-                )
-                .await
-            }
-            None if matches!(snapshot.phase, Phase::NeedsLogin | Phase::Stopped)
-                && snapshot.login_url.is_none() =>
-            {
-                self.up(None, None, false).await
-            }
-            _ => return false,
-        };
         state.joined = Some(Instant::now());
-        state.join_problem = match joined {
+        state.join_problem = match self.up(None).await {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(%error, "joining the tailnet");
-                Some("automation_refused")
+                Some("join_failed")
             }
         };
         true
@@ -755,299 +634,6 @@ impl Tailscale {
             }
         }
     }
-
-    async fn sync_services(
-        &self,
-        state: &mut Loop,
-        automation: &Automation,
-        me: &str,
-        suffix: &str,
-        owner: &str,
-    ) {
-        if state
-            .services_at
-            .is_some_and(|at| at.elapsed() < SERVICES_EVERY)
-        {
-            return;
-        }
-        state.services_at = Some(Instant::now());
-        let (wanted, databases): (Vec<String>, BTreeMap<String, u16>) = match self.services.list().await {
-            Ok(list) => {
-                let databases = self.tailnet_databases(&list).await;
-                let wanted = list
-                    .iter()
-                    .filter(|service| !service.background() && service.port().is_some())
-                    .filter(|service| !databases.contains_key(service.name()))
-                    .map(|service| service.name().to_owned())
-                    .collect();
-                (wanted, databases)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "listing services for Tailscale");
-                return;
-            }
-        };
-        let token = match self.api.token(automation).await {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::warn!(%error, "signing in to the Tailscale API");
-                state.problem = Some("automation_refused");
-                return;
-            }
-        };
-        if state.served.is_none() {
-            state.served = Some(self.hosting().await);
-        }
-        let mut served = state.served.take().unwrap_or_default();
-        let target = format!("http://{}", self.serve_to);
-        let mut named = Vec::new();
-        for service in &wanted {
-            let svc = match served.get(service) {
-                Some(svc) => svc.clone(),
-                None => match self.claim(&token, service, owner, &automation.tag, "tcp:443").await {
-                    Ok(Some(svc)) => {
-                        let flag = format!("--service={svc}");
-                        if let Err(error) = self
-                            .cli(&["serve", "--yes", &flag, "--https=443", &target])
-                            .await
-                        {
-                            tracing::warn!(%error, service, "serving on the tailnet");
-                            named.push(Named {
-                                service: service.clone(),
-                                host: None,
-                                state: Naming::Failed,
-                            });
-                            continue;
-                        }
-                        served.insert(service.clone(), svc.clone());
-                        svc
-                    }
-                    Ok(None) => {
-                        named.push(Named {
-                            service: service.clone(),
-                            host: None,
-                            state: Naming::Taken,
-                        });
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, service, "creating a Tailscale service");
-                        named.push(Named {
-                            service: service.clone(),
-                            host: None,
-                            state: Naming::Failed,
-                        });
-                        continue;
-                    }
-                },
-            };
-            named.push(self.naming(&token, service, &svc, me, suffix).await);
-        }
-        for (database, port) in &databases {
-            let local = match self.forward(database, *port).await {
-                Ok(local) => local,
-                Err(error) => {
-                    tracing::warn!(%error, database, "listening for the tailnet");
-                    named.push(Named {
-                        service: database.clone(),
-                        host: None,
-                        state: Naming::Failed,
-                    });
-                    continue;
-                }
-            };
-            let svc = match served.get(database) {
-                Some(svc) => Some(svc.clone()),
-                None => match self
-                    .claim(&token, database, owner, &automation.tag, &format!("tcp:{port}"))
-                    .await
-                {
-                    Ok(found) => found,
-                    Err(error) => {
-                        tracing::warn!(%error, database, "creating a Tailscale service");
-                        None
-                    }
-                },
-            };
-            let Some(svc) = svc else {
-                named.push(Named {
-                    service: database.clone(),
-                    host: None,
-                    state: Naming::Taken,
-                });
-                continue;
-            };
-            if state.tcp.get(&svc) != Some(&local) {
-                let flag = format!("--service={svc}");
-                let tcp = format!("--tcp={port}");
-                let target = format!("tcp://127.0.0.1:{local}");
-                if let Err(error) = self.cli(&["serve", "--yes", &flag, &tcp, &target]).await {
-                    tracing::warn!(%error, database, "serving a database on the tailnet");
-                    named.push(Named {
-                        service: database.clone(),
-                        host: None,
-                        state: Naming::Failed,
-                    });
-                    continue;
-                }
-                state.tcp.insert(svc.clone(), local);
-            }
-            served.insert(database.clone(), svc.clone());
-            named.push(self.naming(&token, database, &svc, me, suffix).await);
-        }
-        let gone: Vec<String> = served
-            .keys()
-            .filter(|service| !wanted.contains(service) && !databases.contains_key(*service))
-            .cloned()
-            .collect();
-        for service in gone {
-            if let Some(svc) = served.remove(&service) {
-                self.retire(&svc).await;
-                self.release(&token, &svc, owner, Some(me)).await;
-                state.tcp.remove(&svc);
-            }
-        }
-        self.forwards
-            .lock()
-            .unwrap()
-            .retain(|database, _| databases.contains_key(database));
-        state.served = Some(served);
-        state.named = named;
-    }
-
-    async fn naming(&self, token: &str, service: &str, svc: &str, me: &str, suffix: &str) -> Named {
-        let host = format!("{}.{suffix}", svc.trim_start_matches("svc:"));
-        let mine = self
-            .api
-            .hosts(token, svc)
-            .await
-            .ok()
-            .and_then(|hosts| hosts.into_iter().find(|host| host.id == me));
-        let state = match mine {
-            None => Naming::Setting,
-            Some(host) if host.approved => Naming::Ready,
-            Some(_) => match self.api.approve(token, svc, me).await {
-                Ok(true) => Naming::Ready,
-                _ => Naming::Approval,
-            },
-        };
-        Named {
-            service: service.to_owned(),
-            host: Some(host),
-            state,
-        }
-    }
-
-    async fn tailnet_databases(&self, local: &[crate::services::Service]) -> BTreeMap<String, u16> {
-        let spec = self
-            .cluster
-            .deploy_state()
-            .await
-            .and_then(|state| state.deployed)
-            .and_then(|deployed| crate::deploy::parse_toml(&deployed.source).ok())
-            .unwrap_or_default();
-        spec.services
-            .iter()
-            .filter(|(_, wanted)| wanted.tailnet)
-            .filter(|(name, _)| local.iter().any(|service| service.name() == name.as_str()))
-            .filter_map(|(name, wanted)| Some((name.clone(), wanted.database.as_ref()?.engine.port())))
-            .collect()
-    }
-
-    async fn forward(&self, database: &str, port: u16) -> Result<u16> {
-        if let Some(forward) = self.forwards.lock().unwrap().get(database)
-            && !forward.task.is_finished()
-        {
-            return Ok(forward.local);
-        }
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let local = listener.local_addr()?.port();
-        let (services, cluster) = (self.services.clone(), self.cluster.clone());
-        let name = database.to_owned();
-        let task = tokio::spawn(async move {
-            let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                let (services, cluster, turn, name) =
-                    (services.clone(), cluster.clone(), turn.clone(), name.clone());
-                tokio::spawn(async move {
-                    let round = services.round(&name);
-                    let carried = async {
-                        let mut upstream =
-                            crate::mesh::open_with(&cluster, &services, &name, port, &turn, false).await?;
-                        services.carry(&name, round, &mut socket, &mut upstream).await
-                    };
-                    if let Err(error) = carried.await {
-                        tracing::debug!(%error, database = name, "a tailnet database connection");
-                    }
-                });
-            }
-        });
-        self.forwards
-            .lock()
-            .unwrap()
-            .insert(database.to_owned(), Forward { local, task });
-        Ok(local)
-    }
-
-    async fn hosting(&self) -> BTreeMap<String, String> {
-        let Ok(out) = self.cli(&["serve", "status", "--json"]).await else {
-            return BTreeMap::new();
-        };
-        let config: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
-        let suffix = format!("-{}", host_label());
-        ["Services", "services"]
-            .iter()
-            .filter_map(|key| config[key].as_object())
-            .flat_map(|services| services.keys())
-            .filter_map(|svc| {
-                let name = svc.strip_prefix("svc:")?;
-                let service = name.strip_suffix(&suffix).unwrap_or(name);
-                Some((service.to_owned(), svc.clone()))
-            })
-            .collect()
-    }
-
-    async fn retire(&self, svc: &str) {
-        let _ = self.cli(&["serve", "drain", svc]).await;
-        let _ = self.cli(&["serve", "clear", svc]).await;
-    }
-
-    async fn claim(
-        &self,
-        token: &str,
-        service: &str,
-        owner: &str,
-        tag: &str,
-        port: &str,
-    ) -> Result<Option<String>> {
-        let marker = marker(owner);
-        for name in [service.to_owned(), format!("{service}-{}", host_label())] {
-            if name.len() > 63 {
-                continue;
-            }
-            let svc = format!("svc:{name}");
-            match self.api.comment(token, &svc).await? {
-                Some(comment) if comment == marker => {
-                    self.api.create(token, &svc, &marker, tag, port).await?;
-                    return Ok(Some(svc));
-                }
-                Some(_) => continue,
-                None => {
-                    self.api.create(token, &svc, &marker, tag, port).await?;
-                    return Ok(Some(svc));
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
-fn marker(owner: &str) -> String {
-    format!("innos {owner}")
 }
 
 #[cfg(test)]
@@ -1067,36 +653,36 @@ mod tests {
 
     #[test]
     fn hostnames_are_dns_labels() {
-        assert_eq!(label("Docky.home.arpa"), "docky");
-        assert_eq!(label("my_server"), "myserver");
+        assert_eq!(label("docky"), "docky");
+        assert_eq!(label("my_server"), "my-server");
+        assert_eq!(label("Home Lab--web"), "home-lab-web");
         assert_eq!(label(""), "innos");
-        assert!(valid_tag("tag:innos"));
-        assert!(!valid_tag("innos"));
-        assert!(!valid_tag("tag:in nos"));
+        assert_eq!(label(&"a".repeat(80)).len(), 63);
     }
 
     #[test]
     fn only_ready_names_are_reachable() {
         let named = |service: &str, state| Named {
             service: service.into(),
-            host: Some(format!("{service}.tail1.ts.net")),
+            port: None,
+            host: Some(format!("lab-{service}.tail1.ts.net")),
+            login_url: None,
             state,
+            problem: None,
         };
         let snapshot = Snapshot {
             phase: Phase::Connected,
             ip: Some(Ipv4Addr::new(100, 101, 1, 2)),
             name: Some("docky.tail1.ts.net".into()),
             https: true,
-            services: vec![
-                named("jellyfin", Naming::Ready),
-                named("immich", Naming::Approval),
-            ],
+            services: vec![named("web", Naming::Ready), named("wiki", Naming::Failed)],
             ..Snapshot::default()
         };
         assert_eq!(snapshot.magic(), Some("docky.tail1.ts.net"));
-        assert_eq!(snapshot.service_at("immich.tail1.ts.net"), Some("immich"));
-        assert_eq!(snapshot.host_of("jellyfin"), Some("jellyfin.tail1.ts.net"));
-        assert_eq!(snapshot.host_of("immich"), None);
+        assert_eq!(snapshot.service_at("lab-web.tail1.ts.net"), Some("web"));
+        assert_eq!(snapshot.service_at("lab-wiki.tail1.ts.net"), None);
+        assert_eq!(snapshot.host_of("web"), Some("lab-web.tail1.ts.net"));
+        assert_eq!(snapshot.host_of("wiki"), None);
         let offline = Snapshot {
             phase: Phase::NeedsLogin,
             ..snapshot
@@ -1105,16 +691,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_never_print_the_secret() {
-        let settings = Settings {
-            on: true,
-            automation: Some(Automation {
-                client_id: "id".into(),
-                client_secret: "tskey-client-secret".into(),
-                tag: "tag:innos".into(),
-            }),
-            owner: "o".into(),
-        };
-        assert!(!format!("{settings:?}").contains("secret"));
+    fn settings_never_print_login_links() {
+        let mut settings = Settings::default();
+        settings.devices.insert(
+            "web".into(),
+            Device {
+                login_url: Some("https://login.tailscale.com/a/secret".into()),
+                ..Device::default()
+            },
+        );
+        let printed = format!("{settings:?}");
+        assert!(printed.contains("web") && !printed.contains("secret"));
     }
 }

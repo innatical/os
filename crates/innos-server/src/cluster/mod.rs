@@ -1206,7 +1206,12 @@ impl Cluster {
             net::CLIENT,
             client.to_string().parse().map_err(AppError::internal)?,
         );
-        Ok(self
+        let upgrade = request
+            .headers()
+            .contains_key(axum::http::header::UPGRADE)
+            .then(|| request.extensions_mut().remove::<hyper::upgrade::OnUpgrade>())
+            .flatten();
+        let mut response = self
             .pool
             .send(
                 &member.address,
@@ -1214,8 +1219,19 @@ impl Cluster {
                 running.tls.clone(),
                 request,
             )
-            .await?
-            .map(axum::body::Body::new))
+            .await?;
+        if let Some(near) = upgrade
+            && response.status() == StatusCode::SWITCHING_PROTOCOLS
+        {
+            let far = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                if let (Ok(near), Ok(far)) = (near.await, far.await) {
+                    let (mut near, mut far) = (hyper_util::rt::TokioIo::new(near), hyper_util::rt::TokioIo::new(far));
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                }
+            });
+        }
+        Ok(response.map(axum::body::Body::new))
     }
 
     async fn is_member(&self, fingerprint: &str) -> bool {
@@ -1511,6 +1527,28 @@ impl Cluster {
         let running = self.running.read().await.clone()?;
         let settings = running.shared.borrow().tailscale.clone();
         Some(settings)
+    }
+
+    pub async fn tailscale_changed(&self) {
+        let Some(running) = self.running.read().await.clone() else {
+            return std::future::pending().await;
+        };
+        let mut shared = running.shared.clone();
+        let held = shared.borrow_and_update().tailscale.clone();
+        loop {
+            if shared.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            if shared.borrow_and_update().tailscale != held {
+                return;
+            }
+        }
+    }
+
+    pub async fn name(&self) -> Option<String> {
+        let running = self.running.read().await.clone()?;
+        let name = running.shared.borrow().name.clone();
+        Some(name).filter(|name| !name.trim().is_empty())
     }
 
     pub async fn set_tailscale(&self, settings: crate::tailscale::Settings) -> Result<()> {

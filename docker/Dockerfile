@@ -56,7 +56,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp "target/$ARCH-unknown-linux-musl/release/inn" /inn
 
 FROM docker:29.10.0-dind-alpine3.24@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c AS runtime
-RUN apk add --no-cache bash=5.3.9-r1 shadow=4.20.4-r0
+RUN apk add --no-cache bash=5.3.9-r1 shadow=4.20.4-r0 runuser=2.42.3-r1
 COPY --chmod=755 docker/start.sh /usr/local/bin/start
 ENTRYPOINT ["start"]
 

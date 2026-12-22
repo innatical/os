@@ -438,22 +438,13 @@ impl Api {
         self.post("/tailscale/disconnect", serde_json::json!({})).await
     }
 
-    pub async fn automate_tailscale(
-        &self,
-        client_id: &str,
-        client_secret: &str,
-        tag: &str,
-    ) -> Result<Tailscale> {
-        let body = serde_json::json!({
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "tag": tag,
-        });
-        self.put("/tailscale/automation", body).await
+    pub async fn add_to_tailnet(&self, service: &str) -> Result<Tailscale> {
+        self.put(&format!("/tailscale/services/{service}"), serde_json::json!({}))
+            .await
     }
 
-    pub async fn stop_automating_tailscale(&self) -> Result<Tailscale> {
-        self.delete("/tailscale/automation").await
+    pub async fn remove_from_tailnet(&self, service: &str) -> Result<Tailscale> {
+        self.delete(&format!("/tailscale/services/{service}")).await
     }
 
     pub async fn machine(&self) -> Result<Machine> {

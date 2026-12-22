@@ -274,6 +274,12 @@ pub fn run(url: String) -> Result<()> {
             Box::pin(async move { answer.await.unwrap_or_else(|_| Err("the compositor went away".into())) })
         });
         let (files, picks) = (api.clone(), compositor.clone());
+        let person = std::env::var_os("INNOS_DESKTOP_GREETER").is_none()
+            && unsafe { libc::getuid() } != 0
+            && std::env::var("USER").is_ok_and(|user| user != "innos");
+        if person {
+            cx.set_global(ui::term::local());
+        }
         cx.set_global(Session {
             api,
             host: "localhost".into(),

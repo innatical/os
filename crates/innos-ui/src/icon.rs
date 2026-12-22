@@ -23,15 +23,17 @@ pub enum Builtin {
     Settings,
     Deploy,
     Secrets,
+    Terminal,
 }
 
 impl Builtin {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Files,
         Self::Store,
         Self::System,
         Self::Deploy,
         Self::Secrets,
+        Self::Terminal,
         Self::Settings,
     ];
 
@@ -43,6 +45,7 @@ impl Builtin {
             Self::Settings => "Settings",
             Self::Deploy => "Deploy",
             Self::Secrets => "Secrets",
+            Self::Terminal => "Terminal",
         }
     }
 
@@ -54,6 +57,7 @@ impl Builtin {
             Self::Settings => "settings",
             Self::Deploy => "deploy",
             Self::Secrets => "secrets",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -65,6 +69,7 @@ impl Builtin {
             Self::Settings => &glyphs::GEAR,
             Self::Deploy => &glyphs::ROCKET_LAUNCH,
             Self::Secrets => &glyphs::KEY,
+            Self::Terminal => &glyphs::TERMINAL,
         }
     }
 
@@ -259,6 +264,7 @@ impl Builtin {
             (Self::Settings, true) => (0x9aa3b2, 0x5b6372),
             (Self::Deploy, _) => (0xffb766, 0xef6a1d),
             (Self::Secrets, _) => (0xb9a2ff, 0x6a3fe0),
+            (Self::Terminal, _) => (0xffd866, 0xc98a00),
         };
         Hue {
             soft: Color::hex(soft),

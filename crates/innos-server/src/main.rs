@@ -196,9 +196,10 @@ async fn serve(config: Config) -> Result<(), Failure> {
         &data_dir,
         services.clone(),
         cluster.clone(),
+        base.vaults.clone(),
         Arc::new(Tls::new(&data_dir)),
         config.listen_tailnet,
-    )?);
+    ));
     let core = base.server(Arc::new(Hooks {
         docker: docker.clone(),
         remote: remote.clone(),
@@ -218,6 +219,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
         cluster,
         sync,
         tailscale,
+        terminals: Default::default(),
     });
     let desktop_local = ui.local();
     let published: innos_server::gate::Published = {

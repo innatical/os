@@ -45,7 +45,7 @@ struct Harness {
     store: Store,
     services: Arc<Services>,
     native: Arc<Native>,
-    front: Port,
+    front: Arc<Port>,
     remote: Arc<Remote>,
     dir: PathBuf,
     _opened_seats: tokio::sync::mpsc::UnboundedReceiver<innos::seats::Opened>,
@@ -290,10 +290,10 @@ async fn harness_with(api_url: &str) -> Harness {
             &dir,
             services.clone(),
             cluster.clone(),
+            core.vaults.clone(),
             Arc::new(innos_server::tls::Tls::new(&dir)),
             "127.0.0.1:0".parse().unwrap(),
-        )
-        .unwrap(),
+        ),
     );
     let server = Node::new(Hosted {
         tailscale,
@@ -308,6 +308,7 @@ async fn harness_with(api_url: &str) -> Harness {
         services: services.clone(),
         docker,
         packages: Arc::new(innos_server::packages::Packages::new(&dir, store.clone())),
+        terminals: Default::default(),
     });
     let cluster = server.cluster.clone();
     let handle = server.clone();
@@ -317,12 +318,12 @@ async fn harness_with(api_url: &str) -> Harness {
     let extra = innos_server::api::extra(server.clone(), ui);
     let dashboard = api::router(server.core.clone(), extra);
     cluster.serve_api(dashboard.clone());
-    let front = Port {
+    let front = Arc::new(Port {
         store: front_store,
         setup,
         dashboard,
         tls: port::local_tls(&dir).unwrap(),
-    };
+    });
     Harness {
         server: handle,
         cluster,
@@ -4616,4 +4617,171 @@ async fn alert_webhooks_get_a_signing_secret_shown_once() {
         .await
         .unwrap();
     assert_eq!(saved, None);
+}
+
+async fn terminal_socket(
+    server: &Harness,
+    path: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(server.front.clone().serve(listener));
+    let cert = port::local_certificate(&server.dir).unwrap().0;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.into()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into().unwrap(), socket)
+        .await
+        .unwrap();
+    let url = format!("wss://localhost:{port}{path}");
+    tokio_tungstenite::client_async(url, tls).await.unwrap().0
+}
+
+async fn read_until(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    wanted: &str,
+) -> String {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut seen = String::new();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(message)) = socket.next().await {
+            match message {
+                Message::Binary(data) => seen.push_str(&String::from_utf8_lossy(&data)),
+                Message::Text(text) => seen.push_str(&text),
+                _ => {}
+            }
+            if seen.contains(wanted) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "never saw {wanted:?} in {seen:?}");
+    seen
+}
+
+#[tokio::test]
+async fn opens_a_terminal_as_the_persons_account_and_keeps_it_across_reconnects() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let server = harness().await;
+    let token = server.set_up().await;
+    let runuser = server.dir.join("bin/runuser");
+    fs::write(&runuser, "#!/bin/sh\necho \"runuser $*\"\nexec /bin/sh\n").unwrap();
+    fs::set_permissions(&runuser, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (status, opened) = server
+        .call("POST", "/api/terminals", &token, json!({ "cols": 100, "rows": 30 }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["account"], "ada");
+    let id = opened["id"].as_str().unwrap().to_owned();
+    let (_, listed) = server.get("/api/terminals", &token).await;
+    assert_eq!(listed[0]["id"], id.as_str());
+
+    let (_, ticket) = server.call("POST", "/api/terminals/ticket", &token, Value::Null).await;
+    let ticket = ticket["ticket"].as_str().unwrap().to_owned();
+    let path = format!("/api/terminals/{id}/socket?ticket={ticket}");
+    let mut socket = terminal_socket(&server, &path).await;
+    read_until(&mut socket, "runuser -l ada").await;
+    socket.send(Message::Text(r#"{"cols":120,"rows":40}"#.into())).await.unwrap();
+    socket.send(Message::Binary(b"stty size; echo hel''lo\n".to_vec().into())).await.unwrap();
+    read_until(&mut socket, "hello").await;
+    drop(socket);
+
+    let reused = format!("/api/terminals/{id}/socket?ticket={ticket}");
+    let (status, _, _) = server.raw("GET", &reused, &[], b"").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a ticket works once");
+
+    let (_, ticket) = server.call("POST", "/api/terminals/ticket", &token, Value::Null).await;
+    let path = format!("/api/terminals/{id}/socket?ticket={}", ticket["ticket"].as_str().unwrap());
+    let mut socket = terminal_socket(&server, &path).await;
+    let replayed = read_until(&mut socket, "hello").await;
+    assert!(replayed.contains("40 120"), "resized before running stty: {replayed:?}");
+    socket.send(Message::Binary(b"exit 3\n".to_vec().into())).await.unwrap();
+    read_until(&mut socket, r#"{"exit":3}"#).await;
+
+    let (_, listed) = server.get("/api/terminals", &token).await;
+    assert_eq!(listed, json!([]));
+    let (status, _) = server.call("DELETE", &format!("/api/terminals/{id}"), &token, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn terminals_belong_to_whoever_opened_them() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let runuser = server.dir.join("bin/runuser");
+    fs::write(&runuser, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&runuser, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, opened) = server
+        .call("POST", "/api/terminals", &token, json!({ "cols": 80, "rows": 24 }))
+        .await;
+    let id = opened["id"].as_str().unwrap();
+    let (status, _) = server.get("/api/terminals", "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let path = format!("/api/terminals/{id}/socket?ticket=forged");
+    let (status, _, _) = server.raw("GET", &path, &[], b"").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = server.call("DELETE", &format!("/api/terminals/{id}"), &token, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = server.get("/api/terminals", &token).await;
+    assert_eq!(listed, json!([]));
+}
+
+#[tokio::test]
+async fn opens_terminals_on_other_servers_through_the_one_signed_in_to() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    let b_id = b.cluster.me().await.unwrap().to_string();
+    add_linux_user(&b.dir, "ada", "!");
+    let runuser = b.dir.join("bin/runuser");
+    fs::write(&runuser, "#!/bin/sh\necho \"on b as $2\"\nexec /bin/sh\n").unwrap();
+    fs::set_permissions(&runuser, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let on_b = format!("/api/servers/{b_id}/terminals");
+    let mut opened = Value::Null;
+    for _ in 0..50 {
+        let (status, reply) = a
+            .call("POST", &on_b, &token, json!({ "cols": 80, "rows": 24 }))
+            .await;
+        opened = reply;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let id = opened["id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_owned();
+    let (_, mine) = a.get("/api/terminals", &token).await;
+    assert_eq!(mine, json!([]), "it runs on b, not a");
+
+    let (_, ticket) = a.call("POST", "/api/terminals/ticket", &token, Value::Null).await;
+    let path = format!("{on_b}/{id}/socket?ticket={}", ticket["ticket"].as_str().unwrap());
+    let mut socket = terminal_socket(&a, &path).await;
+    read_until(&mut socket, "on b as ada").await;
+    socket.send(Message::Binary(b"echo fr''om-b\n".to_vec().into())).await.unwrap();
+    read_until(&mut socket, "from-b").await;
 }

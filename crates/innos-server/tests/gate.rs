@@ -1074,8 +1074,11 @@ async fn the_tailnet_name_reaches_only_the_dashboard() {
         https: true,
         services: vec![Named {
             service: "web".into(),
+            port: None,
             host: Some("web.tail1.ts.net".into()),
+            login_url: None,
             state: Naming::Ready,
+            problem: None,
         }],
         ..Snapshot::default()
     });

@@ -6,6 +6,8 @@ mod secrets;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
 mod stats;
+#[cfg(feature = "terminal")]
+mod terminal;
 pub(crate) mod store;
 
 use gpui::{
@@ -89,12 +91,23 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             chrome: Some(chrome),
         });
     }
+    #[cfg(feature = "terminal")]
+    if app == Builtin::Terminal {
+        let (view, chrome) = terminal::open(cx);
+        return Some(Opened {
+            title: app.name().into(),
+            icon: DockIcon::Builtin(app),
+            view,
+            chrome: Some(chrome),
+        });
+    }
     let view: AnyView = match app {
         Builtin::System => cx.new(Stats::new).into(),
         Builtin::Settings => cx.new(settings::Settings::new).into(),
         Builtin::Secrets => cx.new(secrets::Secrets::new).into(),
         Builtin::Store => cx.new(store::Store::new).into(),
         Builtin::Deploy => cx.new(deploy::Deploy::new).into(),
+        Builtin::Terminal => return None,
         other => cx.new(|_| Pending { name: other.name() }).into(),
     };
     Some(Opened {

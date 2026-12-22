@@ -82,24 +82,23 @@ You can reach your servers from your tailnet, whether or not they're linked to i
 
 The control panel opens at the server's MagicDNS name, such as `docky.your-tailnet.ts.net`, once HTTPS certificates are on in your tailnet's DNS settings. You sign in there the same way as at home: with your server account, or through Cloud on a linked server.
 
-To give each service its own MagicDNS name, create an OAuth client in Tailscale with write access to Services, Devices Core and Auth Keys, let it use a tag like `tag:innos`, and add it in Settings. The server then joins with that tag, creates a Tailscale service for each of your services and approves itself as the host. If the client can't approve hosts, approve them in the Tailscale admin console. Services open at these names without a sign-in, because only devices on your tailnet can reach them.
+Any service can join your tailnet as its own device. Under Services on the same page, choose Add to tailnet next to a service, then approve it in the Tailscale window that opens. It shows up in your tailnet as `<cluster>-<service>`, such as `homelab-wiki.your-tailnet.ts.net`, using the name you gave the cluster when you set it up. A standalone server uses its own host name instead. Services open at these names without a sign-in, because only devices on your tailnet can reach them. Web services need HTTPS certificates turned on in your tailnet's DNS settings, the same as the control panel.
 
-Tailscale's default policy lets everyone on your tailnet reach these services. If you've written your own access rules, add a grant whose destination is your tag. Linux devices on Tailscale 1.93 or older also need `sudo tailscale set --accept-routes` before they can open service names.
+Each service counts as a device on your Tailscale plan. Tailscale signs devices out after 180 days unless you turn off key expiry for them in the admin console, and when that happens the service shows the approval link again.
 
-In a cluster, the Tailscale settings are shared. Once you add an OAuth client, every server joins the tailnet with it, so you only set it up once. If you sign in with a link instead, each server needs its own sign-in, and its Tailscale settings show the link.
+In a cluster, the Tailscale settings and the list of services are shared. The leader runs the service devices, and their Tailscale state is kept in the cluster's server vault, so another server takes them over without asking you to approve them again. The server's own Tailscale connection is separate: each server that signs in with a link needs its own sign-in, and its Tailscale settings show the link.
 
-A Postgres or MySQL database can open on the tailnet too, so you can reach it from your own computer or a reporting tool. Set `tailnet = true` and give it logins of its own, which take the same options as a service's `databases` entry:
+Postgres and MySQL databases can join the same way, so you can reach them from your own computer or a reporting tool. Give the database logins of its own, which take the same options as a service's `databases` entry:
 
 ```toml
 [databases.main]
 engine = "postgres"
-tailnet = true
 logins = { analyst = { name = "shop", access = "read", hide = ["sessions"], statement_timeout = "1m" } }
 ```
 
-The database gets its own MagicDNS name on its usual port, such as `main.your-tailnet.ts.net:5432`. That needs an OAuth client, in the same way as service names do. Connections always reach the database's current writer, so they follow it when a standby takes over, and they're cut off with everything else when a server is fenced. `GET /api/deploy/databases/{name}/logins/{login}` gives an admin the login's password, its address and a ready-made URL. Postgres connections use TLS, and you can check the certificate with the certificate authority the endpoint also returns, using `sslmode=verify-ca`.
+After you add it, the database answers on its usual port, such as `homelab-main.your-tailnet.ts.net:5432`. Connections always reach the database's current writer, so they follow it when a standby takes over, and they're cut off with everything else when a server is fenced. `GET /api/deploy/databases/{name}/logins/{login}` gives an admin the login's password, its address and a ready-made URL. Postgres connections use TLS, and you can check the certificate with the certificate authority the endpoint also returns, using `sslmode=verify-ca`.
 
-Tailscale needs port 443 on the server's tailnet address, so it can't share a server whose entry already uses port 443 for public sites.
+The control panel's tailnet name needs port 443 on the server's tailnet address, so it can't share a server whose entry already uses port 443 for public sites. Service devices have addresses of their own and aren't affected.
 
 ## Backups
 
@@ -222,6 +221,33 @@ databases = { main = { name = "shop", access = "read", hide = ["sessions"], hide
 `settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innaticalOS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
 
 A server that loses touch with the rest of the cluster makes its databases read-only after eight seconds and stops passing connections to them. If that doesn't work, it pauses the database until the cluster is back. A standby only takes over after 25 seconds, so the old writer has always stopped first. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
+
+### Moving a database in from another Postgres
+
+You can move a database from a Postgres server outside the cluster with almost no downtime. innaticalOS copies the schema and the data, then keeps the copy up to date with logical replication while your apps still write to the old server. When you're ready, a cutover stops writes on the old server, waits for the last change to arrive, and switches over in a few seconds.
+
+The old server needs Postgres 10 or newer, no newer than the database you're moving into, with `wal_level = logical`. innaticalOS connects as a superuser, so it needs a superuser login and a network path to the old server, such as over your tailnet. Extensions the old database uses must also be available in the new one.
+
+Start by giving the database a name inside your Postgres service. That name has to be new or empty:
+
+```sh
+curl -X POST https://<server>/api/services/main/database/imports \
+  -d '{"database": "shop", "from": "postgres://postgres:<password>@100.64.0.5:5432/shop?sslmode=require"}'
+```
+
+Logical replication can't follow updates or deletes on a table without a primary key, and the old server would start refusing them once replication starts. innaticalOS checks for these tables first and stops with a list of them. Add primary keys, or send `"full_identity": true` to have those tables log whole rows instead.
+
+`GET /api/services/main/database/imports` shows how many tables have finished copying and how far the copy is behind the old server, in bytes. Don't change the schema on the old server until the move is over, because schema changes aren't replicated.
+
+Once every table has copied and the copy is close to caught up, cut over:
+
+```sh
+curl -X POST https://<server>/api/services/main/database/imports/shop/cutover
+```
+
+The cutover makes the old database read-only, ends its open connections and waits until every change has arrived. It then compares the row count of every table on both sides, carries over the sequences, refreshes materialized views and stops replicating. If any count differs, it stops before switching, leaves the old server read-only and tells you which tables differ, and you can run the cutover again. Point your apps at the new database afterwards. The old database stays read-only so nothing writes to it by mistake.
+
+To stop a move, `DELETE /api/services/main/database/imports/shop`. That removes the replication from both servers and makes the old database writable again, and the copied tables stay in place until you drop them.
 
 ### Scheduled jobs
 

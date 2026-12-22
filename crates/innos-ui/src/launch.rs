@@ -30,7 +30,7 @@ pub enum Go {
     Nothing,
 }
 
-const STANDARD: [Builtin; 3] = [Builtin::Files, Builtin::Secrets, Builtin::Settings];
+const STANDARD: [Builtin; 4] = [Builtin::Files, Builtin::Secrets, Builtin::Terminal, Builtin::Settings];
 
 pub fn admin(cx: &App) -> bool {
     data::query_ref::<data::Status>(cx)
@@ -43,7 +43,9 @@ pub fn pro(cx: &App) -> bool {
 }
 
 pub fn allowed(app: Builtin, cx: &App) -> bool {
-    (admin(cx) || STANDARD.contains(&app)) && (pro(cx) || app != Builtin::Deploy)
+    (admin(cx) || STANDARD.contains(&app))
+        && (pro(cx) || app != Builtin::Deploy)
+        && (app != Builtin::Terminal || crate::term::host(cx).is_some())
 }
 
 pub fn builtins(cx: &App) -> Vec<Builtin> {

@@ -24,11 +24,18 @@ if ! wasm-bindgen --version 2>/dev/null | grep -q " $version$"; then
     fi
 fi
 
+case "$(zig version 2>/dev/null)" in
+    0.17.*) ;;
+    *) echo "the Terminal app's libghostty-vt needs Zig 0.17 on PATH (https://ziglang.org/download/)" >&2; exit 1 ;;
+esac
+
 # Threads need std rebuilt with atomics, which only nightly can do; this is the nightly gpui's web examples pin.
 nightly=nightly-2026-11-30
 rustup run "$nightly" rustc --version >/dev/null 2>&1 && rustup component list --toolchain "$nightly" --installed | grep -q '^rust-src' ||
     rustup toolchain install "$nightly" --profile minimal --component rust-src --target wasm32-unknown-unknown
 target=crates/innos-ui/target/threads
+# libghostty-vt is Zig; it must match the shared-memory features to link into the threaded module.
+LIBGHOSTTY_VT_SYS_CPU=generic+atomics+bulk_memory+mutable_globals \
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--max-memory=4294967296 -C link-arg=--import-memory -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base" \
     cargo "+$nightly" build --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-server-ui --target wasm32-unknown-unknown --profile "$profile" --features threads --target-dir "$target" -Z build-std=std,panic_abort
 dist=crates/innos-server-ui/dist

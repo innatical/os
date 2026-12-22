@@ -165,3 +165,29 @@ pub fn run(args: &[String]) {
         cx.activate(true);
     });
 }
+
+pub fn terminal(args: &[String]) {
+    let dark = args.iter().any(|a| a == "dark");
+    application().with_assets(Assets).run(move |cx: &mut App| {
+        let mode = if dark { ui::prefs::Mode::Dark } else { ui::prefs::Mode::Light };
+        ui::init(cx, ui::prefs::Prefs::new(Default::default(), mode, dark, true, Rc::new(|_: &str, _: Option<String>| {})))
+            .expect("fonts load");
+        cx.set_global(ui::term::local());
+        cx.set_global(Session {
+            api: api::Api::new("http://127.0.0.1:9", crate::preview::http()),
+            host: "localhost".into(),
+            reauth: None,
+            pick_file: None,
+            reload: None,
+            compositor: None,
+            compositor_on: None,
+            drops: None,
+            view: View::Desktop,
+        });
+        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        cx.open_window(options, |window, cx| cx.new(|cx| MockWindow::new("terminal", None, window, cx)))
+            .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

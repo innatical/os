@@ -16,7 +16,7 @@ path = "src/main.rs"
 innos-core = { path = "../innos-core" }
 argon2 = { version = "=0.6.0" }
 aws-lc-rs = "=1.19.0"
-axum = { version = "=0.8.9" }
+axum = { version = "=0.8.9", features = ["ws"] }
 base64 = "=0.23.1"
 croner = { version = "=5.0.2", default-features = false, features = ["std", "jiff"] }
 http-body-util = { version = "=0.1.5", features = ["channel"] }
@@ -55,7 +55,8 @@ webpki-roots = "=1.0.12"
 yamux = { version = "=0.14.1" }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"] }
-futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std", "sink"] }
 
 [dev-dependencies]
+tokio-tungstenite = "=0.29.0"
 innos-cli = { path = "../innos-cli" }

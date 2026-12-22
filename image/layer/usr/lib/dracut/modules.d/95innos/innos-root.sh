@@ -10,6 +10,7 @@ mount --make-rprivate /
 mkdir -p "$disk"
 mount --move /sysroot "$disk"
 [ -f "$image/layers" ] || { echo "innos: no image $version" >&2; exit 1; }
+innos-diskd merge-state "$disk" "$version" || true
 lower=""
 n=0
 for layer in $(cat "$image/layers"); do

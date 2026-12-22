@@ -28,6 +28,8 @@ pub mod files;
 #[cfg(feature = "daemon")]
 pub mod front;
 #[cfg(feature = "daemon")]
+pub mod image_update;
+#[cfg(feature = "daemon")]
 pub mod linux;
 #[cfg(feature = "daemon")]
 pub mod machine;

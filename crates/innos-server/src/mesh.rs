@@ -323,10 +323,21 @@ pub async fn open(
     turn: &AtomicUsize,
     prefer_local: bool,
 ) -> Result<Box<dyn Io>> {
-    let me = server.cluster.me().await;
-    let state = server.cluster.deploy_state().await.unwrap_or_default();
+    open_with(&server.cluster, &server.services, service, port, turn, prefer_local).await
+}
+
+pub async fn open_with(
+    cluster: &crate::cluster::Cluster,
+    services: &crate::services::Services,
+    service: &str,
+    port: u16,
+    turn: &AtomicUsize,
+    prefer_local: bool,
+) -> Result<Box<dyn Io>> {
+    let me = cluster.me().await;
+    let state = cluster.deploy_state().await.unwrap_or_default();
     if let Some(writer) = state.writers.get(service) {
-        return open_on(server, service, port, writer.server, me).await;
+        return open_on(cluster, services, service, port, writer.server, me).await;
     }
     let mut placed: Vec<u64> = state
         .placed
@@ -342,7 +353,7 @@ pub async fn open(
     let reachable: Vec<u64> = placed
         .iter()
         .copied()
-        .filter(|id| Some(*id) == me || !server.cluster.unreachable(*id))
+        .filter(|id| Some(*id) == me || !cluster.unreachable(*id))
         .collect();
     if !reachable.is_empty() {
         placed = reachable;
@@ -358,14 +369,14 @@ pub async fn open(
     }
     for server_id in placed {
         if Some(server_id) == me {
-            if let Ok(Some(address)) = server.services.mesh_address(service, port).await
+            if let Ok(Some(address)) = services.mesh_address(service, port).await
                 && let Ok(Ok(local)) = timeout(CONNECT, TcpStream::connect(address)).await
             {
                 return Ok(Box::new(local));
             }
             continue;
         }
-        match server.cluster.mesh_dial(server_id, service, port).await {
+        match cluster.mesh_dial(server_id, service, port).await {
             Ok(upgraded) => return Ok(Box::new(TokioIo::new(upgraded))),
             Err(error) => tracing::debug!(%error, service, server = server_id, "trying another copy"),
         }
@@ -380,19 +391,19 @@ pub async fn open_on_server(
     server_id: u64,
 ) -> Result<Box<dyn Io>> {
     let me = server.cluster.me().await;
-    open_on(server, service, port, server_id, me).await
+    open_on(&server.cluster, &server.services, service, port, server_id, me).await
 }
 
 async fn open_on(
-    server: &Hosted,
+    cluster: &crate::cluster::Cluster,
+    services: &crate::services::Services,
     service: &str,
     port: u16,
     server_id: u64,
     me: Option<u64>,
 ) -> Result<Box<dyn Io>> {
     if Some(server_id) == me {
-        let address = server
-            .services
+        let address = services
             .mesh_address(service, port)
             .await?
             .ok_or_else(|| AppError::internal(format!("{service} isn't running here")))?;
@@ -401,7 +412,7 @@ async fn open_on(
             .map_err(|_| AppError::internal(format!("{service} didn't answer")))??;
         return Ok(Box::new(local));
     }
-    let upgraded = server.cluster.mesh_dial(server_id, service, port).await?;
+    let upgraded = cluster.mesh_dial(server_id, service, port).await?;
     Ok(Box::new(TokioIo::new(upgraded)))
 }
 

@@ -33,6 +33,8 @@ pub struct Hello {
     pub holding: bool,
     #[serde(default)]
     pub seals: bool,
+    #[serde(default)]
+    pub login_rules: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +61,7 @@ impl Cluster {
             leader,
             holding: *self.gate.borrow(),
             seals: true,
+            login_rules: true,
         })
     }
 
@@ -78,6 +81,17 @@ impl Cluster {
             .get(&node)
             .and_then(|peer| peer.hello.as_ref())
             .is_some_and(|(_, at)| at.elapsed() < ALIVE)
+    }
+
+    pub async fn applies_login_rules(&self, node: u64) -> bool {
+        if self.me().await == Some(node) {
+            return true;
+        }
+        let heard = self.heard.0.lock().unwrap();
+        heard
+            .get(&node)
+            .and_then(|peer| peer.hello.as_ref())
+            .is_some_and(|(hello, at)| at.elapsed() < ALIVE && hello.login_rules)
     }
 
     pub(super) fn all_seal(&self, members: &[u64]) -> Option<bool> {

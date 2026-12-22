@@ -229,7 +229,7 @@ async fn harness_with(api_url: &str) -> Harness {
     let front_store = store.clone();
     let cloud = Cloud::new(api_url, None, store.clone()).unwrap();
     let remote = Remote::new(cloud.clone(), store.clone(), &dir);
-    let docker = Arc::new(Docker { socket });
+    let docker = Arc::new(Docker::new(socket));
     let services = Arc::new(
         Services::new(
             dir.join("services"),

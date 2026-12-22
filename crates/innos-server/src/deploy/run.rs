@@ -236,7 +236,7 @@ pub(super) async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
     Ok(world)
 }
 
-fn hex(text: &str) -> String {
+pub(super) fn hex(text: &str) -> String {
     sha256(text)
         .iter()
         .take(6)
@@ -244,7 +244,7 @@ fn hex(text: &str) -> String {
         .collect()
 }
 
-fn deployed_commit(state: &DeployState) -> Option<&str> {
+pub(super) fn deployed_commit(state: &DeployState) -> Option<&str> {
     match state.deployed.as_ref().map(|d| &d.origin) {
         Some(Origin::Git { commit }) => Some(commit),
         _ => None,
@@ -1208,9 +1208,24 @@ pub async fn round(server: &Node) -> Result<()> {
             (!missing.is_empty()).then(|| format!("{service} needs {}", missing.join(", ")))
         })
         .collect();
+    let held = super::jobs::gate(server, &now).await;
+    let migration_failed = {
+        let mut activity = server.deployer.activity.lock().unwrap();
+        let mut any = false;
+        for (service, hold) in &held {
+            if let super::jobs::Hold::Failed(error) = hold {
+                activity.failures.insert(service.clone(), error.clone());
+                any = true;
+            }
+        }
+        any
+    };
     let mut failed: BTreeSet<String> = BTreeSet::new();
     for step in now.plan.steps.clone() {
-        if failed.contains(step.service()) || !server.cluster.leading().await {
+        if failed.contains(step.service())
+            || super::jobs::holds(&held, &step)
+            || !server.cluster.leading().await
+        {
             continue;
         }
         let text = step.describe(&now.world);
@@ -1252,7 +1267,7 @@ pub async fn round(server: &Node) -> Result<()> {
                 server.cluster.finish_release(live.id, None).await?;
             }
             (ReleaseStatus::Deploying, Some(error))
-                if !failed.is_empty() || now.plan.steps.is_empty() =>
+                if !failed.is_empty() || migration_failed || now.plan.steps.is_empty() =>
             {
                 server.cluster.finish_release(live.id, Some(error)).await?;
             }
@@ -1364,12 +1379,19 @@ async fn keep_accounts(server: &Hosted, now: &Current) {
                     name: name.clone(),
                     database: grant.database.clone(),
                     access: grant.access,
+                    rules: grant.rules.clone(),
                 })
             })
             .collect();
         let Some(logins) = logins else {
             continue;
         };
+        if logins.iter().any(|l| !l.rules.is_empty())
+            && !server.cluster.applies_login_rules(writer).await
+        {
+            tracing::info!(db, writer, "waiting for the database's server to update before setting up its logins");
+            continue;
+        }
         let wanted = Wanted {
             databases: grants.values().map(|g| g.database.clone()).collect(),
             logins,

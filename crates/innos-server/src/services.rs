@@ -340,6 +340,7 @@ impl Services {
                 tracing::warn!(service = name, container = id, "restarting a copy that failed its health check");
                 match self.docker(&["restart", &id]).await {
                     Ok(_) => {
+                        self.docker.probes.forget(&id);
                         restarted.insert(id.clone(), Instant::now());
                         sick.remove(&id);
                     }

@@ -11,6 +11,7 @@ name = "innos"
 [features]
 default = ["daemon"]
 daemon = [
+    "dep:sha2",
     "dep:uuid",
     "dep:webpki-roots",
     "dep:rustls-pki-types",
@@ -49,7 +50,7 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
 innos-look = { path = "../innos-look", features = ["render"], optional = true }
-innship-update = { git = "https://github.com/innatical/ship", tag = "v0.2.0" }
+innship-update = { git = "https://github.com/innatical/ship", tag = "v0.3.0" }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = { version = "=0.2.191", optional = true }
 libsqlite3-sys = { version = "=0.40.0", default-features = false, optional = true }
@@ -61,6 +62,7 @@ rustls-pki-types = { version = "=1.16.0", optional = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha-crypt = { version = "=0.6.0", optional = true }
+sha2 = { version = "=0.11.3", optional = true }
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"], optional = true }
 sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk", "network"], optional = true }
 tar = { version = "=0.4.46", default-features = false , optional = true }

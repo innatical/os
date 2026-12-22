@@ -88,6 +88,17 @@ Tailscale's default policy lets everyone on your tailnet reach these services. I
 
 In a cluster, the Tailscale settings are shared. Once you add an OAuth client, every server joins the tailnet with it, so you only set it up once. If you sign in with a link instead, each server needs its own sign-in, and its Tailscale settings show the link.
 
+A Postgres or MySQL database can open on the tailnet too, so you can reach it from your own computer or a reporting tool. Set `tailnet = true` and give it logins of its own, which take the same options as a service's `databases` entry:
+
+```toml
+[databases.main]
+engine = "postgres"
+tailnet = true
+logins = { analyst = { name = "shop", access = "read", hide = ["sessions"], statement_timeout = "1m" } }
+```
+
+The database gets its own MagicDNS name on its usual port, such as `main.your-tailnet.ts.net:5432`. That needs an OAuth client, in the same way as service names do. Connections always reach the database's current writer, so they follow it when a standby takes over, and they're cut off with everything else when a server is fenced. `GET /api/deploy/databases/{name}/logins/{login}` gives an admin the login's password, its address and a ready-made URL. Postgres connections use TLS, and you can check the certificate with the certificate authority the endpoint also returns, using `sslmode=verify-ca`.
+
 Tailscale needs port 443 on the server's tailnet address, so it can't share a server whose entry already uses port 443 for public sites.
 
 ## Backups
@@ -153,7 +164,19 @@ reached_by = ["web"]
 
 When a service without volumes is updated, each server starts the new copy next to the old one and stops the old one once the new one is healthy, so the update causes no downtime. If the new copy never becomes healthy, the old one keeps running. Set `surge = false` on a service that must never run twice at once, and it stops before it starts again instead. Services with volumes and numbered copies always do that.
 
-A copy that fails its health check for a minute is restarted. When a server goes offline, a service without volumes gets a fresh copy on another server after a minute, and a service with volumes is restored from its latest backup after `heal_after`, which is ten minutes by default.
+A copy that fails its health check for a minute is restarted. Traffic and updates also wait for a new copy to pass its check before they move to it. A check can be a command that runs inside the container, or a path that innaticalOS requests over HTTP from outside it, so images without curl or a shell can still be checked:
+
+```toml
+[services.api]
+background = true
+image = "ghcr.io/acme/api:1.4"
+port = 3000
+health = { http = "/healthz", start = "30s" }
+```
+
+A response from 200 to 399 passes. The request goes to the service's `port`, or to `health.port` if it's one of the service's other ports. Checks run every 10 seconds and time out after 5 by default, and you can change that with `interval` and `timeout`. A copy counts as failing after `retries` failures in a row, which is 3 by default, and failures in the first `start` after it starts don't count.
+
+When a server goes offline, a service without volumes gets a fresh copy on another server after a minute, and a service with volumes is restored from its latest backup after `heal_after`, which is ten minutes by default.
 
 Some services need to know which copy they are, like a bot that splits its work into shards. Set `numbered = true`, and each copy gets `INNOS_COPY`, a number from 0, and `INNOS_COPIES`, the total. You can also use them inside `env`:
 
@@ -182,6 +205,19 @@ settings = { shared_buffers = "1GB", work_mem = "16MB" }
 ```
 
 Connections to Postgres use TLS, and the server's certificate is checked. Each service that lists a Postgres database gets a `DATABASE_URL` with `sslmode=verify-full` and the cluster's certificate authority at `/etc/innos/ca.crt`, plus `PGSSLMODE` and `PGSSLROOTCERT` for clients that read those instead, so most drivers connect securely without any changes. The cluster makes its certificate authority and each database's certificate on its own. Set `tls = false` on a database if one of its clients can't use TLS.
+
+A service that only needs to read, like a reporting tool, can have a read-only login that doesn't see everything:
+
+```toml
+[services.reports]
+background = true
+image = "ghcr.io/acme/reports:3"
+databases = { main = { name = "shop", access = "read", hide = ["sessions"], hide_columns = { users = ["password_hash"] }, connections = 5, statement_timeout = "30s" } }
+```
+
+`hide` lists tables the login can't read, and `hide_columns` lists columns it can't read in tables it otherwise can. Name a table in another schema like `"billing.invoices"`. Hiding needs Postgres and `access = "read"`. A hidden table stays hidden even if a migration drops and creates it again, and tables and columns added later become readable within ten minutes. A view can still show what's in a hidden table, so hide views like that too.
+
+`connections` limits how many connections the login can open at once, and `statement_timeout` stops any query that runs longer. `connections` works with MySQL too. Read-only logins also can't start a write, even by accident.
 
 `settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innaticalOS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
 
@@ -212,6 +248,21 @@ schedule = "@hourly"
 Each time a job is due, it runs once on a single server. A new run is skipped while the last one is still going, unless you set `overlap = "allow"`. If the cluster was down when a job was due, it runs once when the cluster is back, however many times it was missed.
 
 The last 20 runs of each job are kept with their exit code and the end of their log, and a failed run raises an alert. `GET /api/deploy/jobs` lists jobs with their runs, and `POST /api/deploy/jobs/{name}/run` runs one now.
+
+### Migrations
+
+A job with `before` runs ahead of the services it lists, such as a database migration that several services rely on:
+
+```toml
+[jobs.migrate]
+from = "api"
+command = ["bin/migrate"]
+before = ["api", "worker"]
+```
+
+When a deploy would install or update any of those services, the job runs once on a single server first. Their new copies start only after it succeeds, and the copies already running keep serving in the meantime, so a migration has to work with the version that's still running. Moving a copy or replacing a lost server doesn't wait for it.
+
+The job runs again whenever its own settings or any of the listed services change. If it fails, the deploy shows the error and the services stay on the version they had. It tries again after a minute, and then waits twice as long each time, up to 30 minutes. Running it yourself with `POST /api/deploy/jobs/{name}/run` also counts, so a fixed database lets the deploy carry on straight away. A migration can still have a `schedule`, but it doesn't need one.
 
 ## Autoscaling
 

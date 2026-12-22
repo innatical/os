@@ -17,7 +17,7 @@ use crate::{
     template,
 };
 
-pub use crate::databases::accounts::Access;
+pub use crate::databases::accounts::{Access, Rules};
 pub use container::Container;
 pub use jobs::JobSpec;
 
@@ -63,6 +63,10 @@ pub struct ServiceSpec {
     pub numbered: bool,
     #[serde(default)]
     pub surge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailnet: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub logins: BTreeMap<String, Grant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +81,8 @@ pub struct Scale {
 pub struct Grant {
     pub database: String,
     pub access: Access,
+    #[serde(default, skip_serializing_if = "Rules::is_empty")]
+    pub rules: Rules,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,9 +176,15 @@ impl Spec {
             .get(server)
             .and_then(|db| db.database.as_ref())
             .is_some_and(|db| db.engine != Engine::Redis);
+        let own = self
+            .services
+            .get(server)
+            .into_iter()
+            .flat_map(|db| db.logins.clone());
         self.users()
             .filter(|_| sql)
             .filter_map(|(name, _, databases)| Some((name.clone(), databases.get(server)?.clone())))
+            .chain(own.filter(|_| sql))
             .collect()
     }
 
@@ -258,6 +270,10 @@ struct RawDatabase {
     #[serde(default)]
     settings: BTreeMap<String, toml::Value>,
     tls: Option<bool>,
+    #[serde(default)]
+    tailnet: bool,
+    #[serde(default)]
+    logins: BTreeMap<String, RawGrant>,
 }
 
 #[derive(Deserialize, Default)]
@@ -386,6 +402,12 @@ pub(super) enum RawGrant {
 pub(super) struct RawGrantFull {
     name: Option<String>,
     access: Option<String>,
+    #[serde(default)]
+    hide: Vec<String>,
+    #[serde(default)]
+    hide_columns: BTreeMap<String, Vec<String>>,
+    connections: Option<i64>,
+    statement_timeout: Option<String>,
 }
 
 impl Default for RawUses {
@@ -458,6 +480,20 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                 jobs.insert(name, job);
             }
             Err(mut found) => problems.append(&mut found),
+        }
+    }
+    for (db, service) in &services {
+        for login in service.logins.keys() {
+            let user = services
+                .iter()
+                .any(|(name, s)| s.databases.contains_key(db) && name == login)
+                || jobs.iter().any(|(name, j)| j.databases.contains_key(db) && name == login);
+            if user {
+                problems.push(Problem::service(
+                    db,
+                    format!("{login} already uses this database, so give the login another name."),
+                ));
+            }
         }
     }
     let users = services
@@ -735,6 +771,8 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             tls: false,
             numbered: raw.numbered,
             surge: stateless && !raw.numbered && raw.surge != Some(false),
+            tailnet: false,
+            logins: BTreeMap::new(),
         }),
         _ => Err(problems),
     }
@@ -762,6 +800,7 @@ pub(super) fn uses(
     let own = |database: Option<String>, access| Grant {
         database: database.unwrap_or_else(|| name.to_owned()),
         access,
+        rules: Rules::default(),
     };
     let databases: BTreeMap<String, Grant> = match raw {
         RawUses::List(list) => list
@@ -782,7 +821,8 @@ pub(super) fn uses(
                                 Access::Full
                             }
                         };
-                        own(full.name, access)
+                        let rules = grant_rules(full.hide, full.hide_columns, full.connections, full.statement_timeout, problem);
+                        Grant { rules, ..own(full.name, access) }
                     }
                 };
                 (db, grant)
@@ -795,6 +835,61 @@ pub(super) fn uses(
         }
     }
     databases
+}
+
+fn grant_rules(
+    hide: Vec<String>,
+    hide_columns: BTreeMap<String, Vec<String>>,
+    connections: Option<i64>,
+    statement_timeout: Option<String>,
+    problem: &mut impl FnMut(&str),
+) -> Rules {
+    use crate::databases::accounts::{LONGEST_STATEMENT, MOST_CONNECTIONS, valid_identifier, valid_table};
+    for table in hide.iter().chain(hide_columns.keys()) {
+        if !valid_table(table) {
+            problem(&format!(
+                "{table} isn't a table name. Use a name like \"sessions\" or \"billing.invoices\" with letters, numbers and underscores."
+            ));
+        }
+    }
+    for (table, columns) in &hide_columns {
+        if columns.is_empty() {
+            problem(&format!("List the columns to hide in {table}, or take it out of hide_columns."));
+        }
+        if hide.iter().any(|t| crate::databases::accounts::qualified(t) == crate::databases::accounts::qualified(table)) {
+            problem(&format!("{table} is already hidden, so take it out of hide_columns."));
+        }
+        for column in columns {
+            if !valid_identifier(column) {
+                problem(&format!("{column} isn't a column name. Use letters, numbers and underscores."));
+            }
+        }
+    }
+    let connections = connections.and_then(|n| match u32::try_from(n) {
+        Ok(n) if (1..=MOST_CONNECTIONS).contains(&n) => Some(n),
+        _ => {
+            problem(&format!("Set connections between 1 and {MOST_CONNECTIONS}."));
+            None
+        }
+    });
+    let statement_timeout = statement_timeout.and_then(|text| {
+        match duration(&text).map(|d| d.as_secs()).filter(|s| (1..=LONGEST_STATEMENT).contains(s)) {
+            Some(seconds) => Some(seconds),
+            None => {
+                problem("Set statement_timeout to a time like \"30s\" or \"5m\", up to a day.");
+                None
+            }
+        }
+    });
+    Rules {
+        hide: hide.into_iter().collect(),
+        hide_columns: hide_columns
+            .into_iter()
+            .map(|(table, columns)| (table, columns.into_iter().collect()))
+            .collect(),
+        connections,
+        statement_timeout,
+    }
 }
 
 fn scale(raw: RawScale, problem: &mut impl FnMut(&str)) -> Scale {
@@ -929,6 +1024,41 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             "Set copies = 2 so there's a standby to wait for.",
         ));
     }
+    if raw.tailnet && engine == Engine::Redis {
+        problems.push(Problem::service(
+            name,
+            "Only Postgres and MySQL can open on the tailnet so far. Remove tailnet.",
+        ));
+    }
+    if !raw.logins.is_empty() && engine == Engine::Redis {
+        problems.push(Problem::service(
+            name,
+            "Redis has one shared password, so it can't have its own logins. Remove logins.",
+        ));
+    }
+    let mut logins = BTreeMap::new();
+    for (login, grant) in raw.logins {
+        let mut problem = |message: &str| problems.push(Problem::service(name, format!("The login {login}: {message}")));
+        let named = match &grant {
+            RawGrant::Name(_) => true,
+            RawGrant::Full(full) => full.name.is_some(),
+        };
+        if !named {
+            problem("Say which database it opens, like { name = \"shop\", access = \"read\" }.");
+            continue;
+        }
+        if !crate::services::valid_name(&login) {
+            problem("Use lowercase letters, numbers and hyphens for its name.");
+            continue;
+        }
+        let granted = uses(&login, RawUses::Named(BTreeMap::from([(name.to_owned(), grant)])), &mut problem);
+        if let Some(grant) = granted.into_values().next() {
+            if let Some(message) = grant_problem(engine, &login, &grant) {
+                problem(&message);
+            }
+            logins.insert(login, grant);
+        }
+    }
     let service = RawService {
         image: Some(database.image().unwrap_or("none").to_owned()),
         on: raw.on,
@@ -948,6 +1078,8 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             settings: tuned,
             tls,
             surge: false,
+            tailnet: raw.tailnet,
+            logins,
             ..service
         }),
         Ok(_) => Err(problems),
@@ -961,10 +1093,17 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
 fn grant_problem(engine: Engine, service: &str, grant: &Grant) -> Option<String> {
     let database = &grant.database;
     if engine == Engine::Redis {
-        return (database != service || grant.access != Access::Full).then(|| {
-            "Redis is shared by every service that uses it, so list it without a name or access."
-                .into()
-        });
+        return (database != service || grant.access != Access::Full || !grant.rules.is_empty())
+            .then(|| {
+                "Redis is shared by every service that uses it, so list it without a name, access or limits."
+                    .into()
+            });
+    }
+    if engine != Engine::Postgres && (grant.rules.hides() || grant.rules.statement_timeout.is_some()) {
+        return Some("hide, hide_columns and statement_timeout only work with Postgres.".into());
+    }
+    if grant.rules.hides() && grant.access != Access::Read {
+        return Some("hide and hide_columns only go with access = \"read\", since full access can change what it reads.".into());
     }
     let longest = if engine == Engine::Mysql { 32 } else { 63 };
     if !crate::services::valid_name(database) || database.len() > longest {
@@ -1037,6 +1176,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn databases_open_on_the_tailnet_with_their_own_logins() {
+        let spec = parse_toml(
+            r#"
+            [databases.main]
+            engine = "postgres"
+            tailnet = true
+            logins = { analyst = { name = "shop", access = "read", hide = ["sessions"], connections = 3 }, admin = "shop" }
+
+            [services.api]
+            background = true
+            image = "ghcr.io/acme/api:1"
+            databases = { main = "shop" }
+            "#,
+        )
+        .unwrap();
+        let main = &spec.services["main"];
+        assert!(main.tailnet);
+        let logins = spec.logins("main");
+        assert_eq!(logins.len(), 3);
+        assert_eq!(logins["analyst"].access, Access::Read);
+        assert_eq!(logins["analyst"].database, "shop");
+        assert_eq!(logins["analyst"].rules.connections, Some(3));
+        assert_eq!(logins["admin"].access, Access::Full);
+        assert!(!spec.users().any(|(name, _, _)| name == "analyst"));
+
+        let about = |text: &str| -> Vec<String> {
+            parse_toml(text)
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.message)
+                .collect()
+        };
+        assert!(about("[databases.c]\nengine = \"redis\"\ntailnet = true")[0].contains("Only Postgres and MySQL"));
+        assert!(about("[databases.c]\nengine = \"redis\"\nlogins = { a = \"x\" }")[0].contains("can't have its own logins"));
+        assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { access = \"read\" } }")[0].contains("Say which database"));
+        assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { name = \"shop\", hide = [\"x\"] } }")[0].contains("only go with access"));
+        assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { Bad = \"shop\" }")[0].contains("lowercase letters"));
+        assert!(
+            about("[databases.m]\nengine = \"postgres\"\nlogins = { api = \"shop\" }\n[services.api]\nbackground = true\nimage = \"a\"\ndatabases = [\"m\"]")
+                .iter()
+                .any(|p| p.contains("api already uses this database"))
+        );
+    }
+
+    #[test]
+    fn reads_limits_on_a_database_login() {
+        let spec = parse_toml(
+            r#"
+            [databases.main]
+            engine = "postgres"
+
+            [services.reports]
+            background = true
+            image = "ghcr.io/acme/reports:1"
+            databases = { main = { name = "shop", access = "read", hide = ["sessions", "billing.cards"], hide_columns = { settings = ["api_key", "token"] }, connections = 5, statement_timeout = "30s" } }
+            "#,
+        )
+        .unwrap();
+        let rules = &spec.services["reports"].databases["main"].rules;
+        assert_eq!(rules.hide, BTreeSet::from(["sessions".to_owned(), "billing.cards".to_owned()]));
+        assert_eq!(rules.hide_columns["settings"].len(), 2);
+        assert_eq!(rules.connections, Some(5));
+        assert_eq!(rules.statement_timeout, Some(30));
+
+        let about = |grant: &str, engine: &str| -> Vec<String> {
+            parse_toml(&format!(
+                "[databases.main]\nengine = \"{engine}\"\n[services.r]\nbackground = true\nimage = \"r\"\ndatabases = {{ main = {grant} }}"
+            ))
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.message)
+            .collect()
+        };
+        assert!(about(r#"{ access = "read", connections = 5, statement_timeout = "1m" }"#, "postgres").is_empty());
+        assert!(about(r#"{ connections = 5 }"#, "mysql").is_empty());
+        assert!(about(r#"{ hide = ["sessions"] }"#, "postgres")[0].contains("only go with access = \"read\""));
+        assert!(about(r#"{ access = "read", hide = ["sessions"] }"#, "mysql")[0].contains("only work with Postgres"));
+        assert!(about(r#"{ access = "read", hide = ["drop table x"] }"#, "postgres")[0].contains("isn't a table name"));
+        assert!(about(r#"{ access = "read", hide_columns = { t = ["a-b"] } }"#, "postgres")[0].contains("isn't a column name"));
+        assert!(about(r#"{ access = "read", hide = ["t"], hide_columns = { t = ["a"] } }"#, "postgres")[0].contains("already hidden"));
+        assert!(about(r#"{ connections = 0 }"#, "postgres")[0].contains("Set connections"));
+        assert!(about(r#"{ statement_timeout = "2d" }"#, "postgres")[0].contains("Set statement_timeout"));
+        assert!(about(r#"{ connections = 5 }"#, "redis")[0].contains("Redis is shared"));
+    }
+
+    #[test]
     fn databases_are_services_the_os_writes_itself() {
         let spec = parse_toml(
             r#"
@@ -1067,6 +1294,7 @@ mod tests {
         let own = Grant {
             database: "api".into(),
             access: Access::Full,
+            rules: Rules::default(),
         };
         assert_eq!(
             spec.services["api"].databases,

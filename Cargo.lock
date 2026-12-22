@@ -1606,6 +1606,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha-crypt",
+ "sha2 0.11.3",
  "sqlx",
  "sysinfo",
  "tar",
@@ -1746,8 +1747,8 @@ dependencies = [
 
 [[package]]
 name = "innship-core"
-version = "0.2.0"
-source = "git+https://github.com/innatical/ship?tag=v0.2.0#12c76d140583698f2b292d02e8da1e26173d83d9"
+version = "0.3.0"
+source = "git+https://github.com/innatical/ship?tag=v0.3.0#afddeb146f4d8182dd11831eeceb0028e885b956"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1760,8 +1761,8 @@ dependencies = [
 
 [[package]]
 name = "innship-update"
-version = "0.2.0"
-source = "git+https://github.com/innatical/ship?tag=v0.2.0#12c76d140583698f2b292d02e8da1e26173d83d9"
+version = "0.3.0"
+source = "git+https://github.com/innatical/ship?tag=v0.3.0#afddeb146f4d8182dd11831eeceb0028e885b956"
 dependencies = [
  "base64 0.22.1",
  "innship-core",

@@ -171,7 +171,7 @@ async fn world() -> World {
         &dir,
     );
     remote.ticket().await.unwrap();
-    let docker = Arc::new(Docker { socket });
+    let docker = Arc::new(Docker::new(socket));
     let services = Services::new(dir.join("services"), docker, store.clone(), "false".into());
     let tailnet = watch::Sender::new(Snapshot::default());
     let gate = Gate {
@@ -634,6 +634,9 @@ async fn services_see_the_visitor_but_never_our_session() {
         ("x-forwarded-proto", "http"),
         ("connection", "x-secret"),
         ("x-secret", "1"),
+        ("cf-connecting-ip", "6.6.6.6"),
+        ("cf-ipcountry", "XX"),
+        ("true-client-ip", "6.6.6.6"),
     ];
     let reply = world.ask(HOST, "/", &headers).await;
     assert!(!reply.headers().contains_key(header::SET_COOKIE));
@@ -644,6 +647,9 @@ async fn services_see_the_visitor_but_never_our_session() {
     assert_eq!(seen["x-forwarded-host"], HOST);
     assert_eq!(seen["host"], HOST);
     assert!(seen.get("x-secret").is_none());
+    for faked in ["cf-connecting-ip", "cf-ipcountry", "true-client-ip"] {
+        assert!(seen.get(faked).is_none(), "{faked} reached the service");
+    }
 }
 
 #[tokio::test]
@@ -729,7 +735,7 @@ async fn websockets_pass_through() {
         remote: world.gate.remote.clone(),
         services: Arc::new(Services::new(
             world.dir.join("services"),
-            Arc::new(Docker { socket: docker }),
+            Arc::new(Docker::new(docker)),
             world.store.clone(),
             "false".into(),
         )),

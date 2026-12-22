@@ -15,8 +15,8 @@ use tokio::time::{MissedTickBehavior, interval};
 use super::{
     Container, Grant, Placement, Problem, RawPlacement, RawUses, ServiceSpec, Spec, container,
     duration, placement,
-    plan::Server,
-    run::{Secrets, ask, repo_ref, secrets, send, world_seen},
+    plan::{Server, Step},
+    run::{Current, Secrets, ask, hex, repo_ref, secrets, send, world_seen},
     uses, valid_secret,
 };
 use crate::{
@@ -32,12 +32,15 @@ const LONGEST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const EVERY: Duration = Duration::from_secs(5);
 const START_WAIT: u64 = 5 * 60;
 const LOST_AFTER: u64 = 10 * 60;
+const RETRY_FIRST: u64 = 60;
+const RETRY_LONGEST: u64 = 30 * 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
     pub container: Container,
     pub from: Option<String>,
-    pub schedule: Schedule,
+    pub schedule: Option<Schedule>,
+    pub before: BTreeSet<String>,
     pub timeout: Duration,
     pub overlap: Overlap,
     pub on: Placement,
@@ -63,6 +66,8 @@ pub struct Schedule {
 pub(super) struct RawJob {
     from: Option<String>,
     schedule: Option<String>,
+    #[serde(default)]
+    before: Vec<String>,
     timezone: Option<String>,
     timeout: Option<String>,
     overlap: Option<String>,
@@ -149,14 +154,31 @@ pub(super) fn check(
         problem("Use lowercase letters, numbers and hyphens for the job's name.");
     }
     let schedule = match raw.schedule.as_deref() {
-        None => {
-            problem("Say when it runs, like schedule = \"0 3 * * *\" for 3am every day.");
-            None
+        None if raw.before.is_empty() => {
+            problem(
+                "Say when it runs, like schedule = \"0 3 * * *\" for 3am every day, or which services it runs before, like before = [\"api\"].",
+            );
+            Err(())
         }
+        None => Ok(None),
         Some(cron) => Schedule::new(cron, raw.timezone.as_deref())
-            .map_err(&mut problem)
-            .ok(),
+            .map(Some)
+            .map_err(&mut problem),
     };
+    if raw.schedule.is_none() && raw.timezone.is_some() {
+        problem("timezone only goes with a schedule.");
+    }
+    let mut before = BTreeSet::new();
+    for service in raw.before {
+        match services.get(&service) {
+            Some(found) if found.container().is_some() => {
+                before.insert(service);
+            }
+            _ => problem(&format!(
+                "{service} isn't one of your own services in this file. List services with an image or build in before."
+            )),
+        }
+    }
     let timeout = match raw.timeout.as_deref() {
         None => DEFAULT_TIMEOUT,
         Some(text) => match duration(text) {
@@ -262,10 +284,11 @@ pub(super) fn check(
         },
     };
     match (container, schedule) {
-        (Some(container), Some(schedule)) if problems.is_empty() => Ok(JobSpec {
+        (Some(container), Ok(schedule)) if problems.is_empty() => Ok(JobSpec {
             container,
             from: raw.from,
             schedule,
+            before,
             timeout,
             overlap,
             on,
@@ -300,6 +323,8 @@ pub struct Run {
     pub error: Option<String>,
     #[serde(default)]
     pub log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,7 +479,13 @@ fn run_of(state: &DeployState, job: &str, id: &str) -> Option<Run> {
     state.jobs.get(job)?.runs.iter().find(|r| r.id == id).cloned()
 }
 
-pub async fn fire(server: &Hosted, name: &str, job: &JobSpec, due: Option<u64>) -> Result<Run> {
+pub async fn fire(
+    server: &Hosted,
+    name: &str,
+    job: &JobSpec,
+    due: Option<u64>,
+    key: Option<String>,
+) -> Result<Run> {
     let world = world_seen(server, false).await?;
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let preferred = job
@@ -478,6 +509,7 @@ pub async fn fire(server: &Hosted, name: &str, job: &JobSpec, due: Option<u64>) 
             .is_none()
             .then(|| "No server it's allowed to run on was online.".to_owned()),
         log: String::new(),
+        key,
     };
     server
         .cluster
@@ -492,6 +524,117 @@ pub async fn fire(server: &Hosted, name: &str, job: &JobSpec, due: Option<u64>) 
         axum::http::StatusCode::CONFLICT,
         "already_fired",
     ))
+}
+
+pub fn migration_key(job: &JobSpec, commit: Option<&str>, revisions: &BTreeMap<String, String>) -> String {
+    let mut text = serde_json::to_string(&job.container).unwrap_or_default();
+    if job.container.from_repo() {
+        text.push_str(&format!("\ncommit {}", commit.unwrap_or_default()));
+    }
+    for service in &job.before {
+        let revision = revisions.get(service).map_or("", String::as_str);
+        text.push_str(&format!("\n{service} {revision}"));
+    }
+    hex(&text)
+}
+
+pub fn current_key(now: &Current, name: &str) -> Option<String> {
+    let job = now.spec.jobs.get(name).filter(|j| !j.before.is_empty())?;
+    Some(migration_key(job, super::run::deployed_commit(&now.state), &now.world.revisions))
+}
+
+fn retry_after(failures: usize) -> u64 {
+    let doublings = u32::try_from(failures.saturating_sub(1)).unwrap_or(u32::MAX).min(10);
+    (RETRY_FIRST << doublings).min(RETRY_LONGEST)
+}
+
+fn changes_code(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Install { .. } | Step::Update { revision: Some(_), .. }
+    )
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Hold {
+    Waiting,
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Done,
+    Wait,
+    Fire,
+}
+
+fn decide<'a>(runs: &'a [Run], key: &str, ready: bool, now: u64) -> (Next, Option<&'a Run>) {
+    let mine: Vec<&Run> = runs.iter().filter(|r| r.key.as_deref() == Some(key)).collect();
+    if mine.iter().any(|r| r.status == Status::Succeeded) {
+        return (Next::Done, None);
+    }
+    let failures: Vec<&Run> = mine
+        .iter()
+        .copied()
+        .filter(|r| r.status.finished() && r.status != Status::Skipped)
+        .collect();
+    let last = failures.last().copied();
+    let busy = runs.iter().any(|r| !r.status.finished());
+    let retry_at = last
+        .and_then(|r| r.finished_at)
+        .map_or(0, |at| at + retry_after(failures.len()));
+    match !busy && ready && now >= retry_at {
+        true => (Next::Fire, last),
+        false => (Next::Wait, last),
+    }
+}
+
+pub async fn gate(server: &Hosted, now: &Current) -> BTreeMap<String, Hold> {
+    let mut held = BTreeMap::new();
+    let commit = super::run::deployed_commit(&now.state);
+    for (name, job) in now.spec.jobs.iter().filter(|(_, j)| !j.before.is_empty()) {
+        let gated: Vec<&String> = job
+            .before
+            .iter()
+            .filter(|service| {
+                now.plan
+                    .steps
+                    .iter()
+                    .any(|step| step.service() == service.as_str() && changes_code(step))
+            })
+            .collect();
+        if gated.is_empty() {
+            continue;
+        }
+        let key = migration_key(job, commit, &now.world.revisions);
+        let runs = now.state.jobs.get(name).map_or(&[][..], |j| j.runs.as_slice());
+        let ready = job.databases.keys().all(|db| now.state.writers.contains_key(db));
+        let (next, failed) = decide(runs, &key, ready, innos::now());
+        if next == Next::Done {
+            continue;
+        }
+        if next == Next::Fire {
+            match fire(server, name, job, None, Some(key)).await {
+                Ok(run) => tracing::info!(job = name, run = run.id, "running a migration before deploying"),
+                Err(error) => tracing::warn!(%error, job = name, "starting a migration"),
+            }
+        }
+        let hold = || match failed {
+            Some(run) => Hold::Failed(format!(
+                "The migration {name} failed, so the new version waits. {}",
+                describe(run, Some(job.timeout))
+            )),
+            None => Hold::Waiting,
+        };
+        for service in gated {
+            held.insert(service.clone(), hold());
+        }
+    }
+    held
+}
+
+pub fn holds(held: &BTreeMap<String, Hold>, step: &Step) -> bool {
+    changes_code(step) && held.contains_key(step.service())
 }
 
 pub async fn keep_jobs(server: Node) {
@@ -527,8 +670,10 @@ async fn round(server: &Node, alerted: &mut BTreeMap<String, String>) -> Result<
     let now = innos::now();
     for (name, job) in &spec.jobs {
         let fired = state.jobs.get(name).and_then(|j| j.fired);
-        if let Some(due) = due(&job.schedule, fired, since, now) {
-            match fire(server, name, job, Some(due)).await {
+        if let Some(schedule) = &job.schedule
+            && let Some(due) = due(schedule, fired, since, now)
+        {
+            match fire(server, name, job, Some(due), None).await {
                 Ok(run) => tracing::info!(job = name, run = run.id, status = ?run.status, "fired a scheduled job"),
                 Err(error) => tracing::warn!(%error, job = name, "firing a scheduled job"),
             }
@@ -793,9 +938,12 @@ pub fn view(spec: &Spec, state: &DeployState, now: u64) -> Value {
             json!({
                 "name": name,
                 "deployed": job.is_some(),
-                "schedule": job.map(|j| &j.schedule.cron),
-                "timezone": job.map(|j| j.schedule.timezone.as_deref().unwrap_or("UTC")),
-                "next": job.and_then(|j| j.schedule.next(now)),
+                "schedule": job.and_then(|j| j.schedule.as_ref()).map(|s| &s.cron),
+                "timezone": job
+                    .and_then(|j| j.schedule.as_ref())
+                    .map(|s| s.timezone.as_deref().unwrap_or("UTC")),
+                "next": job.and_then(|j| j.schedule.as_ref()?.next(now)),
+                "before": job.map(|j| &j.before),
                 "timeout": job.map(|j| j.timeout.as_secs()),
                 "overlap": job.map(|j| j.overlap),
                 "from": job.and_then(|j| j.from.as_ref()),
@@ -828,6 +976,7 @@ mod tests {
             exit: None,
             error: None,
             log: String::new(),
+            key: None,
         }
     }
 
@@ -837,6 +986,111 @@ mod tests {
             run,
             overlap: Overlap::Forbid,
         }
+    }
+
+    fn ended(id: &str, key: &str, status: Status, at: u64) -> Run {
+        Run {
+            status,
+            finished_at: Some(at),
+            exit: Some(1),
+            key: Some(key.into()),
+            ..run(id, None)
+        }
+    }
+
+    #[test]
+    fn migrations_run_before_the_services_they_list() {
+        let spec = parse_toml(
+            r#"
+            [services.api]
+            background = true
+            image = "ghcr.io/acme/api:2"
+            port = 3000
+
+            [services.worker]
+            background = true
+            image = "ghcr.io/acme/worker:2"
+
+            [jobs.migrate]
+            from = "api"
+            command = ["api", "migrate"]
+            before = ["api", "worker"]
+            "#,
+        )
+        .unwrap();
+        let job = &spec.jobs["migrate"];
+        assert!(job.schedule.is_none());
+        assert_eq!(job.before, BTreeSet::from(["api".to_owned(), "worker".to_owned()]));
+
+        let revisions = BTreeMap::from([
+            ("api".to_owned(), "a1".to_owned()),
+            ("worker".to_owned(), "w1".to_owned()),
+        ]);
+        let key = migration_key(job, None, &revisions);
+        assert_eq!(key, migration_key(job, Some("abc"), &revisions));
+        let mut worker_changed = revisions.clone();
+        worker_changed.insert("worker".into(), "w2".into());
+        assert_ne!(key, migration_key(job, None, &worker_changed));
+
+        let about = |text: &str| -> Vec<String> {
+            parse_toml(text)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| p.message)
+                .collect()
+        };
+        assert!(about("[jobs.m]\nimage = \"m\"")[0].contains("before = [\"api\"]"));
+        assert!(about("[jobs.m]\nimage = \"m\"\nbefore = [\"nope\"]")[0].contains("nope isn't one of your own services"));
+        assert!(
+            about("[databases.db]\nengine = \"postgres\"\n[jobs.m]\nimage = \"m\"\nbefore = [\"db\"]")
+                .iter()
+                .any(|p| p.contains("db isn't one of your own services"))
+        );
+        assert!(about("[services.a]\nimage = \"a\"\n[jobs.m]\nimage = \"m\"\nbefore = [\"a\"]\ntimezone = \"UTC\"")[0].contains("timezone only goes"));
+    }
+
+    #[test]
+    fn a_migration_runs_once_and_retries_after_failing() {
+        let now = 10_000;
+        assert_eq!(decide(&[], "k", true, now).0, Next::Fire);
+        assert_eq!(decide(&[], "k", false, now).0, Next::Wait);
+
+        let pending = Run { key: Some("k".into()), ..run("p", None) };
+        assert_eq!(decide(std::slice::from_ref(&pending), "k", true, now).0, Next::Wait);
+        let other = run("scheduled", None);
+        assert_eq!(decide(&[other], "k", true, now).0, Next::Wait);
+
+        let done = Run { status: Status::Succeeded, ..pending };
+        assert_eq!(decide(std::slice::from_ref(&done), "k", true, now).0, Next::Done);
+        assert_eq!(decide(&[done], "k2", true, now).0, Next::Fire);
+
+        let failed = ended("f1", "k", Status::Failed, now - 30);
+        let (next, last) = decide(std::slice::from_ref(&failed), "k", true, now);
+        assert_eq!(next, Next::Wait);
+        assert_eq!(last.unwrap().id, "f1");
+        assert_eq!(decide(std::slice::from_ref(&failed), "k", true, now + 30).0, Next::Fire);
+
+        let twice = [failed, ended("f2", "k", Status::TimedOut, now)];
+        assert_eq!(decide(&twice, "k", true, now + 119).0, Next::Wait);
+        assert_eq!(decide(&twice, "k", true, now + 120).0, Next::Fire);
+        assert_eq!(retry_after(20), RETRY_LONGEST);
+    }
+
+    #[test]
+    fn only_steps_that_change_code_wait_for_a_migration() {
+        let held = BTreeMap::from([("api".to_owned(), Hold::Waiting)]);
+        let install = Step::Install { service: "api".into(), on: 1, version: None };
+        let update = Step::Update { service: "api".into(), on: 1, revision: Some("r".into()) };
+        let shown = Step::Update { service: "api".into(), on: 1, revision: None };
+        let moved = Step::Move { service: "api".into(), from: 1, to: 2 };
+        let start = Step::Start { service: "api".into(), on: 1 };
+        let other = Step::Install { service: "web".into(), on: 1, version: None };
+        assert!(holds(&held, &install));
+        assert!(holds(&held, &update));
+        assert!(!holds(&held, &shown));
+        assert!(!holds(&held, &moved));
+        assert!(!holds(&held, &start));
+        assert!(!holds(&held, &other));
     }
 
     #[test]
@@ -876,7 +1130,7 @@ mod tests {
         )
         .unwrap();
         let cleanup = &spec.jobs["cleanup"];
-        assert_eq!(cleanup.schedule.timezone.as_deref(), Some("Europe/London"));
+        assert_eq!(cleanup.schedule.as_ref().unwrap().timezone.as_deref(), Some("Europe/London"));
         assert_eq!(cleanup.timeout, Duration::from_secs(30 * 60));
         assert_eq!(cleanup.overlap, Overlap::Forbid);
         assert_eq!(cleanup.on, Placement::Primary);

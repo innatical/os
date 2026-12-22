@@ -2,6 +2,10 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,7 +16,9 @@ use tokio::{process::Command, sync::Mutex};
 use crate::{
     VERSION,
     error::{AppError, Result},
+    image_update,
     release::{self, Flavor, Listing, Version},
+    ship,
 };
 
 const FRESH: Duration = Duration::from_secs(10 * 60);
@@ -25,6 +31,8 @@ pub struct Updater {
     dir: PathBuf,
     flavor: Flavor,
     releases: Mutex<Option<(Instant, Listing)>>,
+    running: Arc<AtomicBool>,
+    progress: Arc<std::sync::Mutex<Option<f32>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +46,8 @@ struct Pending {
 pub enum State {
     Idle,
     Updating,
+    /// Installed beside the running version, waiting for a restart.
+    Ready,
     Failed,
 }
 
@@ -54,6 +64,7 @@ pub struct View {
     state: State,
     target: Option<String>,
     detail: Option<String>,
+    progress: Option<f32>,
 }
 
 fn now() -> u64 {
@@ -62,10 +73,11 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn supported() -> bool {
+fn supported(flavor: Flavor) -> bool {
     env::var_os("INVOCATION_ID").is_some()
         && Path::new("/run/systemd/system").exists()
         && env::current_exe().is_ok_and(|exe| exe.to_string_lossy().starts_with(INNOS))
+        && (flavor == Flavor::Server || image_update::supported())
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -128,6 +140,8 @@ impl Updater {
             dir: data_dir.join("update"),
             flavor,
             releases: Mutex::default(),
+            running: Arc::default(),
+            progress: Arc::default(),
         }
     }
 
@@ -165,10 +179,13 @@ impl Updater {
     }
 
     fn clear(&self) -> Result<()> {
-        for name in ["pending.json", "exit", "log", "install.sh"] {
+        for name in ["pending.json", "exit", "log", "install.sh", "ready"] {
             remove(&self.path(name))?;
         }
-        Ok(())
+        match fs::remove_dir_all(self.path("stage")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     fn state(&self) -> Result<(State, Option<String>, Option<String>)> {
@@ -185,22 +202,55 @@ impl Updater {
             return Ok((State::Idle, None, None));
         }
         let finished = self.path("exit").exists();
+        if self.flavor == Flavor::Desktop {
+            return Ok(self.image_state(pending.version, finished));
+        }
         if !finished && now().saturating_sub(pending.started_at) < GIVE_UP {
             return Ok((State::Updating, Some(pending.version), None));
         }
+        Ok((State::Failed, Some(pending.version), self.logged_error()))
+    }
+
+    fn logged_error(&self) -> Option<String> {
         let log = fs::read_to_string(self.path("log")).unwrap_or_default();
-        let detail = log
-            .lines()
+        log.lines()
             .rev()
             .find_map(|line| line.strip_prefix("error: "))
-            .map(str::to_owned);
-        Ok((State::Failed, Some(pending.version), detail))
+            .map(str::to_owned)
+    }
+
+    fn image_state(
+        &self,
+        target: String,
+        finished: bool,
+    ) -> (State, Option<String>, Option<String>) {
+        if !finished {
+            return match self.running.load(Ordering::SeqCst) {
+                true => (State::Updating, Some(target), None),
+                false => (
+                    State::Failed,
+                    Some(target),
+                    Some("it stopped when innaticalOS restarted".into()),
+                ),
+            };
+        }
+        match fs::read_to_string(self.path("ready")) {
+            Ok(boot) if boot.trim() == image_update::boot_id() => {
+                (State::Ready, Some(target), None)
+            }
+            Ok(_) => (
+                State::Failed,
+                Some(target),
+                Some("it didn't start, so this computer went back to the version it had".into()),
+            ),
+            Err(_) => (State::Failed, Some(target), self.logged_error()),
+        }
     }
 
     pub async fn view(&self, check: bool) -> Result<View> {
         let beta = self.beta();
         let (state, target, detail) = self.state()?;
-        let supported = supported();
+        let supported = supported(self.flavor);
         let releases = if supported {
             self.releases(check).await.map(Some)
         } else {
@@ -218,8 +268,15 @@ impl Updater {
             dev: dev_build(),
             revoked: Version::parse(VERSION)
                 .is_some_and(|current| listing.is_some_and(|listing| listing.revoked(&current))),
-            available: listing.and_then(|listing| newest(&listing.versions(true), self.channel()).map(ToString::to_string)),
+            available: listing
+                .filter(|_| state == State::Idle || state == State::Failed)
+                .and_then(|listing| {
+                    newest(&listing.versions(true), self.channel()).map(ToString::to_string)
+                }),
             unreachable: releases.is_err(),
+            progress: (state == State::Updating)
+                .then(|| *self.progress.lock().unwrap_or_else(|e| e.into_inner()))
+                .flatten(),
             state,
             target,
             detail,
@@ -234,10 +291,10 @@ impl Updater {
     }
 
     pub async fn start(&self, wanted: &str) -> Result<()> {
-        if !supported() {
+        if !supported(self.flavor) {
             return Err(AppError::Api(StatusCode::CONFLICT, "update_unsupported"));
         }
-        if self.state()?.0 == State::Updating {
+        if matches!(self.state()?.0, State::Updating | State::Ready) {
             return Err(AppError::Api(StatusCode::CONFLICT, "update_running"));
         }
         let unavailable = |error: String| {
@@ -254,6 +311,9 @@ impl Updater {
             .find(|version| Version::parse(wanted).as_ref() == Some(version))
             .filter(|version| current.as_ref().is_none_or(|current| version > current))
             .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_version"))?;
+        if self.flavor == Flavor::Desktop {
+            return self.start_image(version);
+        }
         let installer = release::installer(self.flavor, &version, Some(self.data_dir.clone()))
             .await
             .map_err(unavailable)?;
@@ -297,6 +357,83 @@ impl Updater {
                 Err(AppError::internal(error))
             }
         }
+    }
+}
+
+impl Updater {
+    fn start_image(&self, version: Version) -> Result<()> {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(AppError::Api(StatusCode::CONFLICT, "update_running"));
+        }
+        let started = (|| {
+            self.clear()?;
+            fs::create_dir_all(&self.dir)?;
+            let pending = Pending {
+                version: version.to_string(),
+                started_at: now(),
+            };
+            fs::write(
+                self.path("pending.json"),
+                serde_json::to_vec(&pending).map_err(AppError::internal)?,
+            )?;
+            Ok::<_, AppError>(())
+        })();
+        if let Err(error) = started {
+            self.running.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(0.0);
+        let dir = self.dir.clone();
+        let data_dir = self.data_dir.clone();
+        let running = self.running.clone();
+        let progress = self.progress.clone();
+        tracing::info!(%version, "updating the image");
+        tokio::spawn(async move {
+            let job_dir = dir.clone();
+            let shown = progress.clone();
+            let done = ship::blocking(move || {
+                let updater = ship::Project::Desktop.updater("stable", Some(&data_dir))?;
+                let index = updater
+                    .releases()
+                    .map_err(|e| format!("couldn't read the list of releases: {e}"))?;
+                let wanted = innship_update::Version::parse(&version.to_string())
+                    .ok_or_else(|| format!("{version} isn't a version"))?;
+                let release = index
+                    .get(&wanted)
+                    .map(|listed| listed.release.clone())
+                    .ok_or_else(|| format!("there's no release {version}"))?;
+                let stage = job_dir.join("stage");
+                image_update::stage(
+                    &updater,
+                    &release,
+                    &stage,
+                    &job_dir.join("hashes.json"),
+                    &mut |part| {
+                        *shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(part);
+                    },
+                )?;
+                *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let installed = image_update::install(&stage);
+                let _ = fs::remove_dir_all(&stage);
+                installed
+            })
+            .await;
+            let (log, code) = match done {
+                Ok(text) => {
+                    let _ = fs::write(dir.join("ready"), image_update::boot_id());
+                    (text, 0)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "updating the image");
+                    (format!("error: {error}\n"), 1)
+                }
+            };
+            let _ = fs::write(dir.join("log"), log);
+            let _ = fs::write(dir.join("exit"), format!("{code}\n"));
+            *progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            running.store(false, Ordering::SeqCst);
+        });
+        Ok(())
     }
 }
 

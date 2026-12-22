@@ -77,6 +77,7 @@ pub struct Front {
     issuing: Mutex<BTreeMap<String, Issuing>>,
     failed: Mutex<HashMap<String, Instant>>,
     busy: AtomicBool,
+    cloudflare: Arc<crate::cloudflare::Ranges>,
 }
 
 impl std::fmt::Debug for Front {
@@ -221,6 +222,13 @@ fn ports() -> (u16, u16) {
 
 pub async fn keep_entry(server: Node) {
     let front = server.deployer.front.clone();
+    let watched = front.clone();
+    tokio::spawn(crate::cloudflare::keep_fresh(
+        front.cloudflare.clone(),
+        server.cloud.http().clone(),
+        server.data_dir.join("cloudflare-ips.json"),
+        move || watched.listening.load(Ordering::Relaxed),
+    ));
     let mut listeners = Listeners::default();
     loop {
         if let Err(error) = tick(&server, &front, &mut listeners).await {
@@ -539,17 +547,10 @@ async fn handle(
             &format!("{service} isn't running yet."),
         );
     };
-    let visitor = match kind {
-        Kind::Tunnel => request
-            .headers()
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok()?.parse::<IpAddr>().ok())
-            .unwrap_or(client.ip()),
-        _ => client.ip(),
-    };
+    let (visitor, cloudflare) = visitor(kind, &front.cloudflare, client.ip(), request.headers());
     let secure = kind != Kind::Plain;
     match forward(
-        server, front, request, &service, port, on, visitor, &host, secure, upstreams,
+        server, front, request, &service, port, on, visitor, &host, secure, cloudflare, upstreams,
     )
     .await
     {
@@ -562,6 +563,21 @@ async fn handle(
             )
         }
     }
+}
+
+fn visitor(
+    kind: Kind,
+    cloudflare: &crate::cloudflare::Ranges,
+    peer: IpAddr,
+    headers: &hyper::HeaderMap,
+) -> (IpAddr, bool) {
+    if kind != Kind::Tunnel && !cloudflare.contains(peer) {
+        return (peer, false);
+    }
+    let named = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok()?.trim().parse::<IpAddr>().ok());
+    (named.unwrap_or(peer), true)
 }
 
 const HOP: [&str; 8] = [
@@ -586,6 +602,7 @@ async fn forward(
     visitor: IpAddr,
     host: &str,
     secure: bool,
+    cloudflare: bool,
     upstreams: &Upstreams,
 ) -> Result<Response<Body>> {
     let upgrade = request.headers().get(header::UPGRADE).cloned();
@@ -593,6 +610,9 @@ async fn forward(
     let (mut parts, body) = request.into_parts();
     for name in HOP {
         parts.headers.remove(name);
+    }
+    if !cloudflare {
+        crate::cloudflare::strip(&mut parts.headers);
     }
     if let Some(upgrade) = &upgrade {
         parts.headers.insert(header::UPGRADE, upgrade.clone());
@@ -1034,6 +1054,25 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusts_cloudflare_headers_only_from_cloudflare() {
+        let ranges = crate::cloudflare::Ranges::default();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.7"));
+        let visitor_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let edge: IpAddr = "172.68.1.1".parse().unwrap();
+        let stranger: IpAddr = "203.0.113.9".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+
+        assert_eq!(visitor(Kind::Secure, &ranges, edge, &headers), (visitor_ip, true));
+        assert_eq!(visitor(Kind::Plain, &ranges, edge, &headers), (visitor_ip, true));
+        assert_eq!(visitor(Kind::Tunnel, &ranges, local, &headers), (visitor_ip, true));
+        assert_eq!(visitor(Kind::Secure, &ranges, stranger, &headers), (stranger, false));
+        assert_eq!(visitor(Kind::Plain, &ranges, stranger, &headers), (stranger, false));
+        let bare = hyper::HeaderMap::new();
+        assert_eq!(visitor(Kind::Secure, &ranges, edge, &bare), (edge, true));
+    }
 
     fn self_signed(name: &str) -> Certificate {
         let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();

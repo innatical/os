@@ -59,8 +59,7 @@ pub fn apply(iso: &str) -> Result<String> {
 
 pub fn apply_layer(layer: &str) -> Result<String> {
     let current = current().ok_or("this isn't an installed innaticalOS")?;
-    let from = format!("{DISK}/@system/{current}");
-    let list = fs::read_to_string(format!("{from}/layers"))
+    let list = fs::read_to_string(format!("{DISK}/@system/{current}/layers"))
         .map_err(|e| format!("{DISK} isn't mounted: {e}"))?;
     let name = Path::new(layer)
         .file_name()
@@ -70,25 +69,70 @@ pub fn apply_layer(layer: &str) -> Result<String> {
     if !list.split_whitespace().any(|n| n == name) {
         return Err(format!("{current} has no layer called {name}"));
     }
-    let version = image::image_version(&[layer.to_owned()])?;
+    let staged = format!(
+        "{}/innos-layer-{}",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+    let _ = fs::remove_dir_all(&staged);
+    fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+    let result = fs::copy(layer, format!("{staged}/{name}"))
+        .map_err(|e| format!("{layer}: {e}"))
+        .and_then(|_| image::write_file(&format!("{staged}/layers"), &list))
+        .and_then(|()| apply_staged(&staged));
+    let _ = fs::remove_dir_all(&staged);
+    result
+}
+
+/// Installs the image `dir/layers` lists. Each layer is taken from `dir` when it's there, and otherwise from the
+/// running image, which has to have it under the same name.
+pub fn apply_staged(dir: &str) -> Result<String> {
+    let current = current().ok_or("this isn't an installed innaticalOS")?;
+    let from = format!("{DISK}/@system/{current}");
+    let have = fs::read_to_string(format!("{from}/layers"))
+        .map_err(|e| format!("{DISK} isn't mounted: {e}"))?;
+    let list =
+        fs::read_to_string(format!("{dir}/layers")).map_err(|e| format!("{dir}/layers: {e}"))?;
+    let names: Vec<&str> = list.split_whitespace().collect();
+    if names.is_empty() || names.iter().any(|n| n.contains('/') || n.starts_with('.')) {
+        return Err(format!("{dir}/layers doesn't list layers"));
+    }
+    let mut sources = Vec::new();
+    for name in &names {
+        let staged = format!("{dir}/{name}");
+        if Path::new(&staged).exists() {
+            sources.push((staged, false));
+        } else if have.split_whitespace().any(|n| n == *name) {
+            sources.push((format!("{from}/{name}"), true));
+        } else {
+            return Err(format!(
+                "{name} isn't staged, and {current} doesn't have it"
+            ));
+        }
+    }
+    let paths: Vec<String> = sources.iter().map(|(path, _)| path.clone()).collect();
+    let version = image::image_version(&paths)?;
     if version == current || image::versions(DISK).contains(&version) {
         return Err(format!("{version} is already installed"));
     }
     eprintln!("installing {version} next to {current}");
-    let dir = format!("{DISK}/@system/{version}");
-    let partial = format!("{dir}.partial");
+    let dir_to = format!("{DISK}/@system/{version}");
+    let partial = format!("{dir_to}.partial");
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-    for kept in list.split_whitespace().filter(|n| *n != name) {
-        fs::hard_link(format!("{from}/{kept}"), format!("{partial}/{kept}"))
-            .map_err(|e| format!("{kept}: {e}"))?;
+    for (name, (path, kept)) in names.iter().zip(&sources) {
+        let to = format!("{partial}/{name}");
+        if *kept {
+            fs::hard_link(path, &to).map_err(|e| format!("{name}: {e}"))?;
+        } else {
+            fs::copy(path, &to).map_err(|e| format!("{path}: {e}"))?;
+            fs::File::open(&to)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
     }
-    fs::copy(layer, format!("{partial}/{name}")).map_err(|e| format!("{layer}: {e}"))?;
-    fs::File::open(format!("{partial}/{name}"))
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
-    image::write_file(&format!("{partial}/layers"), &list)?;
-    fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
+    image::write_file(&format!("{partial}/layers"), &(names.join("\n") + "\n"))?;
+    fs::rename(&partial, &dir_to).map_err(|e| e.to_string())?;
     switch_to(&current, &version)?;
     Ok(version)
 }

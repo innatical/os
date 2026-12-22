@@ -13,6 +13,7 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 
 pub struct Docker {
     pub socket: PathBuf,
+    pub probes: crate::probe::Probes,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -53,9 +54,30 @@ pub struct Container {
     pub ports: Vec<Port>,
     #[serde(rename(deserialize = "Mounts"), default, skip_serializing)]
     pub mounts: Vec<Mount>,
+    #[serde(rename(deserialize = "NetworkSettings"), default, skip_serializing)]
+    pub network: NetworkSettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NetworkSettings {
+    #[serde(rename = "Networks", default)]
+    pub networks: HashMap<String, Endpoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Endpoint {
+    #[serde(rename = "IPAddress", default)]
+    pub ip: String,
 }
 
 impl Docker {
+    pub fn new(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            probes: Default::default(),
+        }
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let failed = |e: &dyn std::fmt::Display| crate::failed::docker(e.to_string());
         let request = async {
@@ -99,6 +121,12 @@ impl Docker {
     }
 
     pub async fn containers(&self) -> Result<Vec<Container>> {
+        let mut containers = self.listed().await?;
+        self.probes.overlay(&mut containers);
+        Ok(containers)
+    }
+
+    pub(crate) async fn listed(&self) -> Result<Vec<Container>> {
         self.get("/containers/json?all=1").await
     }
 

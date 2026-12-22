@@ -115,7 +115,7 @@ needed() {
 }
 
 server=$(needed "$(previous innos-server-linux- innos-server-manifest.json)" "$server_inputs" "innos-server innos-cli")
-desktop=$(needed "$(previous innos-desktop-linux- innos-desktop-manifest.json)" "$desktop_inputs" "innos-desktop innos-keyring innos-portal innos-diskd")
+desktop=$(needed "$(previous innos-desktop- innos-desktop-manifest.json)" "$desktop_inputs" "innos-desktop innos-keyring innos-portal innos-diskd")
 installer=$(needed "$(previous innos-installer- innos-installer-manifest.json)" "$installer_inputs" "")
 ui=$(needed "$(previous_ui)" "$ui_inputs" "")
 

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Publishes a server or desktop release from <dist>: pins install.sh to it, then signs and uploads everything with
-# innship, and mirrors it to the GitHub release.
+# Publishes a server or desktop release from <dist> with innship, and mirrors it to the GitHub release. A server
+# release pins install.sh to it. A desktop release is its ISOs and image layers, which innship stores in chunks.
 #   publish.sh <server | desktop> <tag> <dist>
 set -eu
 cd "$(dirname "$0")/.."
@@ -21,8 +21,28 @@ sha256() {
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-set -- "$dist"/innos-"$flavor"-linux-*.tar.gz
-[ "$flavor" = desktop ] || set -- "$@" "$dist"/innos-macos-*.tar.gz
+
+if [ "$flavor" = desktop ]; then
+    set --
+    layers='{}'
+    for list in "$dist"/innos-desktop-*.layers; do
+        [ -f "$list" ] || { echo "$dist has no image layers" >&2; exit 1; }
+        arch=$(basename "$list" .layers)
+        arch=${arch#innos-desktop-}
+        for layer in $(cat "$list"); do
+            set -- "$@" "$dist/innos-desktop-$arch-$layer"
+        done
+        layers=$(printf '%s' "$layers" | jq -c --arg arch "$arch" --rawfile list "$list" '.[$arch] = ($list | split("\n") | map(select(. != "")))')
+    done
+    for file in "$@" "$dist"/innos-desktop-*.iso; do
+        [ -f "$file" ] || { echo "$file is missing" >&2; exit 1; }
+    done
+    innship --project desktop publish --version "$version" --github-release "$tag" --meta "layers=$layers" \
+        "$@" "$dist"/innos-desktop-*.iso
+    exit 0
+fi
+
+set -- "$dist"/innos-server-linux-*.tar.gz "$dist"/innos-macos-*.tar.gz
 checksums=
 for file in "$@"; do
     [ -f "$file" ] || { echo "$file is missing" >&2; exit 1; }
@@ -31,5 +51,4 @@ done
 sed -e "s|^RELEASES=.*|RELEASES=$releases|" -e "s|^CHECKSUMS=.*|CHECKSUMS=\"${checksums% }\"|" install.sh > "$work/install.sh"
 grep -qx "RELEASES=$releases" "$work/install.sh"
 grep -q '^CHECKSUMS="innos-' "$work/install.sh"
-[ "$flavor" = server ] || set -- "$@" "$dist"/innos-desktop-*.iso
-innship --project "$flavor" publish --version "$version" --github-release "$tag" "$work/install.sh" "$@"
+innship --project server publish --version "$version" --github-release "$tag" "$work/install.sh" "$@"

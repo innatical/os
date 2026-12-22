@@ -851,6 +851,7 @@ pub(crate) async fn relay(
     let (mut parts, body) = request.into_parts();
     strip_hop(&mut parts.headers);
     strip_our_cookies(&mut parts.headers);
+    crate::cloudflare::strip(&mut parts.headers);
     for name in [
         "forwarded",
         "x-real-ip",

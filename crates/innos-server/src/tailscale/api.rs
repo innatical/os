@@ -159,12 +159,19 @@ impl Api {
         }
     }
 
-    pub async fn create(&self, token: &str, service: &str, comment: &str, tag: &str) -> Result<()> {
+    pub async fn create(
+        &self,
+        token: &str,
+        service: &str,
+        comment: &str,
+        tag: &str,
+        port: &str,
+    ) -> Result<()> {
         let path = format!("/tailnet/-/services/{service}");
         let body = json!({
             "name": service,
             "comment": comment,
-            "ports": ["tcp:443"],
+            "ports": [port],
             "tags": [tag],
         });
         let (status, reply) = self.call(Method::PUT, &path, token, Some(body)).await?;

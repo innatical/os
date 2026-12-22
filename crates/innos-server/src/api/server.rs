@@ -124,6 +124,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             "/deploy/databases/{name}/connection",
             get(database_connection),
         )
+        .route(
+            "/deploy/databases/{name}/logins/{login}",
+            get(database_login),
+        )
         .route("/deploy/rollback", post(rollback_deploy))
         .route("/deploy/approve", post(approve_deploy))
         .route("/deploy/skip", post(skip_deploy))
@@ -2514,6 +2518,73 @@ async fn database_connection(
         ))
         .cloned();
     Ok(Json(json!({ "url": url, "env": env })))
+}
+
+async fn database_login(
+    State(state): State<AppState>,
+    _: Admin,
+    Path((name, login)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let spec = state
+        .cluster
+        .deploy_state()
+        .await
+        .and_then(|s| s.deployed)
+        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
+        .unwrap_or_default();
+    let wanted = spec
+        .services
+        .get(&name)
+        .filter(|service| service.database.is_some())
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_a_database"))?;
+    let grant = wanted
+        .logins
+        .get(&login)
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "login_not_found"))?;
+    let engine = wanted.database.as_ref().map(|db| db.engine).unwrap_or(crate::databases::Engine::Postgres);
+    let secret = crate::databases::login_secret(&login);
+    let found = state.vaults.resolve_for(&name, std::slice::from_ref(&secret)).await?;
+    let password = found
+        .get(&secret)
+        .map(|(value, _)| value.clone())
+        .ok_or(AppError::Api(StatusCode::CONFLICT, "database_not_ready"))?;
+    let snapshot = state.tailscale.view();
+    let host = wanted
+        .tailnet
+        .then(|| snapshot.host_of(&name).map(str::to_owned))
+        .flatten();
+    let port = engine.port();
+    let scheme = match engine {
+        crate::databases::Engine::Mysql => "mysql",
+        _ => "postgres",
+    };
+    let ssl = match (engine, wanted.tls) {
+        (crate::databases::Engine::Postgres, true) => "?sslmode=require",
+        (crate::databases::Engine::Postgres, false) => "?sslmode=disable",
+        _ => "",
+    };
+    let url = host.as_ref().map(|host| {
+        format!("{scheme}://{login}:{password}@{host}:{port}/{}{ssl}", grant.database)
+    });
+    let ca = match wanted.tls {
+        true => state
+            .vaults
+            .server_secret(crate::databases::tls::CA_CERT)
+            .await
+            .ok()
+            .flatten(),
+        false => None,
+    };
+    Ok(Json(json!({
+        "user": login,
+        "password": password,
+        "database": grant.database,
+        "access": grant.access,
+        "host": host,
+        "port": port,
+        "url": url,
+        "ca": ca,
+    })))
 }
 
 #[derive(Deserialize)]

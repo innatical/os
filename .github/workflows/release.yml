@@ -153,7 +153,7 @@ jobs:
           persist-credentials: false
       - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
         with:
-          version: 0.2.0
+          version: 0.3.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -217,7 +217,7 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
       - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
         with:
-          version: 0.2.0
+          version: 0.3.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ matrix.runner }}
@@ -228,7 +228,7 @@ jobs:
         run: |
           mkdir -p "$BIN" image/out
           tar -xzf dist/innos-desktop-linux-${{ matrix.linux }}.tar.gz -C "$BIN" innos inn
-          awk '{ gsub(/ docker.service/, "") } 1; /^\[Service\]$/ { print "Type=notify" }' packaging/innos.service > image/bin/innos.service
+          packaging/desktop-service.sh > image/bin/innos.service
           cdn="https://cdn.innatical.com/releases/os/desktop-ui/$UI_VERSION"
           file="innos-desktop-ui-$ARCH"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/manifest.json" "$cdn/manifest.json"
@@ -294,6 +294,11 @@ jobs:
           docker run --rm --network none -v "$PWD":/os:ro -v "$PWD/image/out":/out -v "$RUNNER_TEMP/keys":/keys:ro innos-desktop-image finish
           sudo rm -rf "$RUNNER_TEMP/keys"
           sudo chown -R "$(id -u):$(id -g)" image/out
+      - name: Copy out the image layers
+        run: |
+          docker run --rm -v "$PWD":/os:ro -v "$PWD/image/out":/out --entrypoint sh innos-desktop-image \
+            /os/packaging/desktop-layers.sh "/out/innos-desktop-$ARCH.iso" "$ARCH" /out/layers
+          sudo chown -R "$(id -u):$(id -g)" image/out/layers
       - name: Cache the base image
         if: env.BASE_BUILT
         run: sh scripts/r2.sh put "$BASE_OBJECT" "$BASE/base.iso"
@@ -306,6 +311,12 @@ jobs:
         with:
           name: iso-${{ matrix.arch }}
           path: image/out/innos-desktop-${{ matrix.arch }}.iso
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layers-${{ matrix.arch }}
+          path: image/out/layers
           compression-level: 0
           if-no-files-found: error
 
@@ -325,16 +336,16 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
       - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
         with:
-          version: 0.2.0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          pattern: release-ubuntu-*
-          merge-multiple: true
+          version: 0.3.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: iso-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: layers-*
           merge-multiple: true
       - run: packaging/publish.sh desktop "$TAG" dist
         env:

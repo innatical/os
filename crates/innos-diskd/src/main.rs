@@ -4,6 +4,7 @@ mod eventlog;
 mod image;
 mod install;
 mod luks;
+mod merge;
 mod recovery;
 mod repair;
 mod run;
@@ -37,18 +38,28 @@ enum Request {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let (Some(command @ ("apply" | "apply-layer")), file) = (args.get(1).map(String::as_str), args.get(2)) {
+    if let (Some(command @ ("apply" | "apply-layer" | "apply-staged")), file) = (args.get(1).map(String::as_str), args.get(2)) {
         let Some(file) = file else {
-            eprintln!("usage: innos-diskd apply <image.iso> | apply-layer <layer.squashfs>");
+            eprintln!("usage: innos-diskd apply <image.iso> | apply-layer <layer.squashfs> | apply-staged <dir>");
             std::process::exit(2);
         };
-        let applied = if command == "apply" { update::apply(file) } else { update::apply_layer(file) };
+        let applied = match command {
+            "apply" => update::apply(file),
+            "apply-layer" => update::apply_layer(file),
+            _ => update::apply_staged(file),
+        };
         match applied {
             Ok(version) => println!("installed {version}; restart to switch to it"),
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    if let (Some("merge-state"), Some(disk), Some(version)) = (args.get(1).map(String::as_str), args.get(2), args.get(3)) {
+        if let Err(error) = merge::after_switch(disk, version) {
+            eprintln!("innos: keeping system settings as they were: {error}");
         }
         return;
     }

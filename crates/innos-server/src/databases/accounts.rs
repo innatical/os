@@ -38,6 +38,69 @@ pub struct Login {
     pub password: String,
     pub database: String,
     pub access: Access,
+    #[serde(default, skip_serializing_if = "Rules::is_empty")]
+    pub rules: Rules,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rules {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hide: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hide_columns: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timeout: Option<u64>,
+}
+
+pub const MOST_CONNECTIONS: u32 = 10_000;
+pub const LONGEST_STATEMENT: u64 = 24 * 60 * 60;
+
+impl Rules {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn hides(&self) -> bool {
+        !self.hide.is_empty() || !self.hide_columns.is_empty()
+    }
+
+    pub fn valid(&self) -> bool {
+        self.hide.len() + self.hide_columns.len() <= 500
+            && self.hide.iter().chain(self.hide_columns.keys()).all(|t| valid_table(t))
+            && self
+                .hide_columns
+                .values()
+                .all(|columns| !columns.is_empty() && columns.iter().all(|c| valid_identifier(c)))
+            && self.connections.is_none_or(|n| (1..=MOST_CONNECTIONS).contains(&n))
+            && self
+                .statement_timeout
+                .is_none_or(|s| (1..=LONGEST_STATEMENT).contains(&s))
+    }
+}
+
+pub fn valid_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 63
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn valid_table(name: &str) -> bool {
+    match name.split_once('.') {
+        Some((schema, table)) => valid_identifier(schema) && valid_identifier(table),
+        None => valid_identifier(name),
+    }
+}
+
+pub fn qualified(table: &str) -> String {
+    match table.contains('.') {
+        true => table.to_owned(),
+        false => format!("public.{table}"),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +150,8 @@ impl Wanted {
                     && (16..=128).contains(&l.password.len())
                     && l.password.bytes().all(|b| b.is_ascii_alphanumeric())
                     && (l.name != l.database || l.access == Access::Full)
+                    && l.rules.valid()
+                    && (!l.rules.hides() || (l.access == Access::Read && l.name != l.database))
             })
     }
 
@@ -192,17 +257,31 @@ fn postgres(wanted: &Wanted, found: &Inventory) -> String {
              GRANT CONNECT, TEMPORARY ON DATABASE \"{d}\" TO \"{l}\";\n",
             mark = mark(login)
         ));
+        sql.push_str(&format!(
+            "ALTER ROLE \"{l}\" WITH CONNECTION LIMIT {};\n",
+            login.rules.connections.map_or(-1, i64::from)
+        ));
+        match login.rules.statement_timeout {
+            Some(seconds) => sql.push_str(&format!(
+                "ALTER ROLE \"{l}\" IN DATABASE \"{d}\" SET statement_timeout = '{seconds}s';\n"
+            )),
+            None => sql.push_str(&format!(
+                "ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET statement_timeout;\n"
+            )),
+        }
         if login.name == login.database {
             continue;
         }
         match login.access {
             Access::Full => sql.push_str(&format!(
                 "GRANT \"{d}\" TO \"{l}\";\n\
-                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" SET role = '{d}';\n"
+                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" SET role = '{d}';\n\
+                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET default_transaction_read_only;\n"
             )),
             Access::Read => sql.push_str(&format!(
                 "REVOKE \"{d}\" FROM \"{l}\";\n\
-                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET role;\n"
+                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET role;\n\
+                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" SET default_transaction_read_only = on;\n"
             )),
         }
     }
@@ -219,6 +298,10 @@ fn postgres(wanted: &Wanted, found: &Inventory) -> String {
         sql.push_str(&format!("\\connect \"{d}\"\n"));
         for reader in readers {
             let l = quote(&reader.name);
+            if reader.rules.hides() {
+                sql.push_str(&hidden_grants(&d, &l, &reader.rules));
+                continue;
+            }
             sql.push_str(&format!(
                 "DO $innos$ DECLARE s record; BEGIN \
                  FOR s IN SELECT nspname FROM pg_namespace WHERE nspname = 'public' \
@@ -234,6 +317,50 @@ fn postgres(wanted: &Wanted, found: &Inventory) -> String {
         sql.push_str("\\connect app\n");
     }
     sql
+}
+
+fn hidden_grants(d: &str, l: &str, rules: &Rules) -> String {
+    let tables: Vec<String> = rules
+        .hide
+        .iter()
+        .map(|t| format!("'{}'", qualified(t)))
+        .collect();
+    let columns: BTreeMap<String, &BTreeSet<String>> = rules
+        .hide_columns
+        .iter()
+        .map(|(table, columns)| (qualified(table), columns))
+        .collect();
+    let columns = serde_json::to_string(&columns).unwrap_or_else(|_| "{}".into());
+    format!(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE \"{d}\" REVOKE SELECT ON TABLES FROM \"{l}\";\n\
+         ALTER DEFAULT PRIVILEGES FOR ROLE \"{d}\" GRANT SELECT ON SEQUENCES TO \"{l}\";\n\
+         DO $innos$ DECLARE s record; t record; hidden text[] := ARRAY[{tables}]::text[]; \
+         columns jsonb := '{columns}'; kept text; named text; BEGIN \
+         FOR s IN SELECT nspname FROM pg_namespace WHERE nspname = 'public' \
+         OR nspowner = (SELECT oid FROM pg_roles WHERE rolname = '{d}') LOOP \
+         EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, '{l}'); \
+         EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s.nspname, '{l}'); \
+         END LOOP; \
+         FOR t IN SELECT c.oid, n.nspname, c.relname FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND (n.nspname = 'public' \
+         OR n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = '{d}')) LOOP \
+         named := t.nspname || '.' || t.relname; \
+         EXECUTE format('REVOKE ALL ON %I.%I FROM %I', t.nspname, t.relname, '{l}'); \
+         CONTINUE WHEN named = ANY(hidden); \
+         IF columns ? named THEN \
+         SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) INTO kept \
+         FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped \
+         AND NOT columns -> named ? a.attname; \
+         IF kept IS NOT NULL THEN \
+         EXECUTE format('GRANT SELECT (%s) ON %I.%I TO %I', kept, t.nspname, t.relname, '{l}'); \
+         END IF; \
+         ELSE \
+         EXECUTE format('GRANT SELECT ON %I.%I TO %I', t.nspname, t.relname, '{l}'); \
+         END IF; \
+         END LOOP; END $innos$;\n",
+        tables = tables.join(", "),
+    )
 }
 
 fn leave(name: &str, database: &str, found: &Inventory, gone: bool) -> String {
@@ -287,8 +414,9 @@ fn mysql(wanted: &Wanted, found: &Inventory) -> String {
             .is_some_and(|had| *had != (login.database.clone(), login.access));
         sql.push_str(&format!(
             "CREATE USER IF NOT EXISTS '{l}'@'%' IDENTIFIED BY '{p}';\n\
-             ALTER USER '{l}'@'%' IDENTIFIED BY '{p}' COMMENT '{mark}';\n",
-            mark = mark(login)
+             ALTER USER '{l}'@'%' IDENTIFIED BY '{p}' WITH MAX_USER_CONNECTIONS {connections} COMMENT '{mark}';\n",
+            mark = mark(login),
+            connections = login.rules.connections.unwrap_or(0)
         ));
         if changed {
             sql.push_str(&format!(
@@ -314,6 +442,7 @@ mod tests {
             password: format!("{name}passwordpassword").replace('-', ""),
             database: database.into(),
             access,
+            rules: Rules::default(),
         }
     }
 
@@ -342,6 +471,62 @@ mod tests {
         };
         assert_eq!(wanted.unused(&found), vec!["old".to_owned()]);
         assert!(wanted.valid());
+    }
+
+    #[test]
+    fn hides_tables_and_columns_from_a_reader_and_limits_logins() {
+        let rules = Rules {
+            hide: BTreeSet::from(["sessions".into(), "billing.cards".into()]),
+            hide_columns: BTreeMap::from([("settings".into(), BTreeSet::from(["api_key".into()]))]),
+            connections: Some(5),
+            statement_timeout: Some(30),
+        };
+        let reports = Login {
+            rules: rules.clone(),
+            ..login("reports", "shop", Access::Read)
+        };
+        let wanted = Wanted {
+            databases: BTreeSet::from(["shop".into()]),
+            logins: vec![login("api", "shop", Access::Full), reports.clone()],
+        };
+        assert!(wanted.valid());
+        let sql = postgres(&wanted, &Inventory::default());
+        assert!(sql.contains("ALTER ROLE \"reports\" WITH CONNECTION LIMIT 5"));
+        assert!(sql.contains("ALTER ROLE \"api\" WITH CONNECTION LIMIT -1"));
+        assert!(sql.contains("ALTER ROLE \"reports\" IN DATABASE \"shop\" SET statement_timeout = '30s'"));
+        assert!(sql.contains("ALTER ROLE \"api\" IN DATABASE \"shop\" RESET statement_timeout"));
+        assert!(sql.contains("ALTER ROLE \"reports\" IN DATABASE \"shop\" SET default_transaction_read_only = on"));
+        assert!(sql.contains("ALTER DEFAULT PRIVILEGES FOR ROLE \"shop\" REVOKE SELECT ON TABLES FROM \"reports\""));
+        assert!(sql.contains("ARRAY['billing.cards', 'public.sessions']::text[]"));
+        assert!(sql.contains(r#"columns jsonb := '{"public.settings":["api_key"]}'"#));
+        assert!(!sql.contains("GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s.nspname, 'reports'"));
+
+        let unsafe_name = |rules: Rules| Wanted {
+            logins: vec![Login { rules, ..reports.clone() }],
+            ..wanted.clone()
+        };
+        assert!(!unsafe_name(Rules { hide: BTreeSet::from(["x'; drop".into()]), ..Rules::default() }).valid());
+        assert!(!unsafe_name(Rules { hide: BTreeSet::from(["a.b.c".into()]), ..Rules::default() }).valid());
+        assert!(!unsafe_name(Rules {
+            hide_columns: BTreeMap::from([("t".into(), BTreeSet::from(["a b".into()]))]),
+            ..Rules::default()
+        })
+        .valid());
+        assert!(!unsafe_name(Rules { connections: Some(0), ..Rules::default() }).valid());
+        let full_hiding = Wanted {
+            logins: vec![Login { rules, ..login("api", "shop", Access::Full) }],
+            ..wanted.clone()
+        };
+        assert!(!full_hiding.valid());
+
+        let limited = Wanted {
+            logins: vec![Login {
+                rules: Rules { connections: Some(5), ..Rules::default() },
+                ..login("api", "shop", Access::Full)
+            }],
+            ..wanted
+        };
+        assert!(mysql(&limited, &Inventory::default()).contains("WITH MAX_USER_CONNECTIONS 5"));
     }
 
     #[test]

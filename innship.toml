@@ -20,6 +20,7 @@ name = "innos-server"
 
 [projects.desktop]
 name = "innos-desktop"
+chunked = ["*.squashfs"]
 
 [projects.desktop-ui]
 name = "innos-desktop-ui"

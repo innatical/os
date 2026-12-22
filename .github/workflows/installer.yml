@@ -115,7 +115,7 @@ jobs:
       - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
         if: inputs.tag != ''
         with:
-          version: 0.2.0
+          version: 0.3.0
       - name: Load the Developer ID certificate
         if: inputs.tag != ''
         env:
@@ -196,5 +196,5 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.2.0
+          version: 0.3.0
           args: publish --version ${{ inputs.tag }} --github-release ${{ inputs.tag }} dist/*

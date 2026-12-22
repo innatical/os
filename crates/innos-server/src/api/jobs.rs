@@ -60,7 +60,13 @@ async fn run_now(
     if running && wanted.overlap == Overlap::Forbid {
         return Err(AppError::Api(StatusCode::CONFLICT, "job_running"));
     }
-    Ok(Json(jobs::fire(&state, &job, wanted, None).await?))
+    let key = match wanted.before.is_empty() {
+        true => None,
+        false => crate::deploy::run::current(&state)
+            .await?
+            .and_then(|now| jobs::current_key(&now, &job)),
+    };
+    Ok(Json(jobs::fire(&state, &job, wanted, None, key).await?))
 }
 
 #[derive(Deserialize)]

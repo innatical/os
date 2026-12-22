@@ -65,11 +65,11 @@ The welcome flow makes the first account, then offers to sign in with innaticalI
 
 ## Updates
 
-```sh
-innos-diskd apply <iso>
-```
+A desktop release carries the image's squashfs layers next to the ISOs. innship stores the layers in chunks shared between releases. Settings → Updates downloads only the layers that differ from the running image, and builds each one from the chunks the installed copy already has, so a small base change costs a small download. `innos-diskd apply-staged` then installs the new image next to the running one, links in the unchanged layers and boots the new image next, keeping the current version as a fallback. The update finishes when the computer restarts.
 
-This installs a newer image next to the running one and boots it next, keeping the current version as a fallback. There's no update feed yet.
+The first start of a new image carries `@state` over before the overlay is mounted. Files there that are exact copies of the old image's are dropped so the new image's versions show through, while files the person or innos changed stay. System accounts the new image added are merged into `/etc/passwd`, `/etc/group` and their shadow files. Anything under `/usr` in `@state` is dropped, because `/usr` is read only and a copy there could only hide the image. Both steps leave the old image working, so falling back to it is safe.
+
+`innos-diskd apply <iso>` installs an ISO's image by hand, and `just desktop update` pushes a dev build's top layer.
 
 The USB can also update or repair an installed system. It asks for the recovery key, copies its image in again, rewrites the boot files and boot entry, and can reset system settings while keeping accounts, Wi-Fi and innos's own data. Repairing a system from before the signed boot chain moves it over, and its first start asks for the recovery key once.
 

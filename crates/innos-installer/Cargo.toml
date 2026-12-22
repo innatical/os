@@ -11,7 +11,7 @@ anyhow = "1"
 env_logger = "0.11"
 futures = "0.3"
 gpui.workspace = true
-innship-update = { git = "https://github.com/innatical/ship", tag = "v0.2.0" }
+innship-update = { git = "https://github.com/innatical/ship", tag = "v0.3.0" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

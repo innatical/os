@@ -76,7 +76,12 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Health {
-    pub command: Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub interval: Option<u64>,
     pub timeout: Option<u64>,
     pub start: Option<u64>,
@@ -135,7 +140,9 @@ pub(super) enum RawBuild {
 pub(super) enum RawHealth {
     Command(Command),
     Full {
-        command: Command,
+        command: Option<Command>,
+        http: Option<String>,
+        port: Option<u16>,
         interval: Option<String>,
         timeout: Option<String>,
         start: Option<String>,
@@ -235,7 +242,9 @@ impl Raw {
         };
         let health = self.health.map(|health| match health {
             RawHealth::Command(command) => Health {
-                command,
+                command: Some(command),
+                http: None,
+                port: None,
                 interval: None,
                 timeout: None,
                 start: None,
@@ -243,12 +252,16 @@ impl Raw {
             },
             RawHealth::Full {
                 command,
+                http,
+                port,
                 interval,
                 timeout,
                 start,
                 retries,
             } => Health {
                 command,
+                http,
+                port,
                 interval: time("health.interval", interval, 3600, "10s"),
                 timeout: time("health.timeout", timeout, 3600, "5s"),
                 start: time("health.start", start, 3600, "1m"),
@@ -452,8 +465,29 @@ impl Container {
             note("Each path in the container can only have one volume, file or tmpfs.".into());
         }
         if let Some(health) = &self.health {
-            if !valid_command(&health.command) {
-                note("Set the health command to a line of text or a list of arguments.".into());
+            match (&health.command, &health.http) {
+                (Some(_), Some(_)) => {
+                    note("Give health either a command or an http path, not both.".into())
+                }
+                (None, None) => note("Give health a command or an http path.".into()),
+                (Some(command), None) if !valid_command(command) => {
+                    note("Set the health command to a line of text or a list of arguments.".into())
+                }
+                _ => {}
+            }
+            if let Some(path) = &health.http {
+                if !crate::probe::valid_path(path) {
+                    note("Set health.http to a path like \"/healthz\".".into());
+                }
+                match health.port.or(self.port) {
+                    None => note("Give the service a port, or set health.port.".into()),
+                    Some(port) if Some(port) != self.port && !self.ports.contains(&port) => {
+                        note("Set health.port to one of the service's ports.".into())
+                    }
+                    _ => {}
+                }
+            } else if health.port.is_some() {
+                note("health.port only goes with an http path.".into());
             }
             if health.retries.is_some_and(|r| !(1..=100).contains(&r)) {
                 note("Set health.retries between 1 and 100.".into());
@@ -567,7 +601,7 @@ impl Container {
     ) -> Result<String, String> {
         let mut compose = self.document(name, checkout, secrets, env, None).await?;
         if let Some(entry) = compose["services"][name].as_object_mut() {
-            for key in ["ports", "expose"] {
+            for key in ["ports", "expose", "labels"] {
                 entry.remove(key);
             }
             entry.insert("restart".into(), json!("no"));
@@ -685,8 +719,30 @@ impl Container {
         if self.init {
             entry.insert("init".into(), json!(true));
         }
-        if let Some(health) = &self.health {
-            let test = match &health.command {
+        if let Some(health) = &self.health
+            && let Some(path) = &health.http
+        {
+            let mut labels = Map::new();
+            labels.insert(crate::probe::HTTP.into(), json!(path));
+            if let Some(port) = health.port.or(self.port) {
+                labels.insert(crate::probe::PORT.into(), json!(port.to_string()));
+            }
+            for (key, value) in [
+                (crate::probe::INTERVAL, health.interval),
+                (crate::probe::TIMEOUT, health.timeout),
+                (crate::probe::START, health.start),
+                (crate::probe::RETRIES, health.retries.map(u64::from)),
+            ] {
+                if let Some(value) = value {
+                    labels.insert(key.into(), json!(value.to_string()));
+                }
+            }
+            entry.insert("labels".into(), Value::Object(labels));
+            entry.insert("healthcheck".into(), json!({ "disable": true }));
+        } else if let Some(health) = &self.health
+            && let Some(command) = &health.command
+        {
+            let test = match command {
                 Command::Line(line) => json!(["CMD-SHELL", line]),
                 Command::Args(args) => {
                     let mut test = vec!["CMD".to_owned()];
@@ -1062,6 +1118,83 @@ mod tests {
         assert!(checked(clash, &[]).unwrap_err()[0].contains("only have one"));
         assert!(checked("image = \"x\"\nvolumes = { a = \"/\" }", &[]).is_err());
         assert!(checked("image = \"x y\"", &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn probes_http_health_from_outside_the_container() {
+        let container = checked(
+            "image = \"api\"\nport = 3000\nports = [9090]\nhealth = { http = \"/healthz\", start = \"30s\", retries = 2 }",
+            &[],
+        )
+        .unwrap();
+        let text = container
+            .compose("api", None, &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .unwrap();
+        let compose: Value = serde_json::from_str(&text).unwrap();
+        let api = &compose["services"]["api"];
+        assert_eq!(api["healthcheck"], json!({ "disable": true }));
+        assert_eq!(
+            api["labels"],
+            json!({
+                "innos.health.http": "/healthz",
+                "innos.health.port": "3000",
+                "innos.health.start": "30",
+                "innos.health.retries": "2",
+            })
+        );
+        let job = container
+            .job_compose(
+                "api-job",
+                "innos-svc-api",
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let job: Value = serde_json::from_str(&job).unwrap();
+        assert!(job["services"]["api-job"].get("labels").is_none());
+
+        let admin = checked(
+            "image = \"api\"\nport = 3000\nports = [9090]\nhealth = { http = \"/ready\", port = 9090 }",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(admin.health.unwrap().port, Some(9090));
+
+        for (text, problem) in [
+            (
+                "image = \"a\"\nhealth = { http = \"/healthz\" }",
+                "Give the service a port",
+            ),
+            (
+                "image = \"a\"\nport = 80\nhealth = { http = \"healthz\" }",
+                "Set health.http to a path",
+            ),
+            (
+                "image = \"a\"\nport = 80\nhealth = { http = \"/\", port = 81 }",
+                "one of the service's ports",
+            ),
+            (
+                "image = \"a\"\nport = 80\nhealth = { http = \"/\", command = \"true\" }",
+                "not both",
+            ),
+            (
+                "image = \"a\"\nhealth = { retries = 2 }",
+                "a command or an http path",
+            ),
+            (
+                "image = \"a\"\nhealth = { command = \"true\", port = 80 }",
+                "only goes with an http path",
+            ),
+        ] {
+            let problems = checked(text, &[]).unwrap_err();
+            assert!(
+                problems.iter().any(|p| p.contains(problem)),
+                "{text}: {problems:?}"
+            );
+        }
     }
 
     #[tokio::test]

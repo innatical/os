@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::{
     color::Color,
+    dialog,
     errors::error_text,
     parts::{display, problem, tabular},
     session::Session,
@@ -172,7 +173,7 @@ impl Updates {
                         if update.version == waiting {
                             this.done = Some(waiting);
                             this.waiting = None;
-                        } else if update.state == "failed" {
+                        } else if update.state == "failed" || update.state == "ready" {
                             this.waiting = None;
                         }
                     }
@@ -239,6 +240,18 @@ impl Updates {
                 .then(|| data.target.clone())
                 .flatten()
         });
+        if let (Some(target), true) = (&updating, crate::place::desktop()) {
+            return match data.progress.filter(|_| data.state == "updating") {
+                Some(part) => format!("Downloading {target}… {}%", (part * 100.0).floor() as u32),
+                None => format!("Installing {target}…"),
+            };
+        }
+        if data.state == "ready" {
+            return format!(
+                "Version {} is ready. Restart to finish updating.",
+                data.target.clone().unwrap_or_default()
+            );
+        }
         if let Some(target) = updating {
             return format!(
                 "Updating to {target}. {}",
@@ -477,6 +490,28 @@ impl Render for Updates {
                             Ok(None)
                         });
                     })),
+                );
+            }
+            if data.state == "ready" {
+                actions = actions.child(
+                    button("restart", "Restart now", Variant::Primary, Size::Large, &theme).on_click(
+                        cx.listener(|_, _, _, cx| {
+                            let api = cx.global::<Session>().api.clone();
+                            dialog::confirm(
+                                "Restart this computer?",
+                                "Open apps will close.",
+                                "Restart",
+                                move |_, cx| {
+                                    let api = api.clone();
+                                    cx.spawn(async move |_| {
+                                        let _ = api.power_action("restart").await;
+                                    })
+                                    .detach();
+                                },
+                                cx,
+                            );
+                        }),
+                    ),
                 );
             }
             actions = actions.when(data.channel.as_deref() != Some("dev"), |el| el.child(

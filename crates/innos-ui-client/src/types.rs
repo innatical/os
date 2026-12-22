@@ -231,6 +231,8 @@ pub struct Update {
     pub state: String,
     pub target: Option<String>,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f32>,
 }
 
 #[derive(Deserialize, Clone, Debug)]

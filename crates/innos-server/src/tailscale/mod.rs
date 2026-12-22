@@ -12,7 +12,9 @@ use std::{
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::{
+    net::TcpListener,
     sync::{Mutex, watch},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
@@ -167,6 +169,7 @@ struct Loop {
     cert: Option<(String, Instant)>,
     https: bool,
     served: Option<BTreeMap<String, String>>,
+    tcp: BTreeMap<String, u16>,
     services_at: Option<Instant>,
     named: Vec<Named>,
     problem: Option<&'static str>,
@@ -184,6 +187,18 @@ pub struct Tailscale {
     wake: watch::Sender<()>,
     acting: Mutex<()>,
     state: Mutex<Loop>,
+    forwards: std::sync::Mutex<BTreeMap<String, Forward>>,
+}
+
+struct Forward {
+    local: u16,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -263,6 +278,7 @@ impl Tailscale {
             wake: watch::Sender::new(()),
             acting: Mutex::default(),
             state: Mutex::default(),
+            forwards: std::sync::Mutex::default(),
         })
     }
 
@@ -572,6 +588,7 @@ impl Tailscale {
             tracing::warn!(%error, "removing the Tailscale state");
         }
         *self.state.lock().await = Loop::default();
+        self.forwards.lock().unwrap().clear();
         self.tls.clear_magic();
     }
 
@@ -754,12 +771,17 @@ impl Tailscale {
             return;
         }
         state.services_at = Some(Instant::now());
-        let wanted: Vec<String> = match self.services.list().await {
-            Ok(list) => list
-                .iter()
-                .filter(|service| !service.background() && service.port().is_some())
-                .map(|service| service.name().to_owned())
-                .collect(),
+        let (wanted, databases): (Vec<String>, BTreeMap<String, u16>) = match self.services.list().await {
+            Ok(list) => {
+                let databases = self.tailnet_databases(&list).await;
+                let wanted = list
+                    .iter()
+                    .filter(|service| !service.background() && service.port().is_some())
+                    .filter(|service| !databases.contains_key(service.name()))
+                    .map(|service| service.name().to_owned())
+                    .collect();
+                (wanted, databases)
+            }
             Err(error) => {
                 tracing::warn!(%error, "listing services for Tailscale");
                 return;
@@ -782,7 +804,7 @@ impl Tailscale {
         for service in &wanted {
             let svc = match served.get(service) {
                 Some(svc) => svc.clone(),
-                None => match self.claim(&token, service, owner, &automation.tag).await {
+                None => match self.claim(&token, service, owner, &automation.tag, "tcp:443").await {
                     Ok(Some(svc)) => {
                         let flag = format!("--service={svc}");
                         if let Err(error) = self
@@ -819,40 +841,156 @@ impl Tailscale {
                     }
                 },
             };
-            let host = format!("{}.{suffix}", svc.trim_start_matches("svc:"));
-            let mine = self
-                .api
-                .hosts(&token, &svc)
-                .await
-                .ok()
-                .and_then(|hosts| hosts.into_iter().find(|host| host.id == me));
-            let naming = match mine {
-                None => Naming::Setting,
-                Some(host) if host.approved => Naming::Ready,
-                Some(_) => match self.api.approve(&token, &svc, me).await {
-                    Ok(true) => Naming::Ready,
-                    _ => Naming::Approval,
+            named.push(self.naming(&token, service, &svc, me, suffix).await);
+        }
+        for (database, port) in &databases {
+            let local = match self.forward(database, *port).await {
+                Ok(local) => local,
+                Err(error) => {
+                    tracing::warn!(%error, database, "listening for the tailnet");
+                    named.push(Named {
+                        service: database.clone(),
+                        host: None,
+                        state: Naming::Failed,
+                    });
+                    continue;
+                }
+            };
+            let svc = match served.get(database) {
+                Some(svc) => Some(svc.clone()),
+                None => match self
+                    .claim(&token, database, owner, &automation.tag, &format!("tcp:{port}"))
+                    .await
+                {
+                    Ok(found) => found,
+                    Err(error) => {
+                        tracing::warn!(%error, database, "creating a Tailscale service");
+                        None
+                    }
                 },
             };
-            named.push(Named {
-                service: service.clone(),
-                host: Some(host),
-                state: naming,
-            });
+            let Some(svc) = svc else {
+                named.push(Named {
+                    service: database.clone(),
+                    host: None,
+                    state: Naming::Taken,
+                });
+                continue;
+            };
+            if state.tcp.get(&svc) != Some(&local) {
+                let flag = format!("--service={svc}");
+                let tcp = format!("--tcp={port}");
+                let target = format!("tcp://127.0.0.1:{local}");
+                if let Err(error) = self.cli(&["serve", "--yes", &flag, &tcp, &target]).await {
+                    tracing::warn!(%error, database, "serving a database on the tailnet");
+                    named.push(Named {
+                        service: database.clone(),
+                        host: None,
+                        state: Naming::Failed,
+                    });
+                    continue;
+                }
+                state.tcp.insert(svc.clone(), local);
+            }
+            served.insert(database.clone(), svc.clone());
+            named.push(self.naming(&token, database, &svc, me, suffix).await);
         }
         let gone: Vec<String> = served
             .keys()
-            .filter(|service| !wanted.contains(service))
+            .filter(|service| !wanted.contains(service) && !databases.contains_key(*service))
             .cloned()
             .collect();
         for service in gone {
             if let Some(svc) = served.remove(&service) {
                 self.retire(&svc).await;
                 self.release(&token, &svc, owner, Some(me)).await;
+                state.tcp.remove(&svc);
             }
         }
+        self.forwards
+            .lock()
+            .unwrap()
+            .retain(|database, _| databases.contains_key(database));
         state.served = Some(served);
         state.named = named;
+    }
+
+    async fn naming(&self, token: &str, service: &str, svc: &str, me: &str, suffix: &str) -> Named {
+        let host = format!("{}.{suffix}", svc.trim_start_matches("svc:"));
+        let mine = self
+            .api
+            .hosts(token, svc)
+            .await
+            .ok()
+            .and_then(|hosts| hosts.into_iter().find(|host| host.id == me));
+        let state = match mine {
+            None => Naming::Setting,
+            Some(host) if host.approved => Naming::Ready,
+            Some(_) => match self.api.approve(token, svc, me).await {
+                Ok(true) => Naming::Ready,
+                _ => Naming::Approval,
+            },
+        };
+        Named {
+            service: service.to_owned(),
+            host: Some(host),
+            state,
+        }
+    }
+
+    async fn tailnet_databases(&self, local: &[crate::services::Service]) -> BTreeMap<String, u16> {
+        let spec = self
+            .cluster
+            .deploy_state()
+            .await
+            .and_then(|state| state.deployed)
+            .and_then(|deployed| crate::deploy::parse_toml(&deployed.source).ok())
+            .unwrap_or_default();
+        spec.services
+            .iter()
+            .filter(|(_, wanted)| wanted.tailnet)
+            .filter(|(name, _)| local.iter().any(|service| service.name() == name.as_str()))
+            .filter_map(|(name, wanted)| Some((name.clone(), wanted.database.as_ref()?.engine.port())))
+            .collect()
+    }
+
+    async fn forward(&self, database: &str, port: u16) -> Result<u16> {
+        if let Some(forward) = self.forwards.lock().unwrap().get(database)
+            && !forward.task.is_finished()
+        {
+            return Ok(forward.local);
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let local = listener.local_addr()?.port();
+        let (services, cluster) = (self.services.clone(), self.cluster.clone());
+        let name = database.to_owned();
+        let task = tokio::spawn(async move {
+            let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let (services, cluster, turn, name) =
+                    (services.clone(), cluster.clone(), turn.clone(), name.clone());
+                tokio::spawn(async move {
+                    let round = services.round(&name);
+                    let carried = async {
+                        let mut upstream =
+                            crate::mesh::open_with(&cluster, &services, &name, port, &turn, false).await?;
+                        services.carry(&name, round, &mut socket, &mut upstream).await
+                    };
+                    if let Err(error) = carried.await {
+                        tracing::debug!(%error, database = name, "a tailnet database connection");
+                    }
+                });
+            }
+        });
+        self.forwards
+            .lock()
+            .unwrap()
+            .insert(database.to_owned(), Forward { local, task });
+        Ok(local)
     }
 
     async fn hosting(&self) -> BTreeMap<String, String> {
@@ -884,6 +1022,7 @@ impl Tailscale {
         service: &str,
         owner: &str,
         tag: &str,
+        port: &str,
     ) -> Result<Option<String>> {
         let marker = marker(owner);
         for name in [service.to_owned(), format!("{service}-{}", host_label())] {
@@ -892,10 +1031,13 @@ impl Tailscale {
             }
             let svc = format!("svc:{name}");
             match self.api.comment(token, &svc).await? {
-                Some(comment) if comment == marker => return Ok(Some(svc)),
+                Some(comment) if comment == marker => {
+                    self.api.create(token, &svc, &marker, tag, port).await?;
+                    return Ok(Some(svc));
+                }
                 Some(_) => continue,
                 None => {
-                    self.api.create(token, &svc, &marker, tag).await?;
+                    self.api.create(token, &svc, &marker, tag, port).await?;
                     return Ok(Some(svc));
                 }
             }

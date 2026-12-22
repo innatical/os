@@ -430,6 +430,14 @@ impl Api {
             .await
     }
 
+    pub async fn set_witness(&self, server: &str, witness: bool) -> Result<crate::ClusterState> {
+        self.put(
+            &format!("/cluster/servers/{server}/witness"),
+            json!({ "witness": witness }),
+        )
+        .await
+    }
+
     pub async fn add_cluster_server(
         &self,
         address: &str,
@@ -471,6 +479,24 @@ impl Api {
     pub async fn delete_secret(&self, vault: &str, id: &str) -> Result<Value> {
         self.delete(&format!("/secrets/{vault}/{}", encode(id)))
             .await
+    }
+
+    pub async fn create_vault(&self, title: &str, deploys: bool) -> Result<crate::NamedVault> {
+        self.post("/vaults", json!({ "title": title, "deploys": deploys })).await
+    }
+
+    pub async fn change_vault(&self, name: &str, change: Value) -> Result<crate::NamedVault> {
+        self.put(&format!("/vaults/{}", encode(name)), change).await
+    }
+
+    pub async fn delete_vault(&self, name: &str) -> Result<()> {
+        self.delete::<Value>(&format!("/vaults/{}", encode(name)))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn vault_people(&self) -> Result<Vec<crate::VaultPerson>> {
+        self.get("/vaults/people").await
     }
 
     pub async fn unlock_vault(&self, vault: &str) -> Result<crate::Url> {

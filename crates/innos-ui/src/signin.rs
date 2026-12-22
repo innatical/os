@@ -9,8 +9,8 @@ use gpui::{
 use crate::{
     DISPLAY,
     backdrop::{backdrop, wordmark},
-    errors::error_text,
-    session::Session,
+    errors::{error_text, innatical_id_error},
+    session::{Browser, Session},
     theme::Theme,
     widgets::{Size, TextInput, Variant, button, icon},
 };
@@ -25,6 +25,7 @@ pub struct SignIn {
     host: SharedString,
     on_signed_in: SignedIn,
     focused: bool,
+    innatical_id: bool,
 }
 
 impl SignIn {
@@ -62,14 +63,30 @@ impl SignIn {
                 }
             })
         });
+        if cx.has_global::<Browser>() {
+            let api = cx.global::<Session>().api.clone();
+            cx.spawn(async move |this, cx| {
+                let available = api.innatical_id_available().await;
+                let _ = this.update(cx, |this, cx| {
+                    this.innatical_id = available;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let problem = match crate::session::innatical_id_return(cx) {
+            Some(Err(code)) => Some(innatical_id_error(&code).into()),
+            _ => None,
+        };
         Self {
             username,
             password,
             pending: false,
-            problem: None,
+            problem,
             host,
             on_signed_in: Rc::new(on_signed_in),
             focused: false,
+            innatical_id: false,
         }
     }
 
@@ -127,6 +144,15 @@ impl Render for SignIn {
             .on_click(move |_, window, cx| {
                 let _ = this.update(cx, |this, cx| this.submit(window, cx));
             });
+        let innatical_id = self.innatical_id.then(|| {
+            button("sign-in-innatical-id", "Sign in with innaticalID", Variant::Outline, Size::Large, &theme)
+                .w_full()
+                .on_click(|_, _, cx| {
+                    if let Some(browser) = cx.try_global::<Browser>() {
+                        (browser.go)("/_innos/sign-in");
+                    }
+                })
+        });
         let problem = self.problem.clone().map(|text| {
             div()
                 .flex()
@@ -193,7 +219,7 @@ impl Render for SignIn {
                             .child(self.password.clone()),
                     )
                     .children(problem)
-                    .child(submit),
+                    .child(div().flex().flex_col().gap_3().child(submit).children(innatical_id)),
             );
         div()
             .id("sign-in-screen")

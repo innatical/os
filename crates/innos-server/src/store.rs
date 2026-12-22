@@ -52,6 +52,7 @@ pub struct DevToken {
     pub name: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -170,8 +171,8 @@ pub trait Hosting {
     fn save_install(&self, install: &Install) -> impl Future<Output = Result<()>> + Send;
     fn forget_origin(&self, name: &str, install: bool, deployed: bool) -> impl Future<Output = Result<()>> + Send;
     fn dev_tokens(&self) -> impl Future<Output = Result<Vec<DevToken>>> + Send;
-    fn add_dev_token(&self, name: &str, token_hash: &[u8]) -> impl Future<Output = Result<DevToken>> + Send;
-    fn use_dev_token(&self, token_hash: &[u8]) -> impl Future<Output = Result<bool>> + Send;
+    fn add_dev_token(&self, name: &str, token_hash: &[u8], project: Option<&str>) -> impl Future<Output = Result<DevToken>> + Send;
+    fn use_dev_token(&self, token_hash: &[u8]) -> impl Future<Output = Result<Option<Option<String>>>> + Send;
     fn delete_dev_token(&self, id: &str) -> impl Future<Output = Result<bool>> + Send;
     fn file_passwords(&self, user_id: &str) -> impl Future<Output = Result<Vec<FilePassword>>> + Send;
     fn add_file_password(
@@ -515,20 +516,26 @@ impl Hosting for Store {
 
     async fn dev_tokens(&self) -> Result<Vec<DevToken>> {
         Ok(sqlx::query_as(
-            "SELECT id, name, created_at, last_used_at FROM dev_tokens ORDER BY created_at DESC",
+            "SELECT id, name, created_at, last_used_at, project FROM dev_tokens ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool())
         .await?)
     }
 
-    async fn add_dev_token(&self, name: &str, token_hash: &[u8]) -> Result<DevToken> {
+    async fn add_dev_token(
+        &self,
+        name: &str,
+        token_hash: &[u8],
+        project: Option<&str>,
+    ) -> Result<DevToken> {
         let id = Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO dev_tokens (id, name, token_hash, created_at) VALUES ($1, $2, $3, unixepoch())",
+            "INSERT INTO dev_tokens (id, name, token_hash, created_at, project) VALUES ($1, $2, $3, unixepoch(), $4)",
         )
         .bind(&id)
         .bind(name)
         .bind(token_hash)
+        .bind(project)
         .execute(&self.pool())
         .await?;
         self.touched("dev_tokens", "id", id.as_str());
@@ -542,17 +549,19 @@ impl Hosting for Store {
                 name: name.to_owned(),
                 created_at: 0,
                 last_used_at: None,
+                project: project.map(str::to_owned),
             }))
     }
 
-    async fn use_dev_token(&self, token_hash: &[u8]) -> Result<bool> {
-        let done =
-            sqlx::query("UPDATE dev_tokens SET last_used_at = unixepoch() WHERE token_hash = $1")
-                .bind(token_hash)
-                .execute(&self.pool())
-                .await?;
+    async fn use_dev_token(&self, token_hash: &[u8]) -> Result<Option<Option<String>>> {
+        let used: Option<Option<String>> = sqlx::query_scalar(
+            "UPDATE dev_tokens SET last_used_at = unixepoch() WHERE token_hash = $1 RETURNING project",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool())
+        .await?;
         self.touched("dev_tokens", "token_hash", token_hash);
-        Ok(done.rows_affected() == 1)
+        Ok(used)
     }
 
     async fn delete_dev_token(&self, id: &str) -> Result<bool> {

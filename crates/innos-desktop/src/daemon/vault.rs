@@ -6,9 +6,9 @@ use std::sync::{
 use innos::{
     api::Boxed,
     auth::ADMIN,
-    cloud::{Cloud, GrantedKeys, VaultGrant, VaultWrap},
+    cloud::{AccountKey, Cloud, GrantedKeys, VaultGrant, VaultWrap},
     error::{AppError, Result},
-    vault::{Key, Link, PERSON, Vaults, hybrid::Public},
+    vault::{Key, Link, NAMED, PERSON, Vaults, hybrid::Public},
 };
 
 pub struct CloudLink {
@@ -37,6 +37,10 @@ impl CloudLink {
             for row in &rows {
                 let theirs = match row.kind.as_str() {
                     PERSON => row.owner == user,
+                    NAMED => vaults
+                        .named(&row.owner)
+                        .await?
+                        .is_some_and(|named| named.members.contains(&user)),
                     _ => role == ADMIN,
                 };
                 if let Some(key) = vaults.opened(&row.id).filter(|_| theirs)
@@ -125,6 +129,20 @@ impl CloudLink {
 }
 
 impl Link for CloudLink {
+    fn account_key<'a>(&'a self, user: &'a str) -> Boxed<'a, Result<Option<AccountKey>>> {
+        Box::pin(async move {
+            match self.cloud.account_key(user).await {
+                Ok(key) => Ok(Some(key)),
+                Err(AppError::Api(_, "not_signed_in" | "no_account_key")) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn put_wrap<'a>(&'a self, user: &'a str, wrap: VaultWrap) -> Boxed<'a, Result<()>> {
+        Box::pin(async move { self.cloud.put_vault_wraps(user, &[wrap], &[]).await })
+    }
+
     fn start_request<'a>(
         &'a self,
         user: &'a str,

@@ -63,6 +63,8 @@ pub struct Release {
     pub error: Option<String>,
     pub rollback_of: Option<u64>,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ pub struct About {
     pub changes: Vec<String>,
     pub rollback_of: Option<u64>,
     pub hold: bool,
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +124,31 @@ pub struct Deployed {
     pub by: String,
     #[serde(default)]
     pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectFile>,    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claims: BTreeMap<String, String>,
+}
+
+impl Deployed {
+    pub fn cluster_file(&self) -> &str {
+        self.root.as_deref().unwrap_or(&self.source)
+    }
+
+    pub fn project_sources(&self) -> BTreeMap<String, String> {
+        self.projects
+            .iter()
+            .map(|(name, file)| (name.clone(), file.source.clone()))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub source: String,
+    pub applied_at: u64,
+    pub by: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -253,7 +282,15 @@ impl DeployState {
                     finished_at: None,
                     error: None,
                     rollback_of: about.rollback_of,
-                    source: deployed.source.clone(),
+                    source: match &about.project {
+                        Some(project) => deployed
+                            .projects
+                            .get(project)
+                            .map(|file| file.source.clone())
+                            .unwrap_or_default(),
+                        None => deployed.cluster_file().to_owned(),
+                    },
+                    project: about.project.clone(),
                 });
                 let extra = self.history.len().saturating_sub(HISTORY);
                 self.history.drain(..extra);
@@ -361,23 +398,8 @@ impl Cluster {
         Some(running.shared.borrow().deploy.clone())
     }
 
-    pub async fn apply_deploy(
-        &self,
-        source: String,
-        services: BTreeSet<String>,
-        by: String,
-        origin: Origin,
-        about: About,
-    ) -> Result<()> {
+    pub async fn apply_deploy(&self, deployed: Deployed, about: About) -> Result<()> {
         self.current().await?;
-        let deployed = Deployed {
-            source,
-            format: "toml".into(),
-            services,
-            applied_at: unix_now(),
-            by,
-            origin,
-        };
         self.write(Command::Deploy(DeployChange::Release(deployed, about)))
             .await
     }
@@ -451,6 +473,9 @@ mod tests {
             applied_at: 0,
             by: String::new(),
             origin: Origin::Editor,
+            root: None,
+            projects: BTreeMap::new(),
+            claims: BTreeMap::new(),
         }
     }
 
@@ -461,6 +486,7 @@ mod tests {
             changes: Vec::new(),
             rollback_of: None,
             hold: false,
+            project: None,
         }
     }
 

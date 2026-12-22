@@ -1,0 +1,41 @@
+name: Deploy to innaticalOS
+description: Deploys a repository's innos.toml to an innaticalOS cluster as the project named after the repository.
+branding:
+  icon: upload-cloud
+  color: purple
+inputs:
+  server:
+    description: The cluster's address, like https://acme.example.ts.net.
+    required: true
+  file:
+    description: The project's deploy file.
+    default: innos.toml
+  audience:
+    description: The audience the cluster expects in GitHub's identity token.
+    default: innos
+  pin-images:
+    description: Pin each image to the digest its tag points at now, so a moved tag rolls out.
+    default: "true"
+  wait:
+    description: Wait for the release to finish.
+    default: "true"
+  timeout:
+    description: How many minutes to wait for the release.
+    default: "15"
+outputs:
+  release:
+    description: The release this deploy made.
+    value: ${{ steps.deploy.outputs.release }}
+runs:
+  using: composite
+  steps:
+    - id: deploy
+      shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/deploy.py"
+      env:
+        INNOS_SERVER: ${{ inputs.server }}
+        INNOS_FILE: ${{ inputs.file }}
+        INNOS_AUDIENCE: ${{ inputs.audience }}
+        INNOS_PIN: ${{ inputs.pin-images }}
+        INNOS_WAIT: ${{ inputs.wait }}
+        INNOS_TIMEOUT: ${{ inputs.timeout }}

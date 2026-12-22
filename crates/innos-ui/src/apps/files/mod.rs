@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::{
-    apps::sidebar::{sidebar_item, sidebar_label},
+    apps::sidebar::{self, sidebar_item, sidebar_label},
     color::Color,
     motion::{self, Change},
     data, dialog,
@@ -2660,17 +2660,18 @@ impl Render for Files {
         }
         let (nav, usage) = self.sidebar(&theme, cx);
         let footer = self.footer(&theme, cx);
+        let width = sidebar::width(cx);
         div()
             .relative()
             .size_full()
             .flex()
-            .gap_x_3()
+            .gap_x(px(sidebar::GAP))
             .child(self.width.probe(cx.entity_id()))
             .child(canvas(|_, _, _| {}, |_, _, window, _| window.on_mouse_event(drop_on_dock)).absolute().size_0())
             .child(
                 div()
                     .relative()
-                    .w(px(176.))
+                    .w(px(width))
                     .flex_none()
                     .ml(px(-16.))
                     .child(
@@ -2744,6 +2745,7 @@ impl Render for Files {
                     )
                     .children(footer.map(|footer| div().pb_3().child(footer))),
             )
+            .child(sidebar::grip(width - 16., cx))
     }
 }
 

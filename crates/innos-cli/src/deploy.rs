@@ -64,7 +64,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options> {
     })
 }
 
-fn tls(fingerprint: Option<String>) -> Result<ClientConfig> {
+pub(crate) fn tls(fingerprint: Option<String>) -> Result<ClientConfig> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

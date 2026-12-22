@@ -12,7 +12,7 @@ use innos::{
     auth::ADMIN,
     cloud::{GrantedKeys, VaultGrant, VaultWrap},
     error::Result,
-    vault::{Link, PERSON, Vaults, hybrid::Public},
+    vault::{Link, NAMED, PERSON, Vaults, hybrid::Public},
 };
 
 use crate::{
@@ -174,6 +174,10 @@ impl VaultLink {
             };
             let accounts = match row.kind.as_str() {
                 PERSON => vec![row.owner.clone()],
+                NAMED => match vaults.named(&row.owner).await? {
+                    Some(named) => named.members.iter().cloned().collect(),
+                    None => Vec::new(),
+                },
                 _ => admins.clone(),
             };
             for account in accounts {
@@ -246,6 +250,40 @@ impl Link for VaultLink {
             }
             Ok(ids)
         })
+    }
+
+    fn people(&self) -> Boxed<'_, Result<Option<Vec<(String, String)>>>> {
+        Box::pin(async move {
+            let store = self.remote.store();
+            let Some(link) = store.link().await? else {
+                return Ok(None);
+            };
+            let mut people = vec![(link.account_id, link.account_email)];
+            for member in store.members().await? {
+                if let Some(account) = member.account_id {
+                    people.push((account, member.email));
+                }
+            }
+            Ok(Some(people))
+        })
+    }
+
+    fn account_key<'a>(&'a self, user: &'a str) -> Boxed<'a, Result<Option<AccountKey>>> {
+        Box::pin(async move {
+            if self.remote.store().link().await?.is_none() {
+                return Ok(None);
+            }
+            Ok(self
+                .remote
+                .account_keys(&[user.to_owned()])
+                .await?
+                .into_iter()
+                .find(|key| key.account_id == user))
+        })
+    }
+
+    fn put_wrap<'a>(&'a self, _: &'a str, wrap: VaultWrap) -> Boxed<'a, Result<()>> {
+        Box::pin(async move { self.remote.put_vault_wraps(&[wrap]).await })
     }
 
     fn start_request<'a>(

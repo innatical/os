@@ -102,7 +102,8 @@ pub fn run(server: String) {
             .get(ui::prefs::LOOK_KEY)
             .and_then(|l| serde_json::from_str(l).ok())
             .unwrap_or_default();
-        let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save));
+        let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save))
+            .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str));
         ui::init(cx, prefs).expect("fonts load");
         let api = api::Api::new(&server, http.clone());
         api.set_token(saved.get(&token_key).cloned());

@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnimationExt, AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder,
+    AnimationExt, AnyElement, AppContext, Context, DispatchPhase, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseMoveEvent, ParentElement, Render, SharedString, Styled, Window, canvas, div,
+    prelude::FluentBuilder,
 };
 
 use crate::{
@@ -225,6 +226,7 @@ impl Desktop {
             let _ = this.update(cx, |this, cx| this.sign_in(window, cx));
         })));
         (self.persist)(None);
+        crate::apps::passwords::lock_keyring(cx);
         cx.global::<Session>().api.set_token(None);
         crate::data::reset(cx);
         if self.greeter {
@@ -361,6 +363,8 @@ pub struct Home {
     saved: String,
     saving: Option<gpui::Task<()>>,
     control: Option<Entity<ControlCenter>>,
+    covered: bool,
+    reveal: bool,
 }
 
 /// Tells the compositor the colours to frame windows in, and the look the dock should take.
@@ -470,6 +474,8 @@ impl Home {
             saved: String::new(),
             saving: None,
             control,
+            covered: false,
+            reveal: false,
         };
         if home.control.is_some() {
             let this = cx.entity().downgrade();
@@ -483,6 +489,10 @@ impl Home {
         home.sync(cx);
         if home.on_desktop {
             home.start_desktop(cx);
+        }
+        if cx.try_global::<crate::session::Browser>().is_some_and(|b| b.innatical_id.is_some()) {
+            let key = crate::icon::Builtin::Settings.key();
+            home.wm.update(cx, |wm, cx| wm.open(key, window, cx));
         }
         crate::account_prompt::check(cx);
         listen_drops(cx, |home: &mut Self, x, y, picked, window, cx| {
@@ -794,6 +804,12 @@ impl Home {
 
     fn sync(&mut self, cx: &mut Context<Self>) {
         let items = items(cx);
+        let covered = self.wm.read(cx).covered();
+        if covered != self.covered {
+            self.covered = covered;
+            self.reveal = false;
+            cx.notify();
+        }
         let wm = self.wm.read(cx);
         let front = wm.front();
         let state = DockState {
@@ -804,12 +820,13 @@ impl Home {
                 .collect(),
             items,
             front: front.map(|w| w.key.clone()),
-            hidden: front.is_some_and(|w| w.layout == Layout::Max),
+            hidden: front.is_some_and(|w| w.layout == Layout::Max || w.fullscreen),
             live: false,
             searching: self.searching,
             ..Default::default()
         };
-        let under_bar = wm.reaches_top(40.)
+        let under_bar = covered
+            || wm.reaches_top(40.)
             || wm.windows.iter().any(|w| {
                 !w.minimized
                     && matches!(
@@ -826,6 +843,15 @@ impl Home {
         }
         self.dock.update(cx, |dock, cx| dock.set_state(state, cx));
         self.bar.update(cx, |bar, cx| bar.set_state(bar_state, cx));
+    }
+
+    fn track_reveal(&mut self, y: f32, cx: &mut Context<Self>) {
+        let control_open = self.bar.read(cx).state().control_open;
+        let reveal = y <= 6.0 || (self.reveal && (y < crate::wm::TOP + 8.0 || control_open));
+        if reveal != self.reveal {
+            self.reveal = reveal;
+            cx.notify();
+        }
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -865,9 +891,27 @@ impl Render for Home {
             return div().size_full().child(lock).into_any_element();
         }
         let theme = *cx.global::<Theme>();
+        let covered = self.covered;
+        let this = cx.entity().downgrade();
+        let watch = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if !covered {
+                    return;
+                }
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = this.update(cx, |home, cx| home.track_reveal(f32::from(event.position.y), cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         div()
             .size_full()
             .relative()
+            .child(watch)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .text_color(theme.foreground)
@@ -875,16 +919,10 @@ impl Render for Home {
             .child(div().absolute().inset_0().child(self.screen.clone()))
             .when(!self.on_desktop, |el| {
                 el.child(div().absolute().inset_0().child(self.wm.clone()))
-                    .child(div().absolute().inset_0().child(self.dock.clone()))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h_10()
-                            .child(self.bar.clone()),
-                    )
+                    .when(!covered, |el| el.child(div().absolute().inset_0().child(self.dock.clone())))
+                    .when(!covered || self.reveal, |el| {
+                        el.child(div().absolute().top_0().left_0().right_0().h_10().child(self.bar.clone()))
+                    })
                     .children(self.control.clone().map(|control| div().absolute().inset_0().child(control)))
             })
             .when(self.screen.read(cx).editing(), |el| {

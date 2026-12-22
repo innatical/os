@@ -7,12 +7,34 @@ use innos::{
 use serde::Serialize;
 
 const SERVICE: &str = "service";
+const PROJECT: &str = "project";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
     Service,
+    Inherited,
+    Project,
     Server,
+    Vault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lookup<'a> {
+    pub service: &'a str,
+    pub from: Option<&'a str>,
+    pub project: Option<&'a str>,
+}
+
+impl Lookup<'_> {
+    pub fn owner(&self, place: Place) -> Option<&str> {
+        match place {
+            Place::Service => Some(self.service),
+            Place::Inherited => self.from,
+            Place::Project => self.project,
+            Place::Server | Place::Vault => None,
+        }
+    }
 }
 
 pub trait ServiceVaults {
@@ -26,6 +48,15 @@ pub trait ServiceVaults {
         service: &str,
         names: &[String],
     ) -> impl Future<Output = Result<BTreeMap<String, (String, Place)>>> + Send;
+    fn resolve_in(
+        &self,
+        lookup: &Lookup<'_>,
+        names: &[String],
+    ) -> impl Future<Output = Result<BTreeMap<String, (String, Place)>>> + Send;
+    fn project_secrets(&self, project: &str) -> impl Future<Output = Result<Option<Vec<Named>>>> + Send;
+    fn project_vaults(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
+    fn set_project_secret(&self, project: &str, name: &str, value: &str) -> impl Future<Output = Result<()>> + Send;
+    fn delete_project_secret(&self, project: &str, name: &str) -> impl Future<Output = Result<bool>> + Send;
     fn mark_node(&self, node: &str) -> impl Future<Output = Result<()>> + Send;
     fn forget_departed(&self, members: &BTreeSet<String>) -> impl Future<Output = Result<()>> + Send;
 }
@@ -60,6 +91,51 @@ impl ServiceVaults for Vaults {
                 (name, (value, place))
             })
             .collect())
+    }
+
+    async fn resolve_in(&self, lookup: &Lookup<'_>, names: &[String]) -> Result<BTreeMap<String, (String, Place)>> {
+        let chain: Vec<(&str, &str, Place)> = [
+            Some((SERVICE, lookup.service, Place::Service)),
+            lookup.from.map(|from| (SERVICE, from, Place::Inherited)),
+            lookup.project.map(|project| (PROJECT, project, Place::Project)),
+            Some((SERVER, "", Place::Server)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let owners: Vec<(&str, &str)> = chain.iter().map(|(kind, owner, _)| (*kind, *owner)).collect();
+        let (qualified, plain): (Vec<String>, Vec<String>) =
+            names.iter().cloned().partition(|name| name.contains('/'));
+        let mut found: BTreeMap<String, (String, Place)> = self
+            .resolve(&owners, &plain)
+            .await?
+            .into_iter()
+            .map(|(name, (value, from))| (name, (value, chain[from].2)))
+            .collect();
+        for reference in qualified {
+            if let Some((vault, name)) = reference.split_once('/')
+                && let Some(value) = self.deploy_secret(vault, name).await?
+            {
+                found.insert(reference.clone(), (value, Place::Vault));
+            }
+        }
+        Ok(found)
+    }
+
+    async fn project_secrets(&self, project: &str) -> Result<Option<Vec<Named>>> {
+        self.names_in(PROJECT, project).await
+    }
+
+    async fn project_vaults(&self) -> Result<Vec<String>> {
+        self.owners(PROJECT).await
+    }
+
+    async fn set_project_secret(&self, project: &str, name: &str, value: &str) -> Result<()> {
+        self.set_secret_in(PROJECT, project, name, value).await
+    }
+
+    async fn delete_project_secret(&self, project: &str, name: &str) -> Result<bool> {
+        self.delete_secret_in(PROJECT, project, name).await
     }
 
     async fn mark_node(&self, node: &str) -> Result<()> {

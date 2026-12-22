@@ -267,6 +267,8 @@ pub struct ClusterServer {
     pub me: bool,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default)]
+    pub witness: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -285,6 +287,14 @@ pub struct Link {
     pub address: String,
     pub linked_at: i64,
     pub local: bool,
+    #[serde(default)]
+    pub access: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct InnaticalIdLink {
+    pub linked: bool,
+    pub cloud: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -718,11 +728,31 @@ pub struct Found {
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct VaultView {
     pub which: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub members: Option<Vec<String>>,
+    #[serde(default)]
+    pub deploys: bool,
     pub exists: bool,
     pub unlocked: bool,
     #[serde(default)]
     pub secrets: u64,
     pub recovering: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct NamedVault {
+    pub name: String,
+    pub title: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct VaultPerson {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub me: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1184,6 +1214,15 @@ pub struct DeployedItem {
     pub ports: Vec<u32>,
     #[serde(default)]
     pub servers: Vec<DeployedServer>,
+    #[serde(default)]
+    pub tunnel: Option<DeployedTunnel>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct DeployedTunnel {
+    pub secret: String,
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -1265,11 +1304,15 @@ pub struct VaultedSecret {
 pub struct Need {
     pub name: String,
     pub from: Option<String>,
+    #[serde(default)]
+    pub vault: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct ServiceVault {
     pub service: String,
+    #[serde(default)]
+    pub project: Option<String>,
     #[serde(default)]
     pub needs: Vec<Need>,
     #[serde(default)]
@@ -1288,6 +1331,19 @@ pub struct DeployVaults {
     pub shared: Vec<VaultedSecret>,
     #[serde(default)]
     pub services: Vec<ServiceVault>,
+    #[serde(default)]
+    pub projects: Vec<ProjectVault>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct ProjectVault {
+    pub project: String,
+    #[serde(default)]
+    pub own: Vec<VaultedSecret>,
+    #[serde(default)]
+    pub removed: bool,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1424,7 +1480,11 @@ pub struct EntryStatus {
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct LogLine {
-    pub service: String,
+    pub container: String,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub server_name: String,
     pub at: String,
     pub text: String,
 }

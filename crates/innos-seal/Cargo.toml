@@ -1,0 +1,24 @@
+[package]
+name = "innos-seal"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+aes-gcm = "0.11"
+argon2 = "0.6"
+base64 = "0.22"
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+ml-kem = { version = "0.3", features = ["hazmat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+sha3 = "0.12"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }

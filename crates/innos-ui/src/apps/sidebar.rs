@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, EntityId, FontWeight, Global, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, SharedString, Stateful, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, App, CursorStyle, DispatchPhase, EntityId, FontWeight, Global, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful, Styled, canvas,
+    div, prelude::FluentBuilder, px,
 };
 
 use crate::{
+    prefs::{self, Prefs},
     sticky::sticky,
     theme::Theme,
     widgets::icon,
@@ -52,6 +54,73 @@ pub fn sidebar_item(
 }
 
 pub const STACK: f32 = 640.0;
+
+pub const MIN_WIDTH: f32 = 176.0;
+const MAX_WIDTH: f32 = 360.0;
+const WIDTH: f32 = 224.0;
+pub const GAP: f32 = 6.0;
+
+pub fn width(cx: &App) -> f32 {
+    cx.try_global::<Prefs>()
+        .and_then(|p| p.sidebar)
+        .unwrap_or(WIDTH)
+        .clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+#[derive(Default)]
+struct Grip(Option<(Pixels, f32)>);
+
+impl Global for Grip {}
+
+/// A handle filling the gap that starts `left` from the row's content edge, for dragging the sidebar wider.
+pub fn grip(left: f32, cx: &App) -> AnyElement {
+    let dragging = cx.try_global::<Grip>().is_some_and(|g| g.0.is_some());
+    div()
+        .id("sidebar-grip")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left + GAP / 2. - 6.))
+        .w(px(12.))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .on_mouse_down(MouseButton::Left, |event, window, cx| {
+            cx.stop_propagation();
+            cx.set_global(Grip(Some((event.position.x, width(cx)))));
+            window.refresh();
+        })
+        .when(dragging, |el| {
+            el.child(
+                canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                        window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let Some((grab, from)) = cx.try_global::<Grip>().and_then(|g| g.0) else {
+                                return;
+                            };
+                            let to = (from + f32::from(event.position.x - grab)).clamp(MIN_WIDTH, MAX_WIDTH);
+                            prefs::set_sidebar(to, false, cx);
+                            window.refresh();
+                        });
+                        window.on_mouse_event(|_: &MouseUpEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble || cx.try_global::<Grip>().is_none_or(|g| g.0.is_none()) {
+                                return;
+                            }
+                            cx.set_global(Grip(None));
+                            prefs::set_sidebar(width(cx), true, cx);
+                            window.refresh();
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+        })
+        .into_any_element()
+}
 
 #[derive(Default)]
 struct Stacks(HashMap<EntityId, Stack>);
@@ -179,19 +248,22 @@ pub fn split_with(
     if narrow {
         return div().flex().flex_grow(1.).when(sheet, |el| el.ml(px(-8.))).child(panel).into_any_element();
     }
+    let width = width(cx);
     div()
+        .relative()
         .flex()
         .flex_grow(1.)
-        .gap_x_3()
+        .gap_x(px(GAP))
         .child(
             div().flex_none().self_start().ml(px(-14.)).child(sticky(
                 "sidebar",
-                div().flex().flex_col().gap_1().w(px(176.)).pb_4().children(sidebar),
-                BAR + 6.0,
+                div().flex().flex_col().gap_1().w(px(width)).pb_4().children(sidebar),
+                BAR,
                 0.0,
             )),
         )
         .child(panel)
+        .child(grip(width - 14., cx))
         .into_any_element()
 }
 

@@ -34,7 +34,7 @@ use innos::{
     accounts::Accounts,
     api::CloudUser,
     error::{AppError, Result},
-    store::{Store, User},
+    store::{Mode, Store, User},
 };
 
 use crate::{people, store::Link, tailscale::Snapshot, visits};
@@ -600,7 +600,17 @@ impl Gate {
         let Some(visitor) = self.remote.visitor(token, host, link, secret).await else {
             return Ok(refused());
         };
-        if !people::admit(&self.store, &self.accounts, link, &visitor).await? {
+        if visitor.purpose.is_some() {
+            return Ok(refused());
+        }
+        let admitted = if self.store.mode().await? == Mode::Local {
+            people::account_for(&self.store, &self.accounts, link, &visitor)
+                .await?
+                .is_some()
+        } else {
+            people::admit(&self.store, &self.accounts, link, &visitor).await?
+        };
+        if !admitted {
             return Ok(page(
                 StatusCode::FORBIDDEN,
                 "You don't have access to this server. Ask its owner to invite you.",

@@ -47,6 +47,7 @@ const TUNNEL: &str = "innos-cloudflared";
 const TOKEN_PATH: &str = "/etc/cloudflared/token";
 const NONROOT: u32 = 65532;
 pub(crate) const TUNNEL_LABEL: &str = "innos.tunnel";
+pub(crate) const PROJECT_TUNNEL_LABEL: &str = "innos.tunnel.project";
 const EVERY: Duration = Duration::from_secs(5);
 const CHALLENGE: &str = "/.well-known/acme-challenge/";
 const RENEW_WITHIN: u64 = 30 * 24 * 60 * 60;
@@ -229,6 +230,7 @@ pub async fn keep_entry(server: Node) {
         server.data_dir.join("cloudflare-ips.json"),
         move || watched.listening.load(Ordering::Relaxed),
     ));
+    tokio::spawn(crate::project_tunnels::keep(server.clone()));
     let mut listeners = Listeners::default();
     loop {
         if let Err(error) = tick(&server, &front, &mut listeners).await {
@@ -322,7 +324,9 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     }
 
     let tunnel = role.and(traffic.tunnel.clone());
-    if tunnel.is_some() && listeners.internal.is_none() {
+    let tunneled =
+        tunnel.is_some() || (role.is_some() && spec.services.values().any(|s| s.tunnel.is_some()));
+    if tunneled && listeners.internal.is_none() {
         let listener = TcpListener::bind(("127.0.0.1", INTERNAL)).await?;
         listeners.internal = Some(tokio::spawn(accept(
             server.clone(),
@@ -330,9 +334,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
             listener,
             Kind::Tunnel,
         )));
-    } else if tunnel.is_none()
-        && let Some(task) = listeners.internal.take()
-    {
+    } else if !tunneled && let Some(task) = listeners.internal.take() {
         task.abort();
     }
     match &tunnel {
@@ -689,19 +691,19 @@ async fn forward(
 }
 
 async fn tunnel_running(server: &Hosted) -> bool {
-    tunnel_container(server)
+    tunnel_container(server, TUNNEL)
         .await
         .is_some_and(|(_, running)| running)
 }
 
-async fn tunnel_container(server: &Hosted) -> Option<(String, bool)> {
+async fn tunnel_container(server: &Hosted, name: &str) -> Option<(String, bool)> {
     let listed = server
         .services
         .docker(&[
             "ps",
             "--all",
             "--filter",
-            &format!("name=^{TUNNEL}$"),
+            &format!("name=^{name}$"),
             "--format",
             "{{.Label \"innos.tunnel\"}}\t{{.State}}",
         ])
@@ -741,16 +743,26 @@ fn write_token(file: &std::path::Path, token: &str) -> std::io::Result<()> {
 }
 
 async fn keep_tunnel(server: &Hosted, token: Option<&str>) {
-    let have = tunnel_container(server).await;
     let file = server.data_dir.join("cloudflared").join("token");
+    keep_connector(server, TUNNEL, &file, token, None).await;
+}
+
+pub(crate) async fn keep_connector(
+    server: &Hosted,
+    name: &str,
+    file: &std::path::Path,
+    token: Option<&str>,
+    project: Option<&str>,
+) {
+    let have = tunnel_container(server, name).await;
     let Some(token) = token else {
         if have.is_some() {
-            let _ = server.services.docker(&["rm", "--force", TUNNEL]).await;
+            let _ = server.services.docker(&["rm", "--force", name]).await;
         }
-        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(file);
         return;
     };
-    if let Err(error) = write_token(&file, token) {
+    if let Err(error) = write_token(file, token) {
         tracing::warn!(%error, "saving the Cloudflare Tunnel token");
         return;
     }
@@ -762,32 +774,35 @@ async fn keep_tunnel(server: &Hosted, token: Option<&str>) {
     match &have {
         Some((current, running)) if *current == spec && *running => return,
         Some(_) => {
-            let _ = server.services.docker(&["rm", "--force", TUNNEL]).await;
+            let _ = server.services.docker(&["rm", "--force", name]).await;
         }
         None => {}
     }
-    let started = server
-        .services
-        .docker(&[
-            "run",
-            "--detach",
-            "--name",
-            TUNNEL,
-            "--network",
-            "host",
-            "--restart",
-            "unless-stopped",
-            "--label",
-            &format!("{TUNNEL_LABEL}={spec}"),
-            "--volume",
-            &format!("{}:{TOKEN_PATH}:ro", file.display()),
-            "--env",
-            &format!("TUNNEL_TOKEN_FILE={TOKEN_PATH}"),
-            CLOUDFLARED,
-            "tunnel",
-            "run",
-        ])
-        .await;
+    let label = format!("{TUNNEL_LABEL}={spec}");
+    let volume = format!("{}:{TOKEN_PATH}:ro", file.display());
+    let env = format!("TUNNEL_TOKEN_FILE={TOKEN_PATH}");
+    let owner = project.map(|p| format!("{PROJECT_TUNNEL_LABEL}={p}"));
+    let mut args = vec![
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--network",
+        "host",
+        "--restart",
+        "unless-stopped",
+        "--label",
+        &label,
+        "--volume",
+        &volume,
+        "--env",
+        &env,
+    ];
+    if let Some(owner) = &owner {
+        args.extend(["--label", owner]);
+    }
+    args.extend([CLOUDFLARED, "tunnel", "run"]);
+    let started = server.services.docker(&args).await;
     if let Err(error) = started {
         tracing::warn!(%error, "starting the Cloudflare Tunnel connector");
     }

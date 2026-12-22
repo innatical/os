@@ -12,6 +12,7 @@ pub enum PtyEvent {
     Output(Vec<u8>),
     Exit(i32),
     Lost(String),
+    Process(String),
 }
 
 pub trait PtyLink {
@@ -49,6 +50,11 @@ mod local {
         },
         process::{Command, Stdio},
         rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
     };
 
     use super::{Events, Host, Link, PtyEvent, PtyLink};
@@ -119,6 +125,8 @@ mod local {
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
         let mut reader = File::from(master.try_clone()?);
+        let done = Arc::new(AtomicBool::new(false));
+        watch(File::from(master.try_clone()?), events.clone(), done.clone())?;
         std::thread::Builder::new().name("terminal".into()).spawn(move || {
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
@@ -133,10 +141,55 @@ mod local {
                     Err(_) => break,
                 }
             }
+            done.store(true, Ordering::Relaxed);
             let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             let _ = events.unbounded_send(PtyEvent::Exit(code));
         })?;
         Ok(Rc::new(Local { master: File::from(master), pid }))
+    }
+
+    fn watch(master: File, events: Events, done: Arc<AtomicBool>) -> std::io::Result<()> {
+        std::thread::Builder::new().name("terminal-process".into()).spawn(move || {
+            let mut last = None;
+            while !done.load(Ordering::Relaxed) {
+                if let Some(name) = foreground(master.as_raw_fd())
+                    && last.as_ref() != Some(&name)
+                {
+                    if events.unbounded_send(PtyEvent::Process(name.clone())).is_err() {
+                        break;
+                    }
+                    last = Some(name);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })?;
+        Ok(())
+    }
+
+    fn foreground(fd: i32) -> Option<String> {
+        let group = unsafe { libc::tcgetpgrp(fd) };
+        if group <= 0 {
+            return None;
+        }
+        name(group)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn name(pid: i32) -> Option<String> {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        Some(comm.trim().to_owned()).filter(|n| !n.is_empty())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn name(pid: i32) -> Option<String> {
+        let mut buffer = [0u8; 256];
+        let n = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        (n > 0).then(|| String::from_utf8_lossy(&buffer[..n as usize]).into_owned())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn name(_: i32) -> Option<String> {
+        None
     }
 
     pub fn local() -> Host {

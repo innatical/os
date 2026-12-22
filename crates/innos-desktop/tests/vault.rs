@@ -187,3 +187,76 @@ async fn a_desktop_unlocks_its_vault_through_the_innatical_account() {
     cloud.sign_out(&ada.id).await.unwrap();
     assert!(fake.state.lock().unwrap().wraps.is_empty());
 }
+
+#[tokio::test]
+async fn signing_in_opens_the_keyring_and_app_secrets() {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = PathBuf::from("/tmp").join(format!("innos-{}", &id[..12]));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("innos.db")).await.unwrap();
+    let ada = store
+        .create_user("ada", "x", "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let start = async || {
+        let vaults = Vaults::new(store.clone(), &dir);
+        vaults.seal_people();
+        vaults.start().await.unwrap();
+        vaults
+    };
+    let readable = async |vaults: &Vaults| {
+        matches!(vaults.list(Which::Mine, &ada).await, Ok(list) if list.iter().any(|s| s.name == "GitHub"))
+    };
+    let item = Item {
+        name: "GitHub".into(),
+        value: "ghp_desktop".into(),
+        ..Default::default()
+    };
+
+    let vaults = start().await;
+    assert!(vaults.save(Which::Mine, &ada, None, item.clone()).await.is_err(), "no keyring yet");
+    vaults.sign_in_keyring(&ada, "first password").await.unwrap();
+    vaults.save(Which::Mine, &ada, None, item).await.unwrap();
+    let ring = vaults.session_ring(&ada).unwrap();
+    vaults.close_apps_vault(&ada.id).await.unwrap();
+    assert!(!readable(&vaults).await, "signing out locks app secrets");
+    assert!(vaults.session_ring(&ada).is_none());
+
+    let restarted = start().await;
+    assert!(!readable(&restarted).await, "nothing opens before sign-in");
+    restarted.sign_in_keyring(&ada, "first password").await.unwrap();
+    assert!(readable(&restarted).await);
+    assert_eq!(restarted.session_ring(&ada), Some(ring));
+
+    restarted.close_apps_vault(&ada.id).await.unwrap();
+    restarted.sign_in_keyring(&ada, "second password").await.unwrap();
+    assert!(restarted.session_ring(&ada).is_none());
+    assert!(restarted.keyring(&ada).await.unwrap().changed);
+    assert!(restarted.adopt_ring(&ada, [7; 32]).await.is_err());
+    restarted.adopt_ring(&ada, ring).await.unwrap();
+    assert!(!restarted.keyring(&ada).await.unwrap().changed);
+    assert!(readable(&restarted).await);
+
+    restarted.close_apps_vault(&ada.id).await.unwrap();
+    restarted.sign_in_keyring(&ada, "second password").await.unwrap();
+    assert_eq!(restarted.session_ring(&ada), Some(ring), "the new password opens it now");
+    assert!(readable(&restarted).await);
+
+    restarted.close_apps_vault(&ada.id).await.unwrap();
+    assert_eq!(restarted.open_keyring(&ada, "second password").await.unwrap(), ring);
+    restarted.close_apps_vault(&ada.id).await.unwrap();
+    assert!(restarted.open_keyring(&ada, "third password").await.is_err());
+    assert!(restarted.previous_password(&ada, "first password").await.is_err());
+    assert_eq!(restarted.previous_password(&ada, "second password").await.unwrap(), ring);
+    assert!(!restarted.keyring(&ada).await.unwrap().changed);
+
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    let elsewhere = Vaults::new(store.clone(), &dir.join("elsewhere"));
+    elsewhere.seal_people();
+    elsewhere.start().await.unwrap();
+    assert!(
+        elsewhere.open_keyring(&ada, "second password").await.is_err(),
+        "the password alone doesn't open it on another machine"
+    );
+}

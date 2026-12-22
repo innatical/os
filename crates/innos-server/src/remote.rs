@@ -39,6 +39,18 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_secs(3);
+const OWNER_POLL: Duration = Duration::from_secs(15);
+const OWNER_EVERY: Duration = Duration::from_secs(30);
+const CLAIMED_FILE: &str = "cloud-claimed";
+const OWNER_PAIRING_FILE: &str = "cloud-pairing.json";
+
+#[derive(Serialize, Deserialize)]
+struct SavedPairing {
+    id: String,
+    code: String,
+    url: String,
+    expires_at: u64,
+}
 const MAX_BODY: usize = 64 * 1024;
 
 pub struct Remote {
@@ -287,6 +299,93 @@ impl Remote {
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<()> {
+        self.start_with(None).await
+    }
+
+    pub fn claim_for(self: &Arc<Self>, owner: String, address: Option<String>) {
+        let claimed = self.data_dir.join(CLAIMED_FILE);
+        if claimed.exists() {
+            return;
+        }
+        let remote = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match remote.claim_step(&owner, address.as_deref()).await {
+                    Ok(true) => {
+                        if let Err(error) = fs::write(&claimed, "") {
+                            tracing::warn!(%error, "noting that Cloud is set up");
+                        }
+                        let _ = fs::remove_file(claimed.with_file_name(OWNER_PAIRING_FILE));
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, owner, "linking to innaticalCloud for the owner")
+                    }
+                }
+                sleep(OWNER_EVERY).await;
+            }
+        });
+    }
+
+    async fn claim_step(self: &Arc<Self>, owner: &str, address: Option<&str>) -> Result<bool> {
+        if self.data_dir.join(CLAIMED_FILE).exists() {
+            return Ok(true);
+        }
+        if self.store.link().await?.is_some() {
+            return Ok(true);
+        }
+        if self.store.mode().await? != Mode::Setup {
+            return Ok(true);
+        }
+        if self.current().is_none() {
+            self.resume_owner_pairing();
+        }
+        let pairing = self.current();
+        let live = pairing.as_ref().is_some_and(|p| {
+            p.expires_at > now() && matches!(p.status.as_str(), "pending" | "approved")
+        });
+        let Some(pairing) = pairing.filter(|_| live) else {
+            self.start_with(Some((owner, address))).await?;
+            tracing::info!(owner, "emailed the owner a link to set up this server");
+            return Ok(false);
+        };
+        let Some(account) = pairing
+            .account
+            .filter(|a| a.email.eq_ignore_ascii_case(owner))
+        else {
+            return Ok(false);
+        };
+        self.confirm(&account.id).await?;
+        self.set_access(true).await?;
+        tracing::info!(owner, "linked to innaticalCloud for the owner");
+        Ok(true)
+    }
+
+    fn resume_owner_pairing(self: &Arc<Self>) {
+        let Ok(text) = fs::read_to_string(self.data_dir.join(OWNER_PAIRING_FILE)) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<SavedPairing>(&text) else {
+            return;
+        };
+        if saved.expires_at <= now() {
+            return;
+        }
+        let id = saved.id.clone();
+        *self.pairing.lock().unwrap() = Some(Pairing {
+            id: saved.id,
+            code: saved.code,
+            url: saved.url,
+            expires_at: saved.expires_at,
+            status: "pending".into(),
+            account: None,
+            address: None,
+        });
+        tokio::spawn(self.clone().poll(id, OWNER_POLL));
+    }
+
+    async fn start_with(self: &Arc<Self>, owner: Option<(&str, Option<&str>)>) -> Result<()> {
         let _guard = self.changing.lock().await;
         if self.store.link().await?.is_some() {
             return Err(AppError::Api(StatusCode::CONFLICT, "already_linked"));
@@ -301,6 +400,12 @@ impl Remote {
         let mut body = key.proof("pair", &format!("{public}\n{name}"))?;
         body["public_key"] = json!(public);
         body["name"] = json!(name);
+        if let Some((email, address)) = owner {
+            body["owner_email"] = json!(email);
+            if let Some(address) = address {
+                body["address"] = json!(address);
+            }
+        }
 
         #[derive(Deserialize)]
         struct Started {
@@ -319,6 +424,21 @@ impl Remote {
         if uuid::Uuid::parse_str(&started.id).is_err() || !allowed_url(&started.url) {
             return Err(AppError::Innatical("unexpected pairing reply".into()));
         }
+        let every = if owner.is_some() {
+            let saved = SavedPairing {
+                id: started.id.clone(),
+                code: started.code.clone(),
+                url: started.url.clone(),
+                expires_at: started.expires_at,
+            };
+            crate::tls::write_private(
+                &self.data_dir.join(OWNER_PAIRING_FILE),
+                &serde_json::to_string(&saved).map_err(AppError::internal)?,
+            )?;
+            OWNER_POLL
+        } else {
+            POLL
+        };
         let id = started.id.clone();
         *self.pairing.lock().unwrap() = Some(Pairing {
             id: started.id,
@@ -329,11 +449,11 @@ impl Remote {
             account: None,
             address: None,
         });
-        tokio::spawn(self.clone().poll(id));
+        tokio::spawn(self.clone().poll(id, every));
         Ok(())
     }
 
-    async fn poll(self: Arc<Self>, id: String) {
+    async fn poll(self: Arc<Self>, id: String, every: Duration) {
         #[derive(Deserialize)]
         struct Status {
             status: String,
@@ -341,7 +461,7 @@ impl Remote {
             address: Option<String>,
         }
         loop {
-            sleep(POLL).await;
+            sleep(every).await;
             let waiting = self
                 .current()
                 .is_some_and(|p| p.id == id && p.status == "pending" && p.expires_at > now());
@@ -630,6 +750,13 @@ impl Remote {
             .vault_call("vault-request", json!({ "id": id }))
             .await?;
         innos::cloud::granted(&reply)
+    }
+
+    pub async fn sign_in_url(&self) -> Option<String> {
+        if let Some(url) = self.cloud_url() {
+            return Some(url);
+        }
+        self.ticket().await.ok().map(|ticket| ticket.cloud_url)
     }
 
     pub fn cloud_url(&self) -> Option<String> {

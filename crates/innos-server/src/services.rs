@@ -23,6 +23,7 @@ mod backups;
 pub mod chunks;
 pub(crate) mod contain;
 mod found;
+mod logs;
 pub mod policies;
 pub mod policy;
 mod runs;
@@ -42,7 +43,7 @@ use innos::{
     store::{Mode, Store},
 };
 
-const PREFIX: &str = "innos-";
+pub const PREFIX: &str = "innos-";
 const COMPOSE_FILE: &str = "compose.yaml";
 const CLOSED_FILE: &str = "innos.closed.yaml";
 const MESH_FILE: &str = "innos.mesh.yaml";
@@ -117,6 +118,7 @@ pub struct Services {
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
     runs: runs::Runs,
+    pub logbook: Arc<crate::logbook::Logbook>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -264,6 +266,7 @@ impl Service {
 
 impl Services {
     pub fn new(dir: PathBuf, docker: Arc<Docker>, store: Store, program: PathBuf) -> Self {
+        let logbook = Arc::new(crate::logbook::Logbook::new(dir.with_file_name("logs")));
         Self {
             chunks: chunks::Chunks::new(chunks::under(&dir.with_file_name("backups"))),
             backed_up: tokio::sync::watch::Sender::new(0),
@@ -277,6 +280,7 @@ impl Services {
             locks: Mutex::default(),
             jobs: Arc::default(),
             runs: runs::Runs::default(),
+            logbook,
             steady_for: Duration::from_secs(10),
             settle_within: Duration::from_secs(120),
         }
@@ -286,6 +290,10 @@ impl Services {
         self.steady_for = steady_for;
         self.settle_within = within;
         self
+    }
+
+    pub fn docker_api(&self) -> &Arc<Docker> {
+        &self.docker
     }
 
     fn service_dir(&self, name: &str) -> Result<PathBuf> {
@@ -1352,31 +1360,6 @@ impl Services {
         Ok(measured)
     }
 
-    pub async fn logs(&self, name: &str, tail: u32) -> Result<Vec<serde_json::Value>> {
-        self.installed(name).await?;
-        let tail = tail.clamp(1, 1000).to_string();
-        let output = self
-            .compose_output(
-                name,
-                &["logs", "--no-color", "--timestamps", "--tail", &tail],
-            )
-            .await?;
-        Ok(String::from_utf8_lossy(&output)
-            .lines()
-            .filter_map(|line| {
-                let (part, rest) = line.split_once(" | ").unwrap_or(("", line));
-                let (at, text) = rest.split_once(' ').unwrap_or(("", rest));
-                (!text.is_empty() || !at.is_empty()).then(|| {
-                    serde_json::json!({
-                        "container": part.trim(),
-                        "at": at,
-                        "text": text.chars().take(2000).collect::<String>(),
-                    })
-                })
-            })
-            .collect())
-    }
-
     pub async fn exists(&self, name: &str) -> bool {
         match self.service_dir(name) {
             Ok(dir) => fs::try_exists(dir.join(COMPOSE_FILE))
@@ -1442,21 +1425,27 @@ impl Services {
         };
         if let Err(error) = settled {
             let project = format!("{PREFIX}{name}");
-            for extra in self
-                .docker
-                .containers()
-                .await?
-                .into_iter()
-                .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.id != old)
-            {
-                let _ = self.docker(&["rm", "--force", &extra.id]).await;
-            }
+            self.keeping_logs(name, async {
+                for extra in self
+                    .docker
+                    .containers()
+                    .await?
+                    .into_iter()
+                    .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.id != old)
+                {
+                    let _ = self.docker(&["rm", "--force", &extra.id]).await;
+                }
+                Ok(())
+            })
+            .await?;
             return Err(error);
         }
         job.step("stopping the old copy");
-        self.docker(&["stop", old]).await?;
-        self.docker(&["rm", old]).await?;
-        Ok(())
+        self.keeping_logs(name, async {
+            self.docker(&["stop", old]).await?;
+            self.docker(&["rm", old]).await.map(drop)
+        })
+        .await
     }
 
     async fn redeploy_now(&self, job: &Running, name: &str, compose: &str, surge: bool) -> Result<()> {
@@ -1886,7 +1875,11 @@ impl Services {
     }
 
     async fn compose(&self, name: &str, args: &[&str]) -> Result<()> {
-        self.compose_output(name, args).await.map(drop)
+        let run = async { self.compose_output(name, args).await.map(drop) };
+        match args.first() {
+            Some(&("up" | "down")) => self.keeping_logs(name, run).await,
+            _ => run.await,
+        }
     }
 
     async fn compose_lines(

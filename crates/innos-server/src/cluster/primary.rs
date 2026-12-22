@@ -33,8 +33,44 @@ impl Cluster {
             if running.shared.borrow().autoscale.temporary().contains(&id) {
                 return Err(AppError::Api(StatusCode::CONFLICT, "server_temporary"));
             }
+            if running.shared.borrow().witnesses.contains(&id) {
+                return Err(AppError::Api(StatusCode::CONFLICT, "server_witness"));
+            }
         }
         self.write(Command::SetPrimary(server)).await
+    }
+
+    pub async fn witnesses(&self) -> BTreeSet<u64> {
+        let Some(running) = self.running.read().await.clone() else {
+            return BTreeSet::new();
+        };
+        running.shared.borrow().witnesses.clone()
+    }
+
+    pub async fn set_witness(&self, id: u64, witness: bool) -> Result<()> {
+        let running = self.current().await?;
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        if membership.membership().get_node(&id).is_none() {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"));
+        }
+        if witness {
+            let shared = running.shared.borrow().clone();
+            if shared.autoscale.temporary().contains(&id) {
+                return Err(AppError::Api(StatusCode::CONFLICT, "server_temporary"));
+            }
+            if shared.primary == Some(id) {
+                return Err(AppError::Api(StatusCode::CONFLICT, "server_primary"));
+            }
+            if shared.traffic.entries.contains_key(&id) {
+                return Err(AppError::Api(StatusCode::CONFLICT, "server_entry"));
+            }
+        }
+        self.write(Command::SetWitness { node: id, witness }).await
     }
 
     pub(super) async fn refuse_if_primary_online(&self, id: u64) -> Result<()> {
@@ -49,22 +85,35 @@ impl Cluster {
     }
 
     pub(super) async fn steer_toward_primary(&self, running: &Running) -> Result<bool> {
-        let Some(primary) = running.shared.borrow().primary else {
-            *self.primary_ready.lock().unwrap() = None;
-            return Ok(false);
-        };
         let me = running.identity.node;
         let metrics = running.raft.metrics().borrow_watched().clone();
         let membership = metrics.membership_config.membership().clone();
         let health = self.health().await?;
         let last = metrics.last_log_index.unwrap_or_default();
-        let caught_up = metrics
-            .replication
-            .as_ref()
-            .and_then(|replication| replication.get(&primary))
-            .and_then(|matched| matched.as_ref())
-            .is_some_and(|matched| matched.index() + CAUGHT_UP >= last);
-        let ready = primary != me && health.get(&primary) == Some(&Health::Up) && caught_up;
+        let caught_up = |id: u64| {
+            metrics
+                .replication
+                .as_ref()
+                .and_then(|replication| replication.get(&id))
+                .and_then(|matched| matched.as_ref())
+                .is_some_and(|matched| matched.index() + CAUGHT_UP >= last)
+        };
+        let (preferred, witnesses) = {
+            let shared = running.shared.borrow();
+            (shared.primary, shared.witnesses.clone())
+        };
+        let Some(primary) = preferred.or_else(|| {
+            witnesses.contains(&me).then(|| {
+                membership
+                    .voter_ids()
+                    .filter(|id| *id != me && !witnesses.contains(id))
+                    .find(|id| health.get(id) == Some(&Health::Up) && caught_up(*id))
+            })?
+        }) else {
+            *self.primary_ready.lock().unwrap() = None;
+            return Ok(false);
+        };
+        let ready = primary != me && health.get(&primary) == Some(&Health::Up) && caught_up(primary);
         if !ready {
             *self.primary_ready.lock().unwrap() = None;
             return Ok(false);
@@ -76,7 +125,7 @@ impl Cluster {
                 let stepping_down = voters
                     .iter()
                     .copied()
-                    .filter(|id| *id != me)
+                    .filter(|id| *id != me && !witnesses.contains(id))
                     .max()
                     .unwrap_or(me);
                 wanted.remove(&stepping_down);
@@ -98,7 +147,7 @@ impl Cluster {
             return Ok(false);
         }
         *self.primary_ready.lock().unwrap() = None;
-        tracing::info!(primary, "handing leadership back to the primary server");
+        tracing::info!(primary, "handing leadership to {}", if preferred.is_some() { "the primary server" } else { "a server that isn't a witness" });
         running
             .raft
             .trigger()

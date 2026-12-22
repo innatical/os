@@ -85,7 +85,7 @@ fn mine() -> Which {
     Which::Mine
 }
 
-async fn caller(server: &Shared, peer: Peer, which: Which) -> Result<User> {
+async fn caller(server: &Shared, peer: Peer, which: &Which) -> Result<User> {
     let uid = peer
         .uid
         .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
@@ -96,9 +96,9 @@ async fn caller(server: &Shared, peer: Peer, which: Which) -> Result<User> {
             username: "root".into(),
             role: ADMIN.into(),
         }),
-        (0, Which::Mine) => Err(no_person()),
+        (0, Which::Mine | Which::Named(_)) => Err(no_person()),
         (_, Which::Server) => Err(AppError::Api(StatusCode::FORBIDDEN, "forbidden")),
-        (uid, Which::Mine) => {
+        (uid, Which::Mine | Which::Named(_)) => {
             let account = server
                 .auth
                 .accounts()
@@ -123,7 +123,7 @@ async fn status(
     } else {
         Which::Mine
     };
-    let user = caller(&server, peer, which).await?;
+    let user = caller(&server, peer, &which).await?;
     Ok(Json(server.vaults.status(&user).await?))
 }
 
@@ -132,7 +132,7 @@ async fn list(
     ConnectInfo(peer): ConnectInfo<Peer>,
     Query(choice): Query<Choice>,
 ) -> Result<Json<Vec<Listed>>> {
-    let user = caller(&server, peer, choice.vault).await?;
+    let user = caller(&server, peer, &choice.vault).await?;
     Ok(Json(server.vaults.list(choice.vault, &user).await?))
 }
 
@@ -142,7 +142,7 @@ async fn read(
     Query(choice): Query<Choice>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Item>> {
-    let user = caller(&server, peer, choice.vault).await?;
+    let user = caller(&server, peer, &choice.vault).await?;
     Ok(Json(server.vaults.get(choice.vault, &user, &id).await?))
 }
 
@@ -152,7 +152,7 @@ async fn create(
     Query(choice): Query<Choice>,
     Json(item): Json<Item>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let user = caller(&server, peer, choice.vault).await?;
+    let user = caller(&server, peer, &choice.vault).await?;
     let id = server.vaults.save(choice.vault, &user, None, item).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
@@ -164,7 +164,7 @@ async fn change(
     UrlPath(id): UrlPath<String>,
     Json(item): Json<Item>,
 ) -> Result<StatusCode> {
-    let user = caller(&server, peer, choice.vault).await?;
+    let user = caller(&server, peer, &choice.vault).await?;
     server
         .vaults
         .save(choice.vault, &user, Some(&id), item)
@@ -178,7 +178,7 @@ async fn remove(
     Query(choice): Query<Choice>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<StatusCode> {
-    let user = caller(&server, peer, choice.vault).await?;
+    let user = caller(&server, peer, &choice.vault).await?;
     if !server.vaults.delete(choice.vault, &user, &id).await? {
         return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
     }

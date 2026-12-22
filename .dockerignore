@@ -3,6 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !install.sh
+!packaging/keys
 !crates
 !apps
 !docker/start.sh

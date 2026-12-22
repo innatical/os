@@ -100,6 +100,12 @@ After you add it, the database answers on its usual port, such as `homelab-main.
 
 The control panel's tailnet name needs port 443 on the server's tailnet address, so it can't share a server whose entry already uses port 443 for public sites. Service devices have addresses of their own and aren't affected.
 
+### Server accounts with innaticalCloud
+
+A server set up with its own accounts can still be linked to innaticalCloud without giving up those accounts. In Settings, open innaticalCloud and link the server. Cloud hosting, which gives the server an innatical.cloud address you can reach from anywhere, is a separate switch and starts off. Whoever links the server has their account linked to their innaticalID as well.
+
+Each person can then link their innaticalID to their account in Settings, under Account, and sign in with either their password or their innaticalID. People you invite through innaticalCloud, and members of an organization that owns the server, get an account the first time they sign in. Signing in with innaticalID works at the server's tailnet name and, with Cloud hosting on, at its innatical.cloud address. At a plain network address, people sign in with their password. Everything keeps working with passwords if innaticalCloud can't be reached.
+
 ## Backups
 
 innaticalOS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
@@ -190,6 +196,21 @@ env = { SHARD_ID = "${INNOS_COPY}", SHARD_COUNT = "${INNOS_COPIES}" }
 
 Every number runs exactly once. A copy keeps its number when other servers come and go, so only the copies that were on a lost server move. A numbered service without ports can run up to 20 copies and stacks several on one server when there are more copies than servers. A service with ports still runs one copy per server.
 
+### Publishing through Cloudflare Tunnel
+
+A service can be published on the internet through Cloudflare Tunnel, so the cluster never needs an open port. Set `tunnel` to a secret that holds a Cloudflare API token:
+
+```toml
+[services.api]
+port = 3000
+domains = ["api.example.com"]
+tunnel = "${CLOUDFLARE_TOKEN}"
+```
+
+innaticalOS makes a tunnel for the project, routes each of the service's domains through it, and adds a proxied DNS record for each one. Removing a domain or the whole service takes its records away again, and the tunnel goes once nothing uses it. The entry servers run the tunnel's connector, so traffic keeps flowing when one of them goes offline.
+
+Make the token in Cloudflare with two permissions: Cloudflare Tunnel Edit on the account, and DNS Edit on just the zones the project uses. Every service in a project uses the same tunnel, so they all name the same secret. innaticalOS never changes a DNS record it didn't make. If a domain already has one, delete it in Cloudflare and the tunnel takes over within a minute.
+
 ### Databases
 
 Postgres can wait for its standby before a write counts, so a takeover never loses a saved change. Set `synchronous = true` on a database with two copies. If the standby falls behind or goes offline, writes stop waiting so the database stays available, and they wait again once it catches up.
@@ -221,6 +242,8 @@ databases = { main = { name = "shop", access = "read", hide = ["sessions"], hide
 `settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innaticalOS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
 
 A server that loses touch with the rest of the cluster makes its databases read-only after eight seconds and stops passing connections to them. If that doesn't work, it pauses the database until the cluster is back. A standby only takes over after 25 seconds, so the old writer has always stopped first. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
+
+If you only want two servers to run things, add a small third one as a witness. Put `"witness": true` in its `/etc/innos/config.json` before installing, or choose Make witness next to it in Settings, under Servers. A witness votes, so either of the other two can take over when one goes offline, but it never runs services, databases or jobs, never holds backup copies, and can't be the primary or the entry. Anything already on it moves to the other servers, even services whose `on` names it. While it leads the cluster, it hands leadership to another server once that one has caught up. A server with `"witness": true` in its config marks itself again if someone lets it run services.
 
 ### Moving a database in from another Postgres
 
@@ -269,7 +292,7 @@ command = "bin/report"
 schedule = "@hourly"
 ```
 
-`schedule` uses the five cron fields, or a shortcut like `@daily`, and follows UTC unless you set `timezone`. `from` runs a job with one of your services' images, environment, secrets and databases, so you only need to give it a command. A job that runs past its `timeout`, which is an hour by default, is stopped. `on` limits which servers a job runs on, in the same way as for services.
+`schedule` uses the five cron fields, or a shortcut like `@daily`, and follows UTC unless you set `timezone`. `from` runs a job with one of your services' images, environment, secrets and databases, so you only need to give it a command. The job reads secrets from that service's vault when its own doesn't have them. A job that runs past its `timeout`, which is an hour by default, is stopped. `on` limits which servers a job runs on, in the same way as for services.
 
 Each time a job is due, it runs once on a single server. A new run is skipped while the last one is still going, unless you set `overlap = "allow"`. If the cluster was down when a job was due, it runs once when the cluster is back, however many times it was missed.
 
@@ -289,6 +312,115 @@ before = ["api", "worker"]
 When a deploy would install or update any of those services, the job runs once on a single server first. Their new copies start only after it succeeds, and the copies already running keep serving in the meantime, so a migration has to work with the version that's still running. Moving a copy or replacing a lost server doesn't wait for it.
 
 The job runs again whenever its own settings or any of the listed services change. If it fails, the deploy shows the error and the services stay on the version they had. It tries again after a minute, and then waits twice as long each time, up to 30 minutes. Running it yourself with `POST /api/deploy/jobs/{name}/run` also counts, so a fixed database lets the deploy carry on straight away. A migration can still have a `schedule`, but it doesn't need one.
+
+### Logs
+
+Every server keeps 7 days of its services' logs and copies them to two other servers in the cluster within a few seconds. Each server holds at most 4 GB of logs, copies included, and drops the oldest first. Logs from replaced containers and from servers that are down stay readable. History in a service's Logs shows them from the whole cluster, and so does `inn os logs`:
+
+```sh
+inn os logs api --since 1h
+inn os logs api -f
+```
+
+It uses the same `INNOS_TOKEN`, `INNOS_SERVER` and `INNOS_FINGERPRINT` as `inn os plan`.
+
+## Terraform
+
+You can manage a cluster with Terraform or OpenTofu through the [innatical/innos provider](https://github.com/innatical/terraform-provider-innos). Make a developer token in Settings and give the provider the cluster's address and the token:
+
+```hcl
+provider "innos" {
+  server = "https://homelab.innatical.cloud"
+}
+
+resource "innos_deployment" "main" {
+  source = file("innos.toml")
+}
+```
+
+`innos_deployment` holds the deploy file, which you can also write in HCL with `provider::innos::toml({ ... })`. A plan checks the file with the cluster and shows what will change, and an apply waits until the release is done. Applying it stops the cluster from deploying from git, so pick one or the other. Destroying it leaves everything running unless you set `remove_on_destroy = true`.
+
+The provider also sets service secrets with `innos_service_secret`, adds services to your tailnet with `innos_tailnet_service`, and reads a database's logins with the `innos_database_login` data source. A developer token can only reach what the provider manages, and not settings such as servers, accounts or backups.
+
+### Making the servers themselves
+
+Servers can form a cluster on their own when they first start, so Terraform can make them all in one apply. Give every server the same random secret of at least 32 characters in `/etc/innos/config.json` before installing. The first server makes the cluster:
+
+```json
+{ "cluster_advertise": "10.30.0.2:8091", "cluster": { "name": "prod", "secret": "<secret>" } }
+```
+
+The others join it at its private address:
+
+```json
+{ "cluster_advertise": "10.30.0.3:8091", "cluster": { "secret": "<secret>", "join": "10.30.0.2:8091" } }
+```
+
+A joining server keeps trying until the first one is up. The secret never crosses the network. Each side proves it knows it, bound to the cluster's certificate, so a server pretending to be the cluster learns nothing. Once a server is in a cluster it ignores the setting, even if it leaves later. Removing a server changes the cluster's join secret, so after that, new servers need a join token from Settings. Keep the config file readable only by root, because the secret lets a server join.
+
+The first server can also set up its owner and a developer token, so nothing has to be done by hand:
+
+```json
+{
+  "cloud": { "owner": "you@example.com", "address": "prod" },
+  "developer_token": "innd_<at least 32 random characters>"
+}
+```
+
+With `cloud`, the server asks innaticalCloud to email the owner a link. Only that innatical ID can approve it, and once they do, the cluster answers at `prod.innatical.cloud` and the owner is its admin. The link lasts a week, and the server sends a new one if it runs out. `developer_token` adds that token under the name Terraform, so the provider can use it right away.
+
+### Projects
+
+Other repositories can deploy their own files with services, databases and jobs, and the cluster adds them to its own. Each one is a project, and the cluster file doesn't need to list them, so adding or removing a service never touches it.
+
+The simplest way is to let GitHub Actions deploy without any token. List the GitHub accounts the cluster trusts in the cluster file, each with its account ID:
+
+```toml
+[deploy.github]
+owners = { acme = 1234567 }
+
+[databases.main]
+engine = "postgres"
+```
+
+The ID is what counts, so a renamed account keeps working and someone who takes its old name can't deploy. `gh api users/acme --jq .id` shows an account's ID. A workflow in any repository those accounts own can then deploy the project named after the repository, so `acme/shop` deploys `shop`. The deploy action does it with the workflow's own GitHub identity:
+
+```yaml
+permissions:
+  id-token: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: innatical/os/actions/deploy@main
+    with:
+      server: https://acme.example.ts.net
+```
+
+The action sends `innos.toml` and waits for the release. It also sets any secret the file names from an environment variable of the same name, and it pins each image to the digest its tag points at, so pushing a new `latest` rolls out even when the file hasn't changed. Turn that off with `pin-images: false`.
+
+Only pushes to `main` count, unless you list other branches in `branches`. Change `audience` too if the same accounts deploy to more than one cluster. The reply has the release to wait on at `GET /api/dev/projects/shop`, and `DELETE` on the same address removes the project. Without GitHub, a developer token can deploy any project, and `innos_project_token` makes a token for one project that's listed under `[projects]`.
+
+A project can use the cluster's databases, and it owns the names it uses inside them. Once `shop` uses `main = "shop"`, no other project can use the `shop` database in `main`, even after `shop` is gone, because its data is still there. A project can also give a cluster database logins of its own:
+
+```toml
+[logins.main]
+shop-reports = { name = "shop", access = "read", hide = ["sessions"] }
+```
+
+A name can't be in two places, so a project can't replace something the cluster file or another project already has. Changing the cluster file keeps every project's last file.
+
+Each project also has a vault. A service in the project looks for a secret in its own vault, then the project's, then the shared one, so a secret that several of its services need is set once, in the Deploy app's Secrets page or with `PUT /api/deploy/projects/shop/secrets/NAME`. A secret that nothing has yet shows there with the services waiting for it.
+
+A service can also take a secret from a deploy vault made in the Secrets app, by putting the vault's name before a slash, like `secrets = ["billing/STRIPE_KEY"]`. The service gets it as `STRIPE_KEY`. Only admins can make deploy vaults, and locked vaults never reach a service, so a vault shared with a few people can't end up in one by accident.
+
+## Passwords
+
+The Secrets app keeps two kinds of vaults. Locked vaults are for people: your personal vault, and any you make and share with others. They hold logins with one-time codes, cards, notes, SSH keys, API keys and identities, and each item remembers its earlier passwords. They're encrypted on your device with your keyring before they're saved, so the server only stores them sealed and can't read them, even when it's running.
+
+Deploy vaults are for services. The server can open them on its own, so a service can start after a reboot before anyone signs in. The shared vault, the project vaults and any vault an admin makes for deploys are this kind.
+
+You set up your keyring the first time you open a locked vault. If the server is linked to innaticalCloud, you unlock it by approving the request in innaticalID, which only passes your key along encrypted. You can also give it a password, and a server that isn't linked needs one. Nobody can reset that password, so a forgotten one means starting over with an empty keyring. The keyring locks itself after 15 minutes without use.
+
+When you remove someone from a shared locked vault, they lose access right away, and the next person who opens it gives it a new key.
 
 ## Autoscaling
 

@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    ServiceSpec, Placement, Scale,
+    ServiceSpec, Scale,
     plan::{Server as Member, holders},
     run::{Current, ask},
 };
@@ -162,14 +162,7 @@ fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Usage> {
 
 fn room(service: &ServiceSpec, servers: &[Member]) -> u8 {
     let fits = servers.iter().filter(|s| {
-        s.up && !s.draining
-            && match &service.on {
-                Placement::Any => !s.entry_only,
-                Placement::Primary => s.primary,
-                Placement::Servers(names) => {
-                    names.iter().any(|n| *n == s.name || *n == s.id.to_string())
-                }
-            }
+        s.up && !s.draining && service.on.allows(s)
     });
     u8::try_from(fits.count()).unwrap_or(u8::MAX)
 }

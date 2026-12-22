@@ -90,3 +90,7 @@ gamepad
 bluetooth headphones mobile speaker watch
 wrench
 terminal
+vault
+credit-card
+id-card
+wand-magic-sparkles

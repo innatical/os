@@ -31,7 +31,6 @@ const SCROLLBACK: usize = 10_000;
 
 struct Effects {
     link: Rc<RefCell<Option<Link>>>,
-    titled: Rc<RefCell<bool>>,
     size: (u16, u16, u32, u32),
 }
 
@@ -40,12 +39,6 @@ impl effect::OnPtyWrite for Effects {
         if let Some(link) = self.link.borrow().as_ref() {
             link.write(data);
         }
-    }
-}
-
-impl effect::OnTitleChanged for Effects {
-    fn on_title_changed(&mut self, _: &Terminal<'_>) {
-        *self.titled.borrow_mut() = true;
     }
 }
 
@@ -100,18 +93,17 @@ pub struct TermView {
     mouse_event: mouse::Event<'static>,
     selecting: Selecting,
     link: Rc<RefCell<Option<Link>>>,
-    titled: Rc<RefCell<bool>>,
     grid: (u16, u16),
     cell: gpui::Size<Pixels>,
     origin: Point<Pixels>,
-    pub title: Option<SharedString>,
+    pub process: Option<SharedString>,
     pub ended: Option<SharedString>,
     scheme: Option<(Color, Color, Color)>,
     events: Option<gpui::Task<()>>,
 }
 
 pub enum TermEvent {
-    Title,
+    Process,
     Ended,
 }
 
@@ -135,15 +127,13 @@ fn hsla(color: Rgb) -> Hsla {
 impl TermView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let link = Rc::new(RefCell::new(None));
-        let titled = Rc::new(RefCell::new(false));
         let mut terminal = Terminal::new(80, 24).expect("terminal");
         let _ = terminal.set_scrollback_max_lines(SCROLLBACK);
         let _ = terminal.set_terminfo_name(&b"xterm-256color"[..]);
-        let effects = Effects { link: link.clone(), titled: titled.clone(), size: (80, 24, 8, 16) };
+        let effects = Effects { link: link.clone(), size: (80, 24, 8, 16) };
         if let Ok(registered) = terminal.register_effects(effects) {
             let _ = registered
                 .with_on_pty_write()
-                .and_then(|e| e.with_on_title_changed())
                 .and_then(|e| e.with_on_size())
                 .and_then(|e| e.with_on_device_attributes())
                 .and_then(|e| e.with_on_xtversion());
@@ -169,11 +159,10 @@ impl TermView {
                 held: false,
             },
             link,
-            titled,
             grid: (0, 0),
             cell: size(px(8.), px(16.)),
             origin: point(px(0.), px(0.)),
-            title: None,
+            process: None,
             ended: None,
             scheme: None,
             events: None,
@@ -253,17 +242,11 @@ impl TermView {
                     self.ended = Some(reason.into());
                     cx.emit(TermEvent::Ended);
                 }
+                PtyEvent::Process(name) => {
+                    self.process = Some(name.into());
+                    cx.emit(TermEvent::Process);
+                }
             }
-        }
-        if std::mem::take(&mut *self.titled.borrow_mut()) {
-            self.title = self
-                .terminal
-                .title()
-                .ok()
-                .map(|t| String::from_utf8_lossy(t).trim().to_owned())
-                .filter(|t| !t.is_empty())
-                .map(Into::into);
-            cx.emit(TermEvent::Title);
         }
         cx.notify();
     }
@@ -866,12 +849,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn answers_queries_and_follows_the_title(cx: &mut TestAppContext) {
+    fn answers_queries_and_names_the_process(cx: &mut TestAppContext) {
         let (view, cx, recorded, sender) = open(cx);
         sender.unbounded_send(PtyEvent::Output(b"\x1b]0;build logs\x07\x1b[6n".to_vec())).unwrap();
+        sender.unbounded_send(PtyEvent::Process("bash".into())).unwrap();
         cx.run_until_parked();
         assert_eq!(&*recorded.written.borrow(), b"\x1b[1;1R");
-        assert_eq!(view.read_with(cx, |v, _| v.title.clone()), Some("build logs".into()));
+        assert_eq!(view.read_with(cx, |v, _| v.process.clone()), Some("bash".into()));
         sender.unbounded_send(PtyEvent::Exit(2)).unwrap();
         cx.run_until_parked();
         assert_eq!(

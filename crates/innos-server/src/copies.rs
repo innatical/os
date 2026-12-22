@@ -85,6 +85,12 @@ pub async fn pass(server: &Hosted) -> Result<()> {
         .filter(|s| s.health == Health::Up)
         .filter_map(|s| s.id.parse().ok())
         .collect();
+    let witnesses: HashSet<u64> = view
+        .servers
+        .iter()
+        .filter(|s| s.witness)
+        .filter_map(|s| s.id.parse().ok())
+        .collect();
     if up.len() < 2 {
         return Ok(());
     }
@@ -135,7 +141,12 @@ pub async fn pass(server: &Hosted) -> Result<()> {
             .copied()
             .filter(|s| services[s].contains(&service))
             .collect();
-        let wanted = chosen(&reachable, &running, primary, &service, copies);
+        let targets: Vec<u64> = reachable
+            .iter()
+            .copied()
+            .filter(|s| !witnesses.contains(s))
+            .collect();
+        let wanted = chosen(&targets, &running, primary, &service, copies);
         let holders: HashSet<u64> = reachable
             .iter()
             .copied()
@@ -163,7 +174,7 @@ pub async fn pass(server: &Hosted) -> Result<()> {
                 }
             }
         }
-        if !wanted.contains(&me) && wanted.iter().all(|s| holders.contains(s)) {
+        if !wanted.is_empty() && !wanted.contains(&me) && wanted.iter().all(|s| holders.contains(s)) {
             server.services.delete_backup(&service, &id).await?;
         }
     }

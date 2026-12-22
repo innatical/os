@@ -93,6 +93,28 @@ impl Api {
         .await
     }
 
+    pub async fn set_project_secret(
+        &self,
+        project: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<Deployment> {
+        self.put(
+            &format!("/deploy/projects/{}/secrets/{}", encode(project), encode(name)),
+            json!({ "value": value }),
+        )
+        .await
+    }
+
+    pub async fn delete_project_secret(&self, project: &str, name: &str) -> Result<Deployment> {
+        self.delete(&format!(
+            "/deploy/projects/{}/secrets/{}",
+            encode(project),
+            encode(name)
+        ))
+        .await
+    }
+
     pub async fn forget_service_vault(&self, service: &str) -> Result<Deployment> {
         self.delete(&format!("/deploy/services/{}/vault", encode(service)))
             .await
@@ -145,12 +167,25 @@ impl Api {
         .await
     }
 
-    pub async fn service_logs(&self, name: &str, server: &str, tail: u32) -> Result<Vec<LogLine>> {
+    pub async fn service_logs(
+        &self,
+        name: &str,
+        server: &str,
+        tail: u32,
+        since: Option<&str>,
+    ) -> Result<Vec<LogLine>> {
+        let since = since.map(|s| format!("&since={}", encode(s))).unwrap_or_default();
         self.get(&self.on(
             Some(server),
-            &format!("/services/{}/logs?tail={tail}", encode(name)),
+            &format!("/services/{}/logs?tail={tail}{since}", encode(name)),
         ))
         .await
+    }
+
+    pub async fn service_history(&self, name: &str, tail: u32, since: Option<&str>) -> Result<Vec<LogLine>> {
+        let since = since.map(|s| format!("&since={}", encode(s))).unwrap_or_default();
+        self.get(&format!("/deploy/services/{}/logs?tail={tail}{since}", encode(name)))
+            .await
     }
 
     pub async fn database_reading(&self, name: &str, server: &str) -> Result<DatabaseReading> {

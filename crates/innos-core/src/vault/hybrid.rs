@@ -274,6 +274,28 @@ pub mod b64 {
         let text = String::deserialize(deserializer)?;
         decode(&text).ok_or_else(|| D::Error::custom("invalid base64url"))
     }
+
+    pub mod option {
+        use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+        pub fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(bytes) => serializer.serialize_some(&super::encode(bytes)),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<u8>>, D::Error> {
+            Option::<String>::deserialize(deserializer)?
+                .map(|text| super::decode(&text).ok_or_else(|| D::Error::custom("invalid base64url")))
+                .transpose()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +314,28 @@ mod tests {
         assert_eq!(restored.open(&sealed, "vault/a").unwrap(), b"vault key");
         let other = Keys::generate().unwrap();
         assert!(other.open(&sealed, "vault/a").is_err());
+    }
+
+    #[test]
+    fn matches_the_app() {
+        let ours = Keys::generate().unwrap();
+        let theirs = innos_seal::Keys::generate().unwrap();
+        let to_them = Public::new(theirs.public.bytes().to_vec()).unwrap();
+        let sealed = seal(&to_them, b"to the app", "ctx").unwrap();
+        assert_eq!(theirs.open(&sealed, "ctx").unwrap(), b"to the app");
+        let to_us = innos_seal::Public::new(ours.public.bytes().to_vec()).unwrap();
+        let sealed = innos_seal::seal(&to_us, b"to the server", "ctx").unwrap();
+        assert_eq!(ours.open(&sealed, "ctx").unwrap(), b"to the server");
+        let restored = Keys::from_bytes(&theirs.to_bytes()).unwrap();
+        assert_eq!(restored.public.bytes(), theirs.public.bytes());
+        let key = [9; 32];
+        let boxed = innos_seal::seal_box(&key, b"box", "c").unwrap();
+        assert_eq!(open_box(&key, &boxed, "c").unwrap(), b"box");
+        assert_eq!(derive(b"s", "l", b"salt").unwrap(), innos_seal::derive(b"s", "l", b"salt"));
+        assert_eq!(
+            crate::vault::locked::wrap_context("v", "p"),
+            innos_seal::context::wrap("v", "p")
+        );
     }
 
     #[test]

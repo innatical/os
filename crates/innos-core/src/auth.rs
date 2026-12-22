@@ -260,6 +260,7 @@ impl Auth {
     pub async fn login(&self, username: &str, password: String) -> Result<String> {
         let user = self.store.password(username).await?;
         let (id, hash) = user.map_or((None, None), |(id, hash)| (Some(id), hash));
+        let hash = hash.filter(|hash| !hash.is_empty());
         let valid = verify(password, hash).await?;
         match id {
             Some(id) if valid => self.start_session(&id).await,
@@ -268,6 +269,10 @@ impl Auth {
                 "invalid_credentials",
             )),
         }
+    }
+
+    pub async fn session_for(&self, user_id: &str) -> Result<String> {
+        self.start_session(user_id).await
     }
 
     pub async fn user_for_linux(&self, linux: &str) -> Result<Option<User>> {

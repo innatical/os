@@ -2,7 +2,7 @@ use innos::{
     accounts::{self, Accounts},
     auth::ADMIN,
     error::{AppError, Result},
-    store::{Store, User},
+    store::{Mode, Store, User},
 };
 
 use crate::{
@@ -19,6 +19,9 @@ pub fn owner(link: &Link) -> User {
 }
 
 pub async fn cloud_user(store: &Store, link: &Link, account_id: &str) -> Result<Option<User>> {
+    if store.mode().await? == Mode::Local {
+        return store.user_by_cloud_id(account_id).await;
+    }
     if account_id == link.account_id {
         return Ok(Some(owner(link)));
     }
@@ -27,6 +30,40 @@ pub async fn cloud_user(store: &Store, link: &Link, account_id: &str) -> Result<
         username: member.email,
         role: member.role,
     }))
+}
+
+pub async fn account_for(
+    store: &Store,
+    accounts: &Accounts,
+    link: &Link,
+    visitor: &Visitor,
+) -> Result<Option<User>> {
+    if let Some(user) = store.user_by_cloud_id(&visitor.account_id).await? {
+        return Ok(Some(user));
+    }
+    if !admit(store, accounts, link, visitor).await? {
+        return Ok(None);
+    }
+    let (name, role) = match store.member(&visitor.account_id).await? {
+        Some(member) => (member.linux_user, member.role),
+        None => {
+            let wanted = visitor
+                .username
+                .as_deref()
+                .or(visitor.email.as_deref())
+                .unwrap_or(&link.account_email);
+            (free_name(store, accounts, wanted).await?, ADMIN.to_owned())
+        }
+    };
+    if accounts.find(&name).is_none() {
+        accounts.create(&name, &name, None).await?;
+    }
+    sudo(accounts, &name, &role)?;
+    store
+        .create_linked_user(&name, &role, &visitor.account_id)
+        .await?
+        .map(Some)
+        .ok_or_else(|| AppError::Api(axum::http::StatusCode::CONFLICT, "account_name_taken"))
 }
 
 pub async fn admit(

@@ -1,12 +1,12 @@
 use api::Server;
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, AnyView, App, AppContext, Context, EmptyView, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     Focusable, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
-    apps::sidebar::sidebar_item,
+    apps::sidebar::{self, sidebar_item},
     data,
     errors::error_text,
     parts::problem,
@@ -39,8 +39,7 @@ pub struct Terminal {
 pub fn open(cx: &mut App) -> (AnyView, Chrome) {
     let terminal = cx.new(Terminal::new);
     let scrolls = vec![terminal.read(cx).sidebar.clone()];
-    let toolbar = cx.new(|cx| Toolbar::new(terminal.clone(), cx));
-    (terminal.into(), Chrome { toolbar: toolbar.into(), scrolls })
+    (terminal.into(), Chrome { toolbar: cx.new(|_| EmptyView).into(), scrolls })
 }
 
 fn nodes(cx: &App) -> Vec<Server> {
@@ -229,7 +228,7 @@ impl Terminal {
     }
 
     fn name(&self, tab: &Tab, cx: &App) -> SharedString {
-        tab.view.read(cx).title.clone().unwrap_or_else(|| format!("Terminal {}", tab.number).into())
+        tab.view.read(cx).process.clone().unwrap_or_else(|| format!("Terminal {}", tab.number).into())
     }
 
     fn heading(text: SharedString, first: bool, theme: &Theme) -> AnyElement {
@@ -254,9 +253,40 @@ impl Terminal {
                 continue;
             }
             let ended = tab.view.read(cx).ended.is_some();
-            let item = sidebar_item(self.name(tab, cx), if ended { "circle-exclamation" } else { "terminal" }, self.current == Some(at), theme)
+            let group = SharedString::from(format!("terminal-tab-{at}"));
+            let close = SharedString::from(format!("terminal-close-{at}"));
+            let glyph = if ended { "circle-exclamation" } else { "terminal" };
+            let mist = theme.mist;
+            let foreground = theme.foreground;
+            let item = sidebar_item(self.name(tab, cx), glyph, self.current == Some(at), theme)
                 .id(("terminal-tab", at))
-                .on_click(cx.listener(move |this, _, _, cx| this.select(at, cx)));
+                .group(group.clone())
+                .relative()
+                .pr(px(36.))
+                .on_click(cx.listener(move |this, _, _, cx| this.select(at, cx)))
+                .child(
+                    div()
+                        .id(("terminal-close", at))
+                        .absolute()
+                        .right(px(12.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .group(close.clone())
+                        .invisible()
+                        .group_hover(group, |s| s.visible())
+                        .child(
+                            icon("xmark")
+                                .size_3p5()
+                                .text_color(mist)
+                                .group_hover(close, move |s| s.text_color(foreground)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close(at, cx);
+                        })),
+                );
             items.push(item.into_any_element());
         }
         let node = node.map(str::to_owned);
@@ -271,20 +301,12 @@ impl Terminal {
 
     fn sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if !Self::remote(cx) {
-            let mut nav = vec![Self::heading("This computer".into(), true, theme)];
-            nav.extend(self.section(None, true, theme, cx));
-            return nav;
+            return self.section(None, true, theme, cx);
         }
         let servers = nodes(cx);
         if servers.len() < 2 {
             let me = servers.first().map(|s| s.id.clone());
-            let mut nav = vec![Self::heading(
-                servers.first().map_or("This server".into(), |s| s.name.clone().into()),
-                true,
-                theme,
-            )];
-            nav.extend(self.section(me.as_deref(), true, theme, cx));
-            return nav;
+            return self.section(me.as_deref(), true, theme, cx);
         }
         let mut nav = Vec::new();
         for (index, server) in servers.iter().enumerate() {
@@ -378,13 +400,14 @@ impl Render for Terminal {
         }
         let nav = self.sidebar(&theme, cx);
         let body = self.body(&theme, cx);
+        let width = sidebar::width(cx);
         div()
             .relative()
             .size_full()
             .flex()
-            .gap_x_3()
+            .gap_x(px(sidebar::GAP))
             .child(
-                div().relative().w(px(176.)).flex_none().ml(px(-16.)).child(
+                div().relative().w(px(width)).flex_none().ml(px(-16.)).child(
                     div()
                         .id("terminal-sidebar")
                         .track_scroll(&self.sidebar)
@@ -417,42 +440,6 @@ impl Render for Terminal {
                             .child(body),
                     ),
             )
-    }
-}
-
-struct Toolbar {
-    terminal: Entity<Terminal>,
-}
-
-impl Toolbar {
-    fn new(terminal: Entity<Terminal>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
-        Self { terminal }
-    }
-}
-
-impl Render for Toolbar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        let terminal = self.terminal.read(cx);
-        let current = terminal.current.and_then(|at| terminal.tabs.get(at).map(|t| (at, t.node.clone())));
-        let node = current.as_ref().and_then(|(_, node)| node.clone());
-        let entity = self.terminal.clone();
-        let close = entity.clone();
-        div()
-            .flex_1()
-            .flex()
-            .justify_end()
-            .gap_2()
-            .when_some(current.map(|(at, _)| at), |el, at| {
-                el.child(
-                    button("toolbar-close", "Close", Variant::Ghost, Size::Default, &theme)
-                        .on_click(move |_, _, cx| close.update(cx, |t, cx| t.close(at, cx))),
-                )
-            })
-            .child(
-                button("toolbar-new", "New terminal", Variant::Secondary, Size::Default, &theme)
-                    .on_click(move |_, _, cx| entity.update(cx, |t, cx| t.create(node.clone(), cx))),
-            )
+            .child(sidebar::grip(width - 16., cx))
     }
 }

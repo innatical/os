@@ -1619,7 +1619,7 @@ impl Render for Store {
         };
         sidebar::retitle(owner, Some(title), cx);
         let narrow = width < sidebar::STACK;
-        let content = if narrow { width } else { width - 188. };
+        let content = if narrow { width } else { width - sidebar::width(cx) - sidebar::GAP };
         let bare = !self.servers_tab && page == linux::Page::Discover;
         let body = if self.servers_tab {
             match open {

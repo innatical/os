@@ -58,6 +58,7 @@ pub struct Server {
     pub entry_only: bool,
     pub temporary: bool,
     pub draining: bool,
+    pub witness: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -303,7 +304,13 @@ fn plan_service(
         let text = if world.locked {
             format!("It needs {noun} {names}, but this server can't open the vault yet.")
         } else {
-            format!("It needs {noun} {names}. Add it to its secrets.")
+            match missing.iter().find_map(|name| name.split_once('/')) {
+                Some((vault, _)) => format!(
+                    "It needs {noun} {names}. Add {} to {vault} in the Secrets app. It has to be a deploy vault, since deploys can't open locked ones.",
+                    if missing.len() == 1 { "it" } else { "them" }
+                ),
+                None => format!("It needs {noun} {names}. Add it to its secrets."),
+            }
         };
         note(out, text);
         return;
@@ -343,14 +350,18 @@ fn plan_service(
         );
         return;
     }
-    let eligible = |server: &Server| match &wanted.on {
-        Placement::Any => !server.entry_only && !server.draining,
-        Placement::Primary => server.primary,
-        Placement::Servers(names) => names
-            .iter()
-            .any(|n| *n == server.name || *n == server.id.to_string()),
-    };
+    let eligible = |server: &Server| wanted.on.allows(server);
     if let Placement::Servers(names) = &wanted.on {
+        for witness in world
+            .servers
+            .iter()
+            .filter(|s| s.witness && names.iter().any(|n| *n == s.name || *n == s.id.to_string()))
+        {
+            note(
+                out,
+                format!("{} is a witness, so it doesn't run services.", witness.name),
+            );
+        }
         for missing in names.iter().filter(|n| {
             !world
                 .servers
@@ -695,6 +706,7 @@ mod tests {
             entry_only: false,
             temporary: false,
             draining: false,
+            witness: false,
         }
     }
 
@@ -1044,6 +1056,35 @@ mod tests {
             steps
                 .iter()
                 .all(|s| !matches!(s, Step::Install { on: 1, .. }))
+        );
+    }
+
+    #[test]
+    fn keeps_everything_off_witnesses_even_when_named() {
+        let mut world = world();
+        world.servers[0].witness = true;
+        let spec = parse_toml("[services.memos]\nfrom = \"store:memos\"\ncopies = 3").unwrap();
+        let steps = plan(&spec, &world).steps;
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(
+            steps
+                .iter()
+                .all(|s| !matches!(s, Step::Install { on: 1, .. }))
+        );
+        let named =
+            parse_toml("[services.api]\nimage = \"x\"\non = [\"tower\", \"nas\"]").unwrap();
+        let planned = plan(&named, &world);
+        assert!(
+            planned
+                .steps
+                .iter()
+                .all(|s| !matches!(s, Step::Install { on: 1, .. }))
+        );
+        assert!(
+            planned
+                .notes
+                .iter()
+                .any(|n| n.text == "tower is a witness, so it doesn't run services.")
         );
     }
 

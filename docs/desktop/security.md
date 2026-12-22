@@ -21,3 +21,11 @@ innos's sockets are in `/run/innos/seat/`, root only. systemd hands them over wi
 - Nothing secret is written to disk.
 - The compositor and UI are undumpable, and `ptrace_scope` is 1, so apps can't read their memory.
 - Installer requests go through the sign-in screen's connection, so apps and web pages can't reach it.
+
+## Passwords
+
+Your keyring opens with your sign-in password combined with a secret only this computer's TPM can unseal, so someone with a copy of the disk can't guess the password elsewhere. When you sign in, innos unlocks it and keeps its key in memory until you sign out. Apps that store secrets through `org.freedesktop.secrets` use it from then on, so neither they nor the Secrets app can be read while you're signed out.
+
+The Secrets app asks for your sign-in password each time you open it, even while you're signed in. It locks again when you close it, lock the screen or leave it unused for 5 minutes. Copied passwords are cleared from the clipboard after a minute.
+
+If your password changes outside innos, for example with `passwd`, the Secrets app asks for your previous password once, or lets you approve with innaticalID, and from then on the keyring opens with your new one. On a new computer or after a TPM reset the keyring can only come back through innaticalID.

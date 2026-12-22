@@ -1,6 +1,7 @@
 mod deploy;
 mod files;
 mod ops;
+pub mod passwords;
 mod types;
 
 use std::{
@@ -13,6 +14,7 @@ use http_client::{AsyncBody, HttpClient, Method, Request};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub use files::FilesAt;
+pub use innos_seal as seal;
 pub use types::*;
 
 #[derive(Debug, Clone, Default)]
@@ -551,6 +553,42 @@ impl Api {
 
     pub async fn cancel_pairing(&self) -> Result<serde_json::Value> {
         self.post("/remote/cancel", serde_json::json!({})).await
+    }
+
+    pub async fn set_cloud_hosting(&self, on: bool) -> Result<()> {
+        self.put::<serde_json::Value>("/remote/access", serde_json::json!({ "on": on }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn innatical_id_available(&self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Found {
+            available: bool,
+        }
+        self.get::<Found>("/innatical-id")
+            .await
+            .is_ok_and(|found| found.available)
+    }
+
+    pub async fn innatical_id(&self) -> Result<InnaticalIdLink> {
+        self.get("/account/innatical-id").await
+    }
+
+    pub async fn link_innatical_id(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Go {
+            url: String,
+        }
+        self.post::<Go>("/account/innatical-id", serde_json::json!({}))
+            .await
+            .map(|go| go.url)
+    }
+
+    pub async fn unlink_innatical_id(&self) -> Result<()> {
+        self.delete::<serde_json::Value>("/account/innatical-id")
+            .await
+            .map(drop)
     }
 
     pub async fn cloud_account(&self) -> Result<CloudAccount> {

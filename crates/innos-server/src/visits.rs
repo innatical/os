@@ -45,6 +45,7 @@ pub struct Visitor {
     pub username: Option<String>,
     pub auth_at: Option<i64>,
     pub access: Option<String>,
+    pub purpose: Option<String>,
 }
 
 #[derive(Default)]
@@ -112,6 +113,7 @@ impl Keys {
                 .as_str()
                 .filter(|access| [ADMIN, STANDARD].contains(access))
                 .map(str::to_owned),
+            purpose: claims["purpose"].as_str().map(str::to_owned),
         })
     }
 

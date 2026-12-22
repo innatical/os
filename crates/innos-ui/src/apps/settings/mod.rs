@@ -3,6 +3,7 @@ pub(crate) mod apps;
 pub(crate) mod backups;
 mod backup_policy;
 mod cloud;
+mod cloud_link;
 mod computer;
 mod defaults;
 mod developer;
@@ -21,7 +22,7 @@ mod alerts;
 pub mod bluetooth;
 mod updates;
 
-use api::{ApiError, Remote, Status};
+use api::{ApiError, InnaticalIdLink, Remote, Status};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -30,10 +31,10 @@ use gpui::{
 use crate::{
     apps::sidebar::{self, nav_item, sidebar_heading, split},
     dialog,
-    errors::error_text,
+    errors::{error_text, innatical_id_error},
     measure::Width,
     parts::problem,
-    session::{Session, SignOut},
+    session::{Browser, Session, SignOut},
     theme::Theme,
     widgets::{Size, Variant, button},
 };
@@ -150,6 +151,8 @@ pub struct Settings {
     pointer: Option<Entity<Pointer>>,
     defaults: Option<Entity<Defaults>>,
     account: Option<Entity<cloud::Account>>,
+    cloud_link: Option<Entity<cloud_link::CloudLink>>,
+    innatical_id: Option<InnaticalIdLink>,
     tailscale: Option<Entity<tailscale::Tailscale>>,
     alerts: Option<Entity<alerts::Alerts>>,
     width: Width,
@@ -202,18 +205,23 @@ impl Settings {
                 this.status = status;
                 this.pro = pro;
                 this.remote = remote;
+                this.load_innatical_id(cx);
                 cx.notify();
             });
         })
         .detach();
+        let returned = crate::session::innatical_id_return(cx);
         Self {
-            open: None,
+            open: returned.as_ref().map(|_| Section::Account),
             on_desktop: crate::compositor::present(cx),
             status: crate::data::query_ref::<crate::data::Status>(cx),
             pro: false,
             remote: None,
             pending: false,
-            problem: None,
+            problem: match returned {
+                Some(Err(code)) => Some(innatical_id_error(&code).into()),
+                _ => None,
+            },
             updates: None,
             people: None,
             servers: None,
@@ -229,6 +237,8 @@ impl Settings {
             pointer: None,
             defaults: None,
             account: None,
+            cloud_link: None,
+            innatical_id: None,
             tailscale: None,
             alerts: None,
             width: Width::default(),
@@ -254,6 +264,25 @@ impl Settings {
         self.status.as_ref().is_none_or(|s| s.server)
     }
 
+    fn local(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.server && s.mode == "local")
+    }
+
+    fn load_innatical_id(&mut self, cx: &mut Context<Self>) {
+        if !self.local() || !cx.has_global::<Browser>() {
+            return;
+        }
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let found = api.innatical_id().await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.innatical_id = found;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn shown(&self) -> Vec<&'static Entry> {
         let server = self.server();
         let mut shown: Vec<&'static Entry> = SECTIONS
@@ -266,8 +295,8 @@ impl Settings {
                 match section {
                     Section::Apps | Section::Backups | Section::Tailscale | Section::Alerts if !server => false,
                     Section::Servers => server && self.pro,
-                    Section::Cloud => self.cloud() || !server,
-                    Section::Account => !self.cloud() || !self.admin(),
+                    Section::Cloud => self.cloud() || !server || self.local(),
+                    Section::Account => !self.cloud() || !self.admin() || self.local(),
                     _ => true,
                 }
             })
@@ -289,7 +318,11 @@ impl Settings {
             Section::Power => refresh(&self.power, cx, Power::refresh),
             Section::Pointer => refresh(&self.pointer, cx, Pointer::refresh),
             Section::Defaults => refresh(&self.defaults, cx, Defaults::refresh),
-            Section::Cloud => refresh(&self.account, cx, cloud::Account::refresh),
+            Section::Cloud => {
+                refresh(&self.account, cx, cloud::Account::refresh);
+                refresh(&self.cloud_link, cx, cloud_link::CloudLink::refresh);
+            }
+            Section::Account => self.load_innatical_id(cx),
             Section::Tailscale => refresh(&self.tailscale, cx, tailscale::Tailscale::refresh),
             Section::Alerts => refresh(&self.alerts, cx, alerts::Alerts::refresh),
             _ => {}
@@ -394,7 +427,98 @@ impl Settings {
             .gap_5()
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .child(Self::row(name, format!("Signed in on {host}"), out, theme))
+            .children(self.innatical_id_row(theme, cx))
             .into_any_element()
+    }
+
+    fn cloud_link(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cloud_link.is_none() {
+            let link = cx.new(cloud_link::CloudLink::new);
+            cx.subscribe(&link, |this, _, _: &cloud_link::Confirmed, cx| this.load_innatical_id(cx))
+                .detach();
+            self.cloud_link = Some(link);
+        }
+        self.cloud_link.clone().map_or_else(|| div().into_any_element(), |link| link.into_any_element())
+    }
+
+    fn unlink_innatical_id(&mut self, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        self.pending = true;
+        self.problem = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = api.unlink_innatical_id().await;
+            let found = api.innatical_id().await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                if let Err(error) = result {
+                    this.problem = Some(error_text(&error).into());
+                }
+                if found.is_some() {
+                    this.innatical_id = found;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn innatical_id_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let found = self.innatical_id.filter(|found| found.cloud)?;
+        if found.linked {
+            let this = cx.entity().downgrade();
+            let unlink = button("innatical-id-unlink", "Unlink", Variant::Ghost, Size::Default, theme)
+                .border_1()
+                .border_color(theme.border)
+                .when(self.pending, |el| el.opacity(0.5))
+                .on_click(move |_, _, cx| {
+                    let this = this.clone();
+                    dialog::confirm(
+                        "Unlink your innaticalID?",
+                        "You'll sign in here with your username and password only.",
+                        "Unlink",
+                        move |_, cx| {
+                            let _ = this.update(cx, |this, cx| this.unlink_innatical_id(cx));
+                        },
+                        cx,
+                    );
+                });
+            return Some(
+                Self::row("innaticalID", "Linked. You can sign in here with it or with your password.", unlink, theme)
+                    .into_any_element(),
+            );
+        }
+        let link = button("innatical-id-link", "Link innaticalID", Variant::Primary, Size::Default, theme)
+            .when(self.pending, |el| el.opacity(0.5))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.pending {
+                    return;
+                }
+                let api = cx.global::<Session>().api.clone();
+                this.pending = true;
+                this.problem = None;
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = api.link_innatical_id().await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.pending = false;
+                        match result {
+                            Ok(url) => {
+                                if let Some(browser) = cx.try_global::<Browser>() {
+                                    (browser.go)(&url);
+                                }
+                            }
+                            Err(error) => this.problem = Some(error_text(&error).into()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }));
+        Some(
+            Self::row("innaticalID", "Link your innaticalID to sign in here with it too.", link, theme)
+                .into_any_element(),
+        )
     }
 
     fn cloud_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -553,6 +677,7 @@ impl Render for Settings {
             Some(Section::Appearance) => appearance(self.width.get() + 40.0, &theme, cx),
             Some(Section::Account) => self.account(&theme, cx),
             Some(Section::Cloud) if !self.server() => page(&mut self.account, cx, cloud::Account::new),
+            Some(Section::Cloud) if self.local() => self.cloud_link(cx),
             Some(Section::Cloud) => self.cloud_page(&theme, cx),
             Some(Section::Tailscale) => page(&mut self.tailscale, cx, tailscale::Tailscale::new),
             Some(Section::Alerts) => page(&mut self.alerts, cx, alerts::Alerts::new),

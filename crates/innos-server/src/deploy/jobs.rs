@@ -17,7 +17,7 @@ use super::{
     duration, placement,
     plan::{Server, Step},
     run::{Current, Secrets, ask, hex, repo_ref, secrets, send, world_seen},
-    uses, valid_secret,
+    uses,
 };
 use crate::{
     alerts::{Raise, Severity},
@@ -200,12 +200,8 @@ pub(super) fn check(
     let on = placement(raw.on, &mut problem);
     let mut databases = uses(name, raw.databases, &mut problem);
     let mut secrets = raw.secrets;
-    for secret in &secrets {
-        if !valid_secret(secret) {
-            problem(&format!(
-                "The secret {secret} isn't a valid name. Use capital letters, numbers and underscores."
-            ));
-        }
+    for message in super::secret_problems(&secrets) {
+        problem(&message);
     }
     let own = container::Raw {
         image: raw.image,
@@ -1335,6 +1331,7 @@ mod tests {
             entry_only: false,
             temporary: false,
             draining: false,
+            witness: false,
         };
         let servers = vec![
             server(1, "tower"),

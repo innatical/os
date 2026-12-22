@@ -193,6 +193,32 @@ async fn joining_needs_the_current_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn servers_set_up_from_one_secret_form_a_cluster_and_the_witness_marks_itself() {
+    let secret = "s".repeat(48);
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let c = Node::new().await;
+    a.cluster.be_witness();
+    a.cluster.bootstrap("rack".into(), secret.clone(), None);
+    let address = format!("127.0.0.1:{}", a.port);
+    b.cluster.bootstrap(String::new(), secret.clone(), Some(address.clone()));
+    c.cluster.bootstrap(String::new(), "w".repeat(48), Some(address));
+    eventually("the second server joins with the secret", || async {
+        b.cluster.view().await.ok().flatten().is_some_and(|v| v.servers.len() == 2)
+    })
+    .await;
+    eventually("the first server marks itself as the witness", || async {
+        a.view().await.servers.iter().any(|s| s.me && s.witness)
+    })
+    .await;
+    assert_eq!(a.view().await.name, "rack");
+    assert!(a.dir.join("bootstrapped").exists() && b.dir.join("bootstrapped").exists());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(c.cluster.view().await.unwrap().is_none(), "a wrong secret never gets in");
+    assert!(!c.dir.join("bootstrapped").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_running_server_picks_up_a_join_made_from_the_command_line() {
     let a = Node::new().await;
     let b = Node::new().await;
@@ -412,7 +438,7 @@ async fn people_and_their_desktop_follow_them_to_every_server() {
     })
     .await;
 
-    let token = a.store.add_dev_token("Laptop", b"hash").await.unwrap();
+    let token = a.store.add_dev_token("Laptop", b"hash", None).await.unwrap();
     eventually("the token reaches b", || async {
         b.store.dev_tokens().await.unwrap().len() == 1
     })

@@ -209,6 +209,22 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/files/trash/{id}", delete(delete_trashed))
         .route("/files/trash/{id}/restore", post(restore_trashed))
         .route("/secrets", get(secrets_status))
+        .route("/vaults", post(create_vault))
+        .route("/vaults/people", get(vault_people))
+        .route("/vaults/{name}", put(change_vault).delete(delete_vault))
+        .route("/keyring", get(keyring).post(create_keyring).delete(reset_keyring))
+        .route("/keyring/password", put(set_keyring_password).delete(drop_keyring_password))
+        .route("/keyring/cloud", get(keyring_cloud_key).put(put_keyring_cloud))
+        .route("/keyring/unlock", post(start_keyring_unlock))
+        .route("/keyring/session", post(adopt_keyring_session))
+        .route("/keyring/open", post(open_keyring))
+        .route("/keyring/previous", post(previous_keyring_password))
+        .route("/keyring/unlock/{id}", get(keyring_unlock_status))
+        .route("/locked", get(locked_vaults))
+        .route("/locked/{id}/keys", post(add_locked_keys))
+        .route("/locked/{id}/rotate", post(rotate_locked))
+        .route("/locked/{id}/items", get(locked_items))
+        .route("/locked/{id}/items/{item}", put(put_locked_item).delete(delete_locked_item))
         .route("/secrets/{vault}", get(list_secrets).post(create_secret))
         .route("/secrets/{vault}/unlock", post(unlock_vault))
         .route(
@@ -487,11 +503,25 @@ async fn login(
         ));
     }
     state.limiter.check(format!("login:{}", address.ip()), 20)?;
-    let token = state.auth.login(&username, body.password).await?;
+    let password = body.password;
+    let token = state.auth.login(&username, password.clone()).await?;
+    if state.vaults.seals_people()
+        && let Some(user) = state.auth.user(&token).await?
+    {
+        let vaults = state.vaults.clone();
+        tokio::spawn(async move {
+            if let Err(error) = vaults.sign_in_keyring(&user, &password).await {
+                tracing::warn!(%error, "couldn't open the keyring at sign-in");
+            }
+        });
+    }
     Ok(Json(SignedInResponse { token }))
 }
 
 async fn logout(State(state): State<AppState>, Token(token): Token) -> Result<StatusCode> {
+    if let Ok(Some(user)) = state.auth.user(&token).await {
+        state.vaults.close_apps_vault(&user.id).await?;
+    }
     state.auth.logout(&token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1713,6 +1743,54 @@ async fn secrets_status(
     Ok(Json(state.vaults.status(&person).await?))
 }
 
+#[derive(Deserialize)]
+struct NewVault {
+    title: String,
+    #[serde(default)]
+    deploys: bool,
+}
+
+async fn create_vault(
+    State(state): State<AppState>,
+    Person(person): Person,
+    Json(body): Json<NewVault>,
+) -> Result<(StatusCode, Json<crate::vault::NamedVault>)> {
+    let vault = state.vaults.create_named(&person, &body.title, body.deploys).await?;
+    Ok((StatusCode::CREATED, Json(vault)))
+}
+
+async fn change_vault(
+    State(state): State<AppState>,
+    Person(person): Person,
+    Path(name): Path<String>,
+    Json(change): Json<crate::vault::NamedChange>,
+) -> Result<Json<crate::vault::NamedVault>> {
+    Ok(Json(state.vaults.change_named(&person, &name, change).await?))
+}
+
+async fn delete_vault(
+    State(state): State<AppState>,
+    Person(person): Person,
+    Path(name): Path<String>,
+) -> Result<StatusCode> {
+    state.vaults.delete_named(&person, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn vault_people(
+    State(state): State<AppState>,
+    Person(me): Person,
+) -> Result<Json<Vec<Value>>> {
+    let people = state
+        .vaults
+        .people()
+        .await?
+        .into_iter()
+        .map(|(id, name)| json!({ "me": id == me.id, "id": id, "name": name }))
+        .collect();
+    Ok(Json(people))
+}
+
 async fn list_secrets(
     State(state): State<AppState>,
     Person(person): Person,
@@ -1800,4 +1878,192 @@ async fn cloud_sign_out(State(state): State<AppState>, Person(user): Person) -> 
     state.vaults.forget_account(&user.id).await?;
     state.cloud.sign_out(&user.id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn keyring(
+    State(state): State<AppState>,
+    Person(me): Person,
+) -> Result<Json<crate::vault::locked::KeyringView>> {
+    state.vaults.keyring(&me).await.map(Json)
+}
+
+async fn create_keyring(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<crate::vault::locked::NewKeyring>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let cloud_id = state.vaults.create_keyring(&me, body).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "cloud_id": cloud_id }))))
+}
+
+async fn reset_keyring(State(state): State<AppState>, Person(me): Person) -> Result<StatusCode> {
+    state.vaults.reset_keyring(&me).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_keyring_password(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<crate::vault::locked::PasswordLock>,
+) -> Result<StatusCode> {
+    state.vaults.set_keyring_password(&me, Some(body)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn drop_keyring_password(
+    State(state): State<AppState>,
+    Person(me): Person,
+) -> Result<StatusCode> {
+    state.vaults.set_keyring_password(&me, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn keyring_cloud_key(
+    State(state): State<AppState>,
+    Person(me): Person,
+) -> Result<Json<crate::vault::locked::CloudKey>> {
+    state.vaults.cloud_key(&me).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct CloudRing {
+    sealed: crate::vault::locked::Sealed,
+}
+
+async fn put_keyring_cloud(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<CloudRing>,
+) -> Result<StatusCode> {
+    state.vaults.put_cloud_ring(&me, body.sealed.0).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UnlockStart {
+    holder: crate::vault::hybrid::Public,
+}
+
+async fn start_keyring_unlock(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<UnlockStart>,
+) -> Result<Json<crate::vault::locked::Unlock>> {
+    state.limiter.check(format!("keyring-unlock:{}", me.id), 10)?;
+    state.vaults.start_unlock(&me, body.holder).await.map(Json)
+}
+
+async fn keyring_unlock_status(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Path(id): Path<String>,
+) -> Result<Json<crate::vault::locked::UnlockStatus>> {
+    state.vaults.unlock_status(&me, &id).await.map(Json)
+}
+
+async fn locked_vaults(
+    State(state): State<AppState>,
+    Person(me): Person,
+) -> Result<Json<Vec<crate::vault::locked::LockedView>>> {
+    state.vaults.locked_vaults(&me).await.map(Json)
+}
+
+async fn add_locked_keys(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Path(id): Path<String>,
+    Json(body): Json<crate::vault::locked::Wraps>,
+) -> Result<StatusCode> {
+    state.vaults.add_locked_keys(&me, &id, body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_locked(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Path(id): Path<String>,
+    Json(body): Json<crate::vault::locked::Rotation>,
+) -> Result<StatusCode> {
+    state.vaults.rotate_locked(&me, &id, body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn locked_items(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::vault::locked::SealedItem>>> {
+    state.vaults.locked_items(&me, &id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct LockedItemBody {
+    sealed: crate::vault::locked::Sealed,
+}
+
+async fn put_locked_item(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Path((id, item)): Path<(String, String)>,
+    Json(body): Json<LockedItemBody>,
+) -> Result<StatusCode> {
+    state.vaults.put_locked_item(&me, &id, &item, body.sealed.0).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_locked_item(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Path((id, item)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    Ok(if state.vaults.delete_locked_item(&me, &id, &item).await? {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+struct RingKey {
+    #[serde(with = "crate::vault::hybrid::b64")]
+    ring_key: Vec<u8>,
+}
+
+async fn adopt_keyring_session(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<RingKey>,
+) -> Result<StatusCode> {
+    let ring = body
+        .ring_key
+        .try_into()
+        .map_err(|_| AppError::Api(StatusCode::BAD_REQUEST, "wrong_keyring_key"))?;
+    state.vaults.adopt_ring(&me, ring).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn open_keyring(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<Unlock>,
+) -> Result<Json<RingKey>> {
+    state.limiter.check(format!("keyring-open:{}", me.id), 20)?;
+    if body.password.chars().count() > 256 || !state.auth.confirm(&me, &body.password).await? {
+        return Err(AppError::Api(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+    }
+    let ring = state.vaults.open_keyring(&me, &body.password).await?;
+    Ok(Json(RingKey { ring_key: ring.to_vec() }))
+}
+
+async fn previous_keyring_password(
+    State(state): State<AppState>,
+    Person(me): Person,
+    Json(body): Json<Unlock>,
+) -> Result<Json<RingKey>> {
+    state.limiter.check(format!("keyring-open:{}", me.id), 20)?;
+    if body.password.chars().count() > 256 {
+        return Err(AppError::Api(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+    }
+    let ring = state.vaults.previous_password(&me, &body.password).await?;
+    Ok(Json(RingKey { ring_key: ring.to_vec() }))
 }

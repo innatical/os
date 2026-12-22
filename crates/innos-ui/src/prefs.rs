@@ -38,12 +38,14 @@ pub type Store = Rc<dyn Fn(&str, Option<String>)>;
 
 pub const LOOK_KEY: &str = "innos-desktop-look";
 pub const MODE_KEY: &str = "inn-ui-theme";
+pub const SIDEBAR_KEY: &str = "innos-sidebar-width";
 
 pub struct Prefs {
     pub look: LookPrefs,
     pub mode: Mode,
     pub system_dark: bool,
     pub on_desktop: bool,
+    pub sidebar: Option<f32>,
     onboarding: Option<Theme>,
     store: Store,
 }
@@ -57,9 +59,15 @@ impl Prefs {
             mode,
             system_dark,
             on_desktop,
+            sidebar: None,
             onboarding: None,
             store,
         }
+    }
+
+    pub fn with_sidebar(mut self, saved: Option<&str>) -> Self {
+        self.sidebar = saved.and_then(|w| w.parse().ok());
+        self
     }
 
     pub fn dark(&self) -> bool {
@@ -137,6 +145,17 @@ pub fn set_look(change: impl FnOnce(&mut LookPrefs), cx: &mut App) {
                 let _ = api.save_look(&look).await;
             })
             .detach();
+    }
+}
+
+pub fn set_sidebar(width: f32, save: bool, cx: &mut App) {
+    if !cx.has_global::<Prefs>() {
+        return;
+    }
+    let prefs = cx.global_mut::<Prefs>();
+    prefs.sidebar = Some(width);
+    if save {
+        (prefs.store)(SIDEBAR_KEY, Some(width.to_string()));
     }
 }
 

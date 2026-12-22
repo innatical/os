@@ -5,7 +5,7 @@ use serde_json::json;
 use super::{Keys, Reply, call};
 
 const API: &str = "https://api.digitalocean.com/v2";
-const IMAGE: &str = "debian-12-x64";
+const IMAGE: &str = "debian-13-x64";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -49,6 +49,7 @@ impl LockScreen {
             }
         })
         .detach();
+        crate::apps::passwords::lock_keyring(cx);
         Self { password, pending: false, problem: None, focus_password: true }
     }
 

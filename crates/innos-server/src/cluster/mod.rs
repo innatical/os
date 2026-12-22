@@ -1,9 +1,11 @@
 use crate::store::Hosting as _;
 mod autoscale;
+mod bootstrap;
 mod cloud;
 mod deploy;
 pub mod identity;
 mod leave;
+mod logbook;
 #[cfg(test)]
 mod live_tests;
 mod maintenance;
@@ -13,12 +15,14 @@ mod primary;
 mod reach;
 pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use deploy::{
+    ProjectFile,
     About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus, Waiting,
     Writer,
 };
 pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
 #[cfg(test)]
 pub(crate) use peers::ALIVE as PEER_SILENCE;
+pub use logbook::LogMember;
 pub use reach::Elsewhere;
 pub use traffic::{
     Certificate, EntryRole, Keys, Site, TRAFFIC_KEY, TrafficChange, TrafficState, Tunnel,
@@ -124,6 +128,10 @@ pub enum Command {
         folder: Option<SharedFolder>,
     },
     SetPrimary(Option<u64>),
+    SetWitness {
+        node: u64,
+        witness: bool,
+    },
     Deploy(deploy::DeployChange),
     Traffic(traffic::TrafficChange),
     Autoscale(autoscale::AutoscaleChange),
@@ -177,6 +185,14 @@ impl std::fmt::Display for Command {
             Command::SetFolder { id, folder: None } => write!(f, "stop replicating folder {id}"),
             Command::SetPrimary(Some(id)) => write!(f, "prefer {id} as the primary"),
             Command::SetPrimary(None) => write!(f, "stop preferring a primary"),
+            Command::SetWitness {
+                node,
+                witness: true,
+            } => write!(f, "make {node} a witness"),
+            Command::SetWitness {
+                node,
+                witness: false,
+            } => write!(f, "stop {node} being a witness"),
             Command::Deploy(change) => write!(f, "{change}"),
             Command::Traffic(change) => write!(f, "{change}"),
             Command::Autoscale(change) => write!(f, "{change}"),
@@ -211,6 +227,8 @@ pub struct Shared {
     pub epoch: String,
     #[serde(default)]
     pub primary: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub witnesses: BTreeSet<u64>,
     #[serde(default)]
     pub deploy: deploy::DeployState,
     #[serde(default)]
@@ -265,6 +283,18 @@ impl Shared {
                 }
             },
             Command::SetPrimary(primary) => self.primary = *primary,
+            Command::SetWitness {
+                node,
+                witness: true,
+            } => {
+                self.witnesses.insert(*node);
+            }
+            Command::SetWitness {
+                node,
+                witness: false,
+            } => {
+                self.witnesses.remove(node);
+            }
             Command::Deploy(change) => self.deploy.apply(change),
             Command::Traffic(change) => self.traffic.apply(change),
             Command::Autoscale(change) => self.autoscale.apply(change),
@@ -316,6 +346,8 @@ pub fn setup_address(input: &str) -> Option<String> {
 #[derive(Serialize, Deserialize)]
 pub struct JoinRequest {
     secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
     id: u64,
     name: String,
     address: String,
@@ -324,6 +356,8 @@ pub struct JoinRequest {
 #[derive(Serialize, Deserialize)]
 pub struct JoinReply {
     identity: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +385,7 @@ pub struct ServerView {
     pub leader: bool,
     pub me: bool,
     pub primary: bool,
+    pub witness: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -404,6 +439,7 @@ pub struct Cluster {
     remote: std::sync::OnceLock<Arc<crate::remote::Remote>>,
     gate: watch::Sender<bool>,
     gating: AtomicBool,
+    witness: AtomicBool,
 }
 
 pub fn host_name() -> String {
@@ -538,7 +574,26 @@ impl Cluster {
             remote: std::sync::OnceLock::new(),
             gate: watch::Sender::new(true),
             gating: AtomicBool::new(false),
+            witness: AtomicBool::new(false),
         })
+    }
+
+    pub fn be_witness(&self) {
+        self.witness.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    async fn claim_witness(&self) -> Result<()> {
+        if !self.witness.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(running) = self.running.read().await.clone() else {
+            return Ok(());
+        };
+        let me = running.identity.node;
+        if running.shared.borrow().witnesses.contains(&me) {
+            return Ok(());
+        }
+        self.set_witness(me, true).await
     }
 
     pub fn enabled(&self) -> bool {
@@ -733,6 +788,10 @@ impl Cluster {
     }
 
     pub async fn create(self: &Arc<Self>, name: &str) -> Result<()> {
+        self.create_with(name, None).await
+    }
+
+    async fn create_with(self: &Arc<Self>, name: &str, secret: Option<&str>) -> Result<()> {
         self.require_enabled()?;
         let _busy = self.busy.lock().await;
         if self.running.read().await.is_some() || Identity::load(&self.dir)?.is_some() {
@@ -760,7 +819,10 @@ impl Cluster {
         let name = if name.is_empty() { "Cluster" } else { name };
         for command in [
             Command::SetName(name.to_owned()),
-            Command::SetSecret(identity::random_secret()?),
+            Command::SetSecret(match secret {
+                Some(secret) => secret.to_owned(),
+                None => identity::random_secret()?,
+            }),
         ] {
             running
                 .raft
@@ -874,12 +936,21 @@ impl Cluster {
     }
 
     pub async fn join(self: &Arc<Self>, token: &str) -> Result<()> {
+        self.join_by(Joining::Token(token)).await
+    }
+
+    async fn join_by(self: &Arc<Self>, how: Joining<'_>) -> Result<()> {
         self.require_enabled()?;
         let _busy = self.busy.lock().await;
         if self.running.read().await.is_some() || Identity::load(&self.dir)?.is_some() {
             return Err(AppError::Api(StatusCode::CONFLICT, "already_in_cluster"));
         }
-        let identity = request_join(token, |ip| self.advertised(ip)).await?;
+        let identity = match how {
+            Joining::Token(token) => request_join(token, |ip| self.advertised(ip)).await?,
+            Joining::Secret { address, secret } => {
+                request_join_with_secret(address, secret, |ip| self.advertised(ip)).await?
+            }
+        };
         if let Some(mirror) = self.mirror.get() {
             mirror.clear().await?;
         }
@@ -977,8 +1048,12 @@ impl Cluster {
                 .then_some(hash);
             (shared.secret.clone(), ticket)
         };
+        let ca = running.identity.ca_fingerprint()?;
         let main = !secret.is_empty()
-            && verify_slices_are_equal(secret.as_bytes(), request.secret.as_bytes()).is_ok();
+            && match &request.proof {
+                Some(proof) => identity::proven(&secret, "join", &ca, request.id, proof),
+                None => verify_slices_are_equal(secret.as_bytes(), request.secret.as_bytes()).is_ok(),
+            };
         if !main && ticket.is_none() {
             return Err(AppError::Api(StatusCode::FORBIDDEN, "invalid_token"));
         }
@@ -1033,6 +1108,10 @@ impl Cluster {
                 key_pem: credentials.key_pem,
                 ..running.identity.clone()
             },
+            proof: request
+                .proof
+                .is_some()
+                .then(|| identity::proof(&secret, "joined", &ca, request.id)),
         })
     }
 
@@ -1118,7 +1197,8 @@ impl Cluster {
                     && theirs.origin != 0
                     && (theirs.origin != me || mine.is_none()) =>
             {
-                cloud::adopt(&self.data_dir, store, accounts, theirs).await
+                let local = shared.mode.as_deref() == Some("local");
+                cloud::adopt(&self.data_dir, store, accounts, theirs, local).await
             }
             (None, Some(_)) if unlinked && !linked_here => {
                 cloud::forget(&self.data_dir, store).await
@@ -1308,7 +1388,10 @@ impl Cluster {
         let health = self.health().await.unwrap_or_default();
         let membership = metrics.membership_config.membership();
         let voters: BTreeSet<u64> = membership.voter_ids().collect();
-        let primary = running.shared.borrow().primary;
+        let (primary, witnesses) = {
+            let shared = running.shared.borrow();
+            (shared.primary, shared.witnesses.clone())
+        };
         let mut servers: Vec<ServerView> = membership
             .nodes()
             .map(|(id, member)| ServerView {
@@ -1324,6 +1407,7 @@ impl Cluster {
                 leader: metrics.current_leader == Some(*id) && !self.down(*id),
                 me: *id == running.identity.node,
                 primary: primary == Some(*id),
+                witness: witnesses.contains(id),
             })
             .collect();
         servers.sort_by(|a, b| b.me.cmp(&a.me).then_with(|| a.name.cmp(&b.name)));
@@ -1626,6 +1710,16 @@ impl Cluster {
                 .await
                 .map_err(write_error)?;
         }
+        if running.shared.borrow().witnesses.contains(&id) {
+            running
+                .raft
+                .client_write(Command::SetWitness {
+                    node: id,
+                    witness: false,
+                })
+                .await
+                .map_err(write_error)?;
+        }
         Ok(())
     }
 
@@ -1657,7 +1751,8 @@ impl Cluster {
             .map(|(id, _)| *id)
             .filter(|id| !temporary.contains(id) && health.get(id) == Some(&Health::Up))
             .collect();
-        let ready: Vec<u64> = learners
+        let witnesses = running.shared.borrow().witnesses.clone();
+        let mut ready: Vec<u64> = learners
             .iter()
             .copied()
             .filter(|id| up.contains(id))
@@ -1668,6 +1763,7 @@ impl Cluster {
                     .is_some_and(|matched| matched.index() + 10 >= last)
             })
             .collect();
+        ready.sort_by_key(|id| !witnesses.contains(id));
         if membership.get_joint_config().len() == 1
             && let Some(next) = reshape(&voters, &up, &lost, &ready)
         {
@@ -1880,10 +1976,50 @@ async fn keep_promoting(cluster: std::sync::Weak<Cluster>) {
         let Some(cluster) = cluster.upgrade() else {
             return;
         };
+        if let Err(error) = cluster.claim_witness().await {
+            tracing::debug!(%error, "marking this server as a witness");
+        }
         if let Err(error) = cluster.promote().await {
             tracing::debug!(%error, "promoting servers");
         }
     }
+}
+
+enum Joining<'a> {
+    Token(&'a str),
+    Secret { address: &'a str, secret: &'a str },
+}
+
+async fn request_join_with_secret(
+    address: &str,
+    secret: &str,
+    advertised: impl Fn(Option<IpAddr>) -> String,
+) -> Result<Identity> {
+    let (tls, verifier) = Pinned::first_seen()?;
+    let mut link = Link::new(address, identity::JOIN_NAME, tls);
+    let local = link.connect().await?;
+    let ca = verifier
+        .seen()
+        .ok_or_else(|| AppError::internal("the cluster didn't show its certificate"))?;
+    let id = identity::random_id()?;
+    let request = JoinRequest {
+        secret: String::new(),
+        proof: Some(identity::proof(secret, "join", &ca, id)),
+        id,
+        name: host_name(),
+        address: advertised(Some(local.ip())),
+    };
+    let reply: JoinReply = link
+        .call("/join", &request, Duration::from_secs(20))
+        .await?;
+    let proven = reply
+        .proof
+        .as_deref()
+        .is_some_and(|proof| identity::proven(secret, "joined", &ca, id, proof));
+    if !proven || reply.identity.ca_fingerprint()? != ca || reply.identity.node != id {
+        return Err(AppError::internal("the cluster sent the wrong identity"));
+    }
+    Ok(reply.identity)
 }
 
 pub async fn request_join(
@@ -1906,6 +2042,7 @@ pub async fn request_join(
         };
         let request = JoinRequest {
             secret: token.secret.clone(),
+            proof: None,
             id,
             name: host_name(),
             address: advertised(Some(local.ip())),

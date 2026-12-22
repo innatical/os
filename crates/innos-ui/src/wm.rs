@@ -131,8 +131,11 @@ pub fn clamp(r: Rect, vw: f32, vh: f32) -> Rect {
 }
 
 pub fn frame_for(layout: Layout, free: Option<Rect>, vw: f32, vh: f32) -> Rect {
-    if vw < COMPACT || layout == Layout::Max {
+    if vw < COMPACT {
         return rect(0.0, TOP, vw, vh - TOP);
+    }
+    if layout == Layout::Max {
+        return rect(GAP, TOP, vw - GAP * 2.0, vh - TOP - GAP);
     }
     let half = (vw - GAP * 3.0) / 2.0;
     let tall = vh - TOP - DOCK;
@@ -193,12 +196,19 @@ pub struct Win {
     pub layout: Layout,
     pub free: Option<Rect>,
     pub minimized: bool,
+    pub fullscreen: bool,
     pub view: AnyView,
     pub chrome: Option<Chrome>,
     pub scroll: ScrollHandle,
     /// Where the window is drawn: x, y, width, height, opacity, and how far below its place it is.
     motion: Tween<6>,
     launch: Option<Launch>,
+}
+
+impl Win {
+    fn frame(&self, vw: f32, vh: f32) -> Rect {
+        if self.fullscreen { rect(0.0, 0.0, vw, vh) } else { frame_for(self.layout, self.free, vw, vh) }
+    }
 }
 
 #[derive(Clone)]
@@ -347,15 +357,26 @@ impl WindowManager {
             if let Some(win) = self.windows.iter_mut().find(|w| w.key == key) {
                 win.layout = layout;
                 win.minimized = false;
+                win.fullscreen = false;
             }
         }
         cx.notify();
     }
 
-    pub fn toggle_fullscreen(&mut self, _key: &str, cx: &mut Context<Self>) {
+    pub fn toggle_fullscreen(&mut self, key: &str, cx: &mut Context<Self>) {
         self.arrange = None;
-        self.act(serde_json::json!({ "type": "fullscreen" }), cx);
-        cx.notify();
+        if self.act(serde_json::json!({ "type": "fullscreen" }), cx) {
+            cx.notify();
+            return;
+        }
+        if let Some(win) = self.windows.iter_mut().find(|w| w.key == key) {
+            win.fullscreen = !win.fullscreen;
+        }
+        self.focus(key, cx);
+    }
+
+    pub fn covered(&self) -> bool {
+        self.standalone.is_none() && self.windows.iter().rev().find(|w| !w.minimized).is_some_and(|w| w.fullscreen)
     }
 
     pub fn restore(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -363,6 +384,7 @@ impl WindowManager {
         if !self.act(serde_json::json!({ "type": "restore" }), cx) {
             if let Some(win) = self.windows.iter_mut().find(|w| w.key == key) {
                 win.layout = if win.free.is_some() { Layout::Free } else { Layout::Default };
+                win.fullscreen = false;
             }
         }
         cx.notify();
@@ -379,7 +401,9 @@ impl WindowManager {
         ];
         let fg = theme.foreground;
         let soft = fg.alpha(0.06);
+        let fullscreen = self.standalone.as_ref().map_or(win.fullscreen, |s| s.fullscreen);
         let current = match &self.standalone {
+            _ if fullscreen => None,
             Some(standalone) if standalone.max => Some(Layout::Max),
             Some(_) => None,
             None => Some(win.layout),
@@ -419,7 +443,6 @@ impl WindowManager {
                 .child(label)
         };
         let (fill_key, normal_key, full_key) = (win.key.clone(), win.key.clone(), win.key.clone());
-        let fullscreen = self.standalone.as_ref().map(|s| s.fullscreen);
         div()
             .id("arrange")
             .occlude()
@@ -453,13 +476,13 @@ impl WindowManager {
                             .on_click(cx.listener(move |wm, _, _, cx| wm.snap(&fill_key, Layout::Max, cx))),
                     )
                     .child(
-                        wide("normal", [0.2, 0.2, 0.6, 0.6], "Normal size", normal && fullscreen != Some(true))
+                        wide("normal", [0.2, 0.2, 0.6, 0.6], "Normal size", normal)
                             .on_click(cx.listener(move |wm, _, _, cx| wm.restore(&normal_key, cx))),
                     )
-                    .children(fullscreen.map(|on| {
-                        wide("fullscreen", [0.0, 0.0, 1.0, 1.0], if on { "Exit full screen" } else { "Full screen" }, on)
-                            .on_click(cx.listener(move |wm, _, _, cx| wm.toggle_fullscreen(&full_key, cx)))
-                    })),
+                    .child(
+                        wide("fullscreen", [0.0, 0.0, 1.0, 1.0], if fullscreen { "Exit full screen" } else { "Full screen" }, fullscreen)
+                            .on_click(cx.listener(move |wm, _, _, cx| wm.toggle_fullscreen(&full_key, cx))),
+                    ),
             )
     }
 
@@ -508,6 +531,7 @@ impl WindowManager {
             layout,
             free: None,
             minimized: false,
+            fullscreen: false,
             view,
             chrome,
             scroll: ScrollHandle::new(),
@@ -527,7 +551,7 @@ impl WindowManager {
     pub fn bring_back(&mut self, key: &str, origin: Option<Rect>, cx: &mut Context<Self>) {
         if let (Some(from), Some(win)) = (origin, self.windows.iter_mut().find(|w| w.key == key && w.minimized)) {
             let (vw, vh) = self.viewport;
-            let [x, y, w, h] = rect_values(frame_for(win.layout, win.free, vw, vh));
+            let [x, y, w, h] = rect_values(win.frame(vw, vh));
             let [fx, fy, fw, fh] = rect_values(from);
             let now = Instant::now();
             win.motion = Tween::from([fx, fy, fw, fh, 1.0, 0.0], [x, y, w, h, 1.0, 0.0], now, GROW);
@@ -587,6 +611,7 @@ impl WindowManager {
             return;
         }
         if let Some(win) = self.windows.iter_mut().find(|w| w.key == key) {
+            win.fullscreen = false;
             win.layout = if win.layout == Layout::Max {
                 if win.free.is_some() {
                     Layout::Free
@@ -604,7 +629,7 @@ impl WindowManager {
         let at = point(px(x), px(y));
         self.windows.iter().rev().filter(|w| !w.minimized).find(|w| match self.standalone {
             Some(_) => true,
-            None => frame_for(w.layout, w.free, viewport.0, viewport.1).contains(&at),
+            None => w.frame(viewport.0, viewport.1).contains(&at),
         })
     }
 
@@ -644,7 +669,7 @@ impl WindowManager {
         if self.act(serde_json::json!({ "type": "move" }), cx) {
             return;
         }
-        let from = frame_for(win.layout, win.free, vw, vh);
+        let from = win.frame(vw, vh);
         self.drag = Some(Drag {
             key,
             grab: event.position,
@@ -681,7 +706,7 @@ impl WindowManager {
         if self.act(serde_json::json!({ "type": "resize", "edges": named }), cx) {
             return;
         }
-        let from = frame_for(win.layout, win.free, vw, vh);
+        let from = win.frame(vw, vh);
         self.drag = Some(Drag {
             key: key.clone(),
             grab: event.position,
@@ -721,6 +746,7 @@ impl WindowManager {
             if let Some(win) = self.windows.iter_mut().find(|w| w.key == key) {
                 win.layout = Layout::Free;
                 win.free = Some(next);
+                win.fullscreen = false;
             }
             cx.notify();
             return;
@@ -731,7 +757,7 @@ impl WindowManager {
             return;
         };
         let mut free = from;
-        if win.layout != Layout::Free && win.layout != Layout::Default {
+        if win.fullscreen || (win.layout != Layout::Free && win.layout != Layout::Default) {
             let restored = win
                 .free
                 .map(|f| f.size)
@@ -744,6 +770,7 @@ impl WindowManager {
             drag.from = free;
         }
         win.layout = Layout::Free;
+        win.fullscreen = false;
         win.free = Some(Bounds::new(free.origin + delta, free.size));
         self.preview = zone_at(
             f32::from(event.position.x),
@@ -782,7 +809,7 @@ impl WindowManager {
             let frame = if standalone {
                 rect(0.0, 0.0, viewport.0, viewport.1)
             } else {
-                frame_for(win.layout, win.free, viewport.0, viewport.1)
+                win.frame(viewport.0, viewport.1)
             };
             let [x, y, w, h] = rect_values(frame);
             let target = if win.minimized {
@@ -852,10 +879,10 @@ impl WindowManager {
         let frame = rect(x, y + lift, w, h);
         let hidden = win.minimized && !win.motion.moving(now);
         let (max, square, fullscreen) = match &self.standalone {
-            Some(standalone) => (standalone.max, standalone.square, Some(standalone.fullscreen)),
+            Some(standalone) => (standalone.max, standalone.square, standalone.fullscreen),
             None => {
-                let max = viewport.0 < COMPACT || win.layout == Layout::Max;
-                (max, max, None)
+                let compact = viewport.0 < COMPACT;
+                (compact || win.layout == Layout::Max, compact || win.fullscreen, win.fullscreen)
             }
         };
         let owner = win.view.entity_id();
@@ -920,7 +947,7 @@ impl WindowManager {
         };
         let collapsed = win.chrome.is_some();
         let large = !collapsed && win.motion.target()[2] < COMPACT;
-        let top = if large { HEADER } else { BAR };
+        let top = if large { HEADER + 6.0 } else { BAR };
         let offset = if collapsed {
             0.0
         } else {
@@ -958,12 +985,7 @@ impl WindowManager {
                             move |event, _, cx| {
                                 let _ = this.update(cx, |wm, cx| {
                                     if event.click_count() >= 2 {
-                                        wm.arrange = None;
-                                        if wm.standalone.is_some() {
-                                            wm.toggle_fullscreen(&key, cx);
-                                        } else {
-                                            wm.toggle_max(&key, cx);
-                                        }
+                                        wm.toggle_fullscreen(&key, cx);
                                     } else if wm.dismissed.take().is_none_or(|at| at.elapsed() > Duration::from_millis(400)) {
                                         wm.arrange = if wm.arrange.as_ref() == Some(&key) { None } else { Some(key.clone()) };
                                         cx.notify();
@@ -1049,9 +1071,7 @@ impl WindowManager {
                         item("Minimize", act(|wm, key, cx| wm.minimize(key, cx))),
                         item(if max { "Restore" } else { "Maximize" }, act(|wm, key, cx| wm.toggle_max(key, cx))),
                     ];
-                    if let Some(on) = fullscreen {
-                        items.push(item(if on { "Exit Full Screen" } else { "Full Screen" }, act(|wm, key, cx| wm.toggle_fullscreen(key, cx))));
-                    }
+                    items.push(item(if fullscreen { "Exit Full Screen" } else { "Full Screen" }, act(|wm, key, cx| wm.toggle_fullscreen(key, cx))));
                     items.push(item("Close", act(|wm, key, cx| wm.close(key, cx))));
                     items
                 }
@@ -1122,7 +1142,7 @@ impl WindowManager {
                         .iter()
                         .any(|s| f32::from(s.max_offset().y) > 0.0 && f32::from(s.offset().y) < 0.0)
                 });
-        let veil_height = if collapsed { BAR } else { (top + 6.0 - offset).max(BAR) };
+        let veil_height = if collapsed { BAR } else { (top - offset).max(BAR) };
         let veil = scrolled.then(|| {
             let corner = px(if square { 0.0 } else { RADIUS - 1.0 });
             let corners = Corners {
@@ -1168,7 +1188,7 @@ impl WindowManager {
                 .top_0()
                 .track_scroll(&win.scroll)
                 .overflow_y_scroll()
-                .child(div().h(px(top + 6.0)).flex_none())
+                .child(div().h(px(top)).flex_none())
                 .child(
                     div()
                         .flex()

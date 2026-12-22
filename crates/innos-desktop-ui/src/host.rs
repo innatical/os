@@ -254,7 +254,8 @@ pub fn run(url: String) -> Result<()> {
             .get(ui::prefs::LOOK_KEY)
             .and_then(|l| serde_json::from_str(l).ok())
             .unwrap_or_default();
-        let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save_pref));
+        let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save_pref))
+            .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str));
         if let Err(error) = ui::init(cx, prefs) {
             log::error!("fonts didn't load: {error}");
         }

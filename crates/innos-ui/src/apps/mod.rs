@@ -2,6 +2,7 @@ mod deploy;
 pub(crate) mod gallery;
 pub(crate) mod files;
 pub(crate) mod native;
+pub(crate) mod passwords;
 mod secrets;
 pub(crate) mod settings;
 pub(crate) mod sidebar;

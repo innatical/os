@@ -41,6 +41,7 @@ mod web {
                 }
             }),
         )
+        .with_sidebar(read(ui::prefs::SIDEBAR_KEY).as_deref())
     }
 
     struct Socket {
@@ -106,12 +107,12 @@ mod web {
                     let Ok(message) = event.dyn_into::<web_sys::MessageEvent>() else { return };
                     let data = message.data();
                     if let Some(text) = data.as_string() {
-                        let code = serde_json::from_str::<serde_json::Value>(&text)
-                            .ok()
-                            .and_then(|v| v["exit"].as_i64());
-                        if let Some(code) = code {
+                        let value = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+                        if let Some(code) = value["exit"].as_i64() {
                             exited.set(true);
                             let _ = events.unbounded_send(PtyEvent::Exit(code as i32));
+                        } else if let Some(name) = value["process"].as_str() {
+                            let _ = events.unbounded_send(PtyEvent::Process(name.to_owned()));
                         }
                     } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
                         let _ = events.unbounded_send(PtyEvent::Output(js_sys::Uint8Array::new(&buffer).to_vec()));
@@ -496,6 +497,11 @@ mod web {
             .find_map(|pair| pair.strip_prefix("code="))
             .filter(|code| !code.is_empty())?
             .to_owned();
+        clear_hash(&window);
+        Some(code)
+    }
+
+    fn clear_hash(window: &web_sys::Window) {
         let location = window.location();
         let path = format!(
             "{}{}",
@@ -505,7 +511,26 @@ mod web {
         let _ = window
             .history()
             .and_then(|history| history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path)));
-        Some(code)
+    }
+
+    fn innatical_id_return() -> Option<Result<(), String>> {
+        let window = web_sys::window()?;
+        let hash = window.location().hash().ok()?;
+        let hash = hash.trim_start_matches('#');
+        let returned = if let Some(token) = hash.strip_prefix("innos-token=").filter(|t| !t.is_empty()) {
+            if let Some(storage) = storage() {
+                let _ = storage.set_item(TOKEN, token);
+            }
+            None
+        } else if hash == "innatical-id=linked" {
+            Some(Ok(()))
+        } else if let Some(code) = hash.strip_prefix("innatical-id-error=") {
+            Some(Err(code.to_owned()))
+        } else {
+            return None;
+        };
+        clear_hash(&window);
+        returned
     }
 
     #[wasm_bindgen::prelude::wasm_bindgen(start)]
@@ -544,6 +569,7 @@ mod web {
             .run(move |cx: &mut App| {
                 ui::init(cx, prefs()).expect("fonts load");
                 watch_visibility(cx);
+                let innatical_id = innatical_id_return();
                 let api = api::Api::new(&origin, cx.http_client());
                 api.set_token(storage().and_then(|s| s.get_item(TOKEN).ok().flatten()));
                 cx.set_global(ui::session::Browser {
@@ -553,6 +579,7 @@ mod web {
                         }
                     }),
                     code: connect_code(),
+                    innatical_id,
                 });
                 cx.set_global(Session {
                     api,

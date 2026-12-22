@@ -708,6 +708,27 @@ async fn handle(
             .health()
             .await
             .map(|health| json(StatusCode::OK, &health)),
+        "/logs/append" => match parse(&body) {
+            Ok(sent) => cluster
+                .log_append(sent)
+                .await
+                .map(|length| json(StatusCode::OK, &length)),
+            Err(response) => return *response,
+        },
+        "/logs/have" => match parse(&body) {
+            Ok(asked) => cluster
+                .log_have(asked)
+                .await
+                .map(|have| json(StatusCode::OK, &have)),
+            Err(response) => return *response,
+        },
+        "/logs/read" => match parse(&body) {
+            Ok(asked) => cluster
+                .log_read(asked)
+                .await
+                .map(|lines| json(StatusCode::OK, &lines)),
+            Err(response) => return *response,
+        },
         _ => return refuse(StatusCode::NOT_FOUND, "not_found"),
     };
     result.unwrap_or_else(failed)

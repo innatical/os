@@ -1825,7 +1825,7 @@ async fn developer_tokens_install_apps_until_revoked() {
     let (status, _) = server
         .call("POST", "/api/dev/tokens", &secret, json!({ "name": "x" }))
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let (status, installed) = server
         .upload_to("/api/dev/apps", &secret, app.clone())
@@ -3484,6 +3484,218 @@ async fn databases_get_a_password_and_hand_their_address_to_services() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn projects_deploy_their_own_files() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    let me = a.cluster.me().await.unwrap().to_string();
+    let root = format!(
+        "[projects.shop]\n\n[services.cache]\nbackground = true\nimage = \"cache\"\non = \"{me}\"\n"
+    );
+    let (status, reply) = a
+        .call("PUT", "/api/deploy", &token, json!({ "source": root }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (_, made) = a
+        .call(
+            "POST",
+            "/api/dev/tokens",
+            &token,
+            json!({ "name": "ci", "project": "shop" }),
+        )
+        .await;
+    let ci = made["secret"].as_str().unwrap().to_owned();
+    let (status, _) = a.get("/api/dev/deploy", &ci).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a project token can't touch the cluster file"
+    );
+    let (status, _) = a
+        .call(
+            "POST",
+            "/api/dev/tokens",
+            &ci,
+            json!({ "name": "more", "project": "shop" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let shop = format!(
+        "[services.api]\nbackground = true\nimage = \"api:1\"\non = \"{me}\"\nsecrets = [\"KEY\"]\n\n\
+         [jobs.report]\nfrom = \"api\"\ncommand = [\"report\"]\nschedule = \"@daily\"\n"
+    );
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy/projects/shop/secrets/KEY",
+            &token,
+            json!({ "value": "once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = a
+        .call(
+            "POST",
+            "/api/dev/projects/shop/plan",
+            &ci,
+            json!({ "source": shop }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["plan"]["steps"][0]["service"], "api", "{reply}");
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/dev/projects/shop",
+            &ci,
+            json!({ "source": shop }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["file"], shop);
+    assert!(reply["release"]["id"].is_number(), "{reply}");
+
+    let (_, view) = a.get("/api/deploy", &token).await;
+    assert_eq!(view["file"], root, "the cluster file stays as written");
+    assert_eq!(view["projects"]["shop"]["names"], json!(["api", "report"]));
+    assert_eq!(view["history"][0]["title"], "Deployed shop");
+    let vaults = view["vaults"]["services"].as_array().unwrap();
+    let vault = |name: &str| vaults.iter().find(|v| v["service"] == name).unwrap().clone();
+    assert_eq!(vault("api")["project"], "shop");
+    assert_eq!(
+        vault("api")["needs"],
+        json!([{ "name": "KEY", "from": "project", "vault": "shop" }])
+    );
+    assert_eq!(vault("report")["needs"][0]["from"], "project");
+    assert_eq!(vault("cache")["project"], Value::Null);
+    assert_eq!(view["vaults"]["projects"][0]["project"], "shop");
+    assert_eq!(view["vaults"]["projects"][0]["own"][0]["name"], "KEY");
+
+    a.call(
+        "PUT",
+        "/api/deploy/services/api/secrets/KEY",
+        &token,
+        json!({ "value": "own" }),
+    )
+    .await;
+    let (_, view) = a.get("/api/deploy", &token).await;
+    let vaults = view["vaults"]["services"].as_array().unwrap();
+    let vault = |name: &str| vaults.iter().find(|v| v["service"] == name).unwrap().clone();
+    assert_eq!(vault("api")["needs"][0]["from"], "service");
+    assert_eq!(
+        vault("report")["needs"][0],
+        json!({ "name": "KEY", "from": "inherited", "vault": "api" }),
+        "a job uses its service's secrets before the project's"
+    );
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    let (_, view) = a.get("/api/deploy", &token).await;
+    let names: Vec<&str> = view["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert!(names.contains(&"api") && names.contains(&"cache"), "{view}");
+
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/dev/projects/other",
+            &ci,
+            json!({ "source": shop }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy/projects/shop/secrets/FROM_CI",
+            &ci,
+            json!({ "value": "v" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "a project sets its own secrets: {reply}");
+    assert_eq!(reply, json!({ "project": "shop", "secret": "FROM_CI" }));
+    let (status, _) = a
+        .call(
+            "PUT",
+            "/api/deploy/projects/other/secrets/FROM_CI",
+            &ci,
+            json!({ "value": "v" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let clash = format!("[services.cache]\nimage = \"x\"\non = \"{me}\"\n");
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/dev/projects/shop",
+            &ci,
+            json!({ "source": clash }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        reply["problems"][0]["message"],
+        "cache is already in the cluster file."
+    );
+    let (status, _) = a
+        .call("DELETE", "/api/dev/projects/shop", &ci, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let updated =
+        format!("{root}\n[services.extra]\nbackground = true\nimage = \"extra\"\non = \"{me}\"\n");
+    a.call("PUT", "/api/deploy", &token, json!({ "source": updated }))
+        .await;
+    let (_, view) = a.get("/api/deploy", &token).await;
+    assert_eq!(
+        view["projects"]["shop"]["file"], shop,
+        "the project survives a new cluster file"
+    );
+
+    let (_, global) = a
+        .call(
+            "POST",
+            "/api/dev/tokens",
+            &token,
+            json!({ "name": "terraform" }),
+        )
+        .await;
+    let global = global["secret"].as_str().unwrap().to_owned();
+    let (status, reply) = a
+        .call("DELETE", "/api/dev/projects/shop", &global, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["file"].is_null());
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/dev/projects/fresh",
+            &global,
+            json!({ "source": shop }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "a project doesn't need declaring: {reply}");
+    let (_, view) = a.get("/api/deploy", &token).await;
+    assert_eq!(view["projects"]["fresh"]["file"], shop);
+    let (status, _) = a
+        .call(
+            "PUT",
+            "/api/dev/projects/Not_Valid",
+            &global,
+            json!({ "source": shop }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn deploys_services_across_the_cluster_from_a_file() {
     let a = harness().await;
     let token = a.set_up().await;
@@ -3546,6 +3758,19 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         StatusCode::UNAUTHORIZED,
         "developer tokens only reach the developer routes"
     );
+    let (status, reply) = a
+        .call(
+            "PUT",
+            "/api/deploy/services/worker/secrets/API_KEY",
+            &developer,
+            json!({ "value": "s3cret" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "Terraform sets secrets with a developer token: {reply}");
+    let (status, _) = a.get("/api/tailscale", &developer).await;
+    assert_eq!(status, StatusCode::OK, "and reads the tailnet");
+    let (status, _) = a.get("/api/servers", &developer).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "but nothing outside what it manages");
 
     let (status, reply) = a
         .call(
@@ -3640,7 +3865,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     assert_eq!(vault["service"], "web");
     assert_eq!(
         vault["needs"],
-        json!([{ "name": "DB_PASSWORD", "from": null }])
+        json!([{ "name": "DB_PASSWORD", "from": null, "vault": null }])
     );
     innos_server::deploy::run::round(&a.server).await.unwrap();
     let (_, reply) = a.get("/api/deploy", &token).await;
@@ -3824,6 +4049,178 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["plan"]["steps"], json!([]));
     assert!(a.cluster.deploy_state().await.unwrap().retired.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_vaults_are_shared_with_chosen_people() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let bob = json!({ "username": "bob", "password": PASSWORD, "role": "standard", "confirm": PASSWORD });
+    server.call("POST", "/api/people", &ada, bob).await;
+    let (_, reply) = server
+        .call(
+            "POST",
+            "/api/login",
+            "",
+            json!({ "username": "bob", "password": PASSWORD }),
+        )
+        .await;
+    let bob = reply["token"].as_str().unwrap().to_owned();
+
+    let (status, _) = server
+        .call("POST", "/api/vaults", &bob, json!({ "title": "Bob's", "deploys": true }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only admins make deploy vaults");
+    let (status, made) = server
+        .call("POST", "/api/vaults", &ada, json!({ "title": "Shop keys", "deploys": true }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["name"], "shop-keys");
+    let (status, _) = server
+        .call(
+            "POST",
+            "/api/secrets/shop-keys",
+            &ada,
+            json!({ "name": "API_KEY", "value": "k1" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = server.get("/api/secrets/shop-keys", &bob).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "bob isn't a member yet");
+    let (_, status_view) = server.get("/api/secrets", &bob).await;
+    assert!(
+        !status_view["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["which"] == "shop-keys")
+    );
+
+    let (_, people) = server.get("/api/vaults/people", &bob).await;
+    let id = |name: &str| {
+        people
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (ada_id, bob_id) = (id("ada"), id("bob"));
+    let (status, reply) = server
+        .call(
+            "PUT",
+            "/api/vaults/shop-keys",
+            &ada,
+            json!({ "members": [ada_id, bob_id] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (_, listed) = server.get("/api/secrets/shop-keys", &bob).await;
+    assert_eq!(listed[0]["name"], "API_KEY");
+    let (_, status_view) = server.get("/api/secrets", &bob).await;
+    let vault = status_view["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["which"] == "shop-keys")
+        .unwrap()
+        .clone();
+    assert_eq!(vault["title"], "Shop keys");
+    assert_eq!(vault["members"].as_array().unwrap().len(), 2);
+    assert_eq!(vault["deploys"], true);
+    let (status, _) = server
+        .call(
+            "PUT",
+            "/api/vaults/shop-keys",
+            &ada,
+            json!({ "members": ["someone-else"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    server
+        .call("PUT", "/api/edition", &ada, json!({ "edition": "pro" }))
+        .await;
+    server
+        .call("POST", "/api/cluster", &ada, json!({ "name": "Lab" }))
+        .await;
+    let me = server.cluster.me().await.unwrap().to_string();
+    server
+        .call("POST", "/api/vaults", &ada, json!({ "title": "Private" }))
+        .await;
+    let file = format!(
+        "[services.api]\nbackground = true\nimage = \"api\"\non = \"{me}\"\nsecrets = [\"private/API_KEY\"]\nenv = {{ TOKEN = \"${{API_KEY}}\" }}\n"
+    );
+    let (status, reply) = server
+        .call("PUT", "/api/deploy", &ada, json!({ "source": file }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (_, view) = server.get("/api/deploy", &ada).await;
+    assert_eq!(view["plan"]["steps"], json!([]), "{view}");
+    assert!(
+        view["plan"]["notes"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("deploys can't open locked ones"),
+        "{view}"
+    );
+
+    let (status, reply) = server
+        .call("PUT", "/api/deploy", &ada, json!({ "source": file.replace("private/", "shop-keys/") }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (_, view) = server.get("/api/deploy", &ada).await;
+    assert_eq!(view["plan"]["steps"][0]["kind"], "install", "{view}");
+    let api = view["vaults"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["service"] == "api")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        api["needs"],
+        json!([{ "name": "shop-keys/API_KEY", "from": "vault", "vault": "shop-keys" }])
+    );
+    let dup = "[services.x]\nimage = \"x\"\nsecrets = [\"API_KEY\", \"shop-keys/API_KEY\"]\n";
+    let (status, _) = server
+        .call("POST", "/api/deploy/plan", &ada, json!({ "source": dup }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let vault_id = || async {
+        sqlx::query_scalar::<_, String>("SELECT id FROM vaults WHERE kind = 'named'")
+            .fetch_one(&server.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = vault_id().await;
+    server.server.vaults.check_admins().await.unwrap();
+    assert_eq!(vault_id().await, before, "nobody left, so the key stays");
+    server
+        .call(
+            "PUT",
+            "/api/vaults/shop-keys",
+            &ada,
+            json!({ "members": [ada_id] }),
+        )
+        .await;
+    server.server.vaults.check_admins().await.unwrap();
+    assert_ne!(vault_id().await, before, "removing bob changes the key");
+    let (status, _) = server.get("/api/secrets/shop-keys", &bob).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, listed) = server.get("/api/secrets/shop-keys", &ada).await;
+    assert_eq!(listed[0]["name"], "API_KEY", "{listed}");
+
+    let (status, _) = server.call("DELETE", "/api/vaults/shop-keys", &bob, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = server.call("DELETE", "/api/vaults/shop-keys", &ada, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = server.get("/api/secrets/shop-keys", &ada).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -4784,4 +5181,310 @@ async fn opens_terminals_on_other_servers_through_the_one_signed_in_to() {
     read_until(&mut socket, "on b as ada").await;
     socket.send(Message::Binary(b"echo fr''om-b\n".to_vec().into())).await.unwrap();
     read_until(&mut socket, "from-b").await;
+}
+
+#[tokio::test]
+async fn locked_vaults_only_hold_sealed_data() {
+    use innos_seal::{Keys, b64, context, open_box, password_key, random, seal, seal_box};
+
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let bob = json!({ "username": "bob", "password": PASSWORD, "role": "standard", "confirm": PASSWORD });
+    server.call("POST", "/api/people", &ada, bob).await;
+    let (_, reply) = server
+        .call("POST", "/api/login", "", json!({ "username": "bob", "password": PASSWORD }))
+        .await;
+    let bob = reply["token"].as_str().unwrap().to_owned();
+    let (_, people) = server.get("/api/vaults/people", &ada).await;
+    let id = |name: &str| {
+        people.as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (ada_id, bob_id) = (id("ada"), id("bob"));
+
+    let make_keyring = |person: String, token: String| {
+        let server = &server;
+        async move {
+            let keys = Keys::generate().unwrap();
+            let ring_key: [u8; 32] = random().unwrap();
+            let salt: [u8; 16] = random().unwrap();
+            let lock = password_key("hunter2 hunter2", &salt).unwrap();
+            let body = json!({
+                "public": keys.public,
+                "ring": b64::encode(&seal_box(&ring_key, &keys.to_bytes(), &context::ring(&person)).unwrap()),
+                "password": {
+                    "salt": b64::encode(&salt),
+                    "sealed": b64::encode(&seal_box(&lock, &ring_key, &context::password(&person)).unwrap()),
+                },
+            });
+            let (status, reply) = server.call("POST", "/api/keyring", &token, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{reply}");
+            keys
+        }
+    };
+    let (_, view) = server.get("/api/keyring", &ada).await;
+    assert_eq!(view["keyring"], Value::Null);
+    let ada_keys = make_keyring(ada_id.clone(), ada.clone()).await;
+    let (status, _) = server.call("POST", "/api/keyring", &ada, json!({ "public": ada_keys.public, "ring": "AAAA" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (_, view) = server.get("/api/keyring", &ada).await;
+    let keyring = &view["keyring"];
+    let salt = b64::decode(keyring["password"]["salt"].as_str().unwrap()).unwrap();
+    let lock = password_key("hunter2 hunter2", &salt).unwrap();
+    let ring_key: [u8; 32] = open_box(
+        &lock,
+        &b64::decode(keyring["password"]["sealed"].as_str().unwrap()).unwrap(),
+        &context::password(&ada_id),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let opened = open_box(
+        &ring_key,
+        &b64::decode(keyring["ring"].as_str().unwrap()).unwrap(),
+        &context::ring(&ada_id),
+    )
+    .unwrap();
+    assert_eq!(Keys::from_bytes(&opened).unwrap().public, ada_keys.public);
+    assert!(password_key("wrong", &salt).ok().and_then(|k| open_box(&k, &b64::decode(keyring["password"]["sealed"].as_str().unwrap()).unwrap(), &context::password(&ada_id)).ok()).is_none());
+
+    let (_, vaults) = server.get("/api/locked", &ada).await;
+    let personal = vaults[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(vaults[0]["personal"], true);
+    assert_eq!(vaults[0]["wrap"], Value::Null);
+    let key: [u8; 32] = random().unwrap();
+    let wrap = |vault: &str, person: &str, public: &innos_seal::Public, key: &[u8; 32]| {
+        b64::encode(&seal(public, key, &context::wrap(vault, person)).unwrap())
+    };
+    let (status, reply) = server
+        .call(
+            "POST",
+            &format!("/api/locked/{personal}/rotate"),
+            &ada,
+            json!({ "wraps": { ada_id.clone(): wrap(&personal, &ada_id, &ada_keys.public, &key) } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let item = b64::encode(&seal_box(&key, br#"{"title":"Mail"}"#, &context::item(&personal, "i1")).unwrap());
+    let (status, _) = server
+        .call("PUT", &format!("/api/locked/{personal}/items/i1"), &ada, json!({ "sealed": item }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, items) = server.get(&format!("/api/locked/{personal}/items"), &ada).await;
+    let sealed = b64::decode(items[0]["sealed"].as_str().unwrap()).unwrap();
+    assert_eq!(open_box(&key, &sealed, &context::item(&personal, "i1")).unwrap(), br#"{"title":"Mail"}"#);
+    let (status, _) = server.get(&format!("/api/locked/{personal}/items"), &bob).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nobody else reads a personal vault");
+    let stored: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sealed FROM locked_items")
+        .fetch_all(&server.store.pool())
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&stored[0]).contains("Mail"));
+
+    let (status, made) = server.call("POST", "/api/vaults", &bob, json!({ "title": "Family" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (status, _) = server.get("/api/secrets/family", &bob).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the server can't read a locked vault");
+    let bob_keys = make_keyring(bob_id.clone(), bob.clone()).await;
+    let (_, vaults) = server.get("/api/locked", &bob).await;
+    let family = vaults
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "family")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let family_key: [u8; 32] = random().unwrap();
+    server
+        .call(
+            "POST",
+            &format!("/api/locked/{family}/rotate"),
+            &bob,
+            json!({ "wraps": { bob_id.clone(): wrap(&family, &bob_id, &bob_keys.public, &family_key) } }),
+        )
+        .await;
+    server
+        .call("PUT", "/api/vaults/family", &bob, json!({ "members": [ada_id.clone(), bob_id.clone()] }))
+        .await;
+    let (_, vaults) = server.get("/api/locked", &bob).await;
+    let view = vaults.as_array().unwrap().iter().find(|v| v["id"] == family.as_str()).unwrap().clone();
+    assert_eq!(view["missing"], json!([ada_id.clone()]));
+    let ada_public: innos_seal::Public = serde_json::from_value(
+        view["people"].as_array().unwrap().iter().find(|p| p["person"] == ada_id.as_str()).unwrap()["public"].clone(),
+    )
+    .unwrap();
+    let (status, reply) = server
+        .call(
+            "POST",
+            &format!("/api/locked/{family}/keys"),
+            &bob,
+            json!({ "wraps": { ada_id.clone(): wrap(&family, &ada_id, &ada_public, &family_key) } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (_, vaults) = server.get("/api/locked", &ada).await;
+    let view = vaults.as_array().unwrap().iter().find(|v| v["id"] == family.as_str()).unwrap().clone();
+    let sealed = b64::decode(view["wrap"].as_str().unwrap()).unwrap();
+    assert_eq!(ada_keys.open(&sealed, &context::wrap(&family, &ada_id)).unwrap(), family_key);
+
+    let (status, _) = server
+        .call("POST", &format!("/api/locked/{family}/rotate"), &ada, json!({ "wraps": {} }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "nothing to rotate yet");
+    server
+        .call("PUT", "/api/vaults/family", &ada, json!({ "members": [ada_id.clone()] }))
+        .await;
+    let (_, vaults) = server.get("/api/locked", &ada).await;
+    let view = vaults.as_array().unwrap().iter().find(|v| v["id"] == family.as_str()).unwrap().clone();
+    assert_eq!(view["rotate"], true);
+    let (status, _) = server.get(&format!("/api/locked/{family}/items"), &bob).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let new_key: [u8; 32] = random().unwrap();
+    let (status, reply) = server
+        .call(
+            "POST",
+            &format!("/api/locked/{family}/rotate"),
+            &ada,
+            json!({ "wraps": { ada_id.clone(): wrap(&family, &ada_id, &ada_keys.public, &new_key) } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    let (status, _) = server.call("DELETE", "/api/keyring", &ada, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, vaults) = server.get("/api/locked", &ada).await;
+    assert!(vaults.as_array().unwrap().iter().all(|v| v["personal"] == false));
+    let (status, _) = server.get(&format!("/api/locked/{personal}/items"), &ada).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_logs_outlive_the_server_that_wrote_them() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    let (status, _) = a
+        .call("PUT", "/api/edition", &token, json!({ "edition": "pro" }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = a
+        .call("POST", "/api/cluster", &token, json!({ "name": "Lab" }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness().await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster
+        .join(join["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if b.store.has_users().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let b_id = b.cluster.me().await.unwrap().to_string();
+    let at = |ago: i64| {
+        innos_server::logbook::fixed(
+            jiff::Timestamp::now()
+                .checked_sub(jiff::SignedDuration::from_secs(ago))
+                .unwrap(),
+        )
+    };
+    b.services.logbook.set_source(b_id.clone());
+    b.services
+        .logbook
+        .take("c1", "api", "innos-api-web-1", vec![format!("{} started", at(20)), format!("{} crashed", at(10))])
+        .await;
+    tokio::spawn(innos_server::logbook::keep_shipping(b.server.clone()));
+    let mut shipped = false;
+    for _ in 0..100 {
+        if !a.services.logbook.have(&b_id).await.is_empty() {
+            shipped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(shipped, "b never shipped its logs to a");
+
+    let (status, dev) = a
+        .call("POST", "/api/dev/tokens", &token, json!({ "name": "Laptop" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let dev = dev["secret"].as_str().unwrap().to_owned();
+    let (status, lines) = a.get("/api/deploy/services/api/logs?tail=10", &dev).await;
+    assert_eq!(status, StatusCode::OK, "{lines}");
+    let lines = lines.as_array().unwrap();
+    let texts: Vec<_> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["started", "crashed"]);
+    assert_eq!(lines[0]["server"], b_id.as_str());
+    assert_ne!(lines[0]["server_name"], b_id.as_str());
+    let (_, since) = a
+        .get(&format!("/api/deploy/services/api/logs?since={}", at(15)), &token)
+        .await;
+    assert_eq!(since.as_array().unwrap().len(), 1);
+    let (status, _) = a.get("/api/deploy/services/api/logs?since=soon", &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    drop(b);
+    let (status, lines) = a.get("/api/deploy/services/api/logs", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lines.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn accounts_link_an_innatical_id_and_keep_a_way_in() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let (status, reply) = server.get("/api/account/innatical-id", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply, json!({ "linked": false, "cloud": false }));
+    let (status, reply) = server
+        .call("POST", "/api/account/innatical-id", &token, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"], "not_linked");
+    let (_, reply) = server.call("GET", "/api/innatical-id", "", Value::Null).await;
+    assert_eq!(reply["available"], false);
+
+    let ada = server.store.user_named("ada").await.unwrap().unwrap();
+    server.store.set_cloud_id(&ada.id, Some("cloud-ada")).await.unwrap();
+    assert_eq!(server.get("/api/account/innatical-id", &token).await.1["linked"], true);
+    let found = server.store.user_by_cloud_id("cloud-ada").await.unwrap().unwrap();
+    assert_eq!(found.id, ada.id);
+
+    let grace = server
+        .store
+        .create_linked_user("grace", innos::auth::STANDARD, "cloud-grace")
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, reply) = server
+        .call("POST", "/api/login", "", json!({ "username": "grace", "password": PASSWORD }))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply["error"], "invalid_credentials");
+    let session = server.server.core.auth.session_for(&grace.id).await.unwrap();
+    let (status, reply) = server
+        .call("DELETE", "/api/account/innatical-id", &session, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"], "no_password");
+
+    let (status, _) = server
+        .call("DELETE", "/api/account/innatical-id", &token, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(server.get("/api/account/innatical-id", &token).await.1["linked"], false);
+
+    let (status, headers, _) = server
+        .raw("GET", "/_innos/callback?token=forged", &[], b"")
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/#innatical-id-error=sign_in_failed");
 }

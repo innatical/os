@@ -170,6 +170,7 @@ pub(super) async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
             entry_only: traffic.entries.get(&id).is_some_and(|e| e.only),
             temporary: temporary.contains(&id),
             draining: draining.contains(&id),
+            witness: listed.witness,
         });
     }
     let asked = futures_util::future::join_all(world.servers.iter().filter(|s| s.up).map(|s| {
@@ -265,7 +266,7 @@ impl Secrets {
             .get(service)
             .into_iter()
             .flatten()
-            .map(|(name, (value, _))| (name.clone(), value.clone()))
+            .map(|(name, (value, _))| (super::env_name(name).to_owned(), value.clone()))
             .collect()
     }
 
@@ -305,7 +306,7 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
         if wanted.is_empty() {
             continue;
         }
-        match server.vaults.resolve_for(service, wanted).await {
+        match server.vaults.resolve_in(&spec.lookup(service), wanted).await {
             Ok(values) => {
                 found.values.insert(service.clone(), values);
             }
@@ -476,7 +477,10 @@ pub fn revisions_at(
             let values: Vec<String> = service
                 .secrets
                 .iter()
-                .map(|key| format!("{key}={}", have.get(key).map_or("", String::as_str)))
+                .map(|key| {
+                    let value = have.get(super::env_name(key)).map_or("", String::as_str);
+                    format!("{key}={value}")
+                })
                 .chain(
                     env.into_iter()
                         .flatten()
@@ -518,30 +522,164 @@ async fn changes(
 pub async fn release(
     server: &Hosted,
     source: String,
-    spec: &Spec,
+    _spec: &Spec,
     by: String,
     origin: Origin,
     about: About,
 ) -> Result<()> {
     let state = server.cluster.deploy_state().await.unwrap_or_default();
+    let projects = state
+        .deployed
+        .as_ref()
+        .map(|deployed| deployed.projects.clone())
+        .unwrap_or_default();
+    publish(server, &state, source, projects, by, origin, about).await
+}
+
+pub fn effective(
+    state: &DeployState,
+    root: &str,
+    project: Option<(&str, Option<&str>)>,
+) -> std::result::Result<(String, Spec), Vec<super::Problem>> {
+    let mut projects = state
+        .deployed
+        .as_ref()
+        .map(|deployed| deployed.project_sources())
+        .unwrap_or_default();
+    match project {
+        Some((name, Some(source))) => {
+            projects.insert(name.to_owned(), source.to_owned());
+        }
+        Some((name, None)) => {
+            projects.remove(name);
+        }
+        None => {}
+    }
+    let merged = super::merge(root, &projects)?;
+    let spec = parse_toml(&merged)?;
+    let held = state
+        .deployed
+        .as_ref()
+        .map(|d| d.claims.clone())
+        .unwrap_or_default();
+    super::claims(&spec, &projects, &held)?;
+    Ok((merged, spec))
+}
+
+fn refused(problems: Vec<super::Problem>) -> AppError {
+    let detail = problems
+        .iter()
+        .map(|p| match &p.service {
+            Some(service) => format!("{service}: {}", p.message),
+            None => p.message.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    AppError::Failed {
+        status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        code: "invalid_deploy",
+        detail,
+        shown: true,
+    }
+}
+
+pub async fn release_project(
+    server: &Hosted,
+    project: &str,
+    source: Option<String>,
+    by: String,
+    rollback_of: Option<u64>,
+) -> Result<()> {
+    let state = server.cluster.deploy_state().await.unwrap_or_default();
+    let (root, mut projects, origin) = match &state.deployed {
+        Some(deployed) => (
+            deployed.cluster_file().to_owned(),
+            deployed.projects.clone(),
+            deployed.origin.clone(),
+        ),
+        None if source.is_some() => (String::new(), BTreeMap::new(), Origin::Editor),
+        None => {
+            return Err(AppError::Api(
+                axum::http::StatusCode::CONFLICT,
+                "nothing_deployed",
+            ));
+        }
+    };
+    if !crate::services::valid_name(project) {
+        return Err(AppError::Api(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_project",
+        ));
+    }
+    let title = match &source {
+        Some(source) => {
+            projects.insert(
+                project.to_owned(),
+                crate::cluster::ProjectFile {
+                    source: source.clone(),
+                    applied_at: innos::now(),
+                    by: by.clone(),
+                },
+            );
+            format!("Deployed {project}")
+        }
+        None => {
+            projects.remove(project);
+            format!("Removed {project}")
+        }
+    };
+    let about = About {
+        title,
+        author: None,
+        changes: Vec::new(),
+        rollback_of,
+        hold: false,
+        project: Some(project.to_owned()),
+    };
+    publish(server, &state, root, projects, by, origin, about).await
+}
+
+async fn publish(
+    server: &Hosted,
+    state: &DeployState,
+    root: String,
+    projects: BTreeMap<String, crate::cluster::ProjectFile>,
+    by: String,
+    origin: Origin,
+    about: About,
+) -> Result<()> {
+    let sources = projects
+        .iter()
+        .map(|(name, file)| (name.clone(), file.source.clone()))
+        .collect();
+    let merged = super::merge(&root, &sources).map_err(refused)?;
+    let spec = parse_toml(&merged).map_err(refused)?;
+    let held = state
+        .deployed
+        .as_ref()
+        .map(|d| d.claims.clone())
+        .unwrap_or_default();
+    let claims = super::claims(&spec, &sources, &held).map_err(refused)?;
     let commit = match &origin {
         Origin::Git { commit } => Some(commit.as_str()),
         _ => None,
     };
     let about = About {
-        changes: changes(server, spec, commit, &state).await,
+        changes: changes(server, &spec, commit, state).await,
         ..about
     };
-    server
-        .cluster
-        .apply_deploy(
-            source,
-            spec.services.keys().cloned().collect(),
-            by,
-            origin,
-            about,
-        )
-        .await
+    let deployed = crate::cluster::Deployed {
+        source: merged,
+        format: "toml".into(),
+        services: spec.services.keys().cloned().collect(),
+        applied_at: innos::now(),
+        by,
+        origin,
+        root: (!projects.is_empty()).then_some(root),
+        projects,
+        claims,
+    };
+    server.cluster.apply_deploy(deployed, about).await
 }
 
 pub struct Current {
@@ -960,6 +1098,7 @@ pub async fn pull(server: &Hosted, force: bool) -> Result<Option<String>> {
                 changes: Vec::new(),
                 rollback_of: None,
                 hold: false,
+                project: None,
             },
         )
         .await?;
@@ -997,6 +1136,7 @@ pub async fn approve(server: &Hosted, by: String) -> Result<()> {
             changes: Vec::new(),
             rollback_of: None,
             hold: false,
+            project: None,
         },
     )
     .await
@@ -1013,6 +1153,9 @@ pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
             axum::http::StatusCode::NOT_FOUND,
             "release_not_found",
         ))?;
+    if let Some(project) = &target.project {
+        return release_project(server, project, Some(target.source), by, Some(id)).await;
+    }
     let from_git = matches!(target.origin, Origin::Git { .. });
     if from_git != state.git.is_some() {
         return Err(AppError::Api(
@@ -1034,6 +1177,7 @@ pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
             changes: Vec::new(),
             rollback_of: Some(id),
             hold: from_git,
+            project: None,
         },
     )
     .await

@@ -27,6 +27,29 @@ pub struct Config {
     pub desktop_user: Option<String>,
     pub admin_socket: PathBuf,
     pub seat_dir: PathBuf,
+    pub witness: bool,
+    pub cluster: Option<ClusterSetup>,
+    pub cloud: Option<CloudSetup>,
+    pub developer_token: Option<String>,
+    pub tailscale_auth_key: Option<String>,
+    pub entry: bool,
+    pub setup_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudSetup {
+    pub owner: String,
+    pub address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterSetup {
+    #[serde(default)]
+    pub name: String,
+    pub secret: String,
+    pub join: Option<String>,
 }
 
 impl Default for Config {
@@ -50,6 +73,13 @@ impl Default for Config {
             desktop_user: None,
             admin_socket: crate::front::ADMIN_SOCKET.into(),
             seat_dir: crate::seats::DIR.into(),
+            witness: false,
+            cluster: None,
+            cloud: None,
+            developer_token: None,
+            tailscale_auth_key: None,
+            entry: false,
+            setup_code: None,
         }
     }
 }

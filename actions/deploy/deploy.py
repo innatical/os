@@ -1,0 +1,145 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def fail(message):
+    print(f"::error::{message}")
+    sys.exit(1)
+
+
+def identity(audience):
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+    if not url:
+        fail("Give the job `permissions: id-token: write` so it can deploy as this repository.")
+    request = urllib.request.Request(
+        f"{url}&audience={urllib.parse.quote(audience)}",
+        headers={"Authorization": f"bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as reply:
+        return json.load(reply)["value"]
+
+
+class Cluster:
+    def __init__(self, server, token):
+        self.api = server.rstrip("/") + "/api"
+        self.token = token
+
+    def call(self, method, path, body=None):
+        request = urllib.request.Request(
+            self.api + path,
+            data=None if body is None else json.dumps(body).encode(),
+            method=method,
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=120) as reply:
+                return reply.status, json.load(reply)
+        except urllib.error.HTTPError as error:
+            text = error.read().decode(errors="replace")
+            try:
+                return error.code, json.loads(text)
+            except ValueError:
+                return error.code, {"error": text}
+        except (urllib.error.URLError, TimeoutError) as error:
+            fail(f"Couldn't reach {self.api}: {getattr(error, 'reason', error)}")
+
+
+def entries(spec):
+    for section in ("services", "jobs"):
+        for entry in (spec.get(section) or {}).values():
+            if isinstance(entry, dict):
+                yield entry
+
+
+def secrets(spec):
+    names = set()
+    for entry in entries(spec):
+        names.update(entry.get("secrets") or [])
+        registry = entry.get("registry")
+        password = registry.get("password") if isinstance(registry, dict) else None
+        for reference in (password, entry.get("tunnel")):
+            if isinstance(reference, str) and (found := re.fullmatch(r"\$\{(\w+)\}", reference)):
+                names.add(found.group(1))
+    return sorted(names)
+
+
+def pin(source, spec):
+    images = {e["image"] for e in entries(spec) if isinstance(e.get("image"), str) and "@" not in e["image"]}
+    for image in sorted(images):
+        found = subprocess.run(
+            ["docker", "buildx", "imagetools", "inspect", image, "--format", "{{json .Manifest}}"],
+            capture_output=True,
+            text=True,
+        )
+        if found.returncode != 0:
+            fail(f"Couldn't look up {image}: {found.stderr.strip()}")
+        digest = json.loads(found.stdout)["digest"]
+        print(f"{image} is {digest}")
+        pattern = re.compile(r"""(image\s*=\s*)(["'])""" + re.escape(image) + r"\2")
+        source = pattern.sub(lambda m: f'{m.group(1)}"{image}@{digest}"', source)
+    return source
+
+
+def main():
+    server = os.environ["INNOS_SERVER"]
+    if not server:
+        fail("Set server to the cluster's address.")
+    if "://" not in server:
+        server = "https://" + server
+    project = os.environ["GITHUB_REPOSITORY"].split("/")[1].lower()
+    path = os.environ["INNOS_FILE"]
+    try:
+        source = open(path).read()
+    except OSError as error:
+        fail(f"Couldn't read {path}: {error.strerror}")
+    spec = tomllib.loads(source)
+    cluster = Cluster(server, identity(os.environ["INNOS_AUDIENCE"]))
+
+    for name in secrets(spec):
+        value = os.environ.get(name)
+        if not value:
+            continue
+        status, reply = cluster.call("PUT", f"/deploy/projects/{project}/secrets/{name}", {"value": value})
+        if status != 200:
+            fail(f"Setting {name} failed ({status}): {reply.get('error', reply)}")
+        print(f"Set {name}")
+
+    if os.environ["INNOS_PIN"] == "true":
+        source = pin(source, spec)
+
+    status, reply = cluster.call("PUT", f"/dev/projects/{project}", {"source": source})
+    if status != 200:
+        fail(f"The cluster refused the deploy ({status}): {json.dumps(reply)}")
+    release = (reply.get("release") or {}).get("id")
+    print(f"Release {release}")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write(f"release={release or ''}\n")
+    if os.environ["INNOS_WAIT"] != "true" or release is None:
+        return
+
+    deadline = time.monotonic() + int(os.environ["INNOS_TIMEOUT"]) * 60
+    while time.monotonic() < deadline:
+        status, reply = cluster.call("GET", f"/dev/projects/{project}")
+        latest = reply.get("release") or {}
+        if status == 200 and latest.get("id") == release:
+            if latest.get("status") == "done":
+                print("Deployed")
+                return
+            if latest.get("status") == "failed":
+                fail(latest.get("error") or "The release failed.")
+            if latest.get("status") == "replaced":
+                print("A newer deploy replaced this one.")
+                return
+        time.sleep(5)
+    fail(f"The release didn't finish in {os.environ['INNOS_TIMEOUT']} minutes.")
+
+
+main()

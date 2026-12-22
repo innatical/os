@@ -15,6 +15,7 @@ WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
 COPY crates crates
+COPY packaging/keys packaging/keys
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-$TARGETARCH \
@@ -47,6 +48,7 @@ WORKDIR /src
 COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock install.sh ./
 COPY crates crates
+COPY packaging/keys packaging/keys
 COPY --from=builtin /src/builtin builtin
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=innos-target-cross \

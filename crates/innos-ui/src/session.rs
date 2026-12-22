@@ -99,6 +99,14 @@ impl gpui::Global for Session {}
 pub struct Browser {
     pub go: std::rc::Rc<dyn Fn(&str)>,
     pub code: Option<String>,
+    pub innatical_id: Option<Result<(), String>>,
+}
+
+pub fn innatical_id_return(cx: &mut gpui::App) -> Option<Result<(), String>> {
+    if !cx.has_global::<Browser>() {
+        return None;
+    }
+    cx.global_mut::<Browser>().innatical_id.take()
 }
 
 impl gpui::Global for Browser {}

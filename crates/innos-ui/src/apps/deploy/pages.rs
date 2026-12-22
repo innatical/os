@@ -415,7 +415,8 @@ impl Pages {
                 .iter()
                 .find(|n| n.service == item.name)
                 .map(|n| n.text.clone());
-            let detail = failure.or(note).or_else(|| {
+            let tunnel = item.tunnel.as_ref().and_then(|t| t.problem.clone());
+            let detail = failure.or(note).or(tunnel).or_else(|| {
                 (!offline.is_empty()).then(|| {
                     format!(
                         "{} {} offline.",

@@ -14,6 +14,7 @@ async fn main() -> ExitCode {
 async fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut base = Base::start(daemon::config(args)?).await?;
     base.vaults.use_link(CloudLink::new(base.cloud.clone()));
+    base.vaults.seal_people();
     tokio::spawn(ui::keep_updated(base.data_dir.clone(), ui::UPDATES.into()));
     let server = base.server(Arc::new(role::Desktop));
     let extra = Extra {

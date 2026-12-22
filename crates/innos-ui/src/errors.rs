@@ -93,6 +93,8 @@ pub fn message(code: &str) -> Option<&'static str> {
         "yourself" => "You can't change your own access.",
         "owner" => "The owner always stays an admin.",
         "not_linked" => "This server isn't linked to innaticalCloud.",
+        "needs_tailnet_name" => "Open this server at its tailnet name to link your innaticalID.",
+        "no_password" => "Set a password first, so you can still sign in after unlinking.",
         "not_signed_in" => "Sign in to innaticalID in Settings first.",
         "no_account_key" => {
             "Finish setting up your innaticalID on innatical.com, then try again."
@@ -175,13 +177,34 @@ pub fn message(code: &str) -> Option<&'static str> {
             "That's the primary server. Make another server primary first, or unset it."
         }
         "server_temporary" => {
-            "The cluster made that server to handle extra load and removes it when it's idle, so it can't be the primary."
+            "The cluster made that server to handle extra load and removes it when it's idle, so it can't be the primary or a witness."
+        }
+        "server_witness" => {
+            "That server is a witness, so it can't be the primary or take public traffic. Let it run services first."
+        }
+        "server_primary" => "That's the primary server. Make another server primary first, or unset it.",
+        "server_entry" => {
+            "That server takes the cluster's public traffic. Move that to another server first."
         }
         "no_one_to_hand_over" => {
             "No other server is online to take over, so this one can't leave yet."
         }
         _ => return None,
     })
+}
+
+pub fn innatical_id_error(code: &str) -> &'static str {
+    match code {
+        "not_linked" => "This server isn't linked to innaticalCloud. Sign in with your password.",
+        "needs_tailnet_name" => "Open this server at its tailnet name to link your innaticalID.",
+        "cloud_unreachable" => "innaticalCloud can't be reached right now. Sign in with your password.",
+        "link_expired" => "That link expired. Start again from Settings.",
+        "no_account" => {
+            "Your innaticalID doesn't have an account here. Sign in with your password and link it in Settings, or ask an admin to invite you."
+        }
+        "id_taken" => "That innaticalID is already linked to another account on this server.",
+        _ => "Signing in with innaticalID didn't finish. Try again.",
+    }
 }
 
 pub fn error_text(error: &api::ApiError) -> String {

@@ -37,6 +37,7 @@ pub const KEEP_DETACHED: Duration = Duration::from_secs(10 * 60);
 const REPLAY: usize = 1 << 20;
 const TICKET_LIFE: Duration = Duration::from_secs(30);
 const PER_PERSON: usize = 16;
+const PROCESS_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct Terminals {
@@ -270,6 +271,15 @@ impl Session {
         }
     }
 
+    fn process(&self) -> Option<String> {
+        let group = unsafe { libc::tcgetpgrp(self.master.get_ref().as_raw_fd()) };
+        if group <= 0 {
+            return None;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{group}/comm")).ok()?;
+        Some(comm.trim().to_owned()).filter(|n| !n.is_empty())
+    }
+
     fn publish(&self, data: &[u8]) {
         let mut state = self.state.lock().unwrap();
         keep_tail(&mut state.replay, data);
@@ -469,16 +479,28 @@ async fn serve(terminals: Arc<Terminals>, session: Arc<Session>, socket: WebSock
             sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await?;
             return sink.close().await;
         }
-        while let Some(event) = events.recv().await {
-            match event {
-                Event::Output(chunk) => sink.send(Message::Binary(chunk.to_vec().into())).await?,
-                Event::Exit(code) => {
-                    sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await?;
-                    return sink.close().await;
+        let mut poll = tokio::time::interval(PROCESS_POLL);
+        let mut process = None;
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(Event::Output(chunk)) => sink.send(Message::Binary(chunk.to_vec().into())).await?,
+                    Some(Event::Exit(code)) => {
+                        sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await?;
+                        return sink.close().await;
+                    }
+                    None => return Ok(()),
+                },
+                _ = poll.tick() => {
+                    if let Some(name) = session.process()
+                        && process.as_ref() != Some(&name)
+                    {
+                        sink.send(Message::Text(serde_json::json!({ "process": name }).to_string().into())).await?;
+                        process = Some(name);
+                    }
                 }
             }
         }
-        Ok(())
     };
     let received = async {
         while let Some(Ok(message)) = stream.next().await {

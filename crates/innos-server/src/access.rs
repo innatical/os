@@ -12,15 +12,32 @@ use crate::{
 
 pub const DEV_TOKEN_PREFIX: &str = "innd_";
 
-pub async fn create_dev_token(store: &Store, name: &str) -> Result<(DevToken, String)> {
+pub async fn create_dev_token(
+    store: &Store,
+    name: &str,
+    project: Option<&str>,
+) -> Result<(DevToken, String)> {
     let secret = format!("{DEV_TOKEN_PREFIX}{}", visits::random()?);
-    let token = store.add_dev_token(name, &visits::sha256(&secret)).await?;
+    let token = store
+        .add_dev_token(name, &visits::sha256(&secret), project)
+        .await?;
     Ok((token, secret))
 }
 
-pub async fn is_dev_token(store: &Store, token: &str) -> Result<bool> {
+pub async fn keep_dev_token(store: &Store, name: &str, token: &str) -> Result<()> {
+    if !token.starts_with(DEV_TOKEN_PREFIX) || token.len() < DEV_TOKEN_PREFIX.len() + 32 {
+        tracing::warn!("the developer token in the config needs to start with {DEV_TOKEN_PREFIX} and be at least 32 characters after it, so it's ignored");
+        return Ok(());
+    }
+    if store.use_dev_token(&visits::sha256(token)).await?.is_none() {
+        store.add_dev_token(name, &visits::sha256(token), None).await?;
+    }
+    Ok(())
+}
+
+pub async fn dev_token(store: &Store, token: &str) -> Result<Option<Option<String>>> {
     if !token.starts_with(DEV_TOKEN_PREFIX) {
-        return Ok(false);
+        return Ok(None);
     }
     store.use_dev_token(&visits::sha256(token)).await
 }

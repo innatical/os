@@ -245,6 +245,7 @@ impl Servers {
         );
         for (on, text) in [
             (server.primary, "Primary"),
+            (server.witness, "Witness"),
             (server.me, "This server"),
             (server.leader, "Leader"),
             (server.role == "learner", "Standby"),
@@ -288,6 +289,21 @@ impl Servers {
                         let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.set_primary(None).await.map(Some), |_, _| {}));
                     },
                 )
+            } else if server.witness {
+                let this = this.clone();
+                let id = id.clone();
+                dialog::confirm_button(
+                    format!("unwitness-{id}"),
+                    "Run services",
+                    format!("Let {} run services?", server.name),
+                    "It keeps voting and can run services, databases and backup copies again.",
+                    busy,
+                    theme,
+                    move |cx| {
+                        let id = id.clone();
+                        let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.set_witness(&id, false).await.map(Some), |_, _| {}));
+                    },
+                )
             } else {
                 let id = id.clone();
                 button(SharedString::from(format!("primary-{id}")), "Make primary", Variant::Ghost, Size::Small, theme)
@@ -301,6 +317,22 @@ impl Servers {
                     })
                     .into_any_element()
             });
+            if !server.primary && !server.witness {
+                let this = this.clone();
+                let id = id.clone();
+                row = row.child(dialog::confirm_button(
+                    format!("witness-{id}"),
+                    "Make witness",
+                    format!("Make {} a witness?", server.name),
+                    "It keeps voting, so the cluster can still decide who takes over when another server goes offline, but it stops running services, databases and backup copies. They move to the other servers. Use this for a small server that only breaks ties.",
+                    busy,
+                    theme,
+                    move |cx| {
+                        let id = id.clone();
+                        let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.set_witness(&id, true).await.map(Some), |_, _| {}));
+                    },
+                ));
+            }
         }
         if !guarded {
             row = row.child(if server.me {

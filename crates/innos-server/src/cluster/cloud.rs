@@ -66,6 +66,7 @@ pub async fn adopt(
     store: &Store,
     accounts: Option<&Accounts>,
     secrets: &Secrets,
+    local: bool,
 ) -> Result<()> {
     let key = data_dir.join("device.key");
     if let Some(old) = read(&key)?
@@ -99,7 +100,9 @@ pub async fn adopt(
         }
     }
     if store.mode().await? == Mode::Setup {
-        store.set_mode(Mode::Cloud).await?;
+        store
+            .set_mode(if local { Mode::Local } else { Mode::Cloud })
+            .await?;
         remove(&data_dir.join("setup-code"))?;
         tracing::info!("using the cluster's innaticalCloud link");
     }

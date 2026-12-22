@@ -11,7 +11,7 @@ use innos::{
 
 pub use innos::store::{Cell, Touched};
 
-pub const TABLES: [(&str, &str); 19] = [
+pub const TABLES: [(&str, &str); 24] = [
     ("link", "id"),
     ("users", "id"),
     ("members", "email"),
@@ -27,6 +27,11 @@ pub const TABLES: [(&str, &str); 19] = [
     ("vault_keys", "id"),
     ("secrets", "id"),
     ("vault_cloud", "id"),
+    ("named_vaults", "name"),
+    ("keyrings", "user_id"),
+    ("locked_vaults", "id"),
+    ("locked_keys", "id"),
+    ("locked_items", "id"),
     ("update_schedule", "id"),
     ("backup_service_policies", "service"),
     ("backup_target", "id"),

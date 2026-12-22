@@ -107,6 +107,30 @@ impl Docker {
         timeout(TIMEOUT, request).await.map_err(|e| failed(&e))?
     }
 
+    pub async fn log_stream(&self, id: &str, query: &str) -> Result<hyper::body::Incoming> {
+        let failed = |e: &dyn std::fmt::Display| crate::failed::docker(e.to_string());
+        let request = async {
+            let stream = UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| failed(&e))?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| failed(&e))?;
+            tokio::spawn(connection);
+            let path = format!("/containers/{id}/logs?{query}");
+            let request = Request::get(&path)
+                .header("host", "docker")
+                .body(Empty::<Bytes>::new())
+                .map_err(|e| failed(&e))?;
+            let response = sender.send_request(request).await.map_err(|e| failed(&e))?;
+            if !response.status().is_success() {
+                return Err(failed(&format!("{path}: {}", response.status())));
+            }
+            Ok(response.into_body())
+        };
+        timeout(TIMEOUT, request).await.map_err(|e| failed(&e))?
+    }
+
     pub async fn ping(&self) -> Result<()> {
         self.get::<serde_json::Value>("/version").await.map(drop)
     }

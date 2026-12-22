@@ -118,6 +118,14 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let data_dir = base.data_dir.clone();
     let store = base.store.clone();
     innos_server::store::migrate(&store).await?;
+    let applied = data_dir.join("setup-code-from-config");
+    if let Some(code) = &config.setup_code
+        && fs::read_to_string(&applied).ok().as_deref() != Some(code.trim())
+        && auth::setup_code(&data_dir)?.is_some()
+    {
+        innos::write_private(&data_dir.join("setup-code"), &format!("{}\n", code.trim()))?;
+        innos::write_private(&applied, code.trim())?;
+    }
     if auth::setup_code(&data_dir)?.is_some() {
         tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
     }
@@ -136,6 +144,20 @@ async fn serve(config: Config) -> Result<(), Failure> {
     }
     let remote = Remote::new(base.cloud.clone(), store.clone(), &data_dir);
     tokio::spawn(remote.clone().keep_checking());
+    if let Some(cloud) = &config.cloud {
+        remote.claim_for(cloud.owner.clone(), cloud.address.clone());
+    }
+    if let Some(token) = &config.developer_token
+        && let Err(error) = innos_server::access::keep_dev_token(&store, "Terraform", token).await
+    {
+        tracing::warn!(%error, "adding the developer token from the config");
+    }
+    if config.developer_token.is_some()
+        && config.cloud.is_none()
+        && store.mode().await? == Mode::Setup
+    {
+        store.set_mode(Mode::Local).await?;
+    }
     let pruned = store.clone();
     tokio::spawn(async move {
         let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -163,6 +185,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
         config.cluster_listen,
         config.cluster_advertise.clone(),
     );
+    if config.witness {
+        cluster.be_witness();
+    }
     cluster.serve_services(services.clone());
     cluster.watch_cloud(remote.clone());
     let embeds = Arc::new(innos_server::embeds::Embeds::new(
@@ -177,6 +202,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
     cluster.replicate(&store, Some(innos::accounts::Accounts::system()));
     cluster.resume().await;
     cluster.join_when_made();
+    if let Some(setup) = &config.cluster {
+        cluster.bootstrap(setup.name.clone(), setup.secret.clone(), setup.join.clone());
+    }
     let sync = Arc::new(innos_server::sync::Syncer::new(
         &data_dir,
         &config.files_root,
@@ -289,12 +317,21 @@ fn hosting(
     tokio::spawn(innos_server::deploy::run::keep_deployed(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_databases(node.clone()));
     tokio::spawn(innos_server::deploy::jobs::keep_jobs(node.clone()));
+    tokio::spawn(innos_server::logbook::keep_collecting(node.clone()));
+    tokio::spawn(innos_server::logbook::keep_shipping(node.clone()));
     if config.desktop_user.is_none() {
         tokio::spawn(innos_server::packages::keep_checked(node.clone()));
         tokio::spawn(innos_server::packages::keep_updated(node.clone()));
     }
     tokio::spawn(innos_server::mesh::keep_meshed(node.clone()));
     tokio::spawn(innos_server::entry::keep_entry(node.clone()));
+    tokio::spawn(innos_server::provision::keep_provisioned(
+        node.clone(),
+        innos_server::provision::Provision {
+            tailscale_auth_key: config.tailscale_auth_key.clone(),
+            entry: config.entry && !config.witness,
+        },
+    ));
     let remote = node.remote.clone();
     let tls = node.tailscale.tls.clone();
     tokio::spawn(node.tailscale.clone().run());

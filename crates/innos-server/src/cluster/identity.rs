@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path, sync::Arc};
 
-use aws_lc_rs::{digest, rand};
+use aws_lc_rs::{digest, hmac, rand};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -213,18 +213,52 @@ impl Token {
     }
 }
 
+pub const MIN_BOOTSTRAP_SECRET: usize = 32;
+
+pub fn proof(secret: &str, step: &str, ca: &str, node: u64) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    URL_SAFE_NO_PAD.encode(hmac::sign(&key, format!("innos-join\n{step}\n{ca}\n{node}").as_bytes()))
+}
+
+pub fn proven(secret: &str, step: &str, ca: &str, node: u64, given: &str) -> bool {
+    let Ok(given) = URL_SAFE_NO_PAD.decode(given) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    hmac::verify(&key, format!("innos-join\n{step}\n{ca}\n{node}").as_bytes(), &given).is_ok()
+}
+
 #[derive(Debug)]
 pub struct Pinned {
-    ca: String,
+    ca: Option<String>,
+    seen: std::sync::Mutex<Option<String>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl Pinned {
     pub fn client_config(ca: &str) -> Result<Arc<ClientConfig>> {
+        Self::config(Arc::new(Self {
+            ca: Some(ca.to_owned()),
+            seen: std::sync::Mutex::default(),
+            provider: provider(),
+        }))
+    }
+
+    // Trusts whichever cluster answers; the caller must prove it with the join secret.
+    pub fn first_seen() -> Result<(Arc<ClientConfig>, Arc<Self>)> {
         let verifier = Arc::new(Self {
-            ca: ca.to_owned(),
+            ca: None,
+            seen: std::sync::Mutex::default(),
             provider: provider(),
         });
+        Ok((Self::config(verifier.clone())?, verifier))
+    }
+
+    pub fn seen(&self) -> Option<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn config(verifier: Arc<Self>) -> Result<Arc<ClientConfig>> {
         let mut config = ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(AppError::internal)?
@@ -233,6 +267,24 @@ impl Pinned {
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
+    }
+
+    fn issued_by(
+        &self,
+        ca: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.clone().into_owned()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
+            .build()
+            .map_err(|e| rustls::Error::General(e.to_string()))?
+            .verify_server_cert(end_entity, &[], server_name, ocsp_response, now)
     }
 }
 
@@ -245,20 +297,21 @@ impl ServerCertVerifier for Pinned {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        let unknown = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let Some(pinned) = &self.ca else {
+            for ca in intermediates {
+                if let Ok(verified) = self.issued_by(ca, end_entity, server_name, ocsp_response, now) {
+                    *self.seen.lock().unwrap() = Some(fingerprint(ca));
+                    return Ok(verified);
+                }
+            }
+            return Err(unknown);
+        };
         let ca = intermediates
             .iter()
-            .find(|cert| fingerprint(cert) == self.ca)
-            .ok_or(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ))?;
-        let mut roots = RootCertStore::empty();
-        roots.add(ca.clone().into_owned()).map_err(|_| {
-            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-        })?;
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
-            .build()
-            .map_err(|e| rustls::Error::General(e.to_string()))?
-            .verify_server_cert(end_entity, &[], server_name, ocsp_response, now)
+            .find(|cert| fingerprint(cert) == *pinned)
+            .ok_or(unknown)?;
+        self.issued_by(ca, end_entity, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -296,6 +349,17 @@ impl ServerCertVerifier for Pinned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_proofs_are_bound_to_the_secret_cluster_step_and_server() {
+        let made = proof("secret", "join", "ca", 7);
+        assert!(proven("secret", "join", "ca", 7, &made));
+        assert!(!proven("other", "join", "ca", 7, &made));
+        assert!(!proven("secret", "joined", "ca", 7, &made));
+        assert!(!proven("secret", "join", "elsewhere", 7, &made));
+        assert!(!proven("secret", "join", "ca", 8, &made));
+        assert!(!proven("secret", "join", "ca", 7, "not base64!"));
+    }
 
     #[test]
     fn tokens_survive_a_round_trip_and_reject_junk() {

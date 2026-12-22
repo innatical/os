@@ -59,6 +59,12 @@ impl From<&str> for Cell {
     }
 }
 
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Cell::Text(text)
+    }
+}
+
 impl From<i64> for Cell {
     fn from(n: i64) -> Self {
         Cell::Int(n)
@@ -177,7 +183,7 @@ impl Store {
     }
 
     fn person_tables(&self) -> Vec<&'static str> {
-        let mut tables = vec!["home_layouts", "windows", "looks"];
+        let mut tables = vec!["home_layouts", "windows", "looks", "keyrings", "locked_keys"];
         tables.extend(self.3.read().unwrap().iter().copied());
         tables
     }
@@ -340,7 +346,8 @@ impl Store {
                 .bind(id)
                 .fetch_optional(&self.0)
                 .await?
-                .flatten(),
+                .flatten()
+                .filter(|hash: &String| !hash.is_empty()),
         )
     }
 
@@ -555,6 +562,63 @@ impl Store {
         .bind(user)
         .fetch_optional(&self.0)
         .await?)
+    }
+
+    pub async fn user_by_cloud_id(&self, cloud_id: &str) -> Result<Option<User>> {
+        Ok(
+            sqlx::query_as("SELECT id, username, role FROM users WHERE cloud_id = $1")
+                .bind(cloud_id)
+                .fetch_optional(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn cloud_id_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar::<_, Option<String>>("SELECT cloud_id FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.0)
+                .await?
+                .flatten(),
+        )
+    }
+
+    pub async fn set_cloud_id(&self, id: &str, cloud_id: Option<&str>) -> Result<bool> {
+        let done = sqlx::query("UPDATE users SET cloud_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(cloud_id)
+            .execute(&self.0)
+            .await?
+            .rows_affected()
+            > 0;
+        if done {
+            self.touched("users", "id", id);
+        }
+        Ok(done)
+    }
+
+    pub async fn create_linked_user(
+        &self,
+        username: &str,
+        role: &str,
+        cloud_id: &str,
+    ) -> Result<Option<User>> {
+        Ok(sqlx::query_as(
+            "INSERT INTO users (id, username, password_hash, role, created_at, cloud_id)
+             VALUES ($1, $2, '', $3, unixepoch(), $4) ON CONFLICT DO NOTHING
+             RETURNING id, username, role",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(username)
+        .bind(role)
+        .bind(cloud_id)
+        .fetch_optional(&self.0)
+        .await
+        .inspect(|user: &Option<User>| {
+            if let Some(user) = user {
+                self.touched("users", "id", user.id.as_str());
+            }
+        })?)
     }
 
     pub async fn user_named(&self, username: &str) -> Result<Option<User>> {

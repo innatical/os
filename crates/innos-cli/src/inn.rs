@@ -34,6 +34,8 @@ On a server (with sudo):
 Deploying to a cluster:
   inn os plan <file>    Show what a deploy file would change
   inn os apply <file>   Apply a deploy file
+  inn os logs <service> [-f]
+                        Print a service's logs from every server in the cluster
 
 Building apps:
   inn os sdk <command>  See `inn os sdk help`
@@ -42,7 +44,7 @@ Building apps:
 Server commands take --config <file> to use a config other than /etc/innos/config.json.
 ";
 
-const OS_COMMANDS: [&str; 14] = [
+const OS_COMMANDS: [&str; 15] = [
     "install",
     "update",
     "connect",
@@ -56,6 +58,7 @@ const OS_COMMANDS: [&str; 14] = [
     "secret",
     "plan",
     "apply",
+    "logs",
     "--config",
 ];
 
@@ -133,6 +136,7 @@ pub async fn run() -> ExitCode {
         }
         "plan" | "apply" => finish(crate::deploy::run(&command, rest).await),
         "secret" => finish(crate::secret::run(rest).await),
+        "logs" => finish(crate::logs::run(rest).await),
         "version" => {
             println!("{}", innos::VERSION);
             ExitCode::SUCCESS

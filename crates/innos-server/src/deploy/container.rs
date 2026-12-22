@@ -509,15 +509,17 @@ impl Container {
     }
 
     pub fn secret_problems(&self, secrets: &[String]) -> Vec<String> {
+        let names: Vec<&str> = secrets.iter().map(|s| super::env_name(s)).collect();
+        let secrets = &names;
         let mut problems = Vec::new();
         for (key, value) in &self.env {
-            if secrets.contains(key) {
+            if secrets.contains(&key.as_str()) {
                 problems.push(format!(
                     "{key} is already a secret, so it's set for you. Take it out of env."
                 ));
             }
             for used in references(value) {
-                if !secrets.iter().any(|s| s == used) && used != COPY && used != COPIES {
+                if !secrets.iter().any(|s| *s == used) && used != COPY && used != COPIES {
                     problems.push(format!(
                         "{key} uses ${{{used}}}, but {used} isn't one of this service's secrets."
                     ));
@@ -533,7 +535,7 @@ impl Container {
                 );
             }
             for used in used {
-                if !secrets.iter().any(|s| s == used) {
+                if !secrets.iter().any(|s| *s == used) {
                     problems.push(format!(
                         "The registry password uses ${{{used}}}, but {used} isn't one of this service's secrets."
                     ));

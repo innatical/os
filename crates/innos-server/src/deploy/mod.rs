@@ -34,6 +34,8 @@ pub struct Spec {
     pub servers: Option<crate::autoscale::Servers>,
     #[serde(default)]
     pub jobs: BTreeMap<String, JobSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +67,8 @@ pub struct ServiceSpec {
     pub surge: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub logins: BTreeMap<String, Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,25 @@ impl ServiceSpec {
 }
 
 impl Spec {
+    pub fn project_of(&self, name: &str) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|(_, members)| members.contains(name))
+            .map(|(project, _)| project.as_str())
+    }
+
+    pub fn lookup<'a>(&'a self, name: &'a str) -> crate::vaults::Lookup<'a> {
+        let database = self
+            .services
+            .get(name)
+            .is_some_and(|s| s.database.is_some());
+        crate::vaults::Lookup {
+            service: name,
+            from: self.jobs.get(name).and_then(|job| job.from.as_deref()),
+            project: (!database).then(|| self.project_of(name)).flatten(),
+        }
+    }
+
     pub fn users(&self) -> impl Iterator<Item = (&String, &[String], &BTreeMap<String, Grant>)> {
         self.services
             .iter()
@@ -211,6 +234,9 @@ pub enum Placement {
 
 impl Placement {
     pub fn allows(&self, server: &plan::Server) -> bool {
+        if server.witness {
+            return false;
+        }
         match self {
             Placement::Any => !server.entry_only && !server.draining,
             Placement::Primary => server.primary,
@@ -253,6 +279,46 @@ struct File {
     #[serde(default)]
     jobs: BTreeMap<String, jobs::RawJob>,
     servers: Option<crate::autoscale::RawServers>,
+    #[serde(default)]
+    projects: BTreeMap<String, RawProject>,
+    deploy: Option<RawTrust>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTrust {
+    github: Option<GithubTrust>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubTrust {
+    pub owners: BTreeMap<String, u64>,
+    #[serde(default = "default_audience")]
+    pub audience: String,
+    #[serde(default = "default_branches")]
+    pub branches: Vec<String>,
+}
+
+fn default_audience() -> String {
+    "innos".into()
+}
+
+fn default_branches() -> Vec<String> {
+    vec!["main".into()]
+}
+
+pub fn github_trust(root: &str) -> Option<GithubTrust> {
+    let file: toml::Table = toml::from_str(root).ok()?;
+    let trust = file.get("deploy")?.get("github")?.clone();
+    trust.try_into().ok()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProject {
+    #[serde(default)]
+    members: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -293,6 +359,7 @@ struct RawService {
     secrets: Vec<String>,
     #[serde(default)]
     domains: Vec<String>,
+    tunnel: Option<String>,
     #[serde(default)]
     databases: RawUses,
     image: Option<String>,
@@ -369,6 +436,7 @@ impl RawService {
             group: self.group,
             secrets: self.secrets,
             domains: self.domains,
+            tunnel: self.tunnel,
             databases: self.databases,
             reached_by: self.reached_by,
             numbered: self.numbered,
@@ -435,6 +503,254 @@ pub(super) enum RawPlacement {
     Many(Vec<String>),
 }
 
+const PROJECT_SECTIONS: [&str; 3] = ["services", "databases", "jobs"];
+
+pub fn declared_projects(root: &str) -> BTreeSet<String> {
+    toml::from_str::<toml::Table>(root)
+        .ok()
+        .and_then(|file| file.get("projects")?.as_table().cloned())
+        .map(|projects| projects.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn known_projects(root: &str, stored: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    let mut known = declared_projects(root);
+    known.extend(stored);
+    known
+}
+
+pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, Vec<Problem>> {
+    if projects.is_empty() && declared_projects(root).is_empty() {
+        return Ok(root.to_owned());
+    }
+    let mut merged: toml::Table =
+        toml::from_str(root).map_err(|error| vec![Problem::file(error.message())])?;
+    let cluster_databases: BTreeSet<String> = merged
+        .get("databases")
+        .and_then(|d| d.as_table())
+        .map(|d| d.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut members: BTreeMap<String, toml::value::Array> = BTreeMap::new();
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    for section in PROJECT_SECTIONS {
+        for name in merged
+            .get(section)
+            .and_then(|s| s.as_table())
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name)
+        {
+            owners.insert(name.clone(), "the cluster file".into());
+        }
+    }
+    let mut problems = Vec::new();
+    for (project, source) in projects {
+        let file: toml::Table = match toml::from_str(source) {
+            Ok(file) => file,
+            Err(error) => {
+                problems.push(Problem::file(format!(
+                    "The {project} project: {}",
+                    error.message()
+                )));
+                continue;
+            }
+        };
+        for (section, entries) in file {
+            if section == "logins" {
+                add_logins(&mut merged, &cluster_databases, project, &entries, &mut problems);
+                continue;
+            }
+            let Some(entries) = entries
+                .as_table()
+                .filter(|_| PROJECT_SECTIONS.contains(&section.as_str()))
+            else {
+                problems.push(Problem::file(format!(
+                    "The {project} project can only have services, databases, jobs and logins, not {section}."
+                )));
+                continue;
+            };
+            for (name, entry) in entries {
+                if let Some(other) = owners.get(name) {
+                    problems.push(Problem::service(
+                        name,
+                        format!("{name} is already in {other}."),
+                    ));
+                    continue;
+                }
+                owners.insert(name.clone(), format!("the {project} project"));
+                members
+                    .entry(project.clone())
+                    .or_default()
+                    .push(toml::Value::String(name.clone()));
+                if let Some(table) = merged
+                    .entry(section.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                {
+                    table.insert(name.clone(), entry.clone());
+                }
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    if !projects.is_empty() {
+        let table = merged
+            .entry("projects")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(table) = table.as_table_mut() {
+            for project in projects.keys() {
+                table
+                    .entry(project.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            }
+        }
+    }
+    if let Some(declared) = merged.get_mut("projects").and_then(|p| p.as_table_mut()) {
+        for (project, entry) in declared.iter_mut() {
+            if let Some(entry) = entry.as_table_mut() {
+                match members.remove(project) {
+                    Some(names) => entry.insert("members".into(), toml::Value::Array(names)),
+                    None => entry.remove("members"),
+                };
+            }
+        }
+    }
+    toml::to_string(&merged).map_err(|error| vec![Problem::file(error.to_string())])
+}
+
+fn add_logins(
+    merged: &mut toml::Table,
+    cluster_databases: &BTreeSet<String>,
+    project: &str,
+    entries: &toml::Value,
+    problems: &mut Vec<Problem>,
+) {
+    let Some(entries) = entries.as_table() else {
+        problems.push(Problem::file(format!(
+            "The {project} project's logins go under the database they're for, like [logins.main]."
+        )));
+        return;
+    };
+    for (database, logins) in entries {
+        if !cluster_databases.contains(database) {
+            problems.push(Problem::file(format!(
+                "The {project} project can only add logins to the cluster file's databases, and {database} isn't one."
+            )));
+            continue;
+        }
+        let Some(logins) = logins.as_table() else {
+            problems.push(Problem::file(format!(
+                "The {project} project's logins for {database} need names, like [logins.{database}] reports = \"shop\"."
+            )));
+            continue;
+        };
+        let target = merged
+            .get_mut("databases")
+            .and_then(|d| d.get_mut(database))
+            .and_then(|d| d.as_table_mut())
+            .map(|d| {
+                d.entry("logins")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            })
+            .and_then(|l| l.as_table_mut());
+        let Some(target) = target else {
+            continue;
+        };
+        for (login, grant) in logins {
+            if target.contains_key(login) {
+                problems.push(Problem::service(
+                    database,
+                    format!("{database} already has a login called {login}."),
+                ));
+                continue;
+            }
+            target.insert(login.clone(), grant.clone());
+        }
+    }
+}
+
+pub fn claims(
+    spec: &Spec,
+    sources: &BTreeMap<String, String>,
+    held: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, Vec<Problem>> {
+    let mut wanted: Vec<(&str, String, String, String)> = Vec::new();
+    for (name, service) in &spec.services {
+        if let Some(project) = spec.project_of(name) {
+            for (database, grant) in &service.databases {
+                wanted.push((project, database.clone(), grant.database.clone(), name.clone()));
+            }
+        }
+    }
+    for (name, job) in &spec.jobs {
+        if let Some(project) = spec.project_of(name) {
+            for (database, grant) in &job.databases {
+                wanted.push((project, database.clone(), grant.database.clone(), name.clone()));
+            }
+        }
+    }
+    for (project, source) in sources {
+        for (database, name) in project_logins(source) {
+            wanted.push((project, database.clone(), name, database));
+        }
+    }
+    let mut claims = held.clone();
+    let mut problems = Vec::new();
+    for (project, database, name, who) in wanted {
+        if spec.project_of(&database) == Some(project) {
+            continue;
+        }
+        let key = format!("{database}/{name}");
+        match claims.get(&key) {
+            Some(owner) if owner != project => problems.push(Problem::service(
+                &who,
+                format!("{name} in {database} belongs to the {owner} project."),
+            )),
+            Some(_) => {}
+            None => {
+                claims.insert(key, project.to_owned());
+            }
+        }
+    }
+    if problems.is_empty() { Ok(claims) } else { Err(problems) }
+}
+
+pub fn project_logins(source: &str) -> Vec<(String, String)> {
+    let Ok(file) = toml::from_str::<toml::Table>(source) else {
+        return Vec::new();
+    };
+    file.get("logins")
+        .and_then(|l| l.as_table())
+        .into_iter()
+        .flatten()
+        .filter_map(|(database, logins)| Some((database, logins.as_table()?)))
+        .flat_map(|(database, logins)| {
+            logins.values().filter_map(move |grant| {
+                let name = match grant {
+                    toml::Value::String(name) => name.clone(),
+                    toml::Value::Table(full) => full.get("name")?.as_str()?.to_owned(),
+                    _ => return None,
+                };
+                Some((database.clone(), name))
+            })
+        })
+        .collect()
+}
+
+pub fn project_names(source: &str) -> BTreeSet<String> {
+    toml::from_str::<toml::Table>(source)
+        .map(|file| {
+            PROJECT_SECTIONS
+                .iter()
+                .filter_map(|section| file.get(*section)?.as_table())
+                .flat_map(|entries| entries.keys().cloned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
     let file: File = toml::from_str(text).map_err(|error| vec![Problem::file(error.message())])?;
     let mut problems = Vec::new();
@@ -494,16 +810,21 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
     }
     let users = services
         .iter()
-        .map(|(name, s)| (name, s.database.is_some(), &s.databases))
-        .chain(jobs.iter().map(|(name, j)| (name, false, &j.databases)));
-    for (name, is_database, databases) in users {
+        .map(|(name, s)| (name, s.database.is_some(), &s.databases, None))
+        .chain(
+            jobs.iter()
+                .map(|(name, j)| (name, false, &j.databases, j.from.as_ref())),
+        );
+    for (name, is_database, databases, from) in users {
         for (used, grant) in databases {
             match services.get(used) {
                 Some(other)
                     if !is_database
                         && let Some(db) = &other.database =>
                 {
-                    if let Some(message) = grant_problem(db.engine, name, grant) {
+                    if let Some(message) = grant_problem(db.engine, name, grant)
+                        && from.is_none_or(|from| grant_problem(db.engine, from, grant).is_some())
+                    {
                         problems.push(Problem::service(name, message));
                     }
                     let owner = services
@@ -568,12 +889,42 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                 None
             }
         });
+    if let Some(RawTrust { github: Some(github) }) = &file.deploy
+        && (github.owners.is_empty() || github.branches.is_empty() || github.audience.is_empty())
+    {
+        problems.push(Problem::file(
+            "[deploy.github] needs at least one owner and branch, and an audience that isn't empty. List owners with their GitHub ID, like owners = { acme = 1234 }.",
+        ));
+    }
+    let mut projects = BTreeMap::new();
+    for (name, RawProject { members }) in file.projects {
+        if crate::services::valid_name(&name) {
+            projects.insert(name, members);
+        } else {
+            problems.push(Problem::file(format!(
+                "{name} isn't a valid project name. Use lowercase letters, numbers and dashes."
+            )));
+        }
+    }
+    let spec = Spec {
+        services,
+        servers,
+        jobs,
+        projects,
+    };
+    let mut tokens: BTreeMap<Option<&str>, &str> = BTreeMap::new();
+    for (name, service) in &spec.services {
+        if let Some(secret) = &service.tunnel
+            && tokens.insert(spec.project_of(name), secret).is_some_and(|other| other != secret)
+        {
+            problems.push(Problem::service(
+                name,
+                "Each project has one tunnel, so its services must use the same secret for it.",
+            ));
+        }
+    }
     if problems.is_empty() {
-        Ok(Spec {
-            services,
-            servers,
-            jobs,
-        })
+        Ok(spec)
     } else {
         Err(problems)
     }
@@ -720,12 +1071,8 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     if !raw.secrets.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Secrets only apply to your own services. Store services take settings instead.");
     }
-    for secret in &raw.secrets {
-        if !valid_secret(secret) {
-            problem(&format!(
-                "The secret {secret} isn't a valid name. Use capital letters, numbers and underscores."
-            ));
-        }
+    for message in secret_problems(&raw.secrets) {
+        problem(&message);
     }
     let mut domains: Vec<String> = raw
         .domains
@@ -741,6 +1088,21 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     }
     domains.sort();
     domains.dedup();
+    let tunnel = match raw.tunnel.as_deref() {
+        None => None,
+        Some(value) => match value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
+            Some(secret) if valid_secret(secret) => {
+                if domains.is_empty() {
+                    problem("A tunnel publishes the service's domains, so list them in domains.");
+                }
+                Some(secret.to_owned())
+            }
+            _ => {
+                problem("Set tunnel to the secret holding a Cloudflare API token, like \"${CLOUDFLARE_TOKEN}\".");
+                None
+            }
+        },
+    };
     let databases = uses(name, raw.databases, &mut problem);
     if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Only your own services can use databases.");
@@ -768,6 +1130,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             numbered: raw.numbered,
             surge: stateless && !raw.numbered && raw.surge != Some(false),
             logins: BTreeMap::new(),
+            tunnel,
         }),
         _ => Err(problems),
     }
@@ -1137,6 +1500,36 @@ pub fn valid_domain(domain: &str) -> bool {
             .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
 }
 
+pub fn env_name(secret: &str) -> &str {
+    secret.split_once('/').map_or(secret, |(_, name)| name)
+}
+
+pub fn valid_secret_ref(secret: &str) -> bool {
+    match secret.split_once('/') {
+        Some((vault, name)) => crate::services::valid_name(vault) && valid_secret(name),
+        None => valid_secret(secret),
+    }
+}
+
+pub fn secret_problems(secrets: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    let unique: BTreeSet<&String> = secrets.iter().collect();
+    for secret in unique {
+        if !valid_secret_ref(secret) {
+            problems.push(format!(
+                "The secret {secret} isn't a valid name. Use capital letters, numbers and underscores, and a vault's name before a slash to take it from that vault, like shop/API_KEY."
+            ));
+        } else if !seen.insert(env_name(secret)) {
+            problems.push(format!(
+                "Two secrets would both be called {}. Keep one of them.",
+                env_name(secret)
+            ));
+        }
+    }
+    problems
+}
+
 pub fn valid_secret(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with(|c: char| c.is_ascii_digit())
@@ -1162,6 +1555,129 @@ pub(crate) fn duration(text: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_files_written_by_terraform() {
+        let spec = parse_toml(
+            "[databases]\n[databases.main]\ncopies = 2\nengine = 'postgres'\nsynchronous = true\nversion = '18'\n\n\
+             [jobs]\n[jobs.migrate]\nbefore = ['api']\ncommand = ['bin/migrate']\nfrom = 'api'\n\n\
+             [services]\n[services.api]\ncopies = 2\nimage = 'ghcr.io/acme/api:3'\nport = 8080\nsecrets = ['API_KEY']\n\n\
+             [services.api.databases]\nmain = 'shop'\n",
+        )
+        .unwrap();
+        assert_eq!(spec.services["api"].copies, 2);
+        assert!(spec.services["main"].synchronous);
+        assert!(spec.jobs["migrate"].before.contains("api"));
+    }
+
+    #[test]
+    fn jobs_from_a_service_share_its_redis() {
+        let spec = parse_toml(
+            "[databases.cache]\nengine = 'redis'\n\n\
+             [services.api]\nimage = 'api'\nport = 3000\ndatabases = ['cache']\n\n\
+             [jobs.migrate]\nfrom = 'api'\ncommand = ['migrate']\nbefore = ['api']\n",
+        )
+        .unwrap();
+        assert!(spec.jobs["migrate"].databases.contains_key("cache"));
+    }
+
+    #[test]
+    fn undeclared_projects_add_logins_and_own_the_names_they_use() {
+        let root = "[deploy.github]\nowners = { acme = 7 }\n\n[databases.main]\nengine = 'postgres'\n";
+        assert_eq!(
+            github_trust(root).unwrap(),
+            GithubTrust {
+                owners: BTreeMap::from([("acme".to_owned(), 7)]),
+                audience: "innos".into(),
+                branches: vec!["main".into()],
+            }
+        );
+        let shop = "[services.api]\nbackground = true\nimage = 'api'\ndatabases = { main = 'shop' }\n\n\
+                    [logins.main]\nshop-reader = { name = 'shop', access = 'read' }\n";
+        let projects = BTreeMap::from([("shop".to_owned(), shop.to_owned())]);
+        let spec = parse_toml(&merge(root, &projects).unwrap()).unwrap();
+        assert_eq!(spec.project_of("api"), Some("shop"));
+        assert_eq!(spec.logins("main")["shop-reader"].database, "shop");
+        let claims = claims(&spec, &projects, &BTreeMap::new()).unwrap();
+        assert_eq!(claims["main/shop"], "shop");
+
+        let thief = "[services.peek]\nbackground = true\nimage = 'peek'\ndatabases = { main = 'shop' }\n";
+        let both = BTreeMap::from([
+            ("shop".to_owned(), shop.to_owned()),
+            ("thief".to_owned(), thief.to_owned()),
+        ]);
+        let spec = parse_toml(&merge(root, &both).unwrap()).unwrap();
+        let refused = super::claims(&spec, &both, &claims).unwrap_err();
+        assert!(refused[0].message.contains("belongs to the shop project"), "{refused:?}");
+        let alone = BTreeMap::from([("thief".to_owned(), thief.to_owned())]);
+        let spec = parse_toml(&merge(root, &alone).unwrap()).unwrap();
+        assert!(super::claims(&spec, &alone, &claims).is_err(), "names stay owned after the owner leaves");
+
+        let doubled = BTreeMap::from([
+            ("shop".to_owned(), shop.to_owned()),
+            ("other".to_owned(), "[logins.main]\nshop-reader = 'other'\n".to_owned()),
+        ]);
+        assert!(merge(root, &doubled).is_err());
+        let elsewhere = BTreeMap::from([("x".to_owned(), "[logins.nope]\nr = 'x'\n".to_owned())]);
+        assert!(merge(root, &elsewhere).is_err());
+        assert!(parse_toml("[deploy.github]\nowners = []\n").is_err());
+    }
+
+    #[test]
+    fn merges_project_files_into_the_cluster_file() {
+        let root = "[projects.shop]\n\n[databases.main]\nengine = 'postgres'\n";
+        assert_eq!(declared_projects(root), BTreeSet::from(["shop".to_owned()]));
+        assert!(parse_toml(root).unwrap().projects.contains_key("shop"));
+
+        let shop = "[services.api]\nimage = 'ghcr.io/acme/api:1'\nport = 8080\ndatabases = { main = 'shop' }\n\n\
+                    [jobs.migrate]\nfrom = 'api'\ncommand = ['migrate']\nbefore = ['api']\n";
+        assert_eq!(
+            project_names(shop),
+            BTreeSet::from(["api".to_owned(), "migrate".to_owned()])
+        );
+        let merged = merge(
+            root,
+            &BTreeMap::from([("shop".to_owned(), shop.to_owned())]),
+        )
+        .unwrap();
+        let spec = parse_toml(&merged).unwrap();
+        assert_eq!(spec.project_of("api"), Some("shop"));
+        assert_eq!(spec.project_of("main"), None);
+        let job = spec.lookup("migrate");
+        assert_eq!((job.from, job.project), (Some("api"), Some("shop")));
+        assert!(spec.services.contains_key("main"));
+        assert!(spec.services.contains_key("api"));
+        assert!(spec.jobs.contains_key("migrate"));
+
+        let clash = merge(
+            root,
+            &BTreeMap::from([(
+                "shop".to_owned(),
+                "[databases.main]\nengine = 'redis'\n".to_owned(),
+            )]),
+        )
+        .unwrap_err();
+        assert_eq!(clash[0].message, "main is already in the cluster file.");
+
+        let both = merge(
+            "[projects.a]\n[projects.b]\n",
+            &BTreeMap::from([
+                ("a".to_owned(), "[services.web]\nimage = 'a'\n".to_owned()),
+                ("b".to_owned(), "[services.web]\nimage = 'b'\n".to_owned()),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(both[0].message, "web is already in the a project.");
+
+        let servers = merge(
+            root,
+            &BTreeMap::from([("shop".to_owned(), "[servers]\nmax = 3\n".to_owned())]),
+        )
+        .unwrap_err();
+        assert!(servers[0].message.contains("not servers"));
+        assert!(parse_toml("[projects.Bad]\n").is_err());
+        assert!(parse_toml("[projects.shop]\nimage = 'x'\n").is_err());
+    }
 
     #[test]
     fn databases_have_their_own_logins() {

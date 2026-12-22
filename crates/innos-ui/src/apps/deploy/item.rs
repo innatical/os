@@ -27,6 +27,7 @@ use crate::{
 };
 
 const KEEP: usize = 40;
+const LOG_LINES: usize = 2000;
 const TINTS: [u32; 3] = [0, 0x7c3aed, 0x0d9488];
 
 pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyElement {
@@ -128,12 +129,47 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .into_any_element()
 }
 
+type Found = HashMap<String, Result<Vec<LogLine>, api::ApiError>>;
+
 pub struct Logs {
     item: DeployedItem,
-    lines: HashMap<String, Result<Vec<LogLine>, api::ApiError>>,
+    lines: Found,
+    history: Option<Result<Vec<LogLine>, api::ApiError>>,
     paused: bool,
+    showing_history: bool,
     filter: Entity<TextInput>,
     _poll: Task<()>,
+}
+
+fn newest(lines: &[LogLine]) -> Option<String> {
+    lines.iter().map(|l| &l.at).max().cloned()
+}
+
+fn merged(
+    had: Option<Result<Vec<LogLine>, api::ApiError>>,
+    found: Result<Vec<LogLine>, api::ApiError>,
+) -> Result<Vec<LogLine>, api::ApiError> {
+    match (had, found) {
+        (Some(Ok(old)), Ok(new)) => Ok(appended(old, new)),
+        (Some(Ok(old)), Err(_)) if !old.is_empty() => Ok(old),
+        (_, found) => found,
+    }
+}
+
+fn appended(mut old: Vec<LogLine>, new: Vec<LogLine>) -> Vec<LogLine> {
+    let newest = old.iter().map(|l| l.at.clone()).max();
+    for line in new {
+        let fresh = match &newest {
+            Some(newest) => line.at > *newest || (line.at == *newest && !old.contains(&line)),
+            None => true,
+        };
+        if fresh {
+            old.push(line);
+        }
+    }
+    old.sort_by(|a, b| a.at.cmp(&b.at));
+    old.drain(..old.len().saturating_sub(LOG_LINES));
+    old
 }
 
 impl Logs {
@@ -152,32 +188,64 @@ impl Logs {
         });
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((api, item, paused)) = this.update(cx, |this, cx| {
+                let Ok((api, item, paused, history, live)) = this.update(cx, |this, cx| {
+                    let history = this.showing_history.then(|| {
+                        this.history
+                            .as_ref()
+                            .and_then(|found| found.as_ref().ok())
+                            .and_then(|lines| newest(lines))
+                    });
+                    let live: HashMap<String, String> = this
+                        .lines
+                        .iter()
+                        .filter_map(|(id, found)| Some((id.clone(), newest(found.as_ref().ok()?)?)))
+                        .collect();
                     (
                         cx.global::<Session>().api.clone(),
                         this.item.clone(),
                         this.paused,
+                        history,
+                        live,
                     )
                 }) else {
                     break;
                 };
-                if !paused {
-                    let up: Vec<_> = item.servers.iter().filter(|s| s.up).cloned().collect();
-                    let results = futures::future::join_all(
-                        up.iter().map(|s| api.service_logs(&item.name, &s.id, 200)),
-                    )
-                    .await;
-                    let found: HashMap<String, _> =
-                        up.into_iter().map(|s| s.id).zip(results).collect();
-                    if this
-                        .update(cx, |this, cx| {
-                            this.lines = found;
+                let updated = match (paused, history) {
+                    (true, _) => Ok(()),
+                    (false, Some(since)) => {
+                        let tail = if since.is_some() { 2000 } else { 500 };
+                        let found = api.service_history(&item.name, tail, since.as_deref()).await;
+                        this.update(cx, |this, cx| {
+                            if this.showing_history {
+                                this.history = Some(merged(this.history.take(), found));
+                                cx.notify();
+                            }
+                        })
+                    }
+                    (false, None) => {
+                        let up: Vec<_> = item.servers.iter().filter(|s| s.up).cloned().collect();
+                        let results = futures::future::join_all(up.iter().map(|s| {
+                            let since = live.get(&s.id).map(String::as_str);
+                            let tail = if since.is_some() { 1000 } else { 200 };
+                            api.service_logs(&item.name, &s.id, tail, since)
+                        }))
+                        .await;
+                        this.update(cx, |this, cx| {
+                            let mut had = std::mem::take(&mut this.lines);
+                            this.lines = up
+                                .into_iter()
+                                .zip(results)
+                                .map(|(server, found)| {
+                                    let lines = merged(had.remove(&server.id), found);
+                                    (server.id, lines)
+                                })
+                                .collect();
                             cx.notify();
                         })
-                        .is_err()
-                    {
-                        break;
                     }
+                };
+                if updated.is_err() {
+                    break;
                 }
                 crate::poll::wait(Duration::from_secs(3), cx).await;
             }
@@ -185,7 +253,9 @@ impl Logs {
         Self {
             item,
             lines: HashMap::new(),
+            history: None,
             paused: false,
+            showing_history: false,
             filter,
             _poll: poll,
         }
@@ -199,27 +269,51 @@ impl Logs {
 impl Render for Logs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let up: Vec<_> = self.item.servers.iter().filter(|s| s.up).cloned().collect();
-        let many = up.len() > 1;
-        let mut lines: Vec<(LogLine, String, Color)> = Vec::new();
-        let mut failed = None;
-        for (index, server) in up.iter().enumerate() {
-            let tint = if TINTS[index % 3] == 0 {
+        let history = self.showing_history;
+        let tint = |index: usize| {
+            if TINTS[index % 3] == 0 {
                 theme.primary
             } else {
                 Color::hex(TINTS[index % 3])
-            };
-            match self.lines.get(&server.id) {
-                Some(Ok(found)) => lines.extend(
-                    found
-                        .iter()
-                        .cloned()
-                        .map(|l| (l, server.name.clone(), tint)),
-                ),
-                Some(Err(error)) => failed = Some(error_text(error)),
-                None => {}
             }
-        }
+        };
+        let up: Vec<_> = self.item.servers.iter().filter(|s| s.up).cloned().collect();
+        let mut lines: Vec<(LogLine, String, Color)> = Vec::new();
+        let mut failed = None;
+        let many = if history {
+            match &self.history {
+                Some(Ok(found)) => {
+                    let mut servers: Vec<&str> = found.iter().map(|l| l.server.as_str()).collect();
+                    servers.sort();
+                    servers.dedup();
+                    lines.extend(found.iter().cloned().map(|l| {
+                        let index = servers.iter().position(|s| *s == l.server).unwrap_or(0);
+                        let name = l.server_name.clone();
+                        (l, name, tint(index))
+                    }));
+                    servers.len() > 1
+                }
+                Some(Err(error)) => {
+                    failed = Some(error_text(error));
+                    false
+                }
+                None => false,
+            }
+        } else {
+            for (index, server) in up.iter().enumerate() {
+                match self.lines.get(&server.id) {
+                    Some(Ok(found)) => lines.extend(
+                        found
+                            .iter()
+                            .cloned()
+                            .map(|l| (l, server.name.clone(), tint(index))),
+                    ),
+                    Some(Err(error)) => failed = Some(error_text(error)),
+                    None => {}
+                }
+            }
+            up.len() > 1
+        };
         lines.sort_by(|a, b| a.0.at.cmp(&b.0.at));
         let needle = self.filter.read(cx).value().trim().to_lowercase();
         let shown: Vec<_> = lines
@@ -233,6 +327,21 @@ impl Render for Logs {
             .items_center()
             .gap_2()
             .child(div().w(px(176.)).child(self.filter.clone()))
+            .child(
+                button("history", "", Variant::Ghost, Size::Small, &theme)
+                    .text_color(if history { theme.primary } else { theme.mist })
+                    .child(
+                        icon("clock-rotate-left")
+                            .size(px(12.))
+                            .text_color(if history { theme.primary } else { theme.mist }),
+                    )
+                    .child("History")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.showing_history = !history;
+                        this.history = None;
+                        cx.notify();
+                    })),
+            )
             .child(
                 button("follow", "", Variant::Ghost, Size::Small, &theme)
                     .text_color(theme.mist)
@@ -258,6 +367,10 @@ impl Render for Logs {
             let text = failed.unwrap_or_else(|| {
                 if !needle.is_empty() {
                     "No lines match.".into()
+                } else if history && self.history.is_none() {
+                    "Loading\u{2026}".into()
+                } else if history {
+                    "Nothing logged in the last 7 days.".into()
                 } else if up.is_empty() {
                     "It isn't running anywhere right now.".into()
                 } else {
@@ -272,14 +385,18 @@ impl Render for Logs {
                     .child(text),
             );
         } else {
+            let project = format!("innos-{}-", self.item.name);
             for (line, server, tint) in shown {
                 let at = line.at.get(11..19).unwrap_or("\u{2014}").to_owned();
-                let service = line
-                    .service
+                let container = line
+                    .container
+                    .strip_prefix(&project)
+                    .unwrap_or(&line.container);
+                let service = container
                     .rsplit_once('-')
                     .filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit()))
-                    .map(|(s, _)| s.to_owned())
-                    .unwrap_or_else(|| line.service.clone());
+                    .map_or(container, |(s, _)| s)
+                    .to_owned();
                 body = body.child(
                     div()
                         .flex()

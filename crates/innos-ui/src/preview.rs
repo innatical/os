@@ -134,7 +134,7 @@ impl Preview {
                     self.accent = (self.accent + 1) % ACCENTS.len();
                 }
                 let dark = if key == "d" { !theme.dark } else { theme.dark };
-                cx.set_global(Theme::new(ACCENTS[self.accent], dark));
+                crate::theme::set(Theme::new(ACCENTS[self.accent], dark), cx);
                 cx.refresh_windows();
             }
             "h" | "l" | "w" => self.dock.update(cx, |dock, cx| {
@@ -182,7 +182,7 @@ fn sample_clips() -> Vec<crate::ClipItem> {
         app,
     };
     vec![
-        clip(1, "https://innatical.com/docs/shell/clipboard", 0, false, None),
+        clip(1, "https://innatical.com/docs/desktop/clipboard", 0, false, None),
         crate::ClipItem {
             id: 2,
             text: None,

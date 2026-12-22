@@ -150,11 +150,11 @@ pub fn run(args: &[String]) {
             reauth: None,
             pick_file: None,
             reload: None,
-            shell: Some(Rc::new(move |_, body| {
+            compositor: Some(Rc::new(move |_, body| {
                 let reply = answer(&mut all.borrow_mut(), body);
                 Box::pin(async move { reply })
             })),
-            shell_on: None,
+            compositor_on: None,
             drops: None,
             view: View::Desktop,
         });

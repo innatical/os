@@ -307,8 +307,8 @@ mod tests {
                 reauth: None,
                 pick_file: None,
                 reload: None,
-                shell: None,
-                shell_on: None,
+                compositor: None,
+                compositor_on: None,
                 drops: None,
                 view: View::Desktop,
             })

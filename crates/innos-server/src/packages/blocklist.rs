@@ -2,7 +2,7 @@ use std::{
     cmp::Ordering,
     fs,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::RwLock,
     time::{Duration, Instant},
 };
 
@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::{Manager, compare_versions};
-use innos::revoke::Revocations;
+use innos::ship::{self, Manifest, Project};
 
-pub const CONTEXT: &[u8] = b"innos/packages/v1\n";
-const URL: &str = "https://cloud.innatical.com/desktop/packages";
+const FILE: &str = "packages.json";
+const LIMIT: u64 = 4 << 20;
 const RECHECK: Duration = Duration::from_secs(3600);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 const SKEW: u64 = 24 * 3600;
@@ -116,27 +116,31 @@ pub fn parse_installed(text: &str) -> Vec<(String, String)> {
 }
 
 pub struct Blocklist {
-    revocations: Arc<Revocations>,
+    data_dir: PathBuf,
     dir: PathBuf,
-    url: String,
     list: RwLock<Option<List>>,
     checked: Mutex<Option<Instant>>,
 }
 
+/// The release that carries a list: its signed manifest, the signature and the list itself.
+pub struct Published {
+    pub manifest: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub list: Vec<u8>,
+}
+
 impl Blocklist {
-    pub fn new(dir: PathBuf, revocations: Arc<Revocations>) -> Self {
+    pub fn new(dir: PathBuf, data_dir: PathBuf) -> Self {
         let blocklist = Self {
-            revocations,
+            data_dir,
             dir,
-            url: URL.into(),
             list: RwLock::new(None),
             checked: Mutex::default(),
         };
-        if let (Ok(raw), Ok(signature)) = (
-            fs::read(blocklist.dir.join("blocklist.json")),
-            fs::read(blocklist.dir.join("blocklist.sig")),
-        ) {
-            match blocklist.open(&raw, &signature, innos::now()) {
+        let read = |name: &str| fs::read(blocklist.dir.join(name));
+        if let (Ok(manifest), Ok(signature), Ok(list)) = (read("manifest.json"), read("manifest.json.sig"), read(FILE)) {
+            let saved = Published { manifest, signature, list };
+            match blocklist.open(&saved, innos::now()) {
                 Ok(list) => *blocklist.list.write().unwrap() = Some(list),
                 Err(error) => tracing::warn!(error, "ignoring the saved package blocklist"),
             }
@@ -148,12 +152,24 @@ impl Blocklist {
         self.list.read().unwrap().clone()
     }
 
-    fn open(&self, raw: &[u8], signature: &[u8], now: u64) -> Result<List, String> {
-        if !self.revocations.signed(CONTEXT, raw, signature) {
+    fn open(&self, published: &Published, now: u64) -> Result<List, String> {
+        let updater = Project::Packages.updater("stable", Some(&self.data_dir))?;
+        if !updater.trusted(&published.manifest, &published.signature) {
             return Err("package blocklist: bad signature".into());
         }
+        let manifest = Manifest::parse(&published.manifest).map_err(|e| format!("package blocklist: {e}"))?;
+        let signed = manifest
+            .files
+            .get(FILE)
+            .filter(|_| manifest.name == Project::Packages.name())
+            .ok_or("package blocklist: not a package blocklist")?;
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &published.list);
+        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        if !hex.eq_ignore_ascii_case(&signed.sha256) {
+            return Err("package blocklist: the list doesn't match its manifest".into());
+        }
         let list: List =
-            serde_json::from_slice(raw).map_err(|e| format!("package blocklist: {e}"))?;
+            serde_json::from_slice(&published.list).map_err(|e| format!("package blocklist: {e}"))?;
         if list.kind != "packages" {
             return Err("package blocklist: not a package blocklist".into());
         }
@@ -163,8 +179,8 @@ impl Blocklist {
         Ok(list)
     }
 
-    pub fn accept(&self, raw: &[u8], signature: &[u8], now: u64) -> Result<bool, String> {
-        let list = self.open(raw, signature, now)?;
+    pub fn accept(&self, published: &Published, now: u64) -> Result<bool, String> {
+        let list = self.open(published, now)?;
         if let Some(known) = self.list() {
             if list.issued < known.issued {
                 return Err("package blocklist: older than the list already seen".into());
@@ -174,7 +190,11 @@ impl Blocklist {
             }
         }
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        for (name, data) in [("blocklist.sig", signature), ("blocklist.json", raw)] {
+        for (name, data) in [
+            ("manifest.json.sig", &published.signature),
+            (FILE, &published.list),
+            ("manifest.json", &published.manifest),
+        ] {
             let part = self.dir.join(format!("{name}.part"));
             fs::write(&part, data).map_err(|e| e.to_string())?;
             fs::rename(part, self.dir.join(name)).map_err(|e| e.to_string())?;
@@ -194,9 +214,20 @@ impl Blocklist {
             return Ok(false);
         }
         *checked = Some(Instant::now());
-        let raw = innos::release::get(&format!("{}.json", self.url)).await?;
-        let signature = innos::release::get(&format!("{}.sig", self.url)).await?;
-        self.accept(&raw, &signature, innos::now())
+        let data_dir = self.data_dir.clone();
+        let published = ship::blocking(move || {
+            let updater = Project::Packages.updater("stable", Some(&data_dir))?;
+            let pointer = updater.pointer().map_err(|e| e.to_string())?;
+            let signed = updater.signed(&pointer.version).map_err(|e| e.to_string())?;
+            let list = ship::fetch(&updater, &signed.manifest, FILE, LIMIT)?;
+            Ok(Published {
+                manifest: signed.bytes,
+                signature: signed.signature,
+                list,
+            })
+        })
+        .await?;
+        self.accept(&published, innos::now())
     }
 }
 

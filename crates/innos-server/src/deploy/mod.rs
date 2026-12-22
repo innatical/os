@@ -929,7 +929,7 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             "Set copies = 2 so there's a standby to wait for.",
         ));
     }
-    let shell = RawService {
+    let service = RawService {
         image: Some(database.image().unwrap_or("none").to_owned()),
         on: raw.on,
         copies: Some(RawCopies::Fixed(copies.clamp(1, MAX_COPIES))),
@@ -939,7 +939,7 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
         background: true,
         ..RawService::default()
     };
-    match check(name, shell) {
+    match check(name, service) {
         Ok(service) if problems.is_empty() => Ok(ServiceSpec {
             source: Source::Database,
             heal_after,

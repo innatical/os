@@ -1,5 +1,5 @@
 [Unit]
-Description=innaticalOS shell
+Description=innaticalOS desktop
 After=systemd-user-sessions.service getty@tty1.service innos.service innos-gpu.service
 Wants=innos.service
 Conflicts=getty@tty1.service

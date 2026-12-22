@@ -42,6 +42,7 @@ pub fn nonce(secret: &str) -> String {
 pub struct Visitor {
     pub account_id: String,
     pub email: Option<String>,
+    pub username: Option<String>,
     pub auth_at: Option<i64>,
     pub access: Option<String>,
 }
@@ -105,6 +106,7 @@ impl Keys {
         Some(Visitor {
             account_id: claims["sub"].as_str()?.to_owned(),
             email: claims["email"].as_str().map(str::to_lowercase),
+            username: claims["username"].as_str().map(str::to_owned),
             auth_at: claims["auth_time"].as_i64(),
             access: claims["access"]
                 .as_str()

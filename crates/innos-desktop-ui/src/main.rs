@@ -60,9 +60,9 @@ fn design(args: Vec<String>) {
             let start = args.get(1).cloned();
             let dark = args.iter().any(|a| a == "dark");
             if let Some(accent) = args.iter().skip(2).find(|a| *a != "dark" && *a != "light") {
-                cx.set_global(ui::Theme::new(ui::Accent::named(accent), dark));
+                ui::theme::set(ui::Theme::new(ui::Accent::named(accent), dark), cx);
             } else if dark {
-                cx.set_global(ui::Theme::new(ui::Accent::INNDIGO, true));
+                ui::theme::set(ui::Theme::new(ui::Accent::INNDIGO, true), cx);
             }
             cx.open_window(options, move |_, cx| cx.new(|cx| GalleryPreview::new(start.as_deref(), cx)))
                 .detach_and_log_err(cx);

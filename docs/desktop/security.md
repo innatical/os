@@ -12,7 +12,7 @@ innos's sockets are in `/run/innos/seat/`, root only. systemd hands them over wi
 | `session.sock` | One person's desktop | Act as that person |
 | diskd socket | The live system's sign-in screen | Drive `innos-diskd` |
 
-- `session.sock` exists only from sign-in until systemd connects it. That connection is the session's only way in, so running the shell's programs by hand gets nothing.
+- `session.sock` exists only from sign-in until systemd connects it. That connection is the session's only way in, so running the desktop's programs by hand gets nothing.
 - A desktop refuses anyone else's token.
 - Signing out, or innos stopping, ends the session.
 

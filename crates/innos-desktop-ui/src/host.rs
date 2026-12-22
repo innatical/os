@@ -269,11 +269,11 @@ pub fn run(url: String) -> Result<()> {
         let api = api::Api::new(&format!("http://{HOST}"), http.clone());
         let requests = bridge.clone();
         let subscribe = listeners.clone();
-        let shell: ui::session::ShellRequest = Rc::new(move |view, body| {
+        let compositor: ui::session::CompositorRequest = Rc::new(move |view, body| {
             let answer = requests.request(view, body);
             Box::pin(async move { answer.await.unwrap_or_else(|_| Err("the compositor went away".into())) })
         });
-        let (files, picks) = (api.clone(), shell.clone());
+        let (files, picks) = (api.clone(), compositor.clone());
         cx.set_global(Session {
             api,
             host: "localhost".into(),
@@ -282,8 +282,8 @@ pub fn run(url: String) -> Result<()> {
                 Box::pin(ui::picker::pick_bytes(files.clone(), picks.clone(), accept, multiple))
             })),
             reload: None,
-            shell: Some(shell),
-            shell_on: Some(Rc::new(move |view, listener| subscribe.borrow_mut().push((view, listener)))),
+            compositor: Some(compositor),
+            compositor_on: Some(Rc::new(move |view, listener| subscribe.borrow_mut().push((view, listener)))),
             drops: None,
             view: View::Desktop,
         });

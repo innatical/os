@@ -1,15 +1,12 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
-use aws_lc_rs::{
-    digest,
-    signature::{ML_DSA_65, UnparsedPublicKey},
-};
+use aws_lc_rs::digest;
 use axum::{
     Router,
     extract::{Path as UrlPath, State},
@@ -17,51 +14,38 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use http_body_util::{BodyExt, Limited};
-use hyper::{Uri, body::Bytes};
-use serde::Deserialize;
-use tokio::time::{interval, timeout};
+use hyper::body::Bytes;
+use tokio::time::interval;
 
 use crate::port::host_name;
 
 use innos::{
-    cloud::{Http, allowed_url, http_client},
     error::{AppError, Result},
-    revoke::Revocations,
-    store::{Mode, Store},
+    ship::{self, Manifest, Project, Version},
     update::{self, Channel},
 };
 
-const CONTEXT: &[u8] = b"innos/ui/v1\n";
-const MAX_MANIFEST: usize = 256 * 1024;
-const MAX_SIGNATURE: usize = 8 * 1024;
-const MAX_FILE: usize = 32 * 1024 * 1024;
-const MAX_TOTAL: usize = 128 * 1024 * 1024;
-const MAX_FILES: usize = 1000;
-const TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FILE: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL: u64 = 128 * 1024 * 1024;
+const MAX_FILES: usize = 100;
 const TICK: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(6 * 3600);
 const ENTRY: &str = "boot.js";
-const CDN: &str = "https://cdn.os.innatical.com";
+const CDN: &str = "https://cdn.innatical.com";
+const MANIFEST: &str = "manifest.json";
+const SIGNATURE: &str = "manifest.json.sig";
 pub const BUNDLED: &str = "/usr/local/share/innos/server-ui";
 
-#[derive(Deserialize)]
-struct Build {
-    base: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    built: u64,
-    files: BTreeMap<String, String>,
-}
-
 struct Bundle {
-    built: u64,
+    version: Version,
     channel: Channel,
     files: HashMap<String, Bytes>,
     tag: String,
+}
+
+/// Only interfaces from this server's release line (the `YY.WW` of `YY.WW.N`) speak its API.
+fn on_this_line(version: &Version) -> bool {
+    Version::parse(innos::VERSION).is_some_and(|server| server.core[..2] == version.core[..2])
 }
 
 fn tag(stamp: impl std::fmt::Display) -> String {
@@ -69,31 +53,15 @@ fn tag(stamp: impl std::fmt::Display) -> String {
 }
 
 pub struct ServerUi {
-    url: String,
     local: bool,
     dir: PathBuf,
-    revocations: Arc<Revocations>,
     data_dir: PathBuf,
-    http: Http,
-    store: Store,
     bundle: RwLock<Option<Arc<Bundle>>>,
     checked: Mutex<Option<Instant>>,
 }
 
 impl ServerUi {
-    pub fn new(
-        url: &str,
-        local: Option<&Path>,
-        extra_ca: Option<&[u8]>,
-        store: Store,
-        data_dir: &Path,
-        bundled: Option<&Path>,
-        revocations: Arc<Revocations>,
-    ) -> Result<Arc<Self>, String> {
-        let url = url.trim_end_matches('/').to_owned();
-        if !allowed_url(&url) {
-            return Err(format!("desktop_url: {url} must use https"));
-        }
+    pub fn new(local: Option<&Path>, data_dir: &Path, bundled: Option<&Path>) -> Result<Arc<Self>, String> {
         let local = local
             .map(unsigned)
             .transpose()
@@ -102,21 +70,16 @@ impl ServerUi {
             tracing::warn!("loading the desktop unsigned from a local build");
         }
         let dir = data_dir.join("desktop");
-        let withdrawn = |bundle: &Bundle| {
-            revocations
-                .known()
-                .is_some_and(|revoked| revoked.desktop(bundle.built))
-        };
         let usable = |found: Result<Option<Bundle>>, what: &str| match found {
-            Ok(bundle) => bundle.filter(|bundle| !withdrawn(bundle)),
+            Ok(bundle) => bundle,
             Err(error) => {
                 tracing::warn!(%error, "ignoring the {what} interface");
                 None
             }
         };
-        let saved = usable(load(&revocations.primary(), &dir), "saved");
+        let saved = usable(load(data_dir, &dir), "saved").filter(|bundle| on_this_line(&bundle.version));
         let shipped = bundled
-            .and_then(|path| usable(load(&revocations.primary(), path), "bundled"))
+            .and_then(|path| usable(load(data_dir, path), "bundled"))
             .map(|bundle| Bundle {
                 channel: update::channel(data_dir),
                 ..bundle
@@ -127,17 +90,13 @@ impl ServerUi {
                 [saved, shipped]
                     .into_iter()
                     .flatten()
-                    .max_by_key(|bundle| bundle.built)
+                    .max_by(|a, b| a.version.cmp(&b.version))
             })
             .map(Arc::new);
         Ok(Arc::new(Self {
-            url,
             local: pinned,
             dir,
-            revocations,
             data_dir: data_dir.to_owned(),
-            http: http_client(extra_ca)?,
-            store,
             bundle: RwLock::new(bundle),
             checked: Mutex::default(),
         }))
@@ -155,22 +114,23 @@ impl ServerUi {
         self.local
     }
 
-    pub fn shell(&self, frames: &str) -> Option<Response> {
+    /// Where the release this server serves is published, for pages loaded through the relay.
+    pub fn published(&self) -> Option<String> {
+        let bundle = self.current()?;
+        (!self.local).then(|| format!("{}/{}", Project::ServerUi.url(), bundle.version))
+    }
+
+    pub fn serve(&self, frames: &str) -> Option<Response> {
         self.current().map(|_| page("/desktop", "'self'", frames))
     }
 
     pub fn file(&self, path: &str, seen: Option<&str>) -> Option<Response> {
         let bundle = self.current()?;
         let data = bundle.files.get(path)?.clone();
-        let cache = if path.starts_with("assets/") {
-            "public, max-age=31536000, immutable"
-        } else {
-            "no-cache"
-        };
         let tag = &bundle.tag;
         let headers = [
             (header::CONTENT_TYPE, kind(path).to_owned()),
-            (header::CACHE_CONTROL, cache.to_owned()),
+            (header::CACHE_CONTROL, "no-cache".to_owned()),
             (header::ETAG, tag.clone()),
         ];
         if seen.is_some_and(|seen| seen.split(',').any(|t| t.trim() == tag)) {
@@ -186,17 +146,13 @@ impl ServerUi {
         let mut every = interval(TICK);
         loop {
             every.tick().await;
-            let wait = if self.ready() && self.url.starts_with("https://") {
-                FRESH
-            } else {
-                TICK
-            };
+            let wait = if self.ready() { FRESH } else { TICK };
             let due = self
                 .checked
                 .lock()
                 .unwrap()
                 .is_none_or(|at| at.elapsed() + TICK / 2 >= wait);
-            if !due || !matches!(self.store.mode().await, Ok(Mode::Local | Mode::Setup)) {
+            if !due {
                 continue;
             }
             *self.checked.lock().unwrap() = Some(Instant::now());
@@ -207,95 +163,60 @@ impl ServerUi {
     }
 
     async fn refresh(&self) -> Result<()> {
-        let revoked = self
-            .revocations
-            .fresh()
-            .await
-            .map_err(AppError::Innatical)?;
-        if self
-            .current()
-            .is_some_and(|bundle| revoked.desktop(bundle.built))
-        {
+        let channel = update::channel(&self.data_dir);
+        let current = self.current();
+        let following = current
+            .as_ref()
+            .filter(|bundle| bundle.channel == channel)
+            .map(|bundle| bundle.version.to_string());
+        let held = current.as_ref().map(|bundle| bundle.version.to_string());
+        let (data_dir, dir) = (self.data_dir.clone(), self.dir.clone());
+        let found = ship::blocking(move || {
+            let updater = Project::ServerUi
+                .updater(ship::channel_name(channel), Some(&data_dir))?
+                .accept(|release| release.parsed_version().is_ok_and(|version| on_this_line(&version)))
+                .current(following.as_deref());
+            let pointer = updater.pointer().map_err(|e| e.to_string())?;
+            let revoked = held
+                .as_deref()
+                .and_then(Version::parse)
+                .is_some_and(|held| pointer.is_revoked(&held));
+            let Some(release) = updater.newest().map_err(|e| e.to_string())? else {
+                return Ok((revoked, None));
+            };
+            let signed = updater.signed(&release.version).map_err(|e| e.to_string())?;
+            check_manifest(&signed.manifest)?;
+            let mut files = HashMap::new();
+            let mut total = 0;
+            for name in signed.manifest.files.keys() {
+                let data = ship::fetch(&updater, &signed.manifest, name, MAX_FILE)?;
+                total += data.len() as u64;
+                if total > MAX_TOTAL {
+                    return Err("the desktop is too large".into());
+                }
+                files.insert(name.clone(), Bytes::from(data));
+            }
+            save(&dir, &signed.bytes, &signed.signature, &files, channel).map_err(|e| e.to_string())?;
+            let version = signed.manifest.parsed_version()?;
+            Ok((revoked, Some((version, files))))
+        })
+        .await
+        .map_err(AppError::Innatical)?;
+        let (revoked, fetched) = found;
+        if revoked {
             tracing::warn!("the saved desktop was withdrawn");
             *self.bundle.write().unwrap() = None;
         }
-        let channel = update::channel(&self.data_dir);
-        let base = self.base(channel).await?;
-        let raw = self.fetch(&base, "manifest.json", MAX_MANIFEST).await?;
-        let signature = self.fetch(&base, "manifest.sig", MAX_SIGNATURE).await?;
-        let manifest = open(&self.revocations.primary(), &raw, &signature)?;
-        if revoked.desktop(manifest.built) {
-            return Err(AppError::Innatical(
-                "the published desktop was withdrawn".into(),
-            ));
+        if let Some((version, files)) = fetched {
+            tracing::info!(%version, ?channel, "desktop updated");
+            *self.bundle.write().unwrap() = Some(Arc::new(Bundle {
+                tag: tag(&version),
+                version,
+                channel,
+                files,
+            }));
         }
-        if self
-            .current()
-            .is_some_and(|b| b.channel == channel && b.built >= manifest.built)
-        {
-            return Ok(());
-        }
-        let mut files = HashMap::new();
-        let mut total = 0;
-        for (name, hash) in &manifest.files {
-            let data = self.fetch(&base, name, MAX_FILE).await?;
-            total += data.len();
-            if total > MAX_TOTAL {
-                return Err(AppError::Innatical("desktop is too large".into()));
-            }
-            check(name, hash, &data)?;
-            files.insert(name.clone(), data);
-        }
-        let dir = self.dir.clone();
-        let (raw_copy, signature_copy, saved) = (raw.clone(), signature.clone(), files.clone());
-        tokio::task::spawn_blocking(move || {
-            save(&dir, &raw_copy, &signature_copy, &saved, channel)
-        })
-        .await
-        .map_err(AppError::internal)??;
-        let built = manifest.built;
-        *self.bundle.write().unwrap() = Some(Arc::new(Bundle {
-            built,
-            channel,
-            files,
-            tag: tag(built),
-        }));
-        tracing::info!(built, ?channel, "desktop updated");
         Ok(())
-    }
-
-    async fn base(&self, channel: Channel) -> Result<String> {
-        let url = match channel.segment() {
-            "" => self.url.clone(),
-            segment => format!("{}/{segment}", self.url),
-        };
-        let raw = self.fetch(&url, "build", MAX_MANIFEST).await?;
-        let build: Build = serde_json::from_slice(&raw)
-            .map_err(|e| AppError::Innatical(format!("desktop build: {e}")))?;
-        let base = build.base.trim_end_matches('/').to_owned();
-        if !allowed_url(&base) {
-            return Err(AppError::Innatical(format!(
-                "desktop build: {base} must use https"
-            )));
-        }
-        Ok(base)
-    }
-
-    async fn fetch(&self, base: &str, name: &str, limit: usize) -> Result<Bytes> {
-        let failed = |e: &dyn std::fmt::Display| AppError::Innatical(format!("{name}: {e}"));
-        let uri: Uri = format!("{base}/{name}").parse().map_err(|e| failed(&e))?;
-        let fetch = async {
-            let response = self.http.get(uri).await.map_err(|e| failed(&e))?;
-            if response.status() != StatusCode::OK {
-                return Err(failed(&response.status()));
-            }
-            Limited::new(response.into_body(), limit)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|e| failed(&e))
-        };
-        timeout(TIMEOUT, fetch).await.map_err(|e| failed(&e))?
     }
 }
 
@@ -313,11 +234,11 @@ async fn home(State(ui): State<Arc<ServerUi>>, headers: HeaderMap) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(host_name)
         .map_or("'none'".to_owned(), |host| format!("https://{host}:*"));
-    ui.shell(&frames).unwrap_or_else(waiting)
+    ui.serve(&frames).unwrap_or_else(waiting)
 }
 
 async fn welcome(State(ui): State<Arc<ServerUi>>) -> Response {
-    ui.shell("'none'").unwrap_or_else(waiting)
+    ui.serve("'none'").unwrap_or_else(waiting)
 }
 
 async fn file(
@@ -358,7 +279,7 @@ const CANVAS: &str = "html, body { margin: 0; height: 100%; overflow: hidden; ba
     @keyframes spin { to { transform: rotate(360deg); } } \
     @media (prefers-reduced-motion: reduce) { #loading i { animation-duration: 3s; } }";
 
-fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response {
+fn ui_page(title: &str, base: &str, sources: &str, frames: &str) -> Response {
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -374,8 +295,8 @@ fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response 
 </html>
 "#
     );
-    let connect = if sources == "'self'" {
-        "'self'".to_owned()
+    let connect = if sources.starts_with("'self'") {
+        sources.to_owned()
     } else {
         format!("'self' {sources}")
     };
@@ -405,49 +326,17 @@ fn shell_page(title: &str, base: &str, sources: &str, frames: &str) -> Response 
 
 pub fn page(base: &str, sources: &str, frames: &str) -> Response {
     let title = format!("{} - innaticalOS", crate::dav::escape(&crate::cluster::host_name()));
-    shell_page(&title, base, &format!("{sources} {CDN}"), frames)
+    ui_page(&title, base, &format!("{sources} {CDN}"), frames)
 }
 
-pub fn cloud_base(origin: &str, channel: Channel) -> String {
-    match channel.segment() {
-        "" => format!("{origin}/desktop"),
-        segment => format!("{origin}/desktop/{segment}"),
+fn check_manifest(manifest: &Manifest) -> Result<(), String> {
+    if manifest.name != Project::ServerUi.name() {
+        return Err(format!("the desktop manifest is for {}", manifest.name));
     }
-}
-
-fn open(key: &[u8], raw: &[u8], signature: &[u8]) -> Result<Manifest> {
-    let invalid = |why: &str| AppError::Innatical(format!("desktop manifest: {why}"));
-    let mut message = CONTEXT.to_vec();
-    message.extend_from_slice(raw);
-    UnparsedPublicKey::new(&ML_DSA_65, key)
-        .verify(&message, signature)
-        .map_err(|_| invalid("bad signature"))?;
-    let manifest: Manifest = serde_json::from_slice(raw).map_err(|e| invalid(&e.to_string()))?;
-    if manifest.files.len() > MAX_FILES {
-        return Err(invalid("too many files"));
+    if manifest.is_private() || manifest.files.len() > MAX_FILES || !manifest.files.contains_key(ENTRY) {
+        return Err("the desktop manifest isn't a usable desktop".into());
     }
-    if !manifest.files.contains_key(ENTRY) {
-        return Err(invalid("missing the entry files"));
-    }
-    for (name, hash) in &manifest.files {
-        let hex = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
-        if !safe(name) || !hex {
-            return Err(invalid(name));
-        }
-    }
-    Ok(manifest)
-}
-
-fn safe(name: &str) -> bool {
-    name.len() <= 200
-        && name.split('/').count() <= 2
-        && name.split('/').all(|part| {
-            !part.is_empty()
-                && !part.starts_with('.')
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
+    Ok(())
 }
 
 fn check(name: &str, hash: &str, data: &[u8]) -> Result<()> {
@@ -481,37 +370,46 @@ fn unsigned(dir: &Path) -> Result<Bundle> {
         .unwrap_or_default()
         .as_nanos();
     Ok(Bundle {
-        built: u64::MAX,
+        version: Version::parse("0.0.0-local").expect("a valid version"),
         channel: Channel::Dev,
         files,
         tag: tag(started),
     })
 }
 
-fn load(key: &[u8], dir: &Path) -> Result<Option<Bundle>> {
-    let raw = match fs::read(dir.join("manifest.json")) {
+/// A saved or bundled copy: the release's signed manifest beside its files.
+fn load(data_dir: &Path, dir: &Path) -> Result<Option<Bundle>> {
+    let raw = match fs::read(dir.join(MANIFEST)) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let signature = fs::read(dir.join("manifest.sig"))?;
-    let manifest = open(key, &raw, &signature)?;
+    let signature = fs::read(dir.join(SIGNATURE))?;
+    let updater = Project::ServerUi
+        .updater("stable", Some(data_dir))
+        .map_err(AppError::Innatical)?;
+    if !updater.trusted(&raw, &signature) {
+        return Err(AppError::Innatical("desktop manifest: bad signature".into()));
+    }
+    let manifest = Manifest::parse(&raw).map_err(AppError::Innatical)?;
+    check_manifest(&manifest).map_err(AppError::Innatical)?;
     let mut files = HashMap::new();
-    for (name, hash) in manifest.files {
-        let data = fs::read(dir.join("files").join(&name))?;
-        check(&name, &hash, &data)?;
-        files.insert(name, Bytes::from(data));
+    for (name, file) in &manifest.files {
+        let data = fs::read(dir.join("files").join(name))?;
+        check(name, &file.sha256, &data)?;
+        files.insert(name.clone(), Bytes::from(data));
     }
     let channel = match fs::read_to_string(dir.join("channel")).as_deref() {
         Ok("beta") => Channel::Beta,
         Ok("dev") => Channel::Dev,
         _ => Channel::Ga,
     };
+    let version = manifest.parsed_version().map_err(AppError::Innatical)?;
     Ok(Some(Bundle {
-        built: manifest.built,
+        tag: tag(&version),
+        version,
         channel,
         files,
-        tag: tag(manifest.built),
     }))
 }
 
@@ -530,16 +428,13 @@ fn save(
             _ => {}
         }
     }
+    fs::create_dir_all(fresh.join("files"))?;
     for (name, data) in files {
-        let path = fresh.join("files").join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, data)?;
+        fs::write(fresh.join("files").join(name), data)?;
     }
     fs::write(fresh.join("channel"), channel.segment())?;
-    fs::write(fresh.join("manifest.sig"), signature)?;
-    fs::write(fresh.join("manifest.json"), raw)?;
+    fs::write(fresh.join(SIGNATURE), signature)?;
+    fs::write(fresh.join(MANIFEST), raw)?;
     match fs::rename(dir, &old) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -568,86 +463,45 @@ fn kind(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    use std::collections::BTreeMap;
 
     use super::*;
-
-    fn signed(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32]).unwrap();
-        let mut message = CONTEXT.to_vec();
-        message.extend_from_slice(raw);
-        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
-        let len = pair.sign(&message, &mut signature).unwrap();
-        signature.truncate(len);
-        (pair.public_key().as_ref().to_vec(), signature)
-    }
 
     fn hash(data: &[u8]) -> String {
         let digest = digest::digest(&digest::SHA256, data);
         digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn manifest(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let files: BTreeMap<_, _> = files.iter().map(|(n, d)| (*n, hash(d))).collect();
-        serde_json::to_vec(&serde_json::json!({ "built": 5, "files": files })).unwrap()
+    fn manifest(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let files: BTreeMap<_, _> = files
+            .iter()
+            .map(|(n, d)| (*n, serde_json::json!({ "sha256": hash(d), "size": d.len() })))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "schema": 1, "name": name, "version": "26.50.1", "files": files })).unwrap()
     }
 
     #[test]
-    fn opens_only_signed_manifests() {
-        let raw = manifest(&[(ENTRY, b"js"), ("innos-server-ui_bg.wasm", b"wasm")]);
-        let (key, signature) = signed(&raw);
-        assert_eq!(open(&key, &raw, &signature).unwrap().built, 5);
-        let mut tampered = raw.clone();
-        tampered[2] ^= 1;
-        assert!(open(&key, &tampered, &signature).is_err());
-        let pinned = Revocations::new(None).unwrap().primary();
-        assert!(open(&pinned, &raw, &signature).is_err());
+    fn refuses_unsigned_copies() {
+        let root = std::env::temp_dir().join(format!("innos-server-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let raw = manifest("innos-server-ui", &[(ENTRY, b"js")]);
+        let files: HashMap<_, _> = [(ENTRY.to_owned(), Bytes::from("js"))].into();
+        let target = root.join("desktop");
+        save(&target, &raw, &[0; 3309], &files, Channel::Dev).unwrap();
+        assert!(load(&root, &target).is_err());
+        assert!(load(&root, &root.join("missing")).unwrap().is_none());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn refuses_unsafe_names() {
-        for name in ["../x.js", "/x.js", "a/b/c.js", ".hidden", "a//b", "x y.js"] {
-            let raw = manifest(&[
-                (ENTRY, b"js"),
-                ("innos-server-ui_bg.wasm", b"wasm"),
-                (name, b"x"),
-            ]);
-            let (key, signature) = signed(&raw);
-            assert!(open(&key, &raw, &signature).is_err(), "{name}");
-        }
-        assert!(safe("assets/index-Bx1_9.js"));
-    }
-
-    #[test]
-    fn saves_and_loads_a_bundle() {
-        let dir = std::env::temp_dir().join(format!("innos-desktop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let raw = manifest(&[
-            (ENTRY, b"js"),
-            ("innos-server-ui_bg.wasm", b"wasm"),
-            ("assets/a.woff2", b"font"),
-        ]);
-        let (key, signature) = signed(&raw);
-        let files: HashMap<_, _> = [
-            (ENTRY, "js"),
-            ("innos-server-ui_bg.wasm", "wasm"),
-            ("assets/a.woff2", "font"),
-        ]
-        .into_iter()
-        .map(|(n, d)| (n.to_owned(), Bytes::from(d)))
-        .collect();
-        let target = dir.join("desktop");
-        save(&target, &raw, &signature, &files, Channel::Ga).unwrap();
-        save(&target, &raw, &signature, &files, Channel::Dev).unwrap();
-        let bundle = load(&key, &target).unwrap().unwrap();
-        assert_eq!(bundle.files[ENTRY], Bytes::from("js"));
-        assert_eq!(bundle.channel, Channel::Dev);
-        fs::write(
-            target.join("files").join("innos-server-ui_bg.wasm"),
-            "changed",
-        )
-        .unwrap();
-        assert!(load(&key, &target).is_err());
-        fs::remove_dir_all(&dir).unwrap();
+    fn checks_what_a_manifest_holds() {
+        let good = Manifest::parse(&manifest("innos-server-ui", &[(ENTRY, b"js")])).unwrap();
+        assert!(check_manifest(&good).is_ok());
+        let other = Manifest::parse(&manifest("innos-desktop-ui", &[(ENTRY, b"js")])).unwrap();
+        assert!(check_manifest(&other).is_err());
+        let empty = Manifest::parse(&manifest("innos-server-ui", &[("x.js", b"js")])).unwrap();
+        assert!(check_manifest(&empty).is_err());
+        assert!(check("boot.js", &hash(b"js"), b"js").is_ok());
+        assert!(check("boot.js", &hash(b"js"), b"jz").is_err());
     }
 }

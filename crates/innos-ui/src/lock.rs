@@ -10,7 +10,7 @@ use crate::{
     DISPLAY,
     color::Color,
     parts::tabular,
-    shell,
+    compositor,
     theme::Theme,
     widgets::{TextInput, backdrop_blur, icon},
 };
@@ -60,7 +60,7 @@ impl LockScreen {
         self.pending = true;
         self.problem = None;
         cx.notify();
-        let unlock = shell::request(serde_json::json!({ "type": "unlock", "password": password }), cx);
+        let unlock = compositor::request(serde_json::json!({ "type": "unlock", "password": password }), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = unlock.await;
             let _ = this.update(cx, |this, cx| {

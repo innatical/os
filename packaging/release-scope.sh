@@ -17,6 +17,33 @@ case "$version" in
     *-*) betas=true ;;
     *) betas=false ;;
 esac
+core=${version%%-*}
+line=${core%.*}
+patch=${core##*.}
+contracts='crates/innos-desktop-protocol crates/innos-ui-client'
+
+if [ "$patch" = 0 ]; then
+    if [ -n "$claimed" ]; then
+        echo "$tag starts the $line line, so it releases everything: drop the +$claimed" >&2
+        exit 1
+    fi
+else
+    base=$(git tag -l "v$line.0")
+    if [ -z "$base" ] && [ "$betas" = true ]; then
+        base=$(git tag -l "v$line.0-*" | sort -V | tail -n 1)
+    fi
+    if [ -z "$base" ]; then
+        echo "$tag patches the $line line, but v$line.0 hasn't been released to start it" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2086
+    broken=$(git diff --name-only -I '^version = "' "$base" "$rev" -- $contracts)
+    if [ -n "$broken" ]; then
+        printf '%s changed since %s, so this needs a new line (just release without parts):\n%s\n' "$contracts" "$base" "$broken" >&2
+        exit 1
+    fi
+fi
+
 repo=${GITHUB_REPOSITORY:-innatical/os}
 
 releases=$(gh api "repos/$repo/releases?per_page=100")
@@ -38,32 +65,46 @@ previous() {
         sort -V -k 1,1 | tail -n 1 | cut -d ' ' -f 2
 }
 
+previous_ui() {
+    { curl -fs --retry 3 https://cdn.innatical.com/releases/os/desktop-ui/index.json || true; } | jq -r '.releases[].version' |
+        while read -r released; do
+            case "$released" in *-*) [ "$betas" = true ] || continue ;; esac
+            [ "$(printf '%s\n%s\n' "$released" "$version" | sort -V | tail -n 1)" = "$released" ] && continue
+            found=$(git tag -l "v$released" "v$released+*" | head -n 1)
+            [ -z "$found" ] || echo "$released $found"
+        done |
+        sort -V -k 1,1 | tail -n 1 | cut -d ' ' -f 2
+}
+
 common='crates/innos-(core|sdk)/|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
 server_inputs="^($common|crates/innos-(server|cli)/)"
 desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
 client_inputs='^(crates/innos-(cli|core)/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/release\.sh$|\.github/workflows/release\.yml$)'
-installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|crates/innos-core/src/os\.pub$|patches/gpui/|scripts/(gpui|icons|installer-)|rust-toolchain\.toml$|packaging/sign/|\.github/workflows/installer\.yml$)'
-elsewhere='^(docs/|dev/|just/|justfile$|compose\.yaml$|[^/]*\.md$|crates/innos-(ui|ui-client|desktop-ui|server-ui)/|docker/(native/|build-local\.sh$|cluster\.sh$|start\.sh$)|scripts/|\.github/)'
+installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|packaging/keys/(release|backup)\.pub$|innship\.toml$|scripts/installer-|rust-toolchain\.toml$|\.github/workflows/installer\.yml$)'
+ui_inputs='^(crates/innos-(ui|ui-client|desktop-ui|server-ui|look|desktop-protocol)/|docker/native/|scripts/web|rust-toolchain\.toml$|\.github/workflows/desktop-ui\.yml$)'
+elsewhere='^(docs/|dev/|just/|justfile$|compose\.yaml$|[^/]*\.md$|docker/(build-local\.sh$|cluster\.sh$|start\.sh$)|scripts/|\.github/)'
 
 unknown() {
-    grep -Ev "$elsewhere" | grep -Ev "$server_inputs" | grep -Ev "$desktop_inputs" | grep -Ev "$installer_inputs" | grep -vx Cargo.lock || true
+    grep -Ev "$elsewhere" | grep -Ev "$server_inputs" | grep -Ev "$desktop_inputs" | grep -Ev "$installer_inputs" |
+        grep -Ev "$ui_inputs" | grep -vx Cargo.lock || true
 }
 
 needed() {
-    since=$(previous "$1" "$2")
+    since=$1
     if [ -z "$since" ]; then
         echo true
         return
     fi
-    files=$(git diff --name-only "$since" "$rev")
-    if [ -n "$(printf '%s\n' "$files" | grep -E "$3")" ] || [ -n "$(printf '%s\n' "$files" | unknown)" ]; then
+    files=$(git diff --name-only "$since" "$rev" -- . ':!*Cargo.toml' ':!*Cargo.lock'
+        git diff --name-only -I '^version = "' "$since" "$rev" -- '*Cargo.toml' '*Cargo.lock')
+    if [ -n "$(printf '%s\n' "$files" | grep -E "$2")" ] || [ -n "$(printf '%s\n' "$files" | unknown)" ]; then
         echo true
         return
     fi
-    if [ -n "$4" ] && printf '%s\n' "$files" | grep -qx Cargo.lock; then
+    if [ -n "$3" ] && printf '%s\n' "$files" | grep -qx Cargo.lock; then
         lock=$(mktemp)
         git show "$since:Cargo.lock" > "$lock"
-        if git show "$rev:Cargo.lock" | python3 -I packaging/lock-affects.py "$lock" /dev/stdin $4; then
+        if git show "$rev:Cargo.lock" | python3 -I packaging/lock-affects.py "$lock" /dev/stdin $3; then
             rm -f "$lock"
             echo true
             return
@@ -73,16 +114,17 @@ needed() {
     echo false
 }
 
-server=$(needed innos-server-linux- install.sh.sig "$server_inputs" "innos-server innos-cli")
-desktop=$(needed innos-desktop-linux- install.sh.sig "$desktop_inputs" "innos-desktop innos-keyring innos-portal innos-diskd")
-installer=$(needed innos-installer.json innos-installer.json.sig "$installer_inputs" "")
+server=$(needed "$(previous innos-server-linux- innos-server-manifest.json)" "$server_inputs" "innos-server innos-cli")
+desktop=$(needed "$(previous innos-desktop-linux- innos-desktop-manifest.json)" "$desktop_inputs" "innos-desktop innos-keyring innos-portal innos-diskd")
+installer=$(needed "$(previous innos-installer- innos-installer-manifest.json)" "$installer_inputs" "")
+ui=$(needed "$(previous_ui)" "$ui_inputs" "")
 
 changed=
-for target in server desktop installer; do
+for target in server desktop installer ui; do
     eval "[ \"\$$target\" = false ] || changed=\"\$changed.$target\""
 done
 changed=${changed#.}
-if [ "$changed" = server.desktop.installer ]; then
+if [ "$patch" = 0 ] || [ "$changed" = server.desktop.installer.ui ]; then
     echo "suggest=$version"
 elif [ -n "$changed" ]; then
     echo "suggest=$version+$changed"
@@ -91,11 +133,11 @@ fi
 if [ -n "$claimed" ]; then
     for target in $(printf '%s' "$claimed" | tr . ' '); do
         case "$target" in
-            server | desktop | installer) ;;
-            *) echo "$tag names $target, but releases are for server, desktop or installer" >&2; exit 1 ;;
+            server | desktop | installer | ui) ;;
+            *) echo "$tag names $target, but releases are for server, desktop, installer or ui" >&2; exit 1 ;;
         esac
     done
-    for target in server desktop installer; do
+    for target in server desktop installer ui; do
         claims=false
         case ".$claimed." in *".$target."*) claims=true ;; esac
         eval "needs=\$$target"
@@ -106,16 +148,17 @@ if [ -n "$claimed" ]; then
         eval "$target=$claims"
     done
 else
-    server=true desktop=true installer=true
+    server=true desktop=true installer=true ui=true
 fi
 
 client=false
 if [ "$server" = true ]; then
-    client=$(needed innos-macos- install.sh.sig "$client_inputs" "innos-cli")
+    client=$(needed "$(previous innos-macos- innos-server-manifest.json)" "$client_inputs" "innos-cli")
 fi
 
 echo "server=$server"
 echo "desktop=$desktop"
 echo "client=$client"
 echo "installer=$installer"
-[ "$server" = false ] || [ "$client" = true ] || echo "client_from=$(previous innos-macos- install.sh.sig)"
+echo "ui=$ui"
+[ "$server" = false ] || [ "$client" = true ] || echo "client_from=$(previous innos-macos- innos-server-manifest.json)"

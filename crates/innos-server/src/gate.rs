@@ -74,6 +74,8 @@ struct Ask {
     headers: HeaderMap,
 }
 
+pub type Published = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 pub struct Gate {
     pub store: Store,
     pub accounts: Accounts,
@@ -82,6 +84,8 @@ pub struct Gate {
     pub cluster: Arc<Cluster>,
     pub dashboard: Router,
     pub desktop_local: bool,
+    /// Where the server UI release this server runs is published, for pages loaded through the relay.
+    pub published: Published,
     pub data_dir: PathBuf,
     pub tickets: Tickets,
     pub tailnet: watch::Receiver<Snapshot>,
@@ -320,13 +324,9 @@ impl Gate {
                 if self.desktop_local {
                     return Ok(crate::server_ui::page("/desktop", "'self'", &frames));
                 }
-                Ok(self.remote.desktop().map_or_else(
+                Ok((self.published)().map_or_else(
                     || page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"),
-                    |origin| {
-                        let channel = innos::update::channel(&self.data_dir);
-                        let base = crate::server_ui::cloud_base(&origin, channel);
-                        crate::server_ui::page(&base, &origin, &frames)
-                    },
+                    |base| crate::server_ui::page(&base, "'self'", &frames),
                 ))
             }
             None => Ok(page(StatusCode::NOT_FOUND, "Not found")),

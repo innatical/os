@@ -52,7 +52,7 @@ pub struct Computer {
     keyboard_open: bool,
     pending: bool,
     problem: Option<SharedString>,
-    /// The shell's shortcut key and clipboard settings, when running in the shell.
+    /// The desktop's shortcut key and clipboard settings, when running on the desktop.
     keys: Option<Result<Keys, String>>,
     cleared: bool,
     encryption: Option<DiskEncryption>,
@@ -118,7 +118,7 @@ impl Computer {
             });
         })
         .detach();
-        if crate::shell::present(cx) {
+        if crate::compositor::present(cx) {
             ask(serde_json::json!({ "type": "keys" }), cx, |this: &mut Self, keys, _| {
                 this.keys = Some(keys);
             });
@@ -299,7 +299,7 @@ impl Computer {
         .when(!self.cleared, |el| {
             el.on_click(cx.listener(|this, _, _, cx| {
                 this.cleared = true;
-                crate::shell::send(serde_json::json!({ "type": "clipboard_clear" }), cx);
+                crate::compositor::send(serde_json::json!({ "type": "clipboard_clear" }), cx);
                 cx.notify();
             }))
         });
@@ -365,7 +365,7 @@ impl Computer {
     }
 
     fn pick_keyboard(&mut self, layout: String, cx: &mut Context<Self>) {
-        crate::shell::send(
+        crate::compositor::send(
             serde_json::json!({ "type": "keyboard_layout", "layout": layout }),
             cx,
         );

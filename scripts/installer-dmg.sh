@@ -1,7 +1,6 @@
 #!/bin/sh
 # Builds target/innos-installer-macos.dmg. Pass --universal for Intel and Apple silicon in one app.
-# With INNOS_SIGN_IDENTITY set it's signed, and then notarized with either INNOS_NOTARY_PROFILE (a notarytool
-# keychain profile) or INNOS_NOTARY_KEY, INNOS_NOTARY_KEY_ID and INNOS_NOTARY_ISSUER (an App Store Connect API key).
+# With INNOS_SIGN_IDENTITY set it's signed; notarize it afterwards with `innship macos notarize`.
 set -eu
 cd "$(dirname "$0")/.."
 ./scripts/installer-app.sh "$@"
@@ -18,13 +17,5 @@ target/dmgbuild/bin/dmgbuild -s crates/innos-installer/macos/dmg.py \
 dmg=target/innos-installer-macos.dmg
 if [ -n "${INNOS_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$INNOS_SIGN_IDENTITY" "$dmg"
-  if [ -n "${INNOS_NOTARY_PROFILE:-}" ]; then
-    xcrun notarytool submit "$dmg" --keychain-profile "$INNOS_NOTARY_PROFILE" --wait
-  elif [ -n "${INNOS_NOTARY_KEY:-}" ]; then
-    xcrun notarytool submit "$dmg" --key "$INNOS_NOTARY_KEY" --key-id "$INNOS_NOTARY_KEY_ID" --issuer "$INNOS_NOTARY_ISSUER" --wait
-  fi
-  if [ -n "${INNOS_NOTARY_PROFILE:-}${INNOS_NOTARY_KEY:-}" ]; then
-    xcrun stapler staple "$dmg"
-  fi
 fi
 echo "Built $dmg"

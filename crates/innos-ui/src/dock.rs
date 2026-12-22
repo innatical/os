@@ -732,9 +732,9 @@ impl Dock {
             .left(relative(0.5))
             .ml(px(-width / 2.0))
             .w(px(width))
-            .child(crate::widgets::icon_shadow(28., theme))
+            .child(crate::icon::tile_shadow(28., theme))
             .child(card)
-            .child(crate::widgets::icon_outline(28., theme));
+            .child(crate::icon::tile_outline(28., theme));
         let nav_bounds = self.nav_bounds.clone();
         let on = self.on.clone();
         let panel = panel.on_mouse_down_out(move |event, window, cx| {
@@ -1107,9 +1107,9 @@ impl Render for Dock {
                                 gpui::Corners::all(px(HEIGHT)),
                             )),
                     )
-                    .child(crate::widgets::icon_shadow(HEIGHT / 2., &theme))
+                    .child(crate::icon::tile_shadow(HEIGHT / 2., &theme))
                     .child(nav)
-                    .child(crate::widgets::icon_outline(HEIGHT / 2., &theme)),
+                    .child(crate::icon::tile_outline(HEIGHT / 2., &theme)),
             );
         let row = if self.hidden.moved() {
             let (from, to) = if hidden { (0., 1.) } else { (1., 0.) };

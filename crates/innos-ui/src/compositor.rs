@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::session::{Session, encode};
 
 pub fn present(cx: &App) -> bool {
-    cx.global::<Session>().shell.is_some()
+    cx.global::<Session>().compositor.is_some()
 }
 
 pub fn request(body: Value, cx: &App) -> impl Future<Output = Result<Value, String>> + use<> {
@@ -15,10 +15,10 @@ pub fn request(body: Value, cx: &App) -> impl Future<Output = Result<Value, Stri
 }
 
 pub fn request_as(view: Option<u32>, body: Value, cx: &App) -> impl Future<Output = Result<Value, String>> + use<> {
-    let shell = cx.global::<Session>().shell.clone();
+    let compositor = cx.global::<Session>().compositor.clone();
     async move {
-        match shell {
-            Some(shell) => shell(view, body).await,
+        match compositor {
+            Some(compositor) => compositor(view, body).await,
             None => Err("This only works inside innaticalOS.".to_owned()),
         }
     }
@@ -62,7 +62,7 @@ pub fn listen_as<V: 'static>(
     cx: &mut Context<V>,
     on: impl Fn(&mut V, &Value, &mut Context<V>) + 'static,
 ) {
-    let Some(subscribe) = cx.global::<Session>().shell_on.clone() else { return };
+    let Some(subscribe) = cx.global::<Session>().compositor_on.clone() else { return };
     let (sender, mut events) = futures::channel::mpsc::unbounded();
     subscribe(view, Box::new(move |event| {
         let _ = sender.unbounded_send(event);

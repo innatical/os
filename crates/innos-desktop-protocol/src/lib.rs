@@ -5,21 +5,30 @@ pub mod layout;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const VERSION: u32 = 1;
-pub const OLDEST: u32 = 1;
-
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct UiBuild {
     pub build: String,
-    pub protocol: u32,
     #[serde(default)]
     pub built: u64,
 }
 
 impl UiBuild {
-    pub fn compatible(&self) -> bool {
-        (OLDEST..=VERSION).contains(&self.protocol)
+    pub fn runs_on(&self, os: &str) -> bool {
+        same_line(&self.build, os)
     }
+}
+
+/// A release's compatibility line, the `YY.WW` of `YY.WW.N`. Parts only work together on the same line.
+pub fn line(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.strip_prefix('v').unwrap_or(version).splitn(3, '.');
+    let year = parts.next()?.parse().ok()?;
+    let week = parts.next()?.parse().ok()?;
+    parts.next()?;
+    Some((year, week))
+}
+
+pub fn same_line(a: &str, b: &str) -> bool {
+    line(a).is_some_and(|a| line(b) == Some(a))
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,13 +141,13 @@ pub enum Request {
     Keyboard { take: bool },
     KeyboardLayout { layout: String },
     Wallpaper { image: String },
-    /// From the dock or top bar: switch between light and dark, which the shell view saves.
+    /// From the dock or top bar: switch between light and dark, which the home view saves.
     Appearance { dark: bool },
     /// From a layer: blur what's under part of it, or stop.
     Backdrop { backdrop: Option<Backdrop> },
-    /// Hides every window and gives the shell view all input until the person's password is given.
+    /// Hides every window and gives the home view all input until the person's password is given.
     Lock,
-    /// From the shell view: answers once innos has checked the password, unlocking if it was right.
+    /// From the home view: answers once innos has checked the password, unlocking if it was right.
     Unlock { password: String },
     Chrome {
         panel: [f32; 4],
@@ -581,4 +590,19 @@ pub enum Outgoing {
     ViewEvent { event: Event, view: u32 },
     Event { event: Event },
     Command { command: Value },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_on_year_and_week() {
+        assert_eq!(line("26.52.3"), Some((26, 52)));
+        assert_eq!(line("v26.52.0-beta.1"), Some((26, 52)));
+        assert!(same_line("26.52.0", "26.52.7-beta.2"));
+        assert!(!same_line("26.52.0", "26.53.0"));
+        assert!(!same_line("26.52", "26.52.0"));
+        assert!(!same_line("dev", "dev"));
+    }
 }

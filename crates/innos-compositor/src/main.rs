@@ -66,8 +66,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     settings::init(&state);
     appearance::install();
     state.home = url.clone();
-    let shell = state.display.insert_client(wayland, Arc::new(ClientState::default()))?;
-    state.shell_client = Some(shell.id());
+    let ui = state.display.insert_client(wayland, Arc::new(ClientState::default()))?;
+    state.ui_client = Some(ui.id());
     if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
         winit::init(&event_loop, &mut state)?;
     } else {
@@ -104,7 +104,7 @@ fn start_x11(wayland: &std::ffi::OsStr) -> Option<String> {
     }
 }
 
-// Mesa's software Vulkan, for GPUs whose Vulkan driver crashes the native shell.
+// Mesa's software Vulkan, for GPUs whose Vulkan driver crashes the desktop UI.
 const VULKAN_ICDS: &str = "/usr/share/vulkan/icd.d";
 
 pub(crate) fn start_native(state: &mut State) {
@@ -143,7 +143,7 @@ pub(crate) fn start_native(state: &mut State) {
     }
 }
 
-// What virtio-gpu draws can come back blank, so the native shell renders in software there.
+// What virtio-gpu draws can come back blank, so the desktop UI renders in software there.
 fn virtual_gpu() -> bool {
     std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().any(|entry| {
         entry.file_name().to_string_lossy().starts_with("renderD")

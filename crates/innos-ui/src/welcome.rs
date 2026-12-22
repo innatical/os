@@ -211,7 +211,7 @@ impl Welcome {
     }
 
     fn pick_keyboard(&mut self, layout: String, cx: &mut Context<Self>) {
-        crate::shell::send(serde_json::json!({ "type": "keyboard_layout", "layout": layout }), cx);
+        crate::compositor::send(serde_json::json!({ "type": "keyboard_layout", "layout": layout }), cx);
         self.keyboard = layout;
         self.keyboard_open = false;
         cx.notify();

@@ -186,6 +186,7 @@ pub trait Hosting {
     fn members(&self) -> impl Future<Output = Result<Vec<Member>>> + Send;
     fn remove_member(&self, email: &str) -> impl Future<Output = Result<bool>> + Send;
     fn set_member_role(&self, email: &str, role: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn set_member_account(&self, email: &str, linux_user: &str) -> impl Future<Output = Result<()>> + Send;
     fn member(&self, account_id: &str) -> impl Future<Output = Result<Option<Member>>> + Send;
     fn claim_member(&self, email: &str, account_id: &str) -> impl Future<Output = Result<Option<Member>>> + Send;
     fn link(&self) -> impl Future<Output = Result<Option<Link>>> + Send;
@@ -672,6 +673,16 @@ impl Hosting for Store {
             > 0;
         self.touched("members", "email", email);
         Ok(changed)
+    }
+
+    async fn set_member_account(&self, email: &str, linux_user: &str) -> Result<()> {
+        sqlx::query("UPDATE members SET linux_user = $2 WHERE email = $1")
+            .bind(email)
+            .bind(linux_user)
+            .execute(&self.pool())
+            .await?;
+        self.touched("members", "email", email);
+        Ok(())
     }
 
     async fn member(&self, account_id: &str) -> Result<Option<Member>> {

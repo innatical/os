@@ -41,5 +41,5 @@ Commands ask the UI to `open` or `close` a window.
 
 ## Versions
 
-`VERSION` and `OLDEST` set the protocol versions the compositor speaks. It skips UI builds outside that range (from their `build.json`) and falls back to an older or bundled one. Bump `VERSION` for changes old UIs can't follow.
+The compositor only runs UI builds from its own release line, the `YY.WW` of the version in their `build.json`, and otherwise falls back to an older or bundled one. Changing this crate means a new line (see [Release](../development.md#release)), so a UI is never paired with a compositor that speaks a different protocol.
 

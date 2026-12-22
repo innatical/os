@@ -288,8 +288,8 @@ fn color_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Di
 pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     let prefs = cx.global::<Prefs>();
     let look = prefs.look.clone();
-    let shell = prefs.shell;
-    let selected = if shell && prefs.mode == Mode::System {
+    let on_desktop = prefs.on_desktop;
+    let selected = if on_desktop && prefs.mode == Mode::System {
         if prefs.dark() {
             Mode::Dark
         } else {
@@ -305,7 +305,7 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
         (Mode::Light, "Light", "sun"),
         (Mode::Dark, "Dark", "moon"),
     ] {
-        if shell && mode == Mode::System {
+        if on_desktop && mode == Mode::System {
             continue;
         }
         modes = modes.child(

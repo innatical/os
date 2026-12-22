@@ -21,22 +21,23 @@ sha256() {
 }
 
 server_ui() {
-    base=${INNOS_SERVER_UI:-}
-    if [ -z "$base" ]; then
-        if ! base=$(curl -fsS --retry 3 https://cloud.innatical.com/desktop/build | jq -er .base); then
-            echo "warning: couldn't find the published server interface, so servers will download it" >&2
+    cdn=https://cdn.innatical.com/releases/os/server-ui
+    version=${INNOS_SERVER_UI:-}
+    if [ -z "$version" ]; then
+        if ! version=$(curl -fsS --retry 3 "$cdn/channels/stable.json" | jq -er .version); then
+            echo "warning: couldn't find the released server interface, so servers will download it" >&2
             return 0
         fi
     fi
+    base=$cdn/$version
     dir=$1/server-ui
     mkdir -p "$dir/files"
     curl -fsS --retry 3 -o "$dir/manifest.json" "$base/manifest.json"
-    curl -fsS --retry 3 -o "$dir/manifest.sig" "$base/manifest.sig"
-    jq -r '.files | to_entries[] | "\(.key) \(.value)"' "$dir/manifest.json" | while read -r name hash; do
+    curl -fsS --retry 3 -o "$dir/manifest.json.sig" "$base/manifest.json.sig"
+    jq -r '.files | to_entries[] | "\(.key) \(.value.sha256)"' "$dir/manifest.json" | while read -r name hash; do
         case "$name" in
-            "" | /* | *..* | .*) echo "unsafe file in the server interface: $name" >&2; exit 1 ;;
+            "" | */* | .*) echo "unsafe file in the server interface: $name" >&2; exit 1 ;;
         esac
-        mkdir -p "$(dirname "$dir/files/$name")"
         curl -fsS --retry 3 -o "$dir/files/$name" "$base/$name"
         if [ "$(sha256 "$dir/files/$name")" != "$hash" ]; then
             echo "$name doesn't match the server interface manifest" >&2

@@ -1,6 +1,5 @@
 #!/bin/sh
 # Builds the web desktop into crates/innos-server-ui/dist. With an output folder, also copies the files that ship there.
-# Needs .gpui and the icons in place first: scripts/gpui.sh and scripts/icons.sh.
 set -eu
 cd "$(dirname "$0")/.."
 profile=${1:-web}

@@ -3155,10 +3155,23 @@ pub async fn invite_person(
         return Err(AppError::Api(StatusCode::CONFLICT, "already_invited"));
     }
     let list = server.auth.accounts();
-    if list.find(&name).is_some() || store.linux_user().await?.as_deref() == Some(name.as_str()) {
-        return Err(taken());
-    }
-    remote.invite(&email).await?;
+    let username = remote.invite(&email).await?;
+    let chosen = match username {
+        Some(username) => crate::people::free_name(store, list, &username).await,
+        None if list.find(&name).is_some()
+            || store.linux_user().await?.as_deref() == Some(name.as_str()) =>
+        {
+            Err(taken())
+        }
+        None => Ok(name),
+    };
+    let name = match chosen {
+        Ok(name) => name,
+        Err(error) => {
+            let _ = remote.uninvite(&email).await;
+            return Err(error);
+        }
+    };
     let made = async {
         list.create(&name, &name, None).await?;
         if admin {

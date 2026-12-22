@@ -10,12 +10,12 @@ use crate::{
     FONT, apps, data,
     dialog::Dialogs,
     dock::DockIcon,
-    shell,
+    compositor,
     wm::{BAR, Chrome, Opened, Standalone, WindowManager},
 };
 
 fn standalone(view: Option<u32>) -> Standalone {
-    Standalone { max: false, square: false, fullscreen: false, child: false, act: Rc::new(move |body, cx| shell::send_as(view, body, cx)) }
+    Standalone { max: false, square: false, fullscreen: false, child: false, act: Rc::new(move |body, cx| compositor::send_as(view, body, cx)) }
 }
 
 pub struct StandaloneWindow {
@@ -30,7 +30,7 @@ pub struct StandaloneWindow {
 
 impl StandaloneWindow {
     pub fn new(key: String, route: String, view: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        shell::set_view(window, view, cx);
+        compositor::set_view(window, view, cx);
         let wm = cx.new(|_| {
             let mut wm = WindowManager::new(Rc::new(apps::open));
             wm.standalone = Some(standalone(view));
@@ -43,7 +43,7 @@ impl StandaloneWindow {
         crate::data::track_jobs(cx);
         let native = data::query::<data::Native>(cx);
         cx.observe_in(&native, window, |this, _, window, cx| this.open(window, cx)).detach();
-        shell::listen_as(view, cx, |this: &mut Self, event: &Value, cx| match event["type"].as_str() {
+        compositor::listen_as(view, cx, |this: &mut Self, event: &Value, cx| match event["type"].as_str() {
             Some("state") => {
                 this.wm.update(cx, |wm, cx| {
                     if let Some(standalone) = wm.standalone.as_mut() {
@@ -102,7 +102,7 @@ impl StandaloneWindow {
         let opened = !self.wm.read(cx).windows.is_empty();
         let waiting = self.key.starts_with("app/") && data::query_ref::<data::Native>(cx).is_none();
         if !opened && !waiting {
-            shell::send_as(self.view, json!({ "type": "close" }), cx);
+            compositor::send_as(self.view, json!({ "type": "close" }), cx);
         }
     }
 }
@@ -116,7 +116,7 @@ impl Render for StandaloneWindow {
         if !self.ready_sent && !self.wm.read(cx).windows.is_empty() {
             self.ready_sent = true;
             let view = self.view;
-            window.on_next_frame(move |_, cx| shell::send_as(view, json!({ "type": "ready" }), cx));
+            window.on_next_frame(move |_, cx| compositor::send_as(view, json!({ "type": "ready" }), cx));
         }
         div()
             .size_full()
@@ -160,14 +160,14 @@ impl FrameView {
         });
         wm.update(cx, |wm, cx| wm.open("frame", window, cx));
         cx.observe(&wm, |_, _, cx| cx.notify()).detach();
-        let frame = shell::request_as(view, json!({ "type": "frame" }), cx);
+        let frame = compositor::request_as(view, json!({ "type": "frame" }), cx);
         cx.spawn(async move |this, cx| {
             if let Ok(now) = frame.await {
                 let _ = this.update(cx, |this, cx| this.adopt(&now, cx));
             }
         })
         .detach();
-        shell::listen_as(view, cx, |this: &mut Self, event: &Value, cx| {
+        compositor::listen_as(view, cx, |this: &mut Self, event: &Value, cx| {
             if event["type"].as_str() == Some("frame") {
                 this.adopt(event, cx);
             }
@@ -209,7 +209,7 @@ impl Render for FrameView {
             if self.reported != Some((size.0, size.1, arranging)) {
                 self.reported = Some((size.0, size.1, arranging));
                 let h = if arranging { size.1 } else { BAR };
-                shell::send_as(self.view, json!({ "type": "input", "rects": [{ "x": 0, "y": 0, "w": size.0.ceil() as i32, "h": h.ceil() as i32 }] }), cx);
+                compositor::send_as(self.view, json!({ "type": "input", "rects": [{ "x": 0, "y": 0, "w": size.0.ceil() as i32, "h": h.ceil() as i32 }] }), cx);
             }
         }
         div().size_full().font_family(FONT).child(self.wm.clone())

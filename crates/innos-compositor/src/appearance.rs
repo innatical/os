@@ -1,4 +1,4 @@
-//! Tells apps whether the shell is light or dark the standard way: GNOME's interface settings, which
+//! Tells apps whether the desktop is light or dark the standard way: GNOME's interface settings, which
 //! GTK reads directly and the desktop portal passes on to libadwaita, Chrome, Firefox, Electron, Qt
 //! and sandboxed apps.
 

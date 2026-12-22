@@ -358,7 +358,7 @@ impl Installer {
     }
 
     fn ask(request: Value, cx: &App) -> impl std::future::Future<Output = Result<Value, String>> + use<> {
-        crate::shell::request(json!({ "type": "installer", "request": request }), cx)
+        crate::compositor::request(json!({ "type": "installer", "request": request }), cx)
     }
 
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {

@@ -14,7 +14,6 @@ pub struct Config {
     pub files_root: PathBuf,
     pub docker_socket: PathBuf,
     pub api_url: String,
-    pub desktop_url: String,
     pub desktop_local: Option<PathBuf>,
     pub listen_local: SocketAddr,
     pub listen_tailnet: SocketAddr,
@@ -38,7 +37,6 @@ impl Default for Config {
             files_root: "/".into(),
             docker_socket: "/var/run/docker.sock".into(),
             api_url: "https://api.innatical.com".into(),
-            desktop_url: "https://cloud.innatical.com/desktop".into(),
             desktop_local: None,
             listen_local: ([0, 0, 0, 0], 443).into(),
             listen_tailnet: ([127, 0, 0, 1], 8092).into(),
@@ -67,12 +65,6 @@ impl Config {
         };
         if let Some(url) = env::var("INNOS_API_URL").ok().filter(|url| !url.is_empty()) {
             config.api_url = url;
-        }
-        if let Some(url) = env::var("INNOS_DESKTOP_URL")
-            .ok()
-            .filter(|url| !url.is_empty())
-        {
-            config.desktop_url = url;
         }
         if let Some(target) = env::var("INNOS_RELAY_CONNECT")
             .ok()

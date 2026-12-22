@@ -14,7 +14,7 @@ use crate::{
     jobs::spinner,
     menu::{Item, item},
     session::Session,
-    shell,
+    compositor,
     widgets::icon,
 };
 
@@ -53,7 +53,7 @@ impl LinuxApp {
 
 /// Every app installed from Flathub or on its way, in the order they were installed.
 pub fn apps(cx: &mut App) -> Vec<LinuxApp> {
-    if !shell::present(cx) {
+    if !compositor::present(cx) {
         return Vec::new();
     }
     let Some(status) = data::query_ref::<data::Linux>(cx) else { return Vec::new() };
@@ -102,7 +102,7 @@ fn fetch_entries(installed: &[String], cx: &mut App) {
     }
     let mut entries = cx.try_global::<Entries>().map(|e| e.by_id.clone()).unwrap_or_default();
     cx.set_global(Entries { by_id: std::mem::take(&mut entries), for_installed: Some(installed.to_vec()) });
-    let request = shell::request(json!({ "type": "apps" }), cx);
+    let request = compositor::request(json!({ "type": "apps" }), cx);
     cx.spawn(async move |cx| {
         let Ok(value) = request.await else { return };
         let Ok(found) = serde_json::from_value::<Vec<Entry>>(value) else { return };
@@ -153,7 +153,7 @@ pub fn act(app: &LinuxApp, act: Act, cx: &mut App) {
 }
 
 pub fn launch(id: &str, cx: &App) {
-    shell::send(json!({ "type": "launch", "id": id }), cx);
+    compositor::send(json!({ "type": "launch", "id": id }), cx);
 }
 
 /// What goes over an app's icon while it installs or uninstalls: how far along it is, or that it's

@@ -22,7 +22,6 @@ use uuid::Uuid;
 
 use innos::{
     release::{self, Flavor, Version},
-    revoke::Revocations,
 };
 
 use crate::sdk::http::fingerprint;
@@ -91,14 +90,13 @@ impl Options {
         if self.archive.is_some() {
             return Ok(None);
         }
-        let revocations = Revocations::new(None)?;
         let version = block(release::choose(
             Flavor::Server,
             self.version.as_deref(),
             self.beta,
-            &revocations,
+            None,
         ))?;
-        let installer = block(release::installer(&version))?;
+        let installer = block(release::installer(Flavor::Server, &version, None))?;
         Ok(Some((installer, version)))
     }
 }
@@ -140,11 +138,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 fn versions(beta: bool) -> Result<()> {
-    let versions = block(release::versions(
-        Flavor::Server,
-        beta,
-        &*Revocations::new(None)?,
-    ))?;
+    let versions = block(release::list(Flavor::Server, None))?.versions(beta);
     if versions.is_empty() {
         println!("There are no releases yet.");
     }
@@ -440,9 +434,8 @@ fn ask(prompt: &str) -> Result<String> {
 
 fn newest_release() -> Result<String> {
     let beta = Version::parse(env!("CARGO_PKG_VERSION")).is_some_and(|version| version.is_beta());
-    let revocations = Revocations::new(None)?;
-    let version = block(release::choose(Flavor::Server, None, beta, &revocations))?;
-    block(release::installer(&version)).map_err(|e| {
+    let version = block(release::choose(Flavor::Server, None, beta, None))?;
+    block(release::installer(Flavor::Server, &version, None)).map_err(|e| {
         format!("{e}. Install a release with --version, or a build of your own with --archive.")
     })
 }

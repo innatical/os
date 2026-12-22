@@ -6,7 +6,7 @@ use innos::{
 };
 
 use crate::{
-    store::{Hosting as _, Link},
+    store::{Hosting as _, Link, Member},
     visits::Visitor,
 };
 
@@ -44,6 +44,7 @@ pub async fn admit(
         (None, None) => None,
     };
     if let Some(member) = member {
+        follow_username(store, accounts, &member, visitor.username.as_deref()).await;
         if !member.via_org {
             return Ok(true);
         }
@@ -62,7 +63,12 @@ pub async fn admit(
     if link.account_email.eq_ignore_ascii_case(email) {
         return Ok(false);
     }
-    let name = free_name(store, accounts, email).await?;
+    let name = free_name(
+        store,
+        accounts,
+        visitor.username.as_deref().unwrap_or(email),
+    )
+    .await?;
     if !store
         .add_org_member(email, access, &name, &visitor.account_id)
         .await?
@@ -93,8 +99,38 @@ fn sudo(accounts: &Accounts, name: &str, access: &str) -> Result<()> {
     Ok(())
 }
 
-async fn free_name(store: &Store, accounts: &Accounts, email: &str) -> Result<String> {
-    let base = accounts::suggest(email);
+async fn follow_username(
+    store: &Store,
+    accounts: &Accounts,
+    member: &Member,
+    username: Option<&str>,
+) {
+    let Some(username) = username else { return };
+    let wanted = accounts::suggest(username);
+    let fallback = wanted == "owner" && !username.eq_ignore_ascii_case("owner");
+    if wanted == member.linux_user || fallback {
+        return;
+    }
+    let renamed = async {
+        let owner = store.linux_user().await?;
+        let members = store.members().await?;
+        let taken = accounts.find(&wanted).is_some()
+            || owner.as_deref() == Some(wanted.as_str())
+            || members.iter().any(|m| m.linux_user == wanted);
+        if taken || accounts.find(&member.linux_user).is_none() {
+            return Ok(false);
+        }
+        accounts.rename(&member.linux_user, &wanted).await?;
+        store.set_member_account(&member.email, &wanted).await?;
+        Ok::<_, AppError>(true)
+    };
+    if let Err(error) = renamed.await {
+        tracing::warn!(%error, from = member.linux_user, to = wanted, "renaming a person's account");
+    }
+}
+
+pub async fn free_name(store: &Store, accounts: &Accounts, wanted: &str) -> Result<String> {
+    let base = accounts::suggest(wanted);
     let owner = store.linux_user().await?;
     let members = store.members().await?;
     let taken = |name: &str| {

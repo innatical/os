@@ -1,4 +1,4 @@
-/* Window buttons in the shell's style, for apps that draw their own title bar. */
+/* Window buttons in the desktop's style, for apps that draw their own title bar. */
 
 .titlebar button.titlebutton,
 headerbar button.titlebutton {

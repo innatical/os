@@ -6,12 +6,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use innship_update::{STABLE, Updater};
 use sha2::{Digest, Sha256};
 
 use crate::job::{Job, Phase};
 
-const RELEASES: &str = "https://api.github.com/repos/innatical/os/releases?per_page=30";
+const KEY: &str = include_str!("../../../packaging/keys/release.pub");
+const BACKUP: &str = include_str!("../../../packaging/keys/backup.pub");
+const CONTEXT: &str = "innos-desktop/v1\n";
+const RELEASES: &str = "https://cdn.innatical.com/releases/os/desktop";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arch {
@@ -26,6 +29,10 @@ impl Arch {
             Self::Arm => "arm64",
         }
     }
+
+    fn image(self) -> String {
+        format!("innos-desktop-{}.iso", self.name())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,26 +41,7 @@ pub struct Release {
     pub arch: Arch,
     pub size: u64,
     url: String,
-    sums: String,
-}
-
-#[derive(Deserialize)]
-pub struct Published {
-    pub tag_name: String,
-    #[serde(default)]
-    pub draft: bool,
-    #[serde(default)]
-    pub prerelease: bool,
-    #[serde(default)]
-    pub html_url: String,
-    pub assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-pub struct Asset {
-    pub name: String,
-    pub size: u64,
-    pub browser_download_url: String,
+    sha256: String,
 }
 
 pub fn agent() -> ureq::Agent {
@@ -64,41 +52,33 @@ pub fn agent() -> ureq::Agent {
         .into()
 }
 
-pub fn releases() -> Result<Vec<Published>> {
-    let body = agent()
-        .get(RELEASES)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .context("Couldn't reach GitHub to find the latest version.")?
-        .body_mut()
-        .read_to_string()?;
-    Ok(serde_json::from_str(&body)?)
-}
-
 /// The newest release with a USB image for `arch`, preferring full releases over betas.
 pub fn latest(arch: Arch) -> Result<Release> {
-    pick(releases()?, arch)
-}
-
-fn pick(published: Vec<Published>, arch: Arch) -> Result<Release> {
-    let name = format!("innos-desktop-{}.iso", arch.name());
-    let sums = format!("{name}.sha256");
-    let usable = published.iter().filter(|p| !p.draft).filter_map(|p| {
-        let find = |name: &str| p.assets.iter().find(|a| a.name == name);
-        Some((p, find(&name)?, find(&sums)?))
-    });
-    let (published, image, sums) = usable
-        .clone()
-        .find(|(p, ..)| !p.prerelease)
-        .or_else(|| usable.clone().next())
-        .ok_or_else(|| anyhow!("No release has a USB image for this kind of computer yet."))?;
-    Ok(Release {
-        version: published.tag_name.trim_start_matches('v').split('+').next().unwrap_or_default().to_owned(),
-        arch,
-        size: image.size,
-        url: image.browser_download_url.clone(),
-        sums: sums.browser_download_url.clone(),
-    })
+    let name = arch.image();
+    let find = |channel: &str| -> Result<Option<Release>> {
+        let updater = Updater::new("innos-desktop", RELEASES, KEY, CONTEXT)?
+            .backup_key(BACKUP)?
+            .channel(channel)
+            .asset(&name);
+        let Some(release) = updater.newest()? else {
+            return Ok(None);
+        };
+        let image = updater.update(&release, &name)?;
+        Ok(Some(Release {
+            version: release.version.clone(),
+            arch,
+            size: image.size(),
+            url: image.url().to_owned(),
+            sha256: image.sha256().to_owned(),
+        }))
+    };
+    let found = find(STABLE).context("Couldn't find the latest version.")?;
+    match found {
+        Some(release) => Ok(release),
+        None => find("beta")
+            .context("Couldn't find the latest version.")?
+            .ok_or_else(|| anyhow!("No release has a USB image for this kind of computer yet.")),
+    }
 }
 
 pub fn cache() -> Result<PathBuf> {
@@ -122,11 +102,7 @@ pub fn hex(digest: impl AsRef<[u8]>) -> String {
 /// Downloads the release into the cache, or reuses an earlier download, and returns it with its SHA-256.
 pub fn download(release: &Release, job: &Job) -> Result<(PathBuf, String)> {
     let agent = agent();
-    let sums = agent.get(&release.sums).call().context("Couldn't download the image's checksum.")?.body_mut().read_to_string()?;
-    let want = sums.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-    if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("The image's checksum isn't readable.");
-    }
+    let want = release.sha256.clone();
     let dir = cache()?;
     let name = format!("innos-desktop-{}-{}.iso", release.arch.name(), release.version);
     let path = dir.join(&name);
@@ -172,34 +148,5 @@ pub fn forget(image: &Path) {
     let _ = fs::remove_file(image);
     if let Some(name) = image.file_name() {
         let _ = fs::remove_file(image.with_file_name(format!("{}.sha256", name.to_string_lossy())));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn release(tag: &str, prerelease: bool, isos: bool) -> Published {
-        let asset = |name: &str| Asset { name: name.into(), size: 1, browser_download_url: format!("https://x/{tag}/{name}") };
-        Published {
-            tag_name: tag.into(),
-            draft: false,
-            prerelease,
-            html_url: String::new(),
-            assets: if isos { vec![asset("innos-desktop-amd64.iso"), asset("innos-desktop-amd64.iso.sha256")] } else { Vec::new() },
-        }
-    }
-
-    #[test]
-    fn prefers_the_newest_full_release_with_an_image() {
-        let found = pick(vec![release("v2-beta.1", true, true), release("v1", false, true)], Arch::Pc).unwrap();
-        assert_eq!(found.version, "1");
-    }
-
-    #[test]
-    fn falls_back_to_a_beta_and_skips_releases_without_images() {
-        let found = pick(vec![release("v3", false, false), release("v2-beta.1", true, true)], Arch::Pc).unwrap();
-        assert_eq!(found.version, "2-beta.1");
-        assert!(pick(vec![release("v3", false, false)], Arch::Arm).is_err());
     }
 }

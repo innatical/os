@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use smithay::{backend::session::Session, utils::{Logical, Point}};
 
 use crate::{
-    bridge::Event as ShellEvent,
+    bridge::Event as UiEvent,
     frame::Part,
     state::{State, Target},
 };
@@ -260,7 +260,7 @@ impl State {
             let name = if let Shortcut::Search = shortcut { "search" } else { "clipboard" };
             if let Some(id) = self.layers.iter().find(|l| l.name == "dock").map(|l| l.id) {
                 self.focus(Target::Layer(id));
-                self.send_to(id, &ShellEvent::Shortcut { name: name.into() });
+                self.send_to(id, &UiEvent::Shortcut { name: name.into() });
             }
             return;
         }

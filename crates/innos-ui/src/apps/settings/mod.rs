@@ -129,7 +129,7 @@ const DESKTOP_ACCOUNT: Entry = (Section::Cloud, "innaticalID", "cloud", Group::P
 
 pub struct Settings {
     open: Option<Section>,
-    shell: bool,
+    on_desktop: bool,
     status: Option<Status>,
     pro: bool,
     remote: Option<Result<Remote, ApiError>>,
@@ -208,7 +208,7 @@ impl Settings {
         .detach();
         Self {
             open: None,
-            shell: crate::shell::present(cx),
+            on_desktop: crate::compositor::present(cx),
             status: crate::data::query_ref::<crate::data::Status>(cx),
             pro: false,
             remote: None,
@@ -259,8 +259,8 @@ impl Settings {
         let mut shown: Vec<&'static Entry> = SECTIONS
             .iter()
             .map(|entry| if entry.0 == Section::Cloud && !server { &DESKTOP_ACCOUNT } else { entry })
-            .filter(|(section, _, _, _, admin, shell_only)| {
-                if (*admin && !self.admin()) || (*shell_only && !self.shell) {
+            .filter(|(section, _, _, _, admin, desktop_only)| {
+                if (*admin && !self.admin()) || (*desktop_only && !self.on_desktop) {
                     return false;
                 }
                 match section {

@@ -56,7 +56,6 @@ Settings are optional and go in `/etc/innos/config.json`:
   "data_dir": "/var/lib/innos",
   "docker_socket": "/var/run/docker.sock",
   "api_url": "https://api.innatical.com",
-  "desktop_url": "https://cloud.innatical.com/desktop",
   "listen_local": "0.0.0.0:443",
   "lan_ip": null,
   "files_root": "/"

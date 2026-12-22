@@ -107,6 +107,18 @@ echo "$name:x:1001:1001::{homes}/$name:/bin/bash" >> {etc}/passwd
     let useradd = bin.join("useradd");
     fs::write(&useradd, script).unwrap();
     fs::set_permissions(&useradd, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+new="$2"; home="$5"; old="$7"
+mv {homes}/"$old" "$home"
+sed -i.bak "s|^$old:\(.*\):{homes}/$old:|$new:\1:$home:|" {etc}/passwd
+"#,
+        homes = dir.join("homes").display(),
+        etc = etc.display(),
+    );
+    let usermod = bin.join("usermod");
+    fs::write(&usermod, script).unwrap();
+    fs::set_permissions(&usermod, fs::Permissions::from_mode(0o755)).unwrap();
     Accounts::at(etc, bin)
 }
 
@@ -172,6 +184,7 @@ async fn world() -> World {
         data_dir: dir.clone(),
         tickets: Default::default(),
         desktop_local: false,
+        published: Arc::new(|| Some("https://cdn.innatical.com/releases/os/server-ui/26.50.1".into())),
         dashboard: Router::new().fallback(async |user: Option<Extension<CloudUser>>| {
             user.map_or_else(
                 || "nobody".into(),
@@ -381,6 +394,60 @@ async fn invited_people_get_in_as_themselves_until_removed() {
 }
 
 #[tokio::test]
+async fn invited_accounts_follow_the_innaticalid_username() {
+    let world = world().await;
+    for (email, name) in [("eve@example.com", "eve"), ("bob@example.com", "bob")] {
+        world
+            .store
+            .add_member(email, "standard", name)
+            .await
+            .unwrap();
+        world.gate.accounts.create(name, name, None).await.unwrap();
+    }
+    world
+        .gate
+        .accounts
+        .create("taken", "taken", None)
+        .await
+        .unwrap();
+    let enter = async |changes: &[(&str, Value)]| {
+        let (_, cookie) = world.login(ADDRESS).await;
+        let secret = cookie.split('=').nth(1).unwrap().split('.').next().unwrap();
+        let mut changes = changes.to_vec();
+        changes.push(("aud", json!(ADDRESS)));
+        let token = world.token(secret, &changes);
+        world.finish_at(ADDRESS, &token, &cookie).await
+    };
+    let eve = enter(&[
+        ("sub", json!("u2")),
+        ("email", json!("eve@example.com")),
+        ("username", json!("Eve.S")),
+    ])
+    .await;
+    assert_eq!(eve.status(), StatusCode::SEE_OTHER);
+    let bob = enter(&[
+        ("sub", json!("u3")),
+        ("email", json!("bob@example.com")),
+        ("username", json!("taken")),
+    ])
+    .await;
+    assert_eq!(bob.status(), StatusCode::SEE_OTHER);
+
+    let members = world.store.members().await.unwrap();
+    let name = |email: &str| {
+        let member = members.iter().find(|m| m.email == email).unwrap();
+        member.linux_user.clone()
+    };
+    assert_eq!(name("eve@example.com"), "eve-s");
+    assert_eq!(name("bob@example.com"), "bob", "the name is taken");
+    let accounts = &world.gate.accounts;
+    assert!(accounts.find("eve").is_none());
+    let eve = accounts.find("eve-s").unwrap();
+    assert!(eve.home.ends_with("homes/eve-s") && eve.home.is_dir());
+    assert!(accounts.find("bob").is_some());
+}
+
+#[tokio::test]
 async fn organization_members_get_in_with_their_org_role() {
     let world = world().await;
     world
@@ -452,6 +519,24 @@ async fn organization_members_get_in_with_their_org_role() {
         .find(|m| m.email == "dev@elsewhere.dev")
         .unwrap();
     assert_eq!(other.linux_user, "dev2");
+
+    let named = enter(&[
+        ("sub", json!("u9")),
+        ("email", json!("grace@corot.dev")),
+        ("username", json!("Grace.H")),
+        ("access", json!("standard")),
+    ])
+    .await;
+    assert_eq!(named.status(), StatusCode::SEE_OTHER);
+    let members = world.store.members().await.unwrap();
+    let named = members
+        .iter()
+        .find(|m| m.email == "grace@corot.dev")
+        .unwrap();
+    assert_eq!(
+        named.linux_user, "grace-h",
+        "named after the innaticalID username"
+    );
 
     let eve = enter(&[
         ("sub", json!("u2")),
@@ -651,6 +736,7 @@ async fn websockets_pass_through() {
         cluster: world.gate.cluster.clone(),
         dashboard: Router::new(),
         desktop_local: false,
+        published: Arc::new(|| None),
         data_dir: world.dir.clone(),
         tickets: Default::default(),
         tailnet: world.tailnet.subscribe(),
@@ -767,17 +853,11 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
     let reply = world.ask(ADDRESS, "/", &cookie).await;
     let policy = reply.headers()[header::CONTENT_SECURITY_POLICY].to_str();
     let policy = policy.unwrap().to_owned();
-    let sources = "https://cloud.innatical.com https://cdn.os.innatical.com";
+    let sources = "'self' https://cdn.innatical.com";
     assert!(policy.contains(&format!("script-src {sources} 'wasm-unsafe-eval';")));
-    assert!(policy.contains(&format!("connect-src 'self' {sources};")));
+    assert!(policy.contains(&format!("connect-src {sources};")));
     let page = body(reply).await.to_string();
-    assert!(page.contains("https://cloud.innatical.com/desktop/boot.js"));
-    fs::create_dir_all(world.dir.join("update")).unwrap();
-    fs::write(world.dir.join("update/channel"), "beta").unwrap();
-    let page = body(world.ask(ADDRESS, "/", &cookie).await)
-        .await
-        .to_string();
-    assert!(page.contains("https://cloud.innatical.com/desktop/beta/boot.js"));
+    assert!(page.contains("https://cdn.innatical.com/releases/os/server-ui/26.50.1/boot.js"));
     let reply = world.ask(ADDRESS, "/index.html", &cookie).await;
     assert_eq!(reply.status(), StatusCode::NOT_FOUND);
 

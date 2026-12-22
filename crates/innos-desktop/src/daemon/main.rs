@@ -4,7 +4,7 @@ use innos::{
     api::Extra,
     daemon::{self, Base, Failure},
 };
-use innos_desktop::{bluetooth, disk, network, power, revoked, role, vault::CloudLink};
+use innos_desktop::{bluetooth, disk, network, power, role, ui, vault::CloudLink};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -14,7 +14,7 @@ async fn main() -> ExitCode {
 async fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut base = Base::start(daemon::config(args)?).await?;
     base.vaults.use_link(CloudLink::new(base.cloud.clone()));
-    base.revocations.watch(|list| revoked::tell_the_ui(std::path::Path::new(revoked::UPDATES), list));
+    tokio::spawn(ui::keep_updated(base.data_dir.clone(), ui::UPDATES.into()));
     let server = base.server(Arc::new(role::Desktop));
     let extra = Extra {
         api: role::routes(server.clone())

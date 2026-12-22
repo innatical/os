@@ -43,7 +43,7 @@ pub struct Prefs {
     pub look: LookPrefs,
     pub mode: Mode,
     pub system_dark: bool,
-    pub shell: bool,
+    pub on_desktop: bool,
     onboarding: Option<Theme>,
     store: Store,
 }
@@ -51,12 +51,12 @@ pub struct Prefs {
 impl gpui::Global for Prefs {}
 
 impl Prefs {
-    pub fn new(look: LookPrefs, mode: Mode, system_dark: bool, shell: bool, store: Store) -> Self {
+    pub fn new(look: LookPrefs, mode: Mode, system_dark: bool, on_desktop: bool, store: Store) -> Self {
         Self {
             look,
             mode,
             system_dark,
-            shell,
+            on_desktop,
             onboarding: None,
             store,
         }
@@ -97,13 +97,13 @@ pub fn install(prefs: Prefs, cx: &mut App) {
     crate::format::set_clock24(prefs.look.clock24);
     let theme = prefs.theme();
     cx.set_global(prefs);
-    cx.set_global(theme);
+    crate::theme::set(theme, cx);
 }
 
 fn apply(cx: &mut App) {
     let theme = cx.global::<Prefs>().theme();
     if *cx.global::<Theme>() != theme {
-        cx.set_global(theme);
+        crate::theme::set(theme, cx);
         cx.refresh_windows();
     }
 }

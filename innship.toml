@@ -1,0 +1,53 @@
+name = "innos"
+public_key = "packaging/keys/release.pub"
+backup_key = "packaging/keys/backup.pub"
+storage = "s3://innatical-cdn/releases/os"
+url = "https://cdn.innatical.com/releases/os"
+lifetime = "30d"
+
+[s3]
+endpoint = "https://2a711a36adca5facc7ada78646d25b43.r2.cloudflarestorage.com"
+region = "auto"
+
+[channels.beta]
+includes = ["stable"]
+
+[channels.dev]
+includes = ["beta"]
+
+[projects.server]
+name = "innos-server"
+
+[projects.desktop]
+name = "innos-desktop"
+
+[projects.desktop-ui]
+name = "innos-desktop-ui"
+
+[projects.server-ui]
+name = "innos-server-ui"
+
+[projects.packages]
+name = "innos-packages"
+
+[projects.installer]
+name = "innos-installer"
+
+[projects.installer.assets]
+macos = "innos-installer-macos.dmg"
+windows-x86_64 = "innos-installer-windows-x86_64.exe"
+linux-x86_64 = "innos-installer-linux-x86_64.AppImage"
+linux-aarch64 = "innos-installer-linux-aarch64.AppImage"
+
+[keys]
+secrets = "github"
+trigger = "github"
+storage_credentials = "r2"
+lock = "r2"
+backup = "1password"
+
+[keys.github]
+repo = "innatical/os"
+
+[keys.r2]
+account_id = "2a711a36adca5facc7ada78646d25b43"

@@ -49,6 +49,7 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
 innos-look = { path = "../innos-look", features = ["render"], optional = true }
+innship-update = { git = "https://github.com/innatical/ship", tag = "v0.2.0" }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = { version = "=0.2.191", optional = true }
 libsqlite3-sys = { version = "=0.40.0", default-features = false, optional = true }

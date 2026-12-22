@@ -343,7 +343,7 @@ impl Render for AddPerson {
         if self.cloud {
             form = form.child(field(&self.email, None, &theme)).child(field(
                 &self.account,
-                Some("Their account on the server, where their files live. Lowercase letters, numbers, - and _."),
+                Some("Their account on the server, where their files live. If they already have an innaticalID, their username is used instead."),
                 &theme,
             ));
         } else {

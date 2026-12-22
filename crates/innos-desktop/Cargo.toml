@@ -17,6 +17,7 @@ path = "src/daemon/main.rs"
 aws-lc-rs = "=1.19.0"
 axum = "=0.8.9"
 innos-core = { path = "../innos-core" }
+innos-desktop-protocol.workspace = true
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "=1.54.1", features = ["full"] }
 libc = "=0.2.191"

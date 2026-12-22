@@ -277,7 +277,7 @@ enum Pending {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Target {
-    Shell,
+    Home,
     Layer(u32),
     Native(u32),
     Frame(u32, Part),
@@ -296,8 +296,8 @@ pub struct State {
     pub socket: OsString,
     pub signal: LoopSignal,
     pub outputs: Vec<Output>,
-    pub shell: Option<Window>,
-    pub shell_client: Option<ClientId>,
+    pub home_window: Option<Window>,
+    pub ui_client: Option<ClientId>,
     pub natives: Vec<Native>,
     pub layers: Vec<Layer>,
     pub headers: Vec<Header>,
@@ -462,8 +462,8 @@ impl State {
             socket,
             signal: event_loop.get_signal(),
             outputs: Vec::new(),
-            shell: None,
-            shell_client: None,
+            home_window: None,
+            ui_client: None,
             natives: Vec::new(),
             layers: Vec::new(),
             headers: Vec::new(),
@@ -534,11 +534,11 @@ impl State {
             }
         }
         if let Err(e) = self.bridge.flush() {
-            tracing::error!("shell view went away: {e}");
+            tracing::error!("home view went away: {e}");
             self.signal.stop();
         }
         if let Some(Err(e)) = self.native_bridge.as_mut().map(Bridge::flush) {
-            tracing::error!("native shell went away: {e}");
+            tracing::error!("native UI went away: {e}");
             self.drop_native();
         }
         self.flush_pickers();
@@ -636,11 +636,11 @@ impl State {
                 self.flush();
             }
             Ok(None) if native => {
-                tracing::error!("native shell closed its bridge");
+                tracing::error!("native UI closed its bridge");
                 self.drop_native();
             }
             Ok(None) => {
-                tracing::error!("shell view closed the bridge");
+                tracing::error!("home view closed the bridge");
                 crate::view_failed();
                 self.signal.stop();
             }
@@ -731,7 +731,7 @@ impl State {
                 let id = self.target(from, Some(id))?;
                 self.raise_from(id, icon);
             }
-            Request::Focus { id: None, .. } => self.focus(Target::Shell),
+            Request::Focus { id: None, .. } => self.focus(Target::Home),
             Request::Close { id } => self.close(self.target(from, id)?),
             Request::Minimize { id } => self.minimize(self.target(from, id)?),
             Request::Maximize { id } => self.toggle_max(self.target(from, id)?),
@@ -986,10 +986,10 @@ impl State {
         self.seat.get_pointer().map_or(0, |p| self.screen_at(p.current_location()))
     }
 
-    pub fn is_shell_client(&self, surface: &WlSurface) -> bool {
-        self.shell_client
+    pub fn is_ui_client(&self, surface: &WlSurface) -> bool {
+        self.ui_client
             .as_ref()
-            .is_some_and(|shell| surface.client().is_some_and(|client| &client.id() == shell))
+            .is_some_and(|ui| surface.client().is_some_and(|client| &client.id() == ui))
     }
 
     fn fullscreen(&self, toplevel: &ToplevelSurface) -> Window {
@@ -1072,16 +1072,16 @@ impl State {
             self.layers.push(Layer { id, name: String::new(), window, input: Vec::new(), backdrop: None });
             return;
         }
-        if !self.is_shell_client(toplevel.wl_surface()) {
+        if !self.is_ui_client(toplevel.wl_surface()) {
             let id = self.next();
             let mut native = Native::new(id, Window::new_wayland_window(toplevel), format!("surface/{id}"));
             native.natural = true;
             self.insert(native, None);
             return;
         }
-        if self.shell.is_none() {
+        if self.home_window.is_none() {
             let surface = toplevel.wl_surface().clone();
-            self.shell = Some(self.fullscreen(&toplevel));
+            self.home_window = Some(self.fullscreen(&toplevel));
             if self.focused_window().is_none() {
                 self.set_keyboard_focus(Some(surface));
             }
@@ -1398,7 +1398,7 @@ impl State {
     pub fn focus_top(&mut self) {
         match self.focused_window() {
             Some(id) => self.focus(Target::Native(id)),
-            None => self.focus(Target::Shell),
+            None => self.focus(Target::Home),
         }
     }
 
@@ -1440,9 +1440,9 @@ impl State {
     }
 
     pub fn remove_toplevel(&mut self, toplevel: &ToplevelSurface) {
-        if self.shell.as_ref().and_then(|w| w.toplevel()) == Some(toplevel) {
-            tracing::warn!("shell window closed");
-            self.shell = None;
+        if self.home_window.as_ref().and_then(|w| w.toplevel()) == Some(toplevel) {
+            tracing::warn!("home window closed");
+            self.home_window = None;
             return;
         }
         if let Some(index) = self.layers.iter().position(|l| l.window.toplevel() == Some(toplevel)) {
@@ -1498,7 +1498,7 @@ impl State {
                 let Some(app_id) = read_app_id(surface) else { return };
                 let name = app_id.strip_prefix("innos-").unwrap_or(&app_id).to_owned();
                 if !NATIVE_LAYERS.contains(&name.as_str()) || self.layers.iter().any(|l| l.name == name) {
-                    tracing::warn!(%app_id, "native shell opened a window that isn't a layer it may draw");
+                    tracing::warn!(%app_id, "native UI opened a window that isn't a layer it may draw");
                     if let Some(toplevel) = self.layers[index].window.toplevel() {
                         toplevel.send_close();
                     }
@@ -1506,7 +1506,7 @@ impl State {
                 }
                 let id = self.layers[index].id;
                 self.layers[index].name = name.clone();
-                tracing::info!(%name, "native shell mapped a layer");
+                tracing::info!(%name, "native UI mapped a layer");
                 if let Some(bridge) = self.native_bridge.as_mut() {
                     bridge.event(&Event::Layer { name, id });
                 }
@@ -1556,7 +1556,7 @@ impl State {
     }
 
     pub fn window_for_root(&self, root: &WlSurface) -> Option<&Window> {
-        self.shell
+        self.home_window
             .iter()
             .chain(self.layers.iter().map(|l| &l.window))
             .chain(self.headers.iter().map(|h| &h.window))
@@ -1565,7 +1565,7 @@ impl State {
     }
 
     pub fn window_location(&self, root: &WlSurface) -> Option<Point<i32, Logical>> {
-        let fullscreen = self.shell.iter().chain(self.layers.iter().map(|l| &l.window));
+        let fullscreen = self.home_window.iter().chain(self.layers.iter().map(|l| &l.window));
         if fullscreen.into_iter().any(|w| w.toplevel().unwrap().wl_surface() == root) {
             return Some(self.screen(0).map_or_else(Default::default, |(area, ..)| area.loc));
         }
@@ -1577,7 +1577,7 @@ impl State {
 
     pub fn output_changed(&mut self) {
         let size = self.output_size();
-        let fullscreen: Vec<Window> = self.shell.iter().chain(self.layers.iter().map(|l| &l.window)).cloned().collect();
+        let fullscreen: Vec<Window> = self.home_window.iter().chain(self.layers.iter().map(|l| &l.window)).cloned().collect();
         let primary = self.outputs.first().cloned();
         for window in &fullscreen {
             let toplevel = window.toplevel().unwrap();
@@ -1618,7 +1618,7 @@ impl State {
 
     pub fn under(&self, pos: Point<f64, Logical>) -> Option<Hit> {
         if self.locked {
-            return self.shell_under(pos);
+            return self.home_under(pos);
         }
         let shown = || self.natives.iter().rev().filter(|n| n.shown());
         for native in shown() {
@@ -1664,19 +1664,19 @@ impl State {
                 return self.frame_under(native, pos).or(Some((Target::Native(native.id), None)));
             }
         }
-        self.shell_under(pos)
+        self.home_under(pos)
     }
 
-    fn shell_under(&self, pos: Point<f64, Logical>) -> Option<Hit> {
+    fn home_under(&self, pos: Point<f64, Logical>) -> Option<Hit> {
         let origin = self.screen(0).map_or_else(Point::default, |(area, ..)| area.loc);
-        let shell = self.shell.as_ref()?;
+        let home = self.home_window.as_ref()?;
         if self.screen_at(pos) != 0 {
             return None;
         }
-        let loc = origin - shell.geometry().loc;
-        shell
+        let loc = origin - home.geometry().loc;
+        home
             .surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL)
-            .map(|(surface, at)| (Target::Shell, Some((surface, (at + loc).to_f64()))))
+            .map(|(surface, at)| (Target::Home, Some((surface, (at + loc).to_f64()))))
     }
 
     fn frame_under(&self, native: &Native, pos: Point<f64, Logical>) -> Option<Hit> {
@@ -1708,7 +1708,7 @@ impl State {
 
     pub fn focus(&mut self, target: Target) {
         let surface = match target {
-            Target::Shell => self.shell.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone()),
+            Target::Home => self.home_window.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone()),
             Target::Layer(id) => self.layers.iter().find(|l| l.id == id).and_then(|l| l.window.toplevel()).map(|t| t.wl_surface().clone()),
             Target::Native(id) | Target::Frame(id, _) => self.native(id).map(|n| n.surface().clone()),
         };
@@ -1755,7 +1755,7 @@ impl State {
             native.event(&event);
         }
         if locked {
-            self.focus(Target::Shell);
+            self.focus(Target::Home);
         } else {
             self.focus_top();
         }
@@ -1764,7 +1764,7 @@ impl State {
 
     fn set_keyboard_focus(&mut self, surface: Option<WlSurface>) {
         let surface = match self.locked {
-            true => self.shell.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone()),
+            true => self.home_window.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone()),
             false => surface,
         };
         if let Some(keyboard) = self.seat.get_keyboard() {

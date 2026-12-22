@@ -658,7 +658,7 @@ impl Gallery {
         }
         page(
             "Icons",
-            "Font Awesome glyphs bundled in fa_icons.rs",
+            "Font Awesome glyphs listed in fa.txt",
             vec![div().max_w(px(320.)).child(self.filter.clone()).into_any_element(), grid.into_any_element()],
             theme,
         )
@@ -668,7 +668,7 @@ impl Gallery {
 fn theme_controls(theme: &Theme) -> impl IntoElement {
     let accent = theme.accent;
     let mode = pills("mode", theme.dark, &[(false, "Light"), (true, "Dark")], theme, move |dark, _, cx| {
-        cx.set_global(Theme::new(accent, dark));
+        crate::theme::set(Theme::new(accent, dark), cx);
         cx.refresh_windows();
     });
     let dark = theme.dark;
@@ -685,7 +685,7 @@ fn theme_controls(theme: &Theme) -> impl IntoElement {
                 .border_color(if on { theme.foreground } else { theme.foreground.alpha(0.) })
                 .cursor_pointer()
                 .on_click(move |_, _, cx| {
-                    cx.set_global(Theme::new(preset, dark));
+                    crate::theme::set(Theme::new(preset, dark), cx);
                     cx.refresh_windows();
                 })
                 .child(div().size_full().rounded_full().bg(preset.color)),

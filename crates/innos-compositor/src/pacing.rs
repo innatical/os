@@ -58,7 +58,7 @@ pub fn next_frame(now: Time<Monotonic>, last: Option<Time<Monotonic>>, refresh: 
 
 impl State {
     fn paced_windows(&self) -> impl Iterator<Item = &Window> {
-        self.shell
+        self.home_window
             .iter()
             .chain(self.natives.iter().map(|n| &n.window))
             .chain(self.layers.iter().map(|l| &l.window))

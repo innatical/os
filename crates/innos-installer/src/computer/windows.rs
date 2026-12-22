@@ -40,7 +40,7 @@ fn system(program: &str) -> Command {
     command
 }
 
-fn shell(script: &str) -> Result<String> {
+fn powershell(script: &str) -> Result<String> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; $ConfirmPreference = 'None'\n\
          [Console]::OutputEncoding = [Text.Encoding]::UTF8\n\
@@ -76,7 +76,7 @@ struct Found {
 }
 
 pub fn inspect() -> Result<Computer> {
-    let text = shell(
+    let text = powershell(
         r"$p = Get-Partition -DriveLetter $c
 $d = Get-Disk -Number $p.DiskNumber
 $all = @(Get-Partition -DiskNumber $d.Number)
@@ -135,7 +135,7 @@ fn id(text: &str) -> Result<String> {
 }
 
 pub fn exists(partition: &str) -> Result<bool> {
-    Ok(shell(&format!("[bool]@(Get-Partition | Where-Object Guid -eq '{}')", id(partition)?))? == "True")
+    Ok(powershell(&format!("[bool]@(Get-Partition | Where-Object Guid -eq '{}')", id(partition)?))? == "True")
 }
 
 pub fn installed(disk: &str, setup: Part) -> Result<bool> {
@@ -143,15 +143,15 @@ pub fn installed(disk: &str, setup: Part) -> Result<bool> {
         "[bool]@(Get-Partition -DiskNumber {disk} | Where-Object {{ $_.GptType -eq '{{ca7d7ccb-63ed-4c53-861c-1742536059cc}}' -and [Math]::Abs([int64]($_.Offset + $_.Size) - {}) -le 2MB }})",
         setup.offset
     );
-    Ok(shell(&script)? == "True")
+    Ok(powershell(&script)? == "True")
 }
 
 pub fn shrink(size: u64) -> Result<()> {
-    shell(&format!("Resize-Partition -DriveLetter $c -Size {size}")).map(drop)
+    powershell(&format!("Resize-Partition -DriveLetter $c -Size {size}")).map(drop)
 }
 
 pub fn grow(size: u64) -> Result<()> {
-    shell(&format!(
+    powershell(&format!(
         "$now = (Get-Partition -DriveLetter $c).Size
 $to = [Math]::Min([uint64](Get-PartitionSupportedSize -DriveLetter $c).SizeMax, [uint64]{size})
 if ($to -gt $now) {{ Resize-Partition -DriveLetter $c -Size $to }}"
@@ -164,7 +164,7 @@ pub fn create(disk: &str, part: Part) -> Result<(String, PathBuf)> {
     let mount = folder()?.join("files");
     let _ = fs::remove_dir(&mount);
     fs::create_dir_all(&mount)?;
-    let made = shell(&format!(
+    let made = powershell(&format!(
         "$p = New-Partition -DiskNumber {disk} -Offset {} -Size {} -GptType '{{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}}'
 $p | Set-Partition -NoDefaultDriveLetter $true
 Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel '{LABEL}' -Force | Out-Null
@@ -180,7 +180,7 @@ $p | Add-PartitionAccessPath -AccessPath '{}'
 }
 
 pub fn close(partition: &str, mount: &Path) -> Result<()> {
-    shell(&format!(
+    powershell(&format!(
         "Get-Partition | Where-Object Guid -eq '{}' | Remove-PartitionAccessPath -AccessPath '{}'",
         id(partition)?,
         mount.display().to_string().replace('\'', "''")
@@ -195,7 +195,7 @@ pub fn remove(disk: &str, partition: Option<&str>, part: Part) -> Result<()> {
         Some(partition) => format!("$_.Guid -eq '{}'", id(partition)?),
         None => format!("$_.DiskNumber -eq {disk} -and $_.Offset -eq {} -and $_.Size -eq {}", part.offset, part.size),
     };
-    shell(&format!("Get-Partition | Where-Object {{ {pick} }} | Remove-Partition -Confirm:$false"))
+    powershell(&format!("Get-Partition | Where-Object {{ {pick} }} | Remove-Partition -Confirm:$false"))
         .context("Couldn't remove the setup partition.")
         .map(drop)
 }

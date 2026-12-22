@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-RELEASES=https://github.com/innatical/os/releases/latest/download
+RELEASES=
 CHECKSUMS=
+CDN=https://cdn.innatical.com/releases/os
 DOCKER_REPO=https://download.docker.com/linux
 DOCKER_PACKAGES="docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
 DOCKER_SOCKET=/var/run/docker.sock
@@ -38,9 +39,21 @@ check_system() {
     . /etc/os-release
 }
 
+latest() {
+    fetch "$CDN/$1/channels/stable.json" "$tmp/stable.json"
+    version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$tmp/stable.json" | head -n 1)
+    [ -n "$version" ] || die "couldn't tell which version of innaticalOS is current"
+    fetch "$CDN/$1/$version/install.sh" "$tmp/install.sh"
+    grep -qx "RELEASES=$CDN/$1/$version" "$tmp/install.sh" || die "the installer for $version isn't pinned to it"
+    # shellcheck disable=SC2086
+    sh "$tmp/install.sh" ${client:+--client} ${connect:+--connect}
+    exit
+}
+
 get_innos() {
     case "$1" in
         "")
+            [ -n "$RELEASES" ] || latest "$flavor"
             archive=innos-$flavor-linux-$arch.tar.gz
             say "Downloading innaticalOS"
             download "$archive"
@@ -110,6 +123,7 @@ install_client() {
         Linux-x86_64 | Linux-aarch64) archive=innos-server-linux-$(uname -m).tar.gz ;;
         *) die "innaticalOS doesn't run on $(uname -s) $(uname -m)" ;;
     esac
+    [ -n "$RELEASES" ] || latest server
     say "Downloading innaticalOS"
     download "$archive"
     tar -xzf "$tmp/$archive" -C "$tmp" inn || die "$archive isn't an innaticalOS archive"

@@ -16,12 +16,12 @@ use crate::{
     picker::{self, Pick, PickFilter},
     prefs::{self, Prefs},
     session::Session,
-    shell,
+    compositor,
     theme::{Theme, Wallpaper},
 };
 
 pub fn wallpaper_svg(theme: &Theme, width: f32) -> String {
-    innos_look::svg(&theme.accent.look(), theme.dark, theme.wallpaper, width)
+    innos_look::svg(&crate::theme::look(&theme.accent), theme.dark, theme.wallpaper, width)
 }
 
 pub(crate) enum Served {
@@ -47,7 +47,7 @@ pub(crate) fn served(theme: &Theme, pixels: f32, cx: &mut App) -> Served {
     let Some(api) = cx.try_global::<Session>().map(|s| s.api.clone()) else {
         return Served::Unavailable;
     };
-    let accent = theme.accent.look().param();
+    let accent = crate::theme::look(&theme.accent).param();
     let key = (accent.clone(), theme.dark, theme.wallpaper, innos_look::snap(pixels));
     if let Some(held) = cx.global::<Fetched>().images.get(&key) {
         return held.clone().map_or(Served::Loading, Served::Ready);
@@ -263,7 +263,7 @@ fn choose_local_image(cx: &mut App) {
 /// Makes a picked image the wallpaper. In a browser it's uploaded to the Wallpapers folder in the
 /// person's home first.
 pub fn choose_image(cx: &mut App) {
-    if shell::present(cx) {
+    if compositor::present(cx) {
         return choose_local_image(cx);
     }
     let Some(session) = cx.try_global::<Session>() else {
@@ -332,14 +332,14 @@ impl gpui::Global for Screens {}
 const SCREEN_WIDTH: u32 = 3840;
 
 fn share_with_screens(theme: &Theme, cx: &mut App) {
-    if !shell::present(cx) {
+    if !compositor::present(cx) {
         return;
     }
     let custom = (theme.wallpaper == Wallpaper::Custom).then(|| custom_image(cx)).flatten();
     let key = match &custom {
         Some(image) => ScreenKey::Custom(image.id()),
         None if theme.wallpaper == Wallpaper::Custom => return,
-        None => ScreenKey::Builtin(theme.accent.look().param(), theme.dark, theme.wallpaper),
+        None => ScreenKey::Builtin(crate::theme::look(&theme.accent).param(), theme.dark, theme.wallpaper),
     };
     if cx.default_global::<Screens>().0.as_ref() == Some(&key) {
         return;
@@ -371,7 +371,7 @@ fn share_with_screens(theme: &Theme, cx: &mut App) {
             }
             use base64::Engine;
             let image = base64::engine::general_purpose::STANDARD.encode(bytes);
-            shell::send(serde_json::json!({ "type": "wallpaper", "image": image }), cx);
+            compositor::send(serde_json::json!({ "type": "wallpaper", "image": image }), cx);
         });
     })
     .detach();

@@ -6,8 +6,12 @@ use std::{
 
 use innos_desktop_protocol::UiBuild;
 
-pub const UPDATES: &str = "/var/lib/innos/shell-ui";
+pub const UPDATES: &str = "/var/lib/innos-desktop-ui";
 const BINARY: &str = "innos-desktop-ui";
+const VERSION: &str = match option_env!("INNOS_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 pub fn candidates(updates: &Path, bundled: OsString) -> Vec<PathBuf> {
     let revoked = fs::read_to_string(updates.join("revoked")).unwrap_or_default();
@@ -28,8 +32,8 @@ fn usable(dir: &Path, revoked: &[&str]) -> Option<PathBuf> {
         tracing::warn!(build = %build.build, "skipping a withdrawn UI build");
         return None;
     }
-    if !build.compatible() {
-        tracing::warn!(build = %build.build, protocol = build.protocol, "skipping a UI build this shell can't talk to");
+    if !build.runs_on(VERSION) {
+        tracing::warn!(build = %build.build, os = VERSION, "skipping a UI build from another release line");
         return None;
     }
     let binary = dir.join(BINARY);
@@ -45,11 +49,11 @@ pub fn pick(candidates: &[PathBuf], failures: u32) -> &Path {
 mod tests {
     use super::*;
 
-    fn build(root: &Path, name: &str, protocol: u32) -> PathBuf {
+    fn build(root: &Path, name: &str, version: &str) -> PathBuf {
         let dir = root.join("builds").join(name);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(BINARY), b"").unwrap();
-        let info = UiBuild { build: name.into(), protocol, built: 0 };
+        let info = UiBuild { build: version.into(), built: 0 };
         fs::write(dir.join("build.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         dir
     }
@@ -58,9 +62,11 @@ mod tests {
     fn falls_back_from_new_to_previous_to_bundled() {
         let root = std::env::temp_dir().join(format!("innos-ui-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let new = build(&root, "new", innos_desktop_protocol::VERSION);
-        let old = build(&root, "old", innos_desktop_protocol::VERSION);
-        build(&root, "future", innos_desktop_protocol::VERSION + 1);
+        let line = innos_desktop_protocol::line(VERSION).unwrap();
+        let newest = format!("{}.{}.2", line.0, line.1);
+        let new = build(&root, "new", &newest);
+        let old = build(&root, "old", &format!("{}.{}.1", line.0, line.1));
+        build(&root, "future", &format!("{}.{}.0", line.0, line.1 + 1));
         std::os::unix::fs::symlink(&new, root.join("current")).unwrap();
         std::os::unix::fs::symlink(&old, root.join("previous")).unwrap();
 
@@ -73,7 +79,7 @@ mod tests {
         assert_eq!(order[5], PathBuf::from("/usr/local/bin/innos-desktop-ui"));
         assert_eq!(order[8], order[5]);
 
-        fs::write(root.join("revoked"), "new\n").unwrap();
+        fs::write(root.join("revoked"), format!("{newest}\n")).unwrap();
         let without_new = candidates(&root, "bundled".into());
         assert_eq!(without_new, vec![fs::canonicalize(&old).unwrap().join(BINARY), PathBuf::from("bundled")]);
         fs::remove_file(root.join("revoked")).unwrap();

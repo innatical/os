@@ -6,19 +6,11 @@ desktop_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-desktop-carg
 native_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-native-cargo:/cargo -v innos-native-target:/os/crates/innos-ui/target"
 
 [private]
-gpui:
-    ./scripts/gpui.sh
-
-[private]
 smithay:
     ./scripts/smithay.sh
 
-[private]
-icons:
-    ./scripts/icons.sh
-
 # Run the desktop on this computer against a test server (or: mock, gallery)
-preview server="http://localhost:8090" *args="": gpui icons
+preview server="http://localhost:8090" *args="":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{server}}" in
@@ -40,11 +32,11 @@ build: dev-image smithay
     docker run --rm {{desktop_mounts}} --entrypoint sh innos-desktop-dev -c 'cargo build --locked {{desktop_crates}} && cargo build --locked {{compositor}}'
 
 # Build the desktop UI for Linux (Docker)
-ui: native-image gpui icons
-    docker run --rm {{native_mounts}} -w /os/crates/innos-ui --entrypoint cargo innos-native-dev build -p innos-desktop-ui
+ui: native-image
+    docker run --rm {{native_mounts}} -e FONTAWESOME_PACKAGE_TOKEN -w /os/crates/innos-ui --entrypoint cargo innos-native-dev build -p innos-desktop-ui
 
 # Build the desktop UI for the ISO
-ui-release out arch="arm64": gpui icons
+ui-release out arch="arm64":
     #!/usr/bin/env bash
     set -euo pipefail
     platform="linux/{{arch}}"; base=innos-desktop-dev; image=innos-native-dev; target=innos-native-target
@@ -52,7 +44,7 @@ ui-release out arch="arm64": gpui icons
     docker build -q --platform "$platform" -t "$base" docker/desktop >/dev/null
     docker build -q --platform "$platform" --build-arg BASE="$base" -t "$image" docker/native >/dev/null
     mkdir -p "{{out}}"
-    docker run --rm --platform "$platform" -v "$PWD":/os \
+    docker run --rm --platform "$platform" -e FONTAWESOME_PACKAGE_TOKEN -v "$PWD":/os \
         -v innos-native-cargo:/cargo -v "$target":/os/crates/innos-ui/target -v "{{out}}":/out -w /os/crates/innos-ui \
         --entrypoint sh "$image" -c 'cargo build --release --locked -p innos-desktop-ui && cp target/release/innos-desktop-ui /out/'
     echo "built {{out}}/innos-desktop-ui"

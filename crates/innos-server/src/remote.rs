@@ -80,7 +80,6 @@ pub struct Ticket {
     pub ticket: String,
     pub relay: String,
     ca: Option<String>,
-    desktop: Option<String>,
     issuer: String,
     cloud_url: String,
 }
@@ -88,7 +87,6 @@ pub struct Ticket {
 struct Place {
     issuer: String,
     cloud_url: String,
-    desktop: String,
 }
 
 #[derive(Serialize)]
@@ -173,13 +171,6 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn origin(url: &str) -> Option<String> {
-    let uri: Uri = url.parse().ok().filter(|_| allowed_url(url))?;
-    let host = uri.host()?;
-    let port = uri.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Some(format!("{}://{host}{port}", uri.scheme_str()?))
 }
 
 fn no_pairing() -> AppError {
@@ -507,8 +498,10 @@ impl Remote {
         Ok((timestamp, signature))
     }
 
-    pub async fn invite(&self, email: &str) -> Result<()> {
-        self.membership("invite", "members", email).await
+    pub async fn invite(&self, email: &str) -> Result<Option<String>> {
+        let reply = self.membership("invite", "members", email).await?;
+        let reply: Value = serde_json::from_slice(&reply).unwrap_or_default();
+        Ok(reply["username"].as_str().map(str::to_owned))
     }
 
     pub fn store(&self) -> &Store {
@@ -516,16 +509,18 @@ impl Remote {
     }
 
     pub async fn uninvite(&self, email: &str) -> Result<()> {
-        self.membership("uninvite", "members/remove", email).await
+        self.membership("uninvite", "members/remove", email)
+            .await
+            .map(drop)
     }
 
-    async fn membership(&self, action: &str, path: &str, email: &str) -> Result<()> {
+    async fn membership(&self, action: &str, path: &str, email: &str) -> Result<Bytes> {
         let link = self.store.link().await?.ok_or_else(no_pairing)?;
         let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;
         let mut body = key.proof(action, &format!("{}\n{email}", link.server_id))?;
         body["email"] = json!(email);
         let path = format!("/servers/{}/{path}", link.server_id);
-        self.post(&path, &body).await.map(drop)
+        self.post(&path, &body).await
     }
 
     pub async fn finish_setup(&self) -> Result<()> {
@@ -557,15 +552,12 @@ impl Remote {
         let reply = self.act("servers", &link.server_id, "ticket").await?;
         let ticket: Ticket =
             serde_json::from_slice(&reply).map_err(|e| AppError::Innatical(e.to_string()))?;
-        let desktop = ticket.desktop.as_ref().unwrap_or(&ticket.cloud_url);
-        let desktop = origin(desktop).filter(|_| allowed_url(&ticket.cloud_url));
-        let Some(desktop) = desktop else {
+        if !allowed_url(&ticket.cloud_url) {
             return Err(AppError::Innatical("unexpected ticket".into()));
-        };
+        }
         *self.place.lock().unwrap() = Some(Place {
             issuer: ticket.issuer.clone(),
             cloud_url: ticket.cloud_url.clone(),
-            desktop,
         });
         Ok(ticket)
     }
@@ -643,11 +635,6 @@ impl Remote {
     pub fn cloud_url(&self) -> Option<String> {
         let place = self.place.lock().unwrap();
         place.as_ref().map(|p| p.cloud_url.clone())
-    }
-
-    pub fn desktop(&self) -> Option<String> {
-        let place = self.place.lock().unwrap();
-        place.as_ref().map(|p| p.desktop.clone())
     }
 
     pub async fn visitor(

@@ -207,66 +207,6 @@ mod web {
         })
     }
 
-    fn shell() -> Option<ui::session::ShellRequest> {
-        use wasm_bindgen::JsCast;
-        let get = |from: &wasm_bindgen::JsValue, key: &str| {
-            js_sys::Reflect::get(from, &key.into())
-                .ok()
-                .filter(|v| v.is_object() || v.is_function())
-        };
-        let bridge = get(&get(&js_sys::global(), "innos")?, "shell")?;
-        let request: js_sys::Function = get(&bridge, "request")?.dyn_into().ok()?;
-        Some(Rc::new(move |_view: Option<u32>, body: serde_json::Value| {
-            let (bridge, request) = (bridge.clone(), request.clone());
-            Box::pin(async move {
-                let text = |value: &wasm_bindgen::JsValue| {
-                    js_sys::JSON::stringify(value).ok().and_then(|t| t.as_string())
-                };
-                let reason = |error: wasm_bindgen::JsValue| {
-                    error
-                        .dyn_ref::<js_sys::Error>()
-                        .map(|e| String::from(e.message()))
-                        .or_else(|| error.as_string())
-                        .unwrap_or_else(|| "The shell didn't answer.".to_owned())
-                };
-                let argument = js_sys::JSON::parse(&body.to_string()).map_err(reason)?;
-                let promise: js_sys::Promise = request
-                    .call1(&bridge, &argument)
-                    .map_err(reason)?
-                    .dyn_into()
-                    .map_err(reason)?;
-                let value = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(reason)?;
-                Ok(text(&value)
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or(serde_json::Value::Null))
-            })
-        }))
-    }
-
-    fn shell_on() -> Option<ui::session::ShellListen> {
-        use wasm_bindgen::{JsCast, closure::Closure};
-        let get = |from: &wasm_bindgen::JsValue, key: &str| {
-            js_sys::Reflect::get(from, &key.into())
-                .ok()
-                .filter(|v| v.is_object() || v.is_function())
-        };
-        let bridge = get(&get(&js_sys::global(), "innos")?, "shell")?;
-        let on: js_sys::Function = get(&bridge, "on")?.dyn_into().ok()?;
-        Some(Rc::new(move |_view: Option<u32>, listener: Box<dyn Fn(serde_json::Value)>| {
-            let closure = Closure::<dyn Fn(wasm_bindgen::JsValue)>::new(move |event: wasm_bindgen::JsValue| {
-                let parsed = js_sys::JSON::stringify(&event)
-                    .ok()
-                    .and_then(|t| t.as_string())
-                    .and_then(|t| serde_json::from_str(&t).ok());
-                if let Some(value) = parsed {
-                    listener(value);
-                }
-            });
-            let _ = on.call1(&bridge, closure.as_ref());
-            closure.forget();
-        }))
-    }
-
     fn watch_visibility(cx: &mut App) {
         use futures::StreamExt;
         use wasm_bindgen::{JsCast, closure::Closure};
@@ -486,12 +426,12 @@ mod web {
         let view = ui::session::View::from_query(
             &location.as_ref().and_then(|l| l.search().ok()).unwrap_or_default(),
         );
-        let shell_scheme = location
+        let innos_scheme = location
             .as_ref()
             .and_then(|l| l.protocol().ok())
             .is_some_and(|p| p == "innos:");
         // The ISO serves the desktop as innos://desktop/ from this machine, so its apps are on localhost.
-        let host = if shell_scheme {
+        let host = if innos_scheme {
             "localhost".to_owned()
         } else {
             location
@@ -508,12 +448,7 @@ mod web {
                 ui::init(cx, prefs()).expect("fonts load");
                 watch_visibility(cx);
                 let api = api::Api::new(&origin, cx.http_client());
-                let shell = shell();
-                let in_shell = shell.is_some();
-                if in_shell && let Some(storage) = storage() {
-                    let _ = storage.remove_item(TOKEN);
-                }
-                api.set_token(storage().filter(|_| !in_shell).and_then(|s| s.get_item(TOKEN).ok().flatten()));
+                api.set_token(storage().and_then(|s| s.get_item(TOKEN).ok().flatten()));
                 cx.set_global(ui::session::Browser {
                     go: Rc::new(|url| {
                         if let Some(window) = web_sys::window() {
@@ -532,8 +467,8 @@ mod web {
                             let _ = window.location().reload();
                         }
                     })),
-                    shell,
-                    shell_on: shell_on(),
+                    compositor: None,
+                    compositor_on: None,
                     drops: drops(),
                     view,
                 });
@@ -544,7 +479,7 @@ mod web {
                             move |token| {
                                 if let Some(storage) = storage() {
                                     let _ = match token {
-                                        Some(token) if !in_shell => storage.set_item(TOKEN, &token),
+                                        Some(token) => storage.set_item(TOKEN, &token),
                                         _ => storage.remove_item(TOKEN),
                                     };
                                 }

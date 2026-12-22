@@ -1,5 +1,5 @@
 //! The desktop portal's file chooser for innaticalOS, so Linux apps open and save files with the
-//! shell's own picker. It hands each request to the compositor, which shows the picker window.
+//! desktop's own picker. It hands each request to the compositor, which shows the picker window.
 
 use std::path::PathBuf;
 
@@ -127,7 +127,7 @@ async fn ask(pick: &Pick) -> Result<Option<Picked>, String> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("no XDG_RUNTIME_DIR")?;
     let mut stream = UnixStream::connect(PathBuf::from(dir).join(PICKER_SOCKET))
         .await
-        .map_err(|e| format!("the shell isn't running: {e}"))?;
+        .map_err(|e| format!("the desktop isn't running: {e}"))?;
     let mut body = serde_json::to_value(pick).map_err(|e| e.to_string())?;
     body["type"] = json!("pick_files");
     let mut line = json!({ "seq": 1, "body": body }).to_string();
@@ -142,9 +142,9 @@ async fn ask(pick: &Pick) -> Result<Option<Picked>, String> {
         .await
         .map_err(|e| e.to_string())?;
     let reply: serde_json::Value =
-        serde_json::from_str(&reply).map_err(|e| format!("the shell answered oddly: {e}"))?;
+        serde_json::from_str(&reply).map_err(|e| format!("the desktop answered oddly: {e}"))?;
     if let Some(error) = reply.get("error") {
-        return Err(error.as_str().unwrap_or("the shell said no").to_owned());
+        return Err(error.as_str().unwrap_or("the desktop said no").to_owned());
     }
     match reply.get("ok") {
         None | Some(serde_json::Value::Null) => Ok(None),

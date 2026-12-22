@@ -1,69 +1,90 @@
 name: Release
 
 on:
-  release:
-    types: [published, released]
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
 
-concurrency: release-${{ github.event.release.tag_name }}-${{ github.event.action == 'released' || github.event.release.prerelease }}
+concurrency: release-${{ github.ref_name }}
 
 env:
-  TAG: ${{ github.event.release.tag_name }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   prepare:
-    if: github.event.action == 'released' || github.event.release.prerelease
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     outputs:
-      prerelease: ${{ github.event.release.prerelease || contains(github.event.release.tag_name, '-') }}
+      prerelease: ${{ contains(github.ref_name, '-') }}
       server: ${{ steps.scope.outputs.server }}
       desktop: ${{ steps.scope.outputs.desktop }}
       client: ${{ steps.scope.outputs.client }}
       installer: ${{ steps.scope.outputs.installer }}
+      ui: ${{ steps.scope.outputs.ui }}
       archives: ${{ steps.scope.outputs.server == 'true' || steps.scope.outputs.desktop == 'true' }}
       client_from: ${{ steps.scope.outputs.client_from }}
-      ui_base: ${{ steps.ui.outputs.base }}
-      ui_build: ${{ steps.ui.outputs.build }}
+      server_ui: ${{ steps.pin.outputs.server_ui }}
+      desktop_ui: ${{ steps.pin.outputs.desktop_ui }}
     steps:
       - name: Check the tag
-        run: printf '%s\n' "$TAG" | grep -qxE 'v[0-9]{2}\.([1-9]|[1-4][0-9]|5[0-3])\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?(\+(server|desktop|installer)(\.(server|desktop|installer))*)?'
+        run: printf '%s\n' "$TAG" | grep -qxE 'v[0-9]{2}\.([1-9]|[1-4][0-9]|5[0-3])\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?(\+(server|desktop|installer|ui)(\.(server|desktop|installer|ui))*)?'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Work out what changed for servers and desktops
+      - name: Work out what changed and check the release line
         id: scope
         run: packaging/release-scope.sh "$TAG" | tee -a "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Name the release after what it's for
-        if: contains(github.event.release.tag_name, '+') && (github.event.release.name == '' || github.event.release.name == github.event.release.tag_name)
+      - name: Create the GitHub release, kept off latest until it's built
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && exit 0
+          version=${TAG#v}
+          title=${version%%+*}
+          case "$version" in
+            *+*) title="$title · $(printf '%s' "${version#*+}" | sed -e 's/\./ + /g' -e 's/\b\(.\)/\u\1/g')" ;;
+          esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes --title "$title"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Pin the UIs to this release's, or else the newest on its line
+        id: pin
+        env:
+          UI: ${{ steps.scope.outputs.ui }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
         run: |
           version=${TAG#v}
-          targets=$(printf '%s' "${version#*+}" | sed -e 's/\./ + /g' -e 's/\b\(.\)/\u\1/g')
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "${version%%+*} · $targets"
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - name: Keep the previous release as latest until this one is built
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - name: Pin the server interface to the dev build the desktop release promotes, or else the released one
-        id: ui
-        env:
-          CHANNEL: ${{ steps.scope.outputs.desktop == 'true' && 'dev/' || (github.event.release.prerelease || contains(github.event.release.tag_name, '-')) && 'beta/' || '' }}
-        run: |
-          base=$(curl -fsS --retry 5 "https://cloud.innatical.com/desktop/${CHANNEL}build" | jq -er .base)
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "build=${base##*/}" >> "$GITHUB_OUTPUT"
+          version=${version%%+*}
+          core=${version%%-*}
+          line=${core%.*}
+          for project in server-ui desktop-ui; do
+            if [ "$UI" = true ]; then
+              found=$version
+            else
+              found=$(curl -fsS --retry 5 "https://cdn.innatical.com/releases/os/$project/index.json" | jq -r '.releases[].version' |
+                grep -E "^$(printf '%s' "$line" | sed 's/\./\\./g')\.[0-9]+(-|$)" | { [ "$PRERELEASE" = true ] && cat || grep -v -- -; } |
+                sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')
+              [ -n "$found" ] || { echo "No $project release on the $line line to ship with $TAG" >&2; exit 1; }
+            fi
+            echo "$(printf '%s' "$project" | tr - _)=$found" >> "$GITHUB_OUTPUT"
+          done
+
+  ui:
+    needs: prepare
+    if: needs.prepare.outputs.ui == 'true'
+    uses: ./.github/workflows/desktop-ui.yml
+    with:
+      tag: ${{ github.ref_name }}
+      channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'stable' }}
+    secrets: inherit
 
   build:
-    needs: prepare
-    if: needs.prepare.outputs.archives == 'true'
+    needs: [prepare, ui]
+    if: ${{ !cancelled() && needs.prepare.outputs.archives == 'true' && (needs.ui.result == 'success' || needs.prepare.outputs.ui != 'true') }}
     strategy:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
@@ -71,13 +92,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ github.ref_name }}
           persist-credentials: false
       - run: version=${TAG#v} && packaging/set-version.sh "${version%%+*}"
       - if: needs.prepare.outputs.server == 'true'
         run: packaging/release.sh
         env:
-          INNOS_SERVER_UI: ${{ needs.prepare.outputs.ui_base }}
+          INNOS_SERVER_UI: ${{ needs.prepare.outputs.server_ui }}
       - if: needs.prepare.outputs.desktop == 'true'
         run: INNOS_FLAVOR=desktop packaging/release.sh
       - name: Check the archive installs
@@ -101,7 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ github.ref_name }}
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default 1.100.0
       - run: version=${TAG#v} && packaging/set-version.sh "${version%%+*}"
@@ -120,7 +141,7 @@ jobs:
 
   publish:
     needs: [prepare, build, macos]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.macos.result == 'success' || needs.prepare.outputs.client != 'true') }}
+    if: ${{ !cancelled() && needs.prepare.outputs.server == 'true' && needs.build.result == 'success' && (needs.macos.result == 'success' || needs.prepare.outputs.client != 'true') }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -128,9 +149,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ github.ref_name }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+        with:
+          version: 0.2.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -142,45 +165,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CLIENT_FROM: ${{ needs.prepare.outputs.client_from }}
-      - name: Make install.sh install this release
-        run: |
-          sed -i "s|^RELEASES=.*|RELEASES=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG|" install.sh
-          grep -q "/download/$TAG$" install.sh
-          checksums=$(cd dist && for file in *.tar.gz; do printf '%s:%s ' "$file" "$(sha256sum "$file" | cut -d ' ' -f 1)"; done)
-          sed -i "s|^CHECKSUMS=.*|CHECKSUMS=\"${checksums% }\"|" install.sh
-          grep -q '^CHECKSUMS="innos-' install.sh
-      - name: Sign install.sh
-        env:
-          OS_SIGNING_KEY: ${{ secrets.OS_SIGNING_KEY }}
-        run: |
-          (cd packaging/sign && bun install --frozen-lockfile)
-          bun packaging/sign/sign.js install.sh
-      - run: gh release upload "$TAG" --clobber install.sh install.sh.sig dist/*
+      - run: packaging/publish.sh server "$TAG" dist
         env:
           GH_TOKEN: ${{ github.token }}
+          INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   installer:
     needs: [prepare, publish]
-    if: ${{ !cancelled() && needs.prepare.outputs.installer == 'true' && (needs.publish.result == 'success' || needs.prepare.outputs.archives != 'true') }}
+    if: ${{ !cancelled() && needs.prepare.outputs.installer == 'true' && (needs.publish.result == 'success' || needs.prepare.outputs.server != 'true') }}
     uses: ./.github/workflows/installer.yml
     permissions:
       contents: write
     with:
-      tag: ${{ github.event.release.tag_name }}
-    secrets: inherit
-
-  desktop:
-    needs: [prepare, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.desktop == 'true' }}
-    uses: ./.github/workflows/release-ui.yml
-    with:
-      channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'ga' }}
-      web_build: ${{ needs.prepare.outputs.ui_build }}
+      tag: ${{ github.ref_name }}
     secrets: inherit
 
   iso:
-    needs: [prepare, build, desktop]
-    if: ${{ !cancelled() && needs.desktop.result == 'success' }}
+    needs: [prepare, build, publish]
+    if: ${{ !cancelled() && needs.prepare.outputs.desktop == 'true' && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.prepare.outputs.server != 'true') }}
     strategy:
       matrix:
         include:
@@ -197,8 +201,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     environment: publish
     timeout-minutes: 300
-    permissions:
-      contents: write
     env:
       ARCH: ${{ matrix.arch }}
       BIN: ${{ matrix.bin }}
@@ -209,33 +211,43 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ github.ref_name }}
           persist-credentials: false
       - name: Make room
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+        with:
+          version: 0.2.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ matrix.runner }}
           path: dist
       - name: Gather innos and the released desktop UI
         env:
-          SHELL_BUILD: ${{ needs.desktop.outputs.shell_build }}
+          UI_VERSION: ${{ needs.prepare.outputs.desktop_ui }}
         run: |
           mkdir -p "$BIN" image/out
           tar -xzf dist/innos-desktop-linux-${{ matrix.linux }}.tar.gz -C "$BIN" innos inn
           awk '{ gsub(/ docker.service/, "") } 1; /^\[Service\]$/ { print "Type=notify" }' packaging/innos.service > image/bin/innos.service
-          cdn="https://cdn.os.innatical.com/shell/builds/$SHELL_BUILD"
+          cdn="https://cdn.innatical.com/releases/os/desktop-ui/$UI_VERSION"
+          file="innos-desktop-ui-$ARCH"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/manifest.json" "$cdn/manifest.json"
-          curl -fsSL --retry 5 -o "$BIN/innos-desktop-ui" "$cdn/$ARCH/innos-desktop-ui"
-          want=$(jq -r --arg file "$ARCH/innos-desktop-ui" '.files[$file]' "$RUNNER_TEMP/manifest.json")
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/manifest.json.sig" "$cdn/manifest.json.sig"
+          innship --project desktop-ui verify "$RUNNER_TEMP/manifest.json"
+          jq -e --arg version "$UI_VERSION" '.name == "innos-desktop-ui" and .version == $version' "$RUNNER_TEMP/manifest.json"
+          curl -fsSL --retry 5 -o "$BIN/innos-desktop-ui" "$cdn/$file"
+          want=$(jq -er --arg file "$file" '.files[$file].sha256' "$RUNNER_TEMP/manifest.json")
           echo "$want  $BIN/innos-desktop-ui" | sha256sum -c -
+          chmod +x "$BIN/innos-desktop-ui"
       - name: Build the desktop
         run: |
           sh scripts/smithay.sh
           docker build -q -t innos-desktop-dev docker/desktop
           mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
+          version=${TAG#v}
+          export INNOS_VERSION=${version%%+*}
           docker run --rm -v "$PWD":/os -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/os/target \
-            -e BIN --entrypoint sh innos-desktop-dev -c \
+            -e BIN -e INNOS_VERSION --entrypoint sh innos-desktop-dev -c \
             'cargo build --release --locked -p innos-keyring -p innos-portal -p innos-diskd && cargo build --release --locked --manifest-path crates/innos-compositor/Cargo.toml --target-dir target && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite "$BIN/"'
       - name: Restore the base image
         run: |
@@ -285,24 +297,60 @@ jobs:
       - name: Cache the base image
         if: env.BASE_BUILT
         run: sh scripts/r2.sh put "$BASE_OBJECT" "$BASE/base.iso"
-      - name: Upload the ISO
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check the ISO fits a GitHub release
         run: |
-          cd image/out
-          iso="innos-desktop-$ARCH.iso"
+          iso="image/out/innos-desktop-$ARCH.iso"
           size=$(stat -c %s "$iso")
           [ "$size" -lt 2147483648 ] || { echo "$iso is $size bytes, over GitHub's 2 GiB asset limit" >&2; exit 1; }
-          sha256sum "$iso" > "$iso.sha256"
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$iso" "$iso.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iso-${{ matrix.arch }}
+          path: image/out/innos-desktop-${{ matrix.arch }}.iso
+          compression-level: 0
+          if-no-files-found: error
+
+  desktop:
+    needs: [prepare, iso]
+    if: ${{ !cancelled() && needs.iso.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.ref_name }}
+          persist-credentials: false
+      - name: Make room
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+        with:
+          version: 0.2.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: release-ubuntu-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: iso-*
+          merge-multiple: true
+      - run: packaging/publish.sh desktop "$TAG" dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   latest:
-    needs: [prepare, publish, iso, installer]
+    needs: [prepare, ui, publish, desktop, installer]
     if: >-
       ${{ !cancelled() && needs.prepare.outputs.prerelease == 'false'
-      && (needs.publish.result == 'success' || needs.prepare.outputs.archives != 'true')
-      && (needs.iso.result == 'success' || needs.prepare.outputs.desktop != 'true')
-      && (needs.installer.result == 'success' || needs.prepare.outputs.installer != 'true') }}
+      && (needs.publish.result == 'success' || needs.prepare.outputs.server != 'true')
+      && (needs.desktop.result == 'success' || needs.prepare.outputs.desktop != 'true')
+      && (needs.installer.result == 'success' || needs.prepare.outputs.installer != 'true')
+      && (needs.ui.result == 'success' || needs.prepare.outputs.ui != 'true') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -313,8 +361,10 @@ jobs:
           SERVER: ${{ needs.prepare.outputs.server }}
 
   bump:
-    needs: [prepare, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.prerelease == 'false' }}
+    needs: [prepare, ui, publish, desktop, installer]
+    if: >-
+      ${{ !cancelled() && (needs.publish.result == 'success' || needs.desktop.result == 'success'
+      || needs.installer.result == 'success' || needs.ui.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -322,17 +372,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
-      - name: Update the version unless it's already newer
+      - name: Update the released crates' versions unless they're already newer
+        env:
+          SERVER: ${{ needs.publish.result }}
+          DESKTOP: ${{ needs.desktop.result }}
+          INSTALLER: ${{ needs.installer.result }}
+          UI: ${{ needs.ui.result }}
         run: |
           version=${TAG#v}
           version=${version%%+*}
-          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/innos-core/Cargo.toml | head -n 1)
-          newest=$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)
-          if [ "$current" = "$newest" ]; then
-            exit 0
-          fi
-          packaging/set-version.sh "$version"
+          version=${version%%-*}
+          crates=
+          [ "$SERVER" != success ] || crates="$crates innos-core innos-server innos-cli"
+          [ "$DESKTOP" != success ] || crates="$crates innos-core innos-desktop innos-keyring innos-portal innos-diskd innos-compositor"
+          [ "$INSTALLER" != success ] || crates="$crates innos-installer"
+          [ "$UI" != success ] || crates="$crates innos-desktop-ui innos-server-ui"
+          bump=
+          for crate in $(printf '%s\n' $crates | sort -u); do
+            current=$(sed -n 's/^version = "\(.*\)"$/\1/p' "crates/$crate/Cargo.toml" | head -n 1)
+            newest=$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)
+            [ "$current" = "$newest" ] || bump="$bump $crate"
+          done
+          [ -n "$bump" ] || exit 0
+          # shellcheck disable=SC2086
+          packaging/set-version.sh "$version" $bump
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "release $TAG" crates/innos-core/Cargo.toml Cargo.lock
+          git commit -qam "release $TAG"
           git push

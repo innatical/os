@@ -1200,7 +1200,7 @@ impl Render for HomeScreen {
                 let group = SharedString::from(format!("widget-{id}"));
                 piece = piece
                     .group(group.clone())
-                    .child(crate::widgets::icon_shadow(radius, &theme))
+                    .child(crate::icon::tile_shadow(radius, &theme))
                     .child(
                         div()
                             .size_full()
@@ -1211,7 +1211,7 @@ impl Render for HomeScreen {
                             .child(body),
                     )
                     .child(
-                        crate::widgets::icon_outline(radius, &theme)
+                        crate::icon::tile_outline(radius, &theme)
                             .when(!editing, |el| el.group_hover(group, move |s| s.border_color(hover))),
                     );
                 if !editing && admin && !native {

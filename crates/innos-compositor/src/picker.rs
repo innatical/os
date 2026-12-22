@@ -1,5 +1,5 @@
-//! The file picker. The native shell, and through the socket here other programs in the session like
-//! the desktop portal, ask for one; the native shell draws it as a window, and its answer goes back
+//! The file picker. The desktop UI, and through the socket here other programs in the session like
+//! the desktop portal, ask for one; the desktop UI draws it as a window, and its answer goes back
 //! to whoever asked.
 
 use std::{

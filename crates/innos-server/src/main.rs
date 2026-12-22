@@ -122,13 +122,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
         tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
     }
     let ui = ServerUi::new(
-        &config.desktop_url,
         config.desktop_local.as_deref(),
-        config.dev_ca.as_ref().map(fs::read).transpose()?.as_deref(),
-        store.clone(),
         &data_dir,
         Some(Path::new(server_ui::BUNDLED)),
-        base.revocations.clone(),
     )?;
     if config.listen.is_some() {
         tokio::spawn(ui.clone().keep_fresh());
@@ -214,7 +210,6 @@ async fn serve(config: Config) -> Result<(), Failure> {
         packages: Arc::new(innos_server::packages::Packages::new(
             &data_dir,
             store.clone(),
-            base.revocations.clone(),
         )),
         deployer: Default::default(),
         services,
@@ -226,6 +221,10 @@ async fn serve(config: Config) -> Result<(), Failure> {
         tailscale,
     });
     let desktop_local = ui.local();
+    let published: innos_server::gate::Published = {
+        let ui = ui.clone();
+        Arc::new(move || ui.published())
+    };
     let setup = api::setup_router(node.clone(), ui.clone());
     base.serve(
         node.core.clone(),
@@ -239,6 +238,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
                 service,
                 setup.clone(),
                 desktop_local,
+                published.clone(),
             )?;
             listen(config, &data_dir, &store, setup, service)
         },
@@ -277,6 +277,7 @@ fn hosting(
     service: &axum::Router,
     setup: axum::Router,
     desktop_local: bool,
+    published: innos_server::gate::Published,
 ) -> Result<(), Failure> {
     node.cluster.serve_api(service.clone());
     tokio::spawn(innos_server::copies::keep_copies(node.clone()));
@@ -304,6 +305,7 @@ fn hosting(
         cluster: node.cluster.clone(),
         dashboard: service.clone(),
         desktop_local,
+        published,
         data_dir: data_dir.to_path_buf(),
         tickets: Default::default(),
         tailnet: node.tailscale.snapshot.subscribe(),

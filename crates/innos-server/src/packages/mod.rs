@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering as Atomic},
     },
 };
@@ -20,7 +20,7 @@ use tokio::process::Command;
 pub use blocklist::{Blocklist, Entry, Flag, List as BlockedPackages};
 pub use roll::{keep_checked, keep_updated, overview, set_schedule};
 
-use innos::{revoke::Revocations, store::Store};
+use innos::store::Store;
 
 const UNIT: &str = "innos-packages";
 const SPLIT: &str = "@@innos-security@@";
@@ -674,10 +674,10 @@ pub struct Packages {
 }
 
 impl Packages {
-    pub fn new(data_dir: &Path, store: Store, revocations: Arc<Revocations>) -> Self {
+    pub fn new(data_dir: &Path, store: Store) -> Self {
         let dir = data_dir.join("packages");
         Self {
-            blocklist: Blocklist::new(dir.clone(), revocations),
+            blocklist: Blocklist::new(dir.clone(), data_dir.to_owned()),
             dir,
             store,
             distro: detect(),

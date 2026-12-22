@@ -1332,13 +1332,10 @@ impl Render for NativeWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(cx);
         let base = *cx.global::<Theme>();
-        let theme = match self.chrome.accent.as_deref().and_then(Color::parse) {
-            Some(accent) => Theme {
-                primary: accent,
-                ..base
-            },
-            None => base,
-        };
+        let mut theme = base;
+        if let Some(accent) = self.chrome.accent.as_deref().and_then(Color::parse) {
+            theme.primary = accent;
+        }
         if self.widget.is_some() {
             let error = self.error.clone().map(|e| div().text_size(px(14.)).text_color(theme.mist).child(e));
             // Widgets are small, so their rows take the compact style rather than bordered cards.

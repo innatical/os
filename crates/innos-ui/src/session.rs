@@ -9,7 +9,7 @@ pub type PickFile = std::rc::Rc<
     dyn Fn(&'static str, bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = Picked>>>,
 >;
 
-pub type ShellRequest = std::rc::Rc<
+pub type CompositorRequest = std::rc::Rc<
     dyn Fn(
         Option<u32>,
         serde_json::Value,
@@ -18,7 +18,7 @@ pub type ShellRequest = std::rc::Rc<
 
 pub type DropListen = std::rc::Rc<dyn Fn(Box<dyn Fn(f32, f32, Picked)>)>;
 
-pub type ShellListen = std::rc::Rc<dyn Fn(Option<u32>, Box<dyn Fn(serde_json::Value)>)>;
+pub type CompositorListen = std::rc::Rc<dyn Fn(Option<u32>, Box<dyn Fn(serde_json::Value)>)>;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum View {
@@ -88,8 +88,8 @@ pub struct Session {
     pub reauth: Option<Reauth>,
     pub pick_file: Option<PickFile>,
     pub reload: Option<std::rc::Rc<dyn Fn()>>,
-    pub shell: Option<ShellRequest>,
-    pub shell_on: Option<ShellListen>,
+    pub compositor: Option<CompositorRequest>,
+    pub compositor_on: Option<CompositorListen>,
     pub drops: Option<DropListen>,
     pub view: View,
 }

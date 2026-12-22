@@ -17,7 +17,7 @@ use crate::{
     linux::{self as installed, Act},
     parts::{display, facts, link, meter, pending, problem, section},
     session::Session,
-    shell,
+    compositor,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon},
 };
@@ -289,7 +289,7 @@ impl LinuxApps {
                     .into_any_element()
             }
             _ if installed => button(SharedString::from(format!("open-{id}")), "Open", Variant::Secondary, Size::Small, theme)
-                .when(shell::present(cx), |el| el.on_click(move |_, _, cx| installed::launch(&id, cx)))
+                .when(compositor::present(cx), |el| el.on_click(move |_, _, cx| installed::launch(&id, cx)))
                 .into_any_element(),
             Some(b) if b.action == "update" => {
                 let ids = vec![id.clone()];
@@ -860,7 +860,7 @@ impl LinuxApps {
                                 .on_click(cx.listener(move |this, _, _, cx| this.update(ids.clone(), cx))),
                         )
                     })
-                    .when(shell::present(cx) && !removing && !updating, |el| {
+                    .when(compositor::present(cx) && !removing && !updating, |el| {
                         el.child(
                             button(SharedString::from(format!("open-{open}")), "Open", Variant::Secondary, Size::Small, theme)
                                 .on_click(move |_, _, cx| installed::launch(&open, cx)),

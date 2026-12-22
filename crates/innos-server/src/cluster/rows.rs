@@ -209,12 +209,14 @@ impl Mirror {
 impl Mirror {
     pub async fn apply(&self, changes: &[Change]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        let mut before = Vec::with_capacity(changes.len());
         for change in changes {
+            before.push(previous_account(&mut tx, change).await?);
             write(&mut tx, change).await?;
         }
         tx.commit().await?;
-        for change in changes {
-            self.ensure_account(change).await;
+        for (change, before) in changes.iter().zip(before) {
+            self.ensure_account(change, before.as_deref()).await;
         }
         Ok(())
     }
@@ -257,7 +259,7 @@ impl Mirror {
         self.reset(&empty).await
     }
 
-    async fn ensure_account(&self, change: &Change) {
+    async fn ensure_account(&self, change: &Change, before: Option<&str>) {
         let (Some(accounts), Some(row)) = (&self.accounts, &change.row) else {
             return;
         };
@@ -272,10 +274,36 @@ impl Mirror {
         if accounts.find(name).is_some() {
             return;
         }
+        if let Some(old) = before.filter(|old| *old != name && accounts.find(old).is_some()) {
+            match accounts.rename(old, name).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, old, name, "renaming a cluster person's account")
+                }
+            }
+        }
         if let Err(error) = accounts.create(name, name, None).await {
             tracing::warn!(%error, name, "making the account for a cluster person");
         }
     }
+}
+
+async fn previous_account(
+    tx: &mut sqlx::SqliteConnection,
+    change: &Change,
+) -> Result<Option<String>> {
+    if change.table != "members" || change.row.is_none() {
+        return Ok(None);
+    }
+    let Some(key) = primary("members") else {
+        return Ok(None);
+    };
+    let id: Cell = serde_json::from_str(&change.key).map_err(AppError::internal)?;
+    let sql = format!("SELECT linux_user FROM members WHERE {key} = $1");
+    Ok(bind(sqlx::query(AssertSqlSafe(sql)), &id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|row| row.get::<String, _>(0)))
 }
 
 async fn write(tx: &mut sqlx::SqliteConnection, change: &Change) -> Result<()> {

@@ -386,7 +386,7 @@ fn launch_origin(cx: &mut App) -> Option<Area> {
 fn apply_look(look: &Look, cx: &mut App) {
     let theme = Theme::new(Accent::named(&look.accent), look.dark);
     if cx.global::<Theme>() != &theme {
-        cx.set_global(theme);
+        ui::theme::set(theme, cx);
         cx.refresh_windows();
     }
 }
@@ -988,20 +988,20 @@ fn innos_http() -> Option<std::sync::Arc<dyn http_client::HttpClient>> {
 /// stopped or uninstalled; asking the compositor again for its apps whenever what's installed changes.
 #[cfg(target_os = "linux")]
 fn follow_installs(http: std::sync::Arc<dyn http_client::HttpClient>, live: Rc<RefCell<Live>>, views: Rc<Views>, cx: &mut App) {
-    let for_shell = live.clone();
+    let for_compositor = live.clone();
     cx.set_global(ui::Session {
         api: api::Api::new(&format!("http://{}", crate::host::HOST), http),
         host: "localhost".into(),
         reauth: None,
         pick_file: None,
         reload: None,
-        shell: Some(Rc::new(move |view, body| {
+        compositor: Some(Rc::new(move |view, body| {
             if let Ok(request) = serde_json::from_value::<Request>(body) {
-                for_shell.borrow().bridge.send(view, request);
+                for_compositor.borrow().bridge.send(view, request);
             }
             Box::pin(async { Ok(Value::Null) })
         })),
-        shell_on: None,
+        compositor_on: None,
         drops: None,
         view: ui::session::View::Desktop,
     });

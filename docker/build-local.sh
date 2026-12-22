@@ -10,8 +10,6 @@ esac
 rustup target list --installed | grep -qx "$target" || rustup target add "$target"
 apps/build.sh
 cargo zigbuild --profile local --locked -p innos-server -p innos-cli --target "$target"
-./scripts/gpui.sh
-./scripts/icons.sh
 web=target/server-ui
 ./scripts/web.sh web "$web"
 docker build -q --target local --build-context bin="${CARGO_TARGET_DIR:-target}/$target/local" \

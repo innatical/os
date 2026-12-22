@@ -165,8 +165,8 @@ impl State {
         for &index in &shown {
             elements.extend(self.native_elements(renderer, index, scale, (origin, height)));
         }
-        if let (Some(shell), true, None) = (&self.shell, primary, cover) {
-            elements.extend(fullscreen_elements(shell, renderer, origin, scale).into_iter().map(Element::Surface));
+        if let (Some(home), true, None) = (&self.home_window, primary, cover) {
+            elements.extend(fullscreen_elements(home, renderer, origin, scale).into_iter().map(Element::Surface));
         }
 
         let size = crate::settings::logical_size(output).filter(|_| cover.is_none());
@@ -573,9 +573,9 @@ impl State {
             .map(|h| &h.window);
         let placed = self.natives.iter().filter(visible).map(|n| &n.window).chain(headers);
         let primary = self.outputs.first() == Some(output);
-        let shell = self.shell.iter().filter(|_| cover.is_none());
+        let home = self.home_window.iter().filter(|_| cover.is_none());
         let layers = self.layers.iter().filter(|l| cover.is_none() || self.layer_shown(l)).map(|l| &l.window);
-        let fullscreen = shell.chain(layers).filter(|_| primary);
+        let fullscreen = home.chain(layers).filter(|_| primary);
         for window in fullscreen.chain(placed) {
             window.send_frame(output, self.start.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
         }

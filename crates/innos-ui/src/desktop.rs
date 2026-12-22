@@ -14,7 +14,7 @@ use crate::{
     home::{HomeScreen, editing_buttons},
     launch::{self, Go},
     session::{Session, View},
-    shell,
+    compositor,
     standalone::{FrameView, StandaloneWindow},
     installer::Installer,
     greeter::Greeter,
@@ -49,7 +49,7 @@ pub struct Desktop {
 }
 
 #[derive(serde::Deserialize, Default)]
-struct ShellSystem {
+struct DesktopSystem {
     #[serde(default)]
     live_token: Option<String>,
     #[serde(default)]
@@ -101,16 +101,16 @@ impl Desktop {
             };
         }
         let api = cx.global::<Session>().api.clone();
-        let shell = cx.global::<Session>().shell.clone();
+        let compositor = cx.global::<Session>().compositor.clone();
         let save = persist.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let system = match shell {
-                Some(shell) => shell(id, serde_json::json!({ "type": "system" }))
+            let system = match compositor {
+                Some(compositor) => compositor(id, serde_json::json!({ "type": "system" }))
                     .await
                     .ok()
-                    .and_then(|v| serde_json::from_value::<ShellSystem>(v).ok())
+                    .and_then(|v| serde_json::from_value::<DesktopSystem>(v).ok())
                     .unwrap_or_default(),
-                None => ShellSystem::default(),
+                None => DesktopSystem::default(),
             };
             if system.greeter {
                 api.set_token(None);
@@ -355,7 +355,7 @@ pub struct Home {
     dialogs: Entity<crate::dialog::Dialogs>,
     menus: Entity<crate::context_menu::ContextMenus>,
     screen: Entity<HomeScreen>,
-    shell: bool,
+    on_desktop: bool,
     lock: Option<Entity<crate::lock::LockScreen>>,
     ready: bool,
     saved: String,
@@ -367,7 +367,7 @@ pub struct Home {
 fn send_chrome(cx: &gpui::App) {
     let theme = *cx.global::<crate::theme::Theme>();
     let rgba = |c: crate::color::Color| [c.r, c.g, c.b, c.a];
-    shell::send(
+    compositor::send(
         serde_json::json!({
             "type": "chrome",
             "panel": rgba(theme.panel),
@@ -444,7 +444,7 @@ impl Home {
         let menus = cx.new(|_| crate::context_menu::ContextMenus::default());
         crate::context_menu::register(&menus, cx);
         crate::data::track_jobs(cx);
-        let control = (!shell::present(cx)).then(|| {
+        let control = (!compositor::present(cx)).then(|| {
             let this = cx.entity().downgrade();
             cx.new(|_| {
                 ControlCenter::new(ControlState::default(), move |event, window, cx| {
@@ -464,7 +464,7 @@ impl Home {
             dialogs,
             menus,
             screen,
-            shell: shell::present(cx),
+            on_desktop: compositor::present(cx),
             lock: None,
             ready: false,
             saved: String::new(),
@@ -481,8 +481,8 @@ impl Home {
             home.watch_alerts(cx);
         }
         home.sync(cx);
-        if home.shell {
-            home.start_shell(cx);
+        if home.on_desktop {
+            home.start_desktop(cx);
         }
         crate::account_prompt::check(cx);
         listen_drops(cx, |home: &mut Self, x, y, picked, window, cx| {
@@ -496,14 +496,14 @@ impl Home {
         home
     }
 
-    fn start_shell(&mut self, cx: &mut Context<Self>) {
+    fn start_desktop(&mut self, cx: &mut Context<Self>) {
         for name in ["bar", "dock", "control"] {
-            shell::send(serde_json::json!({ "type": "open_layer", "name": name }), cx);
+            compositor::send(serde_json::json!({ "type": "open_layer", "name": name }), cx);
         }
         send_chrome(cx);
         cx.observe_global::<crate::theme::Theme>(|_, cx| send_chrome(cx)).detach();
-        let system = shell::request(serde_json::json!({ "type": "system" }), cx);
-        let windows = shell::request(serde_json::json!({ "type": "windows" }), cx);
+        let system = compositor::request(serde_json::json!({ "type": "system" }), cx);
+        let windows = compositor::request(serde_json::json!({ "type": "windows" }), cx);
         let api = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
             let system = system.await.ok();
@@ -524,11 +524,11 @@ impl Home {
                             let pick = |name: &str, fallback: serde_json::Value| {
                                 row.get(name).filter(|v| !v.is_null() || fallback.is_null()).cloned().unwrap_or(fallback)
                             };
-                            shell::request(
+                            compositor::request(
                                 serde_json::json!({
                                     "type": "open",
                                     "key": key,
-                                    "url": shell::view_url(&key, &route, cx),
+                                    "url": compositor::view_url(&key, &route, cx),
                                     "route": route,
                                     "state": {
                                         "layout": pick("layout", "default".into()),
@@ -558,7 +558,7 @@ impl Home {
             });
         })
         .detach();
-        shell::listen(cx, |home: &mut Self, event, cx| match event["type"].as_str() {
+        compositor::listen(cx, |home: &mut Self, event, cx| match event["type"].as_str() {
             Some("windows") => home.save_windows(event, cx),
             Some("locked") => home.set_locked(event["locked"].as_bool() == Some(true), cx),
             Some("appearance") => {
@@ -615,8 +615,8 @@ impl Home {
 
     fn go(&mut self, go: Go, window: &mut Window, cx: &mut Context<Self>) {
         match go {
-            Go::Window(key) if self.shell => {
-                let url = shell::view_url(&key, "/", cx);
+            Go::Window(key) if self.on_desktop => {
+                let url = compositor::view_url(&key, "/", cx);
                 let from = crate::wm::take_launch_origin(cx).map(|r| {
                     serde_json::json!({
                         "x": f32::from(r.origin.x).round() as i32,
@@ -625,7 +625,7 @@ impl Home {
                         "h": f32::from(r.size.height).round() as i32,
                     })
                 });
-                shell::send(serde_json::json!({ "type": "open", "key": key, "url": url, "route": "/", "from": from }), cx);
+                compositor::send(serde_json::json!({ "type": "open", "key": key, "url": url, "route": "/", "from": from }), cx);
             }
             Go::Window(key) => self.wm.update(cx, |wm, cx| wm.open(&key, window, cx)),
             Go::Url(url) => cx.open_url(&url),
@@ -873,7 +873,7 @@ impl Render for Home {
             .text_color(theme.foreground)
             .child(crate::wallpaper::wallpaper(window, cx))
             .child(div().absolute().inset_0().child(self.screen.clone()))
-            .when(!self.shell, |el| {
+            .when(!self.on_desktop, |el| {
                 el.child(div().absolute().inset_0().child(self.wm.clone()))
                     .child(div().absolute().inset_0().child(self.dock.clone()))
                     .child(

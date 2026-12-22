@@ -81,7 +81,7 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
     let app = Builtin::ALL.into_iter().find(|b| b.key() == key)?;
     if app == Builtin::Files {
         let route = Some(route).filter(|r| !r.is_empty());
-        let (view, chrome) = files::open(crate::shell::view_of(window, cx), route, cx);
+        let (view, chrome) = files::open(crate::compositor::view_of(window, cx), route, cx);
         return Some(Opened {
             title: app.name().into(),
             icon: DockIcon::Builtin(app),

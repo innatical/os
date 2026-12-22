@@ -91,7 +91,6 @@ pub struct Base {
     pub vaults: Arc<Vaults>,
     pub seats: Arc<Seats>,
     opened_seats: Option<tokio::sync::mpsc::UnboundedReceiver<Opened>>,
-    pub revocations: Arc<crate::revoke::Revocations>,
 }
 
 impl Base {
@@ -112,7 +111,6 @@ impl Base {
         let dev_ca = config.dev_ca.as_ref().map(fs::read).transpose()?;
         let cloud = Cloud::new(&config.api_url, dev_ca.as_deref(), store.clone())?;
         tokio::spawn(cloud.clone().keep_signed_in());
-        let revocations = crate::revoke::Revocations::new(Some(&data_dir))?;
         let pruned = store.clone();
         tokio::spawn(async move {
             let mut hourly = tokio::time::interval(Duration::from_secs(3600));
@@ -144,7 +142,6 @@ impl Base {
             vaults,
             seats: Arc::new(seats),
             opened_seats: Some(opened_seats),
-            revocations,
         })
     }
 
@@ -164,7 +161,7 @@ impl Base {
             limiter: Default::default(),
             cloud: self.cloud.clone(),
             files: self.files.clone(),
-            updater: crate::update::Updater::new(&self.data_dir, flavor, self.revocations.clone()),
+            updater: crate::update::Updater::new(&self.data_dir, flavor),
             data_dir: self.data_dir.clone(),
         })
     }

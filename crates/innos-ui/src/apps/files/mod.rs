@@ -27,7 +27,7 @@ use crate::{
     picker::{Pick, PickMode, to_wire},
     select::Select,
     session::Session,
-    shell,
+    compositor,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, backdrop_blur, button, checkbox, icon, icon_button},
     wm::{BAR, Chrome},
@@ -577,13 +577,13 @@ impl Files {
         let paths: Vec<String> = paths.iter().map(|p| to_wire(p, home.as_deref())).collect();
         let filter = (!picking.pick.filters.is_empty()).then_some(picking.filter);
         let id = picking.pick.id;
-        shell::send(serde_json::json!({ "type": "picked", "id": id, "paths": paths, "filter": filter }), cx);
+        compositor::send(serde_json::json!({ "type": "picked", "id": id, "paths": paths, "filter": filter }), cx);
     }
 
     fn cancel_pick(&mut self, cx: &mut Context<Self>) {
         if let Some(picking) = &self.picking {
             let id = picking.pick.id;
-            shell::send(serde_json::json!({ "type": "picked", "id": id, "paths": null }), cx);
+            compositor::send(serde_json::json!({ "type": "picked", "id": id, "paths": null }), cx);
         }
     }
 
@@ -761,7 +761,7 @@ impl Files {
 
     /// Whether its files are this computer's, which the dock can keep.
     fn dockable(&self, cx: &gpui::App) -> bool {
-        self.server.is_none() && self.picking.is_none() && !self.place.trash && shell::present(cx)
+        self.server.is_none() && self.picking.is_none() && !self.place.trash && compositor::present(cx)
     }
 
     fn wire(&self, path: &str) -> String {
@@ -771,7 +771,7 @@ impl Files {
     fn pin(&self, cx: &mut Context<Self>) {
         for entry in self.picked() {
             let pin = serde_json::json!({ "kind": "file", "path": self.wire(&entry.path) });
-            shell::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx);
+            compositor::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx);
         }
     }
 
@@ -799,7 +799,7 @@ impl Files {
         let route = format!("folder:{}", self.wire(&self.path()));
         if self.route.as_ref() != Some(&route) {
             self.route = Some(route.clone());
-            shell::send_as(self.window, serde_json::json!({ "type": "route", "route": route }), cx);
+            compositor::send_as(self.window, serde_json::json!({ "type": "route", "route": route }), cx);
         }
     }
 
@@ -1942,7 +1942,7 @@ impl Files {
                     .child(view("list-view", "list", View::List, theme))
                     .child(view("grid-view", "grid-2", View::Grid, theme)),
             )
-            .when(cx.global::<Session>().pick_file.is_some() && !shell::present(cx), |el| {
+            .when(cx.global::<Session>().pick_file.is_some() && !compositor::present(cx), |el| {
                 el.child(
                     button("upload", "", Variant::Primary, Size::Default, theme)
                         .disabled(uploading)
@@ -2754,7 +2754,7 @@ fn drop_on_dock(_: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _: &mut Wind
     }
     if let Some(paths) = cx.try_global::<DraggedOut>().and_then(|d| d.0.clone()) {
         cx.set_global(DraggedOut(None));
-        shell::send(serde_json::json!({ "type": "drop_on_dock", "paths": paths }), cx);
+        compositor::send(serde_json::json!({ "type": "drop_on_dock", "paths": paths }), cx);
     }
 }
 

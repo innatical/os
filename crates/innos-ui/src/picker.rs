@@ -1,4 +1,4 @@
-//! The file picker: Files in pick mode, in a window of its own that the compositor opens. Shell apps
+//! The file picker: Files in pick mode, in a window of its own that the compositor opens. Our apps
 //! ask for it with [`pick`]; Linux apps reach it through the desktop portal.
 //!
 //! Paths between here and the compositor are absolute, or start with `~/` for the person's home,
@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     apps::files::{base_name, join},
-    session::{Session, ShellRequest},
+    session::{Session, CompositorRequest},
 };
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -194,16 +194,16 @@ pub fn pick(
     cx: &App,
 ) -> impl Future<Output = Result<Option<Vec<String>>, String>> + use<> {
     let session = cx.global::<Session>();
-    let (api, shell) = (session.api.clone(), session.shell.clone());
+    let (api, compositor) = (session.api.clone(), session.compositor.clone());
     async move {
-        let shell = shell.ok_or("This only works inside innaticalOS.")?;
-        pick_with(api, shell, pick, view).await
+        let compositor = compositor.ok_or("This only works inside innaticalOS.")?;
+        pick_with(api, compositor, pick, view).await
     }
 }
 
 pub async fn pick_with(
     api: Api,
-    shell: ShellRequest,
+    compositor: CompositorRequest,
     mut pick: Pick,
     view: Option<u32>,
 ) -> Result<Option<Vec<String>>, String> {
@@ -215,7 +215,7 @@ pub async fn pick_with(
     pick.folder = pick.folder.map(|f| to_wire(&f, home.as_deref()));
     let mut body = serde_json::to_value(&pick).map_err(|e| e.to_string())?;
     body["type"] = json!("pick_files");
-    let answer = shell(view, body).await?;
+    let answer = compositor(view, body).await?;
     if answer.is_null() {
         return Ok(None);
     }
@@ -232,7 +232,7 @@ pub async fn pick_with(
 /// Picks files the way a browser's file input does, then reads them.
 pub async fn pick_bytes(
     api: Api,
-    shell: ShellRequest,
+    compositor: CompositorRequest,
     accept: &str,
     multiple: bool,
 ) -> crate::session::Picked {
@@ -248,7 +248,7 @@ pub async fn pick_bytes(
         filters,
         ..Default::default()
     };
-    let Ok(Some(paths)) = pick_with(api.clone(), shell, pick, None).await else {
+    let Ok(Some(paths)) = pick_with(api.clone(), compositor, pick, None).await else {
         return Vec::new();
     };
     let mut out = Vec::new();

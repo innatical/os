@@ -8,7 +8,12 @@ def packages(path):
 
 
 def entries(lock):
-    return {(p["name"], p["version"]): repr(sorted(p.items())) for p in lock}
+    return {
+        (p["name"], p["version"] if "source" in p else None): repr(
+            sorted((k, v) for k, v in p.items() if "source" in p or k != "version")
+        )
+        for p in lock
+    }
 
 
 def closure(lock, roots):

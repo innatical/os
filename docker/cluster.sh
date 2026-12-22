@@ -69,7 +69,6 @@ write() {
       DOCKER_TLS_CERTDIR: ""
       TINI_SUBREAPER: ""
       INNOS_CLUSTER_ADVERTISE: $prefix-$n:8091
-      INNOS_DESKTOP_URL: \${INNOS_DESKTOP_URL:-}
       INNOS_DEV_CA: $ca
       INNOS_API_URL: $url
       INNOS_RELAY_CONNECT: $relay

@@ -290,6 +290,48 @@ impl Accounts {
         Ok(())
     }
 
+    pub async fn rename(&self, old: &str, new: &str) -> Result<()> {
+        if !valid_name(old) || !valid_name(new) {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
+        }
+        if self.taken(new) {
+            return Err(AppError::Api(StatusCode::CONFLICT, "account_exists"));
+        }
+        let account = self
+            .find(old)
+            .ok_or_else(|| AppError::internal(format!("{old} doesn't exist")))?;
+        let home = account.home.with_file_name(new);
+        let home = home.to_string_lossy();
+        let args = ["--login", new, "--move-home", "--home", &home, "--", old];
+        self.run("usermod", &args, None).await?;
+        if self.has_group(old) {
+            self.run("groupmod", &["--new-name", new, "--", old], None)
+                .await?;
+        }
+        let sudo = self.etc.join("sudoers.d").join(format!("innos-{old}"));
+        if let Ok(rule) = fs::read_to_string(&sudo) {
+            let rest = rule.strip_prefix(old).unwrap_or(&rule);
+            let path = sudo.with_file_name(format!("innos-{new}"));
+            place(&path, &format!("{new}{rest}"))?;
+            crate::auth::remove(&sudo)?;
+        }
+        let doas = self.etc.join("doas.d").join(format!("innos-{old}.conf"));
+        if let Ok(rule) = fs::read_to_string(&doas) {
+            let how = rule.trim_end().rsplit_once(' ').map_or("", |(how, _)| how);
+            let path = doas.with_file_name(format!("innos-{new}.conf"));
+            place(&path, &format!("{how} {new}\n"))?;
+            crate::auth::remove(&doas)?;
+        }
+        Ok(())
+    }
+
+    fn has_group(&self, name: &str) -> bool {
+        fs::read_to_string(self.etc.join("group"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.split(':').next() == Some(name))
+    }
+
     pub fn revoke_admin(&self, name: &str) -> Result<()> {
         if !valid_name(name) {
             return Ok(());

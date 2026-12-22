@@ -273,7 +273,7 @@ impl Displays {
         }
         self.highlighted = Some((name.to_owned(), web_time::Instant::now()));
         let primary = cx.global::<Theme>().primary;
-        crate::shell::send(
+        crate::compositor::send(
             json!({ "type": "highlight_display", "name": name, "color": [primary.r, primary.g, primary.b, 1.0] }),
             cx,
         );

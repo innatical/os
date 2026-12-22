@@ -40,11 +40,11 @@ pub mod power;
 #[cfg(feature = "daemon")]
 pub mod ratelimit;
 pub mod release;
-pub mod revoke;
 #[cfg(feature = "daemon")]
 pub mod seat;
 #[cfg(feature = "daemon")]
 pub mod seats;
+pub mod ship;
 #[cfg(feature = "daemon")]
 pub mod stats;
 #[cfg(feature = "daemon")]

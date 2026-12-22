@@ -264,7 +264,6 @@ async fn harness_with(api_url: &str) -> Harness {
         cluster: cluster.clone(),
     }));
     vaults.start().await.unwrap();
-    let revocations = innos::revoke::Revocations::new(Some(&dir)).unwrap();
     let (seats, opened_seats) = innos::seats::Seats::new(&dir.join("seat"));
     let seats = Arc::new(seats);
     let core = Arc::new(Server {
@@ -282,11 +281,7 @@ async fn harness_with(api_url: &str) -> Harness {
         limiter: Limiter::default(),
         native: native.clone(),
         files: Files::new(dir.join("files"), dir.join("trash")).unwrap(),
-        updater: innos::update::Updater::new(
-            &dir,
-            innos::release::Flavor::Server,
-            revocations.clone(),
-        ),
+        updater: innos::update::Updater::new(&dir, innos::release::Flavor::Server),
         data_dir: dir.clone(),
         seats: seats.clone(),
     });
@@ -312,25 +307,12 @@ async fn harness_with(api_url: &str) -> Harness {
         remote: remote.clone(),
         services: services.clone(),
         docker,
-        packages: Arc::new(innos_server::packages::Packages::new(
-            &dir,
-            store.clone(),
-            revocations.clone(),
-        )),
+        packages: Arc::new(innos_server::packages::Packages::new(&dir, store.clone())),
     });
     let cluster = server.cluster.clone();
     let handle = server.clone();
     cluster.replicate(&store, Some(stub_accounts(&dir)));
-    let ui = ServerUi::new(
-        "https://desktop.invalid",
-        None,
-        None,
-        store.clone(),
-        &dir,
-        None,
-        revocations,
-    )
-    .unwrap();
+    let ui = ServerUi::new(None, &dir, None).unwrap();
     let setup = innos_server::api::setup_router(server.clone(), ui.clone());
     let extra = innos_server::api::extra(server.clone(), ui);
     let dashboard = api::router(server.core.clone(), extra);

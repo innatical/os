@@ -2,7 +2,6 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,8 +12,7 @@ use tokio::{process::Command, sync::Mutex};
 use crate::{
     VERSION,
     error::{AppError, Result},
-    release::{self, Flavor, Version},
-    revoke::Revocations,
+    release::{self, Flavor, Listing, Version},
 };
 
 const FRESH: Duration = Duration::from_secs(10 * 60);
@@ -26,8 +24,7 @@ pub struct Updater {
     data_dir: PathBuf,
     dir: PathBuf,
     flavor: Flavor,
-    revocations: Arc<Revocations>,
-    releases: Mutex<Option<(Instant, Vec<Version>)>>,
+    releases: Mutex<Option<(Instant, Listing)>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,12 +122,11 @@ fn newest(versions: &[Version], channel: Channel) -> Option<&Version> {
 }
 
 impl Updater {
-    pub fn new(data_dir: &Path, flavor: Flavor, revocations: Arc<Revocations>) -> Self {
+    pub fn new(data_dir: &Path, flavor: Flavor) -> Self {
         Self {
             data_dir: data_dir.to_owned(),
             dir: data_dir.join("update"),
             flavor,
-            revocations,
             releases: Mutex::default(),
         }
     }
@@ -155,17 +151,17 @@ impl Updater {
         Ok(())
     }
 
-    async fn releases(&self, check: bool) -> Result<Vec<Version>, String> {
+    async fn releases(&self, check: bool) -> Result<Listing, String> {
         let mut cached = self.releases.lock().await;
-        if let Some((at, versions)) = &*cached {
+        if let Some((at, listing)) = &*cached {
             let wait = if check { RECHECK } else { FRESH };
             if at.elapsed() < wait {
-                return Ok(versions.clone());
+                return Ok(listing.clone());
             }
         }
-        let versions = release::versions(self.flavor, true, &self.revocations).await?;
-        *cached = Some((Instant::now(), versions.clone()));
-        Ok(versions)
+        let listing = release::list(self.flavor, Some(self.data_dir.clone())).await?;
+        *cached = Some((Instant::now(), listing.clone()));
+        Ok(listing)
     }
 
     fn clear(&self) -> Result<()> {
@@ -206,10 +202,11 @@ impl Updater {
         let (state, target, detail) = self.state()?;
         let supported = supported();
         let releases = if supported {
-            self.releases(check).await
+            self.releases(check).await.map(Some)
         } else {
-            Ok(Vec::new())
+            Ok(None)
         };
+        let listing = releases.as_ref().ok().and_then(Option::as_ref);
         if let Err(error) = &releases {
             tracing::warn!(%error, "checking for updates");
         }
@@ -219,16 +216,9 @@ impl Updater {
             beta,
             channel: self.channel(),
             dev: dev_build(),
-            revoked: Version::parse(VERSION).is_some_and(|current| {
-                self.revocations
-                    .known()
-                    .is_some_and(|revoked| revoked.os(&current))
-            }),
-            available: releases
-                .as_ref()
-                .ok()
-                .and_then(|versions| newest(versions, self.channel()))
-                .map(ToString::to_string),
+            revoked: Version::parse(VERSION)
+                .is_some_and(|current| listing.is_some_and(|listing| listing.revoked(&current))),
+            available: listing.and_then(|listing| newest(&listing.versions(true), self.channel()).map(ToString::to_string)),
             unreachable: releases.is_err(),
             state,
             target,
@@ -259,11 +249,14 @@ impl Updater {
             .releases(false)
             .await
             .map_err(unavailable)?
+            .versions(true)
             .into_iter()
             .find(|version| Version::parse(wanted).as_ref() == Some(version))
             .filter(|version| current.as_ref().is_none_or(|current| version > current))
             .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_version"))?;
-        let installer = release::installer(&version).await.map_err(unavailable)?;
+        let installer = release::installer(self.flavor, &version, Some(self.data_dir.clone()))
+            .await
+            .map_err(unavailable)?;
 
         self.clear()?;
         fs::create_dir_all(&self.dir)?;
@@ -324,7 +317,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("innos-update-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("update")).unwrap();
         (
-            Updater::new(&dir, Flavor::Server, Revocations::new(None).unwrap()),
+            Updater::new(&dir, Flavor::Server),
             dir,
         )
     }

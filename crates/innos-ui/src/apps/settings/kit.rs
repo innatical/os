@@ -15,7 +15,7 @@ pub fn ask<T: DeserializeOwned + 'static, V: 'static>(
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Result<T, String>, &mut Context<V>) + 'static,
 ) {
-    let call = crate::shell::request(body, cx);
+    let call = crate::compositor::request(body, cx);
     cx.spawn(async move |this, cx| {
         let result = call
             .await

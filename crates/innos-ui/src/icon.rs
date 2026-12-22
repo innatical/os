@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use gpui::{Image, ImageFormat};
+use gpui::{BoxShadow, Image, ImageFormat, IntoElement, Styled, div, px};
 
 use crate::{
     color::Color,
@@ -403,3 +403,28 @@ impl Icons {
 }
 
 impl gpui::Global for Icons {}
+
+/// The width of an icon's SVG stroke at home screen size: one unit of its 64-unit tile.
+pub const EDGE: f32 = crate::home::ICON / 64.;
+
+/// The icon tile's drop shadow (its SVG feDropShadow, where stdDeviation is gpui's blur_radius).
+pub fn tile_shadow(radius: f32, theme: &Theme) -> impl IntoElement {
+    let shade = shade_of(theme).alpha(0.14);
+    crate::widgets::outer_shadow(
+        vec![
+            BoxShadow::new(px(0.), px(0.6 * EDGE), shade.into()).blur_radius(px(0.6 * EDGE)),
+            BoxShadow::new(px(0.), px(3. * EDGE), shade.into()).blur_radius(px(3.5 * EDGE)),
+        ],
+        radius,
+    )
+}
+
+/// The icon tile's outline, straddling the edge like an SVG stroke; add it after the content.
+pub fn tile_outline(radius: f32, theme: &Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .inset(px(-EDGE / 2.))
+        .rounded(px(radius + EDGE / 2.))
+        .border(px(EDGE))
+        .border_color(theme.outline)
+}

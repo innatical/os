@@ -28,26 +28,12 @@ up api="real":
     echo "http://localhost:8090 on the {{api}} API"
     docker compose -p "innos-{{api}}" exec -T innos innos setup-code 2>/dev/null || true
 
-[private]
-gpui:
-    ./scripts/gpui.sh
-
-[private]
-icons:
-    ./scripts/icons.sh
-
 # Build the server's web UI
-ui profile="web": gpui icons
+ui profile="web":
     ./scripts/web.sh {{profile}}
 
 # Build the server's web UI, unoptimised
 ui-dev: (ui "web-dev")
-
-# Build and sign the server's web UI
-ui-signed out="target/server-ui": gpui icons
-    ./scripts/web.sh web "{{out}}"
-    cd scripts/sign && bun install --frozen-lockfile --silent
-    bun scripts/sign/web.js "{{out}}"
 
 # Build the built-in apps
 builtin:
@@ -75,7 +61,7 @@ reset api:
     docker compose -p innos-{{api}} down --volumes
 
 # Install this checkout on a server over ssh, with its UI unsigned
-deploy server: gpui icons
+deploy server:
     #!/usr/bin/env bash
     set -euo pipefail
     arch=$(ssh "{{server}}" uname -m)

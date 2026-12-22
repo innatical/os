@@ -35,8 +35,8 @@ jobs:
         env:
           INNSHIP_PROJECT: packages
           INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           bun test scripts/packages.test.js
           bun scripts/packages.js out

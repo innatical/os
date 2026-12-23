@@ -64,31 +64,41 @@ pub fn unknown_word(key: &str) -> Option<&str> {
 
 pub fn enroll(root: &str, unlock: &str) -> Result<String> {
     let key = generate()?;
-    let slot = free_slot(&dump(root)?).ok_or("the disk has no free key slots")?;
-    let added = scratch("new", key.as_bytes(), |path| {
-        run(
-            "cryptsetup",
-            &[
-                "luksAddKey",
-                "--batch-mode",
-                "--key-file",
-                unlock,
-                "--new-key-slot",
-                &slot.to_string(),
-                root,
-                path,
-            ],
-        )
-    });
-    added?;
-    let token = json!({ "type": TOKEN, "keyslots": [slot.to_string()] }).to_string();
-    let marked = scratch("token", token.as_bytes(), |path| {
-        run(
-            "cryptsetup",
-            &["token", "import", "--json-file", path, root],
-        )
-    });
-    if let Err(e) = marked {
+    add_key(
+        root,
+        unlock,
+        key.as_bytes(),
+        &[],
+        |slot| json!({ "type": TOKEN, "keyslots": [slot] }),
+    )?;
+    Ok(key)
+}
+
+/// Adds a key to the disk, with a token that says what it's for.
+pub fn add_key(
+    root: &str,
+    unlock: &str,
+    key: &[u8],
+    options: &[&str],
+    token: impl FnOnce(String) -> Value,
+) -> Result<()> {
+    let slot = free_slot(&dump(root)?)
+        .ok_or("the disk has no free key slots")?
+        .to_string();
+    scratch("new", key, |path| {
+        let mut args = vec![
+            "luksAddKey",
+            "--batch-mode",
+            "--key-file",
+            unlock,
+            "--new-key-slot",
+            &slot,
+        ];
+        args.extend(options);
+        args.extend([root, path]);
+        run("cryptsetup", &args)
+    })?;
+    import(root, &token(slot.clone())).inspect_err(|_| {
         let _ = run(
             "cryptsetup",
             &[
@@ -97,12 +107,19 @@ pub fn enroll(root: &str, unlock: &str) -> Result<String> {
                 "--key-file",
                 unlock,
                 root,
-                &slot.to_string(),
+                &slot,
             ],
         );
-        return Err(e);
-    }
-    Ok(key)
+    })
+}
+
+pub fn import(root: &str, token: &Value) -> Result<()> {
+    scratch("token", token.to_string().as_bytes(), |path| {
+        run(
+            "cryptsetup",
+            &["token", "import", "--json-file", path, root],
+        )
+    })
 }
 
 pub fn store_disk_key(target: &str, bytes: &[u8]) -> Result<()> {
@@ -165,6 +182,10 @@ pub fn replace_into(out: &str) -> bool {
         Ok(key) => (true, json!({ "key": key })),
         Err(error) => (false, json!({ "error": error })),
     };
+    write_reply(out, &reply) && ok
+}
+
+pub fn write_reply(out: &str, reply: &Value) -> bool {
     if let Some(dir) = Path::new(out).parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -175,14 +196,13 @@ pub fn replace_into(out: &str) -> bool {
         .mode(0o600)
         .open(out)
         .and_then(|mut f| f.write_all(reply.to_string().as_bytes()));
-    if let Err(e) = written {
+    if let Err(e) = &written {
         eprintln!("{out}: {e}");
-        return false;
     }
-    ok
+    written.is_ok()
 }
 
-fn backing() -> Result<String> {
+pub fn backing() -> Result<String> {
     let status = output("cryptsetup", &["status", MAPPER])
         .map_err(|_| "This disk isn't encrypted.".to_owned())?;
     let field = |name: &str| {
@@ -196,7 +216,7 @@ fn backing() -> Result<String> {
     field("device:").ok_or_else(|| "couldn't find the encrypted partition".into())
 }
 
-fn dump(root: &str) -> Result<Value> {
+pub fn dump(root: &str) -> Result<Value> {
     serde_json::from_str(&output(
         "cryptsetup",
         &["luksDump", "--dump-json-metadata", root],
@@ -207,6 +227,17 @@ fn dump(root: &str) -> Result<Value> {
 fn free_slot(header: &Value) -> Option<u32> {
     let used = header["keyslots"].as_object()?;
     (0..32).find(|n| !used.contains_key(&n.to_string()))
+}
+
+pub fn slots(root: &str) -> Vec<String> {
+    dump(root)
+        .map(|header| {
+            recovery_tokens(&header)
+                .into_iter()
+                .flat_map(|(_, slots)| slots)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn recovery_tokens(header: &Value) -> Vec<(String, Vec<String>)> {

@@ -4,6 +4,8 @@ mod bridge;
 mod host;
 #[cfg(unix)]
 mod live;
+#[cfg(target_os = "macos")]
+mod mac;
 mod mock;
 mod preview;
 
@@ -32,6 +34,7 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("app") => mock::app(&args[1..]),
         Some("displays") => mock::run(&args[1..]),
         Some("terminal") => mock::terminal(&args[1..]),
         Some("gallery" | "mock") => design(args),

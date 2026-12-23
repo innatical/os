@@ -29,10 +29,17 @@ pub const MIN: (f32, f32) = (380.0, 300.0);
 pub const COMPACT: f32 = 640.0;
 pub const HEADER: f32 = 114.0;
 pub const BAR: f32 = 56.0;
+/// The fill of a hovered or chosen button in a window's bar.
+pub fn lit(theme: &Theme) -> Color {
+    theme.primary.mix_oklch(if theme.dark { 20.0 } else { 12.0 }, theme.panel)
+}
+
+/// How tall a window's buttons are, the same as the controls in its toolbar.
+const CONTROL: f32 = 36.0;
 /// How far a large title's content scrolls while the title collapses into the bar. Only
 /// windows narrower than [`COMPACT`] have a large title.
 pub const TRAVEL: f32 = HEADER + 6.0 - BAR;
-const RADIUS: f32 = 26.0;
+pub const RADIUS: f32 = 26.0;
 const EDGE: f32 = 12.0;
 const CORNER: f32 = 120.0;
 const GLIDE: Duration = Duration::from_millis(300);
@@ -275,6 +282,8 @@ pub struct Standalone {
     pub square: bool,
     pub fullscreen: bool,
     pub child: bool,
+    /// The Mac draws the frame and moves the window.
+    pub mac: bool,
     pub act: Rc<dyn Fn(serde_json::Value, &mut App)>,
 }
 
@@ -447,7 +456,7 @@ impl WindowManager {
             .id("arrange")
             .occlude()
             .absolute()
-            .top(px(36.))
+            .top(px(CONTROL + 6.))
             .right_0()
             .flex()
             .flex_col()
@@ -660,6 +669,14 @@ impl WindowManager {
         let Some(win) = self.windows.iter().find(|w| w.key == key) else {
             return;
         };
+        if self.standalone.as_ref().is_some_and(|s| s.mac) {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+            return;
+        }
         if event.click_count == 2 {
             if !win.key.starts_with("picker#") && !self.standalone.as_ref().is_some_and(|s| s.child) {
                 self.toggle_max(&key, cx);
@@ -919,32 +936,30 @@ impl WindowManager {
         let key = win.key.clone();
         let this = cx.entity().downgrade();
         let fg = theme.foreground;
-        let paired = |id: &'static str, glyph: &'static str, open: bool| {
-            let soft = fg.alpha(0.1);
+        let control = |id: &'static str, glyph: &'static str, open: bool| {
+            let (lit, ink) = if id == "close" { (theme.destructive, Color::WHITE) } else { (lit(theme), fg) };
             div()
                 .id(id)
                 .group(id)
                 .flex()
-                .size_6()
+                .size(px(CONTROL - 6.))
                 .items_center()
                 .justify_center()
                 .rounded_full()
                 .cursor_pointer()
-                .hover(move |s| s.bg(soft))
-                .when(open, |el| el.bg(soft))
+                .hover(move |s| s.bg(lit))
+                .when(open, |el| el.bg(lit))
                 .child(
                     gpui::svg()
                         .path(glyph)
-                        .size(px(18.))
+                        .size(px(20.))
                         .text_color(if open { fg } else { fg.alpha(0.75) })
-                        .group_hover(id, move |s| s.text_color(fg)),
+                        .group_hover(id, move |s| s.text_color(ink)),
                 )
         };
         let pill = if theme.dark { fg.alpha(0.12) } else { Color::WHITE.alpha(0.72) };
-        let edge = fg.alpha(if theme.dark { 0.1 } else { 0.06 });
-        let glass = |radius: f32| {
-            div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(radius))))
-        };
+        let edge = fg.alpha(0.1);
+        let quiet = theme.panel.alpha(0.5);
         let collapsed = win.chrome.is_some();
         let large = !collapsed && win.motion.target()[2] < COMPACT;
         let top = if large { HEADER + 6.0 } else { BAR };
@@ -959,87 +974,52 @@ impl WindowManager {
         let child = self.standalone.as_ref().is_some_and(|s| s.child);
         let controls = div()
             .absolute()
-            .top(px((BAR - 32.0) / 2.0))
+            .top(px((BAR - CONTROL) / 2.0))
             .right_3()
             .flex()
-            .items_center()
-            .gap_1()
-            .when(!child, |el| el.child(
-                div()
-                    .relative()
-                    .flex()
-                    .p(px(2.))
-                    .rounded_full()
-                    .child(glass(16.0))
-                    .child(div().absolute().inset_0().rounded_full().bg(pill).border_1().border_color(edge))
-                    .child(paired("minimize", "icons/window-minimize.svg", false).on_click({
+            .p(px(3.))
+            .rounded_full()
+            .child(div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(CONTROL / 2.0)))))
+            .child(div().absolute().inset_0().rounded_full().bg(quiet).border_1().border_color(edge))
+            .when(!child, |el| {
+                el.child(control("minimize", "icons/window-minimize.svg", false).on_click({
+                    let (this, key) = (this.clone(), key.clone());
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |wm, cx| wm.minimize(&key, cx));
+                    }
+                }))
+                .when(!(self.standalone.is_none() && viewport.0 < COMPACT), |el| {
+                    let open = self.arrange.as_ref() == Some(&win.key);
+                    el.child(control("layout", "icons/window-layout.svg", open).on_click({
                         let (this, key) = (this.clone(), key.clone());
-                        move |_, _, cx| {
-                            let _ = this.update(cx, |wm, cx| wm.minimize(&key, cx));
+                        move |event, _, cx| {
+                            let _ = this.update(cx, |wm, cx| {
+                                if event.click_count() >= 2 {
+                                    wm.toggle_fullscreen(&key, cx);
+                                } else if wm.dismissed.take().is_none_or(|at| at.elapsed() > Duration::from_millis(400)) {
+                                    wm.arrange = if wm.arrange.as_ref() == Some(&key) { None } else { Some(key.clone()) };
+                                    cx.notify();
+                                }
+                            });
                         }
                     }))
-                    .when(!(self.standalone.is_none() && viewport.0 < COMPACT), |el| {
-                        let open = self.arrange.as_ref() == Some(&win.key);
-                        el.child(paired("layout", "icons/window-layout.svg", open).on_click({
-                            let (this, key) = (this.clone(), key.clone());
-                            move |event, _, cx| {
-                                let _ = this.update(cx, |wm, cx| {
-                                    if event.click_count() >= 2 {
-                                        wm.toggle_fullscreen(&key, cx);
-                                    } else if wm.dismissed.take().is_none_or(|at| at.elapsed() > Duration::from_millis(400)) {
-                                        wm.arrange = if wm.arrange.as_ref() == Some(&key) { None } else { Some(key.clone()) };
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        }))
-                    }),
-            ))
-            .child({
-                let destructive = theme.destructive;
-                div()
-                    .id("close")
-                    .group("close")
-                    .relative()
-                    .flex()
-                    .size_7()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .child(glass(14.0))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded_full()
-                            .bg(pill)
-                            .border_1()
-                            .border_color(edge)
-                            .group_hover("close", move |s| s.bg(destructive).border_color(destructive)),
-                    )
-                    .child(
-                        gpui::svg()
-                            .path("icons/window-close.svg")
-                            .size(px(18.))
-                            .text_color(fg)
-                            .group_hover("close", |s| s.text_color(Color::WHITE)),
-                    )
-                    .on_click({
-                        let (this, key) = (this.clone(), key.clone());
-                        move |_, _, cx| {
-                            let _ = this.update(cx, |wm, cx| wm.close(&key, cx));
-                        }
-                    })
+                })
             })
+            .child(control("close", "icons/window-close.svg", false).on_click({
+                let (this, key) = (this.clone(), key.clone());
+                move |_, _, cx| {
+                    let _ = this.update(cx, |wm, cx| wm.close(&key, cx));
+                }
+            }))
             .when(self.arrange.as_ref() == Some(&win.key), |el| el.child(self.arrange_menu(win, theme, cx)));
+        let lead = if collapsed || sidebar::beside(owner, cx) { sidebar::TITLE } else { 20.0 };
         let header = div()
             .id("header")
             .absolute()
             .top_0()
             .left_0()
             .right_0()
-            .pl_5()
+            .pl(px(lead))
             .child({
                 let (this, key) = (this.clone(), key.clone());
                 canvas(
@@ -1109,7 +1089,7 @@ impl WindowManager {
             Some(chrome) => header
                 .h(px(BAR))
                 .when(page.is_some(), |el| el.pl(px(52.)))
-                .pr(px(if dialog { 20. } else if child { 52. } else { 116. }))
+                .pr(px(if dialog { 20. } else if child { 60. } else { 128. }))
                 .flex()
                 .items_center()
                 .gap_4()
@@ -1125,15 +1105,16 @@ impl WindowManager {
             None => header.h(px(lerp(HEADER, BAR))).child(
                 title
                     .absolute()
-                    .left(px(if page.is_some() { lerp(20.0, 52.0) } else { 20.0 }))
-                    .right(px(lerp(128.0, 116.0)))
+                    .left(px(if page.is_some() { lerp(20.0, 52.0) } else { lead }))
+                    .right(px(lerp(140.0, 128.0)))
                     .top(px(lerp(58.0, (BAR - 28.0) / 2.0)))
                     .text_size(px(lerp(44.0, 24.0)))
                     .line_height(px(lerp(48.4, 28.0)))
                     .pb(px(lerp(12.0, 4.0))),
             ),
         };
-        let scrolled = offset > 0.0
+        // A sidebar scrolls on its own, so windows without a toolbar always blur what passes under the bar.
+        let scrolled = !collapsed
             || win
                 .chrome
                 .as_ref()

@@ -222,6 +222,10 @@ pub fn error_text(error: &api::ApiError) -> String {
             .detail
             .clone()
             .unwrap_or_else(|| "Docker couldn't do that.".into()),
+        "disk_password_failed" => format!(
+            "This computer couldn't change who can unlock its disk. {}",
+            error.detail.as_deref().unwrap_or_default()
+        ),
         "recovery_key_failed" => error
             .detail
             .clone()

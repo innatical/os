@@ -14,11 +14,11 @@ use crate::{
     dialog,
     errors::error_text,
     format,
-    parts::{display, facts, meter, pending, problem, recovery_words, section, tabular},
+    parts::{display, facts, meter, pending, problem, section, tabular},
     select::Select,
     session::Session,
     theme::Theme,
-    welcome::{KEYBOARDS, hostname},
+    welcome::{KEYBOARDS, hostname, recovery_words},
     widgets::{Size, TextInput, Variant, button, icon, switch},
 };
 
@@ -76,6 +76,7 @@ impl Computer {
                 let _ = this.update(cx, |this, cx| this.rename(cx));
             });
         });
+        crate::sync::on(&["machine", "disk"], cx, |this, cx| this.reload(cx));
         let api = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
             let (machine, system) = futures::join!(api.machine(), api.system());
@@ -167,6 +168,29 @@ impl Computer {
                         }
                     }
                     Err(error) => this.problem = Some(error_text(&error).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let (machine, encryption) = futures::join!(api.machine(), api.disk_encryption());
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if let (Ok(fresh), Some(old)) = (&machine, this.current())
+                    && this.name.read(cx).value() == old.hostname
+                {
+                    let current = fresh.hostname.clone();
+                    this.name.update(cx, |input, cx| input.set_value(current, cx));
+                }
+                if machine.is_ok() {
+                    this.machine = Some(machine);
+                }
+                if let Ok(encryption) = encryption {
+                    this.encryption = Some(encryption);
                 }
                 cx.notify();
             });
@@ -424,7 +448,9 @@ impl Computer {
                 div()
                     .text_size(px(14.))
                     .text_color(theme.mist)
-                    .child(if encryption.replaceable {
+                    .child(if encryption.password {
+                        "The disk is encrypted and unlocks when someone types their sign-in password as the computer starts. The 8-word recovery key unlocks it too. Make a new one if you lost it or someone else has seen it."
+                    } else if encryption.replaceable {
                         "The disk is encrypted and unlocks itself on this computer. If it ever can't, it asks for the 8-word recovery key. Make a new one if you lost it or someone else has seen it."
                     } else {
                         "The disk is encrypted and unlocks itself on this computer. It was installed before recovery keys could be replaced, so reinstall innaticalOS to get a new one."

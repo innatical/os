@@ -784,6 +784,7 @@ impl Packages {
             Ok((_, text)) => distro.parse(&text),
             Err(error) => {
                 *self.error.lock().unwrap() = Some(error.clone());
+                innos::changes::emit(&["system"]);
                 return Err(error);
             }
         };
@@ -806,6 +807,7 @@ impl Packages {
         *self.error.lock().unwrap() = None;
         self.write("pending.json", &pending)
             .map_err(|e| e.to_string())?;
+        innos::changes::emit(&["system"]);
         Ok(pending)
     }
 
@@ -833,6 +835,7 @@ impl Packages {
                         tracing::warn!(flagged = ?pending.flagged, "a blocked package is installed");
                     }
                     let _ = self.write("pending.json", &pending);
+                    innos::changes::emit(&["system"]);
                 }
             }
             Ok(false) => {}
@@ -885,6 +888,7 @@ impl Packages {
         match output {
             Ok(output) if output.status.success() => {
                 tracing::info!(?choice, "updating system packages");
+                innos::changes::emit(&["system"]);
                 Ok(())
             }
             Ok(output) => {
@@ -939,6 +943,7 @@ impl Packages {
             return false;
         }
         let _ = fs::remove_file(self.path("started.json"));
+        innos::changes::emit(&["system"]);
         let _ = self.check().await;
         true
     }

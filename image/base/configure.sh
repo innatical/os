@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 arch=${1:-arm64}
+variant=${2:-}
 case "$arch" in
     amd64)
         bootloaders="grub-efi,syslinux"
@@ -17,6 +18,12 @@ case "$arch" in
         bootstrap=""
         ;;
 esac
+flavour=$arch
+if [ "$variant" = mac ]; then
+    flavour=asahi
+    console="console=tty0"
+    bootstrap="--include=ca-certificates"
+fi
 lb config \
     --distribution sid \
     --architecture "$arch" \
@@ -28,7 +35,7 @@ lb config \
     --debian-installer none \
     --firmware-binary false \
     --firmware-chroot false \
-    --linux-flavours "$arch" \
+    --linux-flavours "$flavour" \
     --memtest none \
     --apt-recommends false \
     --security false \
@@ -86,6 +93,28 @@ if [ -f /var/lib/dkms/mok.pub ] && cmp -s /var/lib/dkms/mok.pub /usr/share/innos
 fi
 rm -f /var/lib/dkms/mok.key
 HOOK
+fi
+if [ "$variant" = mac ]; then
+    # No m1n1 or u-boot-asahi: Debian's U-Boot has no M3 support.
+    cat > config/package-lists/mac.list.chroot <<'LIST'
+asahi-scripts
+asahi-platform-audio
+asahi-va-driver
+firmware-apple-avd
+tiny-dfr
+LIST
+    mkdir -p config/archives
+    echo "deb https://bananas-archive.debian.net/bananas-archive unstable-bananas main" > config/archives/bananas.list.chroot
+    cp /os/image/base/mac/bananas-archive-keyring.gpg config/archives/bananas.key.chroot
+    cat > config/archives/bananas.pref.chroot <<'PREF'
+Package: *
+Pin: release a=unstable-bananas
+Pin-Priority: 100
+
+Package: linux-*asahi*
+Pin: release a=unstable-bananas
+Pin-Priority: 1001
+PREF
 fi
 mkdir -p config/bootloaders
 cp -r /usr/share/live/build/bootloaders/grub-pc config/bootloaders/

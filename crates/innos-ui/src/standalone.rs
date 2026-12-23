@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, StyledImage, Window,
-    div,
+    div, px,
 };
 use serde_json::{Value, json};
 
@@ -11,11 +11,11 @@ use crate::{
     dialog::Dialogs,
     dock::DockIcon,
     compositor,
-    wm::{BAR, Chrome, Opened, Standalone, WindowManager},
+    wm::{BAR, Chrome, Opened, RADIUS, Standalone, WindowManager},
 };
 
 fn standalone(view: Option<u32>) -> Standalone {
-    Standalone { max: false, square: false, fullscreen: false, child: false, act: Rc::new(move |body, cx| compositor::send_as(view, body, cx)) }
+    Standalone { max: false, square: false, fullscreen: false, child: false, mac: false, act: Rc::new(move |body, cx| compositor::send_as(view, body, cx)) }
 }
 
 pub struct StandaloneWindow {
@@ -41,6 +41,7 @@ impl StandaloneWindow {
         let menus = cx.new(|_| crate::context_menu::ContextMenus::default());
         crate::context_menu::register(&menus, cx);
         crate::data::track_jobs(cx);
+        crate::sync::start(cx);
         let native = data::query::<data::Native>(cx);
         cx.observe_in(&native, window, |this, _, window, cx| this.open(window, cx)).detach();
         compositor::listen_as(view, cx, |this: &mut Self, event: &Value, cx| match event["type"].as_str() {
@@ -216,6 +217,8 @@ impl Render for FrameView {
     }
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+
 pub struct MockWindow {
     wm: Entity<WindowManager>,
     dialogs: Entity<Dialogs>,
@@ -223,10 +226,10 @@ pub struct MockWindow {
 }
 
 impl MockWindow {
-    pub fn new(key: &str, section: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(key: &str, section: Option<&str>, act: Rc<dyn Fn(Value, &mut gpui::App)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let wm = cx.new(|_| {
             let mut wm = WindowManager::new(Rc::new(apps::open));
-            wm.standalone = Some(standalone(None));
+            wm.standalone = Some(Standalone { mac: MAC, square: MAC, act, ..standalone(None) });
             wm
         });
         wm.update(cx, |wm, cx| wm.open(key, window, cx));
@@ -240,6 +243,8 @@ impl MockWindow {
         }
         let dialogs = cx.new(|_| Dialogs::default());
         crate::dialog::register(&dialogs, cx);
+        data::track_jobs(cx);
+        crate::sync::start(cx);
         let menus = cx.new(|_| crate::context_menu::ContextMenus::default());
         crate::context_menu::register(&menus, cx);
         Self { wm, dialogs, menus }
@@ -247,13 +252,32 @@ impl MockWindow {
 }
 
 impl Render for MockWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let wallpaper = crate::wallpaper::thumbnail(cx);
-        div()
-            .size_full()
-            .relative()
-            .font_family(FONT)
-            .child(gpui::img(wallpaper).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<crate::theme::Theme>();
+        let (max, fullscreen) = (window.is_maximized(), window.is_fullscreen());
+        self.wm.update(cx, |wm, _| {
+            if let Some(standalone) = wm.standalone.as_mut() {
+                standalone.max = max;
+                standalone.fullscreen = fullscreen;
+            }
+        });
+        let root = div().size_full().relative().font_family(FONT);
+        let root = if MAC {
+            root.bg(theme.panel)
+        } else {
+            let wallpaper = crate::wallpaper::thumbnail(cx);
+            root.child(gpui::img(wallpaper).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover)).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(RADIUS))
+                    .circular_corners()
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.foreground.alpha(0.1)),
+            )
+        };
+        root
             .child(div().absolute().inset_0().child(self.wm.clone()))
             .child(div().absolute().inset_0().child(self.menus.clone()))
             .child(div().absolute().inset_0().child(self.dialogs.clone()))

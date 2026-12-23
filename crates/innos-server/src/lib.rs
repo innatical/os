@@ -17,6 +17,7 @@ pub mod fence;
 pub mod gate;
 pub mod github;
 pub mod jobs;
+pub mod lease;
 pub mod linked;
 pub mod local;
 pub mod logbook;

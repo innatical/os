@@ -45,6 +45,7 @@ pub struct Tailscale {
 
 impl Tailscale {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::sync::on(&["tailscale"], cx, |this, cx| this.refresh(cx));
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;

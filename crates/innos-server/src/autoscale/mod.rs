@@ -363,11 +363,15 @@ impl Autoscaler {
             problem: Some(problem),
             retry_at: Some(innos::now() + next.as_secs()),
         };
+        innos::changes::emit(&["deploy"]);
     }
 
     fn worked(&self) {
         *self.wait.lock().unwrap() = None;
-        *self.status.lock().unwrap() = Status::default();
+        let had = std::mem::take(&mut *self.status.lock().unwrap());
+        if had.problem.is_some() {
+            innos::changes::emit(&["deploy"]);
+        }
     }
 }
 

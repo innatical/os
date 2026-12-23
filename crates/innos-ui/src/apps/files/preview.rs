@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -14,7 +14,7 @@ use gpui::{
 use crate::{
     MONO, data, dialog,
     format::bytes,
-    session::Session,
+    session::{Session, ThisMac},
     theme::Theme,
     widgets::{Size, Variant, button, icon},
 };
@@ -164,6 +164,10 @@ impl Preview {
     }
 
     fn open_url(&self, download: bool, cx: &mut Context<Self>) {
+        if !download && cx.has_global::<ThisMac>() {
+            cx.open_with_system(&super::on_disk(&self.entry().path));
+            return;
+        }
         let key = data::query_ref::<data::Status>(cx).and_then(|s| s.media_key.clone());
         let url = cx.global::<Session>().api.file_url(
             &self.at,
@@ -272,7 +276,7 @@ impl Render for Preview {
         }
         let theme = *cx.global::<Theme>();
         let entry = self.entry().clone();
-        let openable = matches!(kind(&entry), Some(Kind::Pdf | Kind::Video | Kind::Audio));
+        let openable = cx.has_global::<ThisMac>() || matches!(kind(&entry), Some(Kind::Pdf | Kind::Video | Kind::Audio));
         let count = self.entries.len();
         dialog::card(1152., &theme)
             .track_focus(&self.focus)
@@ -370,7 +374,7 @@ impl Render for Preview {
 }
 
 const THUMB_LIMIT: u64 = 25 * 1024 * 1024;
-const THUMB_PIXELS: u32 = 192;
+const THUMBS_AT_ONCE: usize = 4;
 
 enum Thumb {
     Pixels(Arc<RenderImage>),
@@ -380,13 +384,23 @@ enum Thumb {
 #[derive(Default)]
 pub struct Thumbs {
     images: HashMap<String, Option<Thumb>>,
+    pixels: u32,
+    queue: VecDeque<Wanted>,
+    running: usize,
 }
 
-fn thumb_key(at: &FilesAt, entry: &FileEntry) -> String {
-    format!("{:?}:{}:{}", at.server, entry.path, entry.modified)
+struct Wanted {
+    key: String,
+    at: FilesAt,
+    path: String,
+    format: ImageFormat,
 }
 
-fn shrink(format: ImageFormat, data: &[u8]) -> Option<RenderImage> {
+fn thumb_key(at: &FilesAt, entry: &FileEntry, pixels: u32) -> String {
+    format!("{:?}:{}:{}:{pixels}", at.server, entry.path, entry.modified)
+}
+
+fn shrink(format: ImageFormat, data: &[u8], pixels: u32) -> Option<RenderImage> {
     use image::{ImageDecoder, ImageReader, imageops::FilterType};
     let format = match format {
         ImageFormat::Png => image::ImageFormat::Png,
@@ -404,7 +418,7 @@ fn shrink(format: ImageFormat, data: &[u8]) -> Option<RenderImage> {
     let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
     picture.apply_orientation(orientation);
     let mut pixels = picture
-        .resize_to_fill(THUMB_PIXELS, THUMB_PIXELS, FilterType::Triangle)
+        .resize_to_fill(pixels, pixels, FilterType::Triangle)
         .into_rgba8();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -414,7 +428,7 @@ fn shrink(format: ImageFormat, data: &[u8]) -> Option<RenderImage> {
 
 impl Thumbs {
     pub fn get(&self, at: &FilesAt, entry: &FileEntry) -> Option<ImageSource> {
-        match self.images.get(&thumb_key(at, entry))? {
+        match self.images.get(&thumb_key(at, entry, self.pixels))? {
             Some(Thumb::Pixels(image)) => Some(ImageSource::Render(image.clone())),
             Some(Thumb::Svg(image)) => Some(ImageSource::Image(image.clone())),
             None => None,
@@ -422,8 +436,10 @@ impl Thumbs {
     }
 
     fn forget(thumb: Option<Thumb>, cx: &mut App) {
-        if let Some(Thumb::Svg(image)) = thumb {
-            image.release_asset(cx);
+        match thumb {
+            Some(Thumb::Svg(image)) => image.release_asset(cx),
+            Some(Thumb::Pixels(image)) => cx.defer(move |cx| cx.drop_image(image, None)),
+            None => {}
         }
     }
 
@@ -433,8 +449,10 @@ impl Thumbs {
         }
     }
 
-    pub fn want(&mut self, at: &FilesAt, entries: &[FileEntry], cx: &mut Context<Self>) {
-        let keep: HashSet<String> = entries.iter().map(|e| thumb_key(at, e)).collect();
+    pub fn want(&mut self, at: &FilesAt, entries: &[FileEntry], pixels: u32, cx: &mut Context<Self>) {
+        self.pixels = pixels;
+        let keep: HashSet<String> = entries.iter().map(|e| thumb_key(at, e, pixels)).collect();
+        self.queue.retain(|wanted| keep.contains(&wanted.key));
         let stale: Vec<String> = self
             .images
             .keys()
@@ -449,38 +467,43 @@ impl Thumbs {
             let Some(Kind::Image(format)) = kind(entry) else {
                 continue;
             };
-            let key = thumb_key(at, entry);
-            if entry.size >= THUMB_LIMIT || self.images.contains_key(&key) {
+            let key = thumb_key(at, entry, pixels);
+            if entry.locked || entry.size >= THUMB_LIMIT || self.images.contains_key(&key) {
                 continue;
             }
             self.images.insert(key.clone(), None);
-            let (api, at, path) = (
-                cx.global::<Session>().api.clone(),
-                at.clone(),
-                entry.path.clone(),
-            );
+            self.queue.push_back(Wanted { key, at: at.clone(), path: entry.path.clone(), format });
+        }
+        self.start(cx);
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        while self.running < THUMBS_AT_ONCE
+            && let Some(Wanted { key, at, path, format }) = self.queue.pop_front()
+        {
+            self.running += 1;
+            let (api, pixels) = (cx.global::<Session>().api.clone(), self.pixels);
             cx.spawn(async move |this, cx| {
-                let Ok(data) = api.file_bytes(&at, &path, None).await else {
-                    return;
-                };
-                let thumb = if format == ImageFormat::Svg {
-                    Thumb::Svg(Arc::new(Image::from_bytes(format, data)))
-                } else {
-                    let shrunk = cx
-                        .background_spawn(async move { shrink(format, &data) })
-                        .await;
-                    let Some(shrunk) = shrunk else { return };
-                    Thumb::Pixels(Arc::new(shrunk))
+                let thumb = match api.file_bytes(&at, &path, None).await {
+                    Ok(data) if format == ImageFormat::Svg => {
+                        Some(Thumb::Svg(Arc::new(Image::from_bytes(format, data))))
+                    }
+                    Ok(data) => cx
+                        .background_spawn(async move { shrink(format, &data, pixels) })
+                        .await
+                        .map(|image| Thumb::Pixels(Arc::new(image))),
+                    Err(_) => None,
                 };
                 let _ = this.update(cx, |this, cx| {
-                    let Some(slot @ None) = this.images.get_mut(&key) else {
-                        return;
-                    };
-                    if let Thumb::Svg(image) = &thumb {
-                        image.claim_asset(cx);
+                    this.running -= 1;
+                    if let (Some(slot @ None), Some(thumb)) = (this.images.get_mut(&key), thumb) {
+                        if let Thumb::Svg(image) = &thumb {
+                            image.claim_asset(cx);
+                        }
+                        *slot = Some(thumb);
+                        cx.notify();
                     }
-                    *slot = Some(thumb);
-                    cx.notify();
+                    this.start(cx);
                 });
             })
             .detach();

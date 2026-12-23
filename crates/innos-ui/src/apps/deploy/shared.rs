@@ -18,6 +18,8 @@ pub struct Live {
 
 impl Live {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let areas = &["deploy", "services", "cluster", "backups", "sites", "entry"];
+        crate::sync::on(areas, cx, |this, cx| this.refresh(cx));
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(api) = this.update(cx, |_, cx| cx.global::<Session>().api.clone()) else {

@@ -120,12 +120,14 @@ impl Alerts {
         self.insert(&raise, false).await?;
         tracing::warn!(key = raise.key, "{}", raise.title);
         self.wake.notify_one();
+        innos::changes::emit(&["alerts"]);
         Ok(())
     }
 
     pub async fn event(&self, raise: Raise<'_>) -> Result<()> {
         self.insert(&raise, true).await?;
         self.wake.notify_one();
+        innos::changes::emit(&["alerts"]);
         Ok(())
     }
 
@@ -161,6 +163,7 @@ impl Alerts {
         .await?;
         if resolved.rows_affected() > 0 {
             self.wake.notify_one();
+            innos::changes::emit(&["alerts"]);
         }
         Ok(())
     }
@@ -186,7 +189,7 @@ impl Alerts {
 
     pub async fn forget(&self, prefix: &str) -> Result<()> {
         self.held.lock().unwrap().retain(|key, _| !key.starts_with(prefix));
-        sqlx::query(
+        let forgot = sqlx::query(
             "UPDATE alerts SET resolved_at = $2, sent = $3
              WHERE resolved_at IS NULL AND substr(key, 1, length($1)) = $1",
         )
@@ -195,6 +198,9 @@ impl Alerts {
         .bind(SENT_ALL)
         .execute(&self.store.pool())
         .await?;
+        if forgot.rows_affected() > 0 {
+            innos::changes::emit(&["alerts"]);
+        }
         Ok(())
     }
 

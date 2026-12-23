@@ -96,6 +96,11 @@ pub struct Session {
 
 impl gpui::Global for Session {}
 
+/// Set when the files are this Mac's own, so its apps can open them.
+pub struct ThisMac;
+
+impl gpui::Global for ThisMac {}
+
 pub struct Browser {
     pub go: std::rc::Rc<dyn Fn(&str)>,
     pub code: Option<String>,

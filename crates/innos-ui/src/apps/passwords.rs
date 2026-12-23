@@ -160,6 +160,7 @@ impl LockedPane {
             })
         });
         cx.on_release(|_, cx| lock_keyring(cx)).detach();
+        crate::sync::on(&["locked", "keyring"], cx, |this, cx| this.refresh(cx));
         cx.observe_global::<KeyringState>(|this, cx| {
             this.opened.clear();
             this.waiting = None;
@@ -243,6 +244,42 @@ impl LockedPane {
                 this.open_current(cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        let keys = unlocked(cx);
+        cx.spawn(async move |this, cx| {
+            let (keyring, vaults) = futures::join!(api.keyring(), api.locked_vaults());
+            let Ok(opened) = this.update(cx, |this, cx| {
+                if let Ok(keyring) = keyring {
+                    this.keyring = Some(Ok(keyring));
+                }
+                if let Ok(vaults) = &vaults {
+                    this.vaults = Some(Ok(vaults.clone()));
+                    this.opened.retain(|id, _| vaults.iter().any(|v| &v.id == id));
+                }
+                cx.notify();
+                this.opened.keys().cloned().collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            let (Some(keys), Ok(vaults)) = (keys, vaults) else { return };
+            for vault in vaults.into_iter().filter(|v| opened.contains(&v.id)) {
+                let (api, keys, id) = (api.clone(), keys.clone(), vault.id.clone());
+                let fresh = cx
+                    .background_spawn(async move { api.open_locked(&keys, &vault).await })
+                    .await;
+                if let Ok(fresh) = fresh {
+                    let _ = this.update(cx, |this, cx| {
+                        this.opened.insert(id, Ok(fresh));
+                        cx.notify();
+                    });
+                }
+            }
+            let _ = this.update(cx, |this, cx| this.open_current(cx));
         })
         .detach();
     }

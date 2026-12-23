@@ -213,7 +213,7 @@ Make the token in Cloudflare with two permissions: Cloudflare Tunnel Edit on the
 
 ### Databases
 
-Postgres can wait for its standby before a write counts, so a takeover never loses a saved change. Set `synchronous = true` on a database with two copies. If the standby falls behind or goes offline, writes stop waiting so the database stays available, and they wait again once it catches up.
+Postgres can wait for its standby before a write counts, so a takeover never loses a saved change. Set `synchronous = true` on a database with two copies. If the standby falls behind or goes offline, writes stop waiting so the database stays available, and they wait again once it catches up. Without it, a writer that gets cut off keeps saving changes until its lease runs out, and a takeover loses those from the live copy. They're kept in a backup on the old server.
 
 ```toml
 [databases.main]
@@ -241,7 +241,7 @@ databases = { main = { name = "shop", access = "read", hide = ["sessions"], hide
 
 `settings` changes Postgres settings such as `shared_buffers`, `work_mem`, `max_connections`, `statement_timeout` and `shared_preload_libraries`. innaticalOS refuses a different major `version` or engine for an existing database, because the new version can't open the old files. Pin `version` so a newer default never applies to it, and move to a new major version with a dump and restore.
 
-A server that loses touch with the rest of the cluster makes its databases read-only after eight seconds and stops passing connections to them. If that doesn't work, it pauses the database until the cluster is back. A standby only takes over after 25 seconds, so the old writer has always stopped first. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
+The server that takes a database's writes holds a five-second lease on it, which it renews through the cluster every second. When the lease runs out, innaticalOS stops passing anything to that copy, so a server that loses touch with the cluster stops taking writes within five seconds. It then makes the database read-only, and pauses it if that doesn't work. A standby takes over two seconds after the old writer's lease must have run out, usually about eight seconds after the old server went offline, so the old writer has always stopped first. Apps that connect during a takeover wait for the new writer for up to 30 seconds instead of failing. Clusters need at least three servers for this, because with two neither side can tell which one is cut off.
 
 If you only want two servers to run things, add a small third one as a witness. Put `"witness": true` in its `/etc/innos/config.json` before installing, or choose Make witness next to it in Settings, under Servers. A witness votes, so either of the other two can take over when one goes offline, but it never runs services, databases or jobs, never holds backup copies, and can't be the primary or the entry. Anything already on it moves to the other servers, even services whose `on` names it. While it leads the cluster, it hands leadership to another server once that one has caught up. A server with `"witness": true` in its config marks itself again if someone lets it run services.
 

@@ -105,14 +105,25 @@ impl Front {
     }
 
     fn note(&self, domain: &str, state: &'static str, error: Option<String>) {
-        self.issuing.lock().unwrap().insert(
+        let old = self.issuing.lock().unwrap().insert(
             domain.to_owned(),
             Issuing {
                 state,
-                error,
+                error: error.clone(),
                 at: innos::now(),
             },
         );
+        if old.is_none_or(|old| old.state != state || old.error != error) {
+            innos::changes::emit(&["deploy", "sites", "entry"]);
+        }
+    }
+
+    fn set_problem(&self, problem: Option<String>) {
+        let mut held = self.problem.write().unwrap();
+        if *held != problem {
+            *held = problem;
+            innos::changes::emit(&["deploy", "sites", "entry"]);
+        }
     }
 
     fn turn(&self, service: &str) -> Arc<AtomicUsize> {
@@ -299,18 +310,18 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
                     Kind::Secure,
                 )));
                 front.listening.store(true, Ordering::Relaxed);
-                *front.problem.write().unwrap() = None;
+                front.set_problem(None);
             }
             (plain, secure) => {
                 let error = plain.err().or(secure.err()).map(|e| e.kind());
-                *front.problem.write().unwrap() = Some(
+                front.set_problem(Some(
                     match error {
                         Some(std::io::ErrorKind::AddrInUse) => "port_in_use",
                         Some(std::io::ErrorKind::PermissionDenied) => "port_denied",
                         _ => "port_failed",
                     }
                     .to_owned(),
-                );
+                ));
             }
         }
     } else if !public && !listeners.public.is_empty() {
@@ -320,7 +331,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
         front.listening.store(false, Ordering::Relaxed);
     }
     if !public {
-        *front.problem.write().unwrap() = None;
+        front.set_problem(None);
     }
 
     let tunnel = role.and(traffic.tunnel.clone());

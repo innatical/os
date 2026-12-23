@@ -14,12 +14,18 @@ pub const ESP: u64 = 512 * MIB;
 pub const BOOT: u64 = GIB;
 pub const MIN: u64 = 20 * GIB;
 const ESP_TYPE: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const APPLE_SYSTEM_TYPES: [&str; 2] = [
+    "69646961-6700-11aa-aa11-00306543ecac",
+    "52637672-7900-11aa-aa11-00306543ecac",
+];
 const SHRINK_MARGIN: u64 = 4 * GIB;
 
 #[derive(Serialize, Clone)]
 pub struct Probe {
     pub efi: bool,
     pub secure_boot: bool,
+    /// Whether the TPM can unlock the disk by itself. Without that, a password does.
+    pub unlocks_itself: bool,
     pub tpm: bool,
     pub min: u64,
     pub setup: Option<String>,
@@ -47,6 +53,7 @@ pub struct Disk {
     pub table: Option<String>,
     pub medium: bool,
     pub keep: bool,
+    pub mac: bool,
     pub systems: Vec<String>,
     pub partitions: Vec<Partition>,
     pub free: Vec<Gap>,
@@ -113,6 +120,7 @@ impl Disk {
 
 pub fn probe() -> Result<Probe> {
     let setup = setup::current();
+    let system_esp = system_esp();
     let medium = medium_disk();
     let systems = os_prober();
     let tree: Value = serde_json::from_str(&output(
@@ -180,7 +188,7 @@ pub fn probe() -> Result<Probe> {
                 size: length,
                 label: child.and_then(|c| text(&c["label"])),
                 partlabel: child.and_then(|c| text(&c["partlabel"])),
-                esp: kind.eq_ignore_ascii_case(ESP_TYPE),
+                esp: is_esp(kind, uuid, system_esp.as_deref()),
                 system: systems.get(node).cloned(),
                 setup: ours,
                 mounted,
@@ -195,9 +203,11 @@ pub fn probe() -> Result<Probe> {
         let used: Vec<(u64, u64)> = partitions.iter().map(|p| (p.start, p.size)).collect();
         let mut names: Vec<String> = partitions.iter().filter_map(|p| p.system.clone()).collect();
         names.dedup();
+        let mac = is_mac(raw.iter().map(|e| e.kind.as_str()));
         disks.push(Disk {
             medium: from_usb,
-            keep: setup.is_some(),
+            keep: setup.is_some() || mac,
+            mac,
             model: text(&device["model"]).map(|m| m.trim().to_owned()),
             removable: flag(&device["rm"]),
             transport: text(&device["tran"]),
@@ -211,15 +221,38 @@ pub fn probe() -> Result<Probe> {
             path,
         });
     }
+    let secure_boot = secure_boot();
+    let tpm = fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major")
+        .is_ok_and(|v| v.trim() == "2");
     Ok(Probe {
         efi: Path::new("/sys/firmware/efi").exists(),
-        secure_boot: secure_boot(),
-        tpm: fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major")
-            .is_ok_and(|v| v.trim() == "2"),
+        unlocks_itself: tpm && secure_boot && Path::new(crate::unlock::IMAGE_PCR_KEY).exists(),
+        secure_boot,
+        tpm,
         min: MIN,
         setup,
         disks,
         installs,
+    })
+}
+
+/// Each system on an Apple silicon Mac has its own EFI partition. This is the one this Mac started from.
+pub fn system_esp() -> Option<String> {
+    let id = fs::read_to_string("/proc/device-tree/chosen/asahi,efi-system-partition").ok()?;
+    let id = id.trim_matches(['\0', '\n', ' ']);
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn is_esp(kind: &str, uuid: &str, system: Option<&str>) -> bool {
+    kind.eq_ignore_ascii_case(ESP_TYPE) && system.is_none_or(|s| s.eq_ignore_ascii_case(uuid))
+}
+
+/// Losing either of these partitions leaves an Apple silicon Mac unable to start until it's restored from another Mac.
+fn is_mac<'a>(mut kinds: impl Iterator<Item = &'a str>) -> bool {
+    kinds.any(|kind| {
+        APPLE_SYSTEM_TYPES
+            .iter()
+            .any(|t| kind.eq_ignore_ascii_case(t))
     })
 }
 
@@ -228,19 +261,25 @@ fn installed(disk: &str, model: Option<String>, partitions: &[Partition]) -> Opt
         p.label.as_deref() == Some("innos")
             && matches!(p.fstype.as_deref(), Some("crypto_LUKS" | "btrfs"))
     })?;
+    let esp = partitions
+        .iter()
+        .find(|p| p.esp && p.fstype.as_deref() == Some("vfat"))
+        .map(|p| p.path.clone());
+    let boot = partitions
+        .iter()
+        .find(|p| p.partlabel.as_deref() == Some("innaticalOS boot"))
+        .map(|p| p.path.clone());
     Some(Install {
         disk: disk.to_owned(),
         model: model.map(|m| m.trim().to_owned()),
         partition: root.path.clone(),
         encrypted: root.fstype.as_deref() == Some("crypto_LUKS"),
-        boot: partitions
-            .iter()
-            .find(|p| p.partlabel.as_deref() == Some("innaticalOS boot"))
-            .map(|p| p.path.clone()),
-        esp: partitions
-            .iter()
-            .find(|p| p.esp && p.fstype.as_deref() == Some("vfat"))
-            .map(|p| p.path.clone()),
+        boot: if system_esp().is_some() {
+            esp.clone()
+        } else {
+            boot
+        },
+        esp,
     })
 }
 
@@ -480,6 +519,33 @@ mod tests {
                 size: 32 * GIB - MIB
             }]
         );
+    }
+
+    #[test]
+    fn knows_a_macs_own_disk() {
+        let mac = [
+            "69646961-6700-11AA-AA11-00306543ECAC",
+            "7C3457EF-0000-11AA-AA11-00306543ECAC",
+            "52637672-7900-11AA-AA11-00306543ECAC",
+        ];
+        assert!(is_mac(mac.into_iter()));
+        assert!(!is_mac(
+            ["7C3457EF-0000-11AA-AA11-00306543ECAC", ESP_TYPE].into_iter()
+        ));
+    }
+
+    #[test]
+    fn uses_only_the_efi_partition_a_mac_started_from() {
+        let ours = "5D1C6D3E-7A0B-4E0F-9F57-2B1C0D9E8F7A";
+        let other = "0F4A2B6C-1D3E-4F5A-8B7C-9D0E1F2A3B4C";
+        assert!(is_esp(ESP_TYPE, ours, None));
+        assert!(is_esp(ESP_TYPE, ours, Some(&ours.to_lowercase())));
+        assert!(!is_esp(ESP_TYPE, other, Some(ours)));
+        assert!(!is_esp(
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            ours,
+            Some(ours)
+        ));
     }
 
     #[test]

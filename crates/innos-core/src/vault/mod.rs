@@ -1057,6 +1057,7 @@ impl Vaults {
             tracing::warn!(%error, "vault recovery failed");
         }
         self.recovering.lock().unwrap().remove(&vault);
+        crate::changes::emit(&["secrets", "vaults"]);
     }
 
     async fn accept(&self, keys: Vec<(String, Vec<u8>)>) -> Result<()> {
@@ -1312,7 +1313,11 @@ impl Vaults {
     async fn tend(&self) -> Result<()> {
         let public = self.keys()?.public.clone();
         self.save_holder(&public).await?;
+        let opened = self.open.read().unwrap().len();
         self.unlock_shared().await?;
+        if self.open.read().unwrap().len() != opened {
+            crate::changes::emit(&["secrets", "vaults"]);
+        }
         match self.link.get() {
             Some(link) => link.tend(self).await?,
             None => self.check_admins().await?,

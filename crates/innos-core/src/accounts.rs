@@ -96,6 +96,21 @@ fn hashed(password: &str, method: Method) -> Result<String> {
     Ok(hash.map_err(AppError::internal)?.to_string())
 }
 
+/// Macs don't keep people in /etc/passwd.
+#[cfg(target_os = "macos")]
+fn this_mac() -> Option<Account> {
+    let name = std::env::var("USER").ok()?;
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let owner = fs::metadata(&home).ok()?;
+    Some(Account {
+        full_name: name.clone(),
+        name,
+        home,
+        uid: std::os::unix::fs::MetadataExt::uid(&owner),
+        gid: std::os::unix::fs::MetadataExt::gid(&owner),
+    })
+}
+
 impl Accounts {
     pub fn system() -> Self {
         Self {
@@ -180,6 +195,10 @@ impl Accounts {
                 gid: f[3].parse().unwrap_or(0),
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        if self.bin.is_none() {
+            accounts.extend(this_mac());
+        }
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         accounts
     }

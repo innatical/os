@@ -518,8 +518,11 @@ impl Services {
         } else {
             same.iter().skip(kind.keep()).collect()
         };
-        for old in old {
+        for old in &old {
             fs::remove_dir_all(self.backups_dir().join(name).join(&old.id)).await?;
+        }
+        if !old.is_empty() {
+            innos::changes::emit(&["backups"]);
         }
         self.collect_chunks().await
     }

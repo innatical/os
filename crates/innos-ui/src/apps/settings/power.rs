@@ -59,6 +59,7 @@ fn remaining(seconds: u64) -> String {
 
 impl Power {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::sync::on(&["power"], cx, |this, cx| this.refresh(cx));
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()

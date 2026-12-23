@@ -10,7 +10,7 @@ mod desktop;
 mod dock;
 mod errors;
 mod fa_icons {
-    include!(concat!(env!("OUT_DIR"), "/fa_icons.rs"));
+    include!(concat!(env!("OUT_DIR"), "/icons.rs"));
 }
 mod glyphs;
 mod home;
@@ -32,6 +32,7 @@ mod greeter;
 mod greeting;
 mod signin;
 mod standalone;
+mod sync;
 pub mod term;
 pub mod theme;
 mod wallpaper;
@@ -92,6 +93,50 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/window-minimize.svg"),
     ),
     (
+        "icons/line-search.svg",
+        include_bytes!("../assets/icons/line-search.svg"),
+    ),
+    (
+        "icons/line-arrow-left.svg",
+        include_bytes!("../assets/icons/line-arrow-left.svg"),
+    ),
+    (
+        "icons/line-arrow-right.svg",
+        include_bytes!("../assets/icons/line-arrow-right.svg"),
+    ),
+    (
+        "icons/line-house.svg",
+        include_bytes!("../assets/icons/line-house.svg"),
+    ),
+    (
+        "icons/line-server.svg",
+        include_bytes!("../assets/icons/line-server.svg"),
+    ),
+    (
+        "icons/line-trash.svg",
+        include_bytes!("../assets/icons/line-trash.svg"),
+    ),
+    (
+        "icons/line-lock.svg",
+        include_bytes!("../assets/icons/line-lock.svg"),
+    ),
+    (
+        "icons/line-upload.svg",
+        include_bytes!("../assets/icons/line-upload.svg"),
+    ),
+    (
+        "icons/view-list.svg",
+        include_bytes!("../assets/icons/view-list.svg"),
+    ),
+    (
+        "icons/view-grid.svg",
+        include_bytes!("../assets/icons/view-grid.svg"),
+    ),
+    (
+        "icons/view-columns.svg",
+        include_bytes!("../assets/icons/view-columns.svg"),
+    ),
+    (
         "icons/window-layout.svg",
         include_bytes!("../assets/icons/window-layout.svg"),
     ),
@@ -107,7 +152,10 @@ const SOURCE: innui::Assets = innui::Assets { icons: fa_icons::FA, files: ASSETS
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        SOURCE.load(path)
+        match path.strip_prefix("icons/fa/line-") {
+            Some(name) => SOURCE.load(&format!("icons/line-{name}")),
+            None => SOURCE.load(path),
+        }
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

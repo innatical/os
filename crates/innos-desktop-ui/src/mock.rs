@@ -1,14 +1,19 @@
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    prelude::*, px, size,
+};
 use gpui_platform::application;
 use innos_desktop_protocol::{Display, DisplayMode, Placement, layout::settle};
 use serde::Deserialize;
 use serde_json::Value;
 use ui::{
-    Assets, MockWindow,
+    Assets, Builtin, MockWindow,
     session::{Session, View},
 };
+
+actions!(innos, [Quit, CloseWindow, Minimize]);
 
 fn mode(width: u32, height: u32, refresh: u32) -> DisplayMode {
     DisplayMode { width, height, refresh: refresh * 1000 }
@@ -136,6 +141,82 @@ fn answer(all: &mut Vec<Display>, body: Value) -> Result<Value, String> {
     serde_json::to_value(&*all).map_err(|e| e.to_string())
 }
 
+fn act(body: Value, cx: &mut App) {
+    cx.defer(move |cx| {
+        let Some(window) = cx.windows().first().copied() else { return };
+        let _ = window.update(cx, |_, window, _cx| match body["type"].as_str().unwrap_or_default() {
+            "close" => window.remove_window(),
+            "minimize" => window.minimize_window(),
+            "fullscreen" => window.toggle_fullscreen(),
+            _ if window.is_fullscreen() => window.toggle_fullscreen(),
+            #[cfg(target_os = "macos")]
+            "snap" => crate::mac::snap(body["layout"].as_str().unwrap_or_default(), window, _cx),
+            #[cfg(target_os = "macos")]
+            "maximize" => crate::mac::snap("max", window, _cx),
+            #[cfg(target_os = "macos")]
+            "restore" => crate::mac::snap("restore", window, _cx),
+            _ => {}
+        });
+    });
+}
+
+fn open(key: &'static str, section: Option<&'static str>, cx: &mut App) {
+    let name = Builtin::ALL.into_iter().find(|b| b.key() == key).map_or(key, Builtin::name);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &CloseWindow, cx| cx.quit());
+    cx.on_action(|_: &Minimize, cx| {
+        act(serde_json::json!({ "type": "minimize" }), cx);
+    });
+    cx.set_menus([
+        Menu::new(name).items([MenuItem::action(format!("Quit {name}"), Quit)]),
+        Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Close", CloseWindow)]),
+    ]);
+    cx.on_window_closed(|cx, _| cx.quit()).detach();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(760.)), cx))),
+        window_min_size: Some(size(px(480.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(name.into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: None,
+        }),
+        app_owns_titlebar_drag: true,
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        #[cfg(target_os = "macos")]
+        window.set_native_titlebar_visibility(false);
+        cx.new(|cx| MockWindow::new(key, section, Rc::new(act), window, cx))
+    })
+    .detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+pub fn app(args: &[String]) {
+    let name = args.first().map_or("", String::as_str);
+    if name == "terminal" {
+        return terminal(args);
+    }
+    if name == "displays" {
+        return run(args);
+    }
+    let Some(app) = Builtin::ALL.into_iter().find(|b| b.key() == name) else {
+        let keys: Vec<_> = Builtin::ALL.into_iter().map(Builtin::key).collect();
+        eprintln!("which app? displays, {}", keys.join(", "));
+        std::process::exit(2);
+    };
+    let server = args.get(1).cloned().or_else(|| std::env::var("INNOS_MAC_SERVER").ok()).unwrap_or_else(|| "http://localhost:8090".into());
+    application().with_http_client(crate::preview::http()).with_assets(Assets).run(move |cx: &mut App| {
+        crate::preview::setup(&server, cx);
+        open(app.key(), None, cx);
+    });
+}
+
 pub fn run(args: &[String]) {
     let count = args.iter().find_map(|a| a.parse::<usize>().ok()).unwrap_or(3).clamp(1, 3);
     let dark = args.iter().any(|a| a == "dark");
@@ -158,11 +239,7 @@ pub fn run(args: &[String]) {
             drops: None,
             view: View::Desktop,
         });
-        let bounds = Bounds::centered(None, size(px(1100.), px(780.)), cx);
-        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
-        cx.open_window(options, |window, cx| cx.new(|cx| MockWindow::new("settings", Some("Displays"), window, cx)))
-            .detach_and_log_err(cx);
-        cx.activate(true);
+        open("settings", Some("Displays"), cx);
     });
 }
 
@@ -184,10 +261,6 @@ pub fn terminal(args: &[String]) {
             drops: None,
             view: View::Desktop,
         });
-        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
-        cx.open_window(options, |window, cx| cx.new(|cx| MockWindow::new("terminal", None, window, cx)))
-            .detach_and_log_err(cx);
-        cx.activate(true);
+        open("terminal", None, cx);
     });
 }

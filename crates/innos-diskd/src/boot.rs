@@ -1,6 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
 use crate::{
+    disks,
     image::write_file,
     run::{Result, attempt, output, run},
 };
@@ -77,6 +78,53 @@ pub fn install_loader(source: &Source, esp: &str, removable: bool) -> Result<()>
     write_file(&format!("{esp}/loader/loader.conf"), LOADER_CONF)
 }
 
+pub const DEVICE_TREES: &str = "usr/lib/innos/boot/devicetrees.bin";
+
+/// Gives a Mac the device trees that match the image's kernel, keeping the m1n1 and U-Boot Asahi's installer chose.
+pub fn install_device_trees(source: &Source, esp: &str) -> Result<()> {
+    if disks::system_esp().is_none() {
+        return Ok(());
+    }
+    let trees = source.read(DEVICE_TREES)?;
+    let path = format!("{esp}/m1n1/boot.bin");
+    let old = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let new = with_device_trees(&old, &trees)
+        .ok_or("This Mac's boot file isn't one Asahi's installer made, so it was left alone.")?;
+    if new == old {
+        return Ok(());
+    }
+    place(&format!("{path}.old"), &old)?;
+    place(&path, &new)
+}
+
+/// boot.bin is m1n1, then a device tree for each Mac, then a gzipped U-Boot and m1n1's settings.
+fn with_device_trees(boot: &[u8], trees: &[u8]) -> Option<Vec<u8>> {
+    if after_device_trees(trees, 0)? != trees.len() {
+        return None;
+    }
+    let starts = boot.windows(4).enumerate().filter(|(_, w)| *w == FDT_MAGIC);
+    let (start, end) = starts
+        .filter_map(|(at, _)| Some((at, after_device_trees(boot, at)?)))
+        .find(|(_, end)| boot[*end..].starts_with(&GZIP_MAGIC))?;
+    Some([&boot[..start], trees, &boot[end..]].concat())
+}
+
+const FDT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
+const FDT_HEADER: usize = 40;
+const GZIP_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
+
+fn after_device_trees(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut at = start;
+    while bytes[at..].starts_with(&FDT_MAGIC) {
+        let size = u32::from_be_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+        if size < FDT_HEADER || size > bytes.len() - at {
+            return None;
+        }
+        at += size;
+    }
+    (at > start).then_some(at)
+}
+
 pub fn has_fallback(esp: &str) -> bool {
     let (arch, _) = arch();
     Path::new(&format!("{esp}/EFI/BOOT/grub{arch}.efi")).exists()
@@ -85,6 +133,10 @@ pub fn has_fallback(esp: &str) -> bool {
 pub const LOADER_CONF: &str = "timeout 0\neditor no\nauto-entries yes\nauto-firmware yes\nreboot-for-bitlocker yes\nconsole-mode keep\n";
 
 pub fn boot_entry(disk: &str, esp_number: u32) -> Result<()> {
+    // A Mac's U-Boot can't save boot entries; it starts EFI/BOOT.
+    if disks::system_esp().is_some() {
+        return Ok(());
+    }
     let listing = output("efibootmgr", &[]).unwrap_or_default();
     for line in listing.lines() {
         let Some(rest) = line.strip_prefix("Boot") else {
@@ -250,6 +302,38 @@ mod tests {
         assert!(!out_of_tries("innos-20261220.101500+1-2.efi"));
         assert!(!out_of_tries("innos-20261220.101500+3.efi"));
         assert!(!out_of_tries("innos-20261220.101500.efi"));
+    }
+
+    fn tree(fill: u8, size: usize) -> Vec<u8> {
+        let mut tree = vec![fill; size];
+        tree[..4].copy_from_slice(&FDT_MAGIC);
+        tree[4..8].copy_from_slice(&(size as u32).to_be_bytes());
+        tree
+    }
+
+    #[test]
+    fn swaps_only_the_device_trees() {
+        let m1n1 = [b"m1n1".as_slice(), &FDT_MAGIC, b"\0\0\0\x01code"].concat();
+        let uboot = [GZIP_MAGIC.as_slice(), b"u-boot", b"\nchosen.x=1\n"].concat();
+        let boot = [m1n1.clone(), tree(1, 64), tree(2, 80), uboot.clone()].concat();
+        let trees = [tree(3, 100), tree(4, 48), tree(5, 41)].concat();
+        assert_eq!(
+            with_device_trees(&boot, &trees),
+            Some([m1n1.clone(), trees.clone(), uboot.clone()].concat())
+        );
+        assert_eq!(with_device_trees(&[m1n1, uboot].concat(), &trees), None);
+        assert_eq!(with_device_trees(&boot, b"not device trees"), None);
+        assert_eq!(with_device_trees(&boot, &trees[..trees.len() - 1]), None);
+    }
+
+    #[test]
+    #[ignore = "needs Asahi's boot.bin and an image's device trees"]
+    fn swaps_the_device_trees_in_asahis_own_boot_file() {
+        let read = |name: &str| fs::read(std::env::var(name).unwrap()).unwrap();
+        let (boot, trees) = (read("BOOT_BIN"), read("DEVICE_TREES"));
+        let new = with_device_trees(&boot, &trees).unwrap();
+        assert_eq!(with_device_trees(&new, &trees).unwrap(), new);
+        fs::write(std::env::var("OUT").unwrap(), new).unwrap();
     }
 
     #[test]

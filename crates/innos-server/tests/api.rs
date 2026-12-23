@@ -2097,6 +2097,29 @@ async fn media_keys_only_read_files() {
 }
 
 #[tokio::test]
+async fn tells_open_views_what_changed() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let (status, start) = server.get("/api/changes", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let (epoch, seq) = (start["epoch"].as_str().unwrap().to_owned(), start["seq"].as_u64().unwrap());
+    let (status, _) = server
+        .call("POST", "/api/files/folder", &token, json!({ "path": "Photos" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, _) = server.get("/api/files?path=", &token).await;
+    let (_, batch) = server
+        .get(&format!("/api/changes?epoch={epoch}&after={seq}"), &token)
+        .await;
+    assert!(batch["areas"].as_array().unwrap().contains(&json!("files")));
+    assert_eq!(batch["reset"], json!(false));
+    let (_, stale) = server.get("/api/changes?epoch=old&after=1", &token).await;
+    assert_eq!(stale["reset"], json!(true));
+    let (status, _) = server.get("/api/changes", "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn keeps_files_in_folders_with_a_trash() {
     let server = harness().await;
     let token = server.set_up().await;

@@ -23,6 +23,7 @@ pub const IMAGE: &str =
     "alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
 const EVERY: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
+const HELD_RETRY: Duration = Duration::from_millis(250);
 const STUB: &str = "innos-mesh-";
 const LOCKED: [&str; 4] = [
     "--cap-drop=ALL",
@@ -369,10 +370,8 @@ pub async fn open_with(
     }
     for server_id in placed {
         if Some(server_id) == me {
-            if let Ok(Some(address)) = services.mesh_address(service, port).await
-                && let Ok(Ok(local)) = timeout(CONNECT, TcpStream::connect(address)).await
-            {
-                return Ok(Box::new(local));
+            if let Ok(local) = local(services, service, port).await {
+                return Ok(local);
             }
             continue;
         }
@@ -403,17 +402,31 @@ async fn open_on(
     me: Option<u64>,
 ) -> Result<Box<dyn Io>> {
     if Some(server_id) == me {
-        let address = services
-            .mesh_address(service, port)
-            .await?
-            .ok_or_else(|| AppError::internal(format!("{service} isn't running here")))?;
-        let local = timeout(CONNECT, TcpStream::connect(address))
-            .await
-            .map_err(|_| AppError::internal(format!("{service} didn't answer")))??;
-        return Ok(Box::new(local));
+        return local(services, service, port).await;
     }
     let upgraded = cluster.mesh_dial(server_id, service, port).await?;
     Ok(Box::new(TokioIo::new(upgraded)))
+}
+
+async fn local(
+    services: &crate::services::Services,
+    service: &str,
+    port: u16,
+) -> Result<Box<dyn Io>> {
+    services.leases.ready().await;
+    if !services.leases.open(service) {
+        return Err(AppError::internal(format!(
+            "{service} doesn't take writes on this server"
+        )));
+    }
+    let address = services
+        .mesh_address(service, port)
+        .await?
+        .ok_or_else(|| AppError::internal(format!("{service} isn't running here")))?;
+    let local = timeout(CONNECT, TcpStream::connect(address))
+        .await
+        .map_err(|_| AppError::internal(format!("{service} didn't answer")))??;
+    Ok(Box::new(services.leases.guard(service, local)))
 }
 
 async fn carry(
@@ -424,7 +437,23 @@ async fn carry(
     turn: &AtomicUsize,
 ) -> Result<()> {
     let round = server.services.round(service);
-    let mut upstream = open(server, service, port, turn, true).await?;
+    let held = std::time::Instant::now() + crate::lease::HOLD;
+    let mut upstream = loop {
+        match open(server, service, port, turn, true).await {
+            Ok(upstream) => break upstream,
+            Err(error) => {
+                let failing_over = server
+                    .cluster
+                    .deploy_state()
+                    .await
+                    .is_some_and(|state| state.writers.contains_key(service));
+                if !failing_over || std::time::Instant::now() >= held {
+                    return Err(error);
+                }
+                sleep(HELD_RETRY).await;
+            }
+        }
+    };
     server
         .services
         .carry(service, round, &mut socket, &mut upstream)

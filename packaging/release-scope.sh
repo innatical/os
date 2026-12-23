@@ -78,7 +78,7 @@ previous_ui() {
 
 common='crates/innos-(core|sdk)/|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
 server_inputs="^($common|crates/innos-(server|cli)/)"
-desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
+desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd|unlock|look)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
 client_inputs='^(crates/innos-(cli|core)/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/release\.sh$|\.github/workflows/release\.yml$)'
 installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|packaging/keys/(release|backup)\.pub$|innship\.toml$|scripts/installer-|rust-toolchain\.toml$|\.github/workflows/installer\.yml$)'
 ui_inputs='^(crates/innos-(ui|ui-client|desktop-ui|server-ui|look|desktop-protocol)/|docker/native/|scripts/web|rust-toolchain\.toml$|\.github/workflows/desktop-ui\.yml$)'
@@ -115,7 +115,7 @@ needed() {
 }
 
 server=$(needed "$(previous innos-server-linux- innos-server-manifest.json)" "$server_inputs" "innos-server innos-cli")
-desktop=$(needed "$(previous innos-desktop- innos-desktop-manifest.json)" "$desktop_inputs" "innos-desktop innos-keyring innos-portal innos-diskd")
+desktop=$(needed "$(previous innos-desktop- innos-desktop-manifest.json)" "$desktop_inputs" "innos-desktop innos-keyring innos-portal innos-diskd innos-unlock")
 installer=$(needed "$(previous innos-installer- innos-installer-manifest.json)" "$installer_inputs" "")
 ui=$(needed "$(previous_ui)" "$ui_inputs" "")
 

@@ -131,6 +131,38 @@ impl Docker {
         timeout(TIMEOUT, request).await.map_err(|e| failed(&e))?
     }
 
+    /// Follows container lifecycle events, ending when docker closes the stream.
+    pub async fn watch_containers(&self, mut each: impl FnMut()) -> Result<()> {
+        let failed = |e: &dyn std::fmt::Display| crate::failed::docker(e.to_string());
+        let stream = UnixStream::connect(&self.socket).await.map_err(|e| failed(&e))?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| failed(&e))?;
+        tokio::spawn(connection);
+        let filters = serde_json::json!({
+            "type": ["container"],
+            "event": ["create", "start", "restart", "stop", "die", "kill", "oom", "pause", "unpause",
+                      "destroy", "rename", "update", "health_status"],
+        });
+        let path = format!("/events?filters={}", innos::files::encode(&filters.to_string(), false));
+        let request = Request::get(&path)
+            .header("host", "docker")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| failed(&e))?;
+        let response = timeout(TIMEOUT, sender.send_request(request))
+            .await
+            .map_err(|e| failed(&e))?
+            .map_err(|e| failed(&e))?;
+        if !response.status().is_success() {
+            return Err(failed(&format!("{path}: {}", response.status())));
+        }
+        let mut body = response.into_body();
+        while let Some(frame) = body.frame().await {
+            if frame.map_err(|e| failed(&e))?.is_data() {
+                each();
+            }
+        }
+        Ok(())
+    }
+
     pub async fn ping(&self) -> Result<()> {
         self.get::<serde_json::Value>("/version").await.map(drop)
     }

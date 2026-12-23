@@ -10,6 +10,8 @@ use serde::Serialize;
 use innos::error::{AppError, Result};
 
 const KEEP: Duration = Duration::from_secs(10 * 60);
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
+const SETTLED: &[&str] = &["jobs", "services", "backups", "deploy"];
 
 #[derive(Clone, Serialize)]
 pub struct Job {
@@ -23,6 +25,8 @@ pub struct Job {
     pub started_at: u64,
     #[serde(skip)]
     finished: Option<Instant>,
+    #[serde(skip)]
+    told: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -62,8 +66,11 @@ impl Jobs {
                 progress: None,
                 started_at,
                 finished: None,
+                told: None,
             },
         );
+        drop(jobs);
+        innos::changes::emit(SETTLED);
         Ok(Running {
             jobs: self.clone(),
             name: name.to_owned(),
@@ -92,11 +99,21 @@ impl Running {
             job.step = step;
             job.progress = None;
         });
+        innos::changes::emit(&["jobs"]);
     }
 
     pub fn progress(&self, progress: Progress) {
-        self.jobs
-            .update(&self.name, |job| job.progress = Some(progress));
+        let mut tell = false;
+        self.jobs.update(&self.name, |job| {
+            job.progress = Some(progress);
+            tell = job.told.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY);
+            if tell {
+                job.told = Some(Instant::now());
+            }
+        });
+        if tell {
+            innos::changes::emit(&["jobs"]);
+        }
     }
 
     pub fn finish(mut self, result: &Result<()>) {
@@ -115,6 +132,7 @@ impl Running {
             job.detail = detail;
             job.finished = Some(Instant::now());
         });
+        innos::changes::emit(SETTLED);
     }
 }
 
@@ -126,6 +144,7 @@ impl Drop for Running {
                 job.error = Some("server_error".into());
                 job.finished = Some(Instant::now());
             });
+            innos::changes::emit(SETTLED);
         }
     }
 }

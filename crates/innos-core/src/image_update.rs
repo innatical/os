@@ -16,6 +16,7 @@ use crate::ship::{Manifest, Updater};
 
 const DISK: &str = "/run/innos/disk";
 const RUNNING: &str = "/run/innos/image";
+const IMAGE: &str = "/usr/lib/innos/image";
 const DISKD: &str = "/usr/local/bin/innos-diskd";
 
 /// Whether this is an installed desktop, which updates its image.
@@ -28,12 +29,17 @@ fn running() -> Option<String> {
     (!version.is_empty() && !version.contains('/')).then_some(version)
 }
 
-pub fn arch() -> &'static str {
+/// Which image this computer runs: `amd64`, `arm64`, or `arm64-mac` for Apple silicon.
+pub fn arch() -> String {
+    if let Ok(image) = fs::read_to_string(IMAGE) {
+        return image.trim().to_owned();
+    }
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         other => other,
     }
+    .to_owned()
 }
 
 /// The release's file for one of its image's layers.
@@ -75,7 +81,7 @@ pub fn stage(
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
     let arch = arch();
-    let layers = layers(release, arch)?;
+    let layers = layers(release, &arch)?;
     let running = running().ok_or("this computer's image isn't known")?;
     let installed_dir = PathBuf::from(DISK).join("@system").join(&running);
     let installed: Vec<String> = fs::read_to_string(installed_dir.join("layers"))
@@ -92,7 +98,7 @@ pub fn stage(
     let mut wanted = Vec::new();
     for layer in &layers {
         let update = updater
-            .update(release, &file_name(arch, layer))
+            .update(release, &file_name(&arch, layer))
             .map_err(|e| e.to_string())?;
         if installed.contains(layer) {
             let key = format!("{running}/{layer}");

@@ -6,7 +6,7 @@ RUN case "$TARGETARCH" in \
     esac && \
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         live-build debootstrap xorriso squashfs-tools mtools dosfstools ca-certificates $boot \
-        systemd systemd-ukify systemd-tpm python3-pefile sbsigntool openssl \
+        systemd systemd-ukify systemd-tpm python3-pefile sbsigntool openssl console-setup \
     && rm -rf /var/lib/apt/lists/*
 COPY build.sh /usr/local/bin/build-image
 ENTRYPOINT ["build-image"]

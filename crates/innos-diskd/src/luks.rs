@@ -14,6 +14,12 @@ const SECTOR: u64 = 512;
 #[serde(transparent)]
 pub struct Secret(String);
 
+impl Secret {
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<hidden>")
@@ -59,7 +65,14 @@ pub fn open(node: &str, passphrase: &Secret, readonly: bool) -> Result<Opened> {
 }
 
 pub fn attach(name: &str, node: &str, recovery_key: &Secret, readonly: bool) -> Result<()> {
+    let passwords = crate::passwords::slots(node);
+    if crate::passwords::open(node, name, &recovery_key.0, &passwords, readonly) {
+        return Ok(());
+    }
     let key = crate::unlock::normalize(&recovery_key.0);
+    if !passwords.is_empty() && crate::recovery::unknown_word(&key).is_some() {
+        return Err("That password or recovery key didn't work.".into());
+    }
     if let Some(word) = crate::recovery::unknown_word(&key) {
         return Err(format!("\"{word}\" isn't one of the recovery key words."));
     }

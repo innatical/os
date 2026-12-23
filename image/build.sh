@@ -2,12 +2,16 @@
 set -eu
 
 arch=$(dpkg --print-architecture)
-case "$arch" in
+variant=${INNOS_VARIANT:-}
+name="$arch${variant:+-$variant}"
+case "$name" in
     arm64) base=/out/base bin=/os/image/bin ;;
-    *) base="/out/base-$arch" bin="/os/image/bin/$arch" ;;
+    arm64-mac) base=/out/base-arm64-mac bin=/os/image/bin ;;
+    amd64) base=/out/base-amd64 bin=/os/image/bin/amd64 ;;
+    *) echo "there's no $name image" >&2; exit 2 ;;
 esac
 hash=$(cd /os/image/base && find . -type f | sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
-stage="/out/stage-$arch"
+stage="/out/stage-$name"
 layer="$stage/layer"
 
 mode=${1:-all}
@@ -25,7 +29,7 @@ elif [ ! -f "$base/base.iso" ] || [ "$(cat "$base/hash" 2>/dev/null)" != "$hash"
     cd /build
     lb clean --purge >/dev/null 2>&1 || true
     rm -rf config
-    sh /os/image/base/configure.sh "$arch"
+    sh /os/image/base/configure.sh "$arch" "$variant"
     lb build
     cp "live-image-$arch.hybrid.iso" "$base/base.iso"
     echo "$hash" > "$base/hash"
@@ -41,13 +45,20 @@ install -D -m 0755 "$bin/innos-desktop-ui" "$layer/usr/local/bin/innos-desktop-u
 install -D -m 0755 "$bin/innos-keyring" "$layer/usr/local/bin/innos-keyring"
 install -D -m 0755 "$bin/innos-portal" "$layer/usr/local/bin/innos-portal"
 install -D -m 0755 "$bin/innos-diskd" "$layer/usr/local/bin/innos-diskd"
+install -D -m 0755 "$bin/innos-unlock" "$layer/usr/local/bin/innos-unlock"
 install -D -m 0755 "$bin/xwayland-satellite" "$layer/usr/local/bin/xwayland-satellite"
 install -D -m 0755 "$bin/innos" "$layer/usr/local/bin/innos"
 install -D -m 0755 "$bin/inn" "$layer/usr/local/bin/inn"
 install -D -m 0644 /os/image/bin/innos.service "$layer/etc/systemd/system/innos.service"
 install -d "$layer/usr/lib/innos" "$layer/usr/share/innos"
 date -u +%Y%m%d.%H%M%S > "$layer/usr/lib/innos/version"
+echo "$name" > "$layer/usr/lib/innos/image"
 install -m 0644 /os/image/base/secure-boot.der "$layer/usr/share/innos/secure-boot.der"
+install -d "$layer/usr/share/innos/keymaps"
+while read -r layout _; do
+    ckbcomp -layout "$layout" > "$layer/usr/share/innos/keymaps/$layout.map"
+    [ -s "$layer/usr/share/innos/keymaps/$layout.map" ] || { echo "there's no console keymap for $layout" >&2; exit 1; }
+done < /os/image/keyboards
 for unit in innos innos-gpu innos-reclaim; do
     install -d "$layer/etc/systemd/system/multi-user.target.wants"
     ln -sf "/etc/systemd/system/$unit.service" "$layer/etc/systemd/system/multi-user.target.wants/$unit.service"
@@ -58,18 +69,20 @@ install -d "$layer/etc/systemd/system/graphical.target.wants"
 ln -sf /etc/systemd/system/innos-desktop.service "$layer/etc/systemd/system/graphical.target.wants/innos-desktop.service"
 ln -sf /etc/systemd/system/innos-bless.service "$layer/etc/systemd/system/graphical.target.wants/innos-bless.service"
 install -d -m 0700 "$layer/var/lib/innos"
-iso="innos-desktop-$arch.iso"
+iso="innos-desktop-$name.iso"
 if [ -f /keys/authorized_keys ]; then
     cp -a /os/image/dev-layer/. "$layer/"
     install -d -m 0700 "$layer/root" "$layer/root/.ssh"
     install -m 0600 /keys/authorized_keys "$layer/root/.ssh/authorized_keys"
     ln -sf /usr/lib/systemd/system/ssh.service "$layer/etc/systemd/system/multi-user.target.wants/ssh.service"
-    iso="innos-desktop-$arch-dev.iso"
+    iso="innos-desktop-$name-dev.iso"
 fi
 echo "$iso" > "$stage/iso"
 
 # Any console= stops systemd-stub appending its own, which would make /proc/cmdline differ from this.
 cmdline="root=/dev/mapper/innos-root rootfstype=btrfs rootflags=compress=zstd rw innos.installed rd.luks=0 rd.shell=0 rd.emergency=reboot console=tty0"
+# Otherwise dracut restarts the computer after three minutes at the unlock screen.
+cmdline="$cmdline rd.retry=86400"
 cmdline="$cmdline quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 udev.log_level=3 vt.global_cursor_default=0"
 [ "$arch" = amd64 ] && cmdline="$cmdline modprobe.blacklist=nouveau,nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
 printf '%s\n' "$cmdline" > "$layer/usr/lib/innos/cmdline"
@@ -89,11 +102,18 @@ for dir in proc sys dev; do mount --bind "/$dir" "$root/$dir"; done
 chroot "$root" dracut --force --no-hostonly --kver "$kver" /tmp/initrd.img
 contents=$(chroot "$root" lsinitrd /tmp/initrd.img)
 for dir in dev sys proc; do umount "$root/$dir"; done
-for need in systemd-pcrosseparator.service systemd-pcrextend systemd-cryptenroll systemd-cryptsetup innos-diskd usr/lib/innos/cmdline; do
+for need in systemd-pcrosseparator.service systemd-pcrextend systemd-cryptenroll systemd-cryptsetup innos-diskd bin/innos-unlock evdev.ko usr/lib/innos/cmdline loadkeys kbd_mode innos/keymaps/fr.map; do
     echo "$contents" | grep -q "$need" || { echo "the initrd is missing $need" >&2; exit 1; }
 done
 mv "$root/tmp/initrd.img" "$stage/initrd.img"
 cp "$root/boot/vmlinuz-$kver" "$stage/vmlinuz"
+if [ "$variant" = mac ]; then
+    install -d "$layer/usr/lib/innos/boot" "$layer/usr/lib/firmware/vendor"
+    cat "$root/usr/lib/modules/$kver"/dtb/apple/t6*.dtb "$root/usr/lib/modules/$kver"/dtb/apple/t81*.dtb > "$layer/usr/lib/innos/boot/devicetrees.bin"
+    for need in load-asahi-firmware install-asahi-firmware nvme-apple apple-dart vfat bin/cp bin/cpio; do
+        echo "$contents" | grep -q "$need" || { echo "the initrd is missing $need" >&2; exit 1; }
+    done
+fi
 cp "$root/usr/lib/systemd/boot/efi/linux$efi.efi.stub" "$stage/stub.efi"
 cp "$root/usr/lib/systemd/boot/efi/systemd-boot$efi.efi" "$stage/systemd-boot.efi"
 echo "$kver" > "$stage/kver"
@@ -132,7 +152,7 @@ if [ -n "$key" ]; then
         pcr="$pcr --pcr-private-key=/keys/pcr-signing-previous.key --pcr-public-key=$stage/pcr-signing-previous.pem --phases=enter-initrd"
     fi
 else
-    echo "warning: no PCR signing key, installs from this image won't encrypt their disk" >&2
+    echo "warning: no PCR signing key, installs from this image ask for a password to unlock the disk" >&2
 fi
 mkdir -p "$layer/usr/lib/innos/boot"
 # shellcheck disable=SC2086
@@ -153,9 +173,9 @@ sign
 iso=$(cat "$stage/iso")
 mksquashfs "$layer" /tmp/zz-innos.squashfs -all-root -noappend -comp zstd -quiet
 if [ "$only" = layer ]; then
-    mkdir -p "/out/layer-$arch"
-    cp /tmp/zz-innos.squashfs "/out/layer-$arch/zz-innos.squashfs"
-    echo "built /out/layer-$arch/zz-innos.squashfs, version $(cat "$layer/usr/lib/innos/version")"
+    mkdir -p "/out/layer-$name"
+    cp /tmp/zz-innos.squashfs "/out/layer-$name/zz-innos.squashfs"
+    echo "built /out/layer-$name/zz-innos.squashfs, version $(cat "$layer/usr/lib/innos/version")"
     rm -rf "$stage"
     return
 fi

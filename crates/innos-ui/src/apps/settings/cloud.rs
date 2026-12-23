@@ -32,6 +32,7 @@ fn message(error: &ApiError) -> String {
 
 impl Account {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::sync::on(&["cloud"], cx, |this, cx| this.refresh(cx));
         let mut this = Self {
             view: None,
             pending: false,

@@ -8,6 +8,8 @@ use std::{
 
 use crate::{
     eventlog,
+    passwords::{self, Slot},
+    prompt::{Kind, Prompt},
     run::{Result, attempt, input, output, run},
 };
 
@@ -22,6 +24,7 @@ const PCR_KEY: &str = "/.extra/tpm2-pcr-public-key.pem";
 const PCR_SIGNATURE: &str = "/.extra/tpm2-pcr-signature.json";
 const KEY_FILE: &str = "/run/innos-unlock.key";
 const NOT_SEALED: &str = "/run/innos/disk-not-sealed";
+const BY_PASSWORD: &str = "/run/innos/disk-by-password";
 pub const IMAGE_PCR_KEY: &str = "/usr/share/innos/pcr-signing.pem";
 
 struct Token {
@@ -51,13 +54,21 @@ pub fn unlock() -> Result<()> {
         }
         return Ok(());
     }
-    let key = ask(&root)?;
-    let opened = input("cryptsetup", &["open", "--type", "luks", "--allow-discards", "--key-file=-", &root, NAME], &key);
-    let enrolled = opened.as_ref().map_or(Ok(()), |()| if tpm { enroll(&root, &key) } else { Err("this computer has no TPM".into()) });
+    let passwords = passwords::slots(&root);
+    let layout = passwords::layout(&root).filter(|_| !passwords.is_empty());
+    if let Some(layout) = &layout {
+        passwords::use_layout(layout);
+    }
+    let key = ask(&root, &passwords, layout.as_deref().unwrap_or("us"))?;
+    let enrolled = if tpm { enroll(&root, &key) } else { Err("this computer has no TPM".into()) };
     seal(tpm)?;
-    opened?;
     if let Err(why) = enrolled {
-        note(&why);
+        if passwords.is_empty() || !tokens.is_empty() {
+            note(&why);
+        } else {
+            let _ = fs::create_dir_all("/run/innos");
+            let _ = fs::write(BY_PASSWORD, "");
+        }
     }
     Ok(())
 }
@@ -231,27 +242,44 @@ fn attach_with_tpm(root: &str) -> bool {
     ok && Path::new(&format!("/dev/mapper/{NAME}")).exists()
 }
 
-fn works(root: &str, key: &str) -> bool {
-    input("cryptsetup", &["open", "--test-passphrase", "--type", "luks", "--key-file=-", root], key).is_ok()
+fn open_with_recovery_key(root: &str, key: &str, slots: &[String]) -> bool {
+    let open = ["open", "--type", "luks", "--allow-discards", "--key-file=-", root, NAME];
+    if slots.is_empty() {
+        return input("cryptsetup", &open, key).is_ok();
+    }
+    slots.iter().any(|slot| input("cryptsetup", &[&open[..], &["--key-slot", slot]].concat(), key).is_ok())
 }
 
 pub fn normalize(typed: &str) -> String {
     crate::recovery::normalize(typed)
 }
 
-fn ask(root: &str) -> Result<String> {
-    let mut prompt = "Enter the recovery key for innaticalOS:".to_owned();
+/// Opens the disk with what's typed, a password or the recovery key, and returns it.
+fn ask(root: &str, passwords: &[Slot], layout: &str) -> Result<String> {
+    let recovery = crate::recovery::slots(root);
+    let mut prompt = Prompt::new(!passwords.is_empty(), layout);
     loop {
-        let typed = output("systemd-ask-password", &["--timeout=0", "--id=innos:recovery", &prompt])?;
-        let key = normalize(&typed);
-        if let Some(word) = crate::recovery::unknown_word(&key) {
-            prompt = format!("\"{word}\" isn't one of the recovery key words. Try again:");
+        let (kind, typed) = prompt.read()?;
+        if typed.is_empty() {
             continue;
         }
-        if !key.is_empty() && works(root, &key) {
+        if kind != Kind::Recovery && passwords::open(root, NAME, &typed, passwords, false) {
+            prompt.done();
+            passwords::hand_over(&typed);
+            return Ok(typed);
+        }
+        let key = normalize(&typed);
+        let unknown = crate::recovery::unknown_word(&key);
+        if unknown.is_none() && !key.is_empty() && open_with_recovery_key(root, &key, &recovery) {
+            prompt.done();
             return Ok(key);
         }
-        prompt = "That recovery key didn't work. Try again:".to_owned();
+        prompt.wrong(&match (kind, unknown) {
+            (Kind::Password, _) => "That password didn't work.".to_owned(),
+            (Kind::Recovery, Some(word)) => format!("\"{word}\" isn't one of the recovery key words."),
+            (Kind::Recovery, None) => "That recovery key didn't work.".to_owned(),
+            (Kind::Either, _) => "That didn't work.".to_owned(),
+        });
     }
 }
 

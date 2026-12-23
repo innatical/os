@@ -232,10 +232,16 @@ pub struct StateMachine {
     me: u64,
     inner: Arc<Mutex<Inner>>,
     changed: Arc<watch::Sender<Shared>>,
+    leases: Arc<super::lease::LeaseBook>,
 }
 
 impl StateMachine {
-    pub async fn load(pool: SqlitePool, mirror: Option<Mirror>, me: u64) -> io::Result<Self> {
+    pub async fn load(
+        pool: SqlitePool,
+        mirror: Option<Mirror>,
+        me: u64,
+        leases: Arc<super::lease::LeaseBook>,
+    ) -> io::Result<Self> {
         let saved: Option<Saved> = read_meta(&pool, "snapshot").await?;
         let mut inner = Inner {
             applied: None,
@@ -256,6 +262,7 @@ impl StateMachine {
             me,
             inner: Arc::new(Mutex::new(inner)),
             changed,
+            leases,
         })
     }
 
@@ -304,11 +311,30 @@ impl RaftStateMachine<Types> for StateMachine {
     {
         let mut inner = self.inner.lock().await;
         let mut answered = Vec::new();
+        let mut touched = false;
         while let Some((entry, responder)) = entries.try_next().await? {
             inner.applied = Some(entry.log_id);
             match &entry.payload {
-                EntryPayload::Blank => {}
+                EntryPayload::Blank => touched = true,
+                EntryPayload::Normal(Command::Lease { service, server }) => {
+                    let writing = inner
+                        .shared
+                        .deploy
+                        .writers
+                        .get(service)
+                        .is_some_and(|writer| writer.server == *server);
+                    if writing {
+                        self.leases.renewed(service, entry.log_id.index);
+                    }
+                }
                 EntryPayload::Normal(command) => {
+                    touched = true;
+                    if let Command::Deploy(super::deploy::DeployChange::Writer {
+                        service, ..
+                    }) = command
+                    {
+                        self.leases.writer_changed(service);
+                    }
                     let seeded: Vec<String> = match command {
                         Command::Seed(tables) | Command::SeedFrom { tables, .. } => tables
                             .keys()
@@ -318,6 +344,7 @@ impl RaftStateMachine<Types> for StateMachine {
                         _ => Vec::new(),
                     };
                     inner.shared.apply(command);
+                    innos::changes::emit(&command.areas());
                     let own_seed =
                         matches!(command, Command::SeedFrom { node, .. } if *node == self.me);
                     if let (
@@ -360,13 +387,16 @@ impl RaftStateMachine<Types> for StateMachine {
                     }
                 }
                 EntryPayload::Membership(membership) => {
+                    touched = true;
                     inner.membership =
                         StoredMembershipOf::<Types>::new(Some(entry.log_id), membership.clone());
                 }
             }
             answered.extend(responder);
         }
-        self.changed.send_replace(inner.shared.clone());
+        if touched {
+            self.changed.send_replace(inner.shared.clone());
+        }
         for responder in answered {
             responder.send(Reply::default());
         }
@@ -378,6 +408,7 @@ impl RaftStateMachine<Types> for StateMachine {
         meta: &SnapshotMetaOf<Types>,
         snapshot: Cursor<Vec<u8>>,
     ) -> io::Result<()> {
+        self.leases.restored();
         let data = snapshot.into_inner();
         let shared: Shared = serde_json::from_slice(&data).map_err(io_error)?;
         let saved = Saved {

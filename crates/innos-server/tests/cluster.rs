@@ -1392,3 +1392,53 @@ async fn a_server_the_cluster_made_joins_itself_and_never_votes() {
     }
     assert!(view.servers.iter().any(|s| s.id == node));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_current_writer_renews_a_database_lease() {
+    use innos_server::cluster::{DeployChange, Writer};
+    let (a, b, c) = three().await;
+    let (a_id, b_id) = (a.cluster.me().await.unwrap(), b.cluster.me().await.unwrap());
+    let writer = |server| DeployChange::Writer {
+        service: "main".into(),
+        writer: Some(Writer {
+            server,
+            since: 1,
+            took_over_from: None,
+        }),
+    };
+    eventually("every server knows leases", || async {
+        a.cluster.leases_on().await && b.cluster.leases_on().await && c.cluster.leases_on().await
+    })
+    .await;
+    a.cluster.deploy_change(writer(a_id)).await.unwrap();
+    eventually("the writer renews", || async {
+        a.cluster.renew_lease("main").await
+    })
+    .await;
+    assert!(!b.cluster.renew_lease("main").await);
+
+    for node in [&a, &b, &c] {
+        if node.cluster.leading().await {
+            assert!(!node.cluster.lease_lapsed("main").await);
+        }
+    }
+
+    b.cluster.deploy_change(writer(b_id)).await.unwrap();
+    eventually("the new writer renews", || async {
+        b.cluster.renew_lease("main").await
+    })
+    .await;
+    assert!(!a.cluster.renew_lease("main").await);
+
+    tokio::time::sleep(innos_server::cluster::LEASE + innos_server::cluster::LEASE_MARGIN).await;
+    let mut lapsed = false;
+    for node in [&a, &b, &c] {
+        if node.cluster.leading().await {
+            lapsed = node.cluster.lease_lapsed("main").await;
+        }
+    }
+    assert!(
+        lapsed,
+        "the leader calls a lease lapsed once its writer stops renewing"
+    );
+}

@@ -892,7 +892,7 @@ impl Render for Deploy {
             .flex()
             .flex_col()
             .flex_grow(1.)
-            .child(split(cx.entity_id(), nav, body.into_any_element(), &theme, cx))
+            .child(split(cx.entity_id(), "deploy", nav, body.into_any_element(), &theme, cx))
             .into_any_element()
     }
 }

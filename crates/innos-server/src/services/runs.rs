@@ -95,6 +95,8 @@ impl Services {
                     runs.insert(id, Some(error.to_string()));
                 }
             }
+            drop(runs);
+            innos::changes::emit(&["deploy"]);
         });
         Ok(())
     }

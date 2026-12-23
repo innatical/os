@@ -13,7 +13,7 @@ use crate::{
     disks::{self, BOOT, Disk, ESP, Gap, MIB, align_down, align_up},
     eventlog, image,
     luks::{self, Secret},
-    recovery,
+    passwords, recovery,
     run::{Result, chroot, input, output, run},
     setup, unlock,
 };
@@ -37,6 +37,12 @@ pub enum How {
         #[serde(default)]
         passphrase: Option<Secret>,
     },
+}
+
+#[derive(Clone, Default)]
+pub struct Typing {
+    pub password: Option<Secret>,
+    pub keyboard: Option<String>,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -122,10 +128,15 @@ impl Job {
     }
 }
 
-pub fn start(disk: String, how: How, status: Arc<Mutex<Status>>) -> Result<()> {
+pub fn start(
+    disk: String,
+    how: How,
+    typing: Typing,
+    status: Arc<Mutex<Status>>,
+) -> Result<()> {
     let job = Job::begin(&status, Kind::Install, "Checking the disk")?;
     thread::spawn(move || {
-        let result = install(&job, &disk, &how);
+        let result = install(&job, &disk, &how, &typing);
         teardown();
         job.finish(result);
     });
@@ -139,7 +150,7 @@ struct Layout {
     root: String,
 }
 
-fn install(job: &Job, path: &str, how: &How) -> Result<()> {
+fn install(job: &Job, path: &str, how: &How, typing: &Typing) -> Result<()> {
     let probe = disks::probe()?;
     if !probe.efi {
         return Err("Start this computer from the USB in UEFI mode to install.".into());
@@ -153,31 +164,51 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     if disk.medium {
         return Err("That's the USB innaticalOS is running from.".into());
     }
+    if disk.mac && matches!(how, How::Erase) {
+        return Err("This disk has what the Mac needs to start, so it can't be erased.".into());
+    }
+    if disks::system_esp().is_some() && disk.esp().is_none() {
+        return Err("On a Mac, choose the internal disk innaticalOS setup made room on.".into());
+    }
+    if disks::system_esp().is_some() && !Path::new("/").join(boot::DEVICE_TREES).exists() {
+        return Err(
+            "This USB isn't for Macs. Make one with the Mac version of innaticalOS.".into(),
+        );
+    }
     if disk.keep && matches!(how, How::Erase) {
         return Err("Erasing a disk needs the USB installer.".into());
     }
     if disk.partitions.iter().any(|p| p.mounted && !p.setup) {
         return Err("Something on that disk is in use.".into());
     }
+    if !probe.unlocks_itself {
+        let password = typing.password.as_ref().map(Secret::text);
+        passwords::check(password.unwrap_or_default())?;
+    }
+    if typing
+        .keyboard
+        .as_deref()
+        .is_some_and(|layout| !passwords::valid_layout(layout))
+    {
+        return Err("That isn't a keyboard layout.".into());
+    }
     job.step("Preparing the disk", 0.02);
     let layout = partition(&disk, how)?;
-    let encrypted = probe.tpm && probe.secure_boot && Path::new(unlock::IMAGE_PCR_KEY).exists();
-    job.status.lock().unwrap().encrypted = encrypted;
 
     if layout.new_esp {
         run("mkfs.vfat", &["-F", "32", "-n", "EFI", &layout.esp])?;
     }
-    run("mkfs.vfat", &["-F", "32", "-n", "INNOS-BOOT", &layout.boot])?;
-    let mut disk_key = None;
-    let device = if encrypted {
-        job.step("Encrypting the disk", 0.05);
-        let (recovery, key) = encrypt(&layout.root)?;
-        job.status.lock().unwrap().recovery_key = Some(recovery);
-        disk_key = Some(key);
-        format!("/dev/mapper/{MAPPER}")
-    } else {
-        layout.root.clone()
-    };
+    if layout.boot != layout.esp {
+        run("mkfs.vfat", &["-F", "32", "-n", "INNOS-BOOT", &layout.boot])?;
+    }
+    job.step("Encrypting the disk", 0.05);
+    let (recovery, mut disk_key) = encrypt(&layout.root, probe.unlocks_itself, typing)?;
+    {
+        let mut status = job.status.lock().unwrap();
+        status.encrypted = true;
+        status.recovery_key = Some(recovery);
+    }
+    let device = format!("/dev/mapper/{MAPPER}");
     run("mkfs.btrfs", &["-f", "-q", "-L", "innos", &device])?;
     fs::create_dir_all(DISK).map_err(|e| e.to_string())?;
     run(
@@ -246,10 +277,11 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     run("mount", &[&layout.esp, &esp])?;
 
     configure(&layout)?;
-    if let Some(key) = disk_key.as_mut() {
-        let stored = recovery::store_disk_key(TARGET, key.as_slice());
-        key.fill(0);
-        stored?;
+    let stored = recovery::store_disk_key(TARGET, &disk_key);
+    disk_key.fill(0);
+    stored?;
+    if let Some(layout) = &typing.keyboard {
+        passwords::save_layout(TARGET, layout)?;
     }
     if let Some(partition) = probe
         .setup
@@ -260,7 +292,9 @@ fn install(job: &Job, path: &str, how: &How) -> Result<()> {
     }
     job.step("Installing the boot loader", 0.85);
     let source = boot::Source::Root(TARGET);
-    boot::install_loader(&source, &esp, matches!(how, How::Erase))?;
+    let removable = matches!(how, How::Erase) || disks::system_esp().is_some();
+    boot::install_loader(&source, &esp, removable)?;
+    boot::install_device_trees(&source, &esp)?;
     boot::install_uki(&source, &boot, &version)?;
     boot::boot_entry(&disk.path, partition_number(&layout.esp)?)?;
     if probe.secure_boot {
@@ -371,7 +405,11 @@ fn partition(disk: &Disk, how: &How) -> Result<Layout> {
         Some(esp) => (esp, false),
         None => (add(Some(ESP), "ef00", "EFI system partition")?, true),
     };
-    let boot = add(Some(BOOT), "ea00", "innaticalOS boot")?;
+    let boot = if disks::system_esp().is_some() {
+        esp.clone()
+    } else {
+        add(Some(BOOT), "ea00", "innaticalOS boot")?
+    };
     let root = add(None, "8309", "innos")?;
     Ok(Layout {
         esp,
@@ -444,7 +482,7 @@ fn settle(disk: &str) {
 }
 
 /// The TPM isn't enrolled against this USB's boot chain; the disk key stays so an admin can replace the recovery key.
-fn encrypt(root: &str) -> Result<(String, [u8; 64])> {
+fn encrypt(root: &str, tpm: bool, typing: &Typing) -> Result<(String, [u8; 64])> {
     let key = "/run/innos/install.key";
     let mut bytes = [0u8; 64];
     fs::File::open("/dev/urandom")
@@ -463,13 +501,24 @@ fn encrypt(root: &str) -> Result<(String, [u8; 64])> {
                 "--batch-mode",
                 "--label",
                 "innos",
+                // The key is 512 random bits, so slow hashing adds nothing.
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
                 "--key-file",
                 key,
                 root,
             ],
         )?;
         let recovery = recovery::enroll(root, key)?;
-        seal_predicted(root, &unlock, &public);
+        if tpm {
+            seal_predicted(root, &unlock, &public);
+        } else {
+            let password = typing.password.as_ref().map(Secret::text);
+            passwords::add(root, key, password.unwrap_or_default(), None)?;
+            passwords::set_layout(root, typing.keyboard.as_deref().unwrap_or("us"))?;
+        }
         run(
             "cryptsetup",
             &["open", "--key-file", key, "--allow-discards", root, MAPPER],

@@ -4,6 +4,7 @@ mod bootstrap;
 mod cloud;
 mod deploy;
 pub mod identity;
+mod lease;
 mod leave;
 mod logbook;
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use deploy::{
     About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus, Waiting,
     Writer,
 };
+pub use lease::{LEASE, LEASE_MARGIN};
 pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
 #[cfg(test)]
 pub(crate) use peers::ALIVE as PEER_SILENCE;
@@ -137,6 +139,10 @@ pub enum Command {
     Autoscale(autoscale::AutoscaleChange),
     Maintenance(maintenance::MaintenanceChange),
     SetTailscale(crate::tailscale::Settings),
+    Lease {
+        service: String,
+        server: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +204,7 @@ impl std::fmt::Display for Command {
             Command::Autoscale(change) => write!(f, "{change}"),
             Command::Maintenance(change) => write!(f, "{change}"),
             Command::SetTailscale(_) => write!(f, "change the Tailscale settings"),
+            Command::Lease { service, server } => write!(f, "renew {server}'s lease on {service}"),
         }
     }
 }
@@ -300,6 +307,39 @@ impl Shared {
             Command::Autoscale(change) => self.autoscale.apply(change),
             Command::Maintenance(change) => self.maintenance.apply(change),
             Command::SetTailscale(settings) => self.tailscale = Some(settings.clone()),
+            Command::Lease { .. } => {}
+        }
+    }
+}
+
+impl Command {
+    /// The API areas a client should refetch once this is applied.
+    pub fn areas(&self) -> Vec<&'static str> {
+        match self {
+            Command::SetSecret(_) | Command::AddTicket { .. } | Command::UseTicket(_) | Command::Lease { .. } => {
+                Vec::new()
+            }
+            Command::SetName(_) | Command::SetPrimary(_) | Command::SetWitness { .. } => vec!["cluster", "servers"],
+            Command::SetHome(_) | Command::SetMode(_) | Command::SetCloud(_) => {
+                vec!["cloud", "remote", "account", "people"]
+            }
+            Command::Rows(changes) | Command::RowsFrom { changes, .. } => {
+                let mut areas = Vec::new();
+                for change in changes {
+                    for area in rows::areas(&change.table) {
+                        if !areas.contains(area) {
+                            areas.push(*area);
+                        }
+                    }
+                }
+                areas
+            }
+            Command::Seed(_) | Command::SeedFrom { .. } | Command::Restore(_) => vec![innos::changes::EVERYTHING],
+            Command::SetSyncDevice { .. } | Command::SetFolder { .. } => vec!["folders", "files"],
+            Command::Deploy(_) | Command::Traffic(_) => vec!["deploy", "services"],
+            Command::Autoscale(_) => vec!["cluster", "servers", "deploy"],
+            Command::Maintenance(_) => vec!["cluster", "servers", "system"],
+            Command::SetTailscale(_) => vec!["tailscale", "services"],
         }
     }
 }
@@ -433,6 +473,8 @@ pub struct Cluster {
     found: reach::Found,
     pool: Arc<net::Pool>,
     primary_ready: std::sync::Mutex<Option<std::time::Instant>>,
+    outage_since: std::sync::Mutex<Option<std::time::Instant>>,
+    leases: Arc<lease::LeaseBook>,
     heard: peers::Heard,
     lost: std::sync::Mutex<BTreeMap<u64, std::time::Instant>>,
     standby: std::sync::Mutex<peers::Standby>,
@@ -500,7 +542,7 @@ fn raft_config(cluster: &str) -> Result<Arc<openraft::Config>> {
         election_timeout_min: 1000,
         election_timeout_max: 2000,
         enable_pre_vote: Some(true),
-        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(100),
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(1000),
         install_snapshot_timeout: 300_000,
         ..Default::default()
     };
@@ -568,6 +610,8 @@ impl Cluster {
             found: reach::Found::default(),
             pool: Arc::default(),
             primary_ready: std::sync::Mutex::default(),
+            outage_since: std::sync::Mutex::default(),
+            leases: Arc::default(),
             heard: peers::Heard::default(),
             lost: std::sync::Mutex::default(),
             standby: std::sync::Mutex::default(),
@@ -714,8 +758,13 @@ impl Cluster {
 
     async fn boot(self: &Arc<Self>, identity: Identity) -> Result<Arc<Running>> {
         let pool = storage::open(&self.dir.join("cluster.db")).await?;
-        let state =
-            StateMachine::load(pool.clone(), self.mirror.get().cloned(), identity.node).await?;
+        let state = StateMachine::load(
+            pool.clone(),
+            self.mirror.get().cloned(),
+            identity.node,
+            self.leases.clone(),
+        )
+        .await?;
         let shared = state.shared();
         let tls = identity.client_config()?;
         let addresses = net::Addresses::default();
@@ -1378,6 +1427,35 @@ impl Cluster {
                 (*id, health)
             })
             .collect())
+    }
+
+    /// Tells clients when the leader, the members or a server's health changes, none of which are log entries.
+    pub async fn keep_telling_health(&self) {
+        let mut seen = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(running) = self.running.read().await.clone() else {
+                continue;
+            };
+            let metrics = running.raft.metrics().borrow_watched().clone();
+            let membership = metrics.membership_config.membership();
+            let health = match Self::is_leader(&running) {
+                true => self.health().await.ok(),
+                false => None,
+            };
+            let now = (
+                metrics.current_leader,
+                membership.nodes().map(|(id, _)| *id).collect::<Vec<_>>(),
+                membership.voter_ids().collect::<Vec<_>>(),
+                health,
+            );
+            if seen.as_ref() != Some(&now) {
+                if seen.is_some() {
+                    innos::changes::emit(&["servers", "cluster"]);
+                }
+                seen = Some(now);
+            }
+        }
     }
 
     pub async fn view(&self) -> Result<Option<View>> {

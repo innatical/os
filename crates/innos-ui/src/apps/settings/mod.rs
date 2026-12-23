@@ -180,38 +180,10 @@ const LOCAL_PROBLEMS: [(&str, &str); 5] = [
 
 impl Settings {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let api = cx.global::<Session>().api.clone();
-        cx.spawn(async move |this, cx| {
-            let status = api.status().await.ok();
-            if let Some(status) = &status {
-                crate::place::remember(status);
-            }
-            let admin = status
-                .as_ref()
-                .and_then(|s| s.user.as_ref())
-                .is_none_or(|u| u.role != "standard");
-            let pro = if admin {
-                api.edition().await.is_ok_and(|e| e.edition != "home")
-            } else {
-                false
-            };
-            let cloud = status.as_ref().is_some_and(|s| s.cloud);
-            let remote = if cloud && admin {
-                Some(api.remote().await)
-            } else {
-                None
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.status = status;
-                this.pro = pro;
-                this.remote = remote;
-                this.load_innatical_id(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        let areas = &["account", "cloud", "edition", "remote", "people"];
+        crate::sync::on(areas, cx, |this, cx| this.load(cx));
         let returned = crate::session::innatical_id_return(cx);
-        Self {
+        let mut this = Self {
             open: returned.as_ref().map(|_| Section::Account),
             on_desktop: crate::compositor::present(cx),
             status: crate::data::query_ref::<crate::data::Status>(cx),
@@ -242,7 +214,42 @@ impl Settings {
             tailscale: None,
             alerts: None,
             width: Width::default(),
-        }
+        };
+        this.load(cx);
+        this
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let status = api.status().await.ok();
+            if let Some(status) = &status {
+                crate::place::remember(status);
+            }
+            let admin = status
+                .as_ref()
+                .and_then(|s| s.user.as_ref())
+                .is_none_or(|u| u.role != "standard");
+            let pro = if admin {
+                api.edition().await.is_ok_and(|e| e.edition != "home")
+            } else {
+                false
+            };
+            let cloud = status.as_ref().is_some_and(|s| s.cloud);
+            let remote = if cloud && admin {
+                Some(api.remote().await)
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.status = status;
+                this.pro = pro;
+                this.remote = remote;
+                this.load_innatical_id(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn show(&mut self, name: &str) {
@@ -718,6 +725,6 @@ impl Render for Settings {
             .flex_col()
             .flex_grow(1.)
             .child(self.width.probe(cx.entity_id()))
-            .child(split(cx.entity_id(), nav, body, &theme, cx))
+            .child(split(cx.entity_id(), "settings", nav, body, &theme, cx))
     }
 }

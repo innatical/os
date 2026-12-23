@@ -27,6 +27,7 @@ pub struct CloudLink {
 
 impl CloudLink {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::sync::on(&["remote"], cx, |this, cx| this.refresh(cx));
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;

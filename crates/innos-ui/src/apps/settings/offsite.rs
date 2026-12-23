@@ -290,6 +290,11 @@ impl Bucket {
             }
         })
         .detach();
+        crate::sync::on(&["backups"], cx, |this, cx| {
+            if this.connected(cx) && !this.loading {
+                this.load(cx);
+            }
+        });
         let input = |placeholder: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(cx).placeholder(placeholder))
         };

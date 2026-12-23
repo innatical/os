@@ -186,25 +186,22 @@ const PANEL_HEIGHT: f32 = 480.0;
 pub fn file_icon(path: &str, mime: &str, cx: &App) -> DockIcon {
     use base64::Engine;
     let folder = mime == Pin::FOLDER;
-    let glyph = crate::apps::files::glyph_for(if folder { "folder" } else { "file" }, mime);
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+    let look = crate::apps::files::looks::look(name, if folder { "folder" } else { "file" }, mime);
     let image = cx
         .asset_source()
-        .load(&format!("icons/fa/{glyph}.svg"))
+        .load(&format!("icons/fa/{}.svg", look.glyph))
         .ok()
         .flatten()
         .map(|svg| {
             let svg = base64::engine::general_purpose::STANDARD.encode(svg);
             SharedString::from(format!("data:image/svg+xml;base64,{svg}"))
         });
-    let hue = match mime.split('/').next() {
+    let hue = match look.hue {
         _ if folder => None,
-        _ if mime == "application/pdf" => Some("#e5484d"),
-        Some("image") => Some("#8e4ec6"),
-        Some("video") => Some("#e54d2e"),
-        Some("audio") => Some("#d6409f"),
-        Some("text") => Some("#0090ff"),
-        _ => Some("#6e7b8b"),
+        Some(hue) => Some(format!("#{hue:06x}")),
+        None if mime.starts_with("text/") => Some("#0090ff".into()),
+        None => Some("#6e7b8b".into()),
     };
     DockIcon::App {
         name: name.to_owned().into(),

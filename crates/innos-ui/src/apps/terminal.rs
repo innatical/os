@@ -61,7 +61,10 @@ impl Terminal {
             sidebar: ScrollHandle::new(),
         };
         match term::host(cx) {
-            Some(Host::Remote(_)) => this.find(cx),
+            Some(Host::Remote(_)) => {
+                crate::sync::on(&["terminals"], cx, |this, cx| this.rescan(cx));
+                this.find(cx)
+            }
             _ => {
                 this.found = true;
                 this.create(None, cx);
@@ -184,7 +187,10 @@ impl Terminal {
             let _ = this.update(cx, |this, cx| {
                 match opened {
                     Ok(session) => {
-                        let at = this.add(node, Some(session.id), cx);
+                        let at = match this.tabs.iter().position(|t| t.id.as_ref() == Some(&session.id)) {
+                            Some(at) => at,
+                            None => this.add(node, Some(session.id), cx),
+                        };
                         this.select(at, cx);
                     }
                     Err(error) => {
@@ -201,12 +207,58 @@ impl Terminal {
         .detach();
     }
 
-    fn close(&mut self, at: usize, cx: &mut Context<Self>) {
-        if at >= self.tabs.len() {
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        if !self.found {
             return;
         }
-        let tab = self.tabs.remove(at);
-        tab.view.update(cx, |v, _| v.close());
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let servers = api.servers().await.unwrap_or_default();
+            let mut nodes: Vec<Option<String>> = Vec::new();
+            if servers.is_empty() {
+                nodes.push(None);
+            }
+            nodes.extend(servers.iter().filter(|s| s.me || s.health != "down").map(|s| Some(s.id.clone())));
+            let mut reached = Vec::new();
+            let mut listed = Vec::new();
+            for node in nodes {
+                if let Ok(found) = api.terminals(node.as_deref()).await {
+                    listed.extend(found.into_iter().map(|t| (node.clone(), t.id)));
+                    reached.push(node);
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                let gone: Vec<usize> = this
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, t)| {
+                        let watching = this.current == Some(*at) && t.view.read(cx).ended.is_some();
+                        !watching
+                            && reached.contains(&t.node)
+                            && t.id.as_ref().is_some_and(|id| !listed.iter().any(|(n, i)| i == id && *n == t.node))
+                    })
+                    .map(|(at, _)| at)
+                    .collect();
+                for at in gone.into_iter().rev() {
+                    this.remove(at, cx);
+                }
+                for (node, id) in listed {
+                    if !this.tabs.iter().any(|t| t.id.as_ref() == Some(&id)) {
+                        this.add(node, Some(id), cx);
+                    }
+                }
+                if this.current.is_none() && !this.tabs.is_empty() {
+                    this.select(0, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.remove(at, cx) else { return };
         if let (Some(id), true) = (tab.id, Self::remote(cx)) {
             let api = cx.global::<Session>().api.clone();
             let node = tab.node;
@@ -215,6 +267,14 @@ impl Terminal {
             })
             .detach();
         }
+    }
+
+    fn remove(&mut self, at: usize, cx: &mut Context<Self>) -> Option<Tab> {
+        if at >= self.tabs.len() {
+            return None;
+        }
+        let tab = self.tabs.remove(at);
+        tab.view.update(cx, |v, _| v.close());
         self.current = match self.current {
             _ if self.tabs.is_empty() => None,
             Some(current) if current > at => Some(current - 1),
@@ -225,6 +285,7 @@ impl Terminal {
             self.select(current, cx);
         }
         cx.notify();
+        Some(tab)
     }
 
     fn name(&self, tab: &Tab, cx: &App) -> SharedString {
@@ -400,14 +461,14 @@ impl Render for Terminal {
         }
         let nav = self.sidebar(&theme, cx);
         let body = self.body(&theme, cx);
-        let width = sidebar::width(cx);
+        let width = sidebar::width("terminal", cx);
         div()
             .relative()
             .size_full()
             .flex()
             .gap_x(px(sidebar::GAP))
             .child(
-                div().relative().w(px(width)).flex_none().ml(px(-16.)).child(
+                div().relative().w(px(width)).flex_none().ml(px(-sidebar::OUTSET)).child(
                     div()
                         .id("terminal-sidebar")
                         .track_scroll(&self.sidebar)
@@ -440,6 +501,6 @@ impl Render for Terminal {
                             .child(body),
                     ),
             )
-            .child(sidebar::grip(width - 16., cx))
+            .child(sidebar::grip("terminal", width - sidebar::OUTSET, cx))
     }
 }

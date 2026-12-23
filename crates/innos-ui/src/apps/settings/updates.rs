@@ -28,6 +28,7 @@ pub struct Updates {
     problem: Option<SharedString>,
     channels_open: bool,
     system: Option<Entity<super::system_updates::SystemPackages>>,
+    poll: Option<gpui::Task<()>>,
 }
 
 const CHANNELS: [(&str, &str); 3] = [("ga", "Stable"), ("beta", "Beta"), ("dev", "Dev")];
@@ -164,8 +165,30 @@ impl Updates {
             let _ = this.update(cx, |this, cx| {
                 this.edition = edition;
                 this.cluster = cluster;
+                this.follow(cx);
                 cx.notify();
             });
+        })
+        .detach();
+        crate::sync::on(&["update"], cx, |this, cx| this.follow(cx));
+        Self {
+            data: None,
+            edition: None,
+            cluster: false,
+            waiting: None,
+            done: None,
+            pending: false,
+            problem: None,
+            channels_open: false,
+            system: (!crate::place::desktop())
+                .then(|| cx.new(super::system_updates::SystemPackages::new)),
+            poll: None,
+        }
+    }
+
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        self.poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 let data = api.update(false).await;
                 let Ok(fast) = this.update(cx, |this, cx| {
@@ -186,20 +209,7 @@ impl Updates {
                 };
                 crate::poll::wait(Duration::from_secs(if fast { 2 } else { 600 }), cx).await;
             }
-        })
-        .detach();
-        Self {
-            data: None,
-            edition: None,
-            cluster: false,
-            waiting: None,
-            done: None,
-            pending: false,
-            problem: None,
-            channels_open: false,
-            system: (!crate::place::desktop())
-                .then(|| cx.new(super::system_updates::SystemPackages::new)),
-        }
+        }));
     }
 
     fn act(

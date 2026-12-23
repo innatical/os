@@ -611,6 +611,25 @@ impl Api {
         self.get("/desktop/people").await
     }
 
+    pub async fn disk_password_waiting(&self) -> Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct Waiting {
+            waiting: bool,
+        }
+        Ok(self.get::<Waiting>("/desktop/disk-password").await?.waiting)
+    }
+
+    /// Signs in the person whose password unlocked the disk.
+    pub async fn disk_sign_in(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Token {
+            token: String,
+        }
+        let token: Token = self.post("/desktop/disk-password", serde_json::json!({})).await?;
+        self.set_token(Some(token.token.clone()));
+        Ok(token.token)
+    }
+
     pub async fn start_desktop(&self) -> Result<serde_json::Value> {
         self.post("/desktop/session", serde_json::json!({})).await
     }

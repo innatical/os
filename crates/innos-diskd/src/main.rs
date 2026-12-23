@@ -5,6 +5,8 @@ mod image;
 mod install;
 mod luks;
 mod merge;
+mod passwords;
+mod prompt;
 mod recovery;
 mod repair;
 mod run;
@@ -27,7 +29,14 @@ use serde_json::{Value, json};
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
     Probe,
-    Install { disk: String, how: install::How },
+    Install {
+        disk: String,
+        how: install::How,
+        #[serde(default)]
+        password: Option<luks::Secret>,
+        #[serde(default)]
+        keyboard: Option<String>,
+    },
     Unlock { partition: String, passphrase: luks::Secret },
     Inspect { partition: String, #[serde(default)] recovery_key: Option<luks::Secret> },
     Repair { partition: String, #[serde(default)] recovery_key: Option<luks::Secret>, #[serde(default)] reset: bool },
@@ -91,6 +100,16 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("password") {
+        let (Some(request), Some(reply)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: innos-diskd password <request file> <reply file>");
+            std::process::exit(2);
+        };
+        if !passwords::sync_from(request, reply) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("reclaim") {
         if let Err(error) = setup::reclaim() {
             eprintln!("{error}");
@@ -134,9 +153,9 @@ fn serve(stream: UnixStream, status: &Arc<Mutex<install::Status>>) {
 fn handle(request: Request, status: &Arc<Mutex<install::Status>>) -> Result<Value, String> {
     match request {
         Request::Probe => serde_json::to_value(disks::probe()?).map_err(|e| e.to_string()),
-        Request::Install { disk, how } => {
+        Request::Install { disk, how, password, keyboard } => {
             eprintln!("install to {disk}: {how:?}");
-            install::start(disk, how, status.clone()).map(|()| Value::Null)
+            install::start(disk, how, install::Typing { password, keyboard }, status.clone()).map(|()| Value::Null)
         }
         Request::Unlock { partition, passphrase } => {
             if status.lock().unwrap().state == install::State::Running {

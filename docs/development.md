@@ -64,6 +64,7 @@ Servers show the same GPUI interface as the desktop, built for the browser from 
 | Command | For |
 | --- | --- |
 | `just desktop preview` | The desktop UI in a window on a Mac |
+| `just desktop app files` | One app in its own window, on a Mac showing the Mac's own files |
 | `just desktop iso dev`, `just desktop vm`, `just desktop update` | The whole desktop in an arm64 VM |
 | `just desktop iso-pc dev`, `just desktop usb`, `just desktop push` | A dev stick for a PC |
 

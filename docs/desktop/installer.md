@@ -25,7 +25,21 @@ Every change is saved to `%ProgramData%\innos-installer\prepared.json` (on Linux
 
 ## Encryption
 
-With TPM 2.0 and Secure Boot on, and an image signed with the PCR key, root is LUKS2 and unlocks by itself. A recovery key is shown once. Without a TPM or with Secure Boot off, it's unencrypted, because nothing could stop another system from unlocking it.
+With TPM 2.0 and Secure Boot on, and an image signed with the PCR key, root is LUKS2 and unlocks by itself. A recovery key is shown once. On every other computer, which means Macs, PCs without a TPM and PCs with Secure Boot off, people's sign-in passwords unlock the disk instead.
+
+### With a password
+
+The installer asks for a password, typed on the keyboard layout picked in the top right corner. When the computer starts, the initramfs asks for the password, unlocks the disk and leaves the password for innos, which uses it once: the first start makes the first account with it, and later starts sign in whoever it belongs to. If two people share a password, the sign-in screen asks who it is.
+
+Each person has their own LUKS slot, marked with an `innos-password` token. Adding a person adds a slot and removing them removes it, through `innos-disk-password.service`. A disk has 32 slots, and two are taken by the disk key and the recovery key. The recovery key works at the same prompt, but it doesn't sign anyone in.
+
+The unlock screen is `innos-unlock`, a small program in the initramfs that draws straight to `/dev/fb0`, since no graphics driver or compositor is running yet. It looks like the sign-in screen, works with a mouse, touchpad, touchscreen or only the keyboard, and passes what's typed to `innos-diskd`. If it can't start or it crashes, `innos-diskd` asks with the plain systemd prompt instead. Serial consoles get a plain prompt either way. To see every state of the screen as pictures without starting a computer, run `INNOS_PICTURES=/some/folder cargo test -p innos-unlock pictures -- --ignored`.
+
+The keyboard layout is saved in the LUKS header, because it's needed before the disk is unlocked. The image has a console keymap for each layout in `image/keyboards`. Picking another layout on the unlock screen only changes it for that start.
+
+This protects the files on a lost or stolen computer. It can't tell whether someone changed the boot files, which the TPM and Secure Boot do. If a PC later gets Secure Boot turned on and passes the event-log check, its next start seals the disk to the TPM and stops asking for the password.
+
+### With the TPM
 
 The computer boots shim, then systemd-boot and a unified kernel image (UKI), both signed with innatical's key. The installer asks shim to trust that key, which the person confirms once on a blue MokManager screen at the next start. The UKI holds the kernel, the initramfs and a command line that's the same on every computer, so nothing about the boot can be edited.
 
@@ -71,7 +85,7 @@ The first start of a new image carries `@state` over before the overlay is mount
 
 `innos-diskd apply <iso>` installs an ISO's image by hand, and `just desktop update` pushes a dev build's top layer.
 
-The USB can also update or repair an installed system. It asks for the recovery key, copies its image in again, rewrites the boot files and boot entry, and can reset system settings while keeping accounts, Wi-Fi and innos's own data. Repairing a system from before the signed boot chain moves it over, and its first start asks for the recovery key once.
+The USB can also update or repair an installed system. It asks for the recovery key, or a password on disks that unlock with one, copies its image in again, rewrites the boot files and boot entry, and can reset system settings while keeping accounts, Wi-Fi and innos's own data. Repairing a system from before the signed boot chain moves it over, and its first start asks for the recovery key once.
 
 ## In a VM
 
@@ -79,7 +93,7 @@ The USB can also update or repair an installed system. It asks for the recovery 
 
 ## Testing encryption
 
-`just desktop vmtest` checks the whole encrypted boot chain in QEMU with Secure Boot and a software TPM. It runs on x86 (OVMF), arm64 (EDK2 built with Secure Boot and TPM support) and arm64 on Debian's AAVMF, or just the ones you name, such as `just desktop vmtest x86`. It needs Docker, `brew install qemu swtpm` and the desktop binaries from `just desktop arm-bins` or `pc-bins`, and it rebuilds innos-diskd from the checkout.
+`just desktop vmtest` checks the whole encrypted boot chain in QEMU with Secure Boot and a software TPM. It runs on x86 (OVMF), arm64 (EDK2 built with Secure Boot and TPM support) and arm64 on Debian's AAVMF, or just the ones you name, such as `just desktop vmtest x86`. `password` installs without a TPM or Secure Boot and checks that passwords unlock the disk. It needs Docker, `brew install qemu swtpm` and the desktop binaries from `just desktop arm-bins` or `pc-bins`, and it rebuilds innos-diskd and innos-unlock from the checkout.
 
 Each run builds a dev ISO signed with throwaway keys, installs it with diskd, and then checks that:
 

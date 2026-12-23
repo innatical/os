@@ -52,6 +52,7 @@ tpm2-tools
 libtss2-tcti-device0t64
 dracut-core
 cryptsetup
+kbd
 systemd-cryptsetup
 gdisk
 dosfstools

@@ -520,7 +520,8 @@ fn plan_service(
     for server in kept.iter().filter(|s| !s.up) {
         let text = match wanted.heal_after {
             Some(after) if standby => format!(
-                "{} is offline. If it's still offline in {}, the standby takes over and a new one is made.",
+                "{} is offline. The standby takes over writes as soon as that's safe, and if {} is still offline in {}, a new standby is made.",
+                server.name,
                 server.name,
                 seconds(after.saturating_sub(server.offline_for))
             ),
@@ -743,7 +744,7 @@ mod tests {
         .unwrap();
         let mut lost = server(2, "nas");
         lost.up = false;
-        lost.offline_for = Duration::from_secs(5);
+        lost.offline_for = Duration::from_secs(2);
         let mut world = World {
             servers: vec![server(1, "tower"), lost, server(3, "rack")],
             ..World::default()
@@ -765,7 +766,7 @@ mod tests {
         assert!(out.steps.is_empty());
         assert_eq!(
             out.notes[0].text,
-            "nas is offline. If it's still offline in 25 seconds, the standby takes over and a new one is made."
+            "nas is offline. The standby takes over writes as soon as that's safe, and if nas is still offline in 16 seconds, a new standby is made."
         );
         world.servers[1].offline_for = Duration::from_secs(40);
         let out = plan(&spec, &world);

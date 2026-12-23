@@ -384,6 +384,7 @@ pub async fn keep_folders(
     accounts: Accounts,
 ) {
     let mut applied: Option<Wanted> = None;
+    let mut shown = String::new();
     loop {
         sleep(Duration::from_secs(5)).await;
         let plan = match cluster.folder_view().await {
@@ -421,6 +422,17 @@ pub async fn keep_folders(
         if let Err(error) = result {
             tracing::warn!(%error, "keeping folders in sync");
             applied = None;
+        }
+        let mine: Vec<String> = view
+            .folders
+            .iter()
+            .filter(|(_, f)| f.servers.contains(&view.me))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let now = serde_json::to_string(&syncer.statuses(&mine).await).unwrap_or_default();
+        if now != shown {
+            shown = now;
+            innos::changes::emit(&["folders"]);
         }
     }
 }

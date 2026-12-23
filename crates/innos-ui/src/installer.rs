@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 use crate::{
     color::Color,
     format::bytes,
-    parts::{problem, recovery_words},
+    parts::problem,
     theme::Theme,
-    welcome::{card, page, steps, text_button},
+    welcome::{card, field, keyboard_picker, page_with, recovery_words, steps, text_button},
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon},
 };
 
@@ -60,6 +60,7 @@ struct Disk {
     table: Option<String>,
     medium: bool,
     keep: bool,
+    mac: bool,
     systems: Vec<String>,
     partitions: Vec<Partition>,
     free: Vec<Gap>,
@@ -94,6 +95,8 @@ struct Found {
     usb: String,
     newer: bool,
     older: bool,
+    password: bool,
+    keyboard: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -103,6 +106,8 @@ struct Probe {
     tpm: bool,
     #[serde(default)]
     secure_boot: bool,
+    #[serde(default)]
+    unlocks_itself: bool,
     #[serde(default)]
     min: u64,
     #[serde(default)]
@@ -254,14 +259,22 @@ fn options(disk: &Disk, min: u64, unlocked: &HashMap<String, Option<u64>>) -> Op
     Options { found, blocked, locked }
 }
 
-fn prepared(probe: &Probe) -> Option<Step> {
+fn prepared(probe: &Probe) -> Option<Plan> {
     probe.setup.as_ref()?;
     let disk = probe.disks.iter().find(|d| d.partitions.iter().any(|p| p.setup))?;
     let ours = disk.partitions.iter().find(|p| p.setup)?;
     let gap = disk.free.iter().find(|g| ours.start.abs_diff(g.start + g.size) <= 1 << 20)?;
     let how = How::Free { start: gap.start };
     let choice = options(disk, probe.min, &HashMap::new()).found.into_iter().find(|c| c.how == how)?;
-    Some(Step::Confirm { disk: disk.clone(), choice, how, size: gap.size })
+    Some(Plan { disk: disk.clone(), choice, how, size: gap.size })
+}
+
+#[derive(Clone)]
+struct Plan {
+    disk: Disk,
+    choice: Choice,
+    how: How,
+    size: u64,
 }
 
 #[derive(Clone)]
@@ -269,7 +282,8 @@ enum Step {
     Welcome,
     Disk,
     How(Disk),
-    Confirm { disk: Disk, choice: Choice, how: How, size: u64 },
+    Password(Plan),
+    Confirm(Plan),
     Installing,
     Recovery,
     Done,
@@ -288,6 +302,11 @@ pub struct Installer {
     track: Rc<Cell<Bounds<Pixels>>>,
     dragging: bool,
     passphrase: Entity<TextInput>,
+    password: Entity<TextInput>,
+    again: Entity<TextInput>,
+    keyboard: String,
+    keyboard_open: bool,
+    focus_password: bool,
     unlocking: bool,
     unlock_problem: Option<SharedString>,
     unlocked: HashMap<String, Option<u64>>,
@@ -332,6 +351,23 @@ impl Installer {
                 let _ = this.update(cx, |this, cx| this.unlock(cx));
             });
         });
+        let password = cx.new(|cx| TextInput::new(cx).secret());
+        let again = cx.new(|cx| TextInput::new(cx).secret());
+        for (input, next) in [(&password, &again), (&again, &password)] {
+            cx.observe(input, |_, _, cx| cx.notify()).detach();
+            let (this, next) = (cx.entity().downgrade(), next.downgrade());
+            input.update(cx, |input, _| {
+                input.on_submit(move |_, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_password(cx));
+                });
+                input.on_tab(move |_, window, cx| {
+                    if let Some(next) = next.upgrade() {
+                        let focus = next.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
+                });
+            });
+        }
         Self {
             step: Step::Welcome,
             probe: None,
@@ -343,6 +379,11 @@ impl Installer {
             track: Rc::default(),
             dragging: false,
             passphrase,
+            password,
+            again,
+            keyboard: "us".into(),
+            keyboard_open: false,
+            focus_password: false,
             unlocking: false,
             unlock_problem: None,
             unlocked: HashMap::new(),
@@ -373,6 +414,8 @@ impl Installer {
             self.unlock_problem = None;
             self.size = None;
         }
+        self.focus_password = matches!(step, Step::Password(_));
+        self.keyboard_open = false;
         self._poll = matches!(step, Step::Installing).then(|| self.poll(cx));
         self.step = step;
         cx.notify();
@@ -428,11 +471,42 @@ impl Installer {
         }
     }
 
+    fn unlocks_itself(&self) -> bool {
+        self.probe.as_ref().is_none_or(|p| p.unlocks_itself)
+    }
+
+    fn review(&mut self, plan: Plan, cx: &mut Context<Self>) {
+        let step = if self.unlocks_itself() { Step::Confirm(plan) } else { Step::Password(plan) };
+        self.go(step, cx);
+    }
+
+    fn password_ready(&self, cx: &App) -> bool {
+        let password = self.password.read(cx).value();
+        password.chars().count() >= 12 && self.again.read(cx).value() == password
+    }
+
+    fn choose_password(&mut self, cx: &mut Context<Self>) {
+        if let Step::Password(plan) = &self.step
+            && self.password_ready(cx)
+        {
+            self.go(Step::Confirm(plan.clone()), cx);
+        }
+    }
+
+    fn pick_keyboard(&mut self, layout: String, cx: &mut Context<Self>) {
+        crate::compositor::send(json!({ "type": "keyboard_layout", "layout": layout }), cx);
+        self.keyboard = layout;
+        self.keyboard_open = false;
+        cx.notify();
+    }
+
     fn forget_secrets(&mut self, cx: &mut Context<Self>) {
         self.unlocked.clear();
         self.secrets.clear();
         self.repair_key = None;
-        self.passphrase.update(cx, |input, cx| input.clear(cx));
+        for input in [&self.passphrase, &self.password, &self.again] {
+            input.update(cx, |input, cx| input.clear(cx));
+        }
     }
 
     fn unlock(&mut self, cx: &mut Context<Self>) {
@@ -496,10 +570,10 @@ impl Installer {
                     Ok(probe) => {
                         let ready = std::mem::take(&mut this.arriving).then(|| prepared(&probe)).flatten();
                         this.probe = Some(probe);
-                        if let (Some(Step::Confirm { disk, choice, how, size }), Step::Disk) = (ready, &this.step) {
-                            this.go(Step::How(disk.clone()), cx);
-                            this.picked = Some(choice.id.clone());
-                            this.go(Step::Confirm { disk, choice, how, size }, cx);
+                        if let (Some(plan), Step::Disk) = (ready, &this.step) {
+                            this.go(Step::How(plan.disk.clone()), cx);
+                            this.picked = Some(plan.choice.id.clone());
+                            this.review(plan, cx);
                         }
                     }
                     Err(error) => this.problem = Some(error.into()),
@@ -513,7 +587,11 @@ impl Installer {
 
     fn start(&mut self, disk: String, how: How, cx: &mut Context<Self>) {
         self.problem = None;
-        let install = Self::ask(json!({ "type": "install", "disk": disk, "how": how }), cx);
+        let mut request = json!({ "type": "install", "disk": disk, "how": how, "keyboard": self.keyboard });
+        if !self.unlocks_itself() {
+            request["password"] = json!(self.password.read(cx).value());
+        }
+        let install = Self::ask(request, cx);
         cx.spawn(async move |this, cx| {
             let result = install.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -549,6 +627,9 @@ impl Installer {
                 match result.and_then(|v| serde_json::from_value::<Found>(v).map_err(|e| e.to_string())) {
                     Ok(found) => {
                         this.focus_passphrase = found.locked;
+                        if let Some(layout) = found.keyboard.clone().filter(|_| found.locked) {
+                            this.pick_keyboard(layout, cx);
+                        }
                         if !found.locked {
                             this.repair_key = recovery_key;
                         }
@@ -665,7 +746,11 @@ impl Installer {
                 .children(self.unlock_problem.clone().map(|p| problem(p, theme)));
             return card(
                 install.name(),
-                Some("This disk is encrypted. Enter the recovery key you saved when you installed innaticalOS.".into()),
+                Some(if found.password {
+                    "This disk is encrypted. Enter your password, or the recovery key you saved when you installed innaticalOS.".into()
+                } else {
+                    "This disk is encrypted. Enter the recovery key you saved when you installed innaticalOS.".into()
+                }),
                 top,
                 body.into_any_element(),
                 theme,
@@ -748,15 +833,17 @@ impl Installer {
         if self.repairing() || matches!(self.step, Step::Repair | Step::RepairOf(_)) {
             return None;
         }
-        let recovery = self.probe.as_ref().is_some_and(|p| p.tpm && p.secure_boot) || self.status.as_ref().is_some_and(|s| s.recovery_key.is_some());
+        let asks = self.probe.as_ref().is_some_and(|p| !p.unlocks_itself);
         let names: &[&'static str] =
-            if recovery { &["Disk", "Review", "Install", "Recovery key"] } else { &["Disk", "Review", "Install"] };
+            if asks { &["Disk", "Password", "Review", "Install", "Recovery key"] } else { &["Disk", "Review", "Install", "Recovery key"] };
+        let shift = usize::from(asks);
         let current = match self.step {
             Step::Welcome => return None,
             Step::Disk | Step::How(_) => 0,
-            Step::Confirm { .. } => 1,
-            Step::Installing => 2,
-            Step::Recovery => 3,
+            Step::Password(_) => 1,
+            Step::Confirm(_) => 1 + shift,
+            Step::Installing => 2 + shift,
+            Step::Recovery => 3 + shift,
             Step::Done => names.len(),
             Step::Repair | Step::RepairOf(_) => return None,
         };
@@ -1030,7 +1117,7 @@ impl Installer {
                         }
                         _ => (choice.how.clone(), target.size),
                     };
-                    this.go(Step::Confirm { disk: target.clone(), choice, how, size }, cx);
+                    this.review(Plan { disk: target.clone(), choice, how, size }, cx);
                 })),
         );
         let mut intro = bytes(disk.size as f64);
@@ -1040,8 +1127,35 @@ impl Installer {
         card(disk.name(), Some(intro.into()), self.top(Some(Step::Disk), theme, cx), body.into_any_element(), theme)
     }
 
-    fn confirm_card(&self, disk: &Disk, choice: &Choice, how: &How, size: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let tpm = self.probe.as_ref().is_some_and(|p| p.tpm && p.secure_boot);
+    fn password_card(&self, plan: &Plan, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.password_ready(cx);
+        let again = self.again.read(cx).value();
+        let mismatch = !again.is_empty() && again != self.password.read(cx).value();
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(field("Password", self.password.clone(), Some(("At least 12 characters.", theme.mist))))
+            .child(field("Password again", self.again.clone(), mismatch.then_some(("The passwords don't match.", theme.destructive))))
+            .child(
+                button("installer-password", "Continue", Variant::Primary, Size::Large, theme)
+                    .w_full()
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_password(cx))),
+            );
+        card(
+            "Choose your password",
+            Some("You'll type it when this computer starts. It unlocks the disk and signs you in, and your files stay locked until then.".into()),
+            self.top(Some(Step::How(plan.disk.clone())), theme, cx),
+            body.into_any_element(),
+            theme,
+        )
+    }
+
+    fn confirm_card(&self, plan: &Plan, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Plan { disk, choice, how, size } = plan;
+        let size = *size;
+        let itself = self.unlocks_itself();
         let no_secure_boot = self.probe.as_ref().is_some_and(|p| p.tpm && !p.secure_boot);
         let line = |glyph: &'static str, text: String| {
             div()
@@ -1056,12 +1170,12 @@ impl Installer {
         } else {
             format!("innaticalOS gets {} on {}. {}", bytes(size as f64), disk.name(), choice.detail)
         };
-        let lock_line = if tpm {
+        let lock_line = if itself {
             "The disk is encrypted and unlocks itself on this computer. You'll get a recovery key in case that ever stops working."
         } else if no_secure_boot {
-            "Secure Boot is off, so the disk won't be encrypted. To encrypt it, turn on Secure Boot in this PC's firmware settings, then start the installer again."
+            "The disk is encrypted and unlocks with your password when the computer starts. If you'd rather have it unlock itself, turn on Secure Boot in this PC's firmware settings, then start the installer again. You'll also get a recovery key."
         } else {
-            "This computer has no TPM chip, so the disk won't be encrypted."
+            "The disk is encrypted and unlocks with your password when the computer starts. You'll also get a recovery key."
         };
         let backup = match how {
             How::Shrink { partition, .. } => {
@@ -1081,7 +1195,7 @@ impl Installer {
                     .flex_col()
                     .gap_3()
                     .child(line("hard-drive", disk_line))
-                    .child(line(if tpm { "lock" } else { "triangle-exclamation" }, lock_line.into()))
+                    .child(line("lock", lock_line.into()))
                     .children(backup.map(|text| line("triangle-exclamation", text))),
             )
             .children(self.problem.clone().map(|p| problem(p, theme)))
@@ -1103,7 +1217,8 @@ impl Installer {
                 )
             });
         let title = if choice.erases { format!("Erase {}?", disk.name()) } else { "Ready to install".into() };
-        card(title, None, self.top(Some(Step::How(disk.clone())), theme, cx), body.into_any_element(), theme)
+        let back = if itself { Step::How(disk.clone()) } else { Step::Password(plan.clone()) };
+        card(title, None, self.top(Some(back), theme, cx), body.into_any_element(), theme)
     }
 
     fn recovery_card(&self, code: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1122,7 +1237,7 @@ impl Installer {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .child(checkbox("installer-saved-box", self.saved, theme.primary, theme))
-                    .child("I wrote these words down somewhere other than this computer.")
+                    .child(div().flex_1().min_w_0().child("I wrote these words down somewhere off this computer."))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.saved = !this.saved;
                         cx.notify();
@@ -1140,7 +1255,11 @@ impl Installer {
             );
         card(
             "Save your recovery key",
-            Some("If this computer ever can't unlock its disk by itself, for example after a firmware update, you'll need these 8 words. Write them down in order and keep them somewhere safe.".into()),
+            Some(if self.unlocks_itself() {
+                "If this computer ever can't unlock its disk by itself, for example after a firmware update, you'll need these 8 words. Write them down in order and keep them somewhere safe.".into()
+            } else {
+                "If your password ever doesn't unlock the disk, you'll need these 8 words. Write them down in order and keep them somewhere safe.".into()
+            }),
             self.top(None, theme, cx),
             body.into_any_element(),
             theme,
@@ -1199,11 +1318,24 @@ impl Render for Installer {
             let focus = self.passphrase.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
+        if self.focus_password {
+            self.focus_password = false;
+            let focus = self.password.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         let step = self.step.clone();
         let mut story = None;
         let content = match &step {
             Step::Welcome => {
-                story = Some(("Your computer, minus the junk.", "Encrypted from the first boot, kept up to date on its own, and ready for the Linux apps you already use. Install it next to Windows, or try it straight from the USB."));
+                let mac = self.probe.as_ref().is_some_and(|p| p.disks.iter().any(|d| d.mac));
+                story = Some((
+                    "Your computer, minus the junk.",
+                    if mac {
+                        "Encrypted from the first boot, kept up to date on its own, and ready for the Linux apps you already use. Install it next to macOS, or try it straight from the USB."
+                    } else {
+                        "Encrypted from the first boot, kept up to date on its own, and ready for the Linux apps you already use. Install it next to Windows, or try it straight from the USB."
+                    },
+                ));
                 let body = div()
                     .flex()
                     .flex_col()
@@ -1239,7 +1371,8 @@ impl Render for Installer {
             }
             Step::Disk => self.disk_card(&theme, cx),
             Step::How(disk) => self.how_card(disk, &theme, cx),
-            Step::Confirm { disk, choice, how, size } => self.confirm_card(disk, choice, how, *size, &theme, cx),
+            Step::Password(plan) => self.password_card(plan, &theme, cx),
+            Step::Confirm(plan) => self.confirm_card(plan, &theme, cx),
             Step::Repair => self.repair_list_card(&theme, cx),
             Step::RepairOf(install) => self.repair_card(install, &theme, cx),
             Step::Installing => {
@@ -1297,7 +1430,30 @@ impl Render for Installer {
                 )
             }
         };
-        page(content, story, window, cx)
+        let choosing = !matches!(step, Step::Installing | Step::Recovery | Step::Done);
+        let (toggle, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let keyboard = choosing.then(|| {
+            keyboard_picker(
+                &self.keyboard,
+                self.keyboard_open,
+                &theme,
+                move |open, _, cx| {
+                    let _ = toggle.update(cx, |this, cx| {
+                        this.keyboard_open = open;
+                        cx.notify();
+                    });
+                },
+                move |layout, _, cx| {
+                    let _ = pick.update(cx, |this, cx| {
+                        this.pick_keyboard(layout.to_string(), cx);
+                        for input in [&this.password, &this.again] {
+                            input.update(cx, |input, cx| input.clear(cx));
+                        }
+                    });
+                },
+            )
+        });
+        page_with(px(0.), keyboard, content, story, window, cx)
     }
 }
 
@@ -1327,7 +1483,7 @@ mod tests {
         ];
         assert!(options(&d, 20 * GIB, &HashMap::new()).found.iter().all(|c| !c.erases));
         let mut probe = Probe { efi: true, min: 20 * GIB, setup: Some("id".into()), disks: vec![disk(GIB * 512, "gpt"), d], ..Default::default() };
-        let Some(Step::Confirm { how, size, .. }) = prepared(&probe) else { panic!() };
+        let Some(Plan { how, size, .. }) = prepared(&probe) else { panic!() };
         assert!(how == How::Free { start: 300 * GIB } && size == 100 * GIB);
         probe.setup = None;
         assert!(prepared(&probe).is_none());

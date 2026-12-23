@@ -1,0 +1,69 @@
+name: innos-drill
+
+x-server: &server
+  image: ${INNOS_DRILL_IMAGE:-innos-drill}
+  pull_policy: never
+  privileged: true
+  init: true
+  networks:
+    - default
+
+x-env: &env
+  DOCKER_TLS_CERTDIR: ""
+  TINI_SUBREAPER: ""
+  DRILL_DISK: ${INNOS_DRILL_DISK:-3G}
+
+services:
+  witness:
+    <<: *server
+    hostname: innos-drill-witness
+    environment: *env
+    ports:
+      - "127.0.0.1:${INNOS_DRILL_PORT_0:-9390}:8090"
+    volumes:
+      - ${INNOS_DRILL_DIR:?run docker/drill.sh}/witness.json:/etc/innos/config.json:ro
+      - innos-witness:/var/lib/innos
+      - docker-witness:/var/lib/docker
+      - home-witness:/home
+      - accounts-witness:/var/lib/innos-accounts
+  server-1:
+    <<: *server
+    hostname: innos-drill-1
+    environment: *env
+    ports:
+      - "127.0.0.1:${INNOS_DRILL_PORT_1:-9391}:8090"
+    volumes:
+      - ${INNOS_DRILL_DIR:?run docker/drill.sh}/server-1.json:/etc/innos/config.json:ro
+      - innos-1:/var/lib/innos
+      - docker-1:/var/lib/docker
+      - home-1:/home
+      - accounts-1:/var/lib/innos-accounts
+  server-2:
+    <<: *server
+    hostname: innos-drill-2
+    environment: *env
+    ports:
+      - "127.0.0.1:${INNOS_DRILL_PORT_2:-9392}:8090"
+    volumes:
+      - ${INNOS_DRILL_DIR:?run docker/drill.sh}/server-2.json:/etc/innos/config.json:ro
+      - innos-2:/var/lib/innos
+      - docker-2:/var/lib/docker
+      - home-2:/home
+      - accounts-2:/var/lib/innos-accounts
+
+networks:
+  default:
+
+volumes:
+  innos-witness:
+  docker-witness:
+  home-witness:
+  accounts-witness:
+  innos-1:
+  docker-1:
+  home-1:
+  accounts-1:
+  innos-2:
+  docker-2:
+  home-2:
+  accounts-2:

@@ -14,6 +14,8 @@ pub mod api;
 #[cfg(feature = "daemon")]
 pub mod auth;
 #[cfg(feature = "daemon")]
+pub mod changes;
+#[cfg(feature = "daemon")]
 pub mod cloud;
 #[cfg(feature = "daemon")]
 pub mod config;
@@ -59,6 +61,8 @@ pub mod update;
 pub mod vault;
 #[cfg(feature = "daemon")]
 pub mod wallpaper;
+#[cfg(feature = "daemon")]
+pub mod watch;
 
 pub const VERSION: &str = match option_env!("INNOS_VERSION") {
     Some(version) if !version.is_empty() => version,

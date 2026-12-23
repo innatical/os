@@ -697,7 +697,7 @@ impl State {
                 let greeter = !live && greeter_unit;
                 let live_token = crate::innos::session_token(greeter_unit, live);
                 let can_lock = crate::innos::can_unlock();
-                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "disk_not_sealed": disk_not_sealed, "update_didnt_start": update_didnt_start, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look, "can_lock": can_lock, "locked": self.locked }));
+                return Ok(json!({ "gpu": gpu, "nvidia_setup": nvidia_setup, "disk_not_sealed": disk_not_sealed, "update_didnt_start": update_didnt_start, "live_token": live_token, "live": live, "welcome": greeter, "greeter": greeter, "home": self.home, "look": self.look, "keyboard": keyboard_layout(), "can_lock": can_lock, "locked": self.locked }));
             }
             Request::Apps => {
                 self.apps = apps::scan();

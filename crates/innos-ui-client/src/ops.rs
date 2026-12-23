@@ -551,6 +551,12 @@ impl Api {
         .await
     }
 
+    /// Waits for the next areas that changed on a server after `seq`, which tells views what to refetch.
+    pub async fn changes(&self, server: Option<&str>, since: Option<(&str, u64)>) -> Result<crate::Changes> {
+        let query = since.map_or(String::new(), |(epoch, seq)| format!("?epoch={}&after={seq}", encode(epoch)));
+        self.get(&self.on(server, &format!("/changes{query}"))).await
+    }
+
     pub async fn dev_tokens(&self) -> Result<Vec<DevToken>> {
         self.get("/dev/tokens").await
     }

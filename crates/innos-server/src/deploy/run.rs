@@ -56,7 +56,7 @@ type Retries = BTreeMap<(String, u64), (u32, Instant)>;
 #[derive(Default)]
 pub struct Deployer {
     pub front: Arc<crate::entry::Front>,
-    offline: Mutex<BTreeMap<u64, Instant>>,
+    offline: Mutex<(Option<u64>, BTreeMap<u64, Instant>)>,
     seeding: Arc<Mutex<BTreeSet<(String, u64)>>>,
     drifting: Mutex<BTreeMap<(String, u64), Instant>>,
     retry: Arc<Mutex<Retries>>,
@@ -73,7 +73,25 @@ impl Deployer {
     }
 
     fn working_on(&self, text: Option<String>) {
-        self.activity.lock().unwrap().working_on = text;
+        let changed = std::mem::replace(&mut self.activity.lock().unwrap().working_on, text.clone()) != text;
+        if changed {
+            innos::changes::emit(&["deploy"]);
+        }
+    }
+
+    fn shown(&self) -> String {
+        let mut activity = self.activity();
+        activity.checked_at = None;
+        if let Some(git) = activity.git.as_mut() {
+            git.checked_at = 0;
+        }
+        serde_json::to_string(&activity).unwrap_or_default()
+    }
+
+    fn tell_if_changed(&self, before: &str) {
+        if self.shown() != before {
+            innos::changes::emit(&["deploy", "services"]);
+        }
     }
 }
 
@@ -82,6 +100,7 @@ fn client() -> SocketAddr {
 }
 
 const ASK_WAIT: Duration = Duration::from_secs(10);
+const GONE_CHECK: Duration = Duration::from_millis(250);
 
 fn unanswered() -> AppError {
     AppError::Api(axum::http::StatusCode::BAD_GATEWAY, "server_unreachable")
@@ -92,9 +111,15 @@ pub(super) async fn ask(server: &Hosted, on: u64, path: &str) -> Result<Value> {
         relayed_json(relayed(server, on, &robot(), client(), "GET", path.to_owned(), None).await?)
             .await
     };
-    tokio::time::timeout(ASK_WAIT, asked)
-        .await
-        .map_err(|_| unanswered())?
+    let gone = async {
+        while !server.cluster.unreachable(on) {
+            sleep(GONE_CHECK).await;
+        }
+    };
+    tokio::select! {
+        answered = tokio::time::timeout(ASK_WAIT, asked) => answered.map_err(|_| unanswered())?,
+        () = gone => Err(unanswered()),
+    }
 }
 
 pub(super) async fn send(
@@ -132,6 +157,7 @@ pub(super) async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
         ..World::default()
     };
     let leading = server.cluster.leading().await;
+    let term = server.cluster.term().await;
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
     let made = server.cluster.autoscale_state().await.unwrap_or_default();
     let (temporary, mut draining) = (made.temporary(), made.draining());
@@ -149,7 +175,12 @@ pub(super) async fn world_seen(server: &Hosted, strict: bool) -> Result<World> {
         };
         let up = listed.health == Health::Up;
         let offline_for = {
-            let mut offline = server.deployer.offline.lock().unwrap();
+            let mut guard = server.deployer.offline.lock().unwrap();
+            let (seen_in, offline) = &mut *guard;
+            if *seen_in != term {
+                *seen_in = term;
+                offline.clear();
+            }
             if up {
                 offline.remove(&id);
                 Duration::ZERO
@@ -1192,6 +1223,7 @@ pub async fn keep_deployed(server: Node) {
             pulled = None;
             continue;
         }
+        let before = server.deployer.shown();
         if pulled.is_none_or(|at| at.elapsed() >= PULL_EVERY) {
             pulled = Some(Instant::now());
             if let Err(error) = pull(&server, false).await {
@@ -1201,10 +1233,11 @@ pub async fn keep_deployed(server: Node) {
         if let Err(error) = round(&server).await {
             tracing::warn!(%error, "keeping services as deployed");
         }
+        server.deployer.tell_if_changed(&before);
     }
 }
 
-const WRITERS_EVERY: Duration = Duration::from_secs(5);
+const WRITERS_EVERY: Duration = Duration::from_secs(1);
 
 pub async fn keep_databases(server: Node) {
     let mut tick = interval(WRITERS_EVERY);
@@ -1225,9 +1258,11 @@ pub async fn keep_databases(server: Node) {
                 continue;
             }
         };
+        let before = server.deployer.shown();
         if let Err(error) = keep_writers(&server, &now).await {
             tracing::warn!(%error, "keeping database writers");
         }
+        server.deployer.tell_if_changed(&before);
     }
 }
 
@@ -1422,7 +1457,7 @@ pub async fn round(server: &Node) -> Result<()> {
 }
 
 const DRIFT: Duration = Duration::from_secs(45);
-const TAKEOVER_MARGIN: Duration = Duration::from_secs(25);
+pub(super) const TAKEOVER_MARGIN: Duration = Duration::from_secs(18);
 
 fn most_caught_up(
     roles: &BTreeMap<u64, crate::databases::Stats>,
@@ -1675,9 +1710,16 @@ async fn keep_writers_noting(
                 },
             )
             .await;
-            let due = at.offline_for >= TAKEOVER_MARGIN
+            let leased = server.cluster.lease_proven(service).await;
+            let safe = match leased {
+                true => server.cluster.lease_lapsed(service).await,
+                false => at.offline_for >= TAKEOVER_MARGIN,
+            };
+            let due = safe
                 && (now.state.hurry.contains(service)
-                    || wanted.heal_after.is_some_and(|after| at.offline_for >= after));
+                    || wanted.heal_after.is_some_and(|after| {
+                        (leased && after <= super::DATABASE_TAKEOVER) || at.offline_for >= after
+                    }));
             if !due || wanted.running() < 2 {
                 tracing::info!(service, offline = ?at.offline_for, "the database writer is offline; waiting before a standby takes over");
                 continue;
@@ -1782,7 +1824,12 @@ async fn keep_writers_noting(
                 && roles
                     .iter()
                     .any(|(id, s)| *id != at.id && s.standby && s.following);
-            if writing.synchronous != ready {
+            if !ready && writing.synchronous && !server.cluster.confirm_leading().await {
+                tracing::warn!(
+                    service,
+                    "the standby isn't following, but this server can't confirm it still leads, so writes keep waiting for it"
+                );
+            } else if writing.synchronous != ready {
                 let action = if ready { "sync" } else { "unsync" };
                 match role(server, at.id, service, action, json!({})).await {
                     Ok(()) if ready => tracing::info!(service, "writes wait for the standby again"),
@@ -1996,7 +2043,7 @@ mod tests {
         let worst_fence = crate::cluster::PEER_SILENCE
             + crate::fence::FENCE_AFTER
             + Duration::from_secs(1)
-            + Duration::from_secs(5);
+            + crate::services::FENCE_WITHIN;
         assert!(worst_fence < TAKEOVER_MARGIN);
     }
 

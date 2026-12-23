@@ -1,4 +1,10 @@
-use std::{cell::RefCell, error::Error, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    error::Error,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    rc::Rc,
+    time::Duration,
+};
 
 use smithay::{
     backend::{
@@ -13,7 +19,7 @@ use smithay::{
             VrrSupport,
             exporter::gbm::GbmFramebufferExporter,
         },
-        egl::{EGLContext, EGLDisplay},
+        egl::{EGLContext, EGLDevice, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             Bind, ImportDma, Offscreen, PresentationMode, Texture,
@@ -32,7 +38,10 @@ use smithay::{
             EventLoop,
             timer::{TimeoutAction, Timer},
         },
-        drm::control::{self, Device as _, ModeTypeFlags, connector, crtc},
+        drm::{
+            self,
+            control::{self, Device as _, ModeTypeFlags, connector, crtc},
+        },
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
         input::Libinput,
         rustix::fs::OFlags,
@@ -462,15 +471,49 @@ pub(crate) fn connector_name(connector: &connector::Info) -> String {
     format!("{}-{}", connector.interface().as_str(), connector.interface_id())
 }
 
+struct Card(OwnedFd);
+
+impl AsFd for Card {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl drm::Device for Card {}
+impl control::Device for Card {}
+
+/// Opens the card the screens are attached to. On Apple silicon that isn't the GPU, which is a card with no connectors.
+fn open_card(session: &mut LibSeatSession, seat: &str) -> Result<DrmDeviceFd, Box<dyn Error>> {
+    let primary = primary_gpu(seat)?;
+    let mut paths = all_gpus(seat)?;
+    paths.sort_by_key(|path| Some(path) != primary.as_ref());
+    if paths.is_empty() {
+        return Err("no GPU found".into());
+    }
+    for path in paths {
+        let card = match session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK) {
+            Ok(fd) => Card(fd),
+            Err(e) => {
+                tracing::warn!(?path, "couldn't open this card: {e}");
+                continue;
+            }
+        };
+        if card.resource_handles().is_ok_and(|r| !r.connectors().is_empty()) {
+            tracing::info!(?path, "driving screens on");
+            return Ok(DrmDeviceFd::new(DeviceFd::from(card.0)));
+        }
+        tracing::info!(?path, "this card has no screens");
+        if let Err(e) = session.close(card.0) {
+            tracing::warn!(?path, "couldn't close this card: {e}");
+        }
+    }
+    Err("no card drives a screen".into())
+}
+
 pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<dyn Error>> {
     let (mut session, notifier) = LibSeatSession::new().map_err(|e| format!("no seat session: {e}"))?;
     let seat = session.seat();
-    let path = primary_gpu(&seat)?
-        .or_else(|| all_gpus(&seat).ok()?.into_iter().next())
-        .ok_or("no GPU found")?;
-    tracing::info!(?path, "drawing on");
-    let fd = session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK)?;
-    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let fd = open_card(&mut session, &seat)?;
     let (drm, drm_events) = DrmDevice::new(fd.clone(), true)?;
     if supports_syncobj_eventfd(&fd) {
         tracing::info!("explicit sync is on");
@@ -482,7 +525,12 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     let renderer = unsafe { GlesRenderer::new(context)? };
 
     let node = DrmNode::from_file(&fd).ok();
-    let render_node = node.and_then(|n| n.node_with_type(NodeType::Render).and_then(Result::ok)).or(node);
+    let render_node = EGLDevice::device_for_display(&display)
+        .ok()
+        .and_then(|device| device.try_get_render_node().ok().flatten())
+        .or_else(|| node.and_then(|n| n.node_with_type(NodeType::Render).and_then(Result::ok)))
+        .or(node);
+    tracing::info!(screens = ?node, gpu = ?render_node, "graphics devices");
     let formats = renderer.dmabuf_formats();
     let feedback = render_node.and_then(|n| DmabufFeedbackBuilder::new(n.dev_id(), formats.clone()).build().ok());
     state.dmabuf_global = Some(match &feedback {

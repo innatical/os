@@ -1,20 +1,22 @@
+mod favorites;
+pub mod looks;
 mod preview;
 
-use std::{collections::HashSet, time::Duration};
+use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc, time::Duration};
 
 use api::{ApiError, FileEntry, FilesAt, FilesUsage, Places, Trashed};
 use futures::channel::oneshot;
 use gpui::{
-    AnimationExt, AnyElement, AnyView, App, AppContext, ClickEvent, Context, Corners, Entity, FocusHandle,
+    AnimationExt, AnyElement, AnyView, App, AppContext, BoxShadow, ClickEvent, Context, Corners, DragMoveEvent, Entity, FocusHandle,
     Focusable, linear_color_stop, linear_gradient,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
+    ObjectFit, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Task, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
 
 use crate::{
-    apps::sidebar::{self, sidebar_item, sidebar_label},
+    apps::sidebar::{self, sidebar_heading, sidebar_item},
     color::Color,
     motion::{self, Change},
     data, dialog,
@@ -26,11 +28,11 @@ use crate::{
     parts::{meter, problem},
     picker::{Pick, PickMode, to_wire},
     select::Select,
-    session::Session,
+    session::{Session, ThisMac},
     compositor,
     theme::Theme,
-    widgets::{Disable, Size, TextInput, Variant, backdrop_blur, button, checkbox, icon, icon_button},
-    wm::{BAR, Chrome},
+    widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
+    wm::{BAR, Chrome, lit},
 };
 
 pub fn receive(view: &AnyView, picked: crate::session::Picked, cx: &mut App) -> bool {
@@ -46,6 +48,12 @@ pub fn receive(view: &AnyView, picked: crate::session::Picked, cx: &mut App) -> 
 
 /// The height of the storage meter at the bottom of the sidebar.
 const USAGE_HEIGHT: f32 = 62.;
+
+const COLUMN: f32 = 240.;
+
+fn on_disk(path: &str) -> std::path::PathBuf {
+    std::path::Path::new("/").join(path.trim_start_matches('/'))
+}
 
 /// Files, in the compositor's window `view`. Its `route` says where it starts: `folder:` and a
 /// folder, or `reveal:` or `open:` and a file to select or preview, with paths as the compositor
@@ -76,13 +84,12 @@ pub fn open_picker(pick: Pick, cx: &mut App) -> (AnyView, Chrome) {
 }
 
 fn chrome_for(files: Entity<Files>, cx: &mut App) -> (AnyView, Chrome) {
-    let scrolls = vec![files.read(cx).scroll.clone(), files.read(cx).sidebar_scroll.clone()];
     let toolbar = cx.new(|cx| Toolbar::new(files.clone(), cx));
     (
         files.into(),
         Chrome {
             toolbar: toolbar.into(),
-            scrolls,
+            scrolls: Vec::new(),
         },
     )
 }
@@ -156,40 +163,26 @@ pub fn free_name(name: &str, taken: &HashSet<String>, word: &str) -> String {
         .unwrap_or_default()
 }
 
-fn visible(name: &str, hidden: bool) -> bool {
-    name != ".DS_Store" && !name.starts_with("._") && (hidden || !name.starts_with('.'))
+fn within(path: &str, folder: &str) -> bool {
+    folder.is_empty() || path == folder || path.starts_with(&format!("{folder}/"))
 }
 
-pub fn glyph_for(kind: &str, mime: &str) -> &'static str {
-    if kind == "folder" {
-        return "folder";
+/// The folders from `root` down to `path`, with both ends.
+fn chain(root: &str, path: &str) -> Vec<String> {
+    let mut folders = vec![root.to_owned()];
+    let rest = path.get(root.len()..).unwrap_or_default();
+    for name in rest.split('/').filter(|p| !p.is_empty()) {
+        folders.push(join(&folders[folders.len() - 1], name));
     }
-    let has = |words: &[&str]| words.iter().any(|w| mime.contains(w));
-    if mime.starts_with("image/") {
-        "file-image"
-    } else if mime.starts_with("video/") {
-        "file-video"
-    } else if mime.starts_with("audio/") {
-        "file-audio"
-    } else if mime == "application/pdf" {
-        "file-pdf"
-    } else if has(&["zip", "tar", "gzip", "compressed", "x-7z", "rar"]) {
-        "file-zipper"
-    } else if has(&[
-        "javascript",
-        "json",
-        "xml",
-        "x-sh",
-        "typescript",
-        "x-python",
-        "rust",
-    ]) {
-        "file-code"
-    } else if mime.starts_with("text/") {
-        "file-lines"
-    } else {
-        "file"
-    }
+    folders
+}
+
+fn with_paths(entries: Vec<FileEntry>, folder: &str) -> Vec<FileEntry> {
+    entries.into_iter().map(|e| FileEntry { path: join(folder, &e.name), ..e }).collect()
+}
+
+fn visible(name: &str, hidden: bool) -> bool {
+    name != ".DS_Store" && !name.starts_with("._") && (hidden || !name.starts_with('.'))
 }
 
 fn kind_name(entry: &FileEntry) -> String {
@@ -208,6 +201,44 @@ fn kind_name(entry: &FileEntry) -> String {
             "" => "File".into(),
             ext => format!("{} file", ext[1..].to_uppercase()),
         },
+    }
+}
+
+fn entry_icon(entry: &FileEntry, size: f32, theme: &Theme) -> AnyElement {
+    let folder = entry.kind == "folder";
+    if !entry.locked {
+        let look = looks::look(&entry.name, &entry.kind, &entry.mime);
+        return icon(look.glyph)
+            .size(px(size))
+            .text_color(look.color(theme))
+            .into_any_element();
+    }
+    div()
+        .relative()
+        .size(px(size))
+        .child(icon(if folder { "folder" } else { "file" }).size(px(size)).text_color(theme.mist))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(size * 0.08))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("lock").size(px(size * 0.3)).text_color(theme.sheet)),
+        )
+        .into_any_element()
+}
+
+fn picture_shadow(size: f32, theme: &Theme) -> Vec<BoxShadow> {
+    let shade = Color::BLACK.alpha(if theme.dark { 0.6 } else { 0.3 });
+    vec![BoxShadow::new(px(0.), px(size * 0.06), shade.into()).blur_radius(px(size * 0.2))]
+}
+
+fn fallback_icon(entry: &FileEntry, size: f32, theme: &Theme) -> impl Fn() -> AnyElement + 'static {
+    let (entry, theme) = (entry.clone(), *theme);
+    move || {
+        div().flex().size_full().items_center().justify_center().child(entry_icon(&entry, size, &theme)).into_any_element()
     }
 }
 
@@ -248,6 +279,7 @@ enum SortBy {
 enum View {
     List,
     Grid,
+    Columns,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -445,6 +477,17 @@ struct Uploading {
     count: usize,
 }
 
+/// The column view's folders. The one it's in is `Files::listing`, and the rest are kept here.
+#[derive(Default)]
+struct Columns {
+    root: Option<String>,
+    lists: HashMap<String, Result<Vec<FileEntry>, ApiError>>,
+    loading: HashSet<String>,
+    scrolls: HashMap<String, ScrollHandle>,
+    scroll: ScrollHandle,
+    shown: Vec<String>,
+}
+
 pub struct Files {
     focus: FocusHandle,
     server: Option<String>,
@@ -460,6 +503,7 @@ pub struct Files {
     search_shown: Change<bool>,
     query: String,
     listing: Option<Result<Vec<FileEntry>, ApiError>>,
+    columns: Columns,
     found: Option<Result<Vec<FileEntry>, ApiError>>,
     trash: Option<Result<Vec<Trashed>, ApiError>>,
     usage: Option<FilesUsage>,
@@ -476,6 +520,10 @@ pub struct Files {
     _poll: Task<()>,
     debounce: Option<Task<()>>,
     width: Width,
+    /// How tall the bars over the top and bottom of the list are.
+    bars: [Rc<Cell<f32>>; 2],
+    /// The space after the last file, which is only there when the files don't fit.
+    tail: Rc<Cell<f32>>,
     scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     thumbs: Entity<preview::Thumbs>,
@@ -485,6 +533,10 @@ pub struct Files {
     goto: Option<(String, String)>,
     preview: Option<String>,
     route: Option<String>,
+    /// The favorites that aren't on this computer, once it's known.
+    missing: Option<HashSet<String>>,
+    /// The gap between favorites that a drag would drop into.
+    gap: Option<usize>,
 }
 
 impl Files {
@@ -658,7 +710,7 @@ impl Files {
             TextInput::new(cx)
                 .ringless()
                 .placeholder("Search")
-                .leading("magnifying-glass")
+                .leading("line-search")
                 .height(36.)
         });
         let this = cx.entity().downgrade();
@@ -676,6 +728,8 @@ impl Files {
                 });
             });
         });
+        crate::sync::on(&["files"], cx, |this, cx| this.load(false, cx));
+        crate::sync::on(&["folders"], cx, |this, cx| this.load_places(cx));
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 crate::poll::wait(Duration::from_secs(15), cx).await;
@@ -708,6 +762,7 @@ impl Files {
             search_shown: Change::default(),
             query: String::new(),
             listing: None,
+            columns: Columns::default(),
             found: None,
             trash: None,
             usage: None,
@@ -724,6 +779,8 @@ impl Files {
             _poll: poll,
             debounce: None,
             width: Width::default(),
+            bars: [Rc::new(Cell::new(40.)), Rc::new(Cell::new(41.))],
+            tail: Rc::default(),
             scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             thumbs,
@@ -732,6 +789,8 @@ impl Files {
             goto: None,
             preview: None,
             route: None,
+            missing: None,
+            gap: None,
         };
         files.load_places(cx);
         files
@@ -815,6 +874,7 @@ impl Files {
             let places = api.file_places(&at).await;
             let _ = this.update(cx, |this, cx| {
                 this.places = Some(places);
+                this.check_favorites(cx);
                 let home = this.home();
                 if let Some(folder) = this.picking.as_mut().and_then(|p| p.folder.take()) {
                     this.place.path = crate::picker::from_wire(&folder, home.as_deref()).or(this.place.path.take());
@@ -833,6 +893,12 @@ impl Files {
         if fresh {
             self.generation += 1;
             self.report_route(cx);
+        } else {
+            self.check_favorites(cx);
+        }
+        if self.in_columns() {
+            self.columns.root = Some(self.column_root());
+            self.load_columns(true, cx);
         }
         let generation = self.generation;
         let (api, at, path, query, trash) = (
@@ -871,15 +937,11 @@ impl Files {
                         return;
                     }
                 }
-                this.listing = Some(listing.map(|l| {
-                    l.entries
-                        .into_iter()
-                        .map(|mut e| {
-                            e.path = join(&path, &e.name);
-                            e
-                        })
-                        .collect()
-                }));
+                let listing = listing.map(|l| with_paths(l.entries, &path));
+                if this.view == View::Columns {
+                    this.columns.lists.insert(path.clone(), listing.clone());
+                }
+                this.listing = Some(listing);
                 this.found = found;
                 if let Ok(usage) = usage {
                     this.usage = usage;
@@ -893,6 +955,62 @@ impl Files {
             });
         })
         .detach();
+    }
+
+    fn check_favorites(&mut self, cx: &mut Context<Self>) {
+        let mut folders: HashMap<String, Vec<String>> = HashMap::new();
+        for path in favorites::list(self.home().as_deref(), cx) {
+            folders.entry(parent_of(&path)).or_default().push(path);
+        }
+        let (api, at) = (cx.global::<Session>().api.clone(), self.at());
+        cx.spawn(async move |this, cx| {
+            let mut missing = HashSet::new();
+            for (parent, paths) in folders {
+                let found: HashSet<String> = match api.files(&at, &parent).await {
+                    Ok(list) => list.entries.iter().filter(|e| e.kind == "folder").map(|e| join(&parent, &e.name)).collect(),
+                    Err(error) if error.code == "file_not_found" => HashSet::new(),
+                    Err(_) => continue,
+                };
+                missing.extend(paths.into_iter().filter(|p| !found.contains(p)));
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.server == at.server && this.missing.as_ref() != Some(&missing) {
+                    this.missing = Some(missing);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn favorites(&self, cx: &App) -> Vec<String> {
+        let Some(missing) = &self.missing else { return Vec::new() };
+        let home = self.home();
+        favorites::list(home.as_deref(), cx)
+            .into_iter()
+            .filter(|path| !missing.contains(path) && Some(path) != home.as_ref())
+            .collect()
+    }
+
+    fn is_folder(&self, path: &str) -> bool {
+        let lists = self.columns.lists.values().chain(&self.listing).chain(&self.found);
+        lists.flatten().flatten().any(|e| e.path == path && e.kind == "folder")
+    }
+
+    fn favorite_item(&self, paths: Vec<String>, cx: &mut Context<Self>) -> Option<Item> {
+        let home = self.home();
+        if paths.is_empty() || paths.iter().any(|p| Some(p) == home.as_ref() || p.is_empty()) {
+            return None;
+        }
+        let all = favorites::list(home.as_deref(), cx);
+        let kept = paths.iter().all(|p| all.contains(p));
+        Some(item(if kept { "Remove from favorites" } else { "Add to favorites" }, move |_: &mut Window, cx: &mut App| {
+            if kept {
+                favorites::remove(&paths, home.as_deref(), cx);
+            } else {
+                favorites::add(&paths, home.as_deref(), cx);
+            }
+        }))
     }
 
     fn searched(&mut self, cx: &mut Context<Self>) {
@@ -916,12 +1034,105 @@ impl Files {
         !self.place.trash && !self.query.is_empty()
     }
 
+    /// Whether it's showing columns: search results and the trash are lists in every view.
+    fn in_columns(&self) -> bool {
+        self.view == View::Columns && !self.place.trash && !self.searching()
+    }
+
+    /// The folder in the first column: the one it was in before if this is inside it, or home.
+    fn column_root(&self) -> String {
+        let path = self.path();
+        self.columns
+            .root
+            .clone()
+            .into_iter()
+            .chain(self.home())
+            .find(|root| within(&path, root))
+            .unwrap_or(path)
+    }
+
+    /// The folder in each column, ending with the selected one if it's a folder.
+    fn column_folders(&self) -> Vec<String> {
+        let mut folders = chain(&self.column_root(), &self.path());
+        if let ([one], Some(Ok(list))) = (self.selected.as_slice(), &self.listing) {
+            if list.iter().any(|e| e.path == *one && e.kind == "folder") {
+                folders.push(one.clone());
+            }
+        }
+        folders
+    }
+
+    fn column_items(&self, folder: &str) -> Vec<FileEntry> {
+        if folder == self.path() {
+            return self.items();
+        }
+        self.arrange(self.columns.lists.get(folder))
+    }
+
+    /// Loads the columns beside the folder it's in: all of them, or the ones it doesn't have yet.
+    fn load_columns(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        let (path, at) = (self.path(), self.at());
+        let folders = self.column_folders();
+        if refresh {
+            let Columns { lists, scrolls, shown, .. } = &mut self.columns;
+            lists.retain(|folder, _| folders.contains(folder) || shown.contains(folder));
+            scrolls.retain(|folder, _| folders.contains(folder) || shown.contains(folder));
+        }
+        for folder in folders {
+            if folder == path
+                || self.columns.loading.contains(&folder)
+                || !refresh && self.columns.lists.contains_key(&folder)
+            {
+                continue;
+            }
+            self.columns.loading.insert(folder.clone());
+            let (api, at) = (cx.global::<Session>().api.clone(), at.clone());
+            cx.spawn(async move |this, cx| {
+                let list = api.files(&at, &folder).await.map(|l| with_paths(l.entries, &folder));
+                let _ = this.update(cx, |this, cx| {
+                    this.columns.loading.remove(&folder);
+                    if this.at() == at {
+                        this.columns.lists.insert(folder, list);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Moves to the folder of another column, keeping the first column where it is.
+    fn enter_column(&mut self, folder: String, cx: &mut Context<Self>) {
+        if self.in_columns() && folder != self.path() {
+            self.go(Place { trash: false, path: Some(folder) }, cx);
+        }
+    }
+
+    fn show_selected(&mut self) {
+        let Some(at) = self.items().iter().position(|i| self.selected.first() == Some(&i.path)) else { return };
+        self.columns.scrolls.entry(self.path()).or_default().scroll_to_item(at);
+    }
+
+    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.scroll.set_offset(gpui::Point::default());
+        if view == View::Columns {
+            self.columns = Columns { root: Some(self.column_root()), ..Columns::default() };
+            if let Some(listing) = &self.listing {
+                self.columns.lists.insert(self.path(), listing.clone());
+            }
+        }
+        cx.notify();
+    }
+
     fn items(&self) -> Vec<FileEntry> {
-        let raw = if self.searching() {
-            self.found.as_ref()
-        } else {
-            self.listing.as_ref()
-        };
+        self.arrange(if self.searching() { self.found.as_ref() } else { self.listing.as_ref() })
+    }
+
+    fn arrange(&self, raw: Option<&Result<Vec<FileEntry>, ApiError>>) -> Vec<FileEntry> {
         let mut items: Vec<FileEntry> = raw
             .and_then(|r| r.as_ref().ok())
             .cloned()
@@ -975,7 +1186,7 @@ impl Files {
         self.renaming = None;
         self.query.clear();
         self.search.update(cx, |f, cx| f.clear(cx));
-        self.listing = None;
+        self.listing = self.in_columns().then(|| self.columns.lists.get(&self.path()).cloned()).flatten();
         self.found = None;
         self.trash = None;
         self.problem = None;
@@ -1036,7 +1247,9 @@ impl Files {
             path: None,
         };
         self.places = None;
+        self.missing = None;
         self.usage = None;
+        self.columns = Columns::default();
         self.reset_view(cx);
         self.load_places(cx);
         cx.notify();
@@ -1086,6 +1299,8 @@ impl Files {
             move |_, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.system = true;
+                    this.columns.lists.clear();
+                    this.columns.loading.clear();
                     this.load(true, cx);
                     cx.notify();
                 });
@@ -1096,6 +1311,7 @@ impl Files {
 
     fn lock_system(&mut self, cx: &mut Context<Self>) {
         self.system = false;
+        self.columns = Columns::default();
         let home = self.home();
         self.go(
             Place {
@@ -1144,6 +1360,7 @@ impl Files {
                         modified: 0,
                         mime: String::new(),
                         path: path.clone(),
+                        locked: false,
                     };
                     entry.modified = jiff::Timestamp::now().as_second();
                     if let Some(Ok(list)) = this.listing.as_mut() {
@@ -1207,8 +1424,11 @@ impl Files {
         }
         let to = join(&parent_of(&path), &name);
         self.selected = vec![to.clone()];
-        self.act(cx, async move |api, at, _| {
-            api.move_file(&at, &path, &to, false).await.map(drop)
+        let home = self.home();
+        self.act(cx, async move |api, at, cx| {
+            api.move_file(&at, &path, &to, false).await?;
+            cx.update(|cx| favorites::renamed(&path, &to, home.as_deref(), cx));
+            Ok(())
         });
     }
 
@@ -1408,6 +1628,7 @@ impl Files {
     fn select(&mut self, path: &str, event: &ClickEvent, cx: &mut Context<Self>) {
         let modifiers = event.modifiers();
         let multi = modifiers.platform || modifiers.control;
+        self.enter_column(parent_of(path), cx);
         let items = self.items();
         if modifiers.shift {
             if let Some(anchor) = &self.anchor {
@@ -1488,6 +1709,27 @@ impl Files {
                 self.to_trash(picked.iter().map(|i| i.path.clone()).collect(), cx)
             }
             (false, "escape") => self.selected.clear(),
+            (false, "left") if self.in_columns() => {
+                let from = self.path();
+                if from == self.column_root() {
+                    return;
+                }
+                self.enter_column(parent_of(&from), cx);
+                self.selected = vec![from.clone()];
+                self.anchor = Some(from);
+                self.show_selected();
+            }
+            (false, "right") if self.in_columns() => {
+                let [folder] = picked.as_slice() else { return };
+                if folder.kind != "folder" {
+                    return;
+                }
+                self.enter_column(folder.path.clone(), cx);
+                if let Some(first) = self.items().into_iter().next() {
+                    self.selected = vec![first.path.clone()];
+                    self.anchor = Some(first.path);
+                }
+            }
             (_, "up" | "down" | "left" | "right") if !items.is_empty() => {
                 let columns = if self.view == View::Grid { 4 } else { 1 } as isize;
                 let delta = match key {
@@ -1516,6 +1758,9 @@ impl Files {
                 } else {
                     self.selected = vec![path.clone()];
                     self.anchor = Some(path);
+                    if self.in_columns() {
+                        self.show_selected();
+                    }
                 }
             }
             _ => return,
@@ -1531,6 +1776,9 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        if let Some(path) = &path {
+            self.enter_column(parent_of(path), cx);
+        }
         match path {
             Some(path) if !self.selected.contains(&path) => {
                 self.selected = vec![path.clone()];
@@ -1578,6 +1826,7 @@ impl Files {
                         .shortcut(crate::copy_shortcut("V")),
                 );
             }
+            items.extend(self.favorite_item(vec![self.path()], cx));
             items.push(Item::Separator);
             items.push(item(
                 if self.hidden {
@@ -1603,6 +1852,14 @@ impl Files {
                 }),
             ));
         }
+        if cx.has_global::<ThisMac>() {
+            let path = picked.first().map(|e| on_disk(&e.path));
+            items.push(item("Show in Finder", move |_, cx| {
+                if let Some(path) = &path {
+                    cx.reveal_path(path);
+                }
+            }));
+        }
         items.push(item(
             "Download",
             call(|this, cx| {
@@ -1625,6 +1882,9 @@ impl Files {
         }
         if self.dockable(cx) {
             items.push(item("Pin to dock", call(|this, cx| this.pin(cx))));
+        }
+        if picked.iter().all(|e| e.kind == "folder") {
+            items.extend(self.favorite_item(picked.iter().map(|e| e.path.clone()).collect(), cx));
         }
         items.push(Item::Separator);
         items.push(item("Copy", call(|this, _| this.copy(false))).shortcut(crate::copy_shortcut("C")));
@@ -1692,7 +1952,7 @@ impl Files {
     fn crumbs(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut trail: Vec<(String, Option<String>, Option<&'static str>)> = Vec::new();
         if self.place.trash {
-            trail.push(("Trash".into(), None, Some("trash")));
+            trail.push(("Trash".into(), None, Some("line-trash")));
         } else {
             let path = self.path();
             let home = self.home();
@@ -1700,7 +1960,7 @@ impl Files {
                 .as_ref()
                 .is_some_and(|h| h.is_empty() || path == *h || path.starts_with(&format!("{h}/")));
             if self.admin(cx) {
-                trail.push(("Machine".into(), Some(String::new()), Some("server")));
+                trail.push(("Machine".into(), Some(String::new()), Some("line-server")));
             }
             let base = if in_home {
                 home.clone().unwrap_or_default()
@@ -1708,7 +1968,7 @@ impl Files {
                 String::new()
             };
             if in_home {
-                trail.push(("Home".into(), home.clone(), Some("house")));
+                trail.push(("Home".into(), home.clone(), Some("line-house")));
             }
             let rest = if in_home && !base.is_empty() {
                 path.get(base.len() + 1..).unwrap_or("").to_owned()
@@ -1726,7 +1986,7 @@ impl Files {
         }
         let mist = theme.mist;
         let foreground = theme.foreground;
-        let hover = theme.foreground.alpha(0.05);
+        let hover = theme.raised;
         let last = trail.len().saturating_sub(1);
         let mut nav = div()
             .flex()
@@ -1737,13 +1997,9 @@ impl Files {
             .overflow_hidden();
         for (i, (name, path, glyph)) in trail.into_iter().enumerate() {
             if i > 0 {
-                nav = nav.child(
-                    icon("chevron-right")
-                        .size(px(10.))
-                        .flex_none()
-                        .text_color(theme.mist),
-                );
+                nav = nav.child(slash(theme.mist.alpha(0.6)));
             }
+            let crumb = SharedString::from(format!("crumb-{i}"));
             let content = div()
                 .flex()
                 .min_w_0()
@@ -1755,6 +2011,7 @@ impl Files {
                     } else {
                         mist
                     })
+                    .group_hover(crumb.clone(), move |s| s.text_color(foreground))
                 }))
                 .child(div().truncate().child(name));
             nav = nav.child(if i == last {
@@ -1762,19 +2019,21 @@ impl Files {
                     .flex()
                     .flex_none()
                     .px(px(10.))
-                    .py_1()
+                    .h(px(36.))
+                    .items_center()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(content)
                     .into_any_element()
             } else {
                 let to = path.unwrap_or_default();
-                let zone = div().id(SharedString::from(format!("crumb-{i}")));
+                let zone = div().id(crumb.clone()).group(crumb);
                 self.drop_zone(zone, Some(to.clone()), theme, cx)
                     .flex()
                     .flex_none()
                     .max_w(px(192.))
                     .px(px(10.))
-                    .py_1()
+                    .h(px(36.))
+                    .items_center()
                     .rounded_full()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(mist)
@@ -1805,20 +2064,23 @@ impl Files {
     }
 
     fn toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut bright = *theme;
+        bright.kit.raised = lit(theme);
+        let theme = &bright;
         let mut bar = div()
             .flex()
             .min_w_0()
             .items_center()
             .gap_2()
             .child(
-                icon_button("back", "arrow-left", theme)
+                tool("back", "line-arrow-left", theme)
                     .disabled(self.back.is_empty())
                     .when(!self.back.is_empty(), |el| {
                         el.on_click(cx.listener(|this, _, _, cx| this.step(false, cx)))
                     }),
             )
             .child(
-                icon_button("forward", "arrow-right", theme)
+                tool("forward", "line-arrow-right", theme)
                     .disabled(self.ahead.is_empty())
                     .when(!self.ahead.is_empty(), |el| {
                         el.on_click(cx.listener(|this, _, _, cx| this.step(true, cx)))
@@ -1873,26 +2135,34 @@ impl Files {
                     Size::Default,
                     theme,
                 )
-                .child(icon("lock").size(px(14.)).text_color(theme.destructive))
+                .child(icon("line-lock").size(px(14.)).text_color(theme.destructive))
                 .child("Lock system files")
                 .on_click(cx.listener(|this, _, _, cx| this.lock_system(cx))),
             );
         }
         let view = |id: &'static str, glyph: &'static str, which: View, theme: &Theme| {
             let on = self.view == which;
+            let (lit, ink) = (theme.raised, theme.foreground);
             div()
                 .id(id)
+                .group(id)
                 .flex()
                 .size(px(30.))
                 .items_center()
                 .justify_center()
                 .rounded_full()
                 .cursor_pointer()
-                .when(on, |el| el.bg(theme.raised))
-                .child(icon(glyph).size(px(13.)).text_color(theme.foreground))
+                .hover(move |s| s.bg(lit))
+                .when(on, |el| el.bg(lit))
+                .child(
+                    gpui::svg()
+                        .path(glyph)
+                        .size(px(20.))
+                        .text_color(if on { ink } else { ink.alpha(0.75) })
+                        .group_hover(id, move |s| s.text_color(ink)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view = which;
-                    cx.notify();
+                    this.set_view(which, cx);
                 }))
         };
         let uploading = self.uploading.is_some();
@@ -1911,7 +2181,7 @@ impl Files {
                 .when(t > 0.0, |el| el.child(div().w(px(224.)).opacity(t).child(input.clone())))
                 .when(t < 1.0, |el| {
                     el.child(
-                        icon_button("open-search", "magnifying-glass", &look)
+                        tool("open-search", "line-search", &look)
                             .absolute()
                             .top_0()
                             .left_0()
@@ -1939,14 +2209,15 @@ impl Files {
                     .rounded_full()
                     .border_1()
                     .border_color(theme.foreground.alpha(0.1))
-                    .child(view("list-view", "list", View::List, theme))
-                    .child(view("grid-view", "grid-2", View::Grid, theme)),
+                    .child(view("list-view", "icons/view-list.svg", View::List, theme))
+                    .child(view("grid-view", "icons/view-grid.svg", View::Grid, theme))
+                    .child(view("column-view", "icons/view-columns.svg", View::Columns, theme)),
             )
             .when(cx.global::<Session>().pick_file.is_some() && !compositor::present(cx), |el| {
                 el.child(
-                    button("upload", "", Variant::Primary, Size::Default, theme)
+                    button("upload", "", Variant::Primary, Size::Small, theme)
                         .disabled(uploading)
-                        .child(icon("upload").size(px(14.)).text_color(Color::WHITE))
+                        .child(icon("line-upload").size(px(14.)).text_color(Color::WHITE))
                         .child("Upload")
                         .when(!uploading, |el| {
                             el.on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
@@ -2012,10 +2283,11 @@ impl Files {
             .as_ref()
             .filter(|(p, _)| *p == entry.path)
             .map(|(_, i)| i.clone());
-        let hover = theme.foreground.alpha(0.05);
+        let columns = self.in_columns();
+        let entered = columns && entry.kind == "folder" && within(&self.path(), &entry.path);
         let tone = |el: gpui::Stateful<gpui::Div>| {
             el.when(selected, |el| el.bg(theme.primary.alpha(0.15)))
-                .when(!selected, |el| el.hover(move |s| s.bg(hover)))
+                .when(entered, |el| el.bg(theme.foreground.alpha(0.08)))
                 .when(cut, |el| el.opacity(0.5))
         };
         let (click, double, right) = (entry.path.clone(), entry.clone(), entry.path.clone());
@@ -2031,14 +2303,10 @@ impl Files {
                 .child(entry.name.clone())
                 .into_any_element(),
         };
-        let glyph = glyph_for(&entry.kind, &entry.mime);
-        let tint = if entry.kind == "folder" {
-            theme.primary
-        } else {
-            theme.mist
-        };
+        let glyph = looks::look(&entry.name, &entry.kind, &entry.mime).glyph;
         let base = div()
             .id(SharedString::from(format!("entry-{}", entry.path)))
+            .debug_selector(|| format!("entry-{}", entry.path))
             .cursor_default()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -2063,13 +2331,13 @@ impl Files {
         };
         let home = self.dockable(cx).then(|| self.home());
         let base = base.on_drag(
-            Dragged { paths, label, glyph, server: self.server.clone() },
-            move |dragged, _, _, cx| {
+            Dragged { paths, label, glyph, server: self.server.clone(), grab: Point::default() },
+            move |dragged, grab, _, cx| {
                 if let Some(home) = &home {
                     let paths = dragged.paths.iter().map(|p| to_wire(p, home.as_deref())).collect();
                     cx.set_global(DraggedOut(Some(paths)));
                 }
-                cx.new(|_| dragged.clone())
+                cx.new(|_| Dragged { grab, ..dragged.clone() })
             },
         );
         let base = if entry.kind == "folder" {
@@ -2096,12 +2364,11 @@ impl Files {
                                 .size_full()
                                 .object_fit(ObjectFit::Cover)
                                 .rounded_xl()
-                                .bg(theme.foreground.alpha(0.05))
+                                .bg(theme.raised)
+                                .shadow(picture_shadow(96., theme))
+                                .with_fallback(fallback_icon(entry, 56., theme))
                                 .into_any_element(),
-                            None => icon(glyph)
-                                .size(px(56.))
-                                .text_color(tint)
-                                .into_any_element(),
+                            None => entry_icon(entry, 56., theme),
                         }),
                 )
                 .child(
@@ -2114,6 +2381,29 @@ impl Files {
                         .font_weight(FontWeight::MEDIUM)
                         .child(name),
                 )
+                .into_any_element();
+        }
+        if columns {
+            return tone(base)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py(px(6.))
+                .rounded_lg()
+                .child(
+                    div()
+                        .flex()
+                        .w_5()
+                        .flex_none()
+                        .justify_center()
+                        .child(self.small_icon(entry, 16., theme, cx)),
+                )
+                .child(div().flex().flex_1().min_w_0().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(name))
+                .when(entry.kind == "folder", |el| {
+                    el.child(icon("chevron-right").size(px(10.)).flex_none().text_color(theme.mist))
+                })
                 .into_any_element();
         }
         let searching = self.searching();
@@ -2130,7 +2420,7 @@ impl Files {
                     .w_8()
                     .flex_none()
                     .justify_center()
-                    .child(icon(glyph).size(px(20.)).text_color(tint)),
+                    .child(self.small_icon(entry, 20., theme, cx)),
             )
             .child(
                 div()
@@ -2189,6 +2479,96 @@ impl Files {
         row.into_any_element()
     }
 
+    fn small_icon(&self, entry: &FileEntry, size: f32, theme: &Theme, cx: &App) -> AnyElement {
+        match self.thumbs.read(cx).get(&self.at(), entry) {
+            Some(image) => img(image)
+                .size(px(size + 4.))
+                .flex_none()
+                .object_fit(ObjectFit::Cover)
+                .rounded(px(size / 4.))
+                .bg(theme.raised)
+                .shadow(picture_shadow(size, theme))
+                .with_fallback(fallback_icon(entry, size, theme))
+                .into_any_element(),
+            None => entry_icon(entry, size, theme),
+        }
+    }
+
+    fn column_view(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.load_columns(false, cx);
+        let folders = self.column_folders();
+        if self.columns.shown != folders {
+            self.columns.scroll.scroll_to_item(folders.len() - 1);
+            self.columns.shown = folders.clone();
+        }
+        let here = self.path();
+        let mut row = div()
+            .id("columns")
+            .track_scroll(&self.columns.scroll)
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .flex()
+            .flex_1()
+            .min_h_0();
+        for folder in folders {
+            let items = self.column_items(&folder);
+            let list = if folder == here { self.listing.as_ref() } else { self.columns.lists.get(&folder) };
+            let note = match list {
+                Some(Err(error)) if folder != here => Some(error_text(error)),
+                Some(Ok(_)) if items.is_empty() => {
+                    Some(if self.picking.is_some() { "Nothing to choose here" } else { "This folder is empty" }.into())
+                }
+                _ => None,
+            };
+            let rows: Vec<AnyElement> = items.iter().map(|e| self.row(e, false, theme, cx)).collect();
+            let scroll = self.columns.scrolls.entry(folder.clone()).or_default().clone();
+            let (click, right) = (folder.clone(), folder.clone());
+            let column = div()
+                .id(SharedString::from(format!("column-{folder}")))
+                .track_scroll(&scroll)
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(2.))
+                .w(px(COLUMN))
+                .h_full()
+                .p_2()
+                .border_r_1()
+                .border_color(theme.foreground.alpha(0.1))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus, cx);
+                    if this.renaming.is_some() {
+                        this.finish_rename(true, cx);
+                    }
+                    this.enter_column(click.clone(), cx);
+                    this.selected.clear();
+                    cx.notify();
+                }))
+                .context_menu(context_menu::items(cx, move |this, _, window, cx| {
+                    this.enter_column(right.clone(), cx);
+                    this.context(None, window, cx);
+                    this.menu_items(cx)
+                }))
+                .children(rows)
+                .children(note.map(|note| {
+                    div().px_2().py(px(6.)).text_size(px(14.)).text_color(theme.mist).child(note)
+                }));
+            row = row.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h_full()
+                    .child(self.drop_zone(column, Some(folder), theme, cx))
+                    .child(scroll_edge(&scroll, false, EDGE, 0., theme.sheet))
+                    .child(scroll_edge(&scroll, true, EDGE, 0., theme.sheet)),
+            );
+        }
+        row.into_any_element()
+    }
+
     fn trash_list(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(Ok(items)) = &self.trash else {
             return div().into_any_element();
@@ -2215,10 +2595,10 @@ impl Files {
                 )
                 .into_any_element();
         }
-        let hover = theme.foreground.alpha(0.05);
         let mut list = div().flex().flex_col().gap_1();
         for entry in items {
             let (restore, gone) = (entry.id.clone(), entry.clone());
+            let look = looks::look(&entry.name, &entry.kind, "");
             let deleted = when(entry.deleted_at * 1000);
             let deleted = deleted
                 .chars()
@@ -2233,7 +2613,6 @@ impl Files {
                     .px_3()
                     .py(px(10.))
                     .rounded_2xl()
-                    .hover(move |s| s.bg(hover))
                     .child(
                         div()
                             .flex()
@@ -2241,13 +2620,7 @@ impl Files {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .child(icon(glyph_for(&entry.kind, "")).size(px(20.)).text_color(
-                                if entry.kind == "folder" {
-                                    theme.primary
-                                } else {
-                                    theme.mist
-                                },
-                            )),
+                            .child(icon(look.glyph).size(px(20.)).text_color(look.color(theme))),
                     )
                     .child(
                         div()
@@ -2328,12 +2701,148 @@ impl Files {
     }
 
     /// The sidebar's places, and the storage meter that stays at its bottom.
+    fn spot(
+        &self,
+        name: String,
+        path: String,
+        glyph: &'static str,
+        trash: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let current = self.place.trash == trash && (trash || self.path() == path);
+        sidebar_item(name, glyph, current, theme)
+            .on_click(cx.listener(move |this, _, _, cx| this.go(Place { trash, path: Some(path.clone()) }, cx)))
+    }
+
+    fn favorites_section(&self, favorites: Vec<String>, first: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let home = self.home();
+        let gap = self.gap.filter(|_| cx.has_active_drag());
+        let count = favorites.len();
+        let line = |bottom: bool| {
+            let line = div().absolute().left(px(8.)).right(px(8.)).h(px(2.)).rounded_full().bg(theme.primary);
+            if bottom { line.bottom(px(-3.)) } else { line.top(px(-3.)) }
+        };
+        let mut section = div()
+            .id("favorites")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Dragged>, _, cx| this.left_favorites(event, cx)))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Favorite>, _, cx| this.left_favorites(event, cx)));
+        let heading = div().id("favorites-heading").child(sidebar_heading("Favorites", first, theme));
+        section = section.child(self.gap_zone(heading, 0, 0, None, theme, cx));
+        if let Some(home) = home.clone() {
+            let item = self.spot("Home".into(), home.clone(), "house", false, theme, cx);
+            section = section.child(
+                div()
+                    .relative()
+                    .child(self.gap_zone(item, 0, 0, Some(home), theme, cx))
+                    .when(count == 0 && gap.is_some(), |el| el.child(line(true))),
+            );
+        }
+        for (i, path) in favorites.into_iter().enumerate() {
+            let glyph = favorites::glyph(&path, home.as_deref());
+            let right = path.clone();
+            let dragged = Favorite { path: path.clone(), glyph, grab: Point::default() };
+            let selector = format!("favorite-{path}");
+            let item = self
+                .spot(base_name(&path), path.clone(), glyph, false, theme, cx)
+                .on_drag(dragged, |dragged, grab, _, cx| cx.new(|_| Favorite { grab, ..dragged.clone() }))
+                .context_menu(context_menu::items(cx, move |this, _, _, cx| {
+                    this.favorite_item(vec![right.clone()], cx).into_iter().collect()
+                }));
+            section = section.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(|| selector)
+                    .relative()
+                    .child(self.gap_zone(item, i, i + 1, Some(path), theme, cx))
+                    .when(gap == Some(i), |el| el.child(line(false)))
+                    .when(gap == Some(count) && i + 1 == count, |el| el.child(line(true))),
+            );
+        }
+        section
+            .on_drop(cx.listener(|this, dragged: &Dragged, window, cx| {
+                this.drop_on_favorites(None, dragged, window.modifiers().alt, cx)
+            }))
+            .on_drop(cx.listener(|this, dragged: &Favorite, _, cx| this.move_favorite(dragged, cx)))
+            .into_any_element()
+    }
+
+    /// A row that drops above or below itself, or into `target` when files are held over its middle.
+    fn gap_zone(
+        &self,
+        zone: gpui::Stateful<gpui::Div>,
+        above: usize,
+        below: usize,
+        target: Option<String>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let into = target.is_some();
+        let lit = theme.primary.alpha(if into && self.gap.is_none() { 0.2 } else { 0. });
+        zone.on_drag_move(cx.listener(move |this, event: &DragMoveEvent<Favorite>, _, cx| {
+            if let Some(at) = height_within(event) {
+                this.set_gap(Some(if at < 0.5 { above } else { below }), cx);
+            }
+        }))
+        .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<Dragged>, _, cx| {
+            let Some(at) = height_within(event) else { return };
+            let dragged = event.drag(cx);
+            let folders = dragged.server == this.server && dragged.paths.iter().any(|p| this.is_folder(p));
+            let gap = match at {
+                _ if !folders => None,
+                _ if !into => Some(above),
+                _ if at < 0.25 && above != below => Some(above),
+                _ if at > 0.75 => Some(below),
+                _ => None,
+            };
+            this.set_gap(gap, cx);
+        }))
+        .when(into, |el| {
+            el.drag_over::<Dragged>(move |style, _, _, _| if lit.a > 0. { style.bg(lit) } else { style })
+        })
+        .on_drop(cx.listener(move |this, dragged: &Dragged, window, cx| {
+            this.drop_on_favorites(target.clone(), dragged, window.modifiers().alt, cx)
+        }))
+        .on_drop(cx.listener(|this, dragged: &Favorite, _, cx| this.move_favorite(dragged, cx)))
+    }
+
+    fn set_gap(&mut self, gap: Option<usize>, cx: &mut Context<Self>) {
+        if self.gap != gap {
+            self.gap = gap;
+            cx.notify();
+        }
+    }
+
+    fn left_favorites<T>(&mut self, event: &DragMoveEvent<T>, cx: &mut Context<Self>) {
+        if !event.bounds.contains(&event.event.position) {
+            self.set_gap(None, cx);
+        }
+    }
+
+    fn move_favorite(&mut self, dragged: &Favorite, cx: &mut Context<Self>) {
+        if let Some(at) = self.gap.take() {
+            favorites::place(std::slice::from_ref(&dragged.path), &self.favorites(cx), at, self.home().as_deref(), cx);
+        }
+    }
+
+    fn drop_on_favorites(&mut self, target: Option<String>, dragged: &Dragged, copy: bool, cx: &mut Context<Self>) {
+        if let Some(at) = self.gap.take() {
+            let folders: Vec<_> = dragged.paths.iter().filter(|p| self.is_folder(p)).cloned().collect();
+            favorites::place(&folders, &self.favorites(cx), at, self.home().as_deref(), cx);
+        } else if target.is_some() {
+            self.dropped(target, dragged, copy, cx);
+        }
+    }
+
     fn sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<AnyElement>) {
         let picking = self.picking.is_some();
         let servers = data::query_ref::<data::Servers>(cx).unwrap_or_default();
         let mut nav = Vec::new();
         if servers.len() > 1 && !picking {
-            nav.push(sidebar_label("Servers", theme));
+            nav.push(sidebar_heading("Servers", true, theme));
             let me = servers.iter().find(|s| s.me).map(|s| s.id.clone());
             for s in &servers {
                 let current = self.server.clone().or(me.clone()).as_ref() == Some(&s.id);
@@ -2350,12 +2859,13 @@ impl Files {
                         .into_any_element(),
                 );
             }
-            nav.push(sidebar_label("Places", theme));
+        }
+        let home = self.home();
+        let favorites = self.favorites(cx);
+        if home.is_some() || !favorites.is_empty() {
+            nav.push(self.favorites_section(favorites, nav.is_empty(), theme, cx));
         }
         let mut spots: Vec<(String, String, &'static str, bool)> = Vec::new();
-        if let Some(home) = self.home() {
-            spots.push(("Home".into(), home, "house", false));
-        }
         if self.admin(cx) {
             spots.push(("Machine".into(), String::new(), "server", false));
         }
@@ -2367,27 +2877,13 @@ impl Files {
         if !picking {
             spots.push(("Trash".into(), String::new(), "trash", true));
         }
-        let path = self.path();
+        if !spots.is_empty() {
+            nav.push(sidebar_heading("Places", nav.is_empty(), theme));
+        }
         for (name, spot, glyph, trash) in spots {
-            let current = if trash {
-                self.place.trash
-            } else {
-                !self.place.trash && path == spot
-            };
             let target = (!trash).then(|| spot.clone());
-            nav.push(
-                self.drop_zone(sidebar_item(name, glyph, current, theme), target, theme, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.go(
-                            Place {
-                                trash,
-                                path: Some(spot.clone()),
-                            },
-                            cx,
-                        )
-                    }))
-                    .into_any_element(),
-            );
+            let item = self.spot(name, spot, glyph, trash, theme, cx);
+            nav.push(self.drop_zone(item, target, theme, cx).into_any_element());
         }
         let usage = (!self.place.trash && !picking).then_some(()).and(self.usage.as_ref()).map(|usage| {
                 div()
@@ -2417,10 +2913,16 @@ impl Render for Files {
         let theme = *cx.global::<Theme>();
         let wide = self.width.get() > 760.;
         let items = self.items();
-        if self.view == View::Grid && !self.place.trash {
+        if !self.place.trash {
             let at = self.at();
-            self.thumbs
-                .update(cx, |thumbs, cx| thumbs.want(&at, &items, cx));
+            let pixels = if self.view == View::Grid { 192 } else { 64 };
+            let columns: Vec<FileEntry> = if self.in_columns() {
+                self.column_folders().iter().flat_map(|folder| self.column_items(folder)).collect()
+            } else {
+                Vec::new()
+            };
+            let shown = if self.in_columns() { &columns } else { &items };
+            self.thumbs.update(cx, |thumbs, cx| thumbs.want(&at, shown, pixels, cx));
         }
         let searching = self.searching();
         let error = if self.place.trash {
@@ -2444,8 +2946,10 @@ impl Render for Files {
             self.listing.as_ref().is_some_and(|r| r.is_ok())
         };
 
-        let mut body = div().flex().flex_col().flex_grow(1.).gap_3();
-        body = body.children(trouble.map(|p| problem(p, &theme)));
+        let columns = self.in_columns();
+        let mut body = div().flex().flex_col().flex_grow(1.).gap_3().when(columns, |el| el.flex_1().min_h_0());
+        let mut head: Vec<AnyElement> = trouble.map(|p| problem(p, &theme).into_any_element()).into_iter().collect();
+        let mut foot: Vec<AnyElement> = Vec::new();
         if self.place.trash {
             body = body.child(self.trash_list(&theme, cx));
         } else {
@@ -2469,7 +2973,9 @@ impl Render for Files {
                     this.context(None, window, cx);
                     this.menu_items(cx)
                 }));
-            if self.view == View::List && !items.is_empty() {
+            if columns {
+                area = area.flex_1().min_h_0().child(self.column_view(&theme, cx));
+            } else if self.view != View::Grid && !items.is_empty() {
                 let mut header = div()
                     .flex()
                     .gap_3()
@@ -2510,13 +3016,16 @@ impl Render for Files {
                         cx,
                     )));
                 }
-                area = area.child(header);
+                head.push(header.into_any_element());
             }
             let rows: Vec<AnyElement> = items
                 .iter()
+                .filter(|_| !columns)
                 .map(|e| self.row(e, wide, &theme, cx))
                 .collect();
-            area = area.child(if self.view == View::Grid {
+            area = area.child(if columns {
+                gpui::Empty.into_any_element()
+            } else if self.view == View::Grid {
                 let columns = ((self.width.get() - 230.) / 136.).floor().clamp(2., 10.) as u16;
                 div()
                     .grid()
@@ -2532,7 +3041,7 @@ impl Render for Files {
                     .children(rows)
                     .into_any_element()
             });
-            if loaded && items.is_empty() {
+            if loaded && items.is_empty() && !columns {
                 let query = self.query.clone();
                 area = area.child(
                     div()
@@ -2574,28 +3083,6 @@ impl Render for Files {
                 );
             }
             body = body.child(area);
-            if !items.is_empty() {
-                let picked = self
-                    .selected
-                    .iter()
-                    .filter(|p| items.iter().any(|i| &i.path == *p))
-                    .count();
-                let status = if picked > 0 {
-                    format!("{picked} of {} selected", items.len())
-                } else if items.len() == 1 {
-                    "1 item".into()
-                } else {
-                    format!("{} items", items.len())
-                };
-                body = body.child(
-                    div()
-                        .mt_auto()
-                        .px_3()
-                        .text_size(px(14.))
-                        .text_color(theme.mist)
-                        .child(status),
-                );
-            }
         }
         if let Some(up) = &self.uploading {
             let label = if up.count > 1 {
@@ -2608,7 +3095,7 @@ impl Render for Files {
             } else {
                 format!("{label} · {}", up.name)
             };
-            body = body.child(
+            foot.push(
                 div()
                     .flex()
                     .items_center()
@@ -2655,12 +3142,28 @@ impl Render for Files {
                             this.uploading = None;
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
         let (nav, usage) = self.sidebar(&theme, cx);
         let footer = self.footer(&theme, cx);
-        let width = sidebar::width(cx);
+        let width = sidebar::width("files", cx);
+        let top = if head.is_empty() { sidebar::GAP } else { self.bars[0].get() };
+        let bottom = if foot.is_empty() { sidebar::GAP } else { self.bars[1].get() };
+        let bar = |children: Vec<AnyElement>, height: &Rc<Cell<f32>>| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px(px(sidebar::GAP))
+                .block_mouse_except_scroll()
+                .children(children)
+                .child(measure_height(height.clone(), cx.entity_id()))
+        };
         div()
             .relative()
             .size_full()
@@ -2673,7 +3176,7 @@ impl Render for Files {
                     .relative()
                     .w(px(width))
                     .flex_none()
-                    .ml(px(-16.))
+                    .ml(px(-sidebar::OUTSET))
                     .child(
                         div()
                             .id("files-sidebar")
@@ -2685,32 +3188,19 @@ impl Render for Files {
                             .child(div().flex().flex_col().gap_1().children(nav))
                             .child(div().h(px(if usage.is_some() { USAGE_HEIGHT } else { 12. }))),
                     )
+                    .child(
+                        scroll_edge(&self.sidebar_scroll, false, BAR + 6., 0., theme.panel)
+                            .left(px(-sidebar::GAP))
+                            .right(px(-sidebar::GAP)),
+                    )
+                    .child(div().absolute().top_0().left_0().right_0().h(px(BAR)).block_mouse_except_scroll())
+                    .children(usage.is_some().then(|| {
+                        scroll_edge(&self.sidebar_scroll, true, USAGE_HEIGHT + 6., 0., theme.panel)
+                            .left(px(-sidebar::GAP))
+                            .right(px(-sidebar::GAP))
+                    }))
                     .children(usage.map(|usage| {
-                        let under = f32::from(self.sidebar_scroll.max_offset().y)
-                            > -f32::from(self.sidebar_scroll.offset().y) + 1.;
-                        let height = USAGE_HEIGHT + 16.;
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .when(under, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .right(px(-12.))
-                                        .bottom_0()
-                                        .h(px(height))
-                                        .child(backdrop_blur(16., -height, Corners::default()))
-                                        .child(div().absolute().inset_0().bg(linear_gradient(
-                                            0.,
-                                            linear_color_stop(theme.panel.alpha(0.55), 0.),
-                                            linear_color_stop(theme.panel.alpha(0.), 1.),
-                                        ))),
-                                )
-                            })
-                            .child(div().relative().child(usage))
+                        div().absolute().left_0().right_0().bottom_0().block_mouse_except_scroll().child(usage)
                     })),
             )
             .child(
@@ -2721,32 +3211,149 @@ impl Render for Files {
                     .min_w_0()
                     .child(
                         div()
-                            .id("files-scroll")
-                            .track_scroll(&self.scroll)
-                            .overflow_y_scroll()
+                            .relative()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_h_0()
+                            .mt(px(BAR))
                             .mr(px(-8.))
-                            .pt(px(BAR))
+                            .when(footer.is_none(), |el| el.mb_3())
+                            .rounded(px(14.))
+                            .overflow_hidden()
+                            .bg(theme.sheet)
                             .child(
                                 div()
+                                    .id("files-scroll")
+                                    .track_scroll(&self.scroll)
+                                    .when(!columns, |el| el.overflow_y_scroll())
                                     .flex()
                                     .flex_col()
-                                    .flex_grow(1.)
-                                    .flex_shrink_0()
-                                    .rounded(px(14.))
-                                    .bg(theme.sheet)
-                                    .p_4()
-                                    .child(body),
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px(px(sidebar::GAP))
+                                    .pt(px(top))
+                                    .pb(px(if columns { bottom } else { bottom + self.tail.get() }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_grow(1.)
+                                            .flex_shrink_0()
+                                            .when(columns, |el| el.flex_1().min_h_0().overflow_hidden())
+                                            .child(body),
+                                    ),
                             )
-                            .when(footer.is_none(), |el| el.child(div().h_3().flex_none())),
+                            .when(!columns, |el| {
+                                let past = |bar: f32| if bar > sidebar::GAP { bar + 6. } else { EDGE };
+                                el.child(fit_tail(&self.scroll, &self.tail, cx.entity_id()))
+                                    .child(scroll_edge(&self.scroll, false, past(top), 14., theme.sheet))
+                                    .child(scroll_edge(&self.scroll, true, past(bottom), 14., theme.sheet))
+                            })
+                            .when(!head.is_empty(), |el| el.child(bar(head, &self.bars[0]).top_0().pt(px(10.))))
+                            .when(!foot.is_empty(), |el| el.child(bar(foot, &self.bars[1]).bottom_0().pt_2().pb_3())),
                     )
                     .children(footer.map(|footer| div().pb_3().child(footer))),
             )
-            .child(sidebar::grip(width - 16., cx))
+            .child(sidebar::grip("files", width - sidebar::OUTSET, cx))
     }
+}
+
+fn tool(id: &'static str, glyph: &str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let ink = theme.foreground;
+    button(id, "", Variant::Ghost, Size::Default, theme).group(id).w(px(36.)).px_0().child(
+        icon(glyph).size(px(14.)).text_color(ink.alpha(0.75)).group_hover(id, move |s| s.text_color(ink)),
+    )
+}
+
+/// A slash thinner than the font's lightest weight.
+fn slash(color: Color) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let mut line = gpui::PathBuilder::stroke(px(1.25));
+            line.move_to(bounds.bottom_left() + gpui::point(px(3.), px(0.)));
+            line.line_to(bounds.top_right() - gpui::point(px(3.), px(0.)));
+            if let Ok(line) = line.build() {
+                window.paint_path(line, color);
+            }
+        },
+    )
+    .flex_none()
+    .w(px(11.))
+    .h(px(16.))
+}
+
+/// How far the edge of a scrolling area is softened when no bar covers it.
+const EDGE: f32 = 28.;
+
+fn measure_height(height: Rc<Cell<f32>>, owner: gpui::EntityId) -> impl IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            let now = f32::from(bounds.size.height);
+            if (now - height.get()).abs() > 0.5 {
+                height.set(now);
+                cx.defer(move |cx| cx.notify(owner));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Adds a row of space to the end of a list that overflows, so it never scrolls by only a few pixels.
+fn fit_tail(scroll: &ScrollHandle, tail: &Rc<Cell<f32>>, owner: gpui::EntityId) -> impl IntoElement {
+    const ROW: f32 = 44.;
+    let (scroll, tail) = (scroll.clone(), tail.clone());
+    canvas(
+        move |_, _, cx| {
+            let over = f32::from(scroll.max_offset().y) - tail.get();
+            let now = if over > 0.1 { ROW } else { 0. };
+            if now != tail.get() {
+                tail.set(now);
+                cx.defer(move |cx| cx.notify(owner));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+}
+
+/// Blurs the last `height` of a scrolling area while there's more past it, clearing up toward the middle.
+fn scroll_edge(scroll: &ScrollHandle, bottom: bool, height: f32, corner: f32, shade: Color) -> gpui::Canvas<()> {
+    let scroll = scroll.clone();
+    let edge = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let above = -f32::from(scroll.offset().y);
+            let past = if bottom { f32::from(scroll.max_offset().y) - above } else { above };
+            let strength = (past / 24.).clamp(0., 1.);
+            if strength == 0. {
+                return;
+            }
+            let corner = px(corner);
+            let corners = if bottom {
+                Corners { bottom_left: corner, bottom_right: corner, ..Default::default() }
+            } else {
+                Corners { top_left: corner, top_right: corner, ..Default::default() }
+            };
+            let (radius, fade, tint, solid) = if height > EDGE { (6., 24., 0.8, 0.4) } else { (2., height, 0.6, 0.) };
+            window.paint_backdrop_blur(bounds, corners, px(radius * strength), px(if bottom { -fade } else { fade }));
+            let shade = linear_gradient(
+                if bottom { 0. } else { 180. },
+                linear_color_stop(shade.alpha(tint * strength), solid),
+                linear_color_stop(shade.alpha(0.), 1.),
+            );
+            window.paint_quad(gpui::fill(bounds, shade).corner_radii(corners));
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .h(px(height));
+    if bottom { edge.bottom_0() } else { edge.top_0() }
 }
 
 /// Asks the compositor to keep files dragged out of Files in the dock, if they were let go of over it.
@@ -2766,27 +3373,258 @@ struct Dragged {
     label: SharedString,
     glyph: &'static str,
     server: Option<String>,
+    grab: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct Favorite {
+    path: String,
+    glyph: &'static str,
+    grab: Point<Pixels>,
+}
+
+impl Render for Favorite {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        drag_pill(self.glyph, base_name(&self.path).into(), self.grab, cx)
+    }
 }
 
 impl Render for Dragged {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        div()
-            .font_family(crate::FONT)
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_full()
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1))
-            .shadow_lg()
-            .text_size(px(14.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.foreground)
-            .child(icon(self.glyph).size(px(14.)).text_color(theme.mist))
-            .child(self.label.clone())
+        drag_pill(self.glyph, self.label.clone(), self.grab, cx)
+    }
+}
+
+/// How far down the element the pointer is, from 0 to 1, or none when it's elsewhere.
+fn height_within<T>(event: &DragMoveEvent<T>) -> Option<f32> {
+    let (bounds, position) = (event.bounds, event.event.position);
+    bounds.contains(&position).then(|| (position.y - bounds.top()) / bounds.size.height)
+}
+
+/// The label beside the pointer. gpui draws it from the corner of what was grabbed, so `grab` moves it back.
+fn drag_pill(glyph: &'static str, label: SharedString, grab: Point<Pixels>, cx: &App) -> impl IntoElement {
+    let theme = *cx.global::<Theme>();
+    let pill = div()
+        .font_family(crate::FONT)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded_full()
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.foreground.alpha(0.1))
+        .shadow_lg()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .child(icon(glyph).size(px(14.)).text_color(theme.mist))
+        .child(label);
+    div().flex().pl(grab.x + px(12.)).pt(grab.y + px(8.)).child(pill)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use http_client::{FakeHttpClient, Response};
+
+    use super::*;
+
+    fn answer(uri: &str) -> Option<&'static str> {
+        let entries = |uri: &str| match uri.split("path=").nth(1)?.replace("%2F", "/").as_str() {
+            "home" => Some(r#"{"path":"home","entries":[{"name":"Music","kind":"folder"},{"name":"Work","kind":"folder"},{"name":"todo.txt","kind":"file","type":"text/plain"}]}"#),
+            "home/Work" => Some(r#"{"path":"home/Work","entries":[{"name":"Plans","kind":"folder"},{"name":"a.txt","kind":"file"}]}"#),
+            "home/Work/Plans" => Some(r#"{"path":"home/Work/Plans","entries":[{"name":"q1.txt","kind":"file"}]}"#),
+            "home/Music" => Some(r#"{"path":"home/Music","entries":[]}"#),
+            _ => None,
+        };
+        match uri {
+            _ if uri.contains("/files/places") => Some(r#"{"home":"home"}"#),
+            _ if uri.contains("/files/usage") => Some("null"),
+            _ if uri.contains("/files?") => entries(uri),
+            _ => None,
+        }
+    }
+
+    fn open_columns(cx: &mut TestAppContext) -> (Entity<Files>, &mut VisualTestContext) {
+        let http = FakeHttpClient::create(|request| {
+            let found = answer(&request.uri().to_string());
+            async move {
+                let status = if found.is_some() { 200 } else { 404 };
+                Ok(Response::builder().status(status).body(found.unwrap_or(r#"{"error":"file_not_found"}"#).to_owned().into())?)
+            }
+        });
+        cx.update(|cx| {
+            crate::init(
+                cx,
+                crate::prefs::Prefs::new(Default::default(), crate::prefs::Mode::Light, false, false, std::rc::Rc::new(|_, _| {})),
+            )
+            .unwrap();
+            cx.set_global(Session {
+                api: api::Api::new("http://test.example", http),
+                host: "test.example".into(),
+                reauth: None,
+                pick_file: None,
+                reload: None,
+                compositor: None,
+                compositor_on: None,
+                drops: None,
+                view: crate::session::View::Desktop,
+            });
+        });
+        let (files, cx) = cx.add_window_view(|_, cx| Files::new(cx));
+        cx.run_until_parked();
+        files.update_in(cx, |files, window, cx| {
+            files.set_view(View::Columns, cx);
+            window.focus(&files.focus, cx);
+        });
+        cx.run_until_parked();
+        (files, cx)
+    }
+
+    fn click(files: &Entity<Files>, path: &str, cx: &mut VisualTestContext) {
+        files.update(cx, |files, cx| files.select(path, &ClickEvent::default(), cx));
+        cx.run_until_parked();
+    }
+
+    fn names(files: &Entity<Files>, folder: &str, cx: &mut VisualTestContext) -> Vec<String> {
+        files.read_with(cx, |f, _| f.column_items(folder).into_iter().map(|e| e.name).collect())
+    }
+
+    #[test]
+    fn chains_run_from_the_root_to_the_folder() {
+        assert_eq!(chain("", ""), [""]);
+        assert_eq!(chain("", "a/b"), ["", "a", "a/b"]);
+        assert_eq!(chain("home/ada", "home/ada/x"), ["home/ada", "home/ada/x"]);
+        assert!(!within("home/adam", "home/ada"));
+    }
+
+    #[gpui::test]
+    fn selecting_a_folder_opens_the_next_column(cx: &mut TestAppContext) {
+        let (files, cx) = open_columns(cx);
+        assert_eq!(files.read_with(cx, |f, _| f.column_folders()), ["home"]);
+
+        click(&files, "home/Work", cx);
+        assert_eq!(files.read_with(cx, |f, _| f.path()), "home");
+        assert_eq!(files.read_with(cx, |f, _| f.column_folders()), ["home", "home/Work"]);
+        assert_eq!(names(&files, "home/Work", cx), ["Plans", "a.txt"]);
+
+        click(&files, "home/Work/Plans", cx);
+        assert_eq!(files.read_with(cx, |f, _| f.path()), "home/Work");
+        assert_eq!(files.read_with(cx, |f, _| f.column_folders()), ["home", "home/Work", "home/Work/Plans"]);
+        assert_eq!(files.read_with(cx, |f, _| f.picked().len()), 1);
+
+        click(&files, "home/Music", cx);
+        assert_eq!(files.read_with(cx, |f, _| f.column_folders()), ["home", "home/Music"]);
+    }
+
+    #[gpui::test]
+    fn favorites_start_with_the_usual_folders_and_change(cx: &mut TestAppContext) {
+        let (files, cx) = open_columns(cx);
+        let shown = |cx: &mut VisualTestContext| files.read_with(cx, |f, cx| f.favorites(cx));
+        assert_eq!(shown(cx), ["home/Music"]);
+
+        let home = Some("home");
+        cx.update(|_, cx| favorites::add(&["home/Work".into(), "home/Work/Plans".into(), "home/Music".into()], home, cx));
+        assert_eq!(shown(cx), ["home/Music", "home/Work", "home/Work/Plans"]);
+        cx.update(|_, cx| favorites::place(&["home/Work/Plans".into()], &["home/Music".into(), "home/Work".into()], 0, home, cx));
+        assert_eq!(shown(cx), ["home/Work/Plans", "home/Music", "home/Work"]);
+        cx.update(|_, cx| favorites::renamed("home/Work", "home/Job", home, cx));
+        assert_eq!(shown(cx), ["home/Job/Plans", "home/Music", "home/Job"]);
+        cx.update(|_, cx| favorites::remove(&["home/Music".into()], home, cx));
+        assert_eq!(shown(cx), ["home/Job/Plans", "home/Job"]);
+
+        files.update(cx, |f, cx| f.check_favorites(cx));
+        cx.run_until_parked();
+        assert!(shown(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn dragging_drops_between_favorites_or_into_them(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        let (files, cx) = open_columns(cx);
+        let home = Some("home");
+        cx.update(|_, cx| favorites::add(&["home/Work".into(), "home/Work/Plans".into()], home, cx));
+        cx.run_until_parked();
+        let shown = |cx: &mut VisualTestContext| files.read_with(cx, |f, cx| f.favorites(cx));
+        let gap = |cx: &mut VisualTestContext| files.read_with(cx, |f, _| f.gap);
+        let spot = |cx: &mut VisualTestContext, name: &'static str, down: f32| {
+            let bounds = cx.debug_bounds(name).unwrap();
+            point(bounds.left() + px(30.), bounds.top() + bounds.size.height * down)
+        };
+        let hold = |cx: &mut VisualTestContext, from, to| {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(from + point(px(6.), px(0.)), MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        };
+
+        let (from, to) = (spot(cx, "favorite-home/Work/Plans", 0.5), spot(cx, "favorite-home/Music", 0.2));
+        hold(cx, from, to);
+        assert_eq!(gap(cx), Some(0));
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert_eq!(shown(cx), ["home/Work/Plans", "home/Music", "home/Work"]);
+        assert_eq!(gap(cx), None);
+
+        cx.update(|_, cx| favorites::remove(&["home/Work".into()], home, cx));
+        cx.run_until_parked();
+        let row = spot(cx, "entry-home/Work", 0.5);
+        let middle = spot(cx, "favorite-home/Music", 0.5);
+        hold(cx, row, middle);
+        assert_eq!(gap(cx), None);
+        let edge = spot(cx, "favorite-home/Music", 0.1);
+        cx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::default());
+        assert_eq!(gap(cx), Some(1));
+        cx.simulate_mouse_move(row, MouseButton::Left, Modifiers::default());
+        assert_eq!(gap(cx), None);
+        cx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+        assert_eq!(shown(cx), ["home/Work/Plans", "home/Work", "home/Music"]);
+    }
+
+    #[gpui::test]
+    fn a_list_that_barely_overflows_scrolls_a_whole_row(cx: &mut TestAppContext) {
+        let (files, cx) = open_columns(cx);
+        files.update(cx, |f, cx| f.set_view(View::List, cx));
+        let range = |cx: &mut VisualTestContext, height: f32| {
+            cx.simulate_resize(gpui::size(px(1000.), px(height)));
+            cx.run_until_parked();
+            files.read_with(cx, |f, _| (f32::from(f.scroll.max_offset().y), f.tail.get()))
+        };
+        assert_eq!(range(cx, 900.), (0., 0.));
+        let fits = (200..900).rev().find(|h| range(cx, *h as f32).0 > 0.).unwrap() as f32;
+        let (past, tail) = range(cx, fits);
+        assert!(tail > 0. && past > tail && past < tail + 2., "{past} {tail}");
+        assert_eq!(range(cx, fits + 2.), (0., 0.));
+    }
+
+    #[gpui::test]
+    fn one_click_selects_and_two_open(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+        let (files, cx) = open_columns(cx);
+        files.update(cx, |f, cx| f.set_view(View::List, cx));
+        cx.run_until_parked();
+        let position = cx.debug_bounds("entry-home/Work").unwrap().center();
+        let click = |cx: &mut VisualTestContext, click_count| {
+            let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+            cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { button, position, modifiers, click_count });
+            files.read_with(cx, |f, _| (f.path(), f.selected.clone()))
+        };
+        assert_eq!(click(cx, 1), ("home".into(), vec!["home/Work".to_owned()]));
+        assert_eq!(click(cx, 2).0, "home/Work");
+    }
+
+    #[gpui::test]
+    fn arrows_move_between_columns(cx: &mut TestAppContext) {
+        let (files, cx) = open_columns(cx);
+        cx.simulate_keystrokes("down down");
+        assert_eq!(files.read_with(cx, |f, _| f.selected.clone()), ["home/Work"]);
+        cx.simulate_keystrokes("right");
+        assert_eq!(files.read_with(cx, |f, _| (f.path(), f.selected.clone())), ("home/Work".into(), vec!["home/Work/Plans".to_owned()]));
+        cx.simulate_keystrokes("left");
+        assert_eq!(files.read_with(cx, |f, _| (f.path(), f.selected.clone())), ("home".into(), vec!["home/Work".to_owned()]));
+        cx.simulate_keystrokes("left");
+        assert_eq!(files.read_with(cx, |f, _| f.path()), "home");
     }
 }

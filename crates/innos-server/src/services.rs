@@ -117,6 +117,7 @@ pub struct Services {
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
+    pub leases: crate::lease::Leases,
     runs: runs::Runs,
     pub logbook: Arc<crate::logbook::Logbook>,
 }
@@ -127,7 +128,7 @@ pub struct Cut {
     pub off: bool,
 }
 
-const FENCE_WITHIN: Duration = Duration::from_secs(5);
+pub(crate) const FENCE_WITHIN: Duration = Duration::from_secs(5);
 const HEALTH_EVERY: Duration = Duration::from_secs(15);
 const SICK_FOR: Duration = Duration::from_secs(60);
 const RESTART_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -140,6 +141,15 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn health_of(status: &str) -> &'static str {
+    match status {
+        s if s.contains("(unhealthy)") => "unhealthy",
+        s if s.contains("(healthy)") => "healthy",
+        s if s.contains("(health: starting)") => "starting",
+        _ => "",
+    }
 }
 
 fn status(containers: &[Container]) -> &'static str {
@@ -273,6 +283,7 @@ impl Services {
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
             cuts: tokio::sync::watch::Sender::default(),
+            leases: crate::lease::Leases::default(),
             dir,
             docker,
             store,
@@ -314,14 +325,36 @@ impl Services {
         lock.lock_owned().await
     }
 
+    /// Tells clients the moment a container starts, stops or changes health.
+    pub async fn keep_watching(self: Arc<Self>) {
+        loop {
+            let watched = self
+                .docker
+                .watch_containers(|| innos::changes::emit(&["services", "deploy"]))
+                .await;
+            if let Err(error) = watched {
+                tracing::debug!(%error, "following container events");
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
     pub async fn keep_healthy(self: Arc<Self>) {
         let mut sick: HashMap<String, Instant> = HashMap::new();
         let mut restarted: HashMap<String, Instant> = HashMap::new();
+        let mut seen = Vec::new();
         loop {
             tokio::time::sleep(HEALTH_EVERY).await;
             let Ok(containers) = self.docker.containers().await else {
                 continue;
             };
+            let mut states: Vec<(String, String, &'static str)> =
+                containers.iter().map(|c| (c.id.clone(), c.state.clone(), health_of(&c.status))).collect();
+            states.sort();
+            if states != seen {
+                seen = states;
+                innos::changes::emit(&["services", "deploy"]);
+            }
             let unhealthy: Vec<(String, String)> = containers
                 .into_iter()
                 .filter(|c| c.state == "running" && c.status.contains("(unhealthy)"))

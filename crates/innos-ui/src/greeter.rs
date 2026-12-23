@@ -166,6 +166,36 @@ fn avatar(name: &str, size: f32, theme: &Theme) -> gpui::Div {
         .child(initial)
 }
 
+/// The arrow next to a password field, which slides in once something is typed.
+pub(crate) fn go_button(
+    id: &'static str,
+    pending: bool,
+    theme: &Theme,
+    go: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let button = div()
+        .id(id)
+        .debug_selector(|| "go".into())
+        .size(px(44.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(theme.accent.color)
+        .when(!pending, |el| el.cursor_pointer().hover(|el| el.opacity(0.9)))
+        .when(pending, |el| el.opacity(0.5))
+        .child(icon("arrow-right").size(px(16.)).text_color(gpui::white()))
+        .on_click(move |_, window, cx| go(window, cx));
+    div()
+        .flex()
+        .flex_none()
+        .justify_end()
+        .child(button)
+        .with_animation((id, 0usize), motion::ease(), |el, t| el.w(px(52. * t)).opacity(t))
+        .into_any_element()
+}
+
 impl Greeter {
     fn choosing(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tiles = self.people.iter().enumerate().map(|(index, person)| {
@@ -227,24 +257,13 @@ impl Greeter {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let ready = !self.pending && !self.password.read(cx).value().is_empty();
+        let typed = !self.password.read(cx).value().is_empty();
         let this = cx.entity().downgrade();
-        let go = div()
-            .id("sign-in")
-            .size(px(44.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(theme.accent.color)
-            .text_color(gpui::white())
-            .when(ready, |el| el.cursor_pointer().hover(|el| el.opacity(0.9)))
-            .when(!ready, |el| el.opacity(0.5))
-            .child(icon("arrow-right").size(px(16.)).text_color(gpui::white()))
-            .on_click(move |_, window, cx| {
+        let go = typed.then(|| {
+            go_button("sign-in", self.pending, theme, move |window, cx| {
                 let _ = this.update(cx, |this, cx| this.submit(window, cx));
-            });
+            })
+        });
         let problem = self.problem.clone().map(|text| {
             div()
                 .flex()
@@ -295,9 +314,8 @@ impl Greeter {
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap_2()
                     .child(div().flex_1().min_w_0().child(self.password.clone()))
-                    .child(go),
+                    .children(go),
             )
             .children(problem)
             .children(back)
@@ -364,5 +382,59 @@ impl Render for Greeter {
                     )
                     .child(self.power(&theme)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::LookPrefs;
+    use gpui::{TestAppContext, VisualTestContext};
+    use http_client::FakeHttpClient;
+
+    use super::*;
+    use crate::{lock::LockScreen, prefs::{Mode, Prefs}, session::View};
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let prefs = Prefs::new(LookPrefs::default(), Mode::Dark, true, true, Rc::new(|_, _| {}));
+            crate::init(cx, prefs).unwrap();
+            cx.set_global(Session {
+                api: api::Api::new("http://test.example", FakeHttpClient::with_404_response()),
+                host: "test.example".into(),
+                reauth: None,
+                pick_file: None,
+                reload: None,
+                compositor: None,
+                compositor_on: None,
+                drops: None,
+                view: View::Desktop,
+            });
+        });
+    }
+
+    fn arrow_follows_typing(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("go").is_none());
+        cx.simulate_input("a");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("go").is_some());
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("go").is_none());
+    }
+
+    #[gpui::test]
+    fn the_arrow_shows_once_a_password_is_typed(cx: &mut TestAppContext) {
+        setup(cx);
+        let ada = DesktopPerson { username: "ada".into(), name: "Ada".into(), look: None };
+        let (_, cx) = cx.add_window_view(|_, cx| Greeter::new(vec![ada], |_, _, _| {}, cx));
+        arrow_follows_typing(cx);
+    }
+
+    #[gpui::test]
+    fn the_lock_screen_arrow_does_too(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_, cx) = cx.add_window_view(|_, cx| LockScreen::new(cx));
+        arrow_follows_typing(cx);
     }
 }

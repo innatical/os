@@ -1442,7 +1442,7 @@ impl Render for Stats {
             .flex_col()
             .flex_grow(1.)
             .child(self.width.probe(cx.entity_id()))
-            .child(split(cx.entity_id(), nav, body, &theme, cx))
+            .child(split(cx.entity_id(), "system", nav, body, &theme, cx))
             .into_any_element()
     }
 }

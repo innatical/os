@@ -36,6 +36,7 @@ pub fn glyph(kind: &str) -> &'static str {
 
 impl Bluetooth {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::sync::on(&["bluetooth"], cx, |this, cx| this.refresh(cx));
         let mut this = Self { state: None, busy: None, scanning: false, problem: None };
         this.refresh(cx);
         this

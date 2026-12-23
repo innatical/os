@@ -1619,7 +1619,7 @@ impl Render for Store {
         };
         sidebar::retitle(owner, Some(title), cx);
         let narrow = width < sidebar::STACK;
-        let content = if narrow { width } else { width - sidebar::width(cx) - sidebar::GAP };
+        let content = if narrow { width } else { width - sidebar::width("store", cx) - sidebar::GAP };
         let bare = !self.servers_tab && page == linux::Page::Discover;
         let body = if self.servers_tab {
             match open {
@@ -1637,7 +1637,7 @@ impl Render for Store {
             .flex_col()
             .flex_grow(1.)
             .child(probe)
-            .child(sidebar::split_with(owner, nav, body, !bare, &theme, cx))
+            .child(sidebar::split_with(owner, "store", nav, body, !bare, &theme, cx))
             .into_any_element()
     }
 }

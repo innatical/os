@@ -2,8 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     AppContext, Context, Corners, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    ParentElement, Render, SharedString, Styled, Window, div, px,
 };
 
 use crate::{
@@ -11,6 +10,7 @@ use crate::{
     color::Color,
     parts::tabular,
     compositor,
+    greeter::go_button,
     theme::Theme,
     widgets::{TextInput, backdrop_blur, icon},
 };
@@ -93,23 +93,13 @@ impl Render for LockScreen {
             window.focus(&focus, cx);
         }
         let now = jiff::Zoned::now();
-        let ready = !self.pending && !self.password.read(cx).value().is_empty();
+        let typed = !self.password.read(cx).value().is_empty();
         let this = cx.entity().downgrade();
-        let go = div()
-            .id("unlock")
-            .size(px(44.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(theme.accent.color)
-            .when(ready, |el| el.cursor_pointer().hover(|el| el.opacity(0.9)))
-            .when(!ready, |el| el.opacity(0.5))
-            .child(icon("arrow-right").size(px(16.)).text_color(gpui::white()))
-            .on_click(move |_, window, cx| {
+        let go = typed.then(|| {
+            go_button("unlock", self.pending, &theme, move |window, cx| {
                 let _ = this.update(cx, |this, cx| this.submit(window, cx));
-            });
+            })
+        });
         let problem = self.problem.clone().map(|text| {
             div()
                 .flex()
@@ -173,9 +163,8 @@ impl Render for LockScreen {
                                     .w_full()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
                                     .child(div().flex_1().min_w_0().child(self.password.clone()))
-                                    .child(go),
+                                    .children(go),
                             )
                             .children(problem),
                     ),

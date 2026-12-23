@@ -151,6 +151,7 @@ fn switch_to(current: &str, version: &str) -> Result<()> {
         .collect();
     let source = boot::Source::Layers(&layers);
     boot::install_loader(&source, ESP, boot::has_fallback(ESP))?;
+    boot::install_device_trees(&source, ESP)?;
     boot::install_uki(&source, XBOOTLDR, version)?;
     let keep = vec![version.to_owned(), current.to_owned()];
     boot::prune(XBOOTLDR, &keep);

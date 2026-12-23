@@ -80,13 +80,14 @@ pub struct Welcome {
     username: Entity<TextInput>,
     password: Entity<TextInput>,
     again: Entity<TextInput>,
+    disk_password: bool,
     agreed: bool,
     machine: Option<Machine>,
     zone: String,
     zone_search: Entity<TextInput>,
     zone_map: Option<Rc<ZoneMap>>,
     zone_hover: Option<usize>,
-    keyboard: String,
+    keyboard: Option<String>,
     keyboard_open: bool,
     dark: bool,
     accent: &'static str,
@@ -102,6 +103,7 @@ pub struct Welcome {
 impl Welcome {
     pub fn new(
         code: String,
+        keyboard: Option<String>,
         on_account: impl Fn(String) + 'static,
         on_done: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
@@ -129,19 +131,29 @@ impl Welcome {
                 });
             });
         }
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let waiting = api.disk_password_waiting().await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.disk_password = waiting;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             code,
             step: Step::Start,
             username,
             password,
             again,
+            disk_password: false,
             agreed: false,
             machine: None,
             zone: String::new(),
             zone_search,
             zone_map: None,
             zone_hover: None,
-            keyboard: "us".into(),
+            keyboard,
             keyboard_open: false,
             dark: true,
             accent: "inndigo",
@@ -180,8 +192,8 @@ impl Welcome {
                     Ok(machine) => {
                         this.zone = machine.timezone.clone();
                         this.zone_map = Some(Rc::new(ZoneMap::new(&machine.timezones)));
-                        if !machine.keyboard.is_empty() {
-                            this.keyboard = machine.keyboard.clone();
+                        if this.keyboard.is_none() {
+                            this.keyboard = Some(machine.keyboard.clone()).filter(|layout| !layout.is_empty());
                         }
                         this.machine = Some(machine);
                     }
@@ -212,8 +224,18 @@ impl Welcome {
 
     fn pick_keyboard(&mut self, layout: String, cx: &mut Context<Self>) {
         crate::compositor::send(serde_json::json!({ "type": "keyboard_layout", "layout": layout }), cx);
-        self.keyboard = layout;
+        self.keyboard = Some(layout.clone());
         self.keyboard_open = false;
+        for input in [&self.password, &self.again] {
+            input.update(cx, |input, cx| input.clear(cx));
+        }
+        if matches!(self.step, Step::Appearance | Step::Cloud | Step::SigningIn) {
+            let api = cx.global::<Session>().api.clone();
+            cx.background_spawn(async move {
+                let _ = api.set_machine(&MachineChange { keyboard: Some(layout), ..Default::default() }).await;
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -239,8 +261,7 @@ impl Welcome {
         let password = self.password.read(cx).value();
         !self.pending
             && !self.username.read(cx).value().trim().is_empty()
-            && password.chars().count() >= 12
-            && self.again.read(cx).value() == password
+            && (self.disk_password || password.chars().count() >= 12 && self.again.read(cx).value() == password)
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -248,7 +269,7 @@ impl Welcome {
             return;
         }
         let username = self.username.read(cx).value().trim().to_lowercase();
-        let password = self.password.read(cx).value().to_owned();
+        let password = if self.disk_password { String::new() } else { self.password.read(cx).value().to_owned() };
         let hostname = hostname(&format!("{username}-innos-pc"));
         let (api, code) = (cx.global::<Session>().api.clone(), self.code.clone());
         self.pending = true;
@@ -264,6 +285,11 @@ impl Welcome {
                 Ok(token) => {
                     (this.on_account)(token);
                     this.go(Step::Region, cx);
+                }
+                Err(error) if this.disk_password && error.code == "invalid_password" => {
+                    this.pending = false;
+                    this.disk_password = false;
+                    cx.notify();
                 }
                 Err(error) => {
                     this.pending = false;
@@ -327,12 +353,13 @@ impl Welcome {
             .flex_col()
             .gap_5()
             .child(field("Username", self.username.clone(), None))
-            .child(field("Password", self.password.clone(), Some(("At least 12 characters.", theme.mist))))
-            .child(field(
-                "Password again",
-                self.again.clone(),
-                mismatch.then_some(("The passwords don't match.", theme.destructive)),
-            ))
+            .when(!self.disk_password, |el| {
+                el.child(field("Password", self.password.clone(), Some(("At least 12 characters.", theme.mist)))).child(field(
+                    "Password again",
+                    self.again.clone(),
+                    mismatch.then_some(("The passwords don't match.", theme.destructive)),
+                ))
+            })
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .child(
                 button("welcome-continue", "Continue", Variant::Primary, Size::Large, theme)
@@ -426,27 +453,6 @@ impl Welcome {
                     })),
             );
         }
-        let mut keyboard = Select::new(
-            "keyboard",
-            KEYBOARDS.iter().map(|(code, name)| (SharedString::from(*code), SharedString::from(*name))).collect(),
-            self.keyboard.clone(),
-        );
-        keyboard.open = self.keyboard_open;
-        keyboard.width = 352.;
-        let (toggle, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
-        let keyboard = keyboard.render(
-            theme,
-            move |open, _, cx| {
-                let _ = toggle.update(cx, |this, cx| {
-                    this.keyboard_open = open;
-                    cx.notify();
-                });
-            },
-            move |layout, _, cx| {
-                let _ = pick.update(cx, |this, cx| this.pick_keyboard(layout.to_string(), cx));
-            },
-        );
-        let heading = |text: &'static str| div().text_size(px(14.)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).child(text);
         div()
             .flex()
             .flex_col()
@@ -456,12 +462,10 @@ impl Welcome {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(heading("Time zone"))
                     .child(self.zone_globe(&matches, theme, cx))
                     .child(self.zone_search.clone())
                     .when(!matches.is_empty(), |el| el.child(list)),
             )
-            .child(div().flex().flex_col().gap_2().child(heading("Keyboard")).child(keyboard))
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .child(
                 button("region-continue", "Continue", Variant::Primary, Size::Large, theme)
@@ -473,7 +477,7 @@ impl Welcome {
                         }
                         let change = MachineChange {
                             timezone: Some(this.zone.clone()).filter(|z| !z.is_empty()),
-                            keyboard: Some(this.keyboard.clone()),
+                            keyboard: this.keyboard.clone(),
                             ..Default::default()
                         };
                         this.save_machine(change, Step::Appearance, cx);
@@ -750,6 +754,44 @@ pub fn card(
         .into_any_element()
 }
 
+pub(crate) fn keyboard_picker(
+    value: &str,
+    open: bool,
+    theme: &Theme,
+    toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+    pick: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let layouts = KEYBOARDS.iter().map(|(code, _)| (SharedString::from(*code), code[..2].to_uppercase().into())).collect();
+    let mut select = Select::new("keyboard", layouts, value.to_owned());
+    select.open = open;
+    select.width = 88.;
+    select.height = 36.;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .child(icon("keyboard").size(px(18.)).text_color(theme.mist))
+        .child(div().rounded_full().bg(theme.background).child(select.render(theme, toggle, pick)))
+        .into_any_element()
+}
+
+pub(crate) fn recovery_words(key: &str, theme: &Theme) -> impl IntoElement + use<> {
+    let words = key.split('-').enumerate().map(|(index, word)| {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .rounded(px(12.))
+            .bg(theme.raised)
+            .child(div().w(px(10.)).flex_none().text_size(px(12.)).text_color(theme.mist).child((index + 1).to_string()))
+            .child(word.to_owned())
+    });
+    div().grid().grid_cols(2).gap_2().text_size(px(16.)).font_weight(FontWeight::MEDIUM).children(words)
+}
+
 pub fn page(
     content: AnyElement,
     story: Option<(&'static str, &'static str)>,
@@ -761,6 +803,17 @@ pub fn page(
 
 pub fn page_below(
     top: gpui::Pixels,
+    content: AnyElement,
+    story: Option<(&'static str, &'static str)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    page_with(top, None, content, story, window, cx)
+}
+
+pub(crate) fn page_with(
+    top: gpui::Pixels,
+    corner: Option<AnyElement>,
     content: AnyElement,
     story: Option<(&'static str, &'static str)>,
     window: &mut Window,
@@ -801,7 +854,7 @@ pub fn page_below(
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
-                .child(div().w_full().p_6().pt(px(24.) + top).child(div().w_full().max_w(px(1152.)).mx_auto().child(wordmark(&theme))))
+                .child(div().w_full().p_6().pt(px(24.) + top).child(div().flex().w_full().h(px(36.)).max_w(px(1152.)).mx_auto().items_center().justify_between().child(wordmark(&theme)).children(corner)))
                 .child(div().flex().flex_1().items_center().justify_center().px_6().pb(px(80.)).child(main)),
         )
         .into_any_element()
@@ -833,10 +886,16 @@ impl Render for Welcome {
                 self.terms_body(&theme, cx),
                 &theme,
             ),
-            Step::Account => card("Make your account", None, vec![steps(&STEPS, 1, &theme)], self.account_body(&theme, cx), &theme),
+            Step::Account => card(
+                "Make your account",
+                self.disk_password.then(|| "Your password is the one you just unlocked the disk with.".into()),
+                vec![steps(&STEPS, 1, &theme)],
+                self.account_body(&theme, cx),
+                &theme,
+            ),
             Step::Region => card(
-                "Time and keyboard",
-                Some("Where you are and how you type.".into()),
+                "Time zone",
+                Some("Where you are.".into()),
                 vec![steps(&STEPS, 2, &theme)],
                 self.region_body(&theme, cx),
                 &theme,
@@ -869,8 +928,34 @@ impl Render for Welcome {
         };
         let story = (self.step == Step::Start).then_some((
             "Hello, new computer.",
-            "A few quick choices and it's yours: your account, your time zone and keyboard, and a look you like.",
+            "A few quick choices and it's yours: your account, your time zone, and a look you like.",
         ));
-        page(content, story, window, cx)
+        let (toggle, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let keyboard = keyboard_picker(
+            self.keyboard.as_deref().unwrap_or("us"),
+            self.keyboard_open,
+            &theme,
+            move |open, _, cx| {
+                let _ = toggle.update(cx, |this, cx| {
+                    this.keyboard_open = open;
+                    cx.notify();
+                });
+            },
+            move |layout, _, cx| {
+                let _ = pick.update(cx, |this, cx| this.pick_keyboard(layout.to_string(), cx));
+            },
+        );
+        page_with(px(0.), Some(keyboard), content, story, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_keyboard_works_before_the_disk_unlocks() {
+        let built: Vec<_> = include_str!("../../../image/keyboards").lines().filter_map(|line| line.split_once(' ')).collect();
+        assert_eq!(KEYBOARDS, *built);
     }
 }

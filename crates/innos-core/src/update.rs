@@ -403,6 +403,7 @@ impl Updater {
                     .map(|listed| listed.release.clone())
                     .ok_or_else(|| format!("there's no release {version}"))?;
                 let stage = job_dir.join("stage");
+                let mut told = -1;
                 image_update::stage(
                     &updater,
                     &release,
@@ -410,6 +411,11 @@ impl Updater {
                     &job_dir.join("hashes.json"),
                     &mut |part| {
                         *shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(part);
+                        let step = (part * 50.0) as i32;
+                        if step != told {
+                            told = step;
+                            crate::changes::emit(&["update"]);
+                        }
                     },
                 )?;
                 *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -432,6 +438,7 @@ impl Updater {
             let _ = fs::write(dir.join("exit"), format!("{code}\n"));
             *progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
             running.store(false, Ordering::SeqCst);
+            crate::changes::emit(&["update", "system"]);
         });
         Ok(())
     }

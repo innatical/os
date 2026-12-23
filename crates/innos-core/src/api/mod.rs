@@ -68,6 +68,22 @@ pub trait Role: Send + Sync {
     fn linked(&self) -> Option<&dyn Linked> {
         None
     }
+
+    /// The password that unlocked the disk at startup, until someone signs in with it.
+    fn disk_password(&self) -> Option<String> {
+        None
+    }
+
+    fn forget_disk_password(&self) {}
+
+    /// Lets a person's password unlock the disk, or stops it when there's no password.
+    fn set_disk_password<'a>(&'a self, _user: &'a str, _password: Option<&'a str>) -> Boxed<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn keyboard_changed(&self) -> Boxed<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// A machine linked as a whole to one innatical account, whose people are its owner and the members they invite.
@@ -134,6 +150,7 @@ pub fn status_router(server: Arc<Server>, extra: Router, root: Router) -> Router
 pub fn router(server: Arc<Server>, extra: Extra) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/changes", get(changes))
         .route("/setup", post(setup))
         .route("/login", post(login))
         .route("/logout", post(logout))
@@ -151,6 +168,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/desktop/live", post(live_desktop))
         .route("/desktop/unlock", post(unlock_desktop))
         .route("/desktop/people", get(desktop_people))
+        .route("/desktop/disk-password", get(disk_password).post(disk_sign_in))
         .route("/linux", get(linux_status))
         .route("/linux/search", get(linux_search))
         .route("/linux/{id}", post(linux_install).delete(linux_remove))
@@ -240,7 +258,8 @@ fn finish(api: Router<AppState>, server: Arc<Server>, extra: Router, root: Route
         .with_state(server)
         .merge(extra)
         .fallback(async || AppError::Api(StatusCode::NOT_FOUND, "not_found"))
-        .layer(map_response(no_store));
+        .layer(map_response(no_store))
+        .layer(axum::middleware::from_fn(record_changes));
     let header = |name: HeaderName, value: &'static str| {
         SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
     };
@@ -260,6 +279,31 @@ fn finish(api: Router<AppState>, server: Arc<Server>, extra: Router, root: Route
                 tracing::info_span!("http", method = %request.method(), path = request.uri().path())
             }),
         )
+}
+
+async fn record_changes(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let response = next.run(request).await;
+    let writes = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    if writes && response.status().is_success() {
+        crate::changes::hub().record(&path);
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct Since {
+    epoch: Option<String>,
+    after: Option<u64>,
+}
+
+async fn changes(
+    _: SignedIn,
+    Query(since): Query<Since>,
+) -> Json<crate::changes::Batch> {
+    let wait = std::time::Duration::from_secs(25);
+    Json(crate::changes::hub().since(since.epoch.as_deref(), since.after, wait).await)
 }
 
 async fn no_store(mut response: Response) -> Response {
@@ -444,6 +488,7 @@ struct Setup {
     #[serde(default)]
     code: String,
     username: String,
+    #[serde(default)]
     password: String,
 }
 
@@ -459,8 +504,12 @@ async fn setup(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     seat: Option<Extension<Seat>>,
-    Json(body): Json<Setup>,
+    Json(mut body): Json<Setup>,
 ) -> Result<Json<SignedInResponse>> {
+    let greeter = matches!(seat, Some(Extension(Seat::Greeter)));
+    if greeter && body.password.is_empty() {
+        body.password = state.role.disk_password().unwrap_or_default();
+    }
     let username = body.username.trim().to_ascii_lowercase();
     if !accounts::valid_name(&username) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
@@ -469,7 +518,7 @@ async fn setup(
     if state.auth.mode().await? != Mode::Local {
         return Err(AppError::Api(StatusCode::CONFLICT, "already_set_up"));
     }
-    let token = if matches!(seat, Some(Extension(Seat::Greeter))) {
+    let token = if greeter {
         state
             .auth
             .setup_at_screen(&username, &body.password)
@@ -481,6 +530,14 @@ async fn setup(
             .setup(&body.code, &username, &body.password)
             .await?
     };
+    state.role.forget_disk_password();
+    if let Err(error) = state
+        .role
+        .set_disk_password(&username, Some(&body.password))
+        .await
+    {
+        tracing::warn!(%error, "the disk still unlocks with the password from the install");
+    }
     Ok(Json(SignedInResponse { token }))
 }
 
@@ -503,8 +560,11 @@ async fn login(
         ));
     }
     state.limiter.check(format!("login:{}", address.ip()), 20)?;
-    let password = body.password;
-    let token = state.auth.login(&username, password.clone()).await?;
+    sign_in(&state, &username, body.password).await
+}
+
+async fn sign_in(state: &Server, username: &str, password: String) -> Result<Json<SignedInResponse>> {
+    let token = state.auth.login(username, password.clone()).await?;
     if state.vaults.seals_people()
         && let Some(user) = state.auth.user(&token).await?
     {
@@ -592,10 +652,14 @@ async fn machine_change(
     crate::machine::check(&change)
         .map_err(|why| AppError::Api(StatusCode::BAD_REQUEST, why.code()))?;
     let data_dir = state.data_dir.clone();
+    let keyboard = change.keyboard.is_some();
     tokio::task::spawn_blocking(move || crate::machine::apply(&change, &data_dir, &user.username))
         .await
         .map_err(AppError::internal)?
         .map_err(AppError::internal)?;
+    if keyboard && let Err(error) = state.role.keyboard_changed().await {
+        tracing::warn!(%error, "the disk password is still typed on the old keyboard layout");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -734,6 +798,53 @@ async fn desktop_people(
         });
     }
     Ok(Json(people))
+}
+
+#[derive(Serialize)]
+struct DiskPassword {
+    waiting: bool,
+}
+
+async fn disk_password(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+) -> Result<Json<DiskPassword>> {
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        return Err(forbidden());
+    }
+    Ok(Json(DiskPassword {
+        waiting: state.role.disk_password().is_some(),
+    }))
+}
+
+/// Signs in whoever unlocked the disk, once. If two people share that password, neither is picked.
+async fn disk_sign_in(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+) -> Result<Json<SignedInResponse>> {
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        return Err(forbidden());
+    }
+    let nobody = || AppError::Api(StatusCode::NOT_FOUND, "not_found");
+    let password = state.role.disk_password().ok_or_else(nobody)?;
+    state.role.forget_disk_password();
+    if state.auth.mode().await? != Mode::Local {
+        return Err(nobody());
+    }
+    let mut matching = Vec::new();
+    for local in state.auth.store().locals().await? {
+        if let Some(user) = state.auth.store().user(&local.id).await?
+            && state.auth.accounts().find(&user.username).is_some()
+            && state.auth.has_password(&user).await?
+            && state.auth.confirm(&user, &password).await?
+        {
+            matching.push(user.username);
+        }
+    }
+    let [username] = matching.as_slice() else {
+        return Err(nobody());
+    };
+    sign_in(&state, username, password).await
 }
 
 async fn desktop_token(
@@ -1003,7 +1114,7 @@ async fn set_look(
     Json(body): Json<Value>,
 ) -> Result<StatusCode> {
     let look = body.to_string();
-    if !body.is_object() || look.len() > 4096 {
+    if !body.is_object() || look.len() > 16 * 1024 {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_look"));
     }
     state.auth.set_look(&person.id, &look).await?;
@@ -1144,6 +1255,7 @@ async fn native_view(
     Path(id): Path<String>,
     Json(body): Json<NativeView>,
 ) -> Result<Json<Value>> {
+    let acted = body.event.is_some();
     let work = async move {
         state
             .native
@@ -1156,7 +1268,11 @@ async fn native_view(
             )
             .await
     };
-    to_completion(work).await.map(Json)
+    let view = to_completion(work).await?;
+    if acted {
+        crate::changes::emit(&["native"]);
+    }
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -1218,7 +1334,9 @@ async fn native_widget_event(
             .widget_event(&id, caller, &name, body.event)
             .await
     };
-    to_completion(work).await.map(Json)
+    let reply = to_completion(work).await?;
+    crate::changes::emit(&["native"]);
+    Ok(Json(reply))
 }
 
 #[derive(Deserialize)]
@@ -1481,6 +1599,7 @@ async fn set_account(
         if !state.auth.has_password(&user).await? {
             state.auth.set_password(&user, &password).await?;
         }
+        state.role.set_disk_password(&name, Some(&password)).await?;
     }
     if let Some(linked) = linked {
         linked.set_owner_account(&name).await?;
@@ -1616,6 +1735,10 @@ async fn add_person(
             .auth
             .add_local(&username, &password, &body.role)
             .await?;
+        state
+            .role
+            .set_disk_password(&username, Some(&password))
+            .await?;
         Ok(StatusCode::CREATED)
     }
 }
@@ -1694,6 +1817,7 @@ async fn remove_person(
     match state.linked().await? {
         Some(linked) => linked.remove(&id).await?,
         None => {
+            state.role.set_disk_password(&name, None).await?;
             state.auth.store().delete_user(&id).await?;
         }
     }

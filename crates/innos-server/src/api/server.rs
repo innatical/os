@@ -1832,7 +1832,7 @@ async fn autoscale_json(state: &Hosted, spec: &crate::deploy::Spec, activity: &V
 }
 
 async fn leader_activity(state: &Hosted) -> Value {
-    if state.cluster.leading().await {
+    if state.cluster.leader_id().await == state.cluster.me().await {
         return activity_json(state);
     }
     let Some(leader) = state.cluster.leader_id().await else {
@@ -2673,6 +2673,9 @@ async fn service_database_role(
     if !body.host.is_empty() && !crate::services::valid_name(body.host.trim_end_matches(".innos")) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
     }
+    if matches!(action.as_str(), "promote" | "unsync") && !state.cluster.reaches_quorum().await {
+        return Err(AppError::Api(StatusCode::CONFLICT, "cut_off"));
+    }
     to_completion(async move {
         state
             .services
@@ -3093,7 +3096,7 @@ async fn remove_tunnel(State(state): State<AppState>, _: Admin) -> Result<Json<V
 }
 
 async fn retry_certificates(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
-    if state.cluster.leading().await {
+    if state.cluster.leader_id().await == state.cluster.me().await {
         state.deployer.front.retry();
         return Ok(StatusCode::NO_CONTENT);
     }

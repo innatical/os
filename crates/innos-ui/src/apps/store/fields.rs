@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     rc::Rc,
 };
 
@@ -107,7 +107,6 @@ pub struct Fields {
     installed: bool,
     pub disabled: bool,
     menu: Option<String>,
-    shown: HashSet<String>,
     on_change: Option<Rc<dyn Fn(&mut App)>>,
 }
 
@@ -149,7 +148,6 @@ impl Fields {
             installed,
             disabled: false,
             menu: None,
-            shown: HashSet::new(),
             on_change: None,
         }
     }
@@ -318,36 +316,6 @@ impl Fields {
                         let _ = pick.update(cx, |this, cx| this.set(&id, value.to_string(), cx));
                     },
                 )
-            }
-            "password" => {
-                let shown = self.shown.contains(&s.id);
-                let id = s.id.clone();
-                if let Some(input) = &input {
-                    input.update(cx, |input, cx| input.set_secret(!shown, cx));
-                }
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .max_w(px(384.))
-                    .child(div().flex_1().children(input))
-                    .child(
-                        icon_button(
-                            SharedString::from(format!("reveal-{}", s.id)),
-                            if shown { "eye-slash" } else { "eye" },
-                            theme,
-                        )
-                        .disabled(off)
-                        .when(!off, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.shown.remove(&id) {
-                                    this.shown.insert(id.clone());
-                                }
-                                cx.notify();
-                            }))
-                        }),
-                    )
-                    .into_any_element()
             }
             _ => div().max_w(px(384.)).children(input).into_any_element(),
         }

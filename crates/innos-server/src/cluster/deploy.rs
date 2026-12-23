@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use super::{Cluster, Command, unix_now};
 use innos::error::Result;
 
+const QUORUM_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeployState {
     pub deployed: Option<Deployed>,
@@ -444,10 +446,30 @@ impl Cluster {
     }
 
     pub async fn leading(&self) -> bool {
-        match self.running.read().await.as_ref() {
-            Some(running) => Self::is_leader(running),
-            None => false,
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        if !Self::is_leader(&running) {
+            return false;
         }
+        let metrics = running.raft.metrics().borrow_watched().clone();
+        let alone = metrics.membership_config.membership().voter_ids().count() < 2;
+        alone
+            || metrics
+                .last_quorum_acked
+                .is_some_and(|acked| openraft::Instant::elapsed(&*acked) < QUORUM_FRESH)
+    }
+
+    pub async fn confirm_leading(&self) -> bool {
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        let confirmed = tokio::time::timeout(
+            QUORUM_FRESH,
+            running.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+        )
+        .await;
+        matches!(confirmed, Ok(Ok(_)))
     }
 
     pub async fn leader_id(&self) -> Option<u64> {

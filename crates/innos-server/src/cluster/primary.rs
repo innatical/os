@@ -10,7 +10,9 @@ use super::{Cluster, Command, Health, Running, write_error};
 use innos::error::{AppError, Result};
 
 const SETTLED: Duration = Duration::from_secs(30);
+const FOLLOW_WRITER: Duration = Duration::from_secs(5);
 const CAUGHT_UP: u64 = 10;
+const OUTAGE_HOLD: Duration = Duration::from_secs(120);
 
 impl Cluster {
     pub async fn primary(&self) -> Option<u64> {
@@ -98,22 +100,39 @@ impl Cluster {
                 .and_then(|matched| matched.as_ref())
                 .is_some_and(|matched| matched.index() + CAUGHT_UP >= last)
         };
-        let (preferred, witnesses) = {
+        let (preferred, witnesses, writers) = {
             let shared = running.shared.borrow();
-            (shared.primary, shared.witnesses.clone())
+            let writers: Vec<u64> = shared.deploy.writers.values().map(|w| w.server).collect();
+            (shared.primary, shared.witnesses.clone(), writers)
         };
+        let writes = |id: u64| writers.iter().filter(|w| **w == id).count();
         let Some(primary) = preferred.or_else(|| {
-            witnesses.contains(&me).then(|| {
-                membership
-                    .voter_ids()
-                    .filter(|id| *id != me && !witnesses.contains(id))
-                    .find(|id| health.get(id) == Some(&Health::Up) && caught_up(*id))
-            })?
+            let best = membership
+                .voter_ids()
+                .filter(|id| *id != me && !witnesses.contains(id))
+                .filter(|id| health.get(id) == Some(&Health::Up) && caught_up(*id))
+                .max_by_key(|id| (writes(*id), std::cmp::Reverse(*id)))?;
+            (witnesses.contains(&me) || writes(best) > writes(me)).then_some(best)
         }) else {
             *self.primary_ready.lock().unwrap() = None;
             return Ok(false);
         };
-        let ready = primary != me && health.get(&primary) == Some(&Health::Up) && caught_up(primary);
+        let outage = {
+            let mut since = self.outage_since.lock().unwrap();
+            if membership
+                .voter_ids()
+                .any(|id| health.get(&id) != Some(&Health::Up))
+            {
+                Some(*since.get_or_insert_with(Instant::now))
+            } else {
+                *since = None;
+                None
+            }
+        };
+        let ready = primary != me
+            && health.get(&primary) == Some(&Health::Up)
+            && caught_up(primary)
+            && outage.is_none_or(|at| at.elapsed() >= OUTAGE_HOLD);
         if !ready {
             *self.primary_ready.lock().unwrap() = None;
             return Ok(false);
@@ -143,11 +162,20 @@ impl Cluster {
             .lock()
             .unwrap()
             .get_or_insert_with(Instant::now);
-        if since.elapsed() < SETTLED {
+        let settle = match preferred.is_none() && writes(primary) > writes(me) {
+            true => FOLLOW_WRITER,
+            false => SETTLED,
+        };
+        if since.elapsed() < settle {
             return Ok(false);
         }
         *self.primary_ready.lock().unwrap() = None;
-        tracing::info!(primary, "handing leadership to {}", if preferred.is_some() { "the primary server" } else { "a server that isn't a witness" });
+        let to = match preferred {
+            Some(_) => "the primary server",
+            None if writes(primary) > 0 => "the server that takes database writes",
+            None => "a server that isn't a witness",
+        };
+        tracing::info!(primary, "handing leadership to {to}");
         running
             .raft
             .trigger()

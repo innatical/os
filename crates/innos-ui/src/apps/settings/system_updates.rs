@@ -22,6 +22,7 @@ pub struct SystemPackages {
     problem: Option<SharedString>,
     menu: Option<&'static str>,
     more: bool,
+    poll: Option<gpui::Task<()>>,
 }
 
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
@@ -182,10 +183,22 @@ fn server_status(server: &SystemServer, data: &SystemUpdates) -> (String, bool) 
 
 impl SystemPackages {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        cx.spawn(async move |this, cx| {
-            let Ok(api) = this.update(cx, |_, cx| cx.global::<Session>().api.clone()) else {
-                return;
-            };
+        crate::sync::on(&["system"], cx, |this, cx| this.follow(cx));
+        let mut this = Self {
+            data: None,
+            pending: false,
+            problem: None,
+            menu: None,
+            more: false,
+            poll: None,
+        };
+        this.follow(cx);
+        this
+    }
+
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        self.poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 let data = api.system_updates().await;
                 let Ok(fast) = this.update(cx, |this, cx| {
@@ -198,15 +211,7 @@ impl SystemPackages {
                 };
                 crate::poll::wait(Duration::from_secs(if fast { 5 } else { 120 }), cx).await;
             }
-        })
-        .detach();
-        Self {
-            data: None,
-            pending: false,
-            problem: None,
-            menu: None,
-            more: false,
-        }
+        }));
     }
 
     fn act(

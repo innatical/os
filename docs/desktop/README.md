@@ -17,6 +17,7 @@ just desktop update    # after changing code
 | Command | What it does |
 | --- | --- |
 | `just desktop preview` | The desktop UI in a window on a Mac |
+| `just desktop app files` | One app in its own window, on a Mac showing the Mac's own files |
 | `just desktop build` / `ui` | Build the compositor / desktop UI for Linux |
 | `just desktop iso [dev]` | arm64 ISO for a VM |
 | `just desktop iso-pc [dev]` | x86_64 ISO for a PC; `dev` adds ssh |

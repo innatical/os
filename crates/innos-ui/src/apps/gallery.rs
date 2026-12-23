@@ -750,7 +750,7 @@ impl Render for Gallery {
             Page::Colors => self.colors(&theme),
             Page::Icons => self.icons(&theme, cx),
         };
-        div().flex().flex_col().flex_grow(1.).child(split(cx.entity_id(), nav, body, &theme, cx))
+        div().flex().flex_col().flex_grow(1.).child(split(cx.entity_id(), "gallery", nav, body, &theme, cx))
     }
 }
 

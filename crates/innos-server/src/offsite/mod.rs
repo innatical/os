@@ -232,6 +232,7 @@ pub struct Tracker {
     file: PathBuf,
     pub state: tokio::sync::Mutex<State>,
     pub status: Mutex<Status>,
+    told: Mutex<Option<std::time::Instant>>,
 }
 
 impl Tracker {
@@ -245,6 +246,7 @@ impl Tracker {
             file,
             state: tokio::sync::Mutex::new(state),
             status: Mutex::new(Status::default()),
+            told: Mutex::default(),
         }
     }
 
@@ -253,7 +255,20 @@ impl Tracker {
     }
 
     pub fn update(&self, change: impl FnOnce(&mut Status)) {
-        change(&mut self.status.lock().unwrap());
+        let (before, after) = {
+            let mut status = self.status.lock().unwrap();
+            let before = status.clone();
+            change(&mut status);
+            (before, status.clone())
+        };
+        let settled = (before.uploading, &before.problem, before.last_upload, before.last_prune, before.waiting == 0)
+            != (after.uploading, &after.problem, after.last_upload, after.last_prune, after.waiting == 0);
+        let mut told = self.told.lock().unwrap();
+        let due = told.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(500));
+        if settled || (before.waiting != after.waiting && due) {
+            *told = Some(std::time::Instant::now());
+            innos::changes::emit(&["backups"]);
+        }
     }
 
     pub fn fit(&self, state: &mut State, remote: &Remote) {

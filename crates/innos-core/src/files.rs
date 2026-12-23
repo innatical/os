@@ -49,6 +49,9 @@ pub struct Entry {
     pub modified: i64,
     #[serde(rename = "type")]
     pub mime: String,
+    /// A system file, which has to be confirmed before it opens.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Serialize)]
@@ -335,6 +338,9 @@ fn now() -> i64 {
 }
 
 pub fn mime(name: &str) -> String {
+    if name.to_ascii_lowercase().ends_with(".ts") {
+        return "text/typescript".into();
+    }
     mime_guess::from_path(name)
         .first_raw()
         .unwrap_or("application/octet-stream")
@@ -349,7 +355,13 @@ fn describe(name: String, meta: &Metadata) -> Entry {
         kind: if folder { Kind::Folder } else { Kind::File },
         size: if folder { 0 } else { meta.len() },
         modified: seconds(meta.modified()),
+        locked: false,
     }
+}
+
+fn locked(root: &Root, at: &Path) -> bool {
+    let access = if at.is_dir() { Access::Look } else { Access::Read };
+    root.fence.is_some() && fenced(root, at, access).is_err()
 }
 
 pub fn parent_folder(root: &Root, parent: &[&str], name: &str) -> Result<PathBuf> {
@@ -622,8 +634,12 @@ impl Files {
                 let Ok(meta) = fs::metadata(entry.path()).or_else(|_| entry.metadata()) else {
                     continue;
                 };
-                entries.push(describe(name, &meta));
+                entries.push(Entry {
+                    locked: locked(root, &entry.path()),
+                    ..describe(name, &meta)
+                });
             }
+            crate::watch::interest(&dir);
             Ok(entries)
         })
         .await
@@ -1524,7 +1540,11 @@ mod tests {
             .await
             .unwrap();
         fenced.list(mine.clone()).await.unwrap();
-        fenced.list(String::new()).await.unwrap();
+        let locked = |entries: Vec<Entry>, name: &str| entries.iter().find(|e| e.name == name).unwrap().locked;
+        assert!(locked(fenced.list(String::new()).await.unwrap(), "etc"));
+        assert!(!locked(whole.list(String::new()).await.unwrap(), "etc"));
+        assert!(locked(fenced.list(mine.clone()).await.unwrap(), "etc"));
+        assert!(!locked(fenced.list(mine.clone()).await.unwrap(), "Photos"));
         refused(fenced.list("etc".into()).await.map(drop));
         refused(fenced.stat("etc/hosts".into()).await.map(drop));
         refused(fenced.create_folder("innos-fence-test".into()).await);

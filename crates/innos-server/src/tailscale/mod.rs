@@ -420,6 +420,9 @@ impl Tailscale {
     fn show(&self, snapshot: Snapshot) {
         self.snapshot.send_if_modified(|held| {
             let changed = *held != snapshot;
+            if changed {
+                innos::changes::emit(&["tailscale", "services"]);
+            }
             *held = snapshot;
             changed
         });

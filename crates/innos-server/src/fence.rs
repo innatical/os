@@ -8,7 +8,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::node::Node;
 
 const EVERY: Duration = Duration::from_secs(1);
-pub const FENCE_AFTER: Duration = Duration::from_secs(8);
+pub const FENCE_AFTER: Duration = Duration::from_secs(4);
 const FROZEN: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy)]

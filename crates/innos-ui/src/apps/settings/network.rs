@@ -24,6 +24,7 @@ pub struct Network {
 
 impl Network {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::sync::on(&["network"], cx, |this, cx| this.refresh(cx));
         let password = cx.new(|cx| TextInput::new(cx).placeholder("Password").secret());
         cx.observe(&password, |_, _, cx| cx.notify()).detach();
         let this = cx.entity().downgrade();

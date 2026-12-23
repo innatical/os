@@ -311,7 +311,13 @@ fn hosting(
     node.cluster.serve_api(service.clone());
     tokio::spawn(innos_server::copies::keep_copies(node.clone()));
     tokio::spawn(innos_server::fence::keep_fenced(node.clone()));
+    tokio::spawn(innos_server::lease::keep_leases(node.clone()));
     tokio::spawn(node.services.clone().keep_healthy());
+    tokio::spawn(node.services.clone().keep_watching());
+    tokio::spawn({
+        let cluster = node.cluster.clone();
+        async move { cluster.keep_telling_health().await }
+    });
     tokio::spawn(innos_server::alerts::keep_sending(node.clone()));
     tokio::spawn(innos_server::offsite::keep_offsite(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_deployed(node.clone()));

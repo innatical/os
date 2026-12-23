@@ -56,6 +56,8 @@ struct DesktopSystem {
     #[serde(default)]
     setup_code: Option<String>,
     #[serde(default)]
+    keyboard: Option<String>,
+    #[serde(default)]
     welcome: bool,
     #[serde(default)]
     greeter: bool,
@@ -144,7 +146,7 @@ impl Desktop {
                 this.cookie = cookie;
                 this.greeter = system.greeter;
                 match welcome {
-                    Some(code) => this.welcome(code, cx),
+                    Some(code) => this.welcome(code, system.keyboard, cx),
                     None if let Some((start, pro)) = server_setup => this.server_setup(start, pro, window, cx),
                     None if signed_in => this.home(window, cx),
                     None => this.sign_in(window, cx),
@@ -162,13 +164,14 @@ impl Desktop {
         }
     }
 
-    fn welcome(&mut self, code: String, cx: &mut Context<Self>) {
+    fn welcome(&mut self, code: String, keyboard: Option<String>, cx: &mut Context<Self>) {
         crate::prefs::set_onboarding(true, cx);
         let persist = self.persist.clone();
         let this = cx.entity().downgrade();
         let screen = cx.new(|cx| {
             Welcome::new(
                 code,
+                keyboard.filter(|layout| !layout.is_empty()),
                 move |token| persist(Some(token)),
                 move |window, cx| {
                     let _ = this.update(cx, |this, cx| this.signed_in(window, cx));
@@ -240,6 +243,10 @@ impl Desktop {
         cx.notify();
         let api = cx.global::<Session>().api.clone();
         cx.spawn_in(window, async move |this, cx| {
+            if api.disk_sign_in().await.is_ok() {
+                let _ = this.update_in(cx, |this, window, cx| this.signed_in(window, cx));
+                return;
+            }
             let people = api.desktop_people().await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if people.is_empty() {
@@ -368,6 +375,20 @@ pub struct Home {
 }
 
 /// Tells the compositor the colours to frame windows in, and the look the dock should take.
+fn follow_look(cx: &mut gpui::App) {
+    let api = cx.global::<Session>().api.clone();
+    cx.spawn(async move |cx| {
+        if let Ok(Some(look)) = api.look().await {
+            cx.update(|cx| {
+                if cx.global::<crate::prefs::Prefs>().look != look {
+                    crate::prefs::adopt_look(look, cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 fn send_chrome(cx: &gpui::App) {
     let theme = *cx.global::<crate::theme::Theme>();
     let rgba = |c: crate::color::Color| [c.r, c.g, c.b, c.a];
@@ -448,6 +469,7 @@ impl Home {
         let menus = cx.new(|_| crate::context_menu::ContextMenus::default());
         crate::context_menu::register(&menus, cx);
         crate::data::track_jobs(cx);
+        crate::sync::start(cx);
         let control = (!compositor::present(cx)).then(|| {
             let this = cx.entity().downgrade();
             cx.new(|_| {
@@ -485,7 +507,9 @@ impl Home {
                 });
             });
             home.watch_alerts(cx);
+            crate::sync::on(&["alerts"], cx, |home, cx| home.refresh_alerts(cx));
         }
+        crate::sync::on(&["look"], cx, |_, cx| follow_look(cx));
         home.sync(cx);
         if home.on_desktop {
             home.start_desktop(cx);

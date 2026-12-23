@@ -306,14 +306,24 @@ pub struct NativeWindow {
 impl NativeWindow {
     pub fn widget(app: NativeApp, source: WidgetSource, cx: &mut Context<Self>) -> Self {
         let mut window = Self::blank(app, "/".into(), Some(source));
+        window.follow(cx);
         window.enqueue(serde_json::Value::Null, false, cx);
         window
     }
 
     pub fn new(app: NativeApp, route: String, cx: &mut Context<Self>) -> Self {
         let mut window = Self::blank(app, route, None);
+        window.follow(cx);
         window.enqueue(serde_json::Value::Null, false, cx);
         window
+    }
+
+    fn follow(&self, cx: &mut Context<Self>) {
+        crate::sync::on(&["native"], cx, |this, cx| {
+            if !this.queue.iter().any(|(event, _)| event.is_null()) {
+                this.enqueue(serde_json::Value::Null, true, cx);
+            }
+        });
     }
 
     fn blank(app: NativeApp, route: String, widget: Option<WidgetSource>) -> Self {
@@ -1399,7 +1409,7 @@ impl Render for NativeWindow {
                     .into_any_element(),
                 );
             }
-            split(cx.entity_id(), nav, body.into_any_element(), &theme, cx)
+            split(cx.entity_id(), &self.app.id, nav, body.into_any_element(), &theme, cx)
         };
         div()
             .flex()

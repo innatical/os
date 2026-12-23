@@ -26,7 +26,7 @@ pub const MAX_SCALE: u8 = 20;
 const DEFAULT_TARGET: u8 = 70;
 const DEFAULT_HEAL: Duration = Duration::from_secs(10 * 60);
 const STATELESS_HEAL: Duration = Duration::from_secs(60);
-const DATABASE_TAKEOVER: Duration = Duration::from_secs(30);
+const DATABASE_TAKEOVER: Duration = run::TAKEOVER_MARGIN;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Spec {

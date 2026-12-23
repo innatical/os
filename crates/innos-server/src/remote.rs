@@ -478,12 +478,19 @@ impl Remote {
             let Ok(reply) = serde_json::from_slice::<Status>(&reply) else {
                 continue;
             };
+            let mut changed = false;
             if let Some(pairing) = self.pairing.lock().unwrap().as_mut()
                 && pairing.id == id
             {
+                changed = pairing.status != reply.status
+                    || pairing.address != reply.address
+                    || pairing.account.is_some() != reply.account.is_some();
                 pairing.status = reply.status;
                 pairing.account = reply.account;
                 pairing.address = reply.address;
+            }
+            if changed {
+                innos::changes::emit(&["remote", "setup"]);
             }
         }
     }
@@ -547,7 +554,9 @@ impl Remote {
         match self.act("servers", &link.server_id, "check").await {
             Err(AppError::Api(StatusCode::NOT_FOUND, "not_found")) => {
                 tracing::info!("this server was removed from its innaticalID");
-                self.forget().await
+                let forgot = self.forget().await;
+                innos::changes::emit(&["remote", "cloud", "account", "people"]);
+                forgot
             }
             result => result.map(drop),
         }
@@ -822,6 +831,26 @@ impl Remote {
     }
 
     pub async fn keep_checking(self: Arc<Self>) {
+        let (mut tunnel, mut local, mut problem) =
+            (self.tunnel.subscribe(), self.local.subscribe(), self.local_problem.subscribe());
+        tokio::spawn(async move {
+            let mut seen = (*tunnel.borrow(), *local.borrow(), *problem.borrow());
+            loop {
+                let open = tokio::select! {
+                    changed = tunnel.changed() => changed.is_ok(),
+                    changed = local.changed() => changed.is_ok(),
+                    changed = problem.changed() => changed.is_ok(),
+                };
+                if !open {
+                    return;
+                }
+                let now = (*tunnel.borrow(), *local.borrow(), *problem.borrow());
+                if now != seen {
+                    seen = now;
+                    innos::changes::emit(&["remote"]);
+                }
+            }
+        });
         let mut every = interval(Duration::from_secs(15 * 60));
         loop {
             every.tick().await;

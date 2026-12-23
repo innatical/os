@@ -38,6 +38,27 @@ pub const TABLES: [(&str, &str); 24] = [
     ("alert_settings", "id"),
 ];
 
+/// The API areas whose views read `table`.
+pub fn areas(table: &str) -> &'static [&'static str] {
+    match table {
+        "link" => &["cloud", "remote", "account", "people"],
+        "users" | "members" => &["people", "account"],
+        "home_layouts" => &["home"],
+        "windows" => &["windows"],
+        "looks" => &["look"],
+        "file_passwords" => &["files"],
+        "backup_schedule" | "backup_service_policies" | "backup_target" => &["backups", "services"],
+        "dev_tokens" => &["dev"],
+        "vaults" | "vault_holders" | "vault_keys" | "secrets" | "vault_cloud" | "named_vaults" => {
+            &["secrets", "vaults"]
+        }
+        "keyrings" | "locked_vaults" | "locked_keys" | "locked_items" => &["keyring", "locked"],
+        "update_schedule" => &["update", "system"],
+        "alert_settings" => &["alerts"],
+        _ => &[],
+    }
+}
+
 pub type Row = BTreeMap<String, Cell>;
 pub type Rows = BTreeMap<String, BTreeMap<String, Row>>;
 

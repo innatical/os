@@ -89,40 +89,51 @@ pub fn http() -> Arc<dyn HttpClient> {
     Arc::new(Http { agent })
 }
 
+fn token_key(server: &str) -> String {
+    format!("{TOKEN}:{server}")
+}
+
+pub fn setup(server: &str, cx: &mut App) {
+    let saved = read_saved();
+    let mode = saved
+        .get(ui::prefs::MODE_KEY)
+        .and_then(|m| ui::prefs::Mode::named(m))
+        .unwrap_or(ui::prefs::Mode::Dark);
+    let look = saved
+        .get(ui::prefs::LOOK_KEY)
+        .and_then(|l| serde_json::from_str(l).ok())
+        .unwrap_or_default();
+    let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save))
+        .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str));
+    ui::init(cx, prefs).expect("fonts load");
+    let api = api::Api::new(server, http());
+    let mac = std::env::var("INNOS_MAC_TOKEN").ok();
+    if mac.is_some() {
+        cx.set_global(ui::session::ThisMac);
+    }
+    api.set_token(mac.or_else(|| saved.get(&token_key(server)).cloned()));
+    cx.set_global(ui::term::local());
+    cx.set_global(Session {
+        api,
+        host: Url::parse(server)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "localhost".into())
+            .into(),
+        reauth: None,
+        pick_file: None,
+        reload: None,
+        compositor: None,
+        compositor_on: None,
+        drops: None,
+        view: View::Desktop,
+    });
+}
+
 pub fn run(server: String) {
-    let http = http();
-    let token_key = format!("{TOKEN}:{server}");
-    application().with_http_client(http.clone()).with_assets(Assets).run(move |cx: &mut App| {
-        let saved = read_saved();
-        let mode = saved
-            .get(ui::prefs::MODE_KEY)
-            .and_then(|m| ui::prefs::Mode::named(m))
-            .unwrap_or(ui::prefs::Mode::Dark);
-        let look = saved
-            .get(ui::prefs::LOOK_KEY)
-            .and_then(|l| serde_json::from_str(l).ok())
-            .unwrap_or_default();
-        let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save))
-            .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str));
-        ui::init(cx, prefs).expect("fonts load");
-        let api = api::Api::new(&server, http.clone());
-        api.set_token(saved.get(&token_key).cloned());
-        cx.set_global(ui::term::local());
-        cx.set_global(Session {
-            api,
-            host: Url::parse(&server)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "localhost".into())
-                .into(),
-            reauth: None,
-            pick_file: None,
-            reload: None,
-            compositor: None,
-            compositor_on: None,
-            drops: None,
-            view: View::Desktop,
-        });
+    let token_key = token_key(&server);
+    application().with_http_client(http()).with_assets(Assets).run(move |cx: &mut App| {
+        setup(&server, cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

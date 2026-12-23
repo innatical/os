@@ -252,6 +252,7 @@ fn check_updates(updates: &Updates) {
             Ok(found) => checked.updates = found,
             Err(error) => tracing::warn!(error, "checking for flatpak updates"),
         }
+        crate::changes::emit(&["linux"]);
     });
 }
 
@@ -595,6 +596,7 @@ async fn settle(jobs: &Jobs, id: &str, generation: u64, result: std::result::Res
             }
         }
     }
+    crate::changes::emit(&["linux"]);
 }
 
 const LOW_SPACE: u64 = 1 << 30;

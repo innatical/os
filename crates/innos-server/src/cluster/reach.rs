@@ -224,14 +224,19 @@ impl Cluster {
             return StatusCode::NOT_FOUND.into_response();
         };
         let round = services.round(&service);
+        services.leases.ready().await;
+        if !services.leases.open(&service) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let Ok(Some(address)) = services.mesh_address(&service, port).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let Ok(Ok(mut socket)) =
+        let Ok(Ok(socket)) =
             tokio::time::timeout(net::CONNECT, tokio::net::TcpStream::connect(address)).await
         else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
+        let mut socket = services.leases.guard(&service, socket);
         let upgrade = hyper::upgrade::on(&mut request);
         let services = services.clone();
         tokio::spawn(async move {

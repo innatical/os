@@ -11,6 +11,10 @@ pub trait Key: 'static {
     fn every(_: Option<&Self::Value>) -> Option<Duration> {
         None
     }
+    /// The API areas whose changes make this stale.
+    fn areas() -> &'static [&'static str] {
+        &[]
+    }
 }
 
 pub struct Query<K: Key> {
@@ -64,7 +68,10 @@ impl<K: Key> Query<K> {
 }
 
 #[derive(Default)]
-struct Queries(HashMap<TypeId, AnyEntity>);
+struct Queries(
+    HashMap<TypeId, AnyEntity>,
+    Vec<(&'static [&'static str], fn(&mut App))>,
+);
 
 impl gpui::Global for Queries {}
 
@@ -85,9 +92,11 @@ pub fn query<K: Key>(cx: &mut App) -> Entity<Query<K>> {
         query.fetch(cx);
         query
     });
-    cx.default_global::<Queries>()
+    let queries = cx.default_global::<Queries>();
+    queries
         .0
         .insert(TypeId::of::<K>(), entity.clone().into_any());
+    queries.1.push((K::areas(), refresh::<K>));
     entity
 }
 
@@ -135,6 +144,21 @@ pub fn refresh<K: Key>(cx: &mut App) {
     query::<K>(cx).update(cx, |query, cx| query.fetch(cx));
 }
 
+pub(crate) fn changed(changed: &crate::sync::Changed, cx: &mut App) {
+    let stale: Vec<fn(&mut App)> = cx
+        .try_global::<Queries>()
+        .map(|q| {
+            q.1.iter()
+                .filter(|(areas, _)| changed.touches(areas))
+                .map(|(_, f)| *f)
+                .collect()
+        })
+        .unwrap_or_default();
+    for refresh in stale {
+        refresh(cx);
+    }
+}
+
 pub fn set<K: Key>(value: K::Value, cx: &mut App) {
     query::<K>(cx).update(cx, |query, cx| {
         query.data = Some(value);
@@ -147,7 +171,7 @@ pub fn reset(cx: &mut App) {
 }
 
 macro_rules! key {
-    ($name:ident, $value:ty, |$api:ident| $fetch:expr $(, every = |$data:ident| $every:expr)?) => {
+    ($name:ident, $value:ty, |$api:ident| $fetch:expr $(, every = |$data:ident| $every:expr)? $(, areas = [$($area:literal),*])?) => {
         pub struct $name;
 
         impl Key for $name {
@@ -158,6 +182,9 @@ macro_rules! key {
             $(fn every($data: Option<&Self::Value>) -> Option<Duration> {
                 $every
             })?
+            $(fn areas() -> &'static [&'static str] {
+                &[$($area),*]
+            })?
         }
     };
 }
@@ -166,7 +193,8 @@ key!(
     Apps,
     Vec<api::Service>,
     |api| api.services(),
-    every = |_d| Some(Duration::from_secs(15))
+    every = |_d| Some(Duration::from_secs(15)),
+    areas = ["services", "deploy", "backups"]
 );
 key!(
     Jobs,
@@ -178,18 +206,33 @@ key!(
         } else {
             15_000
         }
-    ))
+    )),
+    areas = ["services", "backups", "deploy", "found", "files"]
 );
-key!(Status, api::Status, |api| async move {
-    let status = api.status().await;
-    if let Ok(status) = &status {
-        crate::place::remember(status);
-    }
-    status
-});
-key!(SecretsStatus, api::SecretsStatus, |api| api
-    .secrets_status());
-key!(Store, api::Store, |api| api.store());
+key!(
+    Status,
+    api::Status,
+    |api| async move {
+        let status = api.status().await;
+        if let Ok(status) = &status {
+            crate::place::remember(status);
+        }
+        status
+    },
+    areas = ["account", "cloud", "edition", "remote", "machine", "people"]
+);
+key!(
+    SecretsStatus,
+    api::SecretsStatus,
+    |api| api.secrets_status(),
+    areas = ["secrets", "vaults", "keyring", "locked"]
+);
+key!(
+    Store,
+    api::Store,
+    |api| api.store(),
+    areas = ["services", "native", "store"]
+);
 key!(
     Linux,
     api::LinuxStatus,
@@ -200,7 +243,8 @@ key!(
         } else {
             30_000
         }
-    ))
+    )),
+    areas = ["linux"]
 );
 key!(
     System,
@@ -212,19 +256,46 @@ key!(
     Edition,
     api::EditionState,
     |api| api.edition(),
-    every = |_d| Some(Duration::from_secs(10))
+    every = |_d| Some(Duration::from_secs(10)),
+    areas = ["edition"]
 );
-key!(HomeLayout, serde_json::Value, |api| api.home());
+key!(
+    HomeLayout,
+    serde_json::Value,
+    |api| api.home(),
+    areas = ["home"]
+);
 key!(
     Found,
     api::Found,
     |api| api.found(),
-    every = |_d| Some(Duration::from_secs(15))
+    every = |_d| Some(Duration::from_secs(15)),
+    areas = ["found", "services"]
 );
-key!(Backups, Vec<api::Backup>, |api| api.backups());
-key!(Schedule, api::Schedule, |api| api.schedule());
-key!(Copies, api::Copies, |api| api.backup_copies());
-key!(BackupPolicies, api::BackupPolicies, |api| api.backup_policies());
+key!(
+    Backups,
+    Vec<api::Backup>,
+    |api| api.backups(),
+    areas = ["backups", "services"]
+);
+key!(
+    Schedule,
+    api::Schedule,
+    |api| api.schedule(),
+    areas = ["system", "update"]
+);
+key!(
+    Copies,
+    api::Copies,
+    |api| api.backup_copies(),
+    areas = ["backups"]
+);
+key!(
+    BackupPolicies,
+    api::BackupPolicies,
+    |api| api.backup_policies(),
+    areas = ["backups", "services"]
+);
 key!(
     Offsite,
     api::Offsite,
@@ -235,22 +306,35 @@ key!(
         } else {
             30
         }
-    ))
+    )),
+    areas = ["backups"]
 );
 key!(
     Servers,
     Vec<api::Server>,
     |api| api.servers(),
-    every = |_d| Some(Duration::from_secs(15))
+    every = |_d| Some(Duration::from_secs(15)),
+    areas = ["cluster", "servers"]
 );
-key!(People, api::People, |api| api.people());
-key!(Native, Vec<api::NativeApp>, |api| api.native());
-key!(DevTokens, Vec<api::DevToken>, |api| api.dev_tokens());
+key!(People, api::People, |api| api.people(), areas = ["people"]);
+key!(
+    Native,
+    Vec<api::NativeApp>,
+    |api| api.native(),
+    areas = ["native"]
+);
+key!(
+    DevTokens,
+    Vec<api::DevToken>,
+    |api| api.dev_tokens(),
+    areas = ["dev"]
+);
 key!(
     Remote,
     api::Remote,
     |api| api.remote(),
-    every = |_d| Some(Duration::from_secs(30))
+    every = |_d| Some(Duration::from_secs(30)),
+    areas = ["remote"]
 );
 
 pub fn track_jobs(cx: &mut App) {

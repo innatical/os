@@ -182,6 +182,9 @@ pub struct LookPrefs {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "GreetingPrefs::is_default")]
     pub greeting: GreetingPrefs,
+    /// Folders in the Files sidebar, or none for the usual ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorites: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
@@ -244,6 +247,8 @@ pub struct EditionState {
 pub struct DiskEncryption {
     pub encrypted: bool,
     pub replaceable: bool,
+    #[serde(default)]
+    pub password: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -992,6 +997,8 @@ pub struct FileEntry {
     pub mime: String,
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -2013,4 +2020,14 @@ pub struct TerminalSession {
     pub started: u64,
     #[serde(default)]
     pub attached: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Changes {
+    pub epoch: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub areas: Vec<String>,
+    #[serde(default)]
+    pub reset: bool,
 }

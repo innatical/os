@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds a test-signed desktop ISO, installs it in QEMU with Secure Boot and a software TPM, and checks the encrypted boot chain.
-# usage: image/vmtest/vmtest.sh [x86] [arm64] [arm64-debian] [all] [--reuse-iso] [--keep]
+# "password" installs without a TPM or Secure Boot, where sign-in passwords unlock the disk.
+# usage: image/vmtest/vmtest.sh [x86] [arm64] [arm64-debian] [password] [all] [--reuse-iso] [--keep]
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +14,7 @@ keep=0
 platforms=()
 
 usage() {
-    sed -n 2,3p "$0" | sed 's/^# //' >&2
+    sed -n 2,4p "$0" | sed 's/^# //' >&2
     exit 2
 }
 
@@ -21,12 +22,12 @@ for arg in "$@"; do
     case $arg in
         --reuse-iso) reuse=1 ;;
         --keep) keep=1 ;;
-        all) platforms+=(x86 arm64 arm64-debian) ;;
-        x86 | arm64 | arm64-debian) platforms+=("$arg") ;;
+        all) platforms+=(x86 arm64 arm64-debian password) ;;
+        x86 | arm64 | arm64-debian | password) platforms+=("$arg") ;;
         *) usage ;;
     esac
 done
-[ ${#platforms[@]} -gt 0 ] || platforms=(x86 arm64 arm64-debian)
+[ ${#platforms[@]} -gt 0 ] || platforms=(x86 arm64 arm64-debian password)
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*" >&2; }
 ok() { printf '    \033[32mok\033[0m %s\n' "$*" >&2; }
@@ -50,7 +51,13 @@ fwvars() {
 keys() {
     local k=$S/keys
     [ -f "$k/pcr-signing.key" ] && mv "$k/pcr-signing.key" "$k/pcr-signing-dev.key" && rm -f "$k/test-only"
-    [ -f "$k/pcr-signing-dev.key" ] && [ -s "$k/authorized_keys" ] && return
+    if [ ! -f "$k/ssh" ]; then
+        mkdir -p "$k"
+        ssh-keygen -q -t ed25519 -N '' -C "innos VM test" -f "$k/ssh"
+        cp "$k/ssh.pub" "$k/authorized_keys"
+        reuse=0
+    fi
+    [ -f "$k/pcr-signing-dev.key" ] && return
     log "Making throwaway signing keys"
     mkdir -p "$k"
     (
@@ -62,8 +69,6 @@ keys() {
             -keyout modsign.key -out modsign.pem 2>/dev/null
         openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out pcr-signing-dev.key 2>/dev/null
         chmod 644 secure-boot.der modsign.pem
-        { cat ~/.ssh/*.pub 2>/dev/null; ssh-add -L 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' | sort -u >authorized_keys
-        [ -s authorized_keys ] || die "no ssh public keys in ~/.ssh or ssh-agent"
     )
 }
 
@@ -90,6 +95,11 @@ firmware() {
             printf '%s' '{"version": 2, "variables": [{"name": "Timeout", "guid": "8be4df61-93ca-11d2-aa0d-00e098032b8c", "attr": 7, "data": "0000"}]}' >"$S/fw/timeout.json"
             [ -f "$TEMPLATE" ] || fwvars --input "$S/fw/edk2-blank-vars.fd" --output "$TEMPLATE" --enroll-generate "innos VM test PK" \
                 --add-db "$SHIM_LOCK" "$S/keys/modsign.pem" --sb --set-json "$S/fw/timeout.json"
+            ;;
+        password)
+            CODE=$qshare/edk2-aarch64-code.fd
+            TEMPLATE=$qshare/edk2-arm-vars.fd
+            [ -f "$CODE" ] || die "$CODE is missing; set QEMU_SHARE to QEMU's firmware directory"
             ;;
         arm64-debian)
             CODE=$S/fw/aavmf-code.fd
@@ -159,9 +169,9 @@ iso() {
     docker build -q --platform "linux/$arch" -t "$dev" "$repo/docker/desktop" >/dev/null
     docker run --rm --platform "linux/$arch" -v "$repo":/os -v innos-desktop-cargo:/cargo -v "$target":/os/target \
         -v "$copy/image/bin$sub":/vmbin --entrypoint sh "$dev" \
-        -c 'cargo build -q --release --locked -p innos-diskd && cp target/release/innos-diskd /vmbin/' >"$S/logs/$arch-diskd.log" 2>&1 ||
-        die "innos-diskd didn't build; see $S/logs/$arch-diskd.log"
-    ok "innos-diskd built from this checkout"
+        -c 'cargo build -q --release --locked -p innos-diskd -p innos-unlock && cp target/release/innos-diskd target/release/innos-unlock /vmbin/' >"$S/logs/$arch-diskd.log" 2>&1 ||
+        die "innos-diskd and innos-unlock didn't build; see $S/logs/$arch-diskd.log"
+    ok "innos-diskd and innos-unlock built from this checkout"
     docker build -q --platform "linux/$arch" -t "innos-vmtest-$arch" "$copy/image" >/dev/null
 
     local kfile=$out/stage-$arch/kver mods=$S/tpm-module
@@ -195,6 +205,7 @@ vssh() {
     local try rc=255
     for try in 1 2 3; do
         ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes \
+            -i "$S/keys/ssh" -o IdentitiesOnly=yes -o IdentityAgent=none \
             -o ServerAliveInterval=10 -o ServerAliveCountMax=6 -p "$PORT" root@127.0.0.1 "$@" && return 0 || rc=$?
         [ $rc = 255 ] || return $rc
         sleep 5
@@ -206,13 +217,17 @@ vm_start() {
     local usb=${1:-}
     rm -f "$D/tpm.sock" "$D/serial.sock" "$D/monitor.sock" "$D/qemu.pid"
     : >"$D/serial.log"
-    swtpm socket --tpm2 --tpmstate dir="$D/tpm" --ctrl type=unixio,path="$D/tpm.sock" --terminate --daemon --pid file="$D/swtpm.pid"
+    [ "$TPM" = 0 ] || swtpm socket --tpm2 --tpmstate dir="$D/tpm" --ctrl type=unixio,path="$D/tpm.sock" --terminate --daemon --pid file="$D/swtpm.pid"
     local i
-    for i in $(seq 50); do [ -S "$D/tpm.sock" ] && break || sleep 0.1; done
+    [ "$TPM" = 0 ] || for i in $(seq 50); do [ -S "$D/tpm.sock" ] && break || sleep 0.1; done
     local cd=()
     [ -n "$usb" ] && cd=(-drive "id=cd,if=none,media=cdrom,readonly=on,file=$usb" -device usb-storage,drive=cd,bootindex=0)
-    local machine
-    if [ "$ARCH" = amd64 ]; then
+    local machine tpm=(-chardev "socket,id=tpm,path=$D/tpm.sock" -tpmdev emulator,id=tpm0,chardev=tpm)
+    if [ "$TPM" = 0 ]; then
+        tpm=()
+        machine=(qemu-system-aarch64 -M virt
+            -drive "if=pflash,format=raw,readonly=on,file=$CODE" -drive "if=pflash,format=raw,file=$D/vars.fd" -device virtio-gpu-pci)
+    elif [ "$ARCH" = amd64 ]; then
         machine=(qemu-system-x86_64 -M q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
             -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE" -drive "if=pflash,format=raw,unit=1,file=$D/vars.fd"
             -device tpm-crb,tpmdev=tpm0 -device virtio-vga)
@@ -222,7 +237,7 @@ vm_start() {
             -device tpm-tis-device,tpmdev=tpm0,ppi=off -device virtio-gpu-pci)
     fi
     "${machine[@]}" -accel "$ACCEL" -cpu max -smp 4 -m 4096 \
-        -chardev "socket,id=tpm,path=$D/tpm.sock" -tpmdev emulator,id=tpm0,chardev=tpm \
+        ${tpm[@]+"${tpm[@]}"} \
         -display none -device qemu-xhci -device usb-kbd ${cd[@]+"${cd[@]}"} \
         -drive "id=disk,if=none,file=$D/disk.qcow2" -device virtio-blk-pci,drive=disk,bootindex=1 \
         -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$PORT-:22" \
@@ -247,11 +262,12 @@ vm_stop() {
     vm_kill
 }
 
-# Prints "ssh" once the system answers, or "key" if the initramfs asks for the recovery key.
+# Prints "ssh" once the system answers, "key" if the initramfs asks for the recovery key, or "password" if it asks for a password.
 wait_boot() {
     local deadline=$((SECONDS + $1))
     while [ $SECONDS -lt $deadline ]; do
         tail -c 3000 "$D/serial.log" 2>/dev/null | grep -q "Enter the recovery key" && { echo key; return; }
+        tail -c 3000 "$D/serial.log" 2>/dev/null | grep -q "Enter your password" && { echo password; return; }
         vssh true 2>/dev/null && { echo ssh; return; }
         sleep 10
     done
@@ -267,7 +283,7 @@ fail() {
         tail -c 4000 "$D/serial.log" | tr -d '\r' | perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' | tail -25
     } >&2
     if [ $keep = 1 ]; then
-        echo "The VM is still running: ssh -p $PORT root@127.0.0.1, monitor at $D/monitor.sock" >&2
+        echo "The VM is still running: ssh -i $S/keys/ssh -p $PORT root@127.0.0.1, monitor at $D/monitor.sock" >&2
     else
         vm_kill
     fi
@@ -281,7 +297,7 @@ restart() {
 }
 
 type_key() {
-    python3 - "$D/serial.sock" "$(cat "$D/recovery.txt")" <<'EOF'
+    python3 - "$D/serial.sock" "${1:-$(cat "$D/recovery.txt")}" <<'EOF'
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX)
 s.connect(sys.argv[1])
@@ -309,37 +325,18 @@ expect_recovery() {
     done
 }
 
-run() {
-    local platform=$1
-    D=$S/vm-$platform
-    case $platform in
-        x86) ARCH=amd64 PORT=2231 ;;
-        arm64) ARCH=arm64 PORT=2232 ;;
-        arm64-debian) ARCH=arm64 PORT=2233 ;;
-    esac
-    ISO=$S/out-$ARCH/innos-desktop-$ARCH-dev.iso
-    log "$platform"
-    firmware "$platform"
-    [ -f "$D/qemu.pid" ] && vm_kill
-    rm -rf "$D"
-    mkdir -p "$D/tpm"
-    # MokManager needs typing at the console, so the MOK is enrolled into the firmware variables directly.
-    fwvars --input "$TEMPLATE" --output "$D/vars.fd" --add-mok "$SHIM_LOCK" "$S/keys/secure-boot.der"
-    qemu-img create -q -f qcow2 "$D/disk.qcow2" 40G
-
-    vm_start "$ISO"
-    [ "$(wait_boot 900)" = ssh ] || fail "the live USB didn't come up"
-    vssh 'mokutil --sb-state' | grep -q "SecureBoot enabled" || fail "Secure Boot is off on the live USB"
-    vssh 'test -e /dev/tpmrm0' || fail "the live USB has no TPM"
-    ok "live USB starts with Secure Boot and a TPM"
-
+diskd_client() {
     vssh 'cat > /tmp/diskd.pl' <<'EOF'
 use strict; use IO::Socket::UNIX;
 my $s = IO::Socket::UNIX->new(Peer => "/run/innos/diskd.sock") or die "connect: $!";
 print $s $ARGV[0], "\n";
 my $line = <$s>; print $line;
 EOF
-    vssh "perl /tmp/diskd.pl '{\"type\":\"install\",\"disk\":\"/dev/vda\",\"how\":{\"kind\":\"erase\"}}'" | grep -q '"ok"' || fail "diskd refused the install"
+}
+
+install() {
+    diskd_client
+    vssh "perl /tmp/diskd.pl '$1'" | grep -q '"ok"' || fail "diskd refused the install"
     local status="" deadline=$((SECONDS + 2700))
     while [ $SECONDS -lt $deadline ]; do
         sleep 15
@@ -352,6 +349,149 @@ s = json.loads(sys.argv[1])["ok"]
 assert s["state"] == "done" and not s["error"] and s["encrypted"] and s["recovery_key"]
 open(sys.argv[2], "w").write(s["recovery_key"])
 EOF
+}
+
+# Calls innos the way the sign-in screen does, over a connection its socket hands out: api <token or -> <method> <path> [body]
+api() {
+    vssh 'cat > /tmp/api.pl' <<'EOF'
+use strict; use IO::Socket::UNIX;
+my ($token, $method, $path) = @ARGV;
+my $body = do { local $/; <STDIN> } // "";
+my $seat = IO::Socket::UNIX->new(Peer => "/run/innos/seat/greeter.sock") or die "connect: $!";
+syswrite $seat, "h";
+my ($byte, $control) = ("\0", "\0" x 24);
+my $iov = pack "P Q", $byte, 1;
+my $message = pack "Q Q P Q P Q Q", 0, 0, $iov, 1, $control, 24, 0;
+my $recvmsg = `uname -m` =~ /x86_64/ ? 47 : 212;
+syscall($recvmsg, fileno($seat), $message, 0) == 1 or die "recvmsg: $!";
+open my $http, "+<&=", unpack("x16 i", $control) or die "fd: $!";
+my $auth = $token eq "-" ? "" : "Authorization: Bearer $token\r\n";
+syswrite $http, "$method /api$path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${auth}Content-Type: application/json\r\nContent-Length: " . length($body) . "\r\n\r\n$body";
+my $answer = do { local $/; <$http> };
+$answer =~ s/^HTTP\S+ (\d+).*?\r\n\r\n//s;
+print $answer;
+exit($1 < 400 ? 0 : 1);
+EOF
+    printf '%s' "${4:-}" | vssh "perl /tmp/api.pl '$1' '$2' '$3'"
+}
+
+unlock_with() {
+    [ "$BOOT" = password ] || fail "$2: expected the password prompt (got: $BOOT)"
+    type_key "$1"
+    local deadline=$((SECONDS + 300))
+    until vssh true 2>/dev/null; do
+        [ $SECONDS -lt $deadline ] || fail "$2: the system didn't come up"
+        sleep 3
+    done
+}
+
+signed_in() {
+    local i
+    for i in $(seq 40); do
+        vssh "systemctl is-active --quiet innos-desktop@$1.service" && return 0
+        sleep 3
+    done
+    return 1
+}
+
+opens() { printf '%s' "$1" | vssh 'cryptsetup open --test-passphrase --key-file=- /dev/disk/by-partlabel/innos' 2>/dev/null; }
+passwords() { vssh 'cryptsetup luksDump --dump-json-metadata /dev/disk/by-partlabel/innos' | grep -c '"type":"innos-password"' || true; }
+
+run_password() {
+    local first="first person password" second="second person password" token people bob
+    vm_start "$ISO"
+    [ "$(wait_boot 900)" = ssh ] || fail "the live USB didn't come up"
+    diskd_client
+    vssh "perl /tmp/diskd.pl '{\"type\":\"install\",\"disk\":\"/dev/vda\",\"how\":{\"kind\":\"erase\"}}'" | grep -q '"ok"' && {
+        sleep 5
+        vssh "perl /tmp/diskd.pl '{\"type\":\"status\"}'" | grep -q '"state":"failed"' || fail "an install without a password started"
+        vssh 'systemctl restart innos-diskd.socket; systemctl stop innos-diskd.service'
+    }
+    ok "installing without a TPM needs a password"
+    install "{\"type\":\"install\",\"disk\":\"/dev/vda\",\"how\":{\"kind\":\"erase\"},\"password\":\"$first\",\"keyboard\":\"fr\"}"
+    ok "install encrypts with the password"
+
+    restart
+    unlock_with "$first" "first start"
+    unlock_log | grep -q "keyboard layout didn't load" && fail "the keyboard layout didn't load: $(unlock_log)"
+    vssh 'grep -q "XKBLAYOUT=\"fr\"" /etc/default/keyboard' || fail "the keyboard layout wasn't saved"
+    vssh 'test ! -e /run/innos/disk-not-sealed && test -e /run/innos/disk-by-password' || fail "the start didn't count as unlocked by password"
+    vssh 'for map in /usr/share/innos/keymaps/*.map; do loadkeys -q -u -C /dev/tty0 "$map" || { echo "$map"; exit 1; }; done; loadkeys -q -u -C /dev/tty0 /usr/share/innos/keymaps/fr.map' ||
+        fail "a keyboard layout doesn't load"
+    ok "the password unlocks the disk, on the chosen keyboard layout"
+
+    local i
+    for i in $(seq 40); do api - GET /desktop/disk-password | grep -q waiting && break || sleep 3; done
+    api - GET /desktop/disk-password | grep -q '"waiting":true' || fail "setup didn't get the password"
+    vssh 'test ! -e /run/innos/disk-password' || fail "the typed password was left behind"
+    token=$(api - POST /setup '{"username":"ada"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])') || fail "setup didn't use the password"
+    [ "$(passwords)" = 1 ] || fail "setup left $(passwords) passwords on the disk"
+    api "$token" POST /people "{\"username\":\"bob\",\"password\":\"$second\",\"role\":\"standard\",\"confirm\":\"$first\"}" || fail "couldn't add bob"
+    [ "$(passwords)" = 2 ] || fail "adding a person didn't add their password to the disk"
+    ok "each person's password unlocks the disk"
+
+    restart
+    unlock_with "$second" "start as the second person"
+    signed_in bob || fail "unlocking didn't sign bob in"
+    ok "unlocking signs that person in"
+
+    restart
+    [ "$BOOT" = password ] || fail "expected the password prompt (got: $BOOT)"
+    type_key
+    i=0
+    until vssh true 2>/dev/null; do i=$((i + 1)); [ $i -lt 60 ] || fail "the recovery key didn't unlock the disk"; sleep 3; done
+    vssh 'test ! -e /run/innos/disk-password' || fail "the recovery key was treated as a password"
+    ok "the recovery key still unlocks the disk"
+
+    token=$(api - POST /login "{\"username\":\"ada\",\"password\":\"$first\"}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])') || fail "ada can't sign in"
+    people=$(api "$token" GET /people)
+    bob=$(printf '%s' "$people" | python3 -c 'import json,sys; print(next(p["id"] for p in json.load(sys.stdin)["people"] if p["name"] == "bob"))') || fail "bob isn't listed: $people"
+    api "$token" DELETE "/people/$bob" || fail "couldn't remove bob"
+    opens "$second" && fail "bob's password still unlocks the disk after removing bob"
+    opens "$first" || fail "ada's password stopped unlocking the disk"
+    ok "removing a person stops their password unlocking the disk"
+
+    api "$token" PUT /machine '{"keyboard":"de"}' || fail "couldn't change the keyboard"
+    vssh 'cryptsetup luksDump --dump-json-metadata /dev/disk/by-partlabel/innos' | grep -q '"layout":"de"' || fail "changing the keyboard didn't reach the unlock screen"
+    ok "changing the keyboard layout changes the unlock screen"
+    vm_stop
+}
+
+run() {
+    local platform=$1
+    TPM=1
+    D=$S/vm-$platform
+    case $platform in
+        x86) ARCH=amd64 PORT=2231 ;;
+        arm64) ARCH=arm64 PORT=2232 ;;
+        arm64-debian) ARCH=arm64 PORT=2233 ;;
+        password) ARCH=arm64 PORT=2234 TPM=0 ;;
+    esac
+    ISO=$S/out-$ARCH/innos-desktop-$ARCH-dev.iso
+    log "$platform"
+    firmware "$platform"
+    [ -f "$D/qemu.pid" ] && vm_kill
+    rm -rf "$D"
+    mkdir -p "$D/tpm"
+    if [ "$platform" = password ]; then
+        cp "$TEMPLATE" "$D/vars.fd"
+        chmod u+w "$D/vars.fd"
+        qemu-img create -q -f qcow2 "$D/disk.qcow2" 40G
+        [ "$(uname -sm)" = "Darwin arm64" ] && ACCEL=hvf
+        run_password
+        return
+    fi
+    # MokManager needs typing at the console, so the MOK is enrolled into the firmware variables directly.
+    fwvars --input "$TEMPLATE" --output "$D/vars.fd" --add-mok "$SHIM_LOCK" "$S/keys/secure-boot.der"
+    qemu-img create -q -f qcow2 "$D/disk.qcow2" 40G
+
+    vm_start "$ISO"
+    [ "$(wait_boot 900)" = ssh ] || fail "the live USB didn't come up"
+    vssh 'mokutil --sb-state' | grep -q "SecureBoot enabled" || fail "Secure Boot is off on the live USB"
+    vssh 'test -e /dev/tpmrm0' || fail "the live USB has no TPM"
+    ok "live USB starts with Secure Boot and a TPM"
+
+    install '{"type":"install","disk":"/dev/vda","how":{"kind":"erase"}}'
     [ "$(vssh 'cryptsetup luksDump /dev/vda3' | grep -c systemd-tpm2)" = 1 ] || fail "the install didn't seal to the TPM"
     vssh 'mkdir -p /tmp/xb && mount -o ro /dev/vda2 /tmp/xb && ls /tmp/xb/EFI/Linux/*.efi >/dev/null; r=$?; umount /tmp/xb; exit $r' ||
         fail "the UKI isn't on the XBOOTLDR partition"

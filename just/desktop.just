@@ -1,6 +1,6 @@
 set working-directory := ".."
 
-desktop_crates := "-p innos-keyring -p innos-portal -p innos-diskd"
+desktop_crates := "-p innos-keyring -p innos-portal -p innos-diskd -p innos-unlock"
 compositor := "--manifest-path crates/innos-compositor/Cargo.toml --target-dir target"
 desktop_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target:/os/target"
 native_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-native-cargo:/cargo -v innos-native-target:/os/crates/innos-ui/target"
@@ -18,6 +18,16 @@ preview server="http://localhost:8090" *args="":
         *) curl -sf -m 3 -o /dev/null "{{server}}/api/status" || { echo "no innos server at {{server}}; start one with: just server up" >&2; exit 1; } ;;
     esac
     cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-desktop-ui -- "{{server}}" {{args}}
+
+# Open one app in its own window: files, store, system, secrets, settings, deploy, terminal or displays. On a Mac it shows the Mac's own files unless you give a server
+app name *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --manifest-path crates/innos-ui/Cargo.toml -p innos-desktop-ui
+    ui=crates/innos-ui/target/debug/innos-desktop-ui
+    if [ "$(uname)" != Darwin ] || [ -n "{{args}}" ]; then exec "$ui" app {{name}} {{args}}; fi
+    case "{{name}}" in deploy|terminal|displays) exec "$ui" app {{name}} ;; esac
+    RUST_LOG="${RUST_LOG:-warn}" cargo run -p innos-desktop --example mac -- "$ui" app {{name}}
 
 [private]
 dev-image:
@@ -62,11 +72,20 @@ iso mode="": dev-image iso-files arm-bins
 arm-bins: dev-image smithay
     mkdir -p image/bin
     docker run --rm {{desktop_mounts}} --entrypoint sh innos-desktop-dev -c \
-        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite image/bin/'
+        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/release/innos-unlock target/tools/bin/xwayland-satellite image/bin/'
     cargo zigbuild --quiet --release --locked -p innos-desktop --bin innos --target aarch64-unknown-linux-musl
     cargo zigbuild --quiet --release --locked -p innos-cli --target aarch64-unknown-linux-musl
     cp target/aarch64-unknown-linux-musl/release/innos target/aarch64-unknown-linux-musl/release/inn image/bin/
     {{just_executable()}} desktop ui-release "$PWD/image/bin" arm64
+
+# Build the ISO for Apple silicon Macs, on Asahi's kernel (dev: with ssh)
+iso-mac mode="": dev-image iso-files arm-bins
+    #!/usr/bin/env bash
+    set -euo pipefail
+    keys=$({{just_executable()}} desktop image-keys "{{mode}}")
+    docker build -q -t innos-desktop-image image >/dev/null
+    docker run --rm --privileged -e INNOS_VARIANT=mac -v "$PWD":/os:ro -v "$PWD/image/out":/out $keys \
+        -v innos-desktop-image-cache-mac:/build/cache innos-desktop-image
 
 # Prints the image build's key mounts. Local builds sign the TPM boot policy with a dev key that only unseals disks installed from your own builds.
 [private]
@@ -108,7 +127,7 @@ pc-bins: smithay
     docker build -q --platform linux/amd64 -t innos-desktop-dev-amd64 docker/desktop >/dev/null
     docker run --rm --platform linux/amd64 -v "$PWD":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target-amd64:/os/target \
         --entrypoint sh innos-desktop-dev-amd64 -c \
-        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/tools/bin/xwayland-satellite image/bin/amd64/'
+        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/release/innos-unlock target/tools/bin/xwayland-satellite image/bin/amd64/'
     cargo zigbuild --quiet --release --locked -p innos-desktop --bin innos --target x86_64-unknown-linux-musl
     cargo zigbuild --quiet --release --locked -p innos-cli --target x86_64-unknown-linux-musl
     cp target/x86_64-unknown-linux-musl/release/innos target/x86_64-unknown-linux-musl/release/inn image/bin/amd64/
@@ -127,7 +146,7 @@ push host="innos.local": iso-files pc-bins
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp -R image/layer/. "$stage/"
-    for bin in innos-desktop innos-desktop-ui innos-keyring innos-portal innos-diskd xwayland-satellite innos inn; do
+    for bin in innos-desktop innos-desktop-ui innos-keyring innos-portal innos-diskd innos-unlock xwayland-satellite innos inn; do
         install -m 0755 "image/bin/amd64/$bin" "$stage/usr/local/bin/$bin"
     done
     install -m 0644 image/bin/innos.service "$stage/etc/systemd/system/innos.service"

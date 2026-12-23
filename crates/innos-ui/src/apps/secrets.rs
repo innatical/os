@@ -280,6 +280,7 @@ impl Secrets {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let status = crate::data::query::<crate::data::SecretsStatus>(cx);
         crate::data::refresh::<crate::data::SecretsStatus>(cx);
+        crate::sync::on(&["cloud"], cx, |this, cx| this.check_signed_in(cx));
         cx.observe(&status, |this, _, cx| {
             this.load(cx);
             this.check_signed_in(cx);
@@ -1007,7 +1008,7 @@ impl Render for Secrets {
             .flex()
             .flex_col()
             .flex_grow(1.)
-            .child(split(cx.entity_id(), nav, body, &theme, cx))
+            .child(split(cx.entity_id(), "secrets", nav, body, &theme, cx))
     }
 }
 

@@ -35,6 +35,8 @@ pub struct Hello {
     pub seals: bool,
     #[serde(default)]
     pub login_rules: bool,
+    #[serde(default)]
+    pub leases: bool,
 }
 
 #[derive(Default)]
@@ -62,6 +64,7 @@ impl Cluster {
             holding: *self.gate.borrow(),
             seals: true,
             login_rules: true,
+            leases: true,
         })
     }
 
@@ -269,6 +272,7 @@ pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
                 match reply {
                     Some(Ok(hello)) if hello.node == id => {
                         accepted += 1;
+                        cluster.leases.heard(id, hello.leases);
                         peer.hello = Some((hello, Instant::now()));
                         peer.failing = None;
                     }

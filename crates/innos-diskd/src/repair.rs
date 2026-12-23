@@ -14,12 +14,13 @@ use crate::{
     image::{self, Image},
     install::{self, DISK, Job, Kind, MAPPER, MEDIUM, Status},
     luks::{self, Secret},
+    passwords,
     run::{Result, attempt, output, run},
 };
 
 const BOOT_DIR: &str = "/run/innos/repair-boot";
 const ESP_DIR: &str = "/run/innos/repair-esp";
-const CARRIED: [&str; 16] = [
+const CARRIED: [&str; 17] = [
     "var/lib/innos",
     "var/lib/bluetooth",
     "etc/innos",
@@ -28,6 +29,7 @@ const CARRIED: [&str; 16] = [
     "etc/hostname",
     "etc/localtime",
     "etc/timezone",
+    "etc/default/keyboard",
     "etc/default/locale",
     "etc/passwd",
     "etc/shadow",
@@ -45,6 +47,9 @@ pub struct Found {
     pub usb: String,
     pub newer: bool,
     pub older: bool,
+    /// Whether a password opens it, and the layout it was chosen on.
+    pub password: bool,
+    pub keyboard: Option<String>,
 }
 
 pub fn usb_version() -> Result<String> {
@@ -62,7 +67,7 @@ fn find(partition: &str) -> Result<Install> {
         .ok_or_else(|| "That install is gone.".into())
 }
 
-/// Encrypted installs only open with the recovery key here: the TPM is sealed to the installed boot chain, never this USB.
+/// Encrypted installs only open with a password or the recovery key here: the TPM is sealed to the installed boot chain, never this USB.
 fn open(
     install: &Install,
     recovery_key: Option<&Secret>,
@@ -89,6 +94,8 @@ pub fn inspect(partition: &str, recovery_key: Option<&Secret>) -> Result<Found> 
     let install = find(partition)?;
     let usb = usb_version()?;
     install::teardown();
+    let password = install.encrypted && !passwords::slots(partition).is_empty();
+    let keyboard = passwords::layout(partition).filter(|_| password);
     let Some(device) = open(&install, recovery_key, true)? else {
         return Ok(Found {
             locked: true,
@@ -96,6 +103,8 @@ pub fn inspect(partition: &str, recovery_key: Option<&Secret>) -> Result<Found> 
             usb,
             newer: false,
             older: false,
+            password,
+            keyboard,
         });
     };
     let result = mount(&device, true).map(|()| image::versions(DISK));
@@ -108,6 +117,8 @@ pub fn inspect(partition: &str, recovery_key: Option<&Secret>) -> Result<Found> 
         older: newest.is_some_and(|n| usb < *n),
         versions,
         usb,
+        password,
+        keyboard,
     })
 }
 
@@ -207,6 +218,8 @@ fn repair(job: &Job, partition: &str, recovery_key: Option<&Secret>, reset: bool
     let fstype = output("blkid", &["-p", "-s", "TYPE", "-o", "value", &boot]).unwrap_or_default();
     if fstype.trim() == "vfat" {
         let _ = attempt("fsck.vfat", &["-a", &boot]);
+    } else if boot == esp {
+        return Err("This Mac's EFI partition is damaged, so it was left alone.".into());
     } else {
         run("mkfs.vfat", &["-F", "32", "-n", "INNOS-BOOT", &boot])?;
         run(
@@ -231,6 +244,7 @@ fn repair(job: &Job, partition: &str, recovery_key: Option<&Secret>, reset: bool
     let source = boot::Source::Layers(&layers);
     let windows = Path::new(&format!("{ESP_DIR}/EFI/Microsoft/Boot/bootmgfw.efi")).exists();
     boot::install_loader(&source, ESP_DIR, !windows || boot::has_fallback(ESP_DIR))?;
+    boot::install_device_trees(&source, ESP_DIR)?;
     boot::install_uki(&source, BOOT_DIR, &usb)?;
     boot::boot_entry(
         &install.disk,

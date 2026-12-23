@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use api::LookPrefs;
 use gpui::App;
@@ -38,14 +38,14 @@ pub type Store = Rc<dyn Fn(&str, Option<String>)>;
 
 pub const LOOK_KEY: &str = "innos-desktop-look";
 pub const MODE_KEY: &str = "inn-ui-theme";
-pub const SIDEBAR_KEY: &str = "innos-sidebar-width";
+pub const SIDEBAR_KEY: &str = "innos-sidebar-widths";
 
 pub struct Prefs {
     pub look: LookPrefs,
     pub mode: Mode,
     pub system_dark: bool,
     pub on_desktop: bool,
-    pub sidebar: Option<f32>,
+    pub sidebars: HashMap<String, f32>,
     onboarding: Option<Theme>,
     store: Store,
 }
@@ -59,14 +59,14 @@ impl Prefs {
             mode,
             system_dark,
             on_desktop,
-            sidebar: None,
+            sidebars: HashMap::new(),
             onboarding: None,
             store,
         }
     }
 
     pub fn with_sidebar(mut self, saved: Option<&str>) -> Self {
-        self.sidebar = saved.and_then(|w| w.parse().ok());
+        self.sidebars = saved.and_then(|w| serde_json::from_str(w).ok()).unwrap_or_default();
         self
     }
 
@@ -121,7 +121,7 @@ pub fn adopt_look(look: LookPrefs, cx: &mut App) {
     if let Ok(text) = serde_json::to_string(&look) {
         (prefs.store)(LOOK_KEY, Some(text));
     }
-    let redraw = prefs.look.clock24 != look.clock24 || prefs.look.greeting != look.greeting;
+    let redraw = prefs.look.clock24 != look.clock24 || prefs.look.greeting != look.greeting || prefs.look.favorites != look.favorites;
     crate::format::set_clock24(look.clock24);
     if let Some(mode) = look.mode.as_deref().and_then(Mode::named) {
         prefs.mode = mode;
@@ -148,14 +148,14 @@ pub fn set_look(change: impl FnOnce(&mut LookPrefs), cx: &mut App) {
     }
 }
 
-pub fn set_sidebar(width: f32, save: bool, cx: &mut App) {
+pub fn set_sidebar(app: &str, width: f32, save: bool, cx: &mut App) {
     if !cx.has_global::<Prefs>() {
         return;
     }
     let prefs = cx.global_mut::<Prefs>();
-    prefs.sidebar = Some(width);
-    if save {
-        (prefs.store)(SIDEBAR_KEY, Some(width.to_string()));
+    prefs.sidebars.insert(app.to_owned(), width);
+    if save && let Ok(text) = serde_json::to_string(&prefs.sidebars) {
+        (prefs.store)(SIDEBAR_KEY, Some(text));
     }
 }
 

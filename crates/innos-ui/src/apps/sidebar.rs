@@ -58,22 +58,28 @@ pub const STACK: f32 = 640.0;
 pub const MIN_WIDTH: f32 = 176.0;
 const MAX_WIDTH: f32 = 360.0;
 const WIDTH: f32 = 224.0;
-pub const GAP: f32 = 6.0;
+/// The space on each side of the sidebar, the same as around the sheet.
+pub const GAP: f32 = 12.0;
+/// How far the sidebar reaches into the window's 20px padding, leaving [`GAP`].
+pub const OUTSET: f32 = 20.0 - GAP;
+/// Where a window's title starts beside a sidebar, in line with its icons.
+pub const TITLE: f32 = GAP + 14.0;
 
-pub fn width(cx: &App) -> f32 {
+pub fn width(app: &str, cx: &App) -> f32 {
     cx.try_global::<Prefs>()
-        .and_then(|p| p.sidebar)
+        .and_then(|p| p.sidebars.get(app).copied())
         .unwrap_or(WIDTH)
         .clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
 #[derive(Default)]
-struct Grip(Option<(Pixels, f32)>);
+struct Grip(Option<(SharedString, Pixels, f32)>);
 
 impl Global for Grip {}
 
 /// A handle filling the gap that starts `left` from the row's content edge, for dragging the sidebar wider.
-pub fn grip(left: f32, cx: &App) -> AnyElement {
+pub fn grip(app: impl Into<SharedString>, left: f32, cx: &App) -> AnyElement {
+    let app: SharedString = app.into();
     let dragging = cx.try_global::<Grip>().is_some_and(|g| g.0.is_some());
     div()
         .id("sidebar-grip")
@@ -83,9 +89,9 @@ pub fn grip(left: f32, cx: &App) -> AnyElement {
         .left(px(left + GAP / 2. - 6.))
         .w(px(12.))
         .cursor(CursorStyle::ResizeLeftRight)
-        .on_mouse_down(MouseButton::Left, |event, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
-            cx.set_global(Grip(Some((event.position.x, width(cx)))));
+            cx.set_global(Grip(Some((app.clone(), event.position.x, width(&app, cx)))));
             window.refresh();
         })
         .when(dragging, |el| {
@@ -98,19 +104,22 @@ pub fn grip(left: f32, cx: &App) -> AnyElement {
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            let Some((grab, from)) = cx.try_global::<Grip>().and_then(|g| g.0) else {
+                            let Some((app, grab, from)) = cx.try_global::<Grip>().and_then(|g| g.0.clone()) else {
                                 return;
                             };
                             let to = (from + f32::from(event.position.x - grab)).clamp(MIN_WIDTH, MAX_WIDTH);
-                            prefs::set_sidebar(to, false, cx);
+                            prefs::set_sidebar(&app, to, false, cx);
                             window.refresh();
                         });
                         window.on_mouse_event(|_: &MouseUpEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Bubble || cx.try_global::<Grip>().is_none_or(|g| g.0.is_none()) {
+                            if phase != DispatchPhase::Bubble {
                                 return;
                             }
+                            let Some((app, ..)) = cx.try_global::<Grip>().and_then(|g| g.0.clone()) else {
+                                return;
+                            };
                             cx.set_global(Grip(None));
-                            prefs::set_sidebar(width(cx), true, cx);
+                            prefs::set_sidebar(&app, width(&app, cx), true, cx);
                             window.refresh();
                         });
                     },
@@ -130,6 +139,7 @@ impl Global for Stacks {}
 #[derive(Default)]
 struct Stack {
     narrow: bool,
+    beside: bool,
     page: Option<SharedString>,
     shown: bool,
     list: Point<Pixels>,
@@ -181,6 +191,25 @@ pub(crate) fn forget(owner: EntityId, cx: &mut App) {
     }
 }
 
+/// Whether the window's sidebar is showing next to its page.
+pub(crate) fn beside(owner: EntityId, cx: &App) -> bool {
+    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).is_some_and(|s| s.beside && !s.narrow)
+}
+
+fn mark(owner: EntityId) -> impl IntoElement {
+    canvas(
+        move |_, window, cx| {
+            let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
+            if !std::mem::replace(&mut stack.beside, true) {
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+}
+
 fn listing(owner: EntityId, cx: &App) -> bool {
     cx.try_global::<Stacks>()
         .and_then(|s| s.0.get(&owner))
@@ -210,13 +239,21 @@ pub fn nav_item(
     })
 }
 
-pub fn split(owner: EntityId, sidebar: Vec<AnyElement>, body: AnyElement, theme: &Theme, cx: &App) -> AnyElement {
-    split_with(owner, sidebar, body, true, theme, cx)
+pub fn split(
+    owner: EntityId,
+    app: &str,
+    sidebar: Vec<AnyElement>,
+    body: AnyElement,
+    theme: &Theme,
+    cx: &App,
+) -> AnyElement {
+    split_with(owner, app, sidebar, body, true, theme, cx)
 }
 
 /// Like [`split`], but the body sits straight on the window instead of on a sheet when `sheet` is false.
 pub fn split_with(
     owner: EntityId,
+    app: &str,
     sidebar: Vec<AnyElement>,
     body: AnyElement,
     sheet: bool,
@@ -248,14 +285,15 @@ pub fn split_with(
     if narrow {
         return div().flex().flex_grow(1.).when(sheet, |el| el.ml(px(-8.))).child(panel).into_any_element();
     }
-    let width = width(cx);
+    let width = width(app, cx);
     div()
         .relative()
         .flex()
         .flex_grow(1.)
         .gap_x(px(GAP))
+        .child(mark(owner))
         .child(
-            div().flex_none().self_start().ml(px(-14.)).child(sticky(
+            div().flex_none().self_start().ml(px(-OUTSET)).child(sticky(
                 "sidebar",
                 div().flex().flex_col().gap_1().w(px(width)).pb_4().children(sidebar),
                 BAR,
@@ -263,7 +301,7 @@ pub fn split_with(
             )),
         )
         .child(panel)
-        .child(grip(width - 14., cx))
+        .child(grip(app.to_owned(), width - OUTSET, cx))
         .into_any_element()
 }
 

@@ -4,7 +4,7 @@ use innos::{
     api::Extra,
     daemon::{self, Base, Failure},
 };
-use innos_desktop::{bluetooth, disk, follow, network, power, role, ui, vault::CloudLink};
+use innos_desktop::{bluetooth, disk, follow, network, power, role, sandbox, ui, vault::CloudLink};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -17,6 +17,7 @@ async fn run(args: Vec<String>) -> Result<(), Failure> {
     base.vaults.seal_people();
     tokio::spawn(ui::keep_updated(base.data_dir.clone(), ui::UPDATES.into()));
     follow::start();
+    sandbox::open_service();
     let server = base.server(Arc::new(role::Desktop::new()));
     let extra = Extra {
         api: role::routes(server.clone())

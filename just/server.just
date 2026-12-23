@@ -65,6 +65,7 @@ deploy server:
     #!/usr/bin/env bash
     set -euo pipefail
     arch=$(ssh "{{server}}" uname -m)
+    ./scripts/base2histogram.sh
     dirty=$(git diff --quiet HEAD -- || echo .dirty)
     export INNOS_VERSION="$(cargo pkgid --offline -p innos-core | sed 's/.*[#@]//')-dev.$(git rev-parse --short HEAD)$dirty"
     ./scripts/web.sh web target/server-ui-dev

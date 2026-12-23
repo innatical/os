@@ -210,6 +210,17 @@ pub enum Request {
     },
     DefaultApps,
     SetDefaultApp { kind: String, id: String },
+    /// Answers with a list of [`AppPermissions`], as do the two after it.
+    Permissions,
+    /// Without a yes or a no, the app asks again.
+    SetPermission {
+        app: String,
+        what: String,
+        #[serde(default)]
+        allow: Option<bool>,
+    },
+    ForgetApp { app: String },
+    EndApp { app: String },
     Keys,
     SetKeys {
         #[serde(default)]
@@ -229,6 +240,8 @@ pub enum Request {
     ClipboardImage { id: u64 },
     /// Opens the file picker. Answers with a [`Picked`], or null if it was cancelled.
     PickFiles(Pick),
+    /// From a permission window: what the person said.
+    Permit { id: u64, allow: bool },
     /// From a picker window: what was chosen, or nothing if it was cancelled.
     Picked {
         id: u64,
@@ -334,8 +347,132 @@ pub struct Picked {
     pub filter: Option<usize>,
 }
 
-/// Where other programs in the session, like the desktop portal, ask the compositor for a picker.
-pub const PICKER_SOCKET: &str = "innos-desktop-picker.sock";
+/// All that `innos-portal` can ask the compositor for.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PortalRequest {
+    /// Opens the file picker. Answers with a [`Picked`], or null if it was cancelled.
+    PickFiles(Pick),
+    /// Closes the picker that the request numbered `pick` opened.
+    CancelPick { pick: u64 },
+}
+
+/// One of an app's arguments. A file the person opened may be somewhere else for a confined app, so its
+/// place is kept until that's known.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Argument {
+    Text(String),
+    File,
+    FileUri,
+}
+
+impl Argument {
+    pub fn fill(self, file: &str) -> String {
+        match self {
+            Self::Text(text) => text,
+            Self::File => file.to_owned(),
+            Self::FileUri => file_uri(file),
+        }
+    }
+}
+
+fn file_uri(path: &str) -> String {
+    let mut uri = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+/// What the desktop tells `innos-confine`, a line of JSON each.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToConfined {
+    /// The first message. `wayland` names the socket the app's windows come through. `opening` is a file
+    /// the person opened with the app, which gets that one file.
+    Start {
+        path: String,
+        args: Vec<Argument>,
+        opening: Option<String>,
+        wayland: String,
+    },
+    /// Instead of starting something, answers with what each of the person's apps may do. The next two do too,
+    /// after their change.
+    Permissions,
+    /// Without a yes or a no, the app asks again.
+    Decide { app: String, what: String, allow: Option<bool> },
+    Forget { app: String },
+    /// Answers the last [`FromConfined::Ask`]. Without a yes or a no, it's refused but asked again next time.
+    Answer { allow: Option<bool> },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromConfined {
+    Started { app: String, publisher: Option<Publisher> },
+    /// Before it starts: is this another version of the app called `name`?
+    Same { name: String },
+    Permissions { apps: Vec<AppPermissions> },
+    /// The app has something open in a folder it was just refused, which it keeps until it ends.
+    Kept { what: String },
+    /// The app is paused until this is answered. `what` is one of the person's folders, like `Documents`.
+    Ask { what: String },
+    Failed { error: String },
+}
+
+/// Who an app says made it, like `acme.com` or `github.com/acme/editor`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Publisher {
+    pub name: String,
+    /// Whether they say the same.
+    pub vouched: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct AppPermissions {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub publisher: Option<Publisher>,
+    pub answers: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    pub running: bool,
+    /// Refused folders that it still has something open in.
+    #[serde(default)]
+    pub kept: Vec<String>,
+}
+
+/// What a permission window asks, in its route.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Permission {
+    pub id: u64,
+    pub app: String,
+    #[serde(default)]
+    pub publisher: Option<Publisher>,
+    pub about: Question,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Question {
+    Folder(String),
+    /// Whether it's another version of the app with this name.
+    Same(String),
+}
+
+/// What `innos-portal` tells apps about the desktop. It arrives as an event at the start and whenever it changes.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct PortalState {
+    /// Nothing until the desktop UI has started.
+    pub look: Option<Look>,
+    /// Whether any display has HDR on.
+    pub hdr: bool,
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 pub struct Brightness {
@@ -572,6 +709,9 @@ pub struct FrameState {
 pub struct Look {
     pub accent: String,
     pub dark: bool,
+    /// The accent as sRGB, from 0 to 1.
+    #[serde(default)]
+    pub color: Option<[f32; 3]>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

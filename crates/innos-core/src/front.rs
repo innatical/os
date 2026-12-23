@@ -123,6 +123,12 @@ impl Front {
                         Some(revoked.clone()),
                     ));
                 }
+                seats::NEW_PROGRAM => {
+                    let Seat::User(person) = &seat else { return };
+                    if let Err(error) = crate::seat::start_program(person, kept) {
+                        tracing::warn!(%error, "couldn't start a program for the desktop");
+                    }
+                }
                 _ => return,
             }
         }

@@ -392,12 +392,13 @@ fn follow_look(cx: &mut gpui::App) {
 fn send_chrome(cx: &gpui::App) {
     let theme = *cx.global::<crate::theme::Theme>();
     let rgba = |c: crate::color::Color| [c.r, c.g, c.b, c.a];
+    let accent = theme.accent.color;
     compositor::send(
         serde_json::json!({
             "type": "chrome",
             "panel": rgba(theme.panel),
             "border": rgba(theme.foreground.alpha(0.1)),
-            "look": { "accent": cx.global::<crate::prefs::Prefs>().look.accent, "dark": theme.dark },
+            "look": { "accent": cx.global::<crate::prefs::Prefs>().look.accent, "dark": theme.dark, "color": [accent.r, accent.g, accent.b] },
         }),
         cx,
     );
@@ -620,7 +621,7 @@ impl Home {
             .into_iter()
             .flatten()
             .filter(|w| w["view"].as_bool() == Some(true))
-            .filter(|w| !w["key"].as_str().is_some_and(|k| k.starts_with("picker/")))
+            .filter(|w| !w["key"].as_str().is_some_and(|k| k.starts_with("picker/") || k.starts_with("permission/")))
             .map(|w| {
                 serde_json::json!({
                     "key": w["key"],

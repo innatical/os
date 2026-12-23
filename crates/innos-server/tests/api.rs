@@ -1876,6 +1876,23 @@ async fn keeps_each_persons_home_screen() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn first_secrets_saved_together_share_one_vault() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let bodies: Vec<_> = (0..16)
+        .map(|i| json!({ "name": format!("S{i}"), "value": "x" }))
+        .collect();
+    let saves = bodies
+        .iter()
+        .map(|body| server.call("POST", "/api/secrets/server", &token, body.clone()));
+    for (status, reply) in futures_util::future::join_all(saves).await {
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+    let (_, listed) = server.get("/api/secrets/server", &token).await;
+    assert_eq!(listed.as_array().unwrap().len(), 16, "{listed}");
+}
+
 #[tokio::test]
 async fn admins_start_a_cluster_and_get_a_join_token() {
     let server = harness().await;

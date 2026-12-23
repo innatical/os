@@ -1,23 +1,27 @@
-//! The desktop portal's file chooser for innaticalOS, so Linux apps open and save files with the
-//! desktop's own picker. It hands each request to the compositor, which shows the picker window.
+//! What Linux apps get from innaticalOS over the session bus: its file picker and accent through the
+//! desktop portal, and `com.innatical.os` for what only innaticalOS has. The compositor starts it.
 
-use std::path::PathBuf;
+mod caller;
+mod display;
+mod link;
+mod settings;
 
-use innos_desktop_protocol::{PICKER_SOCKET, Pick, PickFilter, PickMode, Picked};
+use std::{path::PathBuf, sync::Arc};
+
+use innos_desktop_protocol::{Pick, PickFilter, PickMode, Picked, PortalState};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-    sync::oneshot,
-};
+use tokio::sync::{oneshot, watch};
 use zbus::{
-    DeserializeDict, ObjectPath, ObjectServer, OwnedObjectPath, SerializeDict, Type, connection,
-    interface,
+    Connection, DeserializeDict, ObjectPath, ObjectServer, OwnedObjectPath, SerializeDict, Type,
+    connection, interface, object_server::SignalEmitter,
 };
+
+use crate::{display::Display, link::Link, settings::Settings};
 
 const NAME: &str = "org.freedesktop.impl.portal.desktop.innos";
 const PATH: &str = "/org/freedesktop/portal/desktop";
+const OS_NAME: &str = "com.innatical.os";
+const OS_PATH: &str = "/com/innatical/os";
 const SUCCESS: u32 = 0;
 const CANCELLED: u32 = 1;
 const FAILED: u32 = 2;
@@ -123,37 +127,6 @@ fn split(path: &str) -> (String, String) {
     }
 }
 
-async fn ask(pick: &Pick) -> Result<Option<Picked>, String> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("no XDG_RUNTIME_DIR")?;
-    let mut stream = UnixStream::connect(PathBuf::from(dir).join(PICKER_SOCKET))
-        .await
-        .map_err(|e| format!("the desktop isn't running: {e}"))?;
-    let mut body = serde_json::to_value(pick).map_err(|e| e.to_string())?;
-    body["type"] = json!("pick_files");
-    let mut line = json!({ "seq": 1, "body": body }).to_string();
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut reply = String::new();
-    BufReader::new(stream)
-        .read_line(&mut reply)
-        .await
-        .map_err(|e| e.to_string())?;
-    let reply: serde_json::Value =
-        serde_json::from_str(&reply).map_err(|e| format!("the desktop answered oddly: {e}"))?;
-    if let Some(error) = reply.get("error") {
-        return Err(error.as_str().unwrap_or("the desktop said no").to_owned());
-    }
-    match reply.get("ok") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(ok) => serde_json::from_value(ok.clone())
-            .map(Some)
-            .map_err(|e| e.to_string()),
-    }
-}
-
 /// The request object the portal can close while the picker is open, which cancels it.
 struct Request {
     cancel: Option<oneshot::Sender<()>>,
@@ -169,6 +142,7 @@ impl Request {
 }
 
 async fn run(
+    link: &Link,
     server: &ObjectServer,
     handle: OwnedObjectPath,
     pick: Pick,
@@ -183,9 +157,8 @@ async fn run(
         )
         .await
         .is_ok();
-    // Dropping the connection makes the compositor close the picker.
     let answer = tokio::select! {
-        answer = ask(&pick) => answer,
+        answer = link.pick(pick) => answer,
         _ = cancelled => Ok(None),
     };
     if served {
@@ -256,7 +229,9 @@ fn base(title: &str, options: &Options, mode: PickMode) -> (Pick, Vec<Filter>) {
     (pick, given)
 }
 
-struct FileChooser;
+struct FileChooser {
+    link: Arc<Link>,
+}
 
 #[interface(name = "org.freedesktop.impl.portal.FileChooser")]
 impl FileChooser {
@@ -277,7 +252,7 @@ impl FileChooser {
         };
         let (mut pick, given) = base(title, &options, mode);
         pick.multiple = options.multiple == Some(true);
-        let answer = run(server, handle.into(), pick).await;
+        let answer = run(&self.link, server, handle.into(), pick).await;
         finish(answer, &given, |paths| {
             paths.iter().map(|p| uri(p)).collect()
         })
@@ -300,7 +275,7 @@ impl FileChooser {
             pick.folder = Some(tilde(&folder));
             pick.name = Some(name);
         }
-        let answer = run(server, handle.into(), pick).await;
+        let answer = run(&self.link, server, handle.into(), pick).await;
         finish(answer, &given, |paths| {
             paths.iter().take(1).map(|p| uri(p)).collect()
         })
@@ -325,7 +300,7 @@ impl FileChooser {
         let (mut pick, _) = base(title, &options, PickMode::Folder);
         pick.filters.clear();
         pick.filter = None;
-        let answer = run(server, handle.into(), pick).await;
+        let answer = run(&self.link, server, handle.into(), pick).await;
         finish(answer, &[], |folders| {
             let Some(folder) = folders.first() else {
                 return Vec::new();
@@ -344,6 +319,25 @@ impl FileChooser {
     }
 }
 
+/// Tells apps what changed, from whatever they could have read when it was served.
+async fn follow(
+    connection: &Connection,
+    mut state: watch::Receiver<PortalState>,
+) -> zbus::Result<()> {
+    let portal = SignalEmitter::new(connection, PATH)?;
+    let os = SignalEmitter::new(connection, OS_PATH)?;
+    let mut before = PortalState::default();
+    loop {
+        let now = state.borrow_and_update().clone();
+        settings::changed(&portal, &before, &now).await?;
+        display::changed(connection, &os, &before, &now).await?;
+        before = now;
+        if state.changed().await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -352,13 +346,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let _connection = connection::Builder::session()
+    // The session's apps run as the same user, so they mustn't be able to take the connection over.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let (link, desktop) = Link::new(link::passed()?)?;
+    let mut state = link.state();
+    let desktop = tokio::spawn(desktop);
+    // Apps shouldn't see the names before there's something true to tell them.
+    if state.changed().await.is_err() {
+        return Ok(());
+    }
+    let connection = connection::Builder::session()
+        .serve_at(PATH, FileChooser { link })
+        .serve_at(PATH, Settings::new(state.clone()))
+        .serve_at(OS_PATH, Display::new(state.clone()))
         .name(NAME)
-        .serve_at(PATH, FileChooser)
+        .name(OS_NAME)
         .build()
         .await?;
-    tracing::info!("serving {NAME}");
-    std::future::pending::<()>().await;
+    tracing::info!("serving {NAME} and {OS_NAME}");
+    tokio::select! {
+        ended = desktop => ended?,
+        told = follow(&connection, state) => told?,
+    }
     Ok(())
 }
 

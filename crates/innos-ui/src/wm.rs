@@ -206,6 +206,7 @@ pub struct Win {
     pub fullscreen: bool,
     pub view: AnyView,
     pub chrome: Option<Chrome>,
+    pub tools: Option<AnyView>,
     pub scroll: ScrollHandle,
     /// Where the window is drawn: x, y, width, height, opacity, and how far below its place it is.
     motion: Tween<6>,
@@ -229,6 +230,8 @@ pub struct Opened {
     pub icon: DockIcon,
     pub view: AnyView,
     pub chrome: Option<Chrome>,
+    /// Buttons beside the window controls, for windows without their own [`Chrome`].
+    pub tools: Option<AnyView>,
 }
 
 struct Drag {
@@ -517,6 +520,7 @@ impl WindowManager {
             icon,
             view,
             chrome,
+            tools,
         }) = (self.opener)(key, window, cx)
         else {
             return;
@@ -543,6 +547,7 @@ impl WindowManager {
             fullscreen: false,
             view,
             chrome,
+            tools,
             scroll: ScrollHandle::new(),
             motion,
             launch: origin.map(|from| Launch { from, start: now }),
@@ -678,7 +683,7 @@ impl WindowManager {
             return;
         }
         if event.click_count == 2 {
-            if !win.key.starts_with("picker#") && !self.standalone.as_ref().is_some_and(|s| s.child) {
+            if !win.key.starts_with("picker#") && !win.key.starts_with("permission#") && !self.standalone.as_ref().is_some_and(|s| s.child) {
                 self.toggle_max(&key, cx);
             }
             return;
@@ -970,7 +975,8 @@ impl WindowManager {
         };
         let p = if large { (offset / TRAVEL).clamp(0.0, 1.0) } else { 1.0 };
         let lerp = |large: f32, small: f32| large + (small - large) * p;
-        let dialog = win.key.starts_with("picker#");
+        let asks = win.key.starts_with("permission#");
+        let dialog = asks || win.key.starts_with("picker#");
         let child = self.standalone.as_ref().is_some_and(|s| s.child);
         let controls = div()
             .absolute()
@@ -981,7 +987,7 @@ impl WindowManager {
             .rounded_full()
             .child(div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(CONTROL / 2.0)))))
             .child(div().absolute().inset_0().rounded_full().bg(quiet).border_1().border_color(edge))
-            .when(!child, |el| {
+            .when(!child && !asks, |el| {
                 el.child(control("minimize", "icons/window-minimize.svg", false).on_click({
                     let (this, key) = (this.clone(), key.clone());
                     move |_, _, cx| {
@@ -1085,8 +1091,12 @@ impl WindowManager {
                     let _ = this.update(cx, |_, cx| cx.notify());
                 })
         });
-        let header = match &win.chrome {
-            Some(chrome) => header
+        let bar = match &win.chrome {
+            Some(chrome) => Some(&chrome.toolbar),
+            None => win.tools.as_ref().filter(|_| p >= 1.0),
+        };
+        let header = match bar {
+            Some(bar) => header
                 .h(px(BAR))
                 .when(page.is_some(), |el| el.pl(px(52.)))
                 .pr(px(if dialog { 20. } else if child { 60. } else { 128. }))
@@ -1100,7 +1110,7 @@ impl WindowManager {
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .child(chrome.toolbar.clone()),
+                        .child(bar.clone()),
                 ),
             None => header.h(px(lerp(HEADER, BAR))).child(
                 title
@@ -1111,7 +1121,10 @@ impl WindowManager {
                     .text_size(px(lerp(44.0, 24.0)))
                     .line_height(px(lerp(48.4, 28.0)))
                     .pb(px(lerp(12.0, 4.0))),
-            ),
+            )
+            .children(win.tools.clone().map(|tools| {
+                div().absolute().top_0().right(px(128.)).h(px(BAR)).flex().items_center().child(tools)
+            })),
         };
         // A sidebar scrolls on its own, so windows without a toolbar always blur what passes under the bar.
         let scrolled = !collapsed

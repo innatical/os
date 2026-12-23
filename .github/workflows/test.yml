@@ -30,6 +30,7 @@ jobs:
           key: rust-${{ hashFiles('Cargo.lock', 'crates/innos-sdk/Cargo.lock', 'apps/*/Cargo.lock') }}
           restore-keys: rust-
       - run: apps/build.sh
+      - run: scripts/base2histogram.sh
       - run: cargo test --locked
       - run: cargo test --locked -p innos-desktop
       - run: cargo test --locked -p innos-core --no-default-features

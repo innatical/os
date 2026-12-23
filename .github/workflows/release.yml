@@ -242,13 +242,14 @@ jobs:
       - name: Build the desktop
         run: |
           sh scripts/smithay.sh
+          sh scripts/base2histogram.sh
           docker build -q -t innos-desktop-dev docker/desktop
           mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
           version=${TAG#v}
           export INNOS_VERSION=${version%%+*}
           docker run --rm -v "$PWD":/os -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/os/target \
             -e BIN -e INNOS_VERSION --entrypoint sh innos-desktop-dev -c \
-            'cargo build --release --locked -p innos-keyring -p innos-portal -p innos-diskd -p innos-unlock && cargo build --release --locked --manifest-path crates/innos-compositor/Cargo.toml --target-dir target && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/release/innos-unlock target/tools/bin/xwayland-satellite "$BIN/"'
+            'cargo build --release --locked -p innos-keyring -p innos-portal -p innos-diskd -p innos-unlock -p innos-confine && cargo build --release --locked --manifest-path crates/innos-compositor/Cargo.toml --target-dir target && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/release/innos-unlock target/release/innos-confine target/tools/bin/xwayland-satellite "$BIN/"'
       - name: Restore the base image
         run: |
           docker build -q -t innos-desktop-image image
@@ -395,7 +396,7 @@ jobs:
           version=${version%%-*}
           crates=
           [ "$SERVER" != success ] || crates="$crates innos-core innos-server innos-cli"
-          [ "$DESKTOP" != success ] || crates="$crates innos-core innos-desktop innos-keyring innos-portal innos-diskd innos-unlock innos-compositor"
+          [ "$DESKTOP" != success ] || crates="$crates innos-core innos-desktop innos-keyring innos-portal innos-diskd innos-unlock innos-confine innos-compositor"
           [ "$INSTALLER" != success ] || crates="$crates innos-installer"
           [ "$UI" != success ] || crates="$crates innos-desktop-ui innos-server-ui"
           bump=

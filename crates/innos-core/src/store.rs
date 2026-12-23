@@ -1,8 +1,8 @@
-use std::{path::Path, time::Duration};
+use std::{path::Path, pin::Pin, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    SqlitePool,
+    Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use uuid::Uuid;
@@ -50,7 +50,23 @@ pub enum Cell {
     Int(i64),
     Real(f64),
     Text(String),
+    #[serde(with = "encoded")]
     Blob(Vec<u8>),
+}
+
+mod encoded {
+    use base64::{Engine, display::Base64Display, prelude::BASE64_STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(&Base64Display::new(bytes, &BASE64_STANDARD))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        BASE64_STANDARD
+            .decode(String::deserialize(from)?)
+            .map_err(D::Error::custom)
+    }
 }
 
 impl From<&str> for Cell {
@@ -77,7 +93,7 @@ impl From<&[u8]> for Cell {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Touched {
     pub table: &'static str,
     pub column: &'static str,
@@ -85,12 +101,33 @@ pub struct Touched {
 }
 
 
+impl Touched {
+    pub fn new(table: &'static str, column: &'static str, value: impl Into<Cell>) -> Self {
+        Self {
+            table,
+            column,
+            value: value.into(),
+        }
+    }
+}
+
+/// A cluster that settles which of several servers adds something first.
+pub trait Sharer: Send + Sync {
+    /// Offers what `tx` wrote to the cluster, or hands `tx` back if there isn't one.
+    fn offer<'a>(
+        &'a self,
+        tx: Transaction<'static, Sqlite>,
+        touched: &'a [Touched],
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Transaction<'static, Sqlite>>>> + Send + 'a>>;
+}
+
 #[derive(Clone)]
 pub struct Store(
     SqlitePool,
     std::sync::Arc<std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Touched>>>,
     std::sync::Arc<std::sync::atomic::AtomicU64>,
     std::sync::Arc<std::sync::RwLock<Vec<&'static str>>>,
+    std::sync::Arc<std::sync::OnceLock<Box<dyn Sharer>>>,
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
@@ -138,7 +175,13 @@ impl Store {
             .run(&pool)
             .await
             .map_err(crate::error::AppError::internal)?;
-        Ok(Self(pool, Default::default(), Default::default(), Default::default()))
+        Ok(Self(
+            pool,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ))
     }
 
     pub fn pool(&self) -> SqlitePool {
@@ -160,14 +203,37 @@ impl Store {
         column: &'static str,
         value: impl Into<Cell>,
     ) {
-        self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(sender) = self.1.get() {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _ = sender.send(Touched {
                 table,
                 column,
                 value: value.into(),
             });
         }
+    }
+
+    pub fn share_through(&self, sharer: Box<dyn Sharer>) {
+        let _ = self.4.set(sharer);
+    }
+
+    /// Saves what `tx` wrote, unless another server in the cluster got there first.
+    pub async fn save_first(
+        &self,
+        tx: Transaction<'static, Sqlite>,
+        touched: Vec<Touched>,
+    ) -> Result<()> {
+        let tx = match self.4.get() {
+            Some(sharer) => sharer.offer(tx, &touched).await?,
+            None => Some(tx),
+        };
+        if let Some(tx) = tx {
+            tx.commit().await?;
+            for touched in touched {
+                self.touched(touched.table, touched.column, touched.value);
+            }
+        }
+        Ok(())
     }
 
     pub fn touched_all(&self, table: &'static str) {
@@ -682,5 +748,22 @@ impl Store {
         .await?;
         self.touched("update_schedule", "id", 1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cell;
+
+    #[test]
+    fn binary_cells_travel_as_short_text() {
+        let every_byte: Vec<u8> = (0..=255).collect();
+        for bytes in [vec![], vec![0], vec![0, 255], every_byte] {
+            let cell = Cell::Blob(bytes.clone());
+            let text = serde_json::to_string(&cell).unwrap();
+            assert!(text.len() <= bytes.len().div_ceil(3) * 4 + 11);
+            assert_eq!(serde_json::from_str::<Cell>(&text).unwrap(), cell);
+        }
+        assert!(serde_json::from_str::<Cell>(r#"{"blob":"not base64!"}"#).is_err());
     }
 }

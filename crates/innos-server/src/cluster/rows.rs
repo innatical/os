@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Column, Row as _, SqlitePool, TypeInfo, ValueRef, sqlite::SqliteRow};
@@ -60,7 +63,8 @@ pub fn areas(table: &str) -> &'static [&'static str] {
 }
 
 pub type Row = BTreeMap<String, Cell>;
-pub type Rows = BTreeMap<String, BTreeMap<String, Row>>;
+pub type Table = BTreeMap<String, Arc<Row>>;
+pub type Rows = BTreeMap<String, Arc<Table>>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
@@ -123,11 +127,14 @@ fn safe(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
 }
 
-pub async fn matching(pool: &SqlitePool, touched: &Touched) -> Result<BTreeMap<String, Row>> {
+pub async fn matching(
+    db: impl sqlx::SqliteExecutor<'_>,
+    touched: &Touched,
+) -> Result<BTreeMap<String, Row>> {
     let key = primary(touched.table).ok_or_else(|| AppError::internal("unknown table"))?;
     let rows = if touched.column.is_empty() {
         sqlx::query(AssertSqlSafe(format!("SELECT * FROM {}", touched.table)))
-            .fetch_all(pool)
+            .fetch_all(db)
             .await?
     } else {
         let sql = format!(
@@ -135,7 +142,7 @@ pub async fn matching(pool: &SqlitePool, touched: &Touched) -> Result<BTreeMap<S
             touched.table, touched.column
         );
         bind(sqlx::query(AssertSqlSafe(sql)), &touched.value)
-            .fetch_all(pool)
+            .fetch_all(db)
             .await?
     };
     rows.iter()
@@ -157,10 +164,10 @@ pub async fn everything(pool: &SqlitePool) -> Result<Rows> {
             .iter()
             .map(|row| {
                 let row = to_row(row)?;
-                Ok((row.get(key).map(key_of).unwrap_or_default(), row))
+                Ok((row.get(key).map(key_of).unwrap_or_default(), Arc::new(row)))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        all.insert(table.to_owned(), rows);
+        all.insert(table.to_owned(), Arc::new(rows));
     }
     Ok(all)
 }
@@ -169,7 +176,7 @@ pub fn diff(touched: &Touched, local: BTreeMap<String, Row>, shared: &Rows) -> V
     let mut changes: Vec<Change> = Vec::new();
     let known = shared.get(touched.table);
     if let Some(known) = known {
-        for (key, row) in known {
+        for (key, row) in known.iter() {
             let in_scope =
                 touched.column.is_empty() || row.get(touched.column) == Some(&touched.value);
             if in_scope && !local.contains_key(key) {
@@ -182,7 +189,7 @@ pub fn diff(touched: &Touched, local: BTreeMap<String, Row>, shared: &Rows) -> V
         }
     }
     for (key, row) in local {
-        if known.and_then(|known| known.get(&key)) != Some(&row) {
+        if known.and_then(|known| known.get(&key)).map(|row| &**row) != Some(&row) {
             changes.push(Change {
                 table: touched.table.to_owned(),
                 key,
@@ -193,30 +200,126 @@ pub fn diff(touched: &Touched, local: BTreeMap<String, Row>, shared: &Rows) -> V
     changes
 }
 
+/// A local row that differs from the cluster's, with what it held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drift {
+    pub change: Change,
+    pub held: Option<Row>,
+}
+
+fn same(shared: &Row, local: &Row) -> bool {
+    shared
+        .iter()
+        .all(|(column, cell)| local.get(column) == Some(cell))
+}
+
+pub fn drift(shared: &Rows, local: &Rows) -> Vec<Drift> {
+    let mut found = Vec::new();
+    for (table, rows) in shared {
+        let Some(mine) = local.get(table) else {
+            continue;
+        };
+        let mut add = |key: &String, row: Option<&Arc<Row>>, held: Option<&Arc<Row>>| {
+            found.push(Drift {
+                change: Change {
+                    table: table.clone(),
+                    key: key.clone(),
+                    row: row.map(|row| Row::clone(row)),
+                },
+                held: held.map(|row| Row::clone(row)),
+            });
+        };
+        for (key, row) in rows.iter() {
+            let held = mine.get(key);
+            if !held.is_some_and(|held| same(row, held)) {
+                add(key, Some(row), held);
+            }
+        }
+        for (key, held) in mine.iter().filter(|(key, _)| !rows.contains_key(*key)) {
+            add(key, None, Some(held));
+        }
+    }
+    found
+}
+
 pub fn everything_as_changes(all: Rows) -> Vec<Change> {
     all.into_iter()
         .flat_map(|(table, rows)| {
-            rows.into_iter().map(move |(key, row)| Change {
-                table: table.clone(),
-                key,
-                row: Some(row),
-            })
+            Arc::unwrap_or_clone(rows)
+                .into_iter()
+                .map(move |(key, row)| Change {
+                    table: table.clone(),
+                    key,
+                    row: Some(Arc::unwrap_or_clone(row)),
+                })
         })
         .collect()
 }
 
 pub fn apply_to(rows: &mut Rows, changes: &[Change]) {
     for change in changes {
-        let table = rows.entry(change.table.clone()).or_default();
+        let table = Arc::make_mut(rows.entry(change.table.clone()).or_default());
         match &change.row {
             Some(row) => {
-                table.insert(change.key.clone(), row.clone());
+                table.insert(change.key.clone(), Arc::new(row.clone()));
             }
             None => {
                 table.remove(&change.key);
             }
         }
     }
+}
+
+/// Whether something `changes` adds is already there, or someone it adds a vault for has one.
+pub fn taken(rows: &Rows, changes: &[Change]) -> bool {
+    let place = |row: &Row| (row.get("kind").cloned(), row.get("owner").cloned());
+    changes.iter().any(|change| {
+        let Some(known) = rows.get(&change.table) else {
+            return false;
+        };
+        known.contains_key(&change.key)
+            || (change.table == "vaults"
+                && change
+                    .row
+                    .as_ref()
+                    .is_some_and(|new| known.values().any(|row| place(row) == place(new))))
+    })
+}
+
+/// Removals of the secrets whose names `changes` gives to others.
+pub fn replaced(rows: &Rows, changes: &[Change]) -> Vec<Change> {
+    fn name(row: &Row) -> Option<(&str, &[u8])> {
+        match (row.get("vault_id")?, row.get("lookup")?) {
+            (Cell::Text(vault), Cell::Blob(lookup)) => Some((vault, lookup)),
+            _ => None,
+        }
+    }
+    let mut latest = HashMap::new();
+    let mut changed = HashSet::new();
+    let mut lost: Vec<&String> = Vec::new();
+    for change in changes.iter().filter(|change| change.table == "secrets") {
+        changed.insert(&change.key);
+        if let Some(name) = change.row.as_ref().and_then(name) {
+            lost.extend(
+                latest
+                    .insert(name, &change.key)
+                    .filter(|key| *key != &change.key),
+            );
+        }
+    }
+    if let Some(known) = rows.get("secrets").filter(|_| !latest.is_empty()) {
+        lost.extend(known.iter().filter_map(|(key, row)| {
+            let named = name(row).is_some_and(|name| latest.contains_key(&name));
+            (named && !changed.contains(key)).then_some(key)
+        }));
+    }
+    lost.into_iter()
+        .map(|key| Change {
+            table: "secrets".into(),
+            key: key.clone(),
+            row: None,
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -254,7 +357,7 @@ impl Mirror {
             let Some(wanted) = rows.get(table) else {
                 continue;
             };
-            let wanted = Some(wanted);
+            let wanted = Some(&**wanted);
             for key in local.get(table).into_iter().flat_map(|rows| rows.keys()) {
                 if wanted.is_none_or(|wanted| !wanted.contains_key(key)) {
                     changes.push(Change {
@@ -269,7 +372,7 @@ impl Mirror {
                     changes.push(Change {
                         table: table.to_owned(),
                         key: key.clone(),
-                        row: Some(row.clone()),
+                        row: Some(Row::clone(row)),
                     });
                 }
             }
@@ -277,10 +380,29 @@ impl Mirror {
         self.apply(&changes).await
     }
 
+    /// Puts right the rows that still hold what they did when `drift` was found.
+    pub async fn mend(&self, drift: Vec<Drift>) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let mut done = Vec::with_capacity(drift.len());
+        for Drift { change, held } in drift {
+            if one(&mut tx, &change).await? != held {
+                continue;
+            }
+            let before = previous_account(&mut tx, &change).await?;
+            write(&mut tx, &change).await?;
+            done.push((change, before));
+        }
+        tx.commit().await?;
+        for (change, before) in done {
+            self.ensure_account(&change, before.as_deref()).await;
+        }
+        Ok(())
+    }
+
     pub async fn clear(&self) -> Result<()> {
         let empty = TABLES
             .iter()
-            .map(|(table, _)| ((*table).to_owned(), BTreeMap::new()))
+            .map(|(table, _)| ((*table).to_owned(), Arc::default()))
             .collect();
         self.reset(&empty).await
     }
@@ -312,6 +434,18 @@ impl Mirror {
             tracing::warn!(%error, name, "making the account for a cluster person");
         }
     }
+}
+
+async fn one(tx: &mut sqlx::SqliteConnection, change: &Change) -> Result<Option<Row>> {
+    let key = primary(&change.table).ok_or_else(|| AppError::internal("unknown table"))?;
+    let id: Cell = serde_json::from_str(&change.key).map_err(AppError::internal)?;
+    let sql = format!("SELECT * FROM {} WHERE {key} = $1", change.table);
+    bind(sqlx::query(AssertSqlSafe(sql)), &id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(to_row)
+        .transpose()
 }
 
 async fn previous_account(

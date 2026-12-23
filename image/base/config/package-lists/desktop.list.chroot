@@ -16,7 +16,12 @@ gsettings-desktop-schemas
 libglib2.0-bin
 mousepad
 glib-networking
+libnss3
+libnotify4
+libsecret-1-0
 bubblewrap
+apparmor
+nftables
 xdg-dbus-proxy
 libegl-mesa0
 libgl1-mesa-dri

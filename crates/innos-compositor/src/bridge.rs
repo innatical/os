@@ -3,10 +3,10 @@ use std::{
     os::unix::net::UnixStream,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use innos_desktop_protocol::{Area, Event, FrameState, Info, Request, Saved, WindowState};
-use serde_json::Value;
+pub use innos_desktop_protocol::{Area, Event, FrameState, Info, PortalState, Request, Saved, WindowState};
+use serde_json::{Value, json};
 use smithay::utils::Rectangle;
 
 use crate::wm::Rect;
@@ -33,10 +33,10 @@ struct Incoming {
     body: Value,
 }
 
-pub struct Message {
+pub struct Message<R> {
     pub seq: u64,
     pub view: Option<u32>,
-    pub request: Result<Request, String>,
+    pub request: Result<R, String>,
 }
 
 #[derive(Serialize)]
@@ -76,7 +76,7 @@ impl Bridge {
         }
     }
 
-    fn push(&mut self, message: &Outgoing) {
+    fn push(&mut self, message: &impl Serialize) {
         serde_json::to_writer(&mut self.outbox, message).expect("bridge messages serialize");
         self.outbox.push(b'\n');
     }
@@ -97,11 +97,15 @@ impl Bridge {
         self.push(&Outgoing::ViewEvent { event, view });
     }
 
+    pub fn portal_state(&mut self, state: &PortalState) {
+        self.push(&json!({ "event": state }));
+    }
+
     pub fn command(&mut self, command: Value) {
         self.push(&Outgoing::Command { command });
     }
 
-    pub fn read(&mut self) -> io::Result<Option<Vec<Message>>> {
+    pub fn read<R: DeserializeOwned>(&mut self) -> io::Result<Option<Vec<Message<R>>>> {
         let mut buf = [0; 16 * 1024];
         loop {
             match (&self.stream).read(&mut buf) {

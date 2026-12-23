@@ -1,0 +1,17 @@
+[package]
+name = "innos-confine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "=0.22.1"
+innship-core = { git = "https://github.com/innatical/ship", tag = "v0.3.0" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+innos-desktop-protocol = { path = "../innos-desktop-protocol" }
+libc = "=0.2.191"
+sha2 = "=0.10.9"

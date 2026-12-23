@@ -149,6 +149,8 @@ interface ui {
     }
 
     /// A small heading over a group of nodes, like "Today" above a list.
+    /// An empty title leaves the heading out. When the first child is an icon-only
+    /// button, like one that adds to the group, it goes at the heading's right.
     record section {
         title: string,
         children: list<node-id>,
@@ -168,9 +170,10 @@ interface ui {
         detail,
     }
 
-    /// A list beside the item it opens, like mail or notes. Narrow windows show
-    /// only the `focus` pane; on the detail pane they show a back button that
-    /// sends `back`.
+    /// A list beside the item it opens, like mail or notes. As a screen's root,
+    /// the list goes in the window's sidebar, under the chrome's own items, and
+    /// the detail fills the page. Narrow windows show only the `focus` pane; on
+    /// the detail pane they show a back button that sends `back`.
     record split {
         items: node-id,
         detail: node-id,
@@ -233,10 +236,10 @@ interface ui {
         /// A colour like "#3b82f6", washed behind the large title.
         tint: option<string>,
         /// A colour like "#f59e0b" for the window's primary buttons, selection,
-        /// cursor and focus rings.
+        /// cursor and focus rings. The sidebar keeps the desktop's own colour.
         accent: option<string>,
         /// Nodes from the screen's tree to show in the window's toolbar, at
-        /// its start and its end. They sit beside the title when they fit.
+        /// its start and its end, beside the window's controls.
         toolbar-start: list<node-id>,
         toolbar-end: list<node-id>,
         /// Shown down the side of the window, or across the top when it's narrow.

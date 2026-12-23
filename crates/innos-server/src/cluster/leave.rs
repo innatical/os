@@ -125,7 +125,7 @@ impl Cluster {
     pub(super) async fn depart(&self, keep_cloud: bool) -> Result<()> {
         let _busy = self.busy.lock().await;
         if let Some(running) = self.running.write().await.take() {
-            let _ = running.raft.shutdown().await;
+            running.halt().await;
         }
         self.set_aside(&[
             "identity.json",

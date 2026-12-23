@@ -187,6 +187,20 @@ fn check_lock(lock: &PasswordLock) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn insert_named<'e>(
+    db: impl sqlx::SqliteExecutor<'e>,
+    name: &str,
+) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO locked_vaults (id, named, created_at) VALUES ($1, $2, $3)")
+        .bind(&id)
+        .bind(name)
+        .bind(now())
+        .execute(db)
+        .await?;
+    Ok(id)
+}
+
 impl Vaults {
     async fn keyring_row(&self, person: &str) -> Result<Option<KeyringRow>> {
         Ok(sqlx::query_as(
@@ -923,18 +937,6 @@ impl Vaults {
             > 0;
         self.store().touched("locked_items", "id", key);
         Ok(gone)
-    }
-
-    pub(super) async fn create_locked_named(&self, name: &str) -> Result<()> {
-        let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO locked_vaults (id, named, created_at) VALUES ($1, $2, $3)")
-            .bind(&id)
-            .bind(name)
-            .bind(now())
-            .execute(self.pool())
-            .await?;
-        self.store().touched("locked_vaults", "id", id);
-        Ok(())
     }
 
     pub(super) async fn locked_members_changed(&self, name: &str, members: &BTreeSet<String>) -> Result<()> {

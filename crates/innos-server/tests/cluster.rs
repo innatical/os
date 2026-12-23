@@ -945,6 +945,72 @@ async fn a_server_whose_copy_drifts_is_brought_back_in_step() {
     .await;
 }
 
+async fn looks(node: &Node) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM looks")
+        .fetch_one(&node.store.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_write_is_lost_in_a_busy_burst() {
+    let a = Node::new().await;
+    a.cluster.create("Docky").await.unwrap();
+    for wave in 0..20 {
+        let writes = (0..20).map(|i| {
+            let store = a.store.clone();
+            tokio::spawn(async move { store.set_look(&format!("{wave}-{i}"), "{}").await.unwrap() })
+        });
+        for write in writes.collect::<Vec<_>>() {
+            write.await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(looks(&a).await, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_not_yet_announced_is_not_taken_for_drift() {
+    let a = Node::new().await;
+    a.cluster.create("Docky").await.unwrap();
+    a.store.set_look("first", "{}").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for i in 0..10 {
+        let id = format!("late-{i}");
+        sqlx::query("INSERT INTO looks (user_id, look) VALUES ($1, '{}')")
+            .bind(&id)
+            .execute(&a.store.pool())
+            .await
+            .unwrap();
+        a.cluster.rename(&format!("Docky {i}")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        a.store.touched("looks", "user_id", id.as_str());
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(looks(&a).await, 11);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_made_while_the_leader_is_away_are_shared_later() {
+    let mut a = Node::new().await;
+    let b = Node::new().await;
+    a.cluster.create("Docky").await.unwrap();
+    b.cluster
+        .join(&a.cluster.token().await.unwrap())
+        .await
+        .unwrap();
+    b.store.set_look("before", "{}").await.unwrap();
+    eventually("a has the first", || async { looks(&a).await == 1 }).await;
+    a.cluster.stop().await;
+    b.store.set_look("away", "{}").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    a.restart().await;
+    b.store.set_look("after", "{}").await.unwrap();
+    patiently("a has all three", || async { looks(&a).await == 3 }).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!((looks(&a).await, looks(&b).await), (3, 3));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pairing_in_progress_keeps_its_key() {
     let a = Node::new().await;
@@ -1441,4 +1507,221 @@ async fn only_the_current_writer_renews_a_database_lease() {
         lapsed,
         "the leader calls a lease lapsed once its writer stops renewing"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_secrets_saved_on_every_server_at_once_share_one_vault() {
+    use innos::{
+        store::User,
+        vault::{PERSON, Vaults, Which},
+    };
+
+    const PEOPLE: usize = 5;
+    let (a, b, c) = three().await;
+    let nodes = [&a, &b, &c];
+    let mut vaults = Vec::new();
+    for node in nodes {
+        let opened = Vaults::new(node.store.clone(), &node.dir);
+        opened.start().await.unwrap();
+        vaults.push(opened);
+    }
+    eventually("every server knows the others' vault keys", || async {
+        for node in nodes {
+            let holders: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_holders")
+                .fetch_one(&node.store.pool())
+                .await
+                .unwrap();
+            if holders != 3 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    for person in 0..PEOPLE {
+        let owner = format!("person-{person}");
+        let (one, two, three) = tokio::join!(
+            vaults[0].set_secret_in(PERSON, &owner, "ONE", "1"),
+            vaults[1].set_secret_in(PERSON, &owner, "TWO", "2"),
+            vaults[2].set_secret_in(PERSON, &owner, "THREE", "3"),
+        );
+        one.unwrap();
+        two.unwrap();
+        three.unwrap();
+    }
+    eventually("every server reads all three of everyone's secrets", || async {
+        for (node, vaults) in nodes.iter().zip(&vaults) {
+            let made: i64 = sqlx::query_scalar("SELECT count(*) FROM vaults")
+                .fetch_one(&node.store.pool())
+                .await
+                .unwrap();
+            if made != PEOPLE as i64 {
+                return false;
+            }
+            for person in 0..PEOPLE {
+                let user = User {
+                    id: format!("person-{person}"),
+                    username: "ada".into(),
+                    role: "user".into(),
+                };
+                if !matches!(vaults.list(Which::Mine, &user).await, Ok(listed) if listed.len() == 3)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_made_while_a_cluster_is_created_keep_what_was_there() {
+    let a = Node::new().await;
+    for n in 0..50 {
+        a.store.set_look(&format!("before-{n}"), "{}").await.unwrap();
+    }
+    let (created, ()) = tokio::join!(a.cluster.create("Docky"), async {
+        for n in 0..300 {
+            a.store.set_look(&format!("during-{n}"), "{}").await.unwrap();
+        }
+    });
+    created.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(looks(&a).await, 350);
+    let b = Node::new().await;
+    b.cluster
+        .join(&a.cluster.token().await.unwrap())
+        .await
+        .unwrap();
+    eventually("the new server has them all", || async { looks(&b).await == 350 }).await;
+}
+
+async fn count(node: &Node, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(&node.store.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_saved_under_one_name_on_every_server_ends_as_one() {
+    use innos::vault::{PERSON, Vaults};
+
+    const ROUNDS: usize = 5;
+    let (a, b, c) = three().await;
+    let nodes = [&a, &b, &c];
+    let mut vaults = Vec::new();
+    for node in nodes {
+        let opened = Vaults::new(node.store.clone(), &node.dir);
+        opened.start().await.unwrap();
+        vaults.push(opened);
+    }
+    vaults[0]
+        .set_secret_in(PERSON, "ada", "FIRST", "0")
+        .await
+        .unwrap();
+    slowly("every server opens the vault", || async {
+        for vaults in &vaults {
+            if vaults.names_in(PERSON, "ada").await.is_ok_and(|n| n.is_some_and(|n| n.len() == 1)) {
+                continue;
+            }
+            return false;
+        }
+        true
+    })
+    .await;
+    for round in 0..ROUNDS {
+        let name = format!("SAME-{round}");
+        let saves = vaults.iter().enumerate().flat_map(|(n, vaults)| {
+            let name = &name;
+            (0..2).map(move |m| async move {
+                vaults
+                    .set_secret_in(PERSON, "ada", name, &format!("{n}-{m}"))
+                    .await
+                    .unwrap();
+            })
+        });
+        futures_util::future::join_all(saves).await;
+    }
+    eventually("each name is there once on every server", || async {
+        for node in nodes {
+            if count(node, "secrets").await != ROUNDS as i64 + 1 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let mut held = Vec::new();
+    for node in nodes {
+        let rows: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT id, sealed FROM secrets ORDER BY id")
+                .fetch_all(&node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), ROUNDS + 1);
+        held.push(rows);
+    }
+    assert!(held.iter().all(|rows| *rows == held[0]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vaults_named_alike_on_every_server_at_once_stay_apart() {
+    use innos::{
+        auth::ADMIN,
+        store::User,
+        vault::Vaults,
+    };
+
+    let (a, b, c) = three().await;
+    let nodes = [&a, &b, &c];
+    let mut vaults = Vec::new();
+    for node in nodes {
+        let opened = Vaults::new(node.store.clone(), &node.dir);
+        opened.start().await.unwrap();
+        vaults.push(opened);
+    }
+    for deploys in [true, false] {
+        let title = format!("Payments {deploys}");
+        let made = futures_util::future::join_all(vaults.iter().enumerate().map(|(n, vaults)| {
+            let title = &title;
+            async move {
+                let user = User {
+                    id: format!("person-{n}"),
+                    username: "ada".into(),
+                    role: ADMIN.into(),
+                };
+                vaults.create_named(&user, title, deploys).await.unwrap()
+            }
+        }))
+        .await;
+        eventually("each person kept their own vault on every server", || async {
+            for vaults in &vaults {
+                for (n, vault) in made.iter().enumerate() {
+                    let saved = vaults.named(&vault.name).await.unwrap();
+                    if !saved.is_some_and(|v| v.members.len() == 1 && v.members.contains(&format!("person-{n}"))) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .await;
+    }
+    eventually("nothing is left over", || async {
+        for node in nodes {
+            if (
+                count(node, "named_vaults").await,
+                count(node, "vaults").await,
+                count(node, "locked_vaults").await,
+            ) != (6, 3, 3)
+            {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
 }

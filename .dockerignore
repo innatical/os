@@ -4,6 +4,9 @@
 !Cargo.lock
 !install.sh
 !packaging/keys
+!patches/base2histogram
+!scripts/base2histogram.sh
+!scripts/patched.sh
 !crates
 !apps
 !docker/start.sh

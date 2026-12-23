@@ -11,6 +11,7 @@ use std::{
 pub const ENV: &str = "INNOS_DESKTOP_CHANNEL";
 const NEW_CHANNEL: u8 = b'c';
 const NEW_HTTP: u8 = b'h';
+const NEW_PROGRAM: u8 = b'p';
 const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Channel {
@@ -41,6 +42,11 @@ impl Channel {
 
     pub fn new_channel(&self) -> io::Result<OwnedFd> {
         self.ask(NEW_CHANNEL)
+    }
+
+    /// A new `innos-confine`, which waits to hear what to start. Closing it ends the app.
+    pub fn new_program(&self) -> io::Result<UnixStream> {
+        self.ask(NEW_PROGRAM).map(UnixStream::from)
     }
 
     pub fn connect(&self) -> io::Result<UnixStream> {

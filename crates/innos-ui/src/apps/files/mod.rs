@@ -1432,6 +1432,10 @@ impl Files {
         });
     }
 
+    fn runs(&self, entry: &FileEntry, cx: &App) -> bool {
+        self.server.is_none() && compositor::present(cx) && entry.name.to_lowercase().ends_with(".appimage")
+    }
+
     fn open(&mut self, entry: &FileEntry, cx: &mut Context<Self>) {
         if let (Some(picking), true) = (&self.picking, entry.kind == "file") {
             match (picking.pick.mode, &picking.name) {
@@ -1451,6 +1455,24 @@ impl Files {
                 },
                 cx,
             );
+        } else if self.runs(entry, cx) {
+            let path = to_wire(&entry.path, self.home().as_deref());
+            let start = compositor::request(serde_json::json!({ "type": "open_file", "path": path }), cx);
+            self.problem = None;
+            cx.spawn(async move |this, cx| {
+                let problem = match start.await {
+                    Ok(started) if started.as_bool() == Some(false) => Some("That file isn't an app.".into()),
+                    Ok(_) => None,
+                    Err(error) => Some(format!("The app couldn't start: {error}").into()),
+                };
+                if problem.is_some() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.problem = problem;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         } else {
             let entries: Vec<FileEntry> = self
                 .items()

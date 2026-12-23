@@ -265,7 +265,7 @@ impl Live {
 
     /// What's kept in the dock, each with its window if it has one, then the other windows.
     fn dock_buttons(&self, items: &[SearchItem]) -> Vec<DockWindow> {
-        let mut sorted: Vec<&WindowState> = self.windows.iter().filter(|w| !w.key.starts_with("picker/")).collect();
+        let mut sorted: Vec<&WindowState> = self.windows.iter().filter(|w| !w.key.starts_with("picker/") && !w.key.starts_with("permission/")).collect();
         sorted.sort_by_key(|w| w.id);
         let mut windows: Vec<DockWindow> = sorted.into_iter().map(|w| self.dock_window(w)).collect();
         let mut buttons = Vec::new();

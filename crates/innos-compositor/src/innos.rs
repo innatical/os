@@ -74,6 +74,11 @@ pub fn child_channel() -> Option<OwnedFd> {
     }
 }
 
+/// Has innos start a program that can only reach what it's been allowed. See `confine.rs`.
+pub fn new_program() -> io::Result<std::os::unix::net::UnixStream> {
+    CHANNEL.get().ok_or_else(|| io::Error::other("this desktop has no innos to start apps with"))?.new_program()
+}
+
 fn ask(method: &str, path: &str, body: Value) -> Option<Value> {
     let channel = CHANNEL.get()?;
     let body = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };

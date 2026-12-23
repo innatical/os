@@ -45,6 +45,17 @@ pub async fn main(daemon: impl AsyncFnOnce(Vec<String>) -> Result<(), Failure>) 
         println!("{}", crate::VERSION);
         return ExitCode::SUCCESS;
     }
+    if let [command, folder, name] = all.as_slice()
+        && command == crate::native::COMPILE
+    {
+        return match crate::native::compile(Path::new(folder), name) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_env_filter(
@@ -121,10 +132,10 @@ impl Base {
                 }
             }
         });
-        let native = Arc::new(Native::new(
-            data_dir.join("native"),
-            data_dir.join("native-data"),
-        )?);
+        let native = Arc::new(
+            Native::new(data_dir.join("native"), data_dir.join("native-data"))?
+                .compile_with("/proc/self/exe".into()),
+        );
         native.load_all().await;
         native.install_builtin().await;
         let files = Files::new(config.files_root.clone(), data_dir.join("trash"))?;

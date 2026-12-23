@@ -18,7 +18,8 @@ One line of JSON per message, over a socket passed in `INNOS_DESKTOP_FD`.
 | Linux apps | `apps`, `launch`, `default_apps`, `set_default_app` |
 | Settings | `system`, `sound`, `set_sound`, `displays`, `set_display`, `pointer`, `set_pointer`, `keys`, `set_keys`, `keyboard_layout`, `wallpaper` |
 | Clipboard | `clipboard`, `clipboard_use`, `clipboard_pin`, `clipboard_remove`, `clipboard_clear`, `clipboard_image` |
-| Files | `pick_files`, `picked` |
+| Files | `pick_files`, `picked`, `open_file` |
+| Permissions | `permit` |
 | Other | `installer`, `ping` |
 
 Leave out `id` to mean the sending window.
@@ -38,6 +39,10 @@ Leave out `id` to mean the sending window.
 | `keys` | The UI | Keyboard settings change |
 
 Commands ask the UI to `open` or `close` a window.
+
+## The portal
+
+`innos-portal` has its own connection in the same format. It can only send `pick_files` and `cancel_pick`, which are `PortalRequest` in the same crate, and anything else gets an error. The compositor sends it a `PortalState` with the look and whether HDR is on, at the start and whenever either changes.
 
 ## Versions
 

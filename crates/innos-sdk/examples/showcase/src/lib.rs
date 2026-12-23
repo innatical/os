@@ -267,9 +267,9 @@ fn toolbar(ui: &mut Ui, state: &State, large: bool) {
     ui.note(state);
     ui.text(
         if large {
-            "A large title with a toolbar. In a narrow window, the toolbar starts under the title and docks into the header as you scroll."
+            "A large title with a toolbar. The buttons stay beside the window's controls as the title shrinks."
         } else {
-            "A toolbar makes the title small from the start, with the buttons beside it. Make the window narrow to watch them shrink and drop below."
+            "A toolbar's buttons sit in the window's header, beside its controls."
         },
         Tone::Muted,
         Gap::Medium,

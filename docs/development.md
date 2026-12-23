@@ -14,18 +14,21 @@
 | `crates/innos-installer` | The installer app: makes USB installers, and installs next to Windows |
 | `crates/innos-sdk`, `apps/` | The native app SDK (MIT) and built-in apps |
 | `image/` | The live and installer ISO |
-| `scripts/`, `patches/` | Build scripts and the smithay patches |
+| `scripts/`, `patches/` | Build scripts, and the smithay and base2histogram patches |
 | `docker/`, `packaging/` | Build and test containers, release packaging |
 
 There are three Cargo workspaces. The root one builds `innos-core` and `innos-server` by default. The GPUI crates have their own, rooted at `crates/innos-ui`: run cargo inside one, or pass `--manifest-path crates/innos-ui/Cargo.toml`. They build on innui and our patched gpui from the [ui repo](https://github.com/innatical/ui), pinned by tag in `crates/innos-ui/Cargo.toml`. The compositor has its own too, in `crates/innos-compositor`. It needs `.smithay`, which `just smithay` makes from a smithay commit plus the patches in `patches/smithay`.
 
 Each smithay patch is one commit in `.smithay`, so a change stays separate from the others. Commit your edits there, then run `just smithay-save` to write every commit back as its own patch. Saving refuses uncommitted edits. The gpui patches work the same way in the ui repo.
 
+The root workspace needs a patched `base2histogram`, a library openraft uses, in `.base2histogram`. Run `just base2histogram` once before using cargo there, and again when its patches change. It works like smithay, and `just base2histogram-save` saves your edits.
+
 ## Build
 
 You need stable Rust.
 
 ```sh
+just base2histogram
 cargo build --release --locked
 ```
 

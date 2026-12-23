@@ -18,6 +18,14 @@ smithay:
 smithay-save:
     ./scripts/smithay.sh save
 
+# Fetch and patch base2histogram, which every root cargo command needs
+base2histogram:
+    ./scripts/base2histogram.sh
+
+# Save .base2histogram commits to patches/base2histogram
+base2histogram-save:
+    ./scripts/base2histogram.sh save
+
 # Run the installer app
 installer:
     cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-installer

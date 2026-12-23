@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = [".gpui", ".smithay", "apps", "crates/innos-sdk", "crates/innos-ui", "crates/innos-ui-client", "crates/innos-desktop-ui", "crates/innos-server-ui", "crates/innos-installer", "crates/innos-compositor"]
+exclude = [".base2histogram", ".gpui", ".smithay", "apps", "crates/innos-sdk", "crates/innos-ui", "crates/innos-ui-client", "crates/innos-desktop-ui", "crates/innos-server-ui", "crates/innos-installer", "crates/innos-compositor"]
 default-members = ["crates/innos-core", "crates/innos-server"]
 
 [workspace.package]
@@ -11,6 +11,9 @@ publish = false
 
 [workspace.dependencies]
 innos-desktop-protocol = { path = "crates/innos-desktop-protocol" }
+
+[patch.crates-io]
+base2histogram = { path = ".base2histogram" }
 
 [profile.local]
 inherits = "dev"

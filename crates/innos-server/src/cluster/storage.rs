@@ -14,7 +14,7 @@ use openraft::{
     storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine},
     type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
@@ -41,6 +41,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     for sql in [
         "CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry TEXT NOT NULL) STRICT",
         "CREATE TABLE IF NOT EXISTS raft_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS raft_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), meta TEXT NOT NULL, data BLOB NOT NULL) STRICT",
     ] {
         sqlx::query(sql).execute(&pool).await?;
     }
@@ -212,17 +213,49 @@ impl RaftLogStorage<Types> for LogStore {
     }
 }
 
-#[derive(Serialize, Deserialize)]
 struct Saved {
     meta: SnapshotMetaOf<Types>,
     data: Vec<u8>,
+}
+
+impl Saved {
+    async fn read(pool: &SqlitePool) -> io::Result<Option<Self>> {
+        let row: Option<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT meta, data FROM raft_snapshot WHERE id = 1")
+                .fetch_optional(pool)
+                .await
+                .map_err(io_error)?;
+        row.map(|(meta, data)| {
+            let meta = serde_json::from_str(&meta).map_err(io_error)?;
+            Ok(Self { meta, data })
+        })
+        .transpose()
+    }
+
+    async fn write(&self, pool: &SqlitePool) -> io::Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO raft_snapshot (id, meta, data) VALUES (1, $1, $2)")
+            .bind(serde_json::to_string(&self.meta).map_err(io_error)?)
+            .bind(&self.data)
+            .execute(pool)
+            .await
+            .map_err(io_error)?;
+        Ok(())
+    }
+}
+
+impl From<Saved> for SnapshotOf<Types, Cursor<Vec<u8>>> {
+    fn from(saved: Saved) -> Self {
+        Self {
+            meta: saved.meta,
+            snapshot: Cursor::new(saved.data),
+        }
+    }
 }
 
 struct Inner {
     applied: Option<LogIdOf<Types>>,
     membership: StoredMembershipOf<Types>,
     shared: Shared,
-    snapshot: Option<Saved>,
 }
 
 #[derive(Clone)]
@@ -242,18 +275,23 @@ impl StateMachine {
         me: u64,
         leases: Arc<super::lease::LeaseBook>,
     ) -> io::Result<Self> {
-        let saved: Option<Saved> = read_meta(&pool, "snapshot").await?;
+        let saved = Saved::read(&pool).await?;
+        if saved.is_none()
+            && read_meta::<LogIdOf<Types>>(&pool, "purged")
+                .await?
+                .is_some()
+        {
+            return Err(io::Error::other("the cluster's snapshot is missing"));
+        }
         let mut inner = Inner {
             applied: None,
             membership: StoredMembershipOf::<Types>::default(),
             shared: Shared::default(),
-            snapshot: None,
         };
         if let Some(saved) = saved {
             inner.applied = saved.meta.last_log_id;
-            inner.membership = saved.meta.last_membership.clone();
+            inner.membership = saved.meta.last_membership;
             inner.shared = serde_json::from_slice(&saved.data).map_err(io_error)?;
-            inner.snapshot = Some(saved);
         }
         let changed = Arc::new(watch::channel(inner.shared.clone()).0);
         Ok(Self {
@@ -275,22 +313,15 @@ impl RaftSnapshotBuilder<Types> for StateMachine {
     type SnapshotData = Cursor<Vec<u8>>;
 
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, Cursor<Vec<u8>>>> {
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner.lock().await;
         let data = serde_json::to_vec(&inner.shared).map_err(io_error)?;
         let meta = SnapshotMetaOf::<Types> {
             last_log_id: inner.applied,
             last_membership: inner.membership.clone(),
         };
-        let saved = Saved {
-            meta: meta.clone(),
-            data: data.clone(),
-        };
-        write_meta(&self.pool, "snapshot", &saved).await?;
-        inner.snapshot = Some(saved);
-        Ok(SnapshotOf::<Types, Cursor<Vec<u8>>> {
-            meta,
-            snapshot: Cursor::new(data),
-        })
+        let saved = Saved { meta, data };
+        saved.write(&self.pool).await?;
+        Ok(saved.into())
     }
 }
 
@@ -343,7 +374,7 @@ impl RaftStateMachine<Types> for StateMachine {
                             .collect(),
                         _ => Vec::new(),
                     };
-                    inner.shared.apply(command);
+                    let replaced = inner.shared.apply(command);
                     innos::changes::emit(&command.areas());
                     let own_seed =
                         matches!(command, Command::SeedFrom { node, .. } if *node == self.me);
@@ -365,6 +396,13 @@ impl RaftStateMachine<Types> for StateMachine {
                     }
                     match (command, &self.mirror) {
                         (Command::Rows(changes), Some(mirror)) => {
+                            let replaced = replaced.unwrap_or_default();
+                            mirror
+                                .apply(&[changes.as_slice(), &replaced].concat())
+                                .await
+                                .map_err(io_error)?;
+                        }
+                        (Command::AddFirst(changes), Some(mirror)) if replaced.is_some() => {
                             mirror.apply(changes).await.map_err(io_error)?;
                         }
                         (
@@ -377,7 +415,11 @@ impl RaftStateMachine<Types> for StateMachine {
                         ) => {
                             let stale = *node == self.me && mirror.now() > *generation;
                             if !stale {
-                                mirror.apply(changes).await.map_err(io_error)?;
+                                let replaced = replaced.unwrap_or_default();
+                                mirror
+                                    .apply(&[changes.as_slice(), &replaced].concat())
+                                    .await
+                                    .map_err(io_error)?;
                             }
                         }
                         (Command::Restore(shared), Some(mirror)) => {
@@ -415,7 +457,7 @@ impl RaftStateMachine<Types> for StateMachine {
             meta: meta.clone(),
             data,
         };
-        write_meta(&self.pool, "snapshot", &saved).await?;
+        saved.write(&self.pool).await?;
         let mut inner = self.inner.lock().await;
         inner.applied = meta.last_log_id;
         inner.membership = meta.last_membership.clone();
@@ -423,7 +465,6 @@ impl RaftStateMachine<Types> for StateMachine {
             mirror.reset(&shared.rows).await.map_err(io_error)?;
         }
         inner.shared = shared;
-        inner.snapshot = Some(saved);
         self.changed.send_replace(inner.shared.clone());
         Ok(())
     }
@@ -431,17 +472,57 @@ impl RaftStateMachine<Types> for StateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> io::Result<Option<SnapshotOf<Types, Cursor<Vec<u8>>>>> {
-        let inner = self.inner.lock().await;
-        Ok(inner
-            .snapshot
-            .as_ref()
-            .map(|saved| SnapshotOf::<Types, Cursor<Vec<u8>>> {
-                meta: saved.meta.clone(),
-                snapshot: Cursor::new(saved.data.clone()),
-            }))
+        Ok(Saved::read(&self.pool).await?.map(Into::into))
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::rows::Cell, *};
+
+    async fn load(pool: &SqlitePool) -> io::Result<StateMachine> {
+        StateMachine::load(pool.clone(), None, 1, Arc::default()).await
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_whole_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("innos-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = open(&dir.join("cluster.db")).await.unwrap();
+        let row = [("sealed".to_owned(), Cell::Blob((0..=255).collect()))];
+        let table = [("one".to_owned(), Arc::new(row.into_iter().collect()))];
+
+        let mut first = load(&pool).await.unwrap();
+        assert!(first.get_current_snapshot().await.unwrap().is_none());
+        first.inner.lock().await.shared.rows =
+            [("vaults".to_owned(), Arc::new(table.into_iter().collect()))]
+                .into_iter()
+                .collect();
+        let built = first.build_snapshot().await.unwrap();
+
+        let mut again = load(&pool).await.unwrap();
+        assert_eq!(
+            again.shared().borrow().rows,
+            first.inner.lock().await.shared.rows
+        );
+        let kept = again.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(kept.meta, built.meta);
+        assert_eq!(kept.snapshot.get_ref(), built.snapshot.get_ref());
+
+        let purged = LogIdOf::<Types>::new(VoteOf::<Types>::new(1, 1).leader_id, 5);
+        write_meta(&pool, "purged", &purged).await.unwrap();
+        assert!(load(&pool).await.is_ok());
+        sqlx::query("DELETE FROM raft_snapshot")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(load(&pool).await.is_err(), "rows would be wiped");
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -281,8 +281,6 @@ checksum = "0b143524c9d0b6c3e8e80542a0a17e1e472ccfd5a3d3696bd6ad2b18248d3350"
 [[package]]
 name = "base2histogram"
 version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d74d05707c315a6c0601b1089186476cf11ee5fe8d6e035ea43c44ae1a0215cd"
 
 [[package]]
 name = "base64"
@@ -1715,6 +1713,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "innos-confine"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "innos-desktop-protocol",
+ "innship-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "innos-core"
 version = "0.1.0"
 dependencies = [
@@ -1822,6 +1833,7 @@ name = "innos-portal"
 version = "0.1.0"
 dependencies = [
  "innos-desktop-protocol",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

@@ -126,39 +126,6 @@ pub fn long(at: i64) -> String {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Group {
-    Today,
-    Yesterday,
-    Week,
-    Month,
-    Older(i64, u32),
-}
-
-impl Group {
-    pub fn of(at: i64, today: &Local) -> Self {
-        let when = local(at);
-        match today.days - when.days {
-            ..=0 => Group::Today,
-            1 => Group::Yesterday,
-            2..7 => Group::Week,
-            7..30 => Group::Month,
-            _ => Group::Older(when.civil.year, when.civil.month),
-        }
-    }
-
-    pub fn title(&self, today: &Local) -> String {
-        match self {
-            Group::Today => "Today".into(),
-            Group::Yesterday => "Yesterday".into(),
-            Group::Week => "Previous 7 days".into(),
-            Group::Month => "Previous 30 days".into(),
-            Group::Older(year, month) if *year == today.civil.year => month_name(*month).into(),
-            Group::Older(year, month) => format!("{} {year}", month_name(*month)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

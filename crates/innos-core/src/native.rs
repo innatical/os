@@ -45,6 +45,8 @@ use self::innos::os::{
 struct Builtin;
 
 const MANIFEST: &str = "innapp.toml";
+const COMPILED: &str = ".compiled";
+pub const COMPILE: &str = "compile-app";
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(100);
 const CALL_TICKS: u64 = 50;
@@ -220,6 +222,7 @@ impl WasiView for Host {
 pub struct Native {
     engine: Engine,
     linker: Linker<Host>,
+    compiler: Option<PathBuf>,
     dir: PathBuf,
     data: PathBuf,
     apps: RwLock<HashMap<String, Arc<Loaded>>>,
@@ -303,6 +306,51 @@ fn failed(error: impl std::fmt::Display) -> AppError {
     AppError::Native(error.to_string())
 }
 
+fn engine() -> wasmtime::Result<Engine> {
+    let mut config = Config::new();
+    config.epoch_interruption(true);
+    Engine::new(&config)
+}
+
+pub fn compile(folder: &Path, name: &str) -> wasmtime::Result<()> {
+    let bytes = Component::from_file(&engine()?, folder.join(name))?.serialize()?;
+    let fresh = folder.join(format!("{COMPILED}.new"));
+    std::fs::write(&fresh, bytes)?;
+    std::fs::rename(&fresh, folder.join(COMPILED))?;
+    Ok(())
+}
+
+/// Compiling leaves megabytes of heap behind, so the daemon does it in a process that ends.
+fn compile_apart(program: &Path, folder: &Path, name: &str) -> wasmtime::Result<()> {
+    let done = std::process::Command::new(program)
+        .arg(COMPILE)
+        .arg(folder)
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    wasmtime::ensure!(done.success(), "the compiler stopped with {done}");
+    Ok(())
+}
+
+fn component(engine: &Engine, compiler: Option<&Path>, folder: &Path, name: &str) -> wasmtime::Result<Component> {
+    let compiled = folder.join(COMPILED);
+    // SAFETY: only innos can write here, and wasmtime refuses files from another version or configuration.
+    if let Ok(component) = unsafe { Component::deserialize_file(engine, &compiled) } {
+        return Ok(component);
+    }
+    let made = match compiler {
+        Some(program) => compile_apart(program, folder, name),
+        None => compile(folder, name),
+    };
+    match made.and_then(|()| unsafe { Component::deserialize_file(engine, &compiled) }) {
+        Ok(component) => Ok(component),
+        Err(error) => {
+            tracing::warn!(%error, "saving a compiled app");
+            Component::from_file(engine, folder.join(name))
+        }
+    }
+}
+
 async fn open_db(path: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -331,9 +379,7 @@ async fn open_db(path: &Path) -> Result<SqlitePool> {
 
 impl Native {
     pub fn new(dir: PathBuf, data: PathBuf) -> Result<Self> {
-        let mut config = Config::new();
-        config.epoch_interruption(true);
-        let engine = Engine::new(&config).map_err(failed)?;
+        let engine = engine().map_err(failed)?;
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(failed)?;
         NativeApp::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |h| h)
@@ -348,6 +394,7 @@ impl Native {
         Ok(Self {
             engine,
             linker,
+            compiler: None,
             dir,
             data,
             apps: RwLock::default(),
@@ -356,6 +403,11 @@ impl Native {
                 .filter_map(|path| Some(path.split_once('/')?.0.to_owned()))
                 .collect(),
         })
+    }
+
+    pub fn compile_with(mut self, program: PathBuf) -> Self {
+        self.compiler = Some(program);
+        self
     }
 
     pub async fn load_all(&self) {
@@ -401,8 +453,9 @@ impl Native {
         manifest.check().map_err(failed)?;
         let icon = picture(&folder, manifest.icon.as_deref()).await?;
         let engine = self.engine.clone();
-        let path = folder.join(&manifest.component);
-        let component = tokio::task::spawn_blocking(move || Component::from_file(&engine, path))
+        let name = manifest.component.clone();
+        let compiler = self.compiler.clone();
+        let component = tokio::task::spawn_blocking(move || component(&engine, compiler.as_deref(), &folder, &name))
             .await
             .map_err(AppError::internal)?
             .map_err(failed)?;

@@ -14,11 +14,10 @@ use exports::innos::os::{
 };
 use innos::os::ui::{
     Button, Chrome, Editor, Empty, Event, Field, FieldKind, Form, Icon, MenuItem, Node, NodeId,
-    Pane, Row, Search, Section, SidebarItem, Size as Gap, Split, Stack, Text, TitleStyle, Tone,
+    Pane, Row, Search, Section, Size as Gap, Split, Stack, Text, TitleStyle, Tone,
     Tree,
 };
 use store::{Note, UNTITLED, name_of, parent, title_of};
-use time::Group;
 
 struct Notes;
 
@@ -125,7 +124,6 @@ fn decode(text: &str) -> String {
 
 #[derive(Clone, Default)]
 struct View {
-    folder: Option<String>,
     note: Option<String>,
     query: String,
     seen: Option<i64>,
@@ -134,63 +132,31 @@ struct View {
 
 impl View {
     fn from(context: &Context) -> Self {
-        let route = context.route.as_str();
-        let mut lines = context.state.as_deref().unwrap_or("").splitn(3, '\n');
-        let folder = lines.next().filter(|f| !f.is_empty()).map(str::to_owned);
-        let seen = lines.next().and_then(|s| s.parse().ok());
-        let query = lines.next().unwrap_or("").to_owned();
-        if let Some(path) = route.strip_prefix("/note/") {
-            let note = decode(path);
-            let folder = folder.filter(|f| parent(&note) == Some(f.as_str()));
-            return View {
-                folder,
-                note: Some(note),
-                query,
-                seen,
-                creating: false,
-            };
-        }
-        if let Some(name) = route.strip_prefix("/folder/") {
-            return View {
-                folder: Some(decode(name)),
-                note: None,
-                query,
-                seen: None,
-                creating: false,
-            };
-        }
+        let (seen, query) = context
+            .state
+            .as_deref()
+            .and_then(|state| state.split_once('\n'))
+            .unwrap_or_default();
+        let note = context.route.strip_prefix("/note/").map(decode);
         View {
-            creating: route == "/new-folder",
-            folder: if route == "/new-folder" { folder } else { None },
-            note: None,
-            query,
-            seen: None,
+            seen: note.as_ref().and_then(|_| seen.parse().ok()),
+            note,
+            query: query.to_owned(),
+            creating: context.route == "/new-folder",
         }
     }
 
     fn route(&self) -> String {
-        match (&self.note, &self.folder) {
-            (None, _) if self.creating => "/new-folder".into(),
-            (Some(note), _) => format!("/note/{}", encode(note)),
-            (None, Some(folder)) => format!("/folder/{}", encode(folder)),
-            (None, None) => "/".into(),
+        match &self.note {
+            _ if self.creating => "/new-folder".into(),
+            Some(note) => format!("/note/{}", encode(note)),
+            None => "/".into(),
         }
     }
 
     fn state(&self) -> String {
         let seen = self.seen.map(|s| s.to_string()).unwrap_or_default();
-        format!(
-            "{}\n{seen}\n{}",
-            self.folder.as_deref().unwrap_or(""),
-            self.query
-        )
-    }
-
-    fn new_folder(&self) -> Option<&str> {
-        self.note
-            .as_deref()
-            .map(parent)
-            .unwrap_or(self.folder.as_deref())
+        format!("{seen}\n{}", self.query)
     }
 }
 
@@ -223,12 +189,6 @@ fn row(
     } else {
         &note.preview
     };
-    let mut detail = format!("{}  {preview}", time::short(note.modified, today));
-    if view.folder.is_none()
-        && let Some(folder) = &note.folder
-    {
-        detail = format!("{}  {folder}", time::short(note.modified, today));
-    }
     let (pin_label, pin_symbol, pin_action) = if note.pinned {
         ("Unpin", "unpin", "unpin:")
     } else {
@@ -236,12 +196,24 @@ fn row(
     };
     b.add(Node::Row(Row {
         title: display_title(note),
-        detail: Some(detail),
-        icon: None,
+        detail: Some(format!("{}  {preview}", time::short(note.modified, today))),
+        icon: note.pinned.then(|| Icon::Symbol("pin".into())),
         action: Some(format!("open:{}", note.path)),
         selected: view.note.as_deref() == Some(note.path.as_str()),
         trailing: vec![],
         menu: menu(note, folders, pin_label, pin_symbol, pin_action),
+    }))
+}
+
+fn new_row(b: &mut Builder) -> NodeId {
+    b.add(Node::Row(Row {
+        title: NEW_NOTE.into(),
+        detail: None,
+        icon: Some(Icon::Symbol("plus".into())),
+        action: Some("new:".into()),
+        selected: false,
+        trailing: vec![],
+        menu: vec![],
     }))
 }
 
@@ -287,73 +259,51 @@ fn menu(
     items
 }
 
-fn items(b: &mut Builder, view: &View, notes: &[&Note], folders: &[String]) -> NodeId {
-    let today = time::local(time::now());
+fn items(b: &mut Builder, view: &View, notes: &[Note], folders: &[String]) -> NodeId {
     let search = b.add(Node::Search(Search {
         name: "query".into(),
         value: view.query.clone(),
         placeholder: Some("Search notes".into()),
         action: "search".into(),
     }));
-    let shown: Vec<&Note> = notes
+    let today = time::local(time::now());
+    let searching = !view.query.is_empty();
+    let mut shown: Vec<&Note> = notes
         .iter()
-        .copied()
-        .take(if view.query.is_empty() {
-            usize::MAX
-        } else {
-            MAX_SEARCHED
-        })
+        .take(if searching { MAX_SEARCHED } else { usize::MAX })
         .filter(|note| matches(note, &view.query))
         .collect();
+    shown.sort_by_key(|note| !note.pinned);
     let mut children = vec![search];
-    if shown.is_empty() {
-        let empty = if view.query.is_empty() {
-            let action = b.button(NEW_NOTE, "new", Tone::Primary);
-            Empty {
-                title: "No notes yet".into(),
-                detail: Some(
-                    "Notes are Markdown files in the Notes folder of your home, so Files can open them too."
-                        .into(),
-                ),
-                action: Some(action),
-            }
-        } else {
-            Empty {
-                title: "No results".into(),
-                detail: Some(format!("No notes mention \u{201c}{}\u{201d}.", view.query)),
-                action: None,
-            }
-        };
-        children.push(b.add(Node::Empty(empty)));
-        return b.stack(Gap::Medium, children);
-    }
-    let pinned: Vec<NodeId> = shown
-        .iter()
-        .filter(|note| note.pinned)
-        .map(|note| row(b, note, view, folders, &today))
-        .collect();
-    if !pinned.is_empty() {
-        children.push(b.add(Node::Section(Section {
-            title: "Pinned".into(),
-            children: pinned,
+    if searching && shown.is_empty() {
+        children.push(b.add(Node::Empty(Empty {
+            title: "No results".into(),
+            detail: Some(format!("No notes mention \u{201c}{}\u{201d}.", view.query)),
+            action: None,
         })));
+        return b.stack(Gap::Small, children);
     }
-    let mut groups: Vec<(Group, Vec<NodeId>)> = Vec::new();
-    for note in shown.iter().filter(|note| !note.pinned) {
-        let group = Group::of(note.modified, &today);
-        let id = row(b, note, view, folders, &today);
-        match groups.last_mut() {
-            Some((last, rows)) if *last == group => rows.push(id),
-            _ => groups.push((group, vec![id])),
+    for folder in std::iter::once(None).chain(folders.iter().map(Some)) {
+        let mut rows: Vec<NodeId> = shown
+            .iter()
+            .filter(|note| note.folder.as_ref() == folder)
+            .map(|note| row(b, note, view, folders, &today))
+            .collect();
+        if !searching {
+            let new = match folder {
+                None => new_row(b),
+                Some(name) => b.icon_button(NEW_NOTE, "plus", &format!("new:{name}"), Tone::Normal),
+            };
+            rows.insert(0, new);
+        }
+        if !rows.is_empty() {
+            children.push(b.add(Node::Section(Section {
+                title: folder.cloned().unwrap_or_default(),
+                children: rows,
+            })));
         }
     }
-    for (group, rows) in groups {
-        children.push(b.add(Node::Section(Section {
-            title: group.title(&today),
-            children: rows,
-        })));
-    }
-    b.stack(Gap::Medium, children)
+    b.stack(Gap::Small, children)
 }
 
 fn folder_form(b: &mut Builder, problem: Option<&str>) -> NodeId {
@@ -405,35 +355,7 @@ fn detail(b: &mut Builder, note: Option<(&str, &str, i64)>) -> NodeId {
         placeholder: Some("Start writing. The first line becomes the note's name.".into()),
         action: "save".into(),
     }));
-    b.stack(Gap::Medium, vec![when, editor])
-}
-
-fn sidebar(view: &View, notes: &[Note]) -> Result<Vec<SidebarItem>, String> {
-    let folders = store::folders()?;
-    if folders.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut items = vec![SidebarItem {
-        label: "All notes".into(),
-        icon: Some(Icon::Symbol("note".into())),
-        action: "folder:".into(),
-        current: view.folder.is_none(),
-        count: Some(notes.len() as u32),
-    }];
-    for name in folders.into_iter().take(23) {
-        let count = notes
-            .iter()
-            .filter(|note| note.folder.as_deref() == Some(name.as_str()))
-            .count();
-        items.push(SidebarItem {
-            current: view.folder.as_deref() == Some(name.as_str()),
-            action: format!("folder:{name}"),
-            label: name.chars().take(40).collect(),
-            icon: Some(Icon::Symbol("folder".into())),
-            count: Some(count as u32),
-        });
-    }
-    Ok(items)
+    b.stack(Gap::Small, vec![when, editor])
 }
 
 fn screen(view: View) -> Result<Screen, String> {
@@ -460,13 +382,10 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
         view.note = None;
     }
     view.seen = opened.as_ref().map(|(_, _, modified)| *modified);
-    let listed: Vec<&Note> = all
-        .iter()
-        .filter(|n| view.folder.is_none() || n.folder == view.folder)
-        .collect();
 
     let mut b = Builder::new();
-    let compose = b.icon_button(NEW_NOTE, "compose", "new", Tone::Normal);
+    // Never placed on the screen: only buttons can carry a shortcut.
+    let compose = b.button(NEW_NOTE, "new", Tone::Normal);
     b.shortcut(compose, NEW_NOTE_KEYS);
     let more = b.icon_button("More", "more", "more", Tone::Normal);
     if let Some(Node::Button(button)) = b.nodes.get_mut(more as usize) {
@@ -477,7 +396,7 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
             tone: Tone::Normal,
         }];
     }
-    let mut toolbar_end = vec![more, compose];
+    let mut toolbar_end = vec![more];
     if let Some((path, _, _)) = &opened {
         let pinned = all.iter().any(|n| &n.path == path && n.pinned);
         let pin = if pinned {
@@ -486,7 +405,7 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
             b.icon_button("Pin", "pin", "pin", Tone::Normal)
         };
         let trash = b.icon_button("Move to Trash", "trash", "trash", Tone::Danger);
-        toolbar_end = vec![pin, trash, more, compose];
+        toolbar_end = vec![pin, trash, more];
     }
     let creating = view.creating && opened.is_none();
     let detail = if creating {
@@ -500,7 +419,7 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
         )
     };
     let folders = store::folders()?;
-    let items = items(&mut b, &view, &listed, &folders);
+    let items = items(&mut b, &view, &all, &folders);
     let root = Node::Split(Split {
         items,
         detail,
@@ -513,7 +432,7 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
     });
     let title = match &opened {
         Some((path, _, _)) => title_of(name_of(path)).map(str::to_owned),
-        None => Some(view.folder.clone().unwrap_or_else(|| "Notes".into())),
+        None => Some("Notes".into()),
     };
     Ok(Screen {
         tree: Tree {
@@ -526,7 +445,7 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
             accent: Some(ACCENT.into()),
             toolbar_start: vec![],
             toolbar_end,
-            sidebar: sidebar(&view, &all)?,
+            sidebar: vec![],
         },
         state: Some(view.state()),
         route: Some(view.route()),
@@ -552,12 +471,12 @@ fn handle(mut view: View, event: Event) -> Result<Screen, String> {
     };
     match verb {
         "open" => view.note = target,
-        "folder" => {
-            view.folder = target.filter(|t| !t.is_empty());
-            view.note = None;
-        }
         "new" => {
-            let path = store::create(view.new_folder())?;
+            let folder = match action.strip_prefix("new:") {
+                Some(folder) => Some(folder).filter(|f| !f.is_empty()),
+                None => current.as_deref().and_then(parent),
+            };
+            let path = store::create(folder)?;
             view.query.clear();
             view.note = Some(path);
         }
@@ -567,10 +486,7 @@ fn handle(mut view: View, event: Event) -> Result<Screen, String> {
             view.creating = true;
         }
         "create-folder" => match store::create_folder(value(&event, "name")) {
-            Ok(name) => {
-                view.folder = Some(name);
-                view.note = None;
-            }
+            Ok(_) => view.note = None,
             Err(problem) => {
                 view.creating = true;
                 return screen_with(view, Some(&problem));
@@ -768,7 +684,6 @@ mod tests {
     fn routes_round_trip() {
         let path = "Work/Q4 plan #2 (50%).md";
         let view = View {
-            folder: Some("Work".into()),
             note: Some(path.into()),
             query: "plan\nwith a line break".into(),
             seen: Some(1_772_323_200),
@@ -776,14 +691,7 @@ mod tests {
         };
         let back = View::from(&context(&view.route(), Some(&view.state())));
         assert_eq!(back.note.as_deref(), Some(path));
-        assert_eq!(back.folder.as_deref(), Some("Work"));
         assert_eq!(back.query, "plan\nwith a line break");
         assert_eq!(back.seen, Some(1_772_323_200));
-    }
-
-    #[test]
-    fn a_note_outside_the_folder_shows_all_notes() {
-        let back = View::from(&context("/note/Ideas.md", Some("Work\n\n")));
-        assert_eq!(back.folder, None);
     }
 }

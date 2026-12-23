@@ -12,6 +12,7 @@ pub(crate) mod kit;
 mod network;
 mod offsite;
 mod people;
+mod permissions;
 mod pointer;
 mod power;
 mod servers;
@@ -48,6 +49,7 @@ use developer::Developer;
 use displays::Displays;
 use network::Network;
 use people::People;
+use permissions::Permissions;
 use pointer::Pointer;
 use power::Power;
 use servers::Servers;
@@ -66,6 +68,7 @@ enum Section {
     Time,
     Keyboard,
     Defaults,
+    Permissions,
     Apps,
     Servers,
     People,
@@ -102,7 +105,7 @@ impl Group {
 
 type Entry = (Section, &'static str, &'static str, Group, bool, bool);
 
-const SECTIONS: [Entry; 21] = [
+const SECTIONS: [Entry; 22] = [
     (Section::About, "About", "laptop", Group::System, false, true),
     (Section::Network, "Wi-Fi and network", "wifi", Group::System, false, true),
     (Section::Bluetooth, "Bluetooth", "bluetooth", Group::System, false, true),
@@ -118,6 +121,7 @@ const SECTIONS: [Entry; 21] = [
     (Section::People, "People", "users", Group::Personal, true, false),
     (Section::Apps, "Services", "cube", Group::Apps, true, false),
     (Section::Defaults, "Default apps", "browser", Group::Apps, false, true),
+    (Section::Permissions, "App permissions", "shield-check", Group::Apps, false, true),
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
     (Section::Servers, "Servers", "server", Group::System, true, false),
     (Section::Alerts, "Alerts", "triangle-exclamation", Group::System, true, false),
@@ -150,6 +154,7 @@ pub struct Settings {
     power: Option<Entity<Power>>,
     pointer: Option<Entity<Pointer>>,
     defaults: Option<Entity<Defaults>>,
+    permissions: Option<Entity<Permissions>>,
     account: Option<Entity<cloud::Account>>,
     cloud_link: Option<Entity<cloud_link::CloudLink>>,
     innatical_id: Option<InnaticalIdLink>,
@@ -208,6 +213,7 @@ impl Settings {
             power: None,
             pointer: None,
             defaults: None,
+            permissions: None,
             account: None,
             cloud_link: None,
             innatical_id: None,
@@ -325,6 +331,7 @@ impl Settings {
             Section::Power => refresh(&self.power, cx, Power::refresh),
             Section::Pointer => refresh(&self.pointer, cx, Pointer::refresh),
             Section::Defaults => refresh(&self.defaults, cx, Defaults::refresh),
+            Section::Permissions => refresh(&self.permissions, cx, Permissions::refresh),
             Section::Cloud => {
                 refresh(&self.account, cx, cloud::Account::refresh);
                 refresh(&self.cloud_link, cx, cloud_link::CloudLink::refresh);
@@ -681,6 +688,7 @@ impl Render for Settings {
             Some(Section::Power) => page(&mut self.power, cx, Power::new),
             Some(Section::Pointer) => page(&mut self.pointer, cx, Pointer::new),
             Some(Section::Defaults) => page(&mut self.defaults, cx, Defaults::new),
+            Some(Section::Permissions) => page(&mut self.permissions, cx, Permissions::new),
             Some(Section::Appearance) => appearance(self.width.get() + 40.0, &theme, cx),
             Some(Section::Account) => self.account(&theme, cx),
             Some(Section::Cloud) if !self.server() => page(&mut self.account, cx, cloud::Account::new),

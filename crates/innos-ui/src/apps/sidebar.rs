@@ -210,7 +210,8 @@ fn mark(owner: EntityId) -> impl IntoElement {
     .size_0()
 }
 
-fn listing(owner: EntityId, cx: &App) -> bool {
+/// Whether a narrow window is showing its sidebar instead of a page.
+pub(crate) fn listing(owner: EntityId, cx: &App) -> bool {
     cx.try_global::<Stacks>()
         .and_then(|s| s.0.get(&owner))
         .is_some_and(|s| s.narrow && s.page.is_none())
@@ -310,13 +311,42 @@ pub fn sidebar_label(text: &'static str, theme: &Theme) -> AnyElement {
 }
 
 pub fn sidebar_heading(text: &'static str, first: bool, theme: &Theme) -> AnyElement {
+    section_heading(text, first, None, theme)
+}
+
+/// A section's heading, with the button that adds to it at the right.
+pub fn section_heading(text: &str, first: bool, add: Option<AnyElement>, theme: &Theme) -> AnyElement {
     div()
+        .flex()
+        .items_center()
+        .gap_2()
         .px(px(14.))
         .when(!first, |el| el.pt(px(14.)))
         .pb_1()
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.mist)
-        .child(text.to_uppercase())
+        .child(div().flex_1().min_w_0().truncate().child(text.to_uppercase()))
+        .children(add)
         .into_any_element()
+}
+
+/// The button for a [`section_heading`].
+pub fn heading_button(id: impl Into<SharedString>, glyph: &str, theme: &Theme) -> Stateful<gpui::Div> {
+    let id: SharedString = id.into();
+    let (lit, ink) = (theme.foreground.alpha(0.08), theme.foreground);
+    div()
+        .id(id.clone())
+        .group(id.clone())
+        .flex()
+        .flex_none()
+        .size_6()
+        .my(px(-4.))
+        .mr(px(-6.))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(lit))
+        .child(icon(glyph).size_3().text_color(theme.mist).group_hover(id, move |s| s.text_color(ink)))
 }

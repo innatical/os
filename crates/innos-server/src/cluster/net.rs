@@ -299,17 +299,11 @@ impl Peer {
                 option.soft_ttl(),
             )
             .await;
-        match reply {
-            Err(CallError::Status(StatusCode::NOT_FOUND, _)) => {
-                let request = (vote, meta, data);
-                self.rpc("/raft/snapshot", &request, option).await
-            }
-            reply => settle(reply),
-        }
+        settle(reply)
     }
 }
 
-const SNAPSHOT: &str = "/raft/snapshot-data";
+const SNAPSHOT: &str = "/raft/snapshot";
 
 type Received = (VoteOf<Types>, SnapshotMetaOf<Types>, Vec<u8>);
 
@@ -598,7 +592,7 @@ async fn handle(
     let path = request.uri().path().to_owned();
     let limit = match &peer {
         Some(peer)
-            if path.starts_with("/raft/snapshot")
+            if path == SNAPSHOT
                 && (cluster.is_member(peer).await || !cluster.knows_members().await) =>
         {
             MAX_SNAPSHOT
@@ -648,8 +642,8 @@ async fn handle(
             Ok(request) => return json(StatusCode::OK, &raft.pre_vote(request).await),
             Err(response) => return *response,
         },
-        "/raft/snapshot" | SNAPSHOT => match read_snapshot(&path, &body) {
-            Ok((vote, meta, data)) => {
+        SNAPSHOT => match unpack(&body) {
+            Some((vote, meta, data)) => {
                 let snapshot = Snapshot {
                     meta,
                     snapshot: Cursor::new(data),
@@ -660,7 +654,7 @@ async fn handle(
                     .map_err(RaftError::Fatal);
                 return json(StatusCode::OK, &reply);
             }
-            Err(response) => return *response,
+            None => return refuse(StatusCode::BAD_REQUEST, "invalid_request"),
         },
         "/raft/transfer-leader" => match parse(&body) {
             Ok(request) => {
@@ -732,14 +726,6 @@ async fn handle(
         _ => return refuse(StatusCode::NOT_FOUND, "not_found"),
     };
     result.unwrap_or_else(failed)
-}
-
-fn read_snapshot(path: &str, body: &[u8]) -> Result<Received, Box<Response<Full<Bytes>>>> {
-    if path == SNAPSHOT {
-        return unpack(body)
-            .ok_or_else(|| Box::new(refuse(StatusCode::BAD_REQUEST, "invalid_request")));
-    }
-    parse(body)
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Box<Response<Full<Bytes>>>> {

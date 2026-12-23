@@ -305,6 +305,10 @@ impl State {
         found
     }
 
+    pub fn hdr_on(&self) -> bool {
+        self.outputs.iter().any(|output| matches!(self.color.screen(output), Screen::Hdr { .. }))
+    }
+
     /// Changes how a screen shows colour, and tells apps on it.
     pub fn set_screen_color(&mut self, output: &Output, screen: Screen) {
         if self.color.screen(output) == screen {

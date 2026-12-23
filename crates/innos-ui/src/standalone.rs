@@ -84,8 +84,8 @@ impl StandaloneWindow {
     }
 
     fn target(&self) -> String {
-        if self.key == "picker" {
-            return format!("picker#{}", self.route);
+        if self.key == "picker" || self.key == "permission" {
+            return format!("{}#{}", self.key, self.route);
         }
         if (self.key.starts_with("app/") || self.key == "files") && self.route != "/" {
             format!("{}#{}", self.key, self.route)
@@ -153,6 +153,7 @@ impl FrameView {
                     icon: DockIcon::App { name: "App".into(), image: None, glyph: false, hue: None },
                     view: blank.clone().into(),
                     chrome: Some(Chrome { toolbar: blank.clone().into(), scrolls: Vec::new() }),
+                    tools: None,
                 })
             });
             let mut wm = WindowManager::new(opened);

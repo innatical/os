@@ -65,6 +65,14 @@ impl State {
         self.pointer_to(to, time);
     }
 
+    /// Windows come and go under a pointer that stays still. Without this, a click would reach the one that was there before.
+    pub(crate) fn follow_windows(&mut self) {
+        let Some(pointer) = self.seat.get_pointer().filter(|p| !p.is_grabbed()) else { return };
+        if self.pointer_focus().map(|(surface, _)| surface) != pointer.current_focus() {
+            self.pointer_to(pointer.current_location(), InputTime::now());
+        }
+    }
+
     /// Turns on the lock or confinement an app asked for, once the pointer is over its surface and
     /// its window has the keyboard.
     pub(crate) fn constrain(&mut self) {

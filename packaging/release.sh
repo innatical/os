@@ -49,6 +49,7 @@ server_ui() {
 target=${1:-}
 if [ -z "$target" ] && [ "$(uname -s)" = Darwin ]; then
     mkdir -p "$out"
+    ./scripts/base2histogram.sh
     for arch in aarch64 x86_64; do
         cargo build --release --locked -p innos-cli --target "$arch-apple-darwin"
         tmp=$(mktemp -d)

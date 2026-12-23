@@ -3,6 +3,7 @@ pub(crate) mod gallery;
 pub(crate) mod files;
 pub(crate) mod native;
 pub(crate) mod passwords;
+mod permission;
 mod secrets;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
@@ -51,14 +52,13 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
         };
         let title = app.name.clone().into();
         let route = route.to_owned();
-        let view = cx
-            .new(|cx| native::NativeWindow::new(app, route, cx))
-            .into();
+        let (view, tools) = native::open(app, route, cx);
         return Some(Opened {
             title,
             icon,
             view,
             chrome: None,
+            tools: Some(tools),
         });
     }
     if let Some(pick) = key.strip_prefix("picker#") {
@@ -70,6 +70,17 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             icon: DockIcon::Builtin(Builtin::Files),
             view,
             chrome: Some(chrome),
+            tools: None,
+        });
+    }
+    if let Some(asked) = key.strip_prefix("permission#") {
+        let (view, chrome) = permission::open(serde_json::from_str(asked).ok()?, cx);
+        return Some(Opened {
+            title: "Allow this?".into(),
+            icon: DockIcon::Builtin(Builtin::Files),
+            view,
+            chrome: Some(chrome),
+            tools: None,
         });
     }
     if key == gallery::KEY && gallery::enabled() {
@@ -78,6 +89,7 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             icon: gallery::dock_icon(),
             view: cx.new(gallery::Gallery::new).into(),
             chrome: None,
+            tools: None,
         });
     }
     let (key, route) = key.split_once('#').unwrap_or((key, ""));
@@ -90,6 +102,7 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             icon: DockIcon::Builtin(app),
             view,
             chrome: Some(chrome),
+            tools: None,
         });
     }
     #[cfg(feature = "terminal")]
@@ -100,6 +113,7 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             icon: DockIcon::Builtin(app),
             view,
             chrome: Some(chrome),
+            tools: None,
         });
     }
     let view: AnyView = match app {
@@ -116,5 +130,6 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
         icon: DockIcon::Builtin(app),
         view,
         chrome: None,
+        tools: None,
     })
 }

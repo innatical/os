@@ -1,12 +1,12 @@
 use api::Server;
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, EmptyView, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, AnyView, App, AppContext, Context, EmptyView, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     Focusable, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
-    apps::sidebar::{self, sidebar_item},
+    apps::sidebar::{self, heading_button, section_heading, sidebar_item},
     data,
     errors::error_text,
     parts::problem,
@@ -292,21 +292,6 @@ impl Terminal {
         tab.view.read(cx).process.clone().unwrap_or_else(|| format!("Terminal {}", tab.number).into())
     }
 
-    fn heading(text: SharedString, first: bool, theme: &Theme) -> AnyElement {
-        div()
-            .px(px(14.))
-            .when(!first, |el| el.pt(px(14.)))
-            .pb_1()
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.mist)
-            .overflow_hidden()
-            .text_ellipsis()
-            .whitespace_nowrap()
-            .child(text.to_uppercase())
-            .into_any_element()
-    }
-
     fn section(&self, node: Option<&str>, every: bool, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut items = Vec::new();
         for (at, tab) in self.tabs.iter().enumerate() {
@@ -350,13 +335,14 @@ impl Terminal {
                 );
             items.push(item.into_any_element());
         }
-        let node = node.map(str::to_owned);
-        items.push(
-            sidebar_item("New terminal", "plus", false, theme)
-                .id(SharedString::from(format!("new-terminal-{}", node.as_deref().unwrap_or(""))))
-                .on_click(cx.listener(move |this, _, _, cx| this.create(node.clone(), cx)))
-                .into_any_element(),
-        );
+        if every {
+            let node = node.map(str::to_owned);
+            items.push(
+                sidebar_item("New terminal", "plus", false, theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.create(node.clone(), cx)))
+                    .into_any_element(),
+            );
+        }
         items
     }
 
@@ -376,8 +362,15 @@ impl Terminal {
             } else {
                 server.name.clone().into()
             };
-            nav.push(Self::heading(label, index == 0, theme));
-            if server.health == "down" && !server.me {
+            let down = server.health == "down" && !server.me;
+            let add = (!down).then(|| {
+                let node = Some(server.id.clone());
+                heading_button(format!("new-terminal-{}", server.id), "plus", theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.create(node.clone(), cx)))
+                    .into_any_element()
+            });
+            nav.push(section_heading(&label, index == 0, add, theme));
+            if down {
                 nav.push(
                     div()
                         .px(px(14.))

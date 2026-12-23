@@ -52,6 +52,7 @@ use openraft::{
 };
 use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
+use sqlx::{Sqlite, Transaction};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, RwLock, watch},
@@ -114,6 +115,7 @@ pub enum Command {
         node: u64,
         generation: u64,
     },
+    AddFirst(Vec<rows::Change>),
     SeedFrom {
         tables: rows::Rows,
         node: u64,
@@ -177,6 +179,7 @@ impl std::fmt::Display for Command {
             Command::SetHome(home) => write!(f, "manage from {home}"),
             Command::Rows(changes) => write!(f, "change {} rows", changes.len()),
             Command::Seed(tables) => write!(f, "share {} tables", tables.len()),
+            Command::AddFirst(changes) => write!(f, "add {} new rows", changes.len()),
             Command::RowsFrom { changes, .. } => write!(f, "change {} rows", changes.len()),
             Command::SeedFrom { tables, .. } => write!(f, "share {} tables", tables.len()),
             Command::SetMode(mode) => write!(f, "run in {mode} mode"),
@@ -249,7 +252,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn apply(&mut self, command: &Command) {
+    /// Returns the rows this replaced, or nothing if `command` came too late.
+    fn apply(&mut self, command: &Command) -> Option<Vec<rows::Change>> {
         match command {
             Command::SetSecret(secret) => self.secret = secret.clone(),
             Command::SetName(name) => self.name = name.clone(),
@@ -266,7 +270,12 @@ impl Shared {
                 self.tickets.remove(hash);
             }
             Command::SetHome(home) => self.home = Some(home.clone()),
-            Command::Rows(changes) => rows::apply_to(&mut self.rows, changes),
+            Command::Rows(changes) | Command::RowsFrom { changes, .. } => {
+                let replaced = rows::replaced(&self.rows, changes);
+                rows::apply_to(&mut self.rows, changes);
+                rows::apply_to(&mut self.rows, &replaced);
+                return Some(replaced);
+            }
             Command::Seed(tables) | Command::SeedFrom { tables, .. } => {
                 for (table, rows) in tables {
                     self.rows
@@ -274,7 +283,12 @@ impl Shared {
                         .or_insert_with(|| rows.clone());
                 }
             }
-            Command::RowsFrom { changes, .. } => rows::apply_to(&mut self.rows, changes),
+            Command::AddFirst(changes) => {
+                if rows::taken(&self.rows, changes) {
+                    return None;
+                }
+                rows::apply_to(&mut self.rows, changes);
+            }
             Command::SetMode(mode) => self.mode = Some(mode.clone()),
             Command::Restore(shared) => *self = (**shared).clone(),
             Command::SetCloud(secrets) => self.cloud = secrets.clone(),
@@ -309,6 +323,7 @@ impl Shared {
             Command::SetTailscale(settings) => self.tailscale = Some(settings.clone()),
             Command::Lease { .. } => {}
         }
+        Some(Vec::new())
     }
 }
 
@@ -323,7 +338,7 @@ impl Command {
             Command::SetHome(_) | Command::SetMode(_) | Command::SetCloud(_) => {
                 vec!["cloud", "remote", "account", "people"]
             }
-            Command::Rows(changes) | Command::RowsFrom { changes, .. } => {
+            Command::Rows(changes) | Command::RowsFrom { changes, .. } | Command::AddFirst(changes) => {
                 let mut areas = Vec::new();
                 for change in changes {
                     for area in rows::areas(&change.table) {
@@ -443,10 +458,19 @@ pub struct View {
 
 struct Running {
     raft: Raft,
+    pool: sqlx::SqlitePool,
     identity: Identity,
     tls: Arc<ClientConfig>,
     shared: watch::Receiver<Shared>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    /// Closing the database matters: a connection still open could break one made later in its place.
+    async fn halt(&self) {
+        let _ = self.raft.shutdown().await;
+        self.pool.close().await;
+    }
 }
 
 impl Drop for Running {
@@ -493,16 +517,6 @@ pub fn host_name() -> String {
         .collect();
     let name = name.trim();
     if name.is_empty() { "Server" } else { name }.to_owned()
-}
-
-fn in_step(shared: &BTreeMap<String, rows::Row>, local: &BTreeMap<String, rows::Row>) -> bool {
-    shared.len() == local.len()
-        && shared.iter().all(|(key, row)| {
-            local.get(key).is_some_and(|mine| {
-                row.iter()
-                    .all(|(column, cell)| mine.get(column) == Some(cell))
-            })
-        })
 }
 
 async fn follow_addresses(
@@ -742,7 +756,7 @@ impl Cluster {
             Ok(()) => "stopped".to_owned(),
         };
         tracing::error!(reason, "the cluster stopped on its own, so restarting it");
-        let _ = stopped.raft.shutdown().await;
+        stopped.halt().await;
     }
 
     fn advertised(&self, ip: Option<IpAddr>) -> String {
@@ -776,7 +790,7 @@ impl Cluster {
             identity.node,
             raft_config(&identity.cluster)?,
             network,
-            LogStore::new(pool),
+            LogStore::new(pool.clone()),
             state,
         )
         .await
@@ -815,6 +829,7 @@ impl Cluster {
         }
         let running = Arc::new(Running {
             raft,
+            pool,
             identity,
             tls,
             shared,
@@ -930,20 +945,28 @@ impl Cluster {
             return;
         }
         let _ = self.store.set(store.clone());
+        store.share_through(Box::new(Offers(Arc::downgrade(self))));
         if let Some(changes) = store.watch_changes() {
             tokio::spawn(keep_replicating(Arc::downgrade(self), changes));
         }
     }
 
-    async fn send_changes(&self, touched: Vec<rows::Touched>) -> Result<()> {
+    /// Shares `touched`, the last of the first `seen` changes made here.
+    async fn send_changes(&self, touched: &[rows::Touched], seen: u64) -> Result<()> {
         let (Some(mirror), Some(running)) = (self.mirror.get(), self.running.read().await.clone())
         else {
+            if self.mirror.get().is_some() && Identity::load(&self.dir)?.is_some() {
+                return Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"));
+            }
             return Ok(());
         };
         let generation = mirror.now();
         let shared = running.shared.borrow().rows.clone();
+        if touched.iter().any(|t| !shared.contains_key(t.table)) {
+            return Err(not_shared_yet());
+        }
         let mut changes: Vec<rows::Change> = Vec::new();
-        for touched in &touched {
+        for touched in touched {
             let local = rows::matching(&mirror.pool, touched).await?;
             for change in rows::diff(touched, local, &shared) {
                 changes.retain(|c| c.table != change.table || c.key != change.key);
@@ -958,30 +981,74 @@ impl Cluster {
             })
             .await?;
         }
-        self.sent.store(generation, Ordering::SeqCst);
+        self.sent.store(seen, Ordering::SeqCst);
         Ok(())
     }
 
-    async fn reconcile(&self) -> Result<()> {
+    async fn offer(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        touched: &[rows::Touched],
+    ) -> Result<Option<Transaction<'static, Sqlite>>> {
+        if self.running.read().await.is_none() && Identity::load(&self.dir)?.is_none() {
+            return Ok(Some(tx));
+        }
+        let mut changes = Vec::new();
+        for touched in touched {
+            let rows = rows::matching(&mut *tx, touched).await?;
+            changes.extend(rows.into_iter().map(|(key, row)| rows::Change {
+                table: touched.table.to_owned(),
+                key,
+                row: Some(row),
+            }));
+        }
+        tx.rollback().await?;
+        retry(|| async {
+            let running = self.current().await?;
+            let shared = running.shared.borrow().rows.clone();
+            if touched.iter().any(|t| !shared.contains_key(t.table)) {
+                return Err(not_shared_yet());
+            }
+            self.write_once(Command::AddFirst(changes.clone()))
+                .await
+                .map(drop)
+        })
+        .await?;
+        Ok(None)
+    }
+
+    async fn drift(&self) -> Result<Vec<rows::Drift>> {
         let (Some(mirror), Some(running)) = (self.mirror.get(), self.running.read().await.clone())
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         if mirror.now() != self.sent.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let local = rows::everything(&mirror.pool).await?;
+        let shared = running.shared.borrow().rows.clone();
+        let drift = rows::drift(&shared, &local);
+        if mirror.now() != self.sent.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        Ok(drift)
+    }
+
+    async fn reconcile(&self) -> Result<()> {
+        let first = self.drift().await?;
+        if first.is_empty() {
             return Ok(());
         }
-        let shared = running.shared.borrow().rows.clone();
-        let local = rows::everything(&mirror.pool).await?;
-        let drifted: Vec<&str> = shared
-            .iter()
-            .filter(|(table, rows)| local.get(*table).is_some_and(|mine| !in_step(rows, mine)))
-            .map(|(table, _)| table.as_str())
-            .collect();
-        if !drifted.is_empty() && mirror.now() == self.sent.load(Ordering::SeqCst) {
-            tracing::info!(tables = ?drifted, "bringing this server's copy back in step with the cluster");
-            mirror.reset(&shared).await?;
-        }
-        Ok(())
+        // A fresh local write looks like drift until it's been shared, so only lasting differences count.
+        sleep(DRIFT_LASTS).await;
+        let mut lasting = self.drift().await?;
+        lasting.retain(|drift| first.contains(drift));
+        let Some(mirror) = self.mirror.get().filter(|_| !lasting.is_empty()) else {
+            return Ok(());
+        };
+        let tables: BTreeSet<&str> = lasting.iter().map(|d| d.change.table.as_str()).collect();
+        tracing::info!(?tables, rows = lasting.len(), "bringing this server's copy back in step with the cluster");
+        mirror.mend(lasting).await
     }
 
     pub async fn join(self: &Arc<Self>, token: &str) -> Result<()> {
@@ -1886,7 +1953,7 @@ impl Cluster {
 
     pub async fn stop(&self) {
         if let Some(running) = self.running.write().await.take() {
-            let _ = running.raft.shutdown().await;
+            running.halt().await;
         }
     }
 
@@ -1926,7 +1993,7 @@ impl Cluster {
                 address: self.advertised(None),
                 fingerprint: identity.own_fingerprint().unwrap_or_default(),
             });
-        let _ = running.raft.shutdown().await;
+        running.halt().await;
         drop(running);
         self.set_aside(&["cluster.db", "cluster.db-wal", "cluster.db-shm"])?;
         let running = self.boot(identity).await?;
@@ -1947,6 +2014,27 @@ impl Cluster {
         tracing::warn!("recovered the cluster with only this server");
         Ok(())
     }
+}
+
+struct Offers(std::sync::Weak<Cluster>);
+
+impl innos::store::Sharer for Offers {
+    fn offer<'a>(
+        &'a self,
+        tx: Transaction<'static, Sqlite>,
+        touched: &'a [rows::Touched],
+    ) -> innos::vault::Boxed<'a, Result<Option<Transaction<'static, Sqlite>>>> {
+        Box::pin(async move {
+            match self.0.upgrade() {
+                Some(cluster) => cluster.offer(tx, touched).await,
+                None => Ok(Some(tx)),
+            }
+        })
+    }
+}
+
+fn not_shared_yet() -> AppError {
+    AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader")
 }
 
 async fn retry<F, Fut>(mut attempt: F) -> Result<()>
@@ -2029,20 +2117,50 @@ async fn keep_adopting(
     }
 }
 
+const RESEND: Duration = Duration::from_secs(1);
+const DRIFT_LASTS: Duration = Duration::from_secs(2);
+
 async fn keep_replicating(
     cluster: std::sync::Weak<Cluster>,
     mut changes: tokio::sync::mpsc::UnboundedReceiver<rows::Touched>,
 ) {
-    while let Some(first) = changes.recv().await {
-        let mut batch = vec![first];
-        while let Ok(more) = changes.try_recv() {
-            batch.push(more);
+    let mut pending: Vec<rows::Touched> = Vec::new();
+    let mut seen = 0;
+    let mut failing = false;
+    loop {
+        let next = if pending.is_empty() {
+            changes.recv().await
+        } else {
+            tokio::select! {
+                next = changes.recv() => next,
+                () = sleep(RESEND) => None,
+            }
+        };
+        if next.is_none() && changes.is_closed() {
+            return;
+        }
+        let mut next = next;
+        while let Some(touched) = next {
+            seen += 1;
+            if !pending.contains(&touched) {
+                pending.push(touched);
+            }
+            next = changes.try_recv().ok();
         }
         let Some(cluster) = cluster.upgrade() else {
             return;
         };
-        if let Err(error) = cluster.send_changes(batch).await {
-            tracing::warn!(%error, "sharing changes with the cluster");
+        match cluster.send_changes(&pending, seen).await {
+            Ok(()) => {
+                pending.clear();
+                failing = false;
+            }
+            Err(error) => {
+                if !failing {
+                    tracing::warn!(%error, "sharing changes with the cluster; trying again until it works");
+                }
+                failing = true;
+            }
         }
     }
 }
@@ -2154,20 +2272,26 @@ mod tests {
     fn columns_the_cluster_lacks_are_in_step() {
         use rows::Cell;
         let row = |cells: &[(&str, Cell)]| {
-            cells
-                .iter()
-                .map(|(c, v)| (c.to_string(), v.clone()))
-                .collect::<rows::Row>()
+            Arc::new(
+                cells
+                    .iter()
+                    .map(|(c, v)| (c.to_string(), v.clone()))
+                    .collect::<rows::Row>(),
+            )
         };
-        let shared = BTreeMap::from([("1".to_owned(), row(&[("hour", Cell::Int(3))]))]);
-        let newer = BTreeMap::from([(
+        let table = |rows: Vec<(String, Arc<rows::Row>)>| {
+            rows::Rows::from([("t".to_owned(), Arc::new(rows.into_iter().collect()))])
+        };
+        let shared = table(vec![("1".to_owned(), row(&[("hour", Cell::Int(3))]))]);
+        let newer = table(vec![(
             "1".to_owned(),
             row(&[("hour", Cell::Int(3)), ("copies", Cell::Int(2))]),
         )]);
-        let changed = BTreeMap::from([("1".to_owned(), row(&[("hour", Cell::Int(4))]))]);
-        assert!(in_step(&shared, &newer));
-        assert!(!in_step(&shared, &changed));
-        assert!(!in_step(&shared, &BTreeMap::new()));
+        let changed = table(vec![("1".to_owned(), row(&[("hour", Cell::Int(4))]))]);
+        assert!(rows::drift(&shared, &newer).is_empty());
+        assert_eq!(rows::drift(&shared, &changed).len(), 1);
+        assert_eq!(rows::drift(&shared, &table(Vec::new())).len(), 1);
+        assert_eq!(rows::drift(&table(Vec::new()), &shared)[0].change.row, None);
     }
     use super::*;
 

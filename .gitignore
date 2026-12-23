@@ -7,6 +7,7 @@
 dist
 /builtin
 /apps/*/target
+/.base2histogram
 /.gpui
 /.smithay
 /crates/innos-ui/target

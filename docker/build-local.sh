@@ -9,6 +9,8 @@ case "$(docker info --format '{{.Architecture}}')" in
 esac
 rustup target list --installed | grep -qx "$target" || rustup target add "$target"
 apps/build.sh
+./scripts/base2histogram.sh
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 cargo zigbuild --profile local --locked -p innos-server -p innos-cli --target "$target"
 web=target/server-ui
 ./scripts/web.sh web "$web"

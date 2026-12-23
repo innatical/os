@@ -31,6 +31,9 @@ just desktop update    # after changing code
 
 - [How it works](architecture.md)
 - [The bridge](bridge.md) between the UI and the compositor
+- [The app API](app-api.md), a design for features Linux apps can use
+- [App permissions](permissions.md), a design with a working prototype
+- [Verified apps](verified-apps.md), for developers who want innaticalOS to know their app is theirs
 - [Security](security.md)
 - [Live ISO and PCs](image.md)
 - [Installing](installer.md)

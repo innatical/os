@@ -2,7 +2,7 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use api::{ApiError, FieldKind, NativeApp, NativeScreen, UiIcon, UiMenuItem, UiNode, UiTree};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, img, prelude::FluentBuilder, px,
 };
@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::{
     DISPLAY, MONO,
-    apps::sidebar::{self, nav_item, split},
+    apps::sidebar::{self, heading_button, nav_item, section_heading, sidebar_item, split},
     chart::{dial, sparkline},
     color::Color,
     errors::error_text,
@@ -22,6 +22,7 @@ use crate::{
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon, switch},
+    wm::lit,
 };
 
 fn symbol(name: &str) -> &'static str {
@@ -284,6 +285,42 @@ pub struct WidgetSource {
     pub open: Rc<dyn Fn(String, &mut App)>,
 }
 
+pub fn open(app: NativeApp, route: String, cx: &mut App) -> (AnyView, AnyView) {
+    let window = cx.new(|cx| NativeWindow::new(app, route, cx));
+    let tools = cx.new(|cx| Tools::new(window.clone(), cx));
+    (window.into(), tools.into())
+}
+
+struct Tools {
+    window: Entity<NativeWindow>,
+}
+
+impl Tools {
+    fn new(window: Entity<NativeWindow>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&window, |_, _, cx| cx.notify()).detach();
+        Self { window }
+    }
+}
+
+impl Render for Tools {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window.update(cx, |window, cx| {
+            let mut theme = window.theme(cx);
+            theme.kit.raised = lit(&theme);
+            div().flex_1().min_w_0().children(window.toolbar(&theme, cx))
+        })
+    }
+}
+
+/// Which pane of a split a narrow window is on.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Items,
+    Detail,
+    /// Back was pressed, and the app hasn't answered yet.
+    Leaving,
+}
+
 pub struct NativeWindow {
     widget: Option<WidgetSource>,
     refresh: Option<Task<()>>,
@@ -301,6 +338,7 @@ pub struct NativeWindow {
     editors: HashMap<String, Editor>,
     searches: HashMap<String, (Entity<TextInput>, Option<Task<()>>)>,
     select: Option<String>,
+    shown: Shown,
 }
 
 impl NativeWindow {
@@ -344,6 +382,7 @@ impl NativeWindow {
             editors: HashMap::new(),
             searches: HashMap::new(),
             select: None,
+            shown: Shown::Items,
         }
     }
 
@@ -512,6 +551,51 @@ impl NativeWindow {
         }
         self.tree = Some(screen.tree);
         self.chrome = screen.chrome;
+        self.turn(cx);
+    }
+
+    fn theme(&self, cx: &App) -> Theme {
+        let mut theme = *cx.global::<Theme>();
+        if let Some(accent) = self.chrome.accent.as_deref().and_then(Color::parse) {
+            theme.primary = accent;
+        }
+        theme
+    }
+
+    fn root_split(&self) -> Option<(usize, usize, bool, Option<String>)> {
+        match self.tree.as_ref()?.nodes.first()? {
+            UiNode::Split { items, detail, focus, back } => Some((*items, *detail, focus == "detail", back.clone())),
+            _ => None,
+        }
+    }
+
+    fn page_title(&self) -> SharedString {
+        self.tree
+            .as_ref()
+            .and_then(|t| t.title.clone())
+            .unwrap_or_else(|| self.app.name.clone())
+            .into()
+    }
+
+    /// Follows the pane the app put in front, for windows too narrow for both.
+    fn turn(&mut self, cx: &mut Context<Self>) {
+        if self.widget.is_some() {
+            return;
+        }
+        let Some((_, _, detail, _)) = self.root_split() else {
+            return;
+        };
+        match (detail, self.shown) {
+            (true, Shown::Items) => {
+                self.shown = Shown::Detail;
+                sidebar::show(cx.entity_id(), self.page_title(), cx);
+            }
+            (false, Shown::Detail | Shown::Leaving) => {
+                self.shown = Shown::Items;
+                sidebar::back(cx.entity_id(), cx);
+            }
+            _ => {}
+        }
     }
 
     fn wire(&mut self, cx: &mut Context<Self>) {
@@ -1005,73 +1089,85 @@ impl NativeWindow {
                 trailing,
                 menu,
             } => {
-                let lit = dense && *selected;
+                let current = dense && *selected;
+                let base = *cx.global::<Theme>();
+                let chosen = base.primary.mix_oklch(12.0, base.panel);
                 let hover = theme.foreground.alpha(0.05);
                 let border_hover = theme.foreground.alpha(0.2);
-                let mut row = div()
-                    .id(SharedString::from(format!("native-row-{index}")))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded_2xl()
-                    .when(dense, |el| el.px(px(14.)).py(px(10.)))
-                    .when(!dense, |el| {
-                        el.px_4()
-                            .py_3()
-                            .border_1()
-                            .border_color(if *selected {
-                                theme.primary.alpha(0.5)
-                            } else {
-                                theme.foreground.alpha(0.1)
-                            })
-                            .hover(move |s| s.border_color(border_hover))
-                    })
-                    .when(lit, |el| el.bg(theme.primary).text_color(Color::WHITE))
-                    .when(dense && !lit, |el| el.hover(move |s| s.bg(hover)));
-                if let Some(glyph) = glyph {
-                    let tint = if lit {
-                        Color::WHITE.alpha(0.7)
-                    } else if *selected {
-                        theme.primary
-                    } else {
-                        theme.mist
-                    };
-                    let size = if matches!(glyph, UiIcon::Symbol { .. }) {
-                        16.
-                    } else {
-                        36.
-                    };
-                    row = row.child(icon_view(glyph, size, tint, cx));
-                }
-                row = row.child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(if dense {
-                                    FontWeight::SEMIBOLD
+                let id = SharedString::from(format!("native-row-{index}"));
+                let plain = match glyph {
+                    Some(UiIcon::Symbol { symbol: name })
+                        if dense && self.widget.is_none() && detail.is_none() && trailing.is_empty() =>
+                    {
+                        Some(symbol(name))
+                    }
+                    _ => None,
+                };
+                let mut row = if let Some(glyph) = plain {
+                    div().id(id).child(sidebar_item(title.clone(), glyph, *selected, &base))
+                } else {
+                    let mut row = div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded_2xl()
+                        .when(dense, |el| el.px(px(14.)).py(px(10.)))
+                        .when(!dense, |el| {
+                            el.px_4()
+                                .py_3()
+                                .border_1()
+                                .border_color(if *selected {
+                                    theme.primary.alpha(0.5)
                                 } else {
-                                    FontWeight::MEDIUM
+                                    theme.foreground.alpha(0.1)
                                 })
-                                .child(title.clone()),
-                        )
-                        .children(detail.clone().map(|d| {
-                            div()
-                                .truncate()
-                                .text_size(px(14.))
-                                .text_color(if lit {
-                                    Color::WHITE.alpha(0.7)
-                                } else {
-                                    theme.mist
-                                })
-                                .child(d)
-                        })),
-                );
-                for &child in trailing {
-                    row = row.child(self.node(child, seen, dense, theme, cx));
-                }
+                                .hover(move |s| s.border_color(border_hover))
+                        })
+                        .when(current, |el| el.bg(chosen))
+                        .when(dense && !current, |el| el.hover(move |s| s.bg(hover)));
+                    if let Some(glyph) = glyph {
+                        let tint = if current {
+                            base.primary
+                        } else if *selected {
+                            theme.primary
+                        } else {
+                            theme.mist
+                        };
+                        let size = if matches!(glyph, UiIcon::Symbol { .. }) {
+                            16.
+                        } else {
+                            36.
+                        };
+                        row = row.child(icon_view(glyph, size, tint, cx));
+                    }
+                    row = row.child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(if dense {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .child(title.clone()),
+                            )
+                            .children(detail.clone().map(|d| {
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .text_color(theme.mist)
+                                    .child(d)
+                            })),
+                    );
+                    for &child in trailing {
+                        row = row.child(self.node(child, seen, dense, theme, cx));
+                    }
+                    row
+                };
                 if let Some(action) = action.clone().filter(|_| !self.busy) {
                     row = row.cursor_pointer().on_click(
                         cx.listener(move |this, _, _, cx| this.send(&action, None, false, cx)),
@@ -1235,17 +1331,28 @@ impl NativeWindow {
                 .bg(theme.foreground.alpha(0.1))
                 .into_any_element(),
             UiNode::Section { title, children } => {
-                let mut el = div().flex().flex_col().gap_1().child(
-                    div()
-                        .px(px(14.))
-                        .pt_2()
-                        .pb_1()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.mist)
-                        .child(title.to_uppercase()),
-                );
-                for &child in children {
+                let mut el = div().flex().flex_col().gap_1();
+                let mut rest = children.as_slice();
+                if !title.is_empty() {
+                    let mut add = None;
+                    if let Some((&first, others)) = children.split_first()
+                        && let Some(UiNode::Button { icon: Some(UiIcon::Symbol { symbol: name }), icon_only: true, action, menu, disabled: false, .. }) =
+                            tree.nodes.get(first)
+                        && menu.is_empty()
+                    {
+                        let action = action.clone();
+                        rest = others;
+                        add = Some(
+                            heading_button(format!("native-add-{index}"), symbol(name), theme)
+                                .when(!self.busy, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| this.send(&action, None, false, cx)))
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    el = el.child(section_heading(title, false, add, theme));
+                }
+                for &child in rest {
                     el = el.child(self.node(child, seen, dense, theme, cx));
                 }
                 el.into_any_element()
@@ -1257,6 +1364,7 @@ impl NativeWindow {
             UiNode::Editor { name, .. } => match self.editors.get(name) {
                 Some(editor) => div()
                     .min_h(px(400.))
+                    .mx(px(-4.))
                     .text_size(px(17.))
                     .child(editor.input.clone())
                     .into_any_element(),
@@ -1265,31 +1373,14 @@ impl NativeWindow {
             UiNode::Split {
                 items,
                 detail,
-                focus,
-                back,
+                ..
             } => {
-                let narrow = false;
-                let show_detail = focus == "detail";
                 let mut list = div().flex().flex_col().gap_1().w(px(288.)).flex_none();
                 list = list.child(self.node(*items, seen, true, theme, cx));
-                let mut body = div().flex().flex_col().gap_4().min_w_0().flex_1();
-                if let (true, Some(action)) = (narrow && show_detail, back.clone()) {
-                    body = body.child(
-                        div()
-                            .id("native-back")
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_color(theme.mist)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send(&action, None, false, cx)
-                            }))
-                            .child(icon("chevron-left").size(px(14.)).text_color(theme.mist))
-                            .child(self.app.name.clone()),
-                    );
-                }
-                body = body.child(self.node(*detail, seen, false, theme, cx));
+                let body = div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(self.node(*detail, seen, false, theme, cx));
                 div()
                     .flex()
                     .gap_6()
@@ -1341,11 +1432,7 @@ fn failure(error: &ApiError) -> SharedString {
 impl Render for NativeWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(cx);
-        let base = *cx.global::<Theme>();
-        let mut theme = base;
-        if let Some(accent) = self.chrome.accent.as_deref().and_then(Color::parse) {
-            theme.primary = accent;
-        }
+        let theme = self.theme(cx);
         if self.widget.is_some() {
             let error = self.error.clone().map(|e| div().text_size(px(14.)).text_color(theme.mist).child(e));
             // Widgets are small, so their rows take the compact style rather than bordered cards.
@@ -1359,29 +1446,36 @@ impl Render for NativeWindow {
                 .children(tree)
                 .into_any_element();
         }
-        let wide = self
-            .tree
-            .as_ref()
-            .is_some_and(|t| matches!(t.nodes.first(), Some(UiNode::Split { .. })));
+        let panes = self.root_split();
+        if let Some((_, _, _, Some(back))) = &panes
+            && self.shown == Shown::Detail
+            && sidebar::listing(cx.entity_id(), cx)
+        {
+            self.shown = Shown::Leaving;
+            self.send(back, None, false, cx);
+        }
         let mut body = div()
             .flex()
             .flex_col()
             .gap_6()
-            .when(!wide, |el| el.max_w(px(768.)))
+            .when(panes.is_none(), |el| el.max_w(px(768.)))
             .when(self.busy, |el| el.opacity(0.85));
         body = body.children(self.error.clone().map(|e| problem(e, &theme)));
         if self.tree.is_some() {
-            body = body.child(self.node(0, &mut Vec::new(), false, &theme, cx));
+            let shown = panes.as_ref().map_or(0, |(_, detail, ..)| *detail);
+            body = body.child(self.node(shown, &mut Vec::new(), false, &theme, cx));
         }
-        let toolbar = self.toolbar(&theme, cx);
         let current = self.chrome.sidebar.iter().find(|e| e.current);
         let title = current.map(|e| SharedString::from(e.label.clone()));
-        if title.is_some() || self.chrome.sidebar.is_empty() {
+        if panes.is_some() {
+            sidebar::retitle(cx.entity_id(), Some(self.page_title()), cx);
+        } else if title.is_some() || self.chrome.sidebar.is_empty() {
             sidebar::retitle(cx.entity_id(), title, cx);
         }
-        let content: AnyElement = if self.chrome.sidebar.is_empty() {
+        let content: AnyElement = if self.chrome.sidebar.is_empty() && panes.is_none() {
             body.into_any_element()
         } else {
+            let base = *cx.global::<Theme>();
             let mut nav = Vec::new();
             for (i, entry) in self.chrome.sidebar.clone().into_iter().enumerate() {
                 let glyph = match &entry.icon {
@@ -1389,9 +1483,13 @@ impl Render for NativeWindow {
                     _ => "circle",
                 };
                 let action = entry.action.clone();
-                let label = entry.label.clone();
-                let mut el = nav_item(cx.entity_id(), entry.label.clone(), glyph, entry.current, &theme, cx)
-                    .id(SharedString::from(format!("native-side-{i}")));
+                let label = panes.is_none().then(|| entry.label.clone());
+                let mut el = if panes.is_some() {
+                    sidebar_item(entry.label.clone(), glyph, entry.current, &base)
+                } else {
+                    nav_item(cx.entity_id(), entry.label.clone(), glyph, entry.current, &base, cx)
+                }
+                .id(SharedString::from(format!("native-side-{i}")));
                 if let Some(count) = entry.count {
                     el = el.child(
                         div()
@@ -1403,10 +1501,21 @@ impl Render for NativeWindow {
                 }
                 nav.push(
                     el.on_click(cx.listener(move |this, _, _, cx| {
-                        sidebar::show(cx.entity_id(), label.clone(), cx);
+                        if let Some(label) = label.clone() {
+                            sidebar::show(cx.entity_id(), label, cx);
+                        }
                         this.send(&action, None, false, cx);
                     }))
                     .into_any_element(),
+                );
+            }
+            if let Some((items, ..)) = panes {
+                let gap = !nav.is_empty();
+                nav.push(
+                    div()
+                        .when(gap, |el| el.pt_2())
+                        .child(self.node(items, &mut Vec::new(), true, &theme, cx))
+                        .into_any_element(),
                 );
             }
             split(cx.entity_id(), &self.app.id, nav, body.into_any_element(), &theme, cx)
@@ -1414,9 +1523,8 @@ impl Render for NativeWindow {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .flex_grow(1.)
             .on_key_down(cx.listener(Self::key))
-            .children(toolbar)
             .child(content)
             .into_any_element()
     }

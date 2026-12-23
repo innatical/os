@@ -76,7 +76,7 @@ previous_ui() {
         sort -V -k 1,1 | tail -n 1 | cut -d ' ' -f 2
 }
 
-common='crates/innos-(core|sdk)/|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
+common='crates/innos-(core|sdk)/|patches/base2histogram/|scripts/(base2histogram|patched)\.sh$|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
 server_inputs="^($common|crates/innos-(server|cli)/)"
 desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd|unlock|look)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
 client_inputs='^(crates/innos-(cli|core)/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/release\.sh$|\.github/workflows/release\.yml$)'

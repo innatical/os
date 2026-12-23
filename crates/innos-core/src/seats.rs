@@ -18,6 +18,7 @@ use tokio::{
 pub const DIR: &str = "/run/innos/seat";
 pub const NEW_CHANNEL: u8 = b'c';
 pub const NEW_HTTP: u8 = b'h';
+pub const NEW_PROGRAM: u8 = b'p';
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seat {

@@ -74,3 +74,26 @@ pub async fn stop(linux: &str) -> Result<()> {
     ])
     .await
 }
+
+/// Runs `innos-confine` for a person's desktop, which says what to start over `desktop`. It needs
+/// to mount things, which can't be done inside innos's hardened service, so it's a unit of its own.
+pub fn start_program(person: &str, desktop: tokio::net::UnixStream) -> std::io::Result<()> {
+    let desktop = desktop.into_std()?;
+    desktop.set_nonblocking(false)?;
+    let mut run = Command::new("systemd-run")
+        .args(["--quiet", "--pipe", "--collect"])
+        .args([
+            "/usr/local/bin/innos-confine",
+            "--user",
+            person,
+            "--desktop",
+        ])
+        .stdin(std::os::fd::OwnedFd::from(desktop))
+        .spawn()?;
+    tokio::spawn(async move {
+        if let Err(error) = run.wait().await {
+            tracing::warn!(%error, "couldn't follow a program");
+        }
+    });
+    Ok(())
+}

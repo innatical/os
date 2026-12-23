@@ -19,7 +19,8 @@ innos's sockets are in `/run/innos/seat/`, root only. systemd hands them over wi
 ## Inside a session
 
 - Nothing secret is written to disk.
-- The compositor and UI are undumpable, and `ptrace_scope` is 1, so apps can't read their memory.
+- The compositor, UI and `innos-portal` are undumpable, and `ptrace_scope` is 1, so apps can't read their memory.
+- `innos-portal` talks to the compositor over a connection only it holds, and it can only open and close file pickers.
 - Installer requests go through the sign-in screen's connection, so apps and web pages can't reach it.
 
 ## Passwords

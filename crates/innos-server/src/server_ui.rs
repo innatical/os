@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
-    fs, io,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
@@ -9,6 +11,7 @@ use std::{
 use aws_lc_rs::digest;
 use axum::{
     Router,
+    body::Body,
     extract::{Path as UrlPath, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -28,6 +31,7 @@ use innos::{
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 const MAX_FILES: usize = 100;
+const CHUNK: usize = 256 * 1024;
 const TICK: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(6 * 3600);
 const ENTRY: &str = "boot.js";
@@ -36,10 +40,43 @@ const MANIFEST: &str = "manifest.json";
 const SIGNATURE: &str = "manifest.json.sig";
 pub const BUNDLED: &str = "/usr/local/share/innos/server-ui";
 
+#[derive(Clone)]
+struct Stored {
+    file: Arc<File>,
+    size: u64,
+}
+
+impl Stored {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        Ok(Self { file: Arc::new(file), size })
+    }
+
+    fn body(self) -> Body {
+        Body::from_stream(futures_util::stream::try_unfold(0, move |offset| {
+            let Self { file, size } = self.clone();
+            async move {
+                if offset >= size {
+                    return Ok::<_, io::Error>(None);
+                }
+                let chunk = tokio::task::spawn_blocking(move || {
+                    let mut chunk = vec![0; (size - offset).min(CHUNK as u64) as usize];
+                    file.read_exact_at(&mut chunk, offset).map(|()| chunk)
+                })
+                .await
+                .map_err(io::Error::other)??;
+                let next = offset + chunk.len() as u64;
+                Ok(Some((Bytes::from(chunk), next)))
+            }
+        }))
+    }
+}
+
 struct Bundle {
     version: Version,
     channel: Channel,
-    files: HashMap<String, Bytes>,
+    files: HashMap<String, Stored>,
     tag: String,
 }
 
@@ -126,7 +163,7 @@ impl ServerUi {
 
     pub fn file(&self, path: &str, seen: Option<&str>) -> Option<Response> {
         let bundle = self.current()?;
-        let data = bundle.files.get(path)?.clone();
+        let stored = bundle.files.get(path)?.clone();
         let tag = &bundle.tag;
         let headers = [
             (header::CONTENT_TYPE, kind(path).to_owned()),
@@ -136,7 +173,8 @@ impl ServerUi {
         if seen.is_some_and(|seen| seen.split(',').any(|t| t.trim() == tag)) {
             return Some((StatusCode::NOT_MODIFIED, headers).into_response());
         }
-        Some((headers, data).into_response())
+        let length = [(header::CONTENT_LENGTH, stored.size)];
+        Some((headers, length, stored.body()).into_response())
     }
 
     pub async fn keep_fresh(self: Arc<Self>) {
@@ -197,8 +235,8 @@ impl ServerUi {
                 files.insert(name.clone(), Bytes::from(data));
             }
             save(&dir, &signed.bytes, &signed.signature, &files, channel).map_err(|e| e.to_string())?;
-            let version = signed.manifest.parsed_version()?;
-            Ok((revoked, Some((version, files))))
+            let bundle = load(&data_dir, &dir).map_err(|e| e.to_string())?;
+            Ok((revoked, bundle))
         })
         .await
         .map_err(AppError::Innatical)?;
@@ -207,14 +245,9 @@ impl ServerUi {
             tracing::warn!("the saved desktop was withdrawn");
             *self.bundle.write().unwrap() = None;
         }
-        if let Some((version, files)) = fetched {
-            tracing::info!(%version, ?channel, "desktop updated");
-            *self.bundle.write().unwrap() = Some(Arc::new(Bundle {
-                tag: tag(&version),
-                version,
-                channel,
-                files,
-            }));
+        if let Some(bundle) = fetched {
+            tracing::info!(version = %bundle.version, ?channel, "desktop updated");
+            *self.bundle.write().unwrap() = Some(Arc::new(bundle));
         }
         Ok(())
     }
@@ -339,8 +372,16 @@ fn check_manifest(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-fn check(name: &str, hash: &str, data: &[u8]) -> Result<()> {
-    let actual = digest::digest(&digest::SHA256, data);
+fn check(name: &str, hash: &str, mut data: impl Read) -> Result<()> {
+    let mut digest = digest::Context::new(&digest::SHA256);
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        match data.read(&mut buffer)? {
+            0 => break,
+            read => digest.update(&buffer[..read]),
+        }
+    }
+    let actual = digest.finish();
     let actual: String = actual.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     if actual.eq_ignore_ascii_case(hash) {
         Ok(())
@@ -356,7 +397,7 @@ fn unsigned(dir: &Path) -> Result<Bundle> {
         if entry.file_type()?.is_file()
             && let Some(name) = entry.file_name().to_str()
         {
-            files.insert(name.to_owned(), Bytes::from(fs::read(entry.path())?));
+            files.insert(name.to_owned(), Stored::open(&entry.path())?);
         }
     }
     if !files.contains_key(ENTRY) {
@@ -395,9 +436,9 @@ fn load(data_dir: &Path, dir: &Path) -> Result<Option<Bundle>> {
     check_manifest(&manifest).map_err(AppError::Innatical)?;
     let mut files = HashMap::new();
     for (name, file) in &manifest.files {
-        let data = fs::read(dir.join("files").join(name))?;
-        check(name, &file.sha256, &data)?;
-        files.insert(name.clone(), Bytes::from(data));
+        let stored = Stored::open(&dir.join("files").join(name))?;
+        check(name, &file.sha256, &*stored.file)?;
+        files.insert(name.clone(), stored);
     }
     let channel = match fs::read_to_string(dir.join("channel")).as_deref() {
         Ok("beta") => Channel::Beta,
@@ -493,6 +534,21 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[tokio::test]
+    async fn serves_files_whole_after_they_are_replaced() {
+        let root = std::env::temp_dir().join(format!("innos-server-ui-body-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let data: Vec<u8> = (0..CHUNK * 2 + 7).map(|i| i as u8).collect();
+        fs::write(root.join(ENTRY), &data).unwrap();
+        let bundle = unsigned(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let stored = bundle.files[ENTRY].clone();
+        assert_eq!(stored.size, data.len() as u64);
+        let sent = axum::body::to_bytes(stored.body(), usize::MAX).await.unwrap();
+        assert!(sent == data);
+    }
+
     #[test]
     fn checks_what_a_manifest_holds() {
         let good = Manifest::parse(&manifest("innos-server-ui", &[(ENTRY, b"js")])).unwrap();
@@ -501,7 +557,7 @@ mod tests {
         assert!(check_manifest(&other).is_err());
         let empty = Manifest::parse(&manifest("innos-server-ui", &[("x.js", b"js")])).unwrap();
         assert!(check_manifest(&empty).is_err());
-        assert!(check("boot.js", &hash(b"js"), b"js").is_ok());
-        assert!(check("boot.js", &hash(b"js"), b"jz").is_err());
+        assert!(check("boot.js", &hash(b"js"), &b"js"[..]).is_ok());
+        assert!(check("boot.js", &hash(b"js"), &b"jz"[..]).is_err());
     }
 }

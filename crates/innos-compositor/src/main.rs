@@ -3,6 +3,7 @@ mod appearance;
 mod blur;
 mod bridge;
 mod clipboard;
+mod confine;
 mod cursor;
 mod drm;
 mod frame;
@@ -18,6 +19,7 @@ mod diskd;
 mod picker;
 mod pins;
 mod pointer;
+mod portal;
 mod render;
 mod settings;
 mod state;
@@ -30,7 +32,7 @@ use std::{
     error::Error,
     io,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::{net::UnixStream, process::CommandExt},
     },
     process::{Child, Command},
@@ -77,8 +79,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _view = spawn_view(&url, wayland_view, bridge_view, &state.socket)?;
     start_native(&mut state);
     state.x11 = start_x11(&state.socket);
-    picker::listen(&mut state);
     appearance::start(&state.socket);
+    portal::start(&mut state);
     for command in args {
         Command::new(command).env("WAYLAND_DISPLAY", &state.socket).spawn()?;
     }
@@ -230,6 +232,11 @@ fn spawn_command(
     if channel.is_some() {
         command.env(innos_desktop_protocol::channel::ENV, fds[2].to_string());
     }
+    keep_open(&mut command, fds);
+    command
+}
+
+pub(crate) fn keep_open<const N: usize>(command: &mut Command, fds: [RawFd; N]) {
     unsafe {
         command.pre_exec(move || {
             for fd in fds.into_iter().filter(|fd| *fd >= 0) {
@@ -240,5 +247,4 @@ fn spawn_command(
             Ok(())
         });
     }
-    command
 }

@@ -25,10 +25,11 @@ use crate::cloud::{AccountKey, GrantedKeys, VaultGrant, VaultWrap};
 use crate::{
     auth::ADMIN,
     error::{AppError, Result},
-    store::{Store, User},
+    store::{Store, Touched, User},
 };
 
 const TICK: Duration = Duration::from_secs(15);
+const CREATE_TRIES: usize = 5;
 const CLOUD_EVERY: Duration = Duration::from_secs(600);
 const MAX_NAME: usize = 200;
 const MAX_VALUE: usize = 64 * 1024;
@@ -57,7 +58,7 @@ impl<'de> Deserialize<'de> for Which {
     }
 }
 
-#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Serialize, sqlx::FromRow)]
 pub struct NamedVault {
     pub name: String,
     pub title: String,
@@ -281,6 +282,8 @@ pub struct Vaults {
     cloud_synced: Mutex<Option<Instant>>,
     link: std::sync::OnceLock<Arc<dyn Link>>,
     rotating: tokio::sync::Mutex<()>,
+    creating: tokio::sync::Mutex<()>,
+    saving: tokio::sync::Mutex<()>,
     wake: Notify,
 }
 
@@ -300,6 +303,8 @@ impl Vaults {
             cloud_synced: Mutex::default(),
             link: std::sync::OnceLock::new(),
             rotating: tokio::sync::Mutex::new(()),
+            creating: tokio::sync::Mutex::new(()),
+            saving: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
         })
     }
@@ -420,39 +425,70 @@ impl Vaults {
             "" | "mine" | "server" => "vault".to_owned(),
             _ => base.chars().take(40).collect::<String>().trim_end_matches('-').to_owned(),
         };
-        let mut name = base.clone();
-        let mut n = 2;
-        while self.named(&name).await?.is_some() {
-            name = format!("{base}-{n}");
-            n += 1;
-        }
-        let vault = NamedVault {
-            name: name.clone(),
-            title,
-            members: Members(BTreeSet::from([user.id.clone()])),
-            deploys,
-            created_by: user.id.clone(),
-            created_at: now(),
-        };
-        sqlx::query(
-            "INSERT INTO named_vaults (name, title, members, deploys, created_by, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&vault.name)
-        .bind(&vault.title)
-        .bind(serde_json::to_string(&vault.members).map_err(AppError::internal)?)
-        .bind(deploys)
-        .bind(&vault.created_by)
-        .bind(vault.created_at)
-        .execute(&self.pool)
-        .await?;
-        self.store.touched("named_vaults", "name", name.as_str());
-        if deploys {
-            self.vault_for(NAMED, name, true).await?;
-        } else {
-            self.create_locked_named(&name).await?;
+        let vault = self
+            .add_named(
+                &base,
+                NamedVault {
+                    name: base.clone(),
+                    title,
+                    members: Members(BTreeSet::from([user.id.clone()])),
+                    deploys,
+                    created_by: user.id.clone(),
+                    created_at: now(),
+                },
+            )
+            .await?;
+        if deploys && let Err(error) = self.vault_for(NAMED, vault.name.clone(), true).await {
+            sqlx::query("DELETE FROM named_vaults WHERE name = $1")
+                .bind(&vault.name)
+                .execute(&self.pool)
+                .await?;
+            self.store
+                .touched("named_vaults", "name", vault.name.as_str());
+            return Err(error);
         }
         Ok(vault)
+    }
+
+    async fn add_named(&self, base: &str, mut vault: NamedVault) -> Result<NamedVault> {
+        let _creating = self.creating.lock().await;
+        let mut n = 1;
+        for _ in 0..CREATE_TRIES {
+            while self.named(&vault.name).await?.is_some() {
+                n += 1;
+                vault.name = format!("{base}-{n}");
+            }
+            let mut tx = self.pool.begin().await?;
+            let added = sqlx::query(
+                "INSERT INTO named_vaults (name, title, members, deploys, created_by, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING",
+            )
+            .bind(&vault.name)
+            .bind(&vault.title)
+            .bind(serde_json::to_string(&vault.members).map_err(AppError::internal)?)
+            .bind(vault.deploys)
+            .bind(&vault.created_by)
+            .bind(vault.created_at)
+            .execute(&mut *tx)
+            .await?;
+            if added.rows_affected() == 0 {
+                continue;
+            }
+            let mut wrote = vec![Touched::new("named_vaults", "name", vault.name.as_str())];
+            if !vault.deploys {
+                let id = locked::insert_named(&mut *tx, &vault.name).await?;
+                wrote.push(Touched::new("locked_vaults", "id", id));
+            }
+            self.store.save_first(tx, wrote).await?;
+            for _ in 0..10 {
+                match self.named(&vault.name).await? {
+                    Some(saved) if saved == vault => return Ok(vault),
+                    Some(_) => break,
+                    None => sleep(Duration::from_millis(100)).await,
+                }
+            }
+        }
+        Err(AppError::Api(StatusCode::CONFLICT, "vault_changed"))
     }
 
     pub async fn change_named(&self, user: &User, name: &str, change: NamedChange) -> Result<NamedVault> {
@@ -556,27 +592,55 @@ impl Vaults {
         create: bool,
     ) -> Result<(String, Arc<Key>)> {
         if let Some(row) = self.row_for(kind, &owner).await? {
-            return self
-                .opened(&row.id)
-                .map(|key| (row.id, key))
-                .ok_or_else(locked);
+            return self.unlocked(row.id).await;
         }
         if !create {
             return Err(AppError::Api(StatusCode::NOT_FOUND, "no_vault"));
         }
+        let _creating = self.creating.lock().await;
+        for _ in 0..CREATE_TRIES {
+            if let Some(row) = self.row_for(kind, &owner).await? {
+                return self.unlocked(row.id).await;
+            }
+            let (id, key) = self.add_vault(kind, &owner).await?;
+            for _ in 0..10 {
+                match self.row_for(kind, &owner).await? {
+                    Some(row) if row.id == id => {
+                        self.open.write().unwrap().insert(id.clone(), key.clone());
+                        self.sync_soon();
+                        return Ok((id, key));
+                    }
+                    Some(_) => break,
+                    None => sleep(Duration::from_millis(100)).await,
+                }
+            }
+        }
+        Err(AppError::Api(StatusCode::CONFLICT, "vault_changed"))
+    }
+
+    async fn unlocked(&self, id: String) -> Result<(String, Arc<Key>)> {
+        if self.opened(&id).is_none() {
+            self.unlock_shared().await?;
+        }
+        self.opened(&id).map(|key| (id, key)).ok_or_else(locked)
+    }
+
+    async fn add_vault(&self, kind: &'static str, owner: &str) -> Result<(String, Arc<Key>)> {
         let id = Uuid::new_v4().to_string();
         let key = Arc::new(Key::random()?);
         let keyring = if self.held(kind) {
             None
         } else {
-            Some(self.keyring_public(&owner).await?.ok_or_else(locked)?)
+            Some(self.keyring_public(owner).await?.ok_or_else(locked)?)
         };
         let me = self.keys()?;
-        let holder = me.public.id();
-        let sealed = hybrid::seal(&me.public, &key.0, &holder_context(&id, &holder))?;
+        let mut holders = self.holders().await?;
+        if !holders.iter().any(|holder| holder.id() == me.public.id()) {
+            holders.push(me.public.clone());
+        }
         let admins = match kind {
             PERSON => None,
-            NAMED => Some(admin_list(&self.members_of(&owner).await?)),
+            NAMED => Some(admin_list(&self.members_of(owner).await?)),
             _ => Some(admin_list(&self.admin_ids().await?)),
         };
         let mut tx = self.pool.begin().await?;
@@ -586,25 +650,37 @@ impl Vaults {
         )
         .bind(&id)
         .bind(kind)
-        .bind(&owner)
+        .bind(owner)
         .bind(&key.check(&id)?[..])
         .bind(now())
         .bind(admins)
         .execute(&mut *tx)
         .await?;
-        match &keyring {
-            Some(public) => insert_keyring_wrap(&mut *tx, &id, &owner, public, &key).await?,
-            None => insert_wrap(&mut *tx, &id, &holder, &sealed).await?,
+        let mut wrote = vec![Touched::new("vaults", "id", id.as_str())];
+        if let Some(public) = &keyring {
+            insert_keyring_wrap(&mut *tx, &id, owner, public, &key).await?;
+            wrote.push(Touched::new("locked_keys", "vault_id", id.as_str()));
+        } else {
+            for public in &holders {
+                let holder = public.id();
+                let sealed = hybrid::seal(public, &key.0, &holder_context(&id, &holder))?;
+                insert_wrap(&mut *tx, &id, &holder, &sealed).await?;
+            }
+            wrote.push(Touched::new("vault_keys", "vault_id", id.as_str()));
         }
-        tx.commit().await?;
-        if keyring.is_some() {
-            self.store.touched("locked_keys", "vault_id", id.as_str());
-        }
-        self.open.write().unwrap().insert(id.clone(), key.clone());
-        self.store.touched("vaults", "id", id.as_str());
-        self.store.touched("vault_keys", "vault_id", id.as_str());
-        self.sync_soon();
+        self.store.save_first(tx, wrote).await?;
         Ok((id, key))
+    }
+
+    async fn holders(&self) -> Result<Vec<Public>> {
+        let rows: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT id, public_key FROM vault_holders")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, key)| Public::new(key).ok().filter(|public| public.id() == id))
+            .collect())
     }
 
     pub async fn status(&self, user: &User) -> Result<Status> {
@@ -761,6 +837,7 @@ impl Vaults {
             return Err(bad("value_too_long"));
         }
         let (vault, key) = self.vault_for(kind, owner.to_owned(), true).await?;
+        let _saving = self.saving.lock().await;
         let id = match self.find(&vault, &key, name).await? {
             Some((id, _)) => id,
             None => Uuid::new_v4().to_string(),
@@ -968,6 +1045,7 @@ impl Vaults {
             }
         };
         let lookup = lookup_for(&key, &vault, id, &item)?;
+        let _saving = self.saving.lock().await;
         if item.attributes.is_empty() {
             let taken: Option<String> =
                 sqlx::query_scalar("SELECT id FROM secrets WHERE vault_id = $1 AND lookup = $2")

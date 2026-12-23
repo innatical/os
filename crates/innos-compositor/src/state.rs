@@ -317,7 +317,7 @@ pub struct State {
     pub native_child: Option<std::process::Child>,
     pub native_failures: u32,
     pub native_runs: u64,
-    look: Option<innos_desktop_protocol::Look>,
+    pub(crate) look: Option<innos_desktop_protocol::Look>,
     wanted_layers: Vec<String>,
     pub dirty: bool,
     /// Draws a screen now, rather than at its next tick.
@@ -343,7 +343,7 @@ pub struct State {
     pub shaders: Option<Shaders>,
     pub last_header: Option<(u32, Instant)>,
     pending_views: VecDeque<Pending>,
-    apps: Vec<App>,
+    pub(crate) apps: Vec<App>,
     installer: Sender<(bool, u64, Result<Value, String>)>,
     unlocks: Sender<(bool, u64, Result<(), String>)>,
     pub locked: bool,
@@ -352,6 +352,10 @@ pub struct State {
     pub blur: crate::blur::Blur,
     pub settings: crate::settings::Settings,
     pub(crate) pickers: crate::picker::Pickers,
+    pub(crate) confined: crate::confine::Confined,
+    /// The window last given the keyboard, which may be under a question.
+    active: Option<u32>,
+    pub(crate) portal: crate::portal::Portal,
     pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) pins: Vec<innos_desktop_protocol::Pin>,
     /// Keys whose press went to the app as Ctrl+key, so their release does too.
@@ -513,12 +517,16 @@ impl State {
             settings: Default::default(),
             remapped: Default::default(),
             pickers: Default::default(),
+            confined: Default::default(),
+            active: None,
+            portal: Default::default(),
             clipboard: crate::clipboard::Clipboard::new(&handle),
             pins: crate::pins::load(),
         })
     }
 
     pub fn flush(&mut self) {
+        self.follow_windows();
         if std::mem::take(&mut self.dirty) {
             let snapshot = self.snapshot();
             self.bridge.event(&snapshot);
@@ -541,7 +549,7 @@ impl State {
             tracing::error!("native UI went away: {e}");
             self.drop_native();
         }
-        self.flush_pickers();
+        self.flush_portal();
     }
 
     pub fn attach_native(&mut self, client: ClientId, stream: std::os::unix::net::UnixStream) -> std::io::Result<()> {
@@ -593,7 +601,7 @@ impl State {
 
     fn on_bridge(&mut self, native: bool) {
         let Some(bridge) = self.bridge_for(native) else { return };
-        match bridge.read() {
+        match bridge.read::<Request>() {
             Ok(Some(requests)) => {
                 for Message { seq, view, request } in requests {
                     if let Ok(Request::Installer { request }) = &request {
@@ -623,7 +631,11 @@ impl State {
                         self.start_pick(crate::picker::Asker::Bridge { native, seq }, pick, parent);
                         continue;
                     }
-                    if let Some(work) = request.as_ref().ok().and_then(crate::settings::slow) {
+                    if let Some(start) = request.as_ref().ok().and_then(|r| self.starts_confined(r)) {
+                        self.start_confined(start, crate::confine::Opener { native, seq });
+                        continue;
+                    }
+                    if let Some(work) = request.as_ref().ok().and_then(|r| crate::settings::slow(r).or_else(|| self.permissions_work(r))) {
                         let replies = self.installer.clone();
                         std::thread::spawn(move || drop(replies.send((native, seq, work()))));
                         continue;
@@ -654,6 +666,13 @@ impl State {
                 self.signal.stop();
             }
         }
+    }
+
+    pub(crate) fn app_for(&mut self, file: &std::path::Path) -> Option<&App> {
+        if self.apps.is_empty() {
+            self.apps = apps::scan();
+        }
+        crate::settings::defaults::app_for(&crate::pins::mime_of(file), &self.apps)
     }
 
     fn frame_state(&self, owner: u32) -> Option<FrameState> {
@@ -706,7 +725,7 @@ impl State {
             }
             Request::Launch { id } => {
                 let app = self.apps.iter().find(|a| a.id == id).ok_or("no such app")?;
-                let hdr = self.color.screens.values().any(|s| matches!(s, crate::hdr::Screen::Hdr { .. }));
+                let hdr = self.hdr_on();
                 app.launch(&self.socket, self.x11.as_deref(), hdr)?;
             }
             Request::Open { key, url, route, state, from } => return Ok(self.open(key, url, route, state, from)),
@@ -789,6 +808,8 @@ impl State {
             Request::Picked { id, paths, filter } => {
                 self.finish_pick(id, paths.map(|paths| innos_desktop_protocol::Picked { paths, filter }));
             }
+            Request::EndApp { app } => self.end_app(&app),
+            Request::Permit { id, allow } => self.answer_question(id, Some(allow)),
             Request::Pins => return serde_json::to_value(&self.pins).map_err(|e| e.to_string()),
             Request::AddPin { pin, at } => {
                 if crate::pins::add(&mut self.pins, pin, at) {
@@ -825,12 +846,8 @@ impl State {
                 if !local.exists() {
                     return Err(format!("{} isn't there anymore", local.display()));
                 }
-                if self.apps.is_empty() {
-                    self.apps = apps::scan();
-                }
-                let mime = crate::pins::mime_of(&local);
-                let Some(app) = crate::settings::defaults::app_for(&mime, &self.apps) else { return Ok(json!(false)) };
-                let hdr = self.color.screens.values().any(|s| matches!(s, crate::hdr::Screen::Hdr { .. }));
+                let hdr = self.hdr_on();
+                let Some(app) = self.app_for(&local).cloned() else { return Ok(json!(false)) };
                 app.open(&self.socket, self.x11.as_deref(), hdr, &local)?;
                 return Ok(json!(true));
             }
@@ -850,7 +867,8 @@ impl State {
             | Request::ClipboardRemove { .. }
             | Request::ClipboardClear
             | Request::ClipboardImage { .. } => return self.clipboard_request(request),
-            Request::Brightness | Request::SetBrightness { .. } | Request::Sound | Request::SetSound { .. } | Request::DefaultApps | Request::SetDefaultApp { .. } => {
+            Request::Brightness | Request::SetBrightness { .. } | Request::Sound | Request::SetSound { .. } | Request::DefaultApps | Request::SetDefaultApp { .. }
+            | Request::Permissions | Request::SetPermission { .. } | Request::ForgetApp { .. } => {
                 return Err("that's answered on its own thread".into());
             }
             Request::Frame => {
@@ -1108,6 +1126,8 @@ impl State {
                 native.route = route;
                 native.from = from.map(Area::rect);
                 self.insert(native, saved);
+                self.close_if_unwanted_picker(id);
+                self.close_if_unwanted_question(id);
             }
         }
     }
@@ -1132,6 +1152,7 @@ impl State {
         let (id, minimized) = (native.id, native.minimized);
         self.natives.push(native);
         self.place(self.natives.len() - 1);
+        self.questions_on_top();
         if !minimized {
             self.focus(Target::Native(id));
         }
@@ -1312,6 +1333,7 @@ impl State {
         }
         native.minimized = false;
         self.natives.push(native);
+        self.questions_on_top();
         self.focus(Target::Native(id));
         self.dirty = true;
     }
@@ -1392,7 +1414,9 @@ impl State {
     }
 
     pub fn focused_window(&self) -> Option<u32> {
-        self.natives.iter().rev().find(|n| !n.minimized).map(|n| n.id)
+        let top = self.natives.iter().rev().find(|n| !n.minimized)?;
+        let active = self.active.and_then(|id| self.native(id)).filter(|n| !n.minimized && crate::confine::is_question(top));
+        Some(active.unwrap_or(top).id)
     }
 
     pub fn focus_top(&mut self) {
@@ -1481,6 +1505,7 @@ impl State {
         }
         self.close_header(native.id);
         self.picker_window_gone(native.id);
+        self.question_window_gone(native.id);
         if self.grab.as_ref().is_some_and(|g| g.id() == native.id) {
             self.grab = None;
             self.preview = None;
@@ -1712,10 +1737,10 @@ impl State {
             Target::Layer(id) => self.layers.iter().find(|l| l.id == id).and_then(|l| l.window.toplevel()).map(|t| t.wl_surface().clone()),
             Target::Native(id) | Target::Frame(id, _) => self.native(id).map(|n| n.surface().clone()),
         };
-        let active = match target {
-            Target::Native(id) | Target::Frame(id, _) => Some(id),
-            _ => self.focused_window(),
-        };
+        if let Target::Native(id) | Target::Frame(id, _) = target {
+            self.active = Some(id);
+        }
+        let active = self.focused_window();
         for native in &self.natives {
             if native.window.set_activated(active == Some(native.id)) {
                 native.window.toplevel().unwrap().send_pending_configure();

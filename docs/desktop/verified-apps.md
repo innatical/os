@@ -31,7 +31,7 @@ Use `zsync|https://acme.com/Editor.AppImage.zsync` as the update information, an
 {
   "apps": [
     {
-      "id": "com.acme.Editor",
+      "id": "com.acme.editor",
       "releases": {
         "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08": []
       }
@@ -40,9 +40,9 @@ Use `zsync|https://acme.com/Editor.AppImage.zsync` as the update information, an
 }
 ```
 
-- `id` starts with the domain backwards. An app from `downloads.acme.com` needs an ID like `com.acme.downloads.Editor`.
+- `id` starts with the domain backwards. An app from `downloads.acme.com` needs an ID like `com.acme.downloads.editor`.
 - `releases` has the SHA-256 of each AppImage, in lowercase. Keep the old ones listed, because people may still open them.
-- `releases` can be written for you. `innship innos com.acme.Editor *.AppImage` adds files to `innos-apps.json`, and without files it lists what you've published with [innship](https://github.com/innatical/ship).
+- `releases` can be written for you. `innship innos com.acme.editor *.AppImage` adds files to `innos-apps.json`, and without files it lists what you've published with [innship](https://github.com/innatical/ship).
 - The file has to be served over HTTPS and be smaller than 16 MB.
 
 Don't change the ID later. innaticalOS would see a different app.
@@ -53,14 +53,14 @@ Without a key, whoever controls the domain can publish an update. With one, they
 
 ```sh
 innship keygen --out innos.key --public innos.pub
-INNSHIP_SIGNING_KEY=$(cat innos.key) innship innos com.acme.Editor *.AppImage --sign
+INNSHIP_SIGNING_KEY=$(cat innos.key) innship innos com.acme.editor *.AppImage --sign
 ```
 
 That adds the public key and a signature for each file:
 
 ```json
 {
-  "id": "com.acme.Editor",
+  "id": "com.acme.editor",
   "keys": ["<public key>"],
   "releases": { "<sha256>": ["<signature>"] }
 }

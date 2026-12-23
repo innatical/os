@@ -42,38 +42,33 @@ Use `zsync|https://acme.com/Editor.AppImage.zsync` as the update information, an
 
 - `id` starts with the domain backwards. An app from `downloads.acme.com` needs an ID like `com.acme.downloads.Editor`.
 - `releases` has the SHA-256 of each AppImage, in lowercase. Keep the old ones listed, because people may still open them.
+- `releases` can be written for you. `innship innos com.acme.Editor *.AppImage` adds files to `innos-apps.json`, and without files it lists what you've published with [innship](https://github.com/innatical/ship).
 - The file has to be served over HTTPS and be smaller than 16 MB.
 
 Don't change the ID later. innaticalOS would see a different app.
 
 ### Signing
 
-Without a key, whoever controls the domain can publish an update. With one, they also need the key. Make it with [innship](https://github.com/innatical/ship), and keep it somewhere other than the web server:
+Without a key, whoever controls the domain can publish an update. With one, they also need the key. Make it with innship, and keep it somewhere other than the web server:
 
 ```sh
 innship keygen --out innos.key --public innos.pub
+INNSHIP_SIGNING_KEY=$(cat innos.key) innship innos com.acme.Editor *.AppImage --sign
 ```
 
-Sign each release's ID and hash, with no newline at the end:
-
-```sh
-sha=$(sha256sum Editor.AppImage | cut -d' ' -f1)
-printf 'com.acme.Editor\n%s' "$sha" > release
-INNSHIP_SIGNING_KEY=$(cat innos.key) innship sign --context $'innos-app/v1\n' release
-base64 < release.sig | tr -d '\n'
-```
-
-Then add the public key and the signature to the list:
+That adds the public key and a signature for each file:
 
 ```json
 {
   "id": "com.acme.Editor",
-  "keys": ["<contents of innos.pub>"],
+  "keys": ["<public key>"],
   "releases": { "<sha256>": ["<signature>"] }
 }
 ```
 
-Each computer remembers the keys that signed the app it has, and only accepts a new version signed by one of them. To change keys, list both and sign releases with both until people have updated. If the key is lost, new versions show up as unverified for everyone who already has the app.
+Each signature is ML-DSA-65 over `innos-app/v1`, a newline, the ID, another newline and the hash.
+
+Each computer remembers the keys that signed the app it has, and only accepts a new version signed by one of them. To change keys, run the command once with each, so releases are signed with both until people have updated. If the key is lost, new versions show up as unverified for everyone who already has the app.
 
 ## What people see
 

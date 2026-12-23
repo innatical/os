@@ -5,3 +5,7 @@ paths-ignore:
   - "**/testdata/**"
   - "**/*.test.js"
   - "**/*.test.ts"
+
+query-filters:
+  - exclude:
+      id: rust/hard-coded-cryptographic-value

@@ -2,7 +2,7 @@ pub mod s3;
 pub mod seal;
 
 use crate::node::{Hosted, Node};
-use crate::store::BackupTarget;
+use crate::store::{BackupTarget, Hosting as _};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -320,6 +320,21 @@ pub async fn remote(server: &Hosted) -> Result<Option<Remote>, String> {
     )?;
     let master = seal::parse_recovery(&key)?;
     Ok(Some(Remote::new(&target, &access, &secret, &master)))
+}
+
+pub async fn save(
+    server: &Hosted,
+    target: &BackupTarget,
+    access: &str,
+    secret: &str,
+    master: &[u8; 32],
+) -> innos::error::Result<()> {
+    set_secret(server, ACCESS_KEY, access).await?;
+    set_secret(server, SECRET_KEY, secret).await?;
+    set_secret(server, BACKUP_KEY, &seal::recovery_text(master)).await?;
+    server.services.store().set_backup_target(Some(target)).await?;
+    server.services.backed_up.send_modify(|count| *count += 1);
+    Ok(())
 }
 
 pub async fn set_secret(server: &Hosted, name: &str, value: &str) -> innos::error::Result<()> {

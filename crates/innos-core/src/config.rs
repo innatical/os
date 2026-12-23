@@ -34,6 +34,27 @@ pub struct Config {
     pub tailscale_auth_key: Option<String>,
     pub entry: bool,
     pub setup_code: Option<String>,
+    pub backups: Option<BackupSetup>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSetup {
+    pub endpoint: String,
+    #[serde(default = "any_region")]
+    pub region: String,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub path_style: bool,
+    pub access_key: String,
+    pub secret_key: String,
+    pub key: Option<String>,
+}
+
+fn any_region() -> String {
+    "auto".into()
 }
 
 #[derive(Deserialize)]
@@ -80,6 +101,7 @@ impl Default for Config {
             tailscale_auth_key: None,
             entry: false,
             setup_code: None,
+            backups: None,
         }
     }
 }

@@ -118,6 +118,21 @@ You can also keep backups in an S3-compatible bucket, such as Amazon S3, Cloudfl
 
 Everything is encrypted on the server before it's sent, so the storage provider can't read it. The key lives in the server vault. When you connect a bucket, innaticalOS shows a recovery key once. Keep it somewhere safe, outside the server. You can show it again in Settings while the vault is unlocked.
 
+### Setting backups in the deploy file
+
+A service or database can set its own backups in the deploy file. Anything you leave out keeps its default:
+
+```toml
+[databases.main.backups]
+every = "7d"
+days = ["sunday"]
+start = 1
+keep = { weekly = 2 }
+rewind = "7d"
+```
+
+`every` is `1h`, `2h`, `4h`, `6h`, `12h`, `1d` or `7d`. Backups start on the listed `days`, in the `hours` after `start`, which is in UTC. `keep` counts `hourly`, `daily`, `weekly` and `monthly` backups, and `rewind` is how far back a Postgres or MySQL database can go to any second. Both apply to the server and the bucket, unless `bucket = { keep = { monthly = 12 }, rewind = "30d" }` gives the bucket its own. Settings shows these backups but can't change them.
+
 ### Restoring on a new server
 
 If you lose a server or a whole cluster, install innaticalOS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
@@ -368,6 +383,23 @@ The first server can also set up its owner and a developer token, so nothing has
 ```
 
 With `cloud`, the server asks innaticalCloud to email the owner a link. Only that innatical ID can approve it, and once they do, the cluster answers at `prod.innatical.cloud` and the owner is its admin. The link lasts a week, and the server sends a new one if it runs out. `developer_token` adds that token under the name Terraform, so the provider can use it right away.
+
+It can connect the bucket for offsite backups too:
+
+```json
+{
+  "backups": {
+    "endpoint": "https://<account>.r2.cloudflarestorage.com",
+    "region": "auto",
+    "bucket": "prod-backups",
+    "access_key": "<access key ID>",
+    "secret_key": "<secret access key>",
+    "key": "<64 hex characters>"
+  }
+}
+```
+
+`prefix` and `path_style` are optional, and so is `region`, which is `auto` unless you set it. `key` encrypts the backups, and Terraform can make it with `random_bytes`. It also works as the recovery key, so keep a copy outside the cluster. A new cluster with the same bucket and key can restore the old one's backups. Without `key`, the server makes its own, which Settings can show you. The server only applies this once, so later changes, such as new access keys, are made in Settings.
 
 ### Projects
 

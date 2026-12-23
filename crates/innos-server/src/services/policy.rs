@@ -29,6 +29,8 @@ pub struct Policy {
     pub offsite: bool,
     pub offsite_keep: Keep,
     pub offsite_rewind_days: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deployed: bool,
 }
 
 impl Default for Policy {
@@ -54,6 +56,7 @@ impl Default for Policy {
                 monthly: 12,
             },
             offsite_rewind_days: 14,
+            deployed: false,
         }
     }
 }
@@ -70,6 +73,14 @@ impl Policy {
                 .iter()
                 .all(|k| k.hourly <= 168 && k.daily <= 366 && k.weekly <= 520 && k.monthly <= 240)
             && self.keep.hourly + self.keep.daily + self.keep.weekly + self.keep.monthly > 0
+    }
+
+    /// Rewinding replays the log from the full backup before the chosen time, so the log has to reach back that much further.
+    pub fn log_days(&self, rewind: u8) -> u8 {
+        let chosen: Vec<u8> = (0..14).filter(|day| self.days & (1 << (day % 7)) != 0).collect();
+        let apart = chosen.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or(7);
+        let every = self.every_hours.div_ceil(24) as u8;
+        rewind.saturating_add(apart.max(every))
     }
 
     pub fn open(&self, now: u64) -> bool {
@@ -137,6 +148,15 @@ mod tests {
     use super::*;
 
     const MONDAY: u64 = 4 * DAY;
+
+    #[test]
+    fn logs_reach_back_to_the_backup_before_the_window() {
+        let daily = Policy::default();
+        assert_eq!(daily.log_days(7), 8);
+        assert_eq!(Policy { every_hours: 168, ..daily }.log_days(7), 14);
+        assert_eq!(Policy { days: 1 << 6, ..daily }.log_days(7), 14);
+        assert_eq!(Policy { days: 0b1001, ..daily }.log_days(7), 11);
+    }
 
     #[test]
     fn the_window_opens_on_chosen_days_and_hours() {

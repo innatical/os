@@ -909,7 +909,7 @@ impl Services {
             .as_ref()
             .map(|sent| move |file: &str| sent.contains(&format!("{name}/{file}")));
         let script = database.prune_archive_script(
-            policy.rewind_days,
+            policy.log_days(policy.rewind_days),
             &listing,
             innos::now(),
             check.as_ref().map(|c| c as &dyn Fn(&str) -> bool),

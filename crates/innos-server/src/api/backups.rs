@@ -75,11 +75,12 @@ async fn set_service_policy(
     if !crate::services::valid_name(&name) || policy.is_some_and(|p| !p.valid()) {
         return Err(bad("invalid_policy"));
     }
-    state
-        .services
-        .store()
-        .set_service_backup_policy(&name, policy.as_ref())
-        .await?;
+    let store = state.services.store();
+    if store.service_backup_policies().await?.get(&name).is_some_and(|p| p.deployed) {
+        return Err(AppError::Api(StatusCode::CONFLICT, "backups_from_deploy_file"));
+    }
+    let policy = policy.map(|policy| Policy { deployed: false, ..policy });
+    store.set_service_backup_policy(&name, policy.as_ref()).await?;
     policy_json(&state).await
 }
 
@@ -171,11 +172,7 @@ async fn connect(
     };
     let remote = Remote::new(&target, &access, &secret_key, &master);
     remote.check().await.map_err(failed)?;
-    offsite::set_secret(&state, ACCESS_KEY, &access).await?;
-    offsite::set_secret(&state, SECRET_KEY, &secret_key).await?;
-    offsite::set_secret(&state, BACKUP_KEY, &seal::recovery_text(&master)).await?;
-    state.services.store().set_backup_target(Some(&target)).await?;
-    state.services.backed_up.send_modify(|count| *count += 1);
+    offsite::save(&state, &target, &access, &secret_key, &master).await?;
     Ok(Json(json!({
         "recovery_key": created.then(|| seal::recovery_text(&master)),
     })))

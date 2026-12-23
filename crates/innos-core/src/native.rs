@@ -1315,14 +1315,16 @@ mod tests {
         act("save", &[("body", "# Groceries\n- milk\n- jam\n- tea\n")]).await;
         assert!(home.join("Notes/Groceries 2.md").exists());
         let pinned = act("pin", &[]).await;
-        assert!(pinned.to_string().contains("Pinned"));
+        assert!(pinned.to_string().contains("Unpin"));
         let found = act("search", &[("query", "milk")]).await;
         assert!(found.to_string().contains("Groceries"));
         let missing = act("search", &[("query", "zebra")]).await;
         assert!(missing.to_string().contains("No results"));
+        act("search", &[("query", "")]).await;
         act("new-folder", &[]).await;
         let made = act("create-folder", &[("name", "Work")]).await;
-        assert_eq!(made["route"], "/folder/Work");
+        assert_eq!(made["route"], "/");
+        assert!(made.to_string().contains("Work"));
         assert!(home.join("Notes/Work").is_dir());
         act("new-folder", &[]).await;
         let again = act("create-folder", &[("name", "Work")]).await;

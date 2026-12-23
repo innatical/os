@@ -1,3 +1,4 @@
+mod backups;
 pub mod container;
 pub mod git;
 pub mod jobs;
@@ -57,6 +58,8 @@ pub struct ServiceSpec {
     pub databases: BTreeMap<String, Grant>,
     #[serde(default)]
     pub synchronous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backups: Option<crate::services::policy::Policy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached_by: Option<BTreeSet<String>>,
     #[serde(default)]
@@ -336,6 +339,7 @@ struct RawDatabase {
     tls: Option<bool>,
     #[serde(default)]
     logins: BTreeMap<String, RawGrant>,
+    backups: Option<backups::RawBackups>,
 }
 
 #[derive(Deserialize, Default)]
@@ -395,6 +399,7 @@ struct RawService {
     #[serde(default)]
     numbered: bool,
     surge: Option<bool>,
+    backups: Option<backups::RawBackups>,
 }
 
 impl RawService {
@@ -433,6 +438,7 @@ impl RawService {
             embed: self.embed,
             settings: self.settings,
             heal_after: self.heal_after,
+            backups: self.backups,
             group: self.group,
             secrets: self.secrets,
             domains: self.domains,
@@ -1107,6 +1113,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Only your own services can use databases.");
     }
+    let backups = raw.backups.map(|raw| backups::policy(raw, &mut problem));
     match source {
         Some(source) if problems.is_empty() => Ok(ServiceSpec {
             kind,
@@ -1125,6 +1132,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             database: None,
             databases,
             synchronous: false,
+            backups,
             reached_by: raw.reached_by.map(|names| names.into_iter().collect()),
             tls: false,
             numbered: raw.numbered,
@@ -1419,6 +1427,7 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
         group: raw.group,
         secrets,
         background: true,
+        backups: raw.backups,
         ..RawService::default()
     };
     match check(name, service) {
@@ -1555,6 +1564,28 @@ pub(crate) fn duration(text: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn databases_and_services_set_their_own_backups() {
+        let spec = parse_toml(
+            "[databases.main]\nengine = 'postgres'\n[databases.main.backups]\nevery = '7d'\ndays = ['sunday']\nstart = 1\nkeep = { weekly = 2 }\nrewind = '7d'\n\n\
+             [databases.cache]\nengine = 'redis'\nbackups = { every = '1h', hours = 24, bucket = { rewind = '30d' } }\n\n\
+             [databases.plain]\nengine = 'postgres'\n",
+        )
+        .unwrap();
+        let main = spec.services["main"].backups.unwrap();
+        assert!(main.valid() && main.deployed);
+        assert_eq!((main.every_hours, main.days, main.start), (168, 1 << 6, 1));
+        assert_eq!((main.keep.weekly, main.keep.daily, main.offsite_keep.weekly), (2, 0, 2));
+        assert_eq!((main.rewind_days, main.offsite_rewind_days), (7, 7));
+        let cache = spec.services["cache"].backups.unwrap();
+        assert_eq!((cache.every_hours, cache.rewind_days, cache.offsite_rewind_days), (1, 7, 30));
+        assert!(spec.services["plain"].backups.is_none());
+        for bad in ["every = '3h'", "days = ['sun']", "days = []", "start = 24", "hours = 0", "rewind = '40d'", "keep = {}", "often = true"] {
+            let file = format!("[databases.main]\nengine = 'postgres'\n[databases.main.backups]\n{bad}\n");
+            assert!(parse_toml(&file).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn reads_files_written_by_terraform() {

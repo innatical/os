@@ -123,9 +123,23 @@ pub fn recovery_text(master: &[u8; 32]) -> String {
     format!("{PREFIX}{}", groups.join("-"))
 }
 
+fn parse_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut master = [0; 32];
+    for (i, byte) in master.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(master)
+}
+
 pub fn parse_recovery(text: &str) -> Result<[u8; 32], String> {
     let bad = || "That isn't a backup recovery key.".to_owned();
     let text = text.trim();
+    if let Some(master) = parse_hex(text) {
+        return Ok(master);
+    }
     let body = text
         .strip_prefix(PREFIX)
         .or_else(|| text.strip_prefix(&PREFIX.to_ascii_uppercase()))
@@ -175,6 +189,19 @@ mod tests {
         *tampered.last_mut().unwrap() ^= 1;
         assert!(key.open("chunks/ab", &tampered).is_err());
         assert_ne!(key.seal("x", b"same"), key.seal("x", b"same"));
+    }
+
+    #[test]
+    fn hex_keys_are_recovery_keys_too() {
+        let hex = "0a".repeat(32);
+        assert_eq!(parse_recovery(&hex).unwrap(), [10; 32]);
+        assert_eq!(parse_recovery(&hex.to_uppercase()).unwrap(), [10; 32]);
+        assert_eq!(
+            parse_recovery(&recovery_text(&[10; 32])).unwrap(),
+            parse_recovery(&hex).unwrap()
+        );
+        assert!(parse_recovery(&hex[..62]).is_err());
+        assert!(parse_recovery(&"0g".repeat(32)).is_err());
     }
 
     #[test]

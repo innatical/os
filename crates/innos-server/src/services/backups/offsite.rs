@@ -555,12 +555,9 @@ impl Services {
                     .split('/')
                     .next()
                     .unwrap_or_default();
-                let days = names
-                    .get(service_name)
-                    .map_or(fallback.offsite_rewind_days, |service| {
-                        policy(service).offsite_rewind_days
-                    });
-                if now.saturating_sub(listed.modified) > (u64::from(days) + 1) * DAY {
+                let policy = names.get(service_name).map_or(fallback, |service| policy(service));
+                let days = policy.log_days(policy.offsite_rewind_days);
+                if now.saturating_sub(listed.modified) > u64::from(days) * DAY {
                     remote.bucket.delete(&listed.key).await?;
                 }
             }

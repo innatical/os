@@ -1894,6 +1894,81 @@ async fn first_secrets_saved_together_share_one_vault() {
 }
 
 #[tokio::test]
+async fn the_deploy_file_owns_the_backups_it_sets() {
+    use innos_server::deploy::{parse_toml, run::keep_backup_policies};
+    let server = harness().await;
+    let token = server.set_up().await;
+    let path = "/api/services/main/backups/policy";
+    let plain = "[databases.main]\nengine = 'postgres'\n";
+    let weekly = parse_toml(&format!("{plain}backups = {{ every = '7d', days = ['sunday'] }}\n")).unwrap();
+    let plain = parse_toml(plain).unwrap();
+
+    keep_backup_policies(&server.store, &weekly).await.unwrap();
+    let (_, view) = server.get("/api/backups/policy", &token).await;
+    let mut policy = view["services"]["main"].clone();
+    assert_eq!(policy["every_hours"], 168);
+    let (status, reply) = server.call("PUT", path, &token, policy.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+
+    keep_backup_policies(&server.store, &plain).await.unwrap();
+    let (_, view) = server.get("/api/backups/policy", &token).await;
+    assert_eq!(view["services"]["main"], Value::Null);
+    policy["every_hours"] = json!(12);
+    let (status, _) = server.call("PUT", path, &token, policy).await;
+    assert_eq!(status, StatusCode::OK);
+    keep_backup_policies(&server.store, &plain).await.unwrap();
+    let (_, view) = server.get("/api/backups/policy", &token).await;
+    assert_eq!(view["services"]["main"]["every_hours"], 12, "Settings keeps its own");
+}
+
+#[tokio::test]
+async fn the_config_connects_the_backup_bucket_once() {
+    use innos_server::provision::{Provision, keep_provisioned};
+    let server = harness().await;
+    let token = server.set_up().await;
+    let wanted = |clustered| Provision {
+        tailscale_auth_key: None,
+        entry: false,
+        backups: Some(
+            serde_json::from_value(json!({
+                "endpoint": "https://s3.example.com/",
+                "bucket": "backups",
+                "access_key": "access",
+                "secret_key": "secret",
+                "key": "0a".repeat(32),
+            }))
+            .unwrap(),
+        ),
+        clustered,
+    };
+    let waiting = keep_provisioned(server.server.clone(), wanted(true));
+    assert!(tokio::time::timeout(Duration::from_millis(300), waiting).await.is_err());
+    let (_, view) = server.get("/api/backups/offsite", &token).await;
+    assert_eq!(view["target"], Value::Null, "waits for the cluster");
+
+    keep_provisioned(server.server.clone(), wanted(false)).await;
+    let (_, view) = server.get("/api/backups/offsite", &token).await;
+    assert_eq!(view["target"]["endpoint"], "https://s3.example.com");
+    assert_eq!(view["target"]["region"], "auto");
+    assert_eq!(view["has_access_keys"], true);
+    let (_, reply) = server
+        .get("/api/backups/offsite/recovery-key", &token)
+        .await;
+    assert_eq!(
+        reply["recovery_key"],
+        innos_server::offsite::seal::recovery_text(&[10; 32])
+    );
+
+    let (status, _) = server
+        .call("DELETE", "/api/backups/offsite", &token, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    keep_provisioned(server.server.clone(), wanted(false)).await;
+    let (_, view) = server.get("/api/backups/offsite", &token).await;
+    assert_eq!(view["target"], Value::Null, "stays disconnected");
+}
+
+#[tokio::test]
 async fn admins_start_a_cluster_and_get_a_join_token() {
     let server = harness().await;
     let token = server.set_up().await;

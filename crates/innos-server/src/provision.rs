@@ -2,14 +2,19 @@ use std::time::Duration;
 
 use crate::cluster::{EntryRole, TrafficChange};
 use crate::node::Node;
-use innos::error::Result;
+use crate::offsite::{self, seal};
+use crate::store::BackupTarget;
+use innos::{config::BackupSetup, error::Result};
 
 const EVERY: Duration = Duration::from_secs(10);
 const TAILSCALE_DONE: &str = "tailscale-provisioned";
+const BACKUPS_DONE: &str = "backups-provisioned";
 
 pub struct Provision {
     pub tailscale_auth_key: Option<String>,
     pub entry: bool,
+    pub backups: Option<BackupSetup>,
+    pub clustered: bool,
 }
 
 pub async fn keep_provisioned(server: Node, mut wanted: Provision) {
@@ -17,11 +22,53 @@ pub async fn keep_provisioned(server: Node, mut wanted: Provision) {
         if let Err(error) = step(&server, &mut wanted).await {
             tracing::warn!(%error, "applying the server's config");
         }
-        if wanted.tailscale_auth_key.is_none() && !wanted.entry {
+        if let Err(error) = connect_backups(&server, &mut wanted).await {
+            tracing::warn!(%error, "connecting the backup bucket from the config");
+        }
+        if wanted.tailscale_auth_key.is_none() && !wanted.entry && wanted.backups.is_none() {
             return;
         }
         tokio::time::sleep(EVERY).await;
     }
+}
+
+async fn connect_backups(server: &Node, wanted: &mut Provision) -> Result<()> {
+    let Some(setup) = &wanted.backups else {
+        return Ok(());
+    };
+    let done = server.data_dir.join(BACKUPS_DONE);
+    if !done.exists() {
+        if wanted.clustered && !server.cluster.in_cluster() {
+            return Ok(());
+        }
+        if server.services.backup_target().await?.is_none() {
+            let master = match &setup.key {
+                Some(key) => seal::parse_recovery(key).map_err(crate::failed::compose)?,
+                None => match server.vaults.server_secret(offsite::BACKUP_KEY).await? {
+                    Some(key) => seal::parse_recovery(&key).map_err(crate::failed::compose)?,
+                    None => seal::random_master(),
+                },
+            };
+            let target = BackupTarget {
+                endpoint: setup.endpoint.trim().trim_end_matches('/').to_owned(),
+                region: setup.region.trim().to_owned(),
+                bucket: setup.bucket.trim().to_owned(),
+                prefix: offsite::prefix(&setup.prefix),
+                path_style: setup.path_style,
+            };
+            offsite::save(
+                server,
+                &target,
+                setup.access_key.trim(),
+                setup.secret_key.trim(),
+                &master,
+            )
+            .await?;
+        }
+        std::fs::write(&done, "")?;
+    }
+    wanted.backups = None;
+    Ok(())
 }
 
 async fn step(server: &Node, wanted: &mut Provision) -> Result<()> {

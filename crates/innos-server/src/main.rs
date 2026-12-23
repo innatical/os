@@ -336,6 +336,8 @@ fn hosting(
         innos_server::provision::Provision {
             tailscale_auth_key: config.tailscale_auth_key.clone(),
             entry: config.entry && !config.witness,
+            backups: config.backups.clone(),
+            clustered: config.cluster.is_some(),
         },
     ));
     let remote = node.remote.clone();

@@ -7,6 +7,7 @@ use std::{
 
 use crate::api::{relayed, relayed_json};
 use crate::node::{Hosted, Node};
+use crate::services::policies::Policies as _;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::{interval, sleep};
@@ -1266,6 +1267,23 @@ pub async fn keep_databases(server: Node) {
     }
 }
 
+pub async fn keep_backup_policies(store: &innos::store::Store, spec: &Spec) -> Result<()> {
+    let saved = store.service_backup_policies().await?;
+    for (name, service) in &spec.services {
+        if let Some(policy) = &service.backups
+            && saved.get(name) != Some(policy)
+        {
+            store.set_service_backup_policy(name, Some(policy)).await?;
+        }
+    }
+    for (name, _) in saved.iter().filter(|(_, policy)| policy.deployed) {
+        if spec.services.get(name).is_none_or(|s| s.backups.is_none()) {
+            store.set_service_backup_policy(name, None).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn round(server: &Node) -> Result<()> {
     if let Some(deployed) = server
         .cluster
@@ -1273,9 +1291,11 @@ pub async fn round(server: &Node) -> Result<()> {
         .await
         .and_then(|state| state.deployed)
         && let Ok(spec) = parse_toml(&deployed.source)
-        && let Err(error) = set_up_databases(server, &spec).await
     {
-        tracing::debug!(%error, "setting up database passwords");
+        if let Err(error) = set_up_databases(server, &spec).await {
+            tracing::debug!(%error, "setting up database passwords");
+        }
+        keep_backup_policies(server.services.store(), &spec).await?;
     }
     let Some(mut now) = current(server).await? else {
         server.deployer.activity.lock().unwrap().failures.clear();

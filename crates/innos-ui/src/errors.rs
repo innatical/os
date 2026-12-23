@@ -153,6 +153,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "standby_not_ready" => "The standby isn't caught up yet. Try again once it's following.",
         "no_standby" => "This database doesn't have a standby to switch to.",
         "too_early" => "There's no backup from before that moment. Pick a later one.",
+        "backups_from_deploy_file" => "The deploy file sets these backups, so change them there.",
         "invalid_policy" => "Pick at least one day, and keep at least one backup.",
         "invalid_endpoint" => "The endpoint needs to start with https://.",
         "invalid_bucket" => "Fill in the bucket name and region.",

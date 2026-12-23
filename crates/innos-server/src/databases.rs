@@ -1216,6 +1216,7 @@ pub const SETTINGS: &[&str] = &[
     "shared_buffers",
     "shared_preload_libraries",
     "statement_timeout",
+    "wal_buffers",
     "wal_compression",
     "work_mem",
 ];

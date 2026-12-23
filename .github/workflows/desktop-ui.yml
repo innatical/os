@@ -70,7 +70,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
           docker run --rm -v "$PWD":/os \
             -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target -e CARGO_TARGET_DIR=/target \
-            -w /os/crates/innos-ui --entrypoint cargo innos-native-release test --release --locked -p innos-ui -p innos-desktop-ui
+            -w /os/crates/innos-ui --entrypoint cargo innos-native-release test --locked -p innos-ui -p innos-desktop-ui
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
 
   build:

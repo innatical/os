@@ -60,6 +60,8 @@ pub struct ServiceSpec {
     pub synchronous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backups: Option<crate::services::policy::Policy>,
+    #[serde(default, skip_serializing_if = "crate::databases::Limits::is_empty")]
+    pub limits: crate::databases::Limits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached_by: Option<BTreeSet<String>>,
     #[serde(default)]
@@ -340,6 +342,8 @@ struct RawDatabase {
     #[serde(default)]
     logins: BTreeMap<String, RawGrant>,
     backups: Option<backups::RawBackups>,
+    memory: Option<toml::Value>,
+    cpus: Option<toml::Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1133,6 +1137,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             databases,
             synchronous: false,
             backups,
+            limits: Default::default(),
             reached_by: raw.reached_by.map(|names| names.into_iter().collect()),
             tls: false,
             numbered: raw.numbered,
@@ -1363,6 +1368,34 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             }
         }
     }
+    let mut limits = crate::databases::Limits::default();
+    if let Some(value) = &raw.memory {
+        limits.memory = container::size(value);
+        if limits.memory.is_none() {
+            problems.push(Problem::service(name, "Set memory to a size like \"1g\"."));
+        }
+    }
+    if let Some(value) = &raw.cpus {
+        limits.cpus = value.as_float().or(value.as_integer().map(|n| n as f64));
+        if limits.cpus.is_none() {
+            problems.push(Problem::service(name, "Set cpus to a number like 0.5 or 2."));
+        }
+    }
+    if let Some(problem) = limits.problem() {
+        problems.push(Problem::service(name, problem));
+    }
+    let buffers = tuned
+        .get("shared_buffers")
+        .filter(|text| text.ends_with(['B', 'b']))
+        .and_then(|text| container::size(&toml::Value::String(text.clone())));
+    if let (Some(buffers), Some(memory)) = (buffers, limits.memory)
+        && buffers >= memory
+    {
+        problems.push(Problem::service(
+            name,
+            "Set memory higher than shared_buffers, or Postgres can't start.",
+        ));
+    }
     let tls = raw.tls.unwrap_or(engine == Engine::Postgres);
     if tls && engine != Engine::Postgres {
         problems.push(Problem::service(
@@ -1437,6 +1470,7 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             database: Some(database),
             synchronous,
             settings: tuned,
+            limits,
             tls,
             surge: false,
             logins,
@@ -1564,6 +1598,18 @@ pub(crate) fn duration(text: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn databases_take_memory_and_processor_limits() {
+        let file = |rest: &str| parse_toml(&format!("[databases.main]\nengine = 'postgres'\n{rest}\n"));
+        let limits = file("memory = '1280m'\ncpus = 2").unwrap().services["main"].limits;
+        assert_eq!((limits.memory, limits.cpus), (Some(1280 << 20), Some(2.0)));
+        assert!(file("").unwrap().services["main"].limits.is_empty());
+        assert!(file("memory = '1g'\nsettings = { shared_buffers = '256MB' }").is_ok());
+        for bad in ["memory = '64m'", "memory = 'lots'", "cpus = 0", "cpus = 'two'", "memory = '1g'\nsettings = { shared_buffers = '1GB' }"] {
+            assert!(file(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn databases_and_services_set_their_own_backups() {

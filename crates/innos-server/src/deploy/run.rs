@@ -491,7 +491,11 @@ pub fn revisions_at(
             let base = match &service.source {
                 Source::Store(_) => return None,
                 Source::Database => {
-                    hex(&service.database.as_ref()?.compose_with(&service.settings, service.tls))
+                    hex(&service.database.as_ref()?.compose_with(
+                        &service.settings,
+                        service.tls,
+                        &service.limits,
+                    ))
                 }
                 Source::Container(container) => {
                     let text = serde_json::to_string(container).ok()?;
@@ -871,6 +875,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
                 json!({})
             },
             "database_tls": wanted.database.is_some() && wanted.tls,
+            "database_limits": wanted.limits,
             "secrets": now.secrets.for_service(service),
             "env": now.secrets.env.get(service).cloned().unwrap_or_default(),
             "numbers": numbers.map(|n| super::plan::numbers_on(Some(n), on)),

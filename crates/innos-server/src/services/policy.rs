@@ -83,6 +83,13 @@ impl Policy {
         rewind.saturating_add(apart.max(every))
     }
 
+    pub fn server_log_days(&self, in_bucket: bool) -> u8 {
+        match in_bucket {
+            true => self.rewind_days,
+            false => self.log_days(self.rewind_days),
+        }
+    }
+
     pub fn open(&self, now: u64) -> bool {
         let into = (now / HOUR % 24 + 24 - u64::from(self.start)) % 24;
         if into >= u64::from(self.hours) {
@@ -156,6 +163,9 @@ mod tests {
         assert_eq!(Policy { every_hours: 168, ..daily }.log_days(7), 14);
         assert_eq!(Policy { days: 1 << 6, ..daily }.log_days(7), 14);
         assert_eq!(Policy { days: 0b1001, ..daily }.log_days(7), 11);
+        let weekly = Policy { every_hours: 168, rewind_days: 1, ..daily };
+        assert_eq!(weekly.server_log_days(false), 8);
+        assert_eq!(weekly.server_log_days(true), 1);
     }
 
     #[test]

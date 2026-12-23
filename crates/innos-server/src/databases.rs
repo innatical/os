@@ -13,7 +13,11 @@ pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
 pub const ADMIN: &str = "app";
 pub const SLOT_KEEP_MB: u32 = 4096;
 pub const REDIS_FENCE: std::time::Duration = std::time::Duration::from_secs(30);
-const WAL_SEGMENT: u64 = 16 * 1024 * 1024;
+/// With -c and -f, zstd passes files that aren't compressed through, like logs saved before compression.
+const UNPACK: &str = "zstd -dqcf";
+const MIN_MEMORY: u64 = 128 * 1024 * 1024;
+const QUANTUM_SAFE: &str = "X25519MLKEM768:X25519:prime256v1";
+pub const WAL_SEGMENT: usize = 16 * 1024 * 1024;
 pub const RESERVED: &[&str] = &[
     "app",
     "postgres",
@@ -79,6 +83,27 @@ pub struct Database {
     pub version: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    pub memory: Option<u64>,
+    pub cpus: Option<f64>,
+}
+
+impl Limits {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.memory.is_some_and(|m| m < MIN_MEMORY) {
+            return Some("Give it at least 128m of memory.");
+        }
+        self.cpus
+            .is_some_and(|c| !(0.01..=512.0).contains(&c))
+            .then_some("Set cpus between 0.01 and 512.")
+    }
+}
+
 impl Engine {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
@@ -138,10 +163,15 @@ impl Database {
     }
 
     pub fn compose(&self) -> String {
-        self.compose_with(&BTreeMap::new(), false)
+        self.compose_with(&BTreeMap::new(), false, &Limits::default())
     }
 
-    pub fn compose_with(&self, settings: &BTreeMap<String, String>, tls: bool) -> String {
+    pub fn compose_with(
+        &self,
+        settings: &BTreeMap<String, String>,
+        tls: bool,
+        limits: &Limits,
+    ) -> String {
         let tls = tls && self.engine == Engine::Postgres;
         let mut tuned: String = settings
             .iter()
@@ -153,6 +183,9 @@ impl Database {
             tuned.push_str(&format!(
                 ", \"-c\", \"ssl=on\", \"-c\", \"ssl_cert_file={dir}/server.crt\", \"-c\", \"ssl_key_file={dir}/server.key\""
             ));
+            if self.version != "17" {
+                tuned.push_str(&format!(", \"-c\", \"ssl_groups={QUANTUM_SAFE}\""));
+            }
             tls_env = format!(
                 "      {cert}: ${{{cert}}}\n      {key}: ${{{key}}}\n",
                 cert = tls::CERT,
@@ -163,6 +196,13 @@ impl Database {
                 cert = tls::CERT,
                 key = tls::KEY
             );
+        }
+        let mut limited = String::new();
+        if let Some(bytes) = limits.memory {
+            limited.push_str(&format!("    mem_limit: {bytes}\n"));
+        }
+        if let Some(cpus) = limits.cpus {
+            limited.push_str(&format!("    cpus: {cpus}\n"));
         }
         let image = self.image().unwrap_or_default();
         let label = format!("{}:{}", self.engine.name(), self.version);
@@ -218,7 +258,7 @@ impl Database {
   {SERVICE}:
     image: {image}
     restart: unless-stopped
-    expose: ["{port}"]
+{limited}    expose: ["{port}"]
     labels:
       {LABEL}: "{label}"
 {part}      interval: 5s
@@ -1072,17 +1112,16 @@ impl Database {
                  [ \"$f\" = \"$cur\" ] && continue; [ -f \"$f\" ] && echo \"$f $(stat -c %Y \"$f\")\"; done; true"
             ),
             _ => format!(
-                "cd {ARCHIVE} 2>/dev/null || exit 0; now=$(date +%s); for f in *; do [ -f \"$f\" ] || continue; \
-                 case \"$f\" in ????????????????????????) [ \"$(stat -c %s \"$f\")\" -eq {WAL_SEGMENT} ] || continue;; esac; \
+                "cd {ARCHIVE} 2>/dev/null || exit 0; now=$(date +%s); for f in *; do [ -s \"$f\" ] || continue; \
                  m=$(stat -c %Y \"$f\"); [ $((now - m)) -ge 10 ] && echo \"$f $m\"; done; true"
             ),
         }
     }
 
-    pub fn log_path(&self, file: &str) -> String {
+    pub fn read_log_script(&self, file: &str) -> String {
         match self.engine {
-            Engine::Mysql => format!("{MYSQL_DATA}/{file}"),
-            _ => format!("{ARCHIVE}/{file}"),
+            Engine::Mysql => format!("cat '{MYSQL_DATA}/{file}'"),
+            _ => format!("{UNPACK} '{ARCHIVE}/{file}'"),
         }
     }
 
@@ -1106,7 +1145,7 @@ impl Database {
                 format!(
                     "mkdir -p {ARCHIVE} && cp -a {SCRATCH}/keep/. {ARCHIVE}/ && rm -rf {SCRATCH}/keep && \
                      touch \"$PGDATA/recovery.signal\" && \
-                     printf \"restore_command = 'cp {ARCHIVE}/%%f %%p'\\nrecovery_target_time = '{target}'\\nrecovery_target_action = 'promote'\\nrecovery_target_timeline = 'latest'\\n\" >> \"$PGDATA/postgresql.auto.conf\" && \
+                     printf \"restore_command = 'test -f {ARCHIVE}/%%f && {UNPACK} {ARCHIVE}/%%f > %%p'\\nrecovery_target_time = '{target}'\\nrecovery_target_action = 'promote'\\nrecovery_target_timeline = 'latest'\\n\" >> \"$PGDATA/postgresql.auto.conf\" && \
                      chown -R postgres:postgres /var/lib/postgresql"
                 )
             }
@@ -1145,8 +1184,8 @@ impl Database {
 
 fn archive_command() -> String {
     format!(
-        "mkdir -p {ARCHIVE} && if [ -f {ARCHIVE}/%f ]; then cmp -s %p {ARCHIVE}/%f; \
-         else cp %p {ARCHIVE}/.%f.tmp && sync {ARCHIVE}/.%f.tmp && mv {ARCHIVE}/.%f.tmp {ARCHIVE}/%f && sync {ARCHIVE}; fi"
+        "mkdir -p {ARCHIVE} && if [ -f {ARCHIVE}/%f ]; then {UNPACK} {ARCHIVE}/%f | cmp -s - %p; \
+         else zstd -q -c %p > {ARCHIVE}/.%f.tmp && sync {ARCHIVE}/.%f.tmp && mv {ARCHIVE}/.%f.tmp {ARCHIVE}/%f && sync {ARCHIVE}; fi"
     )
 }
 
@@ -1200,6 +1239,7 @@ pub struct Use {
 }
 
 pub const SETTINGS: &[&str] = &[
+    "archive_timeout",
     "checkpoint_timeout",
     "effective_cache_size",
     "effective_io_concurrency",
@@ -1358,6 +1398,23 @@ mod tests {
     }
 
     #[test]
+    fn limits_memory_and_processors_only_when_asked() {
+        for engine in [Engine::Postgres, Engine::Mysql, Engine::Redis] {
+            let db = Database {
+                engine,
+                version: engine.default_version().into(),
+            };
+            assert!(!db.compose().contains("mem_limit") && !db.compose().contains("cpus"));
+            let limits = Limits {
+                memory: Some(1280 << 20),
+                cpus: Some(1.5),
+            };
+            let compose = db.compose_with(&BTreeMap::new(), false, &limits);
+            assert!(compose.contains("\n    mem_limit: 1342177280\n    cpus: 1.5\n    expose:"));
+        }
+    }
+
+    #[test]
     fn tunes_postgres_only_with_known_plain_settings() {
         let pg = Database {
             engine: Engine::Postgres,
@@ -1367,9 +1424,9 @@ mod tests {
             ("shared_buffers".to_owned(), "1GB".to_owned()),
             ("work_mem".to_owned(), "16MB".to_owned()),
         ]);
-        let compose = pg.compose_with(&settings, false);
+        let compose = pg.compose_with(&settings, false, &Limits::default());
         assert!(compose.contains(r#""archive_timeout=60", "-c", "shared_buffers=1GB", "-c", "work_mem=16MB"]"#));
-        assert_eq!(pg.compose_with(&BTreeMap::new(), false), pg.compose());
+        assert_eq!(pg.compose_with(&BTreeMap::new(), false, &Limits::default()), pg.compose());
         assert!(setting_problem("shared_buffers", "1GB").is_none());
         assert!(setting_problem("archive_command", "x").is_some());
         assert!(setting_problem("work_mem", "1\" -c x=\"y").is_some());
@@ -1497,7 +1554,10 @@ mod tests {
         let compose = pg.compose();
         assert!(compose.contains("POSTGRES_USER: app"));
         assert!(compose.contains("mv /var/lib/postgresql/archive/.%f.tmp /var/lib/postgresql/archive/%f"));
-        assert!(compose.contains("cmp -s %p"));
+        assert!(compose.contains("zstd -q -c %p > /var/lib/postgresql/archive/.%f.tmp && sync"));
+        assert!(compose.contains("zstd -dqcf /var/lib/postgresql/archive/%f | cmp -s - %p"));
+        assert!(pg.rewind_script(0).contains("zstd -dqcf /var/lib/postgresql/archive/%%f > %%p"));
+        assert_eq!(pg.read_log_script("a"), "zstd -dqcf '/var/lib/postgresql/archive/a'");
         let crate::databases::Seed::Stopped(seed) = pg.follow_script("main.innos", 7) else {
             panic!("postgres seeds while stopped");
         };
@@ -1623,14 +1683,21 @@ mod tests {
         };
         let plain = pg.compose();
         assert!(!plain.contains("ssl=on") && !plain.contains("entrypoint"));
-        let secure = pg.compose_with(&BTreeMap::new(), true);
+        let secure = pg.compose_with(&BTreeMap::new(), true, &Limits::default());
         assert!(secure.contains(r#""-c", "ssl=on", "-c", "ssl_cert_file=/run/innos-tls/server.crt""#));
         assert!(secure.contains("TLS_CERT: ${TLS_CERT}"));
         assert!(secure.contains(r#"exec docker-entrypoint.sh "$$@"', 'innos-tls']"#));
+        assert!(secure.contains(r#""ssl_groups=X25519MLKEM768:X25519:prime256v1"]"#));
+        let old = Database {
+            engine: Engine::Postgres,
+            version: "17".into(),
+        };
+        let old = old.compose_with(&BTreeMap::new(), true, &Limits::default());
+        assert!(old.contains("ssl=on") && !old.contains("ssl_groups"));
         let redis = Database {
             engine: Engine::Redis,
             version: "8".into(),
         };
-        assert_eq!(redis.compose_with(&BTreeMap::new(), true), redis.compose());
+        assert_eq!(redis.compose_with(&BTreeMap::new(), true, &Limits::default()), redis.compose());
     }
 }

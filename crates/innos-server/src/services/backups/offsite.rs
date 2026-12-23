@@ -399,9 +399,12 @@ impl Services {
                 let key = remote.log(&service.name, &file);
                 let sent = async {
                     let raw = self
-                        .database_exec(&service.name, &format!("cat '{}'", database.log_path(&file)))
+                        .database_exec(&service.name, &database.read_log_script(&file))
                         .await
                         .map_err(|e| e.to_string())?;
+                    if segment(&file).is_some() && raw.len() != crate::databases::WAL_SEGMENT {
+                        return Err(format!("the saved change log {file} is damaged"));
+                    }
                     let packed = gz(&raw).map_err(|e| e.to_string())?;
                     remote.put_sealed(&key, &packed).await
                 }

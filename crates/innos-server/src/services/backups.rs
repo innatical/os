@@ -899,7 +899,8 @@ impl Services {
             .database_stats(name)
             .await?
             .is_some_and(|(_, stats)| stats.standby);
-        let offsite = !standby && policy.offsite && self.backup_target().await?.is_some();
+        let in_bucket = policy.offsite && self.backup_target().await?.is_some();
+        let offsite = !standby && in_bucket;
         let sent = if offsite {
             Some(self.offsite.state.lock().await.sent.clone())
         } else {
@@ -909,7 +910,7 @@ impl Services {
             .as_ref()
             .map(|sent| move |file: &str| sent.contains(&format!("{name}/{file}")));
         let script = database.prune_archive_script(
-            policy.log_days(policy.rewind_days),
+            policy.server_log_days(in_bucket),
             &listing,
             innos::now(),
             check.as_ref().map(|c| c as &dyn Fn(&str) -> bool),

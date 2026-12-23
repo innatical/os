@@ -892,7 +892,7 @@ pub(super) fn scalar(value: toml::Value) -> Option<String> {
     }
 }
 
-fn size(value: &toml::Value) -> Option<u64> {
+pub(super) fn size(value: &toml::Value) -> Option<u64> {
     let text = match value {
         toml::Value::Integer(n) => return u64::try_from(*n).ok(),
         toml::Value::String(text) => text.trim().to_ascii_lowercase(),

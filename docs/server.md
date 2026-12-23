@@ -133,6 +133,8 @@ rewind = "7d"
 
 `every` is `1h`, `2h`, `4h`, `6h`, `12h`, `1d` or `7d`. Backups start on the listed `days`, in the `hours` after `start`, which is in UTC. `keep` counts `hourly`, `daily`, `weekly` and `monthly` backups, and `rewind` is how far back a Postgres or MySQL database can go to any second. Both apply to the server and the bucket, unless `bucket = { keep = { monthly = 12 }, rewind = "30d" }` gives the bucket its own. Settings shows these backups but can't change them.
 
+Postgres saves its changes at least once a minute while something is writing, in compressed files, so a busy database with a long `rewind` can still use a lot of disk. With a bucket connected, set a short `rewind` for the server and a longer one for the bucket, which can still restore to any second. You can also save changes less often with `settings = { archive_timeout = "5min" }`, but losing every server then loses up to five minutes instead of one.
+
 ### Restoring on a new server
 
 If you lose a server or a whole cluster, install innaticalOS on a new one and open Settings, then Backups. Connect the same bucket with its access keys and the recovery key. The bucket's services are listed, and you can restore each one, restore a database to a point in time, or restore everything that's missing in one go.
@@ -236,10 +238,14 @@ engine = "postgres"
 version = "18"
 copies = 2
 synchronous = true
+memory = "4g"
+cpus = 2
 settings = { shared_buffers = "1GB", work_mem = "16MB" }
 ```
 
-Connections to Postgres use TLS, and the server's certificate is checked. Each service that lists a Postgres database gets a `DATABASE_URL` with `sslmode=verify-full` and the cluster's certificate authority at `/etc/innos/ca.crt`, plus `PGSSLMODE` and `PGSSLROOTCERT` for clients that read those instead, so most drivers connect securely without any changes. The cluster makes its certificate authority and each database's certificate on its own. Set `tls = false` on a database if one of its clients can't use TLS.
+`memory` and `cpus` cap what each copy can use, on any engine. Without them, a database can use the whole server.
+
+Connections to Postgres use TLS, and the server's certificate is checked. From Postgres 18, clients that support it also get a key exchange that quantum computers can't break. Each service that lists a Postgres database gets a `DATABASE_URL` with `sslmode=verify-full` and the cluster's certificate authority at `/etc/innos/ca.crt`, plus `PGSSLMODE` and `PGSSLROOTCERT` for clients that read those instead, so most drivers connect securely without any changes. The cluster makes its certificate authority and each database's certificate on its own. Set `tls = false` on a database if one of its clients can't use TLS.
 
 A service that only needs to read, like a reporting tool, can have a read-only login that doesn't see everything:
 

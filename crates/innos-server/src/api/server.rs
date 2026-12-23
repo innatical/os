@@ -667,6 +667,8 @@ struct Deployed {
     #[serde(default)]
     database_tls: bool,
     #[serde(default)]
+    database_limits: crate::databases::Limits,
+    #[serde(default)]
     secrets: BTreeMap<String, String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -734,10 +736,15 @@ async fn deployed_compose(
             .database_settings
             .iter()
             .any(|(key, value)| crate::databases::setting_problem(key, value).is_some())
+            || deployed.database_limits.problem().is_some()
         {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_database"));
         }
-        let compose = database.compose_with(&deployed.database_settings, deployed.database_tls);
+        let compose = database.compose_with(
+            &deployed.database_settings,
+            deployed.database_tls,
+            &deployed.database_limits,
+        );
         return rendered_inline(state, name, &compose, &deployed.secrets)
             .await
             .map(Some);

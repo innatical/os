@@ -351,6 +351,20 @@ impl Accounts {
             .any(|line| line.split(':').next() == Some(name))
     }
 
+    /// Closes or reopens the account for SSH and consoles, keeping its password and files.
+    pub async fn set_login(&self, name: &str, open: bool) -> Result<()> {
+        if self.find(name).is_none() {
+            return Ok(());
+        }
+        if self.program("usermod").is_none() {
+            tracing::warn!(name, "usermod isn't installed, so the account's own sign-in stays as it is");
+            return Ok(());
+        }
+        let expires = if open { "" } else { "1" };
+        self.run("usermod", &["--expiredate", expires, "--", name], None)
+            .await
+    }
+
     pub fn revoke_admin(&self, name: &str) -> Result<()> {
         if !valid_name(name) {
             return Ok(());
@@ -497,6 +511,30 @@ mod tests {
         accounts.revoke_admin("old").unwrap();
         assert!(!etc.join("doas.d/innos-old.conf").exists());
         assert!(!etc.join("sudoers.d/innos-old").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn closes_and_reopens_an_accounts_own_sign_in() {
+        let dir = scratch();
+        fs::write(dir.join("etc/login.defs"), "UID_MIN 500\n").unwrap();
+        fs::write(
+            dir.join("etc/passwd"),
+            format!("kim:x:500:500::{}:/bin/sh\n", dir.display()),
+        )
+        .unwrap();
+        let accounts = Accounts::at(dir.join("etc"), dir.join("bin"));
+        accounts.set_login("kim", false).await.unwrap();
+        stub(
+            &dir,
+            "usermod",
+            &format!(r#"echo "$1=[$2] $4" >> {}/calls"#, dir.display()),
+        );
+        accounts.set_login("kim", false).await.unwrap();
+        accounts.set_login("kim", true).await.unwrap();
+        accounts.set_login("nobody", false).await.unwrap();
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls, "--expiredate=[1] kim\n--expiredate=[] kim\n");
         let _ = fs::remove_dir_all(dir);
     }
 

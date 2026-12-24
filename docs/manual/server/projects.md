@@ -36,6 +36,48 @@ It also pins each image to exactly what its tag points at right now. That's why 
 
 Only pushes to `main` count unless you list others in `branches`. If the same account deploys to more than one cluster, give each its own `audience`, so a workflow meant for one can't be used on another.
 
+### Staging and other environments
+
+One file can describe production and any other environments. List only what's different:
+
+```toml
+[services.web]
+image = "ghcr.io/acme/shop:latest"
+port = 3000
+copies = 3
+domains = ["shop.example.com"]
+databases = { main = "shop" }
+
+[environments.staging.services.web]
+copies = 1
+domains = ["staging.shop.example.com"]
+databases = { main = "shop-staging" }
+```
+
+Then deploy it with `environment: staging` in the action, or from a terminal:
+
+```sh
+inn os deploy apply innos.toml --project shop --environment staging
+```
+
+Staging becomes a project of its own called `shop-staging`, with its own vault, tokens and history. Everything in it gets the same ending, so `web` is `web-staging`, and settings like `reached_by` and `databases` follow. Without an environment, the file deploys production and the rest is ignored.
+
+- A setting you list replaces the one above it. Tables like `env` are combined, so you only list the variables that differ.
+- Each environment needs its own domains, and its own names in the cluster's databases. A deploy that would share production's is refused. Set `domains = []` if an environment doesn't need any.
+- Nothing is renamed inside your containers. If your app opens `api.innos`, put that address in `env` and set `api-staging.innos` for staging.
+- A secret from a [named vault](secrets.md), like `shared/API_KEY`, is the same one in every environment unless you list different `secrets`.
+
+By default the same `branches` can deploy every environment. To deploy staging from another branch, say so in the cluster's main file:
+
+```toml
+[deploy.github]
+owners = { acme = 1234567 }
+branches = ["main"]
+environments = { staging = ["develop"] }
+```
+
+`develop` can now deploy staging and nothing else, and `main` can't deploy staging anymore unless you list it there too.
+
 ### Moving or renaming a repository
 
 A repository keeps its project when it moves to another account that the cluster trusts. If you rename it, its name no longer matches the project, and its deploys are refused until you say what should happen. Either change the name back, or let go of the old project:
@@ -55,6 +97,8 @@ inn os tokens create shop-ci --project shop
 ```
 
 [The command line](command-line.md) explains how to use it there.
+
+To let a person work on one project, give them a [role](people.md#roles) in it.
 
 ## What projects share
 

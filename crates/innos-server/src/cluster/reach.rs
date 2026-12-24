@@ -201,7 +201,7 @@ impl Cluster {
 
 impl Cluster {
     pub(super) async fn mesh_request(
-        &self,
+        self: &Arc<Self>,
         peer: Option<String>,
         mut request: Request<Incoming>,
     ) -> Response {
@@ -223,9 +223,19 @@ impl Cluster {
         let Some(services) = self.services.get() else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let round = services.round(&service);
-        services.leases.ready().await;
-        if !services.leases.open(&service) {
+        let reads = request.uri().query() == Some(READS);
+        let round = match reads {
+            true => services.round(&crate::services::reads(&service)),
+            false => services.round(&service),
+        };
+        let open = match reads {
+            true => crate::mesh::may_read(self, services, &service).await,
+            false => {
+                services.leases.ready().await;
+                services.leases.open(&service)
+            }
+        };
+        if !open {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         let Ok(Some(address)) = services.mesh_address(&service, port).await else {
@@ -236,16 +246,21 @@ impl Cluster {
         else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
-        let mut socket = services.leases.guard(&service, socket);
         let upgrade = hyper::upgrade::on(&mut request);
         let services = services.clone();
+        let cluster = self.clone();
         tokio::spawn(async move {
-            if let Ok(upgraded) = upgrade.await {
-                let mut upgraded = hyper_util::rt::TokioIo::new(upgraded);
-                let _ = services
-                    .carry(&service, round, &mut upgraded, &mut socket)
-                    .await;
-            }
+            let Ok(upgraded) = upgrade.await else {
+                return;
+            };
+            let mut upgraded = hyper_util::rt::TokioIo::new(upgraded);
+            let _ = if reads {
+                let mut socket = socket;
+                crate::mesh::carry_reads(&cluster, &services, &service, round, &mut upgraded, &mut socket).await
+            } else {
+                let mut socket = services.leases.guard(&service, socket);
+                services.carry(&service, round, &mut upgraded, &mut socket).await
+            };
         });
         Response::builder()
             .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -261,6 +276,19 @@ impl Cluster {
         service: &str,
         port: u16,
     ) -> Result<hyper::upgrade::Upgraded> {
+        self.dial(server, service, format!("/mesh/{service}/{port}")).await
+    }
+
+    pub async fn mesh_dial_reads(
+        &self,
+        server: u64,
+        service: &str,
+        port: u16,
+    ) -> Result<hyper::upgrade::Upgraded> {
+        self.dial(server, service, format!("/mesh/{service}/{port}?{READS}")).await
+    }
+
+    async fn dial(&self, server: u64, service: &str, path: String) -> Result<hyper::upgrade::Upgraded> {
         let running = self
             .running
             .read()
@@ -280,7 +308,7 @@ impl Cluster {
         let name = identity::node_name(server);
         let mut sender = net::connect(&member.address, &name, running.tls.clone()).await?;
         let request = Request::builder()
-            .uri(format!("/mesh/{service}/{port}"))
+            .uri(path)
             .header(header::HOST, &name)
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, MESH)
@@ -303,6 +331,7 @@ impl Cluster {
 }
 
 const MESH: &str = "innos-mesh";
+const READS: &str = "reads";
 
 impl Elsewhere {
     pub async fn send(

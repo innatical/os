@@ -325,6 +325,19 @@ key!(
     areas = ["cluster", "servers"]
 );
 key!(People, api::People, |api| api.people(), areas = ["people"]);
+key!(Roles, api::Roles, |api| api.roles(), areas = ["roles", "people"]);
+key!(
+    Projects,
+    Vec<String>,
+    |api| async move {
+        let view = api.deployment().await?;
+        let items = view.items.into_iter().filter_map(|item| item.project);
+        let vaults = view.vaults.projects.into_iter().map(|vault| vault.project);
+        let names: std::collections::BTreeSet<String> = items.chain(vaults).collect();
+        Ok(names.into_iter().collect())
+    },
+    areas = ["deploy"]
+);
 key!(
     Native,
     Vec<api::NativeApp>,

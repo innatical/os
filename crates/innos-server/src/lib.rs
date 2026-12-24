@@ -1,6 +1,7 @@
 pub mod access;
 pub mod alerts;
 pub mod api;
+pub mod audit;
 pub mod autoscale;
 pub mod cloudflare;
 pub mod cluster;
@@ -36,6 +37,7 @@ pub mod project_tunnels;
 pub mod provision;
 pub mod pull;
 pub mod remote;
+pub mod roles;
 pub mod server_ui;
 pub mod services;
 pub mod sites;

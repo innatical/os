@@ -788,7 +788,7 @@ async fn follow(
         let known = found.as_ref().map(|f| f.for_service(name)).unwrap_or_default();
         let env = found
             .as_ref()
-            .and_then(|f| f.env.get(name).cloned())
+            .map(|f| f.env_with_reads(name))
             .unwrap_or_default();
         let missing: Vec<&str> = job
             .secrets

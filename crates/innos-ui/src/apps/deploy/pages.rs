@@ -228,7 +228,9 @@ impl Pages {
                     .flex_1()
                     .child(self.source_line(view, theme)),
             )
-            .when(git, |el| el.child(self.pull_button(theme, cx)))
+            .when(git && crate::launch::may("deploy", cx), |el| {
+                el.child(self.pull_button(theme, cx))
+            })
             .into_any_element()
     }
 
@@ -299,7 +301,7 @@ impl Pages {
                                 )
                                 .child(hint(note, theme)),
                         )
-                        .child(
+                        .children(crate::launch::may("deploy", cx).then(|| {
                             div()
                                 .flex()
                                 .gap_2()
@@ -338,8 +340,8 @@ impl Pages {
                                             }))
                                         },
                                     ),
-                                ),
-                        ),
+                                )
+                        })),
                 )
                 .children(
                     steps(
@@ -375,9 +377,9 @@ impl Pages {
                 .gap_4()
                 .child(icon("pause").size_4().text_color(theme.mist))
                 .child(div().min_w_0().flex_1().child(div().font_weight(FontWeight::MEDIUM).child(format!("Rolled back{to}"))).child(hint("New commits wait here until you deploy one or go back to deploying automatically.", theme)))
-                .child(button("resume", "Deploy new commits automatically", Variant::Outline, Size::Small, theme).disabled(self.pending).when(!self.pending, |el| {
+                .children(crate::launch::may("deploy", cx).then(|| button("resume", "Deploy new commits automatically", Variant::Outline, Size::Small, theme).disabled(self.pending).when(!self.pending, |el| {
                     el.on_click(cx.listener(|this, _, _, cx| this.act(cx, async |api| api.resume_deploy().await.map(Done::View))))
-                }))
+                })))
                 .into_any_element(),
         )
     }
@@ -449,7 +451,7 @@ impl Pages {
                             )
                             .children(detail.map(|d| hint(d, theme))),
                     )
-                    .when(!offline.is_empty() && !item.moving_now, |el| {
+                    .when(!offline.is_empty() && !item.moving_now && crate::launch::may_in("operate", item.project.as_deref(), cx), |el| {
                         el.child(
                             button(
                                 SharedString::from(format!("move-{}", item.name)),
@@ -937,7 +939,7 @@ impl Pages {
                         })
                         .child(mark)
                         .child(body)
-                        .when(!is_live && same, |el| {
+                        .when(!is_live && same && crate::launch::may("deploy", cx), |el| {
                             el.child(
                                 button(
                                     SharedString::from(format!("rollback-{id}")),
@@ -993,7 +995,10 @@ impl Pages {
                     .flex_1()
                     .child(self.source_line(view, theme)),
             );
-        top = if git {
+        let deploys = crate::launch::may("deploy", cx);
+        top = if !deploys {
+            top
+        } else if git {
             top.child(self.pull_button(theme, cx))
         } else {
             top.child(
@@ -1118,7 +1123,7 @@ impl Pages {
                     },
                 ));
         }
-        section = section.child(actions);
+        section = section.when(deploys, |el| el.child(actions));
         let mut page = div().flex().flex_col().gap_8().child(section);
         if let Some(file) = &view.file {
             page = page.child(

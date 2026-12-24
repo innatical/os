@@ -4,7 +4,7 @@ use openraft::async_runtime::WatchReceiver;
 use serde::{Deserialize, Serialize};
 
 use super::{Cluster, Command, unix_now};
-use crate::deploy::Reading;
+use crate::deploy::{Reading, disks::Disk};
 use innos::error::Result;
 
 const QUORUM_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
@@ -151,6 +151,8 @@ pub struct Deployed {
 pub struct Repository {
     pub id: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 impl Deployed {

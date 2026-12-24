@@ -6,8 +6,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{
-    Api, Backup, Copies, DevToken, Job, NativeApp, NewPerson, NewToken, People, Result, Service,
-    Schedule, Server,
+    Api, AuditLog, Backup, Copies, DevToken, Grant, Job, NativeApp, NewPerson, NewToken, People,
+    Result, Roles, Schedule, Server, Service,
 };
 
 pub(crate) fn encode(text: &str) -> String {
@@ -220,6 +220,35 @@ impl Api {
 
     pub async fn remove_person(&self, id: &str) -> Result<Value> {
         self.delete(&format!("/people/{}", encode(id))).await
+    }
+
+    pub async fn roles(&self) -> Result<Roles> {
+        self.get("/roles").await
+    }
+
+    pub async fn save_role(&self, name: &str, permissions: &[String], note: &str) -> Result<Value> {
+        let body = json!({ "permissions": permissions, "note": note });
+        self.put(&format!("/roles/{}", encode(name)), body).await
+    }
+
+    pub async fn delete_role(&self, name: &str) -> Result<Value> {
+        self.delete(&format!("/roles/{}", encode(name))).await
+    }
+
+    pub async fn give_roles(&self, id: &str, roles: &[Grant]) -> Result<Value> {
+        self.put(&format!("/people/{}/roles", encode(id)), json!({ "roles": roles }))
+            .await
+    }
+
+    pub async fn audit(&self, who: Option<&str>, until: Option<i64>, limit: u32) -> Result<AuditLog> {
+        let mut path = format!("/audit?limit={limit}");
+        if let Some(who) = who {
+            path += &format!("&who={}", encode(who));
+        }
+        if let Some(until) = until {
+            path += &format!("&until={until}");
+        }
+        self.get(&path).await
     }
 
     pub async fn act(&self, name: &str, action: &str) -> Result<Value> {
@@ -563,6 +592,15 @@ impl Api {
 
     pub async fn create_dev_token(&self, name: &str) -> Result<NewToken> {
         self.post("/dev/tokens", json!({ "name": name })).await
+    }
+
+    /// Makes a token that only reaches what `grant` says. Without a role it can deploy that project.
+    pub async fn create_dev_token_for(&self, name: &str, grant: &Grant) -> Result<NewToken> {
+        let body = match grant.role.is_empty() {
+            true => json!({ "name": name, "project": grant.project }),
+            false => json!({ "name": name, "roles": [grant] }),
+        };
+        self.post("/dev/tokens", body).await
     }
 
     pub async fn delete_dev_token(&self, id: &str) -> Result<Value> {

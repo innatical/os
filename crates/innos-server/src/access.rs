@@ -30,12 +30,14 @@ pub async fn keep_dev_token(store: &Store, name: &str, token: &str) -> Result<()
         return Ok(());
     }
     if store.use_dev_token(&visits::sha256(token)).await?.is_none() {
-        store.add_dev_token(name, &visits::sha256(token), None).await?;
+        store
+            .add_dev_token(name, &visits::sha256(token), None)
+            .await?;
     }
     Ok(())
 }
 
-pub async fn dev_token(store: &Store, token: &str) -> Result<Option<Option<String>>> {
+pub async fn dev_token(store: &Store, token: &str) -> Result<Option<DevToken>> {
     if !token.starts_with(DEV_TOKEN_PREFIX) {
         return Ok(None);
     }

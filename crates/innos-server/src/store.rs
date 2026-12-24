@@ -52,8 +52,12 @@ pub struct DevToken {
     pub name: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// The one project it's for, or `BY_ROLES`.
     pub project: Option<String>,
 }
+
+/// Saved as the project of a token that has roles. It isn't a valid project, so older servers refuse the token.
+pub const BY_ROLES: &str = "*";
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct FilePassword {
@@ -172,7 +176,8 @@ pub trait Hosting {
     fn forget_origin(&self, name: &str, install: bool, deployed: bool) -> impl Future<Output = Result<()>> + Send;
     fn dev_tokens(&self) -> impl Future<Output = Result<Vec<DevToken>>> + Send;
     fn add_dev_token(&self, name: &str, token_hash: &[u8], project: Option<&str>) -> impl Future<Output = Result<DevToken>> + Send;
-    fn use_dev_token(&self, token_hash: &[u8]) -> impl Future<Output = Result<Option<Option<String>>>> + Send;
+    fn use_dev_token(&self, token_hash: &[u8]) -> impl Future<Output = Result<Option<DevToken>>> + Send;
+    fn dev_token(&self, id: &str) -> impl Future<Output = Result<Option<DevToken>>> + Send;
     fn delete_dev_token(&self, id: &str) -> impl Future<Output = Result<bool>> + Send;
     fn file_passwords(&self, user_id: &str) -> impl Future<Output = Result<Vec<FilePassword>>> + Send;
     fn add_file_password(
@@ -553,15 +558,25 @@ impl Hosting for Store {
             }))
     }
 
-    async fn use_dev_token(&self, token_hash: &[u8]) -> Result<Option<Option<String>>> {
-        let used: Option<Option<String>> = sqlx::query_scalar(
-            "UPDATE dev_tokens SET last_used_at = unixepoch() WHERE token_hash = $1 RETURNING project",
+    async fn use_dev_token(&self, token_hash: &[u8]) -> Result<Option<DevToken>> {
+        let used = sqlx::query_as(
+            "UPDATE dev_tokens SET last_used_at = unixepoch() WHERE token_hash = $1
+             RETURNING id, name, created_at, last_used_at, project",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool())
         .await?;
         self.touched("dev_tokens", "token_hash", token_hash);
         Ok(used)
+    }
+
+    async fn dev_token(&self, id: &str) -> Result<Option<DevToken>> {
+        Ok(sqlx::query_as(
+            "SELECT id, name, created_at, last_used_at, project FROM dev_tokens WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool())
+        .await?)
     }
 
     async fn delete_dev_token(&self, id: &str) -> Result<bool> {

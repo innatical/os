@@ -233,7 +233,7 @@ async fn linked_back(
     ))
 }
 
-async fn linked(State(state): State<AppState>, Person(user): Person) -> Result<Json<Value>> {
+async fn linked(State(state): State<AppState>, Anyone(user): Anyone) -> Result<Json<Value>> {
     let store = state.core.auth.store();
     Ok(Json(json!({
         "linked": store.cloud_id_of(&user.id).await?.is_some(),
@@ -244,7 +244,7 @@ async fn linked(State(state): State<AppState>, Person(user): Person) -> Result<J
 async fn link(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Person(user): Person,
+    Anyone(user): Anyone,
 ) -> Result<Json<Value>> {
     let store = state.core.auth.store();
     if store.mode().await? != Mode::Local || store.link().await?.is_none() {
@@ -257,7 +257,7 @@ async fn link(
     Ok(Json(json!({ "url": format!("/_innos/link/{id}") })))
 }
 
-async fn unlink(State(state): State<AppState>, Person(user): Person) -> Result<StatusCode> {
+async fn unlink(State(state): State<AppState>, Anyone(user): Anyone) -> Result<StatusCode> {
     let store = state.core.auth.store();
     if store.password_of(&user.id).await?.is_none() {
         return Err(AppError::Api(StatusCode::CONFLICT, "no_password"));

@@ -15,6 +15,7 @@ use innos::{
     auth::{self},
     error::{AppError, Result},
     files::{self},
+    roles::{Caller, Permission, needs},
     store::{Mode, User},
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,8 @@ mod innatical_id;
 mod metrics;
 mod jobs;
 mod packages;
+mod roles;
+pub(crate) mod scope;
 mod server;
 
 pub use server::{invite_person, relayed, relayed_json};
@@ -53,7 +56,7 @@ pub fn setup_router(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Router {
 pub fn extra(node: Node, ui: Arc<crate::server_ui::ServerUi>) -> Extra {
     Extra {
         api: innatical_id::api(metrics::routes(alerts::routes(backups::routes(
-            packages::routes(jobs::routes(server::routes(Router::new()))),
+            packages::routes(jobs::routes(roles::routes(server::routes(Router::new())))),
         ))))
         .with_state(node.clone()),
         root: innatical_id::root(metrics::scrape_routes(server::dav(Router::new())))

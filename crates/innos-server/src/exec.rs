@@ -16,10 +16,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, body::Bytes, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
 use innos::{
-    api::Forwarded,
-    auth::ADMIN,
+    api::{Forwarded, refused},
     error::{AppError, Result},
-    store::User,
+    roles::{Caller, Permission},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -42,8 +41,8 @@ const STDERR: u8 = 2;
 
 type Attached = TokioIo<hyper::upgrade::Upgraded>;
 
-/// An admin's one-time ticket. A cookie alone would let another website open a session.
-pub struct Operator(User);
+/// Someone's one-time ticket. A cookie alone would let another website open a session.
+pub struct Operator(Caller);
 
 impl FromRequestParts<Node> for Operator {
     type Rejection = AppError;
@@ -56,10 +55,15 @@ impl FromRequestParts<Node> for Operator {
                 .and_then(|ticket| state.terminals.redeem(&ticket))
                 .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?,
         };
-        if user.role != ADMIN {
-            return Err(AppError::Api(StatusCode::FORBIDDEN, "forbidden"));
+        let who = Caller {
+            reach: crate::roles::reach(state.auth.store(), &user).await?,
+            by: user.username.clone(),
+            user,
+        };
+        match who.reach.may_somewhere(Permission::Exec) {
+            true => Ok(Self(who)),
+            false => Err(refused(&who, Permission::Exec)),
         }
-        Ok(Self(user))
     }
 }
 
@@ -91,12 +95,12 @@ impl Wanted {
 
 pub async fn socket(
     State(state): State<Node>,
-    Operator(user): Operator,
+    Operator(who): Operator,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     upgrade.on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
-        let last = match begin(&state, &user, &mut stream).await {
+        let last = match begin(&state, &who, &mut stream).await {
             Ok((session, attached)) => {
                 let Some(code) = session.serve(attached, &mut sink, &mut stream).await else {
                     session.hang_up().await;
@@ -123,7 +127,7 @@ struct Session {
 
 async fn begin(
     state: &Node,
-    user: &User,
+    who: &Caller,
     stream: &mut SplitStream<WebSocket>,
 ) -> Result<(Session, Attached)> {
     let invalid = || AppError::Api(StatusCode::BAD_REQUEST, "invalid_command");
@@ -134,6 +138,7 @@ async fn begin(
     if !wanted.valid() {
         return Err(invalid());
     }
+    crate::api::scope::require(state, who, Permission::Exec, &wanted.service).await?;
     let running = state.services.copies().await?.into_iter().any(|(service, copy)| {
         service == wanted.service && copy.id == wanted.container && copy.state == "running"
     });
@@ -162,11 +167,18 @@ async fn begin(
         .ok_or_else(|| crate::failed::docker("no session was made".into()))?
         .to_owned();
     tracing::info!(
-        person = user.username,
+        person = who.user.username,
         service = wanted.service,
         container = wanted.container,
         "opened a session in a container"
     );
+    crate::audit::did(
+        state.auth.store(),
+        &who.user,
+        "Ran a command",
+        format!("{} in {}", wanted.command[0], wanted.service),
+    )
+    .await;
     let attached = attach(socket, &id, terminal).await?;
     let session = Session {
         state: state.clone(),

@@ -940,11 +940,18 @@ impl Cluster {
             return Ok(());
         }
         let known: Vec<String> = running.shared.borrow().rows.keys().cloned().collect();
-        let missing: rows::Rows = rows::everything(&mirror.pool)
+        let mut missing: rows::Rows = rows::everything(&mirror.pool)
             .await?
             .into_iter()
             .filter(|(table, _)| !known.contains(table))
             .collect();
+        let features: BTreeSet<&'static str> =
+            missing.keys().filter_map(|table| rows::feature_for(table)).collect();
+        for feature in features {
+            if !self.lacking(&[feature].into()).await.is_empty() {
+                missing.retain(|table, _| rows::feature_for(table) != Some(feature));
+            }
+        }
         if missing.is_empty() {
             return Ok(());
         }
@@ -986,7 +993,9 @@ impl Cluster {
         };
         let generation = mirror.now();
         let shared = running.shared.borrow().rows.clone();
-        if touched.iter().any(|t| !shared.contains_key(t.table)) {
+        let (touched, unshared): (Vec<_>, Vec<_>) =
+            touched.iter().partition(|t| shared.contains_key(t.table));
+        if unshared.iter().any(|t| rows::feature_for(t.table).is_none()) {
             return Err(not_shared_yet());
         }
         let mut changes: Vec<rows::Change> = Vec::new();

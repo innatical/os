@@ -24,8 +24,10 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use innos::{
-    api::current_user,
+    api::{current_user, forbidden, refused},
+    auth::LIMITED,
     error::{AppError, Result},
+    roles::{Caller, Permission},
     store::User,
 };
 use serde::{Deserialize, Serialize};
@@ -391,17 +393,21 @@ impl FromRequestParts<Node> for Viewer {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
-        if let Ok(user) = current_user(parts, &state.core).await {
-            return Ok(Self(user));
-        }
+        let refused = match current_user(parts, &state.core).await {
+            Ok(user) => return Ok(Self(user)),
+            Err(error) => error,
+        };
         let ticket = innos::files::query_values(parts.uri.query().unwrap_or_default(), "ticket")
             .and_then(|t| t.into_iter().next())
-            .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-        state
+            .ok_or(refused)?;
+        let user = state
             .terminals
             .redeem(&ticket)
-            .map(Self)
-            .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))
+            .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+        match user.role == LIMITED {
+            true => Err(forbidden()),
+            false => Ok(Self(user)),
+        }
     }
 }
 
@@ -443,8 +449,12 @@ pub struct Ticket {
     ticket: String,
 }
 
-pub async fn ticket(State(state): State<Node>, Viewer(user): Viewer) -> Json<Ticket> {
-    Json(Ticket { ticket: state.terminals.ticket(user) })
+/// Limited people need one to run commands in a service, which is all a ticket gets them.
+pub async fn ticket(State(state): State<Node>, who: Caller) -> Result<Json<Ticket>> {
+    if who.user.role == LIMITED && !who.reach.may_somewhere(Permission::Exec) {
+        return Err(refused(&who, Permission::Exec));
+    }
+    Ok(Json(Ticket { ticket: state.terminals.ticket(who.user) }))
 }
 
 #[derive(Deserialize)]

@@ -3814,6 +3814,7 @@ async fn a_project_can_be_let_go_by_its_repository() {
     let owner = Repository {
         id: 42,
         name: "acme/shop".into(),
+        environment: None,
     };
     deployed.repositories.insert("shop".into(), owner);
     a.cluster.deploy_change(DeployChange::Apply(deployed)).await.unwrap();
@@ -3829,7 +3830,7 @@ async fn a_project_can_be_let_go_by_its_repository() {
     let ci = made["secret"].as_str().unwrap().to_owned();
     let path = "/api/dev/projects/shop/repository";
     let (status, _) = a.call("DELETE", path, &ci, json!({})).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "a project can't let itself go");
+    assert_eq!(status, StatusCode::FORBIDDEN, "a project can't let itself go");
     let (_, project) = a.get("/api/dev/projects/shop", &ci).await;
     assert_eq!(project["repository"], "acme/shop");
     let (status, reply) = a.call("DELETE", path, &token, json!({})).await;
@@ -3865,7 +3866,12 @@ async fn projects_deploy_their_own_files() {
         )
         .await;
     let ci = made["secret"].as_str().unwrap().to_owned();
-    let (status, _) = a.get("/api/dev/deploy", &ci).await;
+    let (status, view) = a.get("/api/dev/deploy", &ci).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert!(!view.to_string().contains("cache"), "a project token sees the rest: {view}");
+    let (status, _) = a
+        .call("PUT", "/api/dev/deploy", &ci, json!({ "source": root }))
+        .await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -3879,7 +3885,7 @@ async fn projects_deploy_their_own_files() {
             json!({ "name": "more", "project": "shop" }),
         )
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let shop = format!(
         "[services.api]\nbackground = true\nimage = \"api:1\"\non = \"{me}\"\nsecrets = [\"KEY\"]\n\n\
@@ -4109,11 +4115,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
             json!({ "source": "" }),
         )
         .await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "developer tokens only reach the developer routes"
-    );
+    assert_eq!(status, StatusCode::OK, "and the same way people do");
     let (status, reply) = a
         .call(
             "PUT",
@@ -5908,4 +5910,358 @@ async fn accounts_link_an_innatical_id_and_keep_a_way_in() {
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(headers[header::LOCATION], "/#innatical-id-error=sign_in_failed");
+}
+
+fn declared_in(path: &Path, found: &mut std::collections::BTreeSet<String>) {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            declared_in(&entry.unwrap().path(), found);
+        }
+        return;
+    }
+    let source = fs::read_to_string(path).unwrap_or_default();
+    for (start, _) in source.match_indices(".route(") {
+        let rest = &source[start + ".route(".len()..];
+        let mut depth = 1;
+        let end = rest.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+        });
+        let body = &rest[..end.unwrap()];
+        let Some(route) = body.split('"').nth(1).filter(|route| !route.starts_with("{}")) else {
+            continue;
+        };
+        for method in ["get", "post", "put", "delete", "patch", "any"] {
+            let used = body.match_indices(&format!("{method}(")).any(|(at, _)| {
+                !body[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if used {
+                found.insert(format!("{} {route}", method.to_uppercase()));
+            }
+        }
+    }
+}
+
+/// Every route with who may use it, and whether the test may let a request through.
+fn routes() -> Vec<(String, String, String, bool)> {
+    include_str!("routes.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let mut parts = line.split(' ').map(str::to_owned);
+            let mut next = || parts.next().unwrap_or_else(|| panic!("{line}"));
+            let (method, path, access) = (next(), next(), next());
+            let tried = !access.ends_with('!');
+            (method, path, access.trim_end_matches('!').to_owned(), tried)
+        })
+        .collect()
+}
+
+async fn limited(server: &Harness, admin: &str, name: &str) -> (String, String) {
+    let body = json!({ "username": name, "password": PASSWORD, "role": "limited", "confirm": PASSWORD });
+    let (status, reply) = server.call("POST", "/api/people", admin, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (_, reply) = server
+        .call("POST", "/api/login", "", json!({ "username": name, "password": PASSWORD }))
+        .await;
+    let token = reply["token"].as_str().unwrap().to_owned();
+    let (_, people) = server.get("/api/people", admin).await;
+    let person = people["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|person| person["name"] == name)
+        .unwrap();
+    (person["id"].as_str().unwrap().to_owned(), token)
+}
+
+async fn give(server: &Harness, admin: &str, id: &str, roles: Value) {
+    let path = format!("/api/people/{id}/roles");
+    let (status, reply) = server.call("PUT", &path, admin, json!({ "roles": roles })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+}
+
+#[test]
+fn every_route_says_who_may_use_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Default::default();
+    declared_in(&root.join("src"), &mut found);
+    declared_in(&root.join("../innos-core/src/api"), &mut found);
+    let listed: std::collections::BTreeSet<String> = routes()
+        .into_iter()
+        .map(|(method, path, ..)| format!("{method} {path}"))
+        .collect();
+    let missing: Vec<_> = found.difference(&listed).collect();
+    let gone: Vec<_> = listed.difference(&found).collect();
+    assert!(missing.is_empty(), "add these to tests/routes.txt: {missing:#?}");
+    assert!(gone.is_empty(), "remove these from tests/routes.txt: {gone:#?}");
+    let known = ["open", "anyone", "person", "admin", "token"];
+    for (method, path, access, _) in routes() {
+        assert!(
+            known.contains(&&*access) || innos::roles::Permission::named(&access).is_some(),
+            "{method} {path} needs {access:?}, which isn't a permission"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_route_needs_its_permission() {
+    let server = harness().await;
+    let ada = server.set_up().await;
+    let (kit, session) = limited(&server, &ada, "kit").await;
+    let all: Vec<&str> = innos::roles::Permission::ALL.iter().map(|p| p.name()).collect();
+    let role = async |name: String, permissions: Vec<&str>| {
+        let path = format!("/api/roles/{name}");
+        let body = json!({ "permissions": permissions, "note": "" });
+        let (status, reply) = server.call("PUT", &path, &ada, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{name}: {reply}");
+    };
+    let ask = |method: String, path: String| {
+        let (server, session) = (&server, &session);
+        async move {
+            let filled: Vec<String> = path
+                .split('/')
+                .map(|part| if part.starts_with('{') { "x".into() } else { part.to_owned() })
+                .collect();
+            let path = format!("/api{}", filled.join("/"));
+            let (status, reply) = server
+                .call(&method, &path, session, json!({ "source": "", "value": "v" }))
+                .await;
+            let refused = status == StatusCode::FORBIDDEN && reply["error"] == "forbidden";
+            (status, refused)
+        }
+    };
+
+    for (method, path, access, tried) in routes() {
+        let (status, refused) = match &*access {
+            "open" => continue,
+            "anyone" if !tried => continue,
+            _ => ask(method.clone(), path.clone()).await,
+        };
+        match &*access {
+            "anyone" => assert!(!refused, "{method} {path} refused someone with no roles"),
+            "token" => assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}"),
+            _ => assert!(refused, "{method} {path} let someone with no roles in: {status}"),
+        }
+    }
+
+    role("everything".into(), all.clone()).await;
+    give(&server, &ada, &kit, json!([{ "role": "everything" }])).await;
+    for (method, path, access, _) in routes() {
+        if access == "admin" || access == "person" {
+            let (status, refused) = ask(method.clone(), path.clone()).await;
+            assert!(refused, "{method} {path} let a limited account in: {status}");
+        }
+    }
+
+    for permission in &all {
+        let mine: Vec<_> = routes().into_iter().filter(|route| route.2 == *permission).collect();
+        assert!(!mine.is_empty(), "nothing needs {permission}");
+        if *permission != "see" {
+            let others = all.iter().copied().filter(|other| other != permission).collect();
+            role(format!("no-{permission}"), others).await;
+            give(&server, &ada, &kit, json!([{ "role": format!("no-{permission}") }])).await;
+            for (method, path, ..) in &mine {
+                let (status, refused) = ask(method.clone(), path.clone()).await;
+                assert!(refused, "{method} {path} works without {permission}: {status}");
+            }
+        }
+        role(format!("only-{permission}"), vec![permission]).await;
+        give(&server, &ada, &kit, json!([{ "role": format!("only-{permission}") }])).await;
+        for (method, path, _, tried) in &mine {
+            if *tried {
+                let (status, refused) = ask(method.clone(), path.clone()).await;
+                let fine = !refused && status != StatusCode::UNAUTHORIZED;
+                assert!(fine, "{method} {path} needs more than {permission}: {status}");
+            }
+        }
+    }
+}
+
+async fn two_projects() -> (Harness, String) {
+    let a = harness().await;
+    let ada = a.set_up().await;
+    a.call("PUT", "/api/edition", &ada, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &ada, json!({ "name": "Lab" })).await;
+    let me = a.cluster.me().await.unwrap().to_string();
+    let service = |name: &str| {
+        format!("[services.{name}]\nbackground = true\nimage = \"{name}\"\non = \"{me}\"\n")
+    };
+    let root = format!("[projects.shop]\n\n[projects.blog]\n\n{}", service("proxy"));
+    let (status, reply) = a.call("PUT", "/api/deploy", &ada, json!({ "source": root })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for (project, name) in [("shop", "web"), ("blog", "posts")] {
+        let path = format!("/api/dev/projects/{project}");
+        let (status, reply) =
+            a.call("PUT", &path, &ada, json!({ "source": service(name) })).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    (a, ada)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_in_one_project_stays_in_it() {
+    let (a, ada) = two_projects().await;
+    let (id, kit) = limited(&a, &ada, "kit").await;
+    let (status, _) = a.get("/api/deploy", &kit).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "someone with no roles sees nothing");
+    give(&a, &ada, &id, json!([{ "role": "developer", "project": "shop" }])).await;
+
+    let (status, view) = a.get("/api/deploy", &kit).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let names: Vec<_> = view["items"].as_array().unwrap().iter().map(|i| &i["name"]).collect();
+    assert_eq!(names, ["web"]);
+    assert_eq!(view["items"][0]["project"], "shop");
+    for other in ["blog", "posts", "proxy"] {
+        assert!(!view.to_string().contains(other), "it shows {other}: {view}");
+    }
+    let (_, me) = a.get("/api/status", &kit).await;
+    assert_eq!(me["reach"]["everywhere"], json!([]));
+    assert!(me["reach"]["projects"]["shop"].as_array().unwrap().contains(&json!("deploy")));
+
+    let file = json!({ "source": "" });
+    for (method, path, body) in [
+        ("GET", "/api/dev/projects/shop", Value::Null),
+        ("POST", "/api/dev/projects/shop/plan", file.clone()),
+        ("PUT", "/api/deploy/projects/shop/secrets/KEY", json!({ "value": "hush" })),
+        ("PUT", "/api/deploy/services/web/secrets/KEY", json!({ "value": "hush" })),
+    ] {
+        let (status, reply) = a.call(method, path, &kit, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {reply}");
+    }
+    for (method, path, body) in [
+        ("GET", "/api/dev/projects/blog", Value::Null),
+        ("POST", "/api/dev/projects/blog/plan", file.clone()),
+        ("PUT", "/api/dev/projects/blog", file.clone()),
+        ("DELETE", "/api/dev/projects/blog", Value::Null),
+        ("PUT", "/api/deploy/projects/blog/secrets/KEY", json!({ "value": "hush" })),
+        ("PUT", "/api/deploy/services/posts/secrets/KEY", json!({ "value": "hush" })),
+        ("PUT", "/api/deploy/services/proxy/secrets/KEY", json!({ "value": "hush" })),
+        ("POST", "/api/services/posts/restart", Value::Null),
+        ("GET", "/api/services/posts/logs", Value::Null),
+        ("GET", "/api/deploy/services/proxy/logs", Value::Null),
+        ("POST", "/api/deploy/move-now", json!({ "service": "posts" })),
+        ("PUT", "/api/deploy", file.clone()),
+        ("POST", "/api/deploy/rollback", json!({ "id": 1 })),
+        ("POST", "/api/dev/tokens", json!({ "name": "more", "project": "shop" })),
+        ("GET", "/api/people", Value::Null),
+        ("GET", "/api/audit", Value::Null),
+        ("GET", "/api/files", Value::Null),
+    ] {
+        let (status, reply) = a.call(method, path, &kit, body).await;
+        let error = (status, &reply["error"]);
+        assert_eq!(error, (StatusCode::FORBIDDEN, &json!("forbidden")), "{method} {path}");
+    }
+
+    let (status, _) = a.call("DELETE", &format!("/api/people/{id}"), &ada, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, known) = a.get("/api/roles", &ada).await;
+    assert_eq!(known["people"], json!({}), "the next kit would get this one's roles");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gives_out_more_than_they_have() {
+    let a = harness().await;
+    let ada = a.set_up().await;
+    let body = json!({ "permissions": ["logs", "people"], "note": "" });
+    let (status, reply) = a.call("PUT", "/api/roles/helper", &ada, body.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, _) = a.call("PUT", "/api/roles/viewer", &ada, body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a built-in role was changed");
+    let (kit, session) = limited(&a, &ada, "kit").await;
+    give(&a, &ada, &kit, json!([{ "role": "helper" }])).await;
+
+    let person = |name: &str, role: &str| {
+        json!({ "username": name, "password": PASSWORD, "role": role, "confirm": PASSWORD })
+    };
+    for role in ["admin", "standard"] {
+        let (status, _) = a.call("POST", "/api/people", &session, person("mal", role)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "made someone {role}");
+    }
+    let (mal, _) = limited(&a, &session, "mal").await;
+    give(&a, &session, &mal, json!([{ "role": "viewer" }])).await;
+    let (_, people) = a.get("/api/people", &ada).await;
+    let everyone = people["people"].as_array().unwrap();
+    let boss = everyone.iter().find(|p| p["role"] == "admin").unwrap()["id"].as_str().unwrap();
+    let viewer = json!({ "roles": [{ "role": "viewer" }] });
+    for (method, path, body) in [
+        ("PUT", format!("/api/people/{mal}/roles"), json!({ "roles": [{ "role": "developer" }] })),
+        ("PUT", format!("/api/people/{mal}"), json!({ "role": "admin", "confirm": PASSWORD })),
+        ("PUT", format!("/api/people/{boss}"), json!({ "role": "limited" })),
+        ("PUT", format!("/api/people/{boss}/roles"), viewer),
+        ("DELETE", format!("/api/people/{boss}"), Value::Null),
+        ("PUT", "/api/roles/helper".into(), body),
+    ] {
+        let (status, reply) = a.call(method, &path, &session, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {reply}");
+    }
+
+    let (status, reply) = a.call("DELETE", "/api/roles/helper", &ada, Value::Null).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::CONFLICT, &json!("role_in_use")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_only_do_what_their_roles_allow() {
+    let (a, ada) = two_projects().await;
+    let all: Vec<&str> = innos::roles::Permission::ALL.iter().map(|p| p.name()).collect();
+    let body = json!({ "permissions": all, "note": "" });
+    a.call("PUT", "/api/roles/everything", &ada, body).await;
+    let made = async |roles: Value| {
+        let body = json!({ "name": "ci", "roles": roles });
+        let (status, made) = a.call("POST", "/api/dev/tokens", &ada, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_eq!(made["token"]["roles"].as_array().unwrap().len(), 1);
+        made["secret"].as_str().unwrap().to_owned()
+    };
+
+    let viewer = made(json!([{ "role": "viewer", "project": "shop" }])).await;
+    let (status, view) = a.get("/api/dev/deploy", &viewer).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert!(!view.to_string().contains("posts"), "{view}");
+    let (status, _) = a
+        .call("PUT", "/api/dev/projects/shop", &viewer, json!({ "source": "" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let everything = made(json!([{ "role": "everything" }])).await;
+    let (status, _) = a.get("/api/audit", &everything).await;
+    assert_eq!(status, StatusCode::OK);
+    for path in ["/api/people", "/api/roles", "/api/cluster/token"] {
+        let (status, _) = a.get(path, &everything).await;
+        let refused = [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED];
+        assert!(refused.contains(&status), "a token read {path}: {status}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_says_who_did_what() {
+    let (a, ada) = two_projects().await;
+    let (id, kit) = limited(&a, &ada, "kit").await;
+    give(&a, &ada, &id, json!([{ "role": "developer", "project": "shop" }])).await;
+    let secret = "a value nobody should keep";
+    let body = json!({ "value": secret });
+    a.call("PUT", "/api/deploy/services/web/secrets/KEY", &kit, body.clone()).await;
+    a.call("PUT", "/api/deploy/services/posts/secrets/KEY", &kit, body).await;
+    a.call("POST", "/api/login", "", json!({ "username": "kit", "password": "not this one" }))
+        .await;
+
+    let (status, log) = a.get("/api/audit?who=kit", &ada).await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let entries = log["entries"].as_array().unwrap();
+    let has = |action: &str, target: &str, result: &str| {
+        entries.iter().any(|entry| {
+            entry["who"] == "kit"
+                && entry["action"] == action
+                && entry["target"] == target
+                && entry["result"] == result
+        })
+    };
+    assert!(has("Set a secret", "KEY for web", "done"), "{log}");
+    assert!(has("Set a secret", "KEY for posts", "refused"), "{log}");
+    assert!(has("Signed in", "", "done"), "{log}");
+    assert!(has("Signed in", "", "refused"), "{log}");
+    assert!(entries.iter().all(|entry| entry["address"] == "192.168.1.20"), "{log}");
+    let (_, log) = a.get("/api/audit", &ada).await;
+    assert!(!log.to_string().contains(secret), "a secret's value was kept");
+    assert!(!log.to_string().contains(PASSWORD), "a password was kept");
 }

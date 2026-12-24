@@ -18,6 +18,8 @@ const UNPACK: &str = "zstd -dqcf";
 const MIN_MEMORY: u64 = 128 * 1024 * 1024;
 const QUANTUM_SAFE: &str = "X25519MLKEM768:X25519:prime256v1";
 pub const WAL_SEGMENT: usize = 16 * 1024 * 1024;
+pub const READS: &str = "-read";
+const READS_BEHIND: u32 = 30;
 pub const RESERVED: &[&str] = &[
     "app",
     "postgres",
@@ -451,6 +453,17 @@ impl Database {
             }
             Engine::Redis => "redis-cli info".into(),
         }
+    }
+
+    pub fn follows_script(&self) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "{PSQL} -c \"select pg_is_in_recovery() \
+                 and exists (select from pg_stat_wal_receiver where status = 'streaming') \
+                 and (pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() \
+                 or coalesce(now() - pg_last_xact_replay_timestamp() < interval '{READS_BEHIND} seconds', false))\""
+            )
+        })
     }
 
     pub fn parse_stats(&self, output: &str) -> Option<Stats> {
@@ -1365,6 +1378,10 @@ pub fn address(name: &str) -> String {
     format!("{name}.innos")
 }
 
+pub fn read_name(name: &str) -> String {
+    format!("{name}{READS}")
+}
+
 fn env_name(name: &str) -> String {
     name.to_ascii_uppercase().replace('-', "_")
 }
@@ -1380,6 +1397,40 @@ pub struct Use {
     pub database: String,
     pub password: String,
     pub ca: Option<String>,
+}
+
+impl Use {
+    fn postgres_url(&self, host: &str) -> String {
+        let Self {
+            user,
+            database,
+            password,
+            ..
+        } = self;
+        let port = self.engine.port();
+        let url = format!("postgres://{user}:{password}@{host}:{port}/{database}");
+        match self.ca {
+            Some(_) => format!("{url}?sslmode=verify-full&sslrootcert={}", tls::CA_PATH),
+            None => url,
+        }
+    }
+}
+
+pub fn read_env_for(uses: &[Use], taken: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let sql = uses.iter().filter(|used| used.engine != Engine::Redis);
+    for (at, used) in sql.enumerate() {
+        let name = read_name(&used.server);
+        if used.engine != Engine::Postgres || taken(&name) {
+            continue;
+        }
+        let url = used.postgres_url(&address(&name));
+        env.insert(format!("{}_READ_URL", env_name(&used.server)), url.clone());
+        if at == 0 {
+            env.insert("DATABASE_READ_URL".into(), url);
+        }
+    }
+    env
 }
 
 pub const SETTINGS: &[&str] = &[
@@ -1430,15 +1481,15 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut first_sql = true;
     let mut first_redis = true;
-    for Use {
-        server: name,
-        engine,
-        user,
-        database,
-        password,
-        ca,
-    } in uses
-    {
+    for used in uses {
+        let Use {
+            server: name,
+            engine,
+            user,
+            database,
+            password,
+            ca,
+        } = used;
         let host = address(name);
         let port = engine.port();
         let verify = ca.is_some() && *engine == Engine::Postgres;
@@ -1446,11 +1497,7 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
             env.insert(tls::CA_ENV.into(), ca.clone());
         }
         let url = match engine {
-            Engine::Postgres if verify => format!(
-                "postgres://{user}:{password}@{host}:{port}/{database}?sslmode=verify-full&sslrootcert={}",
-                tls::CA_PATH
-            ),
-            Engine::Postgres => format!("postgres://{user}:{password}@{host}:{port}/{database}"),
+            Engine::Postgres => used.postgres_url(&host),
             Engine::Mysql => format!("mysql://{user}:{password}@{host}:{port}/{database}"),
             Engine::Redis => format!("redis://:{password}@{host}:{port}"),
         };
@@ -1864,10 +1911,24 @@ mod tests {
         assert_eq!(env["REDIS_URL"], "redis://:pw3@cache.innos:6379");
         assert!(!env.contains_key("PGSSLMODE") && !env.contains_key(tls::CA_ENV));
 
-        let verified = env_for(&[Use {
+        let secure = || Use {
             ca: Some("PEM".into()),
             ..using("main", Engine::Postgres, "shop", "pw")
-        }]);
+        };
+        let free = |_: &str| false;
+        let read = "postgres://api:pw@main-read.innos:5432/shop?sslmode=verify-full&sslrootcert=/etc/innos/ca.crt";
+        assert_eq!(
+            read_env_for(&[using("cache", Engine::Redis, "api", "pw"), secure()], free),
+            BTreeMap::from([
+                ("DATABASE_READ_URL".to_owned(), read.to_owned()),
+                ("MAIN_READ_URL".to_owned(), read.to_owned()),
+            ])
+        );
+        let second = read_env_for(&[using("old", Engine::Mysql, "api", "pw"), secure()], free);
+        assert_eq!(second.keys().collect::<Vec<_>>(), ["MAIN_READ_URL"]);
+        assert!(read_env_for(&[secure()], |name| name == "main-read").is_empty());
+
+        let verified = env_for(&[secure()]);
         assert_eq!(
             verified["DATABASE_URL"],
             "postgres://api:pw@main.innos:5432/shop?sslmode=verify-full&sslrootcert=/etc/innos/ca.crt"

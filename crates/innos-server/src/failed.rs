@@ -56,6 +56,10 @@ pub fn unreadable() -> AppError {
 }
 
 pub fn servers_behind(names: &[String]) -> AppError {
+    behind_on("This deploy file uses something new that not every server can read.", names)
+}
+
+pub fn behind_on(what: &str, names: &[String]) -> AppError {
     let names = match names {
         [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         one => one.concat(),
@@ -63,9 +67,7 @@ pub fn servers_behind(names: &[String]) -> AppError {
     AppError::Failed {
         status: StatusCode::CONFLICT,
         code: "servers_behind",
-        detail: format!(
-            "This deploy file uses something new that not every server can read. Update {names} first."
-        ),
+        detail: format!("{what} Update {names} first."),
         shown: true,
     }
 }

@@ -52,6 +52,14 @@ class Cluster:
             fail(f"Couldn't reach {self.api}: {getattr(error, 'reason', error)}")
 
 
+def merged(base, changes):
+    out = dict(base)
+    for key, change in changes.items():
+        kept = out.get(key)
+        out[key] = merged(kept, change) if isinstance(kept, dict) and isinstance(change, dict) else change
+    return out
+
+
 def entries(spec):
     for section in ("services", "jobs"):
         for entry in (spec.get(section) or {}).values():
@@ -65,7 +73,7 @@ def secrets(spec):
         names.update(entry.get("secrets") or [])
         registry = entry.get("registry")
         password = registry.get("password") if isinstance(registry, dict) else None
-        for reference in (password, entry.get("tunnel")):
+        for reference in (password, entry.get("tunnel"), entry.get("dns")):
             if isinstance(reference, str) and (found := re.fullmatch(r"\$\{(\w+)\}", reference)):
                 names.add(found.group(1))
     return sorted(names)
@@ -101,6 +109,13 @@ def main():
     except OSError as error:
         fail(f"Couldn't read {path}: {error.strerror}")
     spec = tomllib.loads(source)
+    environment = os.environ.get("INNOS_ENVIRONMENT")
+    if environment:
+        changes = (spec.get("environments") or {}).get(environment)
+        if not isinstance(changes, dict):
+            fail(f"There's no [environments.{environment}] in {path}.")
+        spec = merged(spec, changes)
+        project = f"{project}-{environment}"
     cluster = Cluster(server, identity(os.environ["INNOS_AUDIENCE"]))
 
     for name in secrets(spec):
@@ -115,7 +130,8 @@ def main():
     if os.environ["INNOS_PIN"] == "true":
         source = pin(source, spec)
 
-    status, reply = cluster.call("PUT", f"/dev/projects/{project}", {"source": source})
+    body = {"source": source, "environment": environment} if environment else {"source": source}
+    status, reply = cluster.call("PUT", f"/dev/projects/{project}", body)
     if status != 200:
         fail(f"The cluster refused the deploy ({status}): {reply.get('detail') or json.dumps(reply)}")
     release = (reply.get("release") or {}).get("id")

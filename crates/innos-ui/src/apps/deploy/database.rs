@@ -476,11 +476,17 @@ impl DatabasePage {
             .border_b_1()
             .border_color(theme.foreground.alpha(0.1))
             .mt(px(-8.));
+        let project = self.item(cx).and_then(|item| item.project);
+        let may = |permission| crate::launch::may_in(permission, project.as_deref(), cx);
+        let (queries, backs_up) = (may("query"), may("backups") || may("restore"));
         for (tab, label) in [
             (Tab::Overview, "Overview"),
             (Tab::Data, data),
             (Tab::Backups, "Backups"),
         ] {
+            if (tab == Tab::Data && !queries) || (tab == Tab::Backups && !backs_up) {
+                continue;
+            }
             let on = self.tab == tab;
             let foreground = theme.foreground;
             bar = bar.child(
@@ -737,7 +743,7 @@ impl DatabasePage {
                                 )
                                 .children(detail.map(|d| hint(d, theme))),
                         )
-                        .when(role == "standby", |el| {
+                        .when(role == "standby" && crate::launch::may_in("operate", item.project.as_deref(), cx), |el| {
                             el.child(
                                 button(
                                     SharedString::from(format!("switch-{}", server.id)),
@@ -854,7 +860,7 @@ impl DatabasePage {
                     .items_center()
                     .gap_2()
                     .child(div().min_w_0().flex_1().truncate().px_3().py_2().rounded_xl().bg(theme.foreground.alpha(0.05)).font_family(MONO).text_size(px(14.)).child(shown))
-                    .child(
+                    .children(crate::launch::may_in("reveal", item.project.as_deref(), cx).then(|| {
                         button("copy-url", "", Variant::Outline, Size::Default, theme)
                             .disabled(self.pending)
                             .child(icon("copy").size(px(14.)).text_color(theme.foreground))
@@ -879,10 +885,13 @@ impl DatabasePage {
                                     })
                                     .detach();
                                 }))
-                            }),
-                    ),
+                            })
+                    })),
             )
             .child(hint(format!("It points at whichever server runs {}, so nothing needs changing when it moves. The password lives in {}'s vault.", item.name, item.name), theme))
+            .children(db.reads.as_ref().filter(|_| item.copies > 1).map(|reads| {
+                hint(format!("Services also get DATABASE_READ_URL, which reads from the standby at {reads}. It can be slightly behind."), theme)
+            }))
             .into_any_element()
     }
 
@@ -1066,7 +1075,8 @@ impl DatabasePage {
                 (after as f64 / 60.).round().max(1.)
             ),
         };
-        page.child(self.logs.clone())
+        let reads = crate::launch::may_in("logs", item.project.as_deref(), cx);
+        page.children(reads.then(|| self.logs.clone()))
             .child(
                 div()
                     .flex()
@@ -1795,8 +1805,10 @@ impl DatabasePage {
             .and_then(|w| item.servers.iter().find(|s| s.id == w))
             .map(|s| s.name.clone());
         let standby = item.copies > 1;
+        let restores = crate::launch::may_in("restore", item.project.as_deref(), cx);
+        let backs_up = crate::launch::may_in("backups", item.project.as_deref(), cx);
         let mut page = div().flex().flex_col().gap_8();
-        if let Some(w) = writer {
+        if let Some(w) = writer.filter(|_| restores) {
             page = page.children(self.rewind_section(item, w, view, theme, cx));
         }
         let back_up = {
@@ -1826,7 +1838,7 @@ impl DatabasePage {
             .flex()
             .flex_col()
             .gap_3()
-            .child(heading("Full copies", Some(back_up)))
+            .child(heading("Full copies", backs_up.then_some(back_up)))
             .children(self.done.clone().map(|d| hint(d, theme)))
             .children(self.problem.clone().map(|p| problem(p, theme)));
         if !mine.is_empty() {
@@ -1846,7 +1858,9 @@ impl DatabasePage {
                     "before_restore" => "Before a restore",
                     other => other,
                 };
-                let action = if here {
+                let action = if !restores {
+                    div().into_any_element()
+                } else if here {
                     let this = cx.entity().downgrade();
                     let (target, writer) = (backup.clone(), writer.unwrap_or_default().to_owned());
                     let description: &'static str = if standby {
@@ -2044,7 +2058,7 @@ impl Render for DatabasePage {
                             })),
                     ),
             )
-            .child(
+            .children(crate::launch::may_in("operate", item.project.as_deref(), cx).then(|| {
                 button("restart-db", "", Variant::Outline, Size::Small, &theme)
                     .disabled(self.pending || up.is_empty())
                     .child(
@@ -2063,8 +2077,8 @@ impl Render for DatabasePage {
                                 Ok(Done::Nothing)
                             });
                         }))
-                    }),
-            );
+                    })
+            }));
         let tabs = self.tabs(if redis { "Keys" } else { "Query" }, &theme, cx);
         let body = match self.tab {
             Tab::Overview => self.overview(&item, &view, writer.as_deref(), &theme, cx),

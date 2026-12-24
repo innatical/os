@@ -1,8 +1,9 @@
 use axum::{extract::FromRequestParts, http::request::Parts, routing::any};
 
+use super::scope::{On, Sees, Somewhere};
 use super::*;
 use crate::node::Hosted;
-use crate::store::{DevToken, Hosting as _};
+use crate::store::{BY_ROLES, DevToken, Hosting as _};
 use crate::vaults::ServiceVaults as _;
 
 pub(super) fn setup_routes(api: Router<AppState>) -> Router<AppState> {
@@ -306,7 +307,7 @@ async fn containers(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<
     Ok(Json(state.docker.containers().await?))
 }
 
-async fn store(State(state): State<AppState>, _: SignedIn) -> Result<Response> {
+async fn store(State(state): State<AppState>, _: Anyone) -> Result<Response> {
     let services = state.cloud.services().await?;
     let headers = [(header::CONTENT_TYPE, "application/json")];
     Ok((headers, services).into_response())
@@ -376,7 +377,10 @@ async fn set_local(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn tailscale(State(state): State<AppState>, _: Operator) -> Json<crate::tailscale::Snapshot> {
+async fn tailscale(
+    State(state): State<AppState>,
+    _: May<needs::Deploy>,
+) -> Json<crate::tailscale::Snapshot> {
     Json(state.tailscale.view())
 }
 
@@ -400,7 +404,7 @@ async fn disconnect_tailscale(State(state): State<AppState>, _: Admin) -> Result
 
 async fn add_to_tailnet(
     State(state): State<AppState>,
-    _: Operator,
+    _: May<needs::Deploy>,
     Path(name): Path<String>,
 ) -> Result<Json<crate::tailscale::Snapshot>> {
     Ok(Json(state.tailscale.add(&name).await?))
@@ -408,7 +412,7 @@ async fn add_to_tailnet(
 
 async fn remove_from_tailnet(
     State(state): State<AppState>,
-    _: Operator,
+    _: May<needs::Deploy>,
     Path(name): Path<String>,
 ) -> Result<Json<crate::tailscale::Snapshot>> {
     Ok(Json(state.tailscale.remove(&name).await?))
@@ -460,8 +464,14 @@ async fn unlink(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_services(State(state): State<AppState>, _: SignedIn) -> Result<Json<Vec<Service>>> {
+async fn list_services(
+    State(state): State<AppState>,
+    _: Anyone,
+    who: Caller,
+) -> Result<Json<Vec<Service>>> {
+    let sees = Sees::on_machine(&state, &who).await;
     let mut services = state.services.list().await?;
+    services.retain(|service| sees.service(service.name()));
     let me = state.cluster.me().await;
     let sites = state
         .cluster
@@ -935,7 +945,10 @@ async fn release_disk(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_disks(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<Value>>> {
+async fn list_disks(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+) -> Result<Json<Vec<Value>>> {
     let deploy = state.cluster.deploy_state().await.unwrap_or_default();
     let servers = state.cluster.view().await?.map(|view| view.servers).unwrap_or_default();
     let used = state.cluster.read_deploy(&deploy).or_default();
@@ -969,7 +982,7 @@ fn disk_used(spec: &crate::deploy::Spec, disk: &crate::deploy::disks::Disk) -> b
 
 async fn delete_disk(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Path(name): Path<String>,
 ) -> Result<StatusCode> {
     let deploy = state.cluster.deploy_state().await.unwrap_or_default();
@@ -1048,8 +1061,11 @@ async fn respond(
     Ok(done)
 }
 
-async fn jobs(State(state): State<AppState>, _: SignedIn) -> Json<Vec<Job>> {
-    Json(state.services.jobs.list())
+async fn jobs(State(state): State<AppState>, _: Anyone, who: Caller) -> Json<Vec<Job>> {
+    let sees = Sees::on_machine(&state, &who).await;
+    let mut jobs = state.services.jobs.list();
+    jobs.retain(|job| sees.service(&job.name));
+    Json(jobs)
 }
 
 #[derive(Deserialize)]
@@ -1517,7 +1533,7 @@ async fn stop_replicating(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_servers(State(state): State<AppState>, _: SignedIn) -> Result<Json<Value>> {
+async fn list_servers(State(state): State<AppState>, _: Anyone) -> Result<Json<Value>> {
     let servers = state
         .cluster
         .view()
@@ -1559,7 +1575,7 @@ async fn relay_to_server(
             .media_user(&key)
             .await?
             .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?,
-        (None, None) => current_user(&mut parts, &state.core).await?,
+        (None, None) => caller(&mut parts, &state.core).await?.user,
     };
     let kept: Vec<&str> = query
         .split('&')
@@ -1598,7 +1614,7 @@ struct ChooseEdition {
     edition: innos::edition::Edition,
 }
 
-async fn edition(State(state): State<AppState>, _: Admin) -> Json<Value> {
+async fn edition(State(state): State<AppState>, _: Somewhere<needs::See>) -> Json<Value> {
     Json(json!({ "edition": state.cluster.edition() }))
 }
 
@@ -1611,7 +1627,10 @@ async fn set_edition(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn cluster(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn cluster(
+    State(state): State<AppState>,
+    _: Somewhere<needs::See>,
+) -> Result<Json<Value>> {
     Ok(Json(json!({ "cluster": state.cluster.view().await? })))
 }
 
@@ -1731,7 +1750,7 @@ struct Primary {
 
 async fn set_primary(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Json(body): Json<Primary>,
 ) -> Result<Json<Value>> {
     let server = body
@@ -1752,7 +1771,7 @@ struct Witness {
 
 async fn set_witness(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Path(id): Path<String>,
     Json(body): Json<Witness>,
 ) -> Result<Json<Value>> {
@@ -1879,6 +1898,9 @@ fn items_json(
                     "version": db.version,
                     "port": db.engine.port(),
                     "address": crate::databases::address(name),
+                    "reads": (db.engine == crate::databases::Engine::Postgres
+                        && !now.spec.services.contains_key(&crate::databases::read_name(name)))
+                    .then(|| crate::databases::address(&crate::databases::read_name(name))),
                     "used_by": used_by,
                     "writer": now.state.writers.get(name).map(|w| json!({
                         "server": w.server.to_string(),
@@ -1898,6 +1920,7 @@ fn items_json(
             };
             json!({
                 "name": name,
+                "project": now.spec.project_of(name),
                 "kind": kind,
                 "database": database,
                 "databases": service.databases.keys().collect::<Vec<_>>(),
@@ -2154,7 +2177,7 @@ fn unused_note(names: &[&str]) -> String {
     )
 }
 
-async fn deploy_view(state: &Hosted) -> Result<Value> {
+async fn deploy_view(state: &Hosted, who: &Caller) -> Result<Value> {
     use crate::cluster::Origin;
     let deploy = state
         .cluster
@@ -2231,6 +2254,7 @@ async fn deploy_view(state: &Hosted) -> Result<Value> {
                 "finished_at": release.finished_at,
                 "error": release.error,
                 "rollback_of": release.rollback_of,
+                "project": release.project,
             })
         })
         .collect();
@@ -2262,7 +2286,7 @@ async fn deploy_view(state: &Hosted) -> Result<Value> {
         }),
         _ => Value::Null,
     };
-    Ok(json!({
+    Ok(Sees::of(state, who).await.deployment(json!({
         "source": source,
         "file": deployed.map(|d| d.cluster_file().to_owned()),
         "projects": projects_json(deployed),
@@ -2277,7 +2301,7 @@ async fn deploy_view(state: &Hosted) -> Result<Value> {
         "vaults": vaults,
         "traffic": traffic,
         "autoscale": autoscale,
-    }))
+    })))
 }
 
 fn projects_json(deployed: Option<&crate::cluster::Deployed>) -> Value {
@@ -2345,7 +2369,7 @@ async fn apply_deploy_for(
     state: &Hosted,
     source: String,
     name: Option<String>,
-    by: String,
+    who: &Caller,
 ) -> Result<Response> {
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     let spec = match crate::deploy::run::effective(&current, &source, None) {
@@ -2366,7 +2390,7 @@ async fn apply_deploy_for(
         state,
         source,
         &spec,
-        by,
+        who.by.clone(),
         crate::cluster::Origin::Upload { name: name.clone() },
         crate::cluster::About {
             title: format!("Uploaded {name}"),
@@ -2378,20 +2402,23 @@ async fn apply_deploy_for(
         },
     )
     .await?;
-    Ok(Json(deploy_view(state).await?).into_response())
+    Ok(Json(deploy_view(state, who).await?).into_response())
 }
 
-async fn deployment(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
-    Ok(Json(deploy_view(&state).await?))
+async fn deployment(
+    State(state): State<AppState>,
+    Somewhere(who, _): Somewhere<needs::See>,
+) -> Result<Json<Value>> {
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-async fn deploy_activity(State(state): State<AppState>, _: Admin) -> Json<Value> {
+async fn deploy_activity(State(state): State<AppState>, _: May<needs::See>) -> Json<Value> {
     Json(activity_json(&state))
 }
 
 async fn plan_deploy(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::See>,
     Json(body): Json<DeploySource>,
 ) -> Result<Response> {
     plan_deploy_for(&state, &body.source).await
@@ -2399,14 +2426,13 @@ async fn plan_deploy(
 
 async fn apply_deploy(
     State(state): State<AppState>,
-    _: Admin,
-    Person(person): Person,
+    May(who, _): May<needs::Deploy>,
     Json(body): Json<DeploySource>,
 ) -> Result<Response> {
-    apply_deploy_for(&state, body.source, body.name, person.username).await
+    apply_deploy_for(&state, body.source, body.name, &who).await
 }
 
-async fn stop_deploy(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn stop_deploy(State(state): State<AppState>, _: May<needs::Deploy>) -> Result<StatusCode> {
     state.cluster.stop_deploy().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2425,7 +2451,7 @@ struct ConnectGit {
 
 async fn connect_git(
     State(state): State<AppState>,
-    _: Admin,
+    May(who, _): May<needs::Deploy>,
     Json(body): Json<ConnectGit>,
 ) -> Result<Json<Value>> {
     use crate::deploy::git::{self, Access, Repo};
@@ -2495,15 +2521,21 @@ async fn connect_git(
         state.cluster.set_deploy_git(before).await?;
         return Err(error);
     }
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-async fn disconnect_git(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn disconnect_git(
+    State(state): State<AppState>,
+    _: May<needs::Deploy>,
+) -> Result<StatusCode> {
     state.cluster.set_deploy_git(None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn deploy_key(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn deploy_key(
+    State(state): State<AppState>,
+    _: May<needs::Deploy>,
+) -> Result<Json<Value>> {
     let deploy = state
         .cluster
         .deploy_state()
@@ -2532,17 +2564,20 @@ async fn deploy_key(State(state): State<AppState>, _: Admin) -> Result<Json<Valu
     Ok(Json(json!({ "key": public })))
 }
 
-async fn pull_deploy(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn pull_deploy(
+    State(state): State<AppState>,
+    May(who, _): May<needs::Deploy>,
+) -> Result<Json<Value>> {
     {
         let state = state.clone();
         to_completion(async move { crate::deploy::run::pull(&state, false).await }).await?;
     }
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 async fn service_stats(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::See>,
     Path(name): Path<String>,
 ) -> Result<Json<Vec<Value>>> {
     Ok(Json(state.services.stats(&name).await?))
@@ -2566,7 +2601,7 @@ struct LogsQuery {
 
 async fn service_logs(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Logs>,
     Path(name): Path<String>,
     Query(query): Query<LogsQuery>,
 ) -> Result<Response> {
@@ -2594,7 +2629,7 @@ struct HistoryQuery {
 
 async fn service_history(
     State(state): State<AppState>,
-    _: Operator,
+    _: On<needs::Logs>,
     Path(name): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<Value>>> {
@@ -2640,7 +2675,7 @@ async fn service_history(
 
 async fn service_database(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::See>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
     let (database, stats) = state
@@ -2666,7 +2701,7 @@ struct DatabaseQuery {
 
 async fn service_database_query(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Query>,
     Path(name): Path<String>,
     Json(body): Json<DatabaseQuery>,
 ) -> Result<Json<crate::databases::Answer>> {
@@ -2689,7 +2724,7 @@ async fn service_database_query(
 
 async fn database_imports(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Query>,
     Path(name): Path<String>,
 ) -> Result<Json<Vec<crate::databases::import::Import>>> {
     Ok(Json(state.services.database_imports(&name).await?))
@@ -2705,7 +2740,7 @@ struct StartImport {
 
 async fn start_database_import(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Query>,
     Path(name): Path<String>,
     Json(body): Json<StartImport>,
 ) -> Result<StatusCode> {
@@ -2721,7 +2756,7 @@ async fn start_database_import(
 
 async fn cut_over_database_import(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Query>,
     Path((name, inside)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     to_completion(async move { state.services.database_cutover(&name, &inside).await }).await?;
@@ -2730,7 +2765,7 @@ async fn cut_over_database_import(
 
 async fn abort_database_import(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Query>,
     Path((name, inside)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     to_completion(async move { state.services.database_import_abort(&name, &inside).await })
@@ -2740,7 +2775,7 @@ async fn abort_database_import(
 
 async fn service_rewind_window(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Restore>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
     let remote = crate::offsite::remote(&state).await.ok().flatten();
@@ -2758,7 +2793,7 @@ struct RewindTo {
 
 async fn service_rewind(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Restore>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Json(body): Json<RewindTo>,
@@ -2778,7 +2813,7 @@ struct TablesQuery {
 
 async fn service_database_tables(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Query>,
     Path(name): Path<String>,
     Query(query): Query<TablesQuery>,
 ) -> Result<Json<Vec<crate::databases::Table>>> {
@@ -2860,7 +2895,7 @@ struct SwitchTo {
 
 async fn switch_writer(
     State(state): State<AppState>,
-    _: Admin,
+    On(who, _): On<needs::Operate>,
     Path(name): Path<String>,
     Json(body): Json<SwitchTo>,
 ) -> Result<Json<Value>> {
@@ -2869,12 +2904,12 @@ async fn switch_writer(
         .parse::<u64>()
         .map_err(|_| AppError::Api(StatusCode::BAD_REQUEST, "invalid_server"))?;
     crate::deploy::run::switch_writer(&state, &name, to).await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 async fn database_connection(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Reveal>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
     let reading = state.cluster.deploy_reading().await;
@@ -2915,7 +2950,7 @@ async fn database_connection(
 
 async fn database_login(
     State(state): State<AppState>,
-    _: Operator,
+    _: On<needs::Reveal>,
     Path((name, login)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let reading = state.cluster.deploy_reading().await;
@@ -2982,24 +3017,25 @@ struct RollbackTo {
 
 async fn rollback_deploy(
     State(state): State<AppState>,
-    _: Admin,
-    Person(person): Person,
+    May(who, _): May<needs::Deploy>,
     Json(body): Json<RollbackTo>,
 ) -> Result<Json<Value>> {
-    crate::deploy::run::rollback(&state, body.id, person.username).await?;
-    Ok(Json(deploy_view(&state).await?))
+    crate::deploy::run::rollback(&state, body.id, who.by.clone()).await?;
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 async fn approve_deploy(
     State(state): State<AppState>,
-    _: Admin,
-    Person(person): Person,
+    May(who, _): May<needs::Deploy>,
 ) -> Result<Json<Value>> {
-    crate::deploy::run::approve(&state, person.username).await?;
-    Ok(Json(deploy_view(&state).await?))
+    crate::deploy::run::approve(&state, who.by.clone()).await?;
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-async fn skip_deploy(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn skip_deploy(
+    State(state): State<AppState>,
+    May(who, _): May<needs::Deploy>,
+) -> Result<Json<Value>> {
     let deploy = state
         .cluster
         .deploy_state()
@@ -3012,10 +3048,13 @@ async fn skip_deploy(State(state): State<AppState>, _: Admin) -> Result<Json<Val
         .cluster
         .deploy_change(crate::cluster::DeployChange::Skip(waiting.commit))
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-async fn resume_deploy(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn resume_deploy(
+    State(state): State<AppState>,
+    May(who, _): May<needs::Deploy>,
+) -> Result<Json<Value>> {
     state
         .cluster
         .deploy_change(crate::cluster::DeployChange::Hold(false))
@@ -3025,7 +3064,7 @@ async fn resume_deploy(State(state): State<AppState>, _: Admin) -> Result<Json<V
         to_completion(async move { crate::deploy::run::pull(&state, true).await }).await
     };
     pulled?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 #[derive(Deserialize)]
@@ -3035,14 +3074,14 @@ struct DeploySettings {
 
 async fn deploy_settings(
     State(state): State<AppState>,
-    _: Admin,
+    May(who, _): May<needs::Deploy>,
     Json(body): Json<DeploySettings>,
 ) -> Result<Json<Value>> {
     state
         .cluster
         .deploy_change(crate::cluster::DeployChange::Approve(body.approve))
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 #[derive(Deserialize)]
@@ -3062,7 +3101,7 @@ fn service_and_secret(service: &str, name: &str) -> Result<()> {
 
 async fn set_service_secret(
     State(state): State<AppState>,
-    _: Operator,
+    On(who, _): On<needs::Secrets>,
     Path((service, name)): Path<(String, String)>,
     Json(body): Json<SecretValue>,
 ) -> Result<Json<Value>> {
@@ -3074,61 +3113,43 @@ async fn set_service_secret(
         .vaults
         .set_service_secret(&service, &name, &body.value)
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 async fn delete_service_secret(
     State(state): State<AppState>,
-    _: Operator,
+    On(who, _): On<needs::Secrets>,
     Path((service, name)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     service_and_secret(&service, &name)?;
     state.vaults.delete_service_secret(&service, &name).await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-pub struct ProjectWriter {
-    project: Option<String>,
-}
-
-impl ProjectWriter {
-    async fn reply(&self, state: &AppState, project: &str, name: &str) -> Result<Json<Value>> {
-        if self.project.is_some() {
-            return Ok(Json(json!({ "project": project, "secret": name })));
+async fn after_project_secret(
+    state: &AppState,
+    who: &ProjectDeveloper,
+    project: &str,
+    name: &str,
+) -> Result<Json<Value>> {
+    match who {
+        ProjectDeveloper::Caller(who)
+            if !auth::is_token(&who.user) || who.may(Permission::See) =>
+        {
+            Ok(Json(deploy_view(state, who).await?))
         }
-        Ok(Json(deploy_view(state).await?))
-    }
-}
-
-impl FromRequestParts<Node> for ProjectWriter {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
-        match ProjectDeveloper::from_request_parts(parts, state).await {
-            Ok(who) => {
-                return Ok(Self {
-                    project: who.project,
-                });
-            }
-            Err(error @ AppError::Failed { .. }) => return Err(error),
-            Err(_) => {}
-        }
-        Admin::from_request_parts(parts, state)
-            .await
-            .map(|_| Self { project: None })
+        _ => Ok(Json(json!({ "project": project, "secret": name }))),
     }
 }
 
 async fn set_project_secret(
     State(state): State<AppState>,
-    who: ProjectWriter,
+    who: ProjectDeveloper,
     Path((project, name)): Path<(String, String)>,
     Json(body): Json<SecretValue>,
 ) -> Result<Json<Value>> {
+    who.may(&project, Permission::Secrets)?;
     service_and_secret(&project, &name)?;
-    if who.project.as_ref().is_some_and(|own| *own != project) {
-        return Err(AppError::Api(StatusCode::FORBIDDEN, "wrong_project"));
-    }
     if body.value.is_empty() || body.value.contains('\0') {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_secret"));
     }
@@ -3136,32 +3157,30 @@ async fn set_project_secret(
         .vaults
         .set_project_secret(&project, &name, &body.value)
         .await?;
-    who.reply(&state, &project, &name).await
+    after_project_secret(&state, &who, &project, &name).await
 }
 
 async fn delete_project_secret(
     State(state): State<AppState>,
-    who: ProjectWriter,
+    who: ProjectDeveloper,
     Path((project, name)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
+    who.may(&project, Permission::Secrets)?;
     service_and_secret(&project, &name)?;
-    if who.project.as_ref().is_some_and(|own| *own != project) {
-        return Err(AppError::Api(StatusCode::FORBIDDEN, "wrong_project"));
-    }
     state.vaults.delete_project_secret(&project, &name).await?;
-    who.reply(&state, &project, &name).await
+    after_project_secret(&state, &who, &project, &name).await
 }
 
 async fn forget_service_vault(
     State(state): State<AppState>,
-    _: Admin,
+    On(who, _): On<needs::Secrets>,
     Path(service): Path<String>,
 ) -> Result<Json<Value>> {
     if !crate::services::valid_name(&service) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
     }
     state.vaults.forget_service(&service).await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 #[derive(Deserialize)]
@@ -3179,7 +3198,7 @@ fn yes() -> bool {
 
 async fn set_entry(
     State(state): State<AppState>,
-    _: Admin,
+    May(who, _): May<needs::Traffic>,
     Path(id): Path<String>,
     Json(body): Json<SetEntry>,
 ) -> Result<Json<Value>> {
@@ -3205,7 +3224,7 @@ async fn set_entry(
         .cluster
         .traffic_change(crate::cluster::TrafficChange::Entry { node, entry })
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 #[derive(Deserialize)]
@@ -3215,8 +3234,7 @@ struct SetTunnel {
 
 async fn set_tunnel(
     State(state): State<AppState>,
-    _: Admin,
-    Person(person): Person,
+    May(who, _): May<needs::Traffic>,
     Json(body): Json<SetTunnel>,
 ) -> Result<Json<Value>> {
     let token = body.token.trim().to_owned();
@@ -3232,22 +3250,28 @@ async fn set_tunnel(
             crate::cluster::Tunnel {
                 token: crate::entry::seal_tunnel(&state, token).await,
                 set_at: innos::now(),
-                by: person.username,
+                by: who.by.clone(),
             },
         )))
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-async fn remove_tunnel(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn remove_tunnel(
+    State(state): State<AppState>,
+    May(who, _): May<needs::Traffic>,
+) -> Result<Json<Value>> {
     state
         .cluster
         .traffic_change(crate::cluster::TrafficChange::Tunnel(None))
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-async fn retry_certificates(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn retry_certificates(
+    State(state): State<AppState>,
+    _: May<needs::Traffic>,
+) -> Result<StatusCode> {
     if state.cluster.leader_id().await == state.cluster.me().await {
         state.deployer.front.retry();
         return Ok(StatusCode::NO_CONTENT);
@@ -3271,7 +3295,10 @@ async fn retry_certificates(State(state): State<AppState>, _: Admin) -> Result<S
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn entry_status(State(state): State<AppState>, _: Admin) -> Json<crate::entry::Status> {
+async fn entry_status(
+    State(state): State<AppState>,
+    _: May<needs::See>,
+) -> Json<crate::entry::Status> {
     Json(crate::entry::status(&state).await)
 }
 
@@ -3282,9 +3309,10 @@ struct MoveNow {
 
 async fn move_now(
     State(state): State<AppState>,
-    _: Admin,
+    Somewhere(who, _): Somewhere<needs::Operate>,
     Json(body): Json<MoveNow>,
 ) -> Result<Json<Value>> {
+    super::scope::require(&state, &who, Permission::Operate, &body.service).await?;
     let deploy = state
         .cluster
         .deploy_state()
@@ -3303,36 +3331,57 @@ async fn move_now(
             on: true,
         })
         .await?;
-    Ok(Json(deploy_view(&state).await?))
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
-pub struct Developer;
+/// A token that can deploy to the whole cluster.
+pub struct Developer(Caller);
 
 impl FromRequestParts<Node> for Developer {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
-        let Token(token) = Token::from_request_parts(parts, state).await?;
-        match crate::access::dev_token(state.auth.store(), &token).await? {
-            Some(None) => Ok(Self),
-            Some(Some(_)) => Err(AppError::Api(StatusCode::FORBIDDEN, "project_token")),
-            None => Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated")),
+        let who = caller(parts, &state.core).await?;
+        if !auth::is_token(&who.user) {
+            return Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"));
+        }
+        match who.may(Permission::Deploy) {
+            true => Ok(Self(who)),
+            false => Err(refused(&who, Permission::Deploy)),
         }
     }
 }
 
-pub struct ProjectDeveloper {
-    project: Option<String>,
-    repository: Option<crate::cluster::Repository>,
+/// Whoever works on a project: a person, a token or a workflow on GitHub.
+pub enum ProjectDeveloper {
+    Caller(Caller),
+    Workflow(Box<crate::github::Workflow>),
 }
 
 impl ProjectDeveloper {
-    fn may(&self, project: &str) -> Result<()> {
-        match &self.project {
-            Some(own) if own != project => {
-                Err(AppError::Api(StatusCode::FORBIDDEN, "wrong_project"))
+    fn may(
+        &self,
+        project: &str,
+        permission: Permission,
+    ) -> Result<Option<crate::cluster::Repository>> {
+        match self {
+            Self::Workflow(workflow) => workflow.may(project).map(Some),
+            Self::Caller(who) if who.reach.may_in(permission, Some(project)) => Ok(None),
+            Self::Caller(who)
+                if auth::is_token(&who.user) && who.reach.may_somewhere(permission) =>
+            {
+                Err(crate::github::wrong_project())
             }
-            _ => Ok(()),
+            Self::Caller(_) => Err(forbidden()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Caller(who) => who.by.clone(),
+            Self::Workflow(workflow) => {
+                format!("GitHub Actions in the {} repository", workflow.project)
+            }
         }
     }
 }
@@ -3341,46 +3390,45 @@ impl FromRequestParts<Node> for ProjectDeveloper {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
-        let Token(token) = Token::from_request_parts(parts, state).await?;
-        if crate::github::looks_like(&token) {
-            let (project, repository) = crate::github::project_for(state, &token).await?;
-            return Ok(Self {
-                project: Some(project),
-                repository: Some(repository),
+        let sent = Token::from_request_parts(parts, state).await.ok();
+        let Some(Token(token)) = sent.filter(|Token(token)| crate::github::looks_like(token)) else {
+            return caller(parts, &state.core).await.map(Self::Caller);
+        };
+        let workflow = crate::github::workflow(state, &token).await?;
+        let who = Self::Workflow(Box::new(workflow));
+        if let Some(seen) = parts.extensions.get::<Seen>() {
+            seen.person(&User {
+                id: auth::token_id("github"),
+                username: who.describe(),
+                role: auth::LIMITED.into(),
             });
         }
-        match crate::access::dev_token(state.auth.store(), &token).await? {
-            Some(project) => Ok(Self {
-                project,
-                repository: None,
-            }),
-            None => Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated")),
-        }
+        Ok(who)
     }
 }
 
-pub struct Operator {
-    admin: bool,
-}
-
-impl FromRequestParts<Node> for Operator {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
-        if Developer::from_request_parts(parts, state).await.is_ok() {
-            return Ok(Self { admin: false });
-        }
-        Admin::from_request_parts(parts, state)
-            .await
-            .map(|_| Self { admin: true })
+async fn token_json(state: &AppState, token: DevToken) -> Result<Value> {
+    let store = state.auth.store();
+    let mut grants = crate::roles::grants(store).await?;
+    let by_roles = token.project.as_deref() == Some(BY_ROLES);
+    let grants = grants.remove(&auth::token_id(&token.id)).unwrap_or_default();
+    let mut value = serde_json::to_value(&token).map_err(AppError::internal)?;
+    if by_roles {
+        value["project"] = Value::Null;
+        value["roles"] = json!(grants);
     }
+    Ok(value)
 }
 
 async fn list_dev_tokens(
     State(state): State<AppState>,
-    _: Operator,
-) -> Result<Json<Vec<DevToken>>> {
-    Ok(Json(state.auth.store().dev_tokens().await?))
+    _: May<needs::Deploy>,
+) -> Result<Json<Vec<Value>>> {
+    let mut tokens = Vec::new();
+    for token in state.auth.store().dev_tokens().await? {
+        tokens.push(token_json(&state, token).await?);
+    }
+    Ok(Json(tokens))
 }
 
 #[derive(Deserialize)]
@@ -3388,15 +3436,33 @@ struct NewDevToken {
     name: String,
     #[serde(default)]
     project: Option<String>,
+    #[serde(default)]
+    roles: Vec<crate::roles::Grant>,
 }
 
 async fn create_dev_token(
     State(state): State<AppState>,
-    who: Operator,
+    May(who, _): May<needs::Deploy>,
     Json(body): Json<NewDevToken>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if !who.admin && body.project.is_none() {
+    let by_roles = !body.roles.is_empty();
+    if by_roles && body.project.is_some() {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_body"));
+    }
+    let whole = match by_roles {
+        true => body.roles.iter().any(|grant| grant.project.is_none()),
+        false => body.project.is_none(),
+    };
+    if !who.is_admin() && whole {
         return Err(AppError::Api(StatusCode::FORBIDDEN, "project_only"));
+    }
+    let store = state.auth.store();
+    if by_roles {
+        state.role.takes_roles().await?;
+        let wanted = crate::roles::check(store, &body.roles).await?;
+        if !who.reach.covers(&wanted) {
+            return Err(forbidden());
+        }
     }
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 60 {
@@ -3409,8 +3475,15 @@ async fn create_dev_token(
     {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_project"));
     }
-    let (token, secret) =
-        crate::access::create_dev_token(state.auth.store(), name, body.project.as_deref()).await?;
+    let project = match by_roles {
+        true => Some(BY_ROLES),
+        false => body.project.as_deref(),
+    };
+    let (token, secret) = crate::access::create_dev_token(store, name, project).await?;
+    if by_roles {
+        crate::roles::set_grants(store, &auth::token_id(&token.id), &body.roles).await?;
+    }
+    let token = token_json(&state, token).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "token": token, "secret": secret })),
@@ -3419,17 +3492,33 @@ async fn create_dev_token(
 
 async fn delete_dev_token(
     State(state): State<AppState>,
-    _: Operator,
+    May(who, _): May<needs::Deploy>,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    if !state.auth.store().delete_dev_token(&id).await? {
-        return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
+    let store = state.auth.store();
+    let token = store
+        .dev_token(&id)
+        .await?
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_found"))?;
+    let theirs = crate::roles::token_reach(store, &token).await?;
+    if !who.is_admin() && !who.reach.covers(&theirs) {
+        return Err(forbidden());
+    }
+    store.delete_dev_token(&id).await?;
+    if token.project.as_deref() == Some(BY_ROLES) {
+        crate::roles::set_grants(store, &auth::token_id(&id), &[]).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn dev_check(_: Developer) -> StatusCode {
-    StatusCode::NO_CONTENT
+async fn dev_check(State(state): State<AppState>, Token(token): Token) -> Result<StatusCode> {
+    let token = crate::access::dev_token(state.auth.store(), &token)
+        .await?
+        .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+    match token.project.as_deref() {
+        None | Some(BY_ROLES) => Ok(StatusCode::NO_CONTENT),
+        Some(_) => Err(AppError::Api(StatusCode::FORBIDDEN, "project_token")),
+    }
 }
 
 async fn dev_install(
@@ -3450,13 +3539,16 @@ async fn dev_uninstall(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn dev_deployment(State(state): State<AppState>, _: Developer) -> Result<Json<Value>> {
-    Ok(Json(deploy_view(&state).await?))
+async fn dev_deployment(
+    State(state): State<AppState>,
+    Somewhere(who, _): Somewhere<needs::See>,
+) -> Result<Json<Value>> {
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 async fn dev_plan_deploy(
     State(state): State<AppState>,
-    _: Developer,
+    _: May<needs::See>,
     Json(body): Json<DeploySource>,
 ) -> Result<Response> {
     plan_deploy_for(&state, &body.source).await
@@ -3464,10 +3556,10 @@ async fn dev_plan_deploy(
 
 async fn dev_apply_deploy(
     State(state): State<AppState>,
-    _: Developer,
+    Developer(who): Developer,
     Json(body): Json<DeploySource>,
 ) -> Result<Response> {
-    apply_deploy_for(&state, body.source, body.name, "a developer token".into()).await
+    apply_deploy_for(&state, body.source, body.name, &who).await
 }
 
 async fn project_spec(
@@ -3522,7 +3614,7 @@ async fn dev_project(
     who: ProjectDeveloper,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
-    who.may(&name)?;
+    who.may(&name, Permission::See)?;
     let current = state
         .cluster
         .deploy_state()
@@ -3540,6 +3632,20 @@ async fn dev_project(
 #[derive(Deserialize)]
 struct ProjectSource {
     source: String,
+    #[serde(default)]
+    environment: Option<String>,
+}
+
+impl ProjectSource {
+    fn expanded(self, project: &str) -> Result<std::result::Result<String, Response>> {
+        let Some(environment) = self.environment else {
+            return Ok(Ok(self.source));
+        };
+        if crate::deploy::environments::base(project, &environment).is_none() {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_project"));
+        }
+        Ok(crate::deploy::environments::expand(&self.source, &environment).map_err(invalid_deploy))
+    }
 }
 
 async fn dev_plan_project(
@@ -3548,8 +3654,12 @@ async fn dev_plan_project(
     Path(name): Path<String>,
     Json(body): Json<ProjectSource>,
 ) -> Result<Response> {
-    who.may(&name)?;
-    let (current, spec) = match project_spec(&state, &name, &body.source).await? {
+    who.may(&name, Permission::See)?;
+    let source = match body.expanded(&name)? {
+        Ok(source) => source,
+        Err(refused) => return Ok(refused),
+    };
+    let (current, spec) = match project_spec(&state, &name, &source).await? {
         Ok(found) => found,
         Err(refused) => return Ok(refused),
     };
@@ -3559,7 +3669,14 @@ async fn dev_plan_project(
     };
     let (world, plan) =
         crate::deploy::run::preview(&state, &spec, commit.as_deref(), &current).await?;
-    Ok(Json(json!({ "plan": plan_json(&world, &plan) })).into_response())
+    let mut plan = plan_json(&world, &plan);
+    if let ProjectDeveloper::Caller(who) = &who
+        && !auth::is_token(&who.user)
+        && !who.may(Permission::See)
+    {
+        plan = Sees::Some(Box::new(spec), who.reach.clone()).plan(plan);
+    }
+    Ok(Json(json!({ "plan": plan })).into_response())
 }
 
 async fn dev_apply_project(
@@ -3568,22 +3685,21 @@ async fn dev_apply_project(
     Path(name): Path<String>,
     Json(body): Json<ProjectSource>,
 ) -> Result<Response> {
-    who.may(&name)?;
-    if let Err(refused) = project_spec(&state, &name, &body.source).await? {
+    let repository = who.may(&name, Permission::Deploy)?;
+    let source = match body.expanded(&name)? {
+        Ok(source) => source,
+        Err(refused) => return Ok(refused),
+    };
+    if let Err(refused) = project_spec(&state, &name, &source).await? {
         return Ok(refused);
     }
-    let by = match &who.project {
-        Some(project) if who.repository.is_some() => format!("GitHub Actions in the {project} repository"),
-        Some(project) => format!("the {project} project token"),
-        None => "a developer token".into(),
-    };
     crate::deploy::run::release_project(
         &state,
         &name,
-        Some(body.source),
-        by,
+        Some(source),
+        who.describe(),
         None,
-        who.repository.as_ref(),
+        repository.as_ref(),
     )
     .await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
@@ -3595,23 +3711,21 @@ async fn dev_remove_project(
     who: ProjectDeveloper,
     Path(name): Path<String>,
 ) -> Result<Response> {
-    if who.project.is_some() && who.repository.is_none() {
-        return Err(AppError::Api(StatusCode::FORBIDDEN, "project_token"));
+    if let ProjectDeveloper::Caller(who) = &who
+        && !who.may(Permission::Deploy)
+    {
+        return Err(refused(who, Permission::Deploy));
     }
-    who.may(&name)?;
-    let by = if who.repository.is_some() {
-        format!("GitHub Actions in the {name} repository")
-    } else {
-        "a developer token".into()
-    };
-    crate::deploy::run::release_project(&state, &name, None, by, None, who.repository.as_ref()).await?;
+    let repository = who.may(&name, Permission::Deploy)?;
+    crate::deploy::run::release_project(&state, &name, None, who.describe(), None, repository.as_ref())
+        .await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     Ok(Json(project_json(&current, &name)).into_response())
 }
 
 async fn dev_forget_repository(
     State(state): State<AppState>,
-    _: Operator,
+    _: May<needs::Deploy>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
     let mut deployed = state
@@ -3631,11 +3745,24 @@ async fn dev_forget_repository(
     Ok(Json(project_json(&current, &name)))
 }
 
-async fn list_backups(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<Backup>>> {
-    Ok(Json(state.services.backups().await?))
+async fn list_backups(
+    State(state): State<AppState>,
+    Somewhere(who, _): Somewhere<needs::Backups>,
+) -> Result<Json<Vec<Backup>>> {
+    let mut backups = state.services.backups().await?;
+    if !who.may(Permission::Backups) {
+        let spec = super::scope::spec(&state).await;
+        backups.retain(|backup| {
+            who.reach.may_in(Permission::Backups, spec.project_of(backup.service()))
+        });
+    }
+    Ok(Json(backups))
 }
 
-async fn backup_schedule(State(state): State<AppState>, _: Admin) -> Result<Json<Schedule>> {
+async fn backup_schedule(
+    State(state): State<AppState>,
+    _: May<needs::Backups>,
+) -> Result<Json<Schedule>> {
     Ok(Json(state.services.backup_schedule().await?))
 }
 
@@ -3653,7 +3780,7 @@ async fn set_backup_schedule(
 
 async fn back_up_service(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Backups>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<StatusCode> {
@@ -3688,7 +3815,7 @@ pub(super) async fn takes_writes(state: &Hosted, name: &str) -> Result<()> {
 
 async fn restore_backup(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Restore>,
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Result<StatusCode> {
@@ -3715,7 +3842,7 @@ async fn give_up(State(state): State<AppState>, _: Admin, Path(name): Path<Strin
 
 async fn service_action(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Operate>,
     Path((name, action)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     let job = state.services.begin(&name, "action")?;
@@ -3985,6 +4112,8 @@ pub async fn invite_person(
         list.create(&name, &name, None).await?;
         if admin {
             list.allow_admin(&name, true)?;
+        } else if body.role == auth::LIMITED {
+            list.set_login(&name, false).await?;
         }
         if !store.add_member(&email, &body.role, &name).await? {
             return Err(AppError::Api(StatusCode::CONFLICT, "already_invited"));
@@ -3998,7 +4127,7 @@ pub async fn invite_person(
     made.map(|()| StatusCode::CREATED)
 }
 
-fn encoded(value: &str) -> String {
+pub(super) fn encoded(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {

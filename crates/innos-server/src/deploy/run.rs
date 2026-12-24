@@ -449,10 +449,18 @@ pub struct Secrets {
     pub values: BTreeMap<String, BTreeMap<String, (String, Place)>>,
     pub env: BTreeMap<String, BTreeMap<String, String>>,
     pub accounts: BTreeMap<String, BTreeMap<String, String>>,
+    // Kept apart from env so adding them didn't restart every service that uses a database.
+    pub reads: BTreeMap<String, BTreeMap<String, String>>,
     pub locked: bool,
 }
 
 impl Secrets {
+    pub fn env_with_reads(&self, service: &str) -> BTreeMap<String, String> {
+        let mut env = self.reads.get(service).cloned().unwrap_or_default();
+        env.extend(self.env.get(service).cloned().unwrap_or_default());
+        env
+    }
+
     pub fn for_service(&self, service: &str) -> BTreeMap<String, String> {
         self.values
             .get(service)
@@ -557,6 +565,10 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
             })
             .collect();
         if let Some(uses) = uses.filter(|u| !u.is_empty()) {
+            let taken = |name: &str| spec.services.contains_key(name);
+            found
+                .reads
+                .insert(service.clone(), crate::databases::read_env_for(&uses, taken));
             found
                 .env
                 .insert(service.clone(), crate::databases::env_for(&uses));
@@ -621,9 +633,18 @@ async fn certify(server: &Hosted, service: &str, ca: &str, ca_key: &str) -> Resu
     use crate::databases::tls;
     let names = [tls::CERT, tls::KEY, tls::ISSUER].map(str::to_owned);
     let have = server.vaults.resolve_for(service, &names).await?;
-    let issuer = tls::issuer_id(ca);
-    let current = names.iter().all(|name| matches!(have.get(name), Some((_, Place::Service))))
-        && have.get(tls::ISSUER).is_some_and(|(id, _)| *id == issuer);
+    let (issuer, older) = (tls::issued_id(ca), tls::issuer_id(ca));
+    let held = have.get(tls::ISSUER).map(|(id, _)| id);
+    // Servers that haven't updated would keep replacing a newer certificate, so it waits for them.
+    let good = held == Some(&issuer)
+        || (held == Some(&older)
+            && !server
+                .cluster
+                .lacking(&[super::reading::READ_ADDRESSES].into())
+                .await
+                .is_empty());
+    let current =
+        good && names.iter().all(|name| matches!(have.get(name), Some((_, Place::Service))));
     if current {
         return Ok(());
     }
@@ -692,11 +713,15 @@ pub fn revisions_at(
         .collect()
 }
 
-async fn all_can_read(server: &Hosted, spec: &Spec) -> Result<()> {
+async fn deployable(server: &Hosted, spec: &Spec, state: &DeployState) -> Result<()> {
     let behind = server.cluster.lacking(&super::reading::needs(spec)).await;
-    match behind.is_empty() {
-        true => Ok(()),
-        false => Err(crate::failed::servers_behind(&behind)),
+    if !behind.is_empty() {
+        return Err(crate::failed::servers_behind(&behind));
+    }
+    let deployed = state.deployed.as_ref().map(|d| d.services.clone()).unwrap_or_default();
+    match spec.read_clashes(&deployed) {
+        clashes if clashes.is_empty() => Ok(()),
+        clashes => Err(refused(clashes)),
     }
 }
 
@@ -706,7 +731,7 @@ pub async fn preview(
     commit: Option<&str>,
     state: &DeployState,
 ) -> Result<(World, super::plan::Plan)> {
-    all_can_read(server, spec).await?;
+    deployable(server, spec, state).await?;
     let mut world = world(server).await?;
     world.default_backups = Some(server.services.store().backup_policy().await?);
     let found = secrets(server, spec).await;
@@ -887,7 +912,7 @@ async fn publish(
         .collect();
     let merged = super::merge(&root, &sources).map_err(refused)?;
     let spec = parse_toml(&merged).map_err(refused)?;
-    all_can_read(server, &spec).await?;
+    deployable(server, &spec, state).await?;
     let held = state
         .deployed
         .as_ref()
@@ -1086,7 +1111,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             "database_tls": wanted.database.is_some() && wanted.tls,
             "database_limits": wanted.limits,
             "secrets": now.secrets.for_service(service),
-            "env": now.secrets.env.get(service).cloned().unwrap_or_default(),
+            "env": now.secrets.env_with_reads(service),
             "numbers": numbers
                 .filter(|_| wanted.numbered)
                 .map(|n| super::plan::numbers_on(Some(n), on)),

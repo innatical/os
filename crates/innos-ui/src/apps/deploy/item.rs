@@ -200,10 +200,11 @@ impl Logs {
                         .iter()
                         .filter_map(|(id, found)| Some((id.clone(), newest(found.as_ref().ok()?)?)))
                         .collect();
+                    let may = crate::launch::may_in("logs", this.item.project.as_deref(), cx);
                     (
                         cx.global::<Session>().api.clone(),
                         this.item.clone(),
-                        this.paused,
+                        this.paused || !may,
                         history,
                         live,
                     )
@@ -627,7 +628,7 @@ impl ItemPage {
                             })),
                     ),
             )
-            .child(
+            .children(crate::launch::may_in("operate", item.project.as_deref(), cx).then(|| {
                 div()
                     .flex()
                     .flex_wrap()
@@ -660,8 +661,8 @@ impl ItemPage {
                                     cx.listener(move |this, _, _, cx| this.restart(&target, cx)),
                                 )
                             }),
-                    ),
-            )
+                    )
+            }))
             .into_any_element()
     }
 
@@ -910,7 +911,10 @@ impl Render for ItemPage {
                 )
             })
             .children(self.servers(&item, &theme))
-            .child(self.logs.clone())
+            .children(
+                crate::launch::may_in("logs", item.project.as_deref(), cx)
+                    .then(|| self.logs.clone()),
+            )
             .child(self.containers(&theme))
             .child(self.secrets.clone())
             .child(item_facts(&item, &view, &theme))

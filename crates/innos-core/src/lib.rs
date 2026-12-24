@@ -49,6 +49,8 @@ pub mod power;
 pub mod ratelimit;
 pub mod release;
 #[cfg(feature = "daemon")]
+pub mod roles;
+#[cfg(feature = "daemon")]
 pub mod seat;
 #[cfg(feature = "daemon")]
 pub mod seats;

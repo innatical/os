@@ -433,11 +433,15 @@ mod tests {
         }
 
         async fn attach(&self, id: &str, _: &str, machine: &str) -> Result<(), String> {
-            self.ask("attach", id, |disk| drop(disk.on.insert(machine.to_owned())))
+            self.ask("attach", id, |disk| {
+                disk.on.insert(machine.to_owned());
+            })
         }
 
         async fn detach(&self, id: &str, _: &str, machine: &str) -> Result<(), String> {
-            self.ask("detach", id, |disk| drop(disk.on.remove(machine)))
+            self.ask("detach", id, |disk| {
+                disk.on.remove(machine);
+            })
         }
 
         async fn resize(&self, id: &str, _: &str, size: u64) -> Result<(), String> {
@@ -552,7 +556,9 @@ mod tests {
     #[tokio::test]
     async fn finds_a_disk_whose_creation_was_never_confirmed() {
         let (cloud, book) = (Pretend::default(), Notes::default());
-        cloud.change(|account| drop(account.refuse.insert("answer")));
+        cloud.change(|account| {
+            account.refuse.insert("answer");
+        });
         assert!(go(&cloud, &book, 1).await.is_err());
         cloud.change(|account| account.refuse.clear());
         go(&cloud, &book, 1).await.unwrap();
@@ -567,7 +573,9 @@ mod tests {
         assert!(go(&cloud, &book, 2).await.unwrap_err().contains("detached yet"));
         assert_eq!(cloud.on(), ["m1"]);
         cloud.change(|account| account.slow = false);
-        cloud.change(|account| drop(account.refuse.insert("attach")));
+        cloud.change(|account| {
+            account.refuse.insert("attach");
+        });
         assert!(go(&cloud, &book, 2).await.is_err());
         cloud.change(|account| account.refuse.clear());
         go(&cloud, &book, 2).await.unwrap();

@@ -17,6 +17,9 @@ pub struct Status {
     #[serde(default)]
     pub cloud: bool,
     pub user: Option<User>,
+    /// What the person may do. Servers from before there were roles don't say.
+    #[serde(default)]
+    pub reach: Option<Reach>,
     #[serde(default)]
     pub media_key: Option<String>,
     #[serde(default = "yes")]
@@ -699,6 +702,99 @@ pub struct DevToken {
     pub name: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<Grant>,
+}
+
+/// What someone may do, for the whole cluster and for single projects.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Reach {
+    #[serde(default)]
+    pub everywhere: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub projects: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl Reach {
+    pub fn may(&self, permission: &str) -> bool {
+        self.everywhere.contains(permission)
+    }
+
+    pub fn may_in(&self, permission: &str, project: Option<&str>) -> bool {
+        self.may(permission)
+            || project
+                .and_then(|project| self.projects.get(project))
+                .is_some_and(|given| given.contains(permission))
+    }
+
+    pub fn may_somewhere(&self, permission: &str) -> bool {
+        self.may(permission) || self.projects.values().any(|given| given.contains(permission))
+    }
+}
+
+/// A role someone has, for the whole cluster or one project.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Grant {
+    pub role: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Role {
+    pub name: String,
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub built_in: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Permission {
+    pub name: String,
+    pub per_project: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Roles {
+    pub roles: Vec<Role>,
+    pub permissions: Vec<Permission>,
+    /// The roles people have, by the name they're listed with, in lowercase.
+    #[serde(default)]
+    pub people: std::collections::BTreeMap<String, Vec<Grant>>,
+}
+
+impl Roles {
+    pub fn of(&self, person: &str) -> &[Grant] {
+        self.people
+            .get(&person.to_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at: i64,
+    pub who: String,
+    #[serde(default)]
+    pub token: bool,
+    pub action: String,
+    pub target: String,
+    pub result: String,
+    pub address: Option<String>,
+    #[serde(default)]
+    pub server: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct AuditLog {
+    pub entries: Vec<AuditEntry>,
+    #[serde(default)]
+    pub unreachable: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -1184,6 +1280,8 @@ pub struct DeployedDatabase {
     pub port: u32,
     pub address: String,
     #[serde(default)]
+    pub reads: Option<String>,
+    #[serde(default)]
     pub used_by: Vec<String>,
     pub writer: Option<Writer>,
 }
@@ -1262,6 +1360,8 @@ pub struct Connection {
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployedItem {
     pub name: String,
+    #[serde(default)]
+    pub project: Option<String>,
     pub kind: String,
     #[serde(default)]
     pub database: Option<DeployedDatabase>,
@@ -1359,6 +1459,8 @@ pub struct DeployRelease {
     pub origin: DeployOrigin,
     pub title: String,
     pub author: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
     #[serde(default)]
     pub changes: Vec<String>,
     pub status: String,

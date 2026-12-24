@@ -14,7 +14,11 @@ use innos::{
 
 pub use innos::store::{Cell, Touched};
 
-pub const TABLES: [(&str, &str); 24] = [
+use crate::deploy::reading::ROLES;
+
+// A server that doesn't know a table or column stops following the cluster. Don't add columns to these, and add new
+// tables to `LATER` as well.
+pub const TABLES: [(&str, &str); 26] = [
     ("link", "id"),
     ("users", "id"),
     ("members", "email"),
@@ -39,7 +43,19 @@ pub const TABLES: [(&str, &str); 24] = [
     ("backup_service_policies", "service"),
     ("backup_target", "id"),
     ("alert_settings", "id"),
+    ("roles", "name"),
+    ("grants", "id"),
 ];
+
+/// Tables that are only shared once every server has a feature.
+const LATER: [(&str, &str); 2] = [("roles", ROLES), ("grants", ROLES)];
+
+pub fn feature_for(table: &str) -> Option<&'static str> {
+    LATER
+        .iter()
+        .find(|(name, _)| *name == table)
+        .map(|(_, feature)| *feature)
+}
 
 /// The API areas whose views read `table`.
 pub fn areas(table: &str) -> &'static [&'static str] {
@@ -58,6 +74,7 @@ pub fn areas(table: &str) -> &'static [&'static str] {
         "keyrings" | "locked_vaults" | "locked_keys" | "locked_items" => &["keyring", "locked"],
         "update_schedule" => &["update", "system"],
         "alert_settings" => &["alerts"],
+        "roles" | "grants" => &["people", "roles", "deploy", "services"],
         _ => &[],
     }
 }
@@ -337,14 +354,24 @@ impl Mirror {
 
 impl Mirror {
     pub async fn apply(&self, changes: &[Change]) -> Result<()> {
+        let changes: Vec<&Change> = changes
+            .iter()
+            .filter(|change| {
+                let known = primary(&change.table).is_some();
+                if !known {
+                    tracing::warn!(table = change.table, "a newer server shared something this one doesn't know");
+                }
+                known
+            })
+            .collect();
         let mut tx = self.pool.begin().await?;
         let mut before = Vec::with_capacity(changes.len());
-        for change in changes {
+        for change in &changes {
             before.push(previous_account(&mut tx, change).await?);
             write(&mut tx, change).await?;
         }
         tx.commit().await?;
-        for (change, before) in changes.iter().zip(before) {
+        for (change, before) in changes.into_iter().zip(before) {
             self.ensure_account(change, before.as_deref()).await;
         }
         Ok(())

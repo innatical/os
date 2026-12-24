@@ -8,7 +8,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Admin, AppState};
+use super::{
+    Admin, AppState, May, needs,
+    scope::{Sees, Somewhere},
+};
 use crate::{
     alerts::{self, Alert},
     copies::robot,
@@ -44,10 +47,23 @@ struct Listed {
     unreachable: Vec<String>,
 }
 
-async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Listed>> {
+async fn list(
+    State(state): State<AppState>,
+    Somewhere(who, _): Somewhere<needs::See>,
+) -> Result<Json<Listed>> {
+    let mut listed = everything(&state).await?;
+    if let sees @ Sees::Some(..) = Sees::of(&state, &who).await {
+        listed
+            .alerts
+            .retain(|seen| seen.alert.service.as_deref().is_some_and(|name| sees.service(name)));
+    }
+    Ok(Json(listed))
+}
+
+async fn everything(state: &AppState) -> Result<Listed> {
     let Some(view) = state.cluster.view().await? else {
         let alerts = state.services.alerts.list().await?;
-        return Ok(Json(Listed {
+        return Ok(Listed {
             alerts: alerts
                 .into_iter()
                 .map(|alert| Seen {
@@ -57,7 +73,7 @@ async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Listed>> {
                 })
                 .collect(),
             unreachable: Vec::new(),
-        }));
+        });
     };
     let asked = view.servers.iter().map(|server| {
         let state = state.clone();
@@ -90,7 +106,7 @@ async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Listed>> {
             std::cmp::Reverse(seen.alert.raised_at),
         )
     });
-    Ok(Json(listed))
+    Ok(listed)
 }
 
 async fn ask(state: &AppState, server: &str) -> Result<Vec<Alert>> {
@@ -123,13 +139,16 @@ fn local_client() -> std::net::SocketAddr {
     std::net::SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-async fn local(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<Alert>>> {
+async fn local(
+    State(state): State<AppState>,
+    _: May<needs::See>,
+) -> Result<Json<Vec<Alert>>> {
     Ok(Json(state.services.alerts.list().await?))
 }
 
 async fn dismiss_local(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Operate>,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     state.services.alerts.dismiss(&id).await?;
@@ -138,7 +157,7 @@ async fn dismiss_local(
 
 async fn dismiss(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Operate>,
     Path((server, id)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     let me = state.cluster.me().await;

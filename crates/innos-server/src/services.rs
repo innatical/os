@@ -125,6 +125,7 @@ pub struct Services {
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
+    follows: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Followed>>>>>,
     reserved: Mutex<HashMap<u16, (String, Instant)>>,
     making_mesh: tokio::sync::Mutex<()>,
     given_up: Mutex<HashSet<String>>,
@@ -140,6 +141,19 @@ pub struct Cut {
     pub off: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Followed {
+    at: Instant,
+    round: Option<u64>,
+    follows: bool,
+}
+
+pub(crate) fn reads(name: &str) -> String {
+    format!("{name}/reads")
+}
+
+const FOLLOWED_FOR: Duration = Duration::from_secs(2);
+const FOLLOWS_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) const FENCE_WITHIN: Duration = Duration::from_secs(5);
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
 const SICK_FOR: Duration = Duration::from_secs(10);
@@ -345,6 +359,7 @@ impl Services {
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
             cuts: tokio::sync::watch::Sender::default(),
+            follows: Mutex::default(),
             reserved: Mutex::default(),
             making_mesh: tokio::sync::Mutex::default(),
             given_up: Mutex::default(),
@@ -771,7 +786,11 @@ impl Services {
                 }
             }
             "promote" => {
-                self.database_exec(name, &database.promote_script()).await?;
+                // Cut on both sides, so no read connection lives on into a copy that takes writes.
+                self.cut(&reads(name));
+                let promoted = self.database_exec(name, &database.promote_script()).await;
+                self.cut(&reads(name));
+                promoted?;
             }
             "sync" | "unsync" => {
                 if let Some(script) = database.synchronous_script(action == "sync") {
@@ -880,6 +899,36 @@ impl Services {
             cut.round += 1;
             cut.off = true;
         });
+    }
+
+    pub async fn follows(&self, name: &str) -> bool {
+        let round = self.round(&reads(name));
+        let held = self
+            .follows
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        let mut last = held.lock().await;
+        if let Some(seen) = *last
+            && seen.round == round
+            && seen.at.elapsed() < FOLLOWED_FOR
+        {
+            return seen.follows;
+        }
+        let ask = async {
+            let script = self.database(name).await?.follows_script()?;
+            self.database_exec(name, &script).await.ok()
+        };
+        let answer = tokio::time::timeout(FOLLOWS_WITHIN, ask).await.ok().flatten();
+        let follows = answer.is_some_and(|out| out.trim_ascii() == b"t");
+        *last = Some(Followed {
+            at: Instant::now(),
+            round,
+            follows,
+        });
+        follows
     }
 
     pub fn reconnect(&self) {

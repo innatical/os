@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Serialize;
 
-use super::{Admin, AppState};
+use super::{Admin, AppState, May, needs};
 use crate::metrics::{self, Sample, TOKEN};
 use innos::error::{AppError, Result};
 
@@ -33,7 +33,9 @@ impl FromRequestParts<AppState> for Scrape {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         let Some(sent) = metrics::scrape_token(sent) else {
-            return Admin::from_request_parts(parts, state).await.map(|_| Self);
+            return May::<needs::See>::from_request_parts(parts, state)
+                .await
+                .map(|_| Self);
         };
         let saved = state
             .vaults
@@ -66,7 +68,7 @@ async fn scrape_cluster(State(state): State<AppState>, _: Scrape) -> Response {
     exposition(&metrics::cluster_wide(&state).await)
 }
 
-async fn local(State(state): State<AppState>, _: Admin) -> Json<Vec<Sample>> {
+async fn local(State(state): State<AppState>, _: May<needs::See>) -> Json<Vec<Sample>> {
     Json(metrics::local(&state).await)
 }
 

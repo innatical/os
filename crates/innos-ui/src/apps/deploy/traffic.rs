@@ -173,7 +173,7 @@ impl TrafficPage {
             host(&entry.address)
         };
         let (a, b, c) = (entry.clone(), entry.clone(), entry.clone());
-        let pending = self.pending;
+        let pending = self.pending || !crate::launch::may("traffic", cx);
         let toggle = |id: &'static str,
                       title: &'static str,
                       detail: &'static str,
@@ -329,7 +329,7 @@ impl TrafficPage {
                 .and_then(|a| a.issuing.get(d.host()))
                 .is_some_and(|i| i.state == "failed")
         });
-        let retry = failed.then(|| {
+        let retry = (failed && crate::launch::may("traffic", cx)).then(|| {
             button(
                 "retry-certs",
                 "Try again",
@@ -450,6 +450,7 @@ impl TrafficPage {
             "Reach your domains through Cloudflare without opening any ports. Every entry server runs a connector, so the tunnel stays up if one goes down.",
             theme,
         ));
+        let manages = crate::launch::may("traffic", cx);
         match &view.traffic.tunnel {
             Some(tunnel) => {
                 let this = cx.entity().downgrade();
@@ -479,7 +480,7 @@ impl TrafficPage {
                                 .child(div().min_w_0().flex_1().truncate().px_3().py_2().rounded_xl().bg(theme.foreground.alpha(0.05)).font_family(MONO).text_size(px(14.)).child(service))
                                 .child(icon_button("copy-service", "copy", theme).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))),
                         )
-                        .child(div().flex().child(dialog::confirm_button(
+                        .when(manages,|el| el.child(div().flex().child(dialog::confirm_button(
                             "disconnect-tunnel",
                             "Disconnect",
                             "Disconnect the Cloudflare Tunnel?",
@@ -489,9 +490,10 @@ impl TrafficPage {
                             move |cx| {
                                 let _ = this.update(cx, |this, cx| this.act(cx, async |api| api.remove_tunnel().await.map(Done::View)));
                             },
-                        ))),
+                        )))),
                 );
             }
+            None if !manages => section = section.child(hint("It isn't connected.", theme)),
             None => {
                 let ready = !self.token.read(cx).value().trim().is_empty() && !self.pending;
                 section = section.child(

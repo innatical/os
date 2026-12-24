@@ -30,13 +30,37 @@ pub enum Go {
     Nothing,
 }
 
-const STANDARD: [Builtin; 5] =
-    [Builtin::Files, Builtin::Secrets, Builtin::Terminal, Builtin::Settings, Builtin::Manual];
-
 pub fn admin(cx: &App) -> bool {
     data::query_ref::<data::Status>(cx)
         .and_then(|s| s.user)
-        .is_none_or(|u| u.role != "standard")
+        .is_none_or(|u| u.role == "admin")
+}
+
+/// Someone with no account of their own on the server, who only has what their roles give them.
+pub fn limited(cx: &App) -> bool {
+    data::query_ref::<data::Status>(cx)
+        .and_then(|s| s.user)
+        .is_some_and(|u| u.role == "limited")
+}
+
+fn reaches(cx: &App, allowed: impl Fn(&api::Reach) -> bool) -> bool {
+    match data::query_ref::<data::Status>(cx).and_then(|s| s.reach) {
+        Some(reach) => allowed(&reach),
+        None => admin(cx),
+    }
+}
+
+/// Whether they may do it everywhere in the cluster.
+pub fn may(permission: &str, cx: &App) -> bool {
+    reaches(cx, |reach| reach.may(permission))
+}
+
+pub fn may_in(permission: &str, project: Option<&str>, cx: &App) -> bool {
+    reaches(cx, |reach| reach.may_in(permission, project))
+}
+
+pub fn may_somewhere(permission: &str, cx: &App) -> bool {
+    reaches(cx, |reach| reach.may_somewhere(permission))
 }
 
 pub fn pro(cx: &App) -> bool {
@@ -44,7 +68,14 @@ pub fn pro(cx: &App) -> bool {
 }
 
 pub fn allowed(app: Builtin, cx: &App) -> bool {
-    (admin(cx) || STANDARD.contains(&app))
+    let shown = match app {
+        Builtin::Settings | Builtin::Manual => true,
+        Builtin::Files | Builtin::Secrets | Builtin::Terminal => !limited(cx),
+        Builtin::System => may("see", cx),
+        Builtin::Deploy => may_somewhere("see", cx),
+        Builtin::Store => admin(cx),
+    };
+    shown
         && (pro(cx) || app != Builtin::Deploy)
         && (app != Builtin::Terminal || crate::term::host(cx).is_some())
 }
@@ -129,7 +160,8 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
             kind: Kind::Native(app),
         });
     }
-    for app in apps.into_iter().filter(|a| !a.service) {
+    let opens = !limited(cx);
+    for app in apps.into_iter().filter(|a| opens && !a.service) {
         let job = jobs.iter().find(|j| j.name == app.name && !j.done).cloned();
         let listed = store.iter().find(|s| s.id == app.name);
         let up = app.status == "running" || app.status == "partial";

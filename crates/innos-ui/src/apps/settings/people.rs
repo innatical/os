@@ -1,10 +1,11 @@
-use api::{ApiError, NewPerson, Person};
+use api::{ApiError, Grant, NewPerson, Person};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 
+use super::roles::{GiveRoles, RoleList};
 use crate::{
     place::pick,
     data::{self, Query},
@@ -17,15 +18,26 @@ use crate::{
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
 };
 
-fn roles() -> [(&'static str, &'static str, &'static str); 2] {
-    [
+fn roles() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut roles = vec![
         (
             "standard",
             "Standard",
             "Their own desktop and files, and the apps you've installed.",
         ),
         ("admin", "Admin", full_control()),
-    ]
+    ];
+    if !crate::place::desktop() {
+        roles.insert(
+            1,
+            (
+                "limited",
+                "Limited",
+                "No desktop or files. They only see and do what their roles allow, so give them one next.",
+            ),
+        );
+    }
+    roles
 }
 
 fn full_control() -> &'static str {
@@ -52,14 +64,14 @@ pub fn suggest_name(email: &str) -> String {
     name.chars().take(32).collect()
 }
 
-fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
+pub(super) fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     div()
         .text_size(px(14.))
         .text_color(theme.mist)
         .child(text.into())
 }
 
-fn field(input: &Entity<TextInput>, note: Option<&'static str>, theme: &Theme) -> AnyElement {
+pub(super) fn field(input: &Entity<TextInput>, note: Option<&'static str>, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -173,7 +185,7 @@ impl Confirm {
     }
 }
 
-trait Action: Sized + 'static {
+pub(super) trait Action: Sized + 'static {
     fn state(&mut self) -> (&mut bool, &mut Option<SharedString>);
 
     fn act(
@@ -208,6 +220,9 @@ trait Action: Sized + 'static {
                 match result {
                     Ok(Some(())) => {
                         data::refresh::<data::People>(cx);
+                        if !crate::place::desktop() {
+                            data::refresh::<data::Roles>(cx);
+                        }
                         dialog::close(cx);
                     }
                     Ok(None) => {}
@@ -541,17 +556,26 @@ impl Render for RemovePerson {
     }
 }
 
-fn describe(person: &Person) -> String {
+fn describe(person: &Person, grants: &[Grant]) -> String {
     let mut parts = vec![
         if person.owner {
             "Owner"
-        } else if person.role == "admin" {
-            "Admin"
         } else {
-            "Standard"
+            match person.role.as_str() {
+                "admin" => "Admin",
+                "limited" => "Limited",
+                _ => "Standard",
+            }
         }
         .to_owned(),
     ];
+    if !person.owner && person.role != "admin" {
+        match (grants, person.role.as_str()) {
+            ([], "limited") => parts.push("No roles yet".into()),
+            ([], _) => {}
+            (grants, _) => parts.push(super::roles::describe(grants)),
+        }
+    }
     if person.pending {
         parts.push("Invited, hasn't signed in yet".into());
     }
@@ -563,6 +587,8 @@ fn describe(person: &Person) -> String {
 
 pub struct People {
     query: Entity<Query<data::People>>,
+    given: Option<Entity<Query<data::Roles>>>,
+    roles: Option<Entity<RoleList>>,
     menu: Option<String>,
     pending: bool,
     problem: Option<SharedString>,
@@ -572,8 +598,11 @@ impl People {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let query = data::watch::<data::People, _>(cx);
         data::refresh::<data::People>(cx);
+        let server = !crate::place::desktop();
         Self {
             query,
+            given: server.then(|| data::watch::<data::Roles, _>(cx)),
+            roles: server.then(|| cx.new(RoleList::new)),
             menu: None,
             pending: false,
             problem: None,
@@ -623,6 +652,7 @@ impl People {
 impl Render for People {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        let given = self.given.as_ref().and_then(|given| given.read(cx).data.clone());
         let query = self.query.read(cx);
         let data = query.data.clone();
         let trouble = self
@@ -691,6 +721,10 @@ impl Render for People {
                 .border_color(theme.foreground.alpha(0.1));
             for (i, person) in data.people.into_iter().enumerate() {
                 let fixed = person.me || person.owner;
+                let grants = given
+                    .as_ref()
+                    .map(|given| given.of(&person.name).to_vec())
+                    .unwrap_or_default();
                 let mut row = div()
                     .flex()
                     .flex_wrap()
@@ -728,7 +762,7 @@ impl Render for People {
                                     .truncate()
                                     .text_size(px(14.))
                                     .text_color(theme.mist)
-                                    .child(describe(&person)),
+                                    .child(describe(&person, &grants)),
                             ),
                     );
                 if !fixed {
@@ -749,6 +783,23 @@ impl Render for People {
                     let pick_this = this.clone();
                     let picked = person.clone();
                     let gone = person.clone();
+                    if given.is_some() && person.role != "admin" {
+                        let person = person.clone();
+                        row = row.child(
+                            button(
+                                SharedString::from(format!("roles-{}", person.id)),
+                                "Roles",
+                                Variant::Outline,
+                                Size::Small,
+                                &theme,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let (person, grants) = (person.clone(), grants.clone());
+                                let view = cx.new(|cx| GiveRoles::new(person, grants, cx));
+                                dialog::show(view, cx);
+                            }),
+                        );
+                    }
                     row = row
                         .child(select.render(
                             &theme,
@@ -788,6 +839,7 @@ impl Render for People {
             }
             page = page.child(list);
         }
-        page
+        let roles = self.roles.clone().filter(|_| crate::launch::admin(cx));
+        div().flex().flex_col().gap_10().child(page).children(roles)
     }
 }

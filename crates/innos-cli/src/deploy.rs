@@ -26,6 +26,26 @@ pub struct File {
     /// Deploys a project of its own beside the cluster's file
     #[arg(long)]
     project: Option<String>,
+    /// Uses the file's settings for an environment, like staging, and deploys it as <project>-<environment>
+    #[arg(long, requires = "project")]
+    environment: Option<String>,
+}
+
+impl File {
+    fn target(&self) -> Option<String> {
+        let project = self.project.as_ref()?;
+        Some(match &self.environment {
+            Some(environment) => format!("{project}-{environment}"),
+            None => project.clone(),
+        })
+    }
+
+    fn body(&self, source: &str) -> Value {
+        match &self.environment {
+            Some(environment) => json!({ "source": source, "environment": environment }),
+            None => json!({ "source": source }),
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -207,12 +227,12 @@ fn read(file: &File) -> Result<(String, String)> {
     Ok((source, name))
 }
 
-/// Projects only take developer tokens, so someone who's signed in uses one that lasts for this command.
+/// Servers from before roles only take developer tokens for projects, so someone who's signed in to one uses a token that lasts for this command.
 async fn as_developer<T>(
     server: &Server,
     work: impl AsyncFnOnce(&Server) -> Result<T>,
 ) -> Result<T> {
-    if server.developer {
+    if server.developer || server.status().await?.reach.is_some() {
         return work(server).await;
     }
     let made: NewToken = server.create_dev_token("inn, for one command").await?;
@@ -229,26 +249,21 @@ async fn as_developer<T>(
     result
 }
 
-async fn plan(server: &Server, source: &str, project: Option<&str>) -> Result<DeployPlan> {
-    let path = match project {
-        Some(project) => format!("/dev/projects/{}/plan", crate::logs::encode(project)),
+async fn plan(server: &Server, source: &str, file: &File) -> Result<DeployPlan> {
+    let path = match file.target() {
+        Some(project) => format!("/dev/projects/{}/plan", crate::logs::encode(&project)),
         None if server.developer => "/dev/deploy/plan".into(),
         None => "/deploy/plan".into(),
     };
-    let reply: PlanReply = server.post(&path, json!({ "source": source })).await?;
+    let reply: PlanReply = server.post(&path, file.body(source)).await?;
     Ok(reply.plan)
 }
 
 pub async fn plan_file(server: &Server, file: File, json: bool) -> Result<()> {
     let (source, _) = read(&file)?;
     let plan = match &file.project {
-        Some(project) => {
-            as_developer(server, async |server| {
-                plan(server, &source, Some(project)).await
-            })
-            .await?
-        }
-        None => plan(server, &source, None).await?,
+        Some(_) => as_developer(server, async |server| plan(server, &source, &file).await).await?,
+        None => plan(server, &source, &file).await?,
     };
     if json {
         return show::json(&plan);
@@ -262,13 +277,13 @@ pub async fn plan_file(server: &Server, file: File, json: bool) -> Result<()> {
 
 pub async fn apply(server: &Server, args: Apply) -> Result<()> {
     let (source, name) = read(&args.file)?;
-    if let Some(project) = args.file.project.clone() {
+    if let Some(project) = args.file.target() {
         return as_developer(server, async |server| {
             apply_project(server, &args, &source, &project).await
         })
         .await;
     }
-    let plan = plan(server, &source, None).await?;
+    let plan = plan(server, &source, &args.file).await?;
     show_plan(&plan);
     if plan.steps.is_empty() && plan.notes.is_empty() {
         note(format!("{} already matches the file", server.name));
@@ -297,11 +312,11 @@ pub async fn apply(server: &Server, args: Apply) -> Result<()> {
 }
 
 async fn apply_project(server: &Server, args: &Apply, source: &str, project: &str) -> Result<()> {
-    let plan = plan(server, source, Some(project)).await?;
+    let plan = plan(server, source, &args.file).await?;
     show_plan(&plan);
     confirm(args.yes, &format!("Deploy {project} to {}?", server.name))?;
     let path = format!("/dev/projects/{}", crate::logs::encode(project));
-    let _: Value = server.put(&path, json!({ "source": source })).await?;
+    let _: Value = server.put(&path, args.file.body(source)).await?;
     if args.detach {
         done(format!(
             "Deploying {project}. Follow it with: inn os deploy watch"

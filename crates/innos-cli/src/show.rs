@@ -157,7 +157,7 @@ pub fn explain(error: anyhow::Error) -> anyhow::Error {
             )
         }
         ("project_token", _) => {
-            anyhow!("that token is for one project. Use a developer token for the whole cluster")
+            anyhow!("that token doesn't reach this. Use one for this project or the whole cluster")
         }
         ("clustering_off", _) => anyhow!(
             "clusters need the Pro edition, which is free. Switch with: inn os updates edition pro"

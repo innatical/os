@@ -105,6 +105,12 @@ pub struct Backup {
     size: u64,
 }
 
+impl Backup {
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+}
+
 fn own_folders(config: &serde_json::Value, roots: &[PathBuf]) -> Vec<Volume> {
     let roots: Vec<PathBuf> = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect();
     let mut sources: Vec<(PathBuf, PathBuf)> = config["services"]

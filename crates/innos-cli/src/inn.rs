@@ -5,7 +5,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use innterm::{accent, bold, dim, println};
 
 use crate::{
-    admin, backups, client, cluster, databases, deploy, disks, exec, logs, overview,
+    admin, backups, client, cluster, databases, deploy, disks, exec, logs, overview, roles,
     saved::Servers,
     sdk, secret, secrets,
     server::{self, Pick, Server},
@@ -95,6 +95,13 @@ enum Command {
         #[command(subcommand)]
         command: Option<admin::People>,
     },
+    /// Manages what roles allow
+    Roles {
+        #[command(subcommand)]
+        command: Option<roles::Roles>,
+    },
+    /// Shows who did what
+    Audit(roles::Audit),
     /// Shows what needs attention
     Alerts {
         #[command(subcommand)]
@@ -339,6 +346,8 @@ async fn go(args: Vec<String>) -> Result<()> {
         Command::Disks { command } => disks::run(&open().await?, command, json).await,
         Command::Cluster { command } => cluster::run(&open().await?, command, json).await,
         Command::People { command } => admin::people(&open().await?, command, json).await,
+        Command::Roles { command } => roles::roles(&open().await?, command, json).await,
+        Command::Audit(args) => roles::audit(&open().await?, args, json).await,
         Command::Alerts { command } => admin::alerts(&open().await?, command, json).await,
         Command::Updates { command } => admin::updates(&open().await?, command, json).await,
         Command::Tokens { command } => admin::tokens(&open().await?, command, json).await,

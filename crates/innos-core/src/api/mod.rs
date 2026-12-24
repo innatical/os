@@ -24,6 +24,7 @@ use crate::{
     native::{self, Native},
     people,
     ratelimit::Limiter,
+    roles::{Caller, Needs, Permission, Reach, needs},
     seats::Seat,
     store::{Mode, User},
     system,
@@ -56,6 +57,32 @@ pub struct Standing {
     pub cluster: Option<Value>,
 }
 
+/// A request that was answered, for the audit log.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub who: Option<User>,
+    /// The name someone tried to sign in with.
+    pub tried: Option<String>,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub from: Option<String>,
+}
+
+/// Filled in while a request is handled, so the audit log knows who sent it.
+#[derive(Clone, Default)]
+pub struct Seen(Arc<std::sync::Mutex<(Option<User>, Option<String>)>>);
+
+impl Seen {
+    pub fn person(&self, user: &User) {
+        self.0.lock().unwrap().0 = Some(user.clone());
+    }
+
+    pub fn tried(&self, name: &str) {
+        self.0.lock().unwrap().1 = Some(name.to_owned());
+    }
+}
+
 pub trait Role: Send + Sync {
     fn server(&self) -> bool;
 
@@ -67,6 +94,33 @@ pub trait Role: Send + Sync {
 
     fn linked(&self) -> Option<&dyn Linked> {
         None
+    }
+
+    /// Whether this machine can have people who only get what their roles allow.
+    fn takes_roles(&self) -> Boxed<'_, Result<()>> {
+        Box::pin(async { Err(invalid("invalid_role")) })
+    }
+
+    fn reach<'a>(&'a self, _: &'a Server, user: &'a User) -> Boxed<'a, Result<Reach>> {
+        Box::pin(async {
+            Ok(match user.role == auth::ADMIN {
+                true => Reach::full(),
+                false => Reach::default(),
+            })
+        })
+    }
+
+    /// Who a token that isn't a person's session stands for.
+    fn token_caller<'a>(&'a self, _: &'a Server, _token: &'a str) -> Boxed<'a, Result<Option<Caller>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn person_removed<'a>(&'a self, _: &'a Server, _name: &'a str) -> Boxed<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn audit(&self, _: Asked) -> Boxed<'_, ()> {
+        Box::pin(async {})
     }
 
     /// The password that unlocked the disk at startup, until someone signs in with it.
@@ -260,11 +314,12 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
 
 fn finish(api: Router<AppState>, server: Arc<Server>, extra: Router, root: Router) -> Router {
     let api = api
-        .with_state(server)
+        .with_state(server.clone())
         .merge(extra)
         .fallback(async || AppError::Api(StatusCode::NOT_FOUND, "not_found"))
         .layer(map_response(no_store))
-        .layer(axum::middleware::from_fn(record_changes));
+        .layer(axum::middleware::from_fn(record_changes))
+        .layer(from_fn_with_state(server, audited));
     let header = |name: HeaderName, value: &'static str| {
         SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
     };
@@ -297,6 +352,25 @@ async fn record_changes(request: Request, next: Next) -> Response {
     response
 }
 
+async fn audited(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    if request.extensions().get::<Forwarded>().is_some() {
+        return next.run(request).await;
+    }
+    let seen = Seen::default();
+    request.extensions_mut().insert(seen.clone());
+    let method = request.method().to_string();
+    let path = request.uri().path().to_owned();
+    let from = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip().to_canonical().to_string());
+    let response = next.run(request).await;
+    let (who, tried) = seen.0.lock().unwrap().clone();
+    let status = response.status().as_u16();
+    state.role.audit(Asked { who, tried, method, path, status, from }).await;
+    response
+}
+
 #[derive(Deserialize)]
 struct Since {
     epoch: Option<String>,
@@ -304,7 +378,7 @@ struct Since {
 }
 
 async fn changes(
-    _: SignedIn,
+    _: Anyone,
     Query(since): Query<Since>,
 ) -> Json<crate::changes::Batch> {
     let wait = std::time::Duration::from_secs(25);
@@ -339,16 +413,62 @@ pub struct SignedIn;
 
 pub struct Admin;
 
+/// Refuses limited people, so a route is closed to them until it asks for `Anyone` or a permission.
 pub async fn current_user(parts: &mut Parts, state: &AppState) -> Result<User> {
-    if let Some(CloudUser(user, _)) = parts.extensions.get::<CloudUser>() {
-        return Ok(user.clone());
+    let user = any_user(parts, state).await?;
+    if user.role == auth::LIMITED {
+        return Err(forbidden());
     }
-    if let Some(Forwarded(user)) = parts.extensions.get::<Forwarded>() {
-        return Ok(user.clone());
+    Ok(user)
+}
+
+pub async fn any_user(parts: &mut Parts, state: &AppState) -> Result<User> {
+    let user = sender(parts, state).await?;
+    if auth::is_token(&user) {
+        return Err(forbidden());
     }
-    let Token(token) = Token::from_request_parts(parts, state).await?;
-    let user = state.auth.user(&token).await?;
-    user.ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))
+    Ok(user)
+}
+
+async fn sender(parts: &mut Parts, state: &AppState) -> Result<User> {
+    let user = if let Some(CloudUser(user, _)) = parts.extensions.get::<CloudUser>() {
+        user.clone()
+    } else if let Some(Forwarded(user)) = parts.extensions.get::<Forwarded>() {
+        user.clone()
+    } else {
+        let Token(token) = Token::from_request_parts(parts, state).await?;
+        let user = state.auth.user(&token).await?;
+        user.ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))?
+    };
+    if let Some(seen) = parts.extensions.get::<Seen>() {
+        seen.person(&user);
+    }
+    Ok(user)
+}
+
+/// The person or token that sent a request.
+pub async fn caller(parts: &mut Parts, state: &AppState) -> Result<Caller> {
+    if let Some(found) = parts.extensions.get::<Caller>() {
+        return Ok(found.clone());
+    }
+    let found = match sender(parts, state).await {
+        Ok(user) => Caller {
+            reach: state.role.reach(state, &user).await?,
+            by: user.username.clone(),
+            user,
+        },
+        Err(error @ AppError::Api(StatusCode::UNAUTHORIZED, _)) => {
+            let Token(token) = Token::from_request_parts(parts, state).await?;
+            let found = state.role.token_caller(state, &token).await?.ok_or(error)?;
+            if let Some(seen) = parts.extensions.get::<Seen>() {
+                seen.person(&found.user);
+            }
+            found
+        }
+        Err(error) => return Err(error),
+    };
+    parts.extensions.insert(found.clone());
+    Ok(found)
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for SignedIn
@@ -360,6 +480,57 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
         let state = &AppState::from_ref(state);
         current_user(parts, state).await.map(|_| Self)
+    }
+}
+
+/// Someone signed in, limited people included.
+pub struct Anyone(pub User);
+
+impl<S: Send + Sync> FromRequestParts<S> for Anyone
+where
+    AppState: FromRef<S>,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        any_user(parts, &AppState::from_ref(state)).await.map(Self)
+    }
+}
+
+pub fn refused(caller: &Caller, permission: Permission) -> AppError {
+    let elsewhere = auth::is_token(&caller.user) && caller.reach.may_somewhere(permission);
+    AppError::Api(
+        StatusCode::FORBIDDEN,
+        if elsewhere { "project_token" } else { "forbidden" },
+    )
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller
+where
+    AppState: FromRef<S>,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        caller(parts, &AppState::from_ref(state)).await
+    }
+}
+
+/// Someone with the permission for the whole cluster.
+pub struct May<N>(pub Caller, pub std::marker::PhantomData<N>);
+
+impl<S: Send + Sync, N: Needs> FromRequestParts<S> for May<N>
+where
+    AppState: FromRef<S>,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let caller = caller(parts, &AppState::from_ref(state)).await?;
+        if !caller.may(N::PERMISSION) {
+            return Err(refused(&caller, N::PERMISSION));
+        }
+        Ok(Self(caller, std::marker::PhantomData))
     }
 }
 
@@ -405,6 +576,9 @@ pub fn system_files(parts: &Parts) -> bool {
 }
 
 pub async fn drive(state: &Server, user: &User, system: bool) -> Result<Files> {
+    if user.role == auth::LIMITED {
+        return Err(forbidden());
+    }
     if user.role == auth::ADMIN {
         if system {
             return Ok(state.files.clone());
@@ -464,6 +638,10 @@ async fn status(
         }
         (None, Err(_)) => (None, None),
     };
+    let reach = match &user {
+        Some(user) => Some(state.role.reach(&state, user).await?),
+        None => None,
+    };
     let Standing {
         cloud_url,
         edition,
@@ -475,6 +653,7 @@ async fn status(
         "cloud": cloud.is_some(),
         "cloud_url": cloud_url,
         "user": user,
+        "reach": reach,
         "media_key": media_key,
         "edition": edition,
         "cluster": cluster,
@@ -555,9 +734,13 @@ struct Login {
 async fn login(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
+    seen: Option<Extension<Seen>>,
     Json(body): Json<Login>,
 ) -> Result<Json<SignedInResponse>> {
     let username = body.username.trim().to_ascii_lowercase();
+    if let Some(Extension(seen)) = seen {
+        seen.tried(&username.chars().take(64).collect::<String>());
+    }
     if username.chars().count() > 64 || body.password.chars().count() > 256 {
         return Err(AppError::Api(
             StatusCode::UNAUTHORIZED,
@@ -591,7 +774,7 @@ async fn logout(State(state): State<AppState>, Token(token): Token) -> Result<St
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn system_info(State(state): State<AppState>, _: SignedIn) -> Result<Json<system::Info>> {
+async fn system_info(State(state): State<AppState>, _: Anyone) -> Result<Json<system::Info>> {
     tokio::task::spawn_blocking(move || Json(system::snapshot(&state.data_dir)))
         .await
         .map_err(AppError::internal)
@@ -605,7 +788,7 @@ struct UpdateQuery {
 
 async fn update_view(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Query(query): Query<UpdateQuery>,
 ) -> Result<Json<update::View>> {
     Ok(Json(state.updater.view(query.check).await?))
@@ -618,14 +801,17 @@ struct StartUpdate {
 
 async fn start_update(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Json(body): Json<StartUpdate>,
 ) -> Result<StatusCode> {
     state.updater.start(&body.version).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn dismiss_update(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn dismiss_update(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+) -> Result<StatusCode> {
     state.updater.dismiss()?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -678,7 +864,7 @@ pub fn at_desk_or_admin(seat: &Option<Extension<Seat>>, user: &User) -> Result<(
 
 async fn set_update_channel(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Json(body): Json<Channel>,
 ) -> Result<StatusCode> {
     let channel = match (body.channel, body.beta) {
@@ -1128,7 +1314,7 @@ async fn list_native(State(state): State<AppState>, _: SignedIn) -> Json<Vec<nat
 
 const MAX_HOME: usize = 64 * 1024;
 
-async fn home(State(state): State<AppState>, Person(person): Person) -> Result<Json<Value>> {
+async fn home(State(state): State<AppState>, Anyone(person): Anyone) -> Result<Json<Value>> {
     let saved = state.auth.home(&person.id).await?;
     Ok(Json(
         saved
@@ -1139,7 +1325,7 @@ async fn home(State(state): State<AppState>, Person(person): Person) -> Result<J
 
 async fn set_home(
     State(state): State<AppState>,
-    Person(person): Person,
+    Anyone(person): Anyone,
     Json(body): Json<Value>,
 ) -> Result<StatusCode> {
     if !body.is_object() {
@@ -1156,7 +1342,7 @@ async fn set_home(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn look(State(state): State<AppState>, Person(person): Person) -> Result<Json<Value>> {
+async fn look(State(state): State<AppState>, Anyone(person): Anyone) -> Result<Json<Value>> {
     let saved = state.auth.look(&person.id).await?;
     Ok(Json(
         saved
@@ -1167,7 +1353,7 @@ async fn look(State(state): State<AppState>, Person(person): Person) -> Result<J
 
 async fn set_look(
     State(state): State<AppState>,
-    Person(person): Person,
+    Anyone(person): Anyone,
     Json(body): Json<Value>,
 ) -> Result<StatusCode> {
     let look = body.to_string();
@@ -1188,7 +1374,7 @@ struct WallpaperQuery {
 
 async fn wallpaper(
     State(state): State<AppState>,
-    _: SignedIn,
+    _: Anyone,
     Query(query): Query<WallpaperQuery>,
 ) -> Result<Response> {
     let wanted =
@@ -1202,7 +1388,7 @@ async fn wallpaper(
     Ok((headers, bytes).into_response())
 }
 
-async fn windows(State(state): State<AppState>, Person(person): Person) -> Result<Json<Value>> {
+async fn windows(State(state): State<AppState>, Anyone(person): Anyone) -> Result<Json<Value>> {
     let saved = state.auth.windows(&person.id).await?;
     Ok(Json(
         saved
@@ -1213,7 +1399,7 @@ async fn windows(State(state): State<AppState>, Person(person): Person) -> Resul
 
 async fn set_windows(
     State(state): State<AppState>,
-    Person(person): Person,
+    Anyone(person): Anyone,
     Json(body): Json<Value>,
 ) -> Result<StatusCode> {
     if !body.is_object() {
@@ -1237,7 +1423,7 @@ struct StatsQuery {
 
 async fn stats(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::See>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<crate::stats::Stats>> {
     let range = match query.range.as_deref() {
@@ -1255,7 +1441,7 @@ async fn stats(
 
 async fn stats_processes(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::See>,
 ) -> Result<Json<crate::stats::Processes>> {
     let mut found = crate::stats::start(&state.data_dir).processes();
     let apps = state.role.containers().await;
@@ -1318,7 +1504,7 @@ async fn native_view(
             .native
             .view(
                 &id,
-                caller(&state, person, body.locale).await,
+                native_caller(&state, person, body.locale).await,
                 body.route,
                 body.state,
                 body.event,
@@ -1346,7 +1532,7 @@ async fn native_search(
 ) -> Result<Json<Value>> {
     let query: String = body.query.chars().take(200).collect();
     let work = async move {
-        let caller = caller(&state, person, body.locale).await;
+        let caller = native_caller(&state, person, body.locale).await;
         state.native.search(&id, caller, &query).await
     };
     to_completion(work).await.map(Json)
@@ -1372,7 +1558,7 @@ async fn native_widget(
     Json(body): Json<NativeWidget>,
 ) -> Result<Json<Value>> {
     let work = async move {
-        let caller = caller(&state, person, body.locale).await;
+        let caller = native_caller(&state, person, body.locale).await;
         state.native.widget(&id, caller, &name, &body.size).await
     };
     to_completion(work).await.map(Json)
@@ -1385,7 +1571,7 @@ async fn native_widget_event(
     Json(body): Json<NativeWidgetEvent>,
 ) -> Result<Json<Value>> {
     let work = async move {
-        let caller = caller(&state, person, body.locale).await;
+        let caller = native_caller(&state, person, body.locale).await;
         state
             .native
             .widget_event(&id, caller, &name, body.event)
@@ -1530,7 +1716,7 @@ async fn files_usage(Drive(files, _): Drive, Query(at): Query<At>) -> Result<Jso
     Ok(Json(json!(files.usage(at.path).await?)))
 }
 
-async fn caller(state: &Server, person: User, viewer: Option<native::Viewer>) -> native::Caller {
+async fn native_caller(state: &Server, person: User, viewer: Option<native::Viewer>) -> native::Caller {
     native::Caller {
         home: native_home(state, &person).await,
         person,
@@ -1570,7 +1756,7 @@ struct AccountView {
     has_password: bool,
 }
 
-async fn account(State(state): State<AppState>, Person(user): Person) -> Result<Json<AccountView>> {
+async fn account(State(state): State<AppState>, Anyone(user): Anyone) -> Result<Json<AccountView>> {
     let linked = state.linked().await?;
     let chooses = match linked {
         Some(linked) => linked.is_owner(&user).await?,
@@ -1683,8 +1869,7 @@ struct PeopleView {
 
 async fn people(
     State(state): State<AppState>,
-    _: Admin,
-    Person(me): Person,
+    May(Caller { user: me, .. }, _): May<needs::People>,
 ) -> Result<Json<PeopleView>> {
     let store = state.auth.store();
     let mut people = Vec::new();
@@ -1754,17 +1939,71 @@ pub fn invalid(code: &'static str) -> AppError {
     AppError::Api(StatusCode::BAD_REQUEST, code)
 }
 
+async fn check_role(state: &Server, role: &str) -> Result<()> {
+    match role {
+        auth::LIMITED => state.role.takes_roles().await,
+        role if people::valid_role(role) => Ok(()),
+        _ => Err(invalid("invalid_role")),
+    }
+}
+
+/// Only admins make admins, and limited people can only add people as limited as they are.
+fn may_make(who: &Caller, role: &str) -> Result<()> {
+    let allowed = match role {
+        auth::LIMITED => true,
+        auth::STANDARD => who.user.role != auth::LIMITED,
+        _ => false,
+    };
+    match who.is_admin() || allowed {
+        true => Ok(()),
+        false => Err(forbidden()),
+    }
+}
+
+pub async fn person_named(state: &Server, me: &User, id: &str) -> Result<Option<User>> {
+    let Some(linked) = state.linked().await? else {
+        return state.auth.store().user(id).await;
+    };
+    Ok(linked
+        .people(me)
+        .await?
+        .into_iter()
+        .find(|person| person.id.eq_ignore_ascii_case(id))
+        .map(|person| User {
+            id: person.id,
+            username: person.name,
+            role: person.role,
+        }))
+}
+
+/// Refuses to change someone who can do more than the person asking.
+pub async fn may_change(state: &Server, who: &Caller, id: &str) -> Result<User> {
+    let person = person_named(state, &who.user, id)
+        .await?
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_found"))?;
+    if who.is_admin() {
+        return Ok(person);
+    }
+    let theirs = state.role.reach(state, &person).await?;
+    if person.role == auth::ADMIN
+        || (person.role == auth::STANDARD && who.user.role == auth::LIMITED)
+        || !who.reach.covers(&theirs)
+    {
+        return Err(forbidden());
+    }
+    Ok(person)
+}
+
 async fn add_person(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     cloud: Option<Extension<CloudUser>>,
-    _: Admin,
-    Person(me): Person,
+    May(who, _): May<needs::People>,
     Json(body): Json<NewPerson>,
 ) -> Result<StatusCode> {
-    if !people::valid_role(&body.role) {
-        return Err(invalid("invalid_role"));
-    }
+    check_role(&state, &body.role).await?;
+    may_make(&who, &body.role)?;
+    let me = who.user;
     let cloud = cloud.map(|Extension(user)| user);
     confirm_it(
         &state,
@@ -1810,14 +2049,14 @@ async fn change_person(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     cloud: Option<Extension<CloudUser>>,
-    _: Admin,
-    Person(me): Person,
+    May(who, _): May<needs::People>,
     Path(id): Path<String>,
     Json(body): Json<ChangeRole>,
 ) -> Result<StatusCode> {
-    if !people::valid_role(&body.role) {
-        return Err(invalid("invalid_role"));
-    }
+    check_role(&state, &body.role).await?;
+    may_make(&who, &body.role)?;
+    may_change(&state, &who, &id).await?;
+    let me = who.user;
     let admin = body.role == auth::ADMIN;
     let (name, nopass) = person_account(&state, &me, &id).await?;
     if admin {
@@ -1844,6 +2083,7 @@ async fn change_person(
     } else if !admin {
         list.revoke_admin(&name)?;
     }
+    list.set_login(&name, body.role != auth::LIMITED).await?;
     state.vaults.nudge();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1866,17 +2106,22 @@ async fn person_account(state: &Server, me: &User, id: &str) -> Result<(String, 
 
 async fn remove_person(
     State(state): State<AppState>,
-    _: Admin,
-    Person(me): Person,
+    May(who, _): May<needs::People>,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
+    may_change(&state, &who, &id).await?;
+    let me = who.user;
     let (name, _) = person_account(&state, &me, &id).await?;
+    let subject = person_named(&state, &me, &id).await?.map(|person| person.username);
     match state.linked().await? {
         Some(linked) => linked.remove(&id).await?,
         None => {
             state.role.set_disk_password(&name, None).await?;
             state.auth.store().delete_user(&id).await?;
         }
+    }
+    if let Some(subject) = subject {
+        state.role.person_removed(&state, &subject).await?;
     }
     state.auth.accounts().revoke_admin(&name)?;
     state.vaults.nudge();

@@ -311,6 +311,8 @@ impl Render for ServiceSecrets {
             .filter(|o| !needs.iter().any(|n| n.name == o.name))
             .cloned()
             .collect();
+        let within = vault.as_ref().and_then(|v| v.project.clone());
+        let sets = crate::launch::may_in("secrets", within.as_deref(), cx);
         let add = button(
             "add-service-secret",
             "Add a secret",
@@ -324,7 +326,7 @@ impl Render for ServiceSecrets {
             .flex()
             .flex_col()
             .gap_3()
-            .child(heading("Secrets", Some(add.into_any_element())));
+            .child(heading("Secrets", sets.then(|| add.into_any_element())));
         if vault.as_ref().is_some_and(|v| v.locked)
             || (view.vaults.locked && needs.iter().any(|n| n.from.is_none()))
         {
@@ -412,7 +414,7 @@ impl Render for ServiceSecrets {
                             )
                             .child(div().text_size(px(14.)).text_color(tone).child(text)),
                     )
-                    .when(!elsewhere, |el| {
+                    .when(!elsewhere && sets, |el| {
                         el.child(
                             button(
                                 SharedString::from(format!("set-{}", need.name)),
@@ -426,7 +428,7 @@ impl Render for ServiceSecrets {
                             })),
                         )
                     });
-                if need.from.as_deref() == Some("service") {
+                if need.from.as_deref() == Some("service") && sets {
                     item = item.child(self.delete_button(
                         &need.name,
                         if fallback { "It falls back to the project's or shared vault's value and restarts." } else { "It keeps running with the old value, but can't be deployed again until it's set." },
@@ -457,12 +459,14 @@ impl Render for ServiceSecrets {
                                     &theme,
                                 )),
                         )
-                        .child(self.delete_button(
-                            &own.name,
-                            "Nothing uses it, so nothing changes.",
-                            &theme,
-                            cx,
-                        )),
+                        .when(sets, |el| {
+                            el.child(self.delete_button(
+                                &own.name,
+                                "Nothing uses it, so nothing changes.",
+                                &theme,
+                                cx,
+                            ))
+                        }),
                 );
                 first = false;
             }
@@ -588,6 +592,7 @@ impl SecretsPage {
         names.dedup();
         let live = self.live.clone();
         let target = project.clone();
+        let sets = crate::launch::may_in("secrets", Some(&project), cx);
         let add = button(
             SharedString::from(format!("add-{project}")),
             "Add a secret",
@@ -604,7 +609,7 @@ impl SecretsPage {
         });
         let mut section = div().flex().flex_col().gap_3().child(heading(
             format!("The {project} project"),
-            Some(add.into_any_element()),
+            sets.then(|| add.into_any_element()),
         ));
         if vault.locked {
             section = section.child(locked(theme));
@@ -661,7 +666,7 @@ impl SecretsPage {
                         )
                         .child(div().text_size(px(14.)).text_color(tone).child(text)),
                 )
-                .child(
+                .children(sets.then(|| {
                     button(
                         SharedString::from(format!("set-{project}-{name}")),
                         if set.is_some() { "Replace" } else { "Set" },
@@ -677,9 +682,9 @@ impl SecretsPage {
                             SecretDialog::new(target, Some(secret), used_by, live, cx)
                         });
                         dialog::show(view, cx);
-                    }),
-                );
-            if set.is_some() {
+                    })
+                }));
+            if set.is_some() && sets {
                 let this = cx.entity().downgrade();
                 let (target, secret) = (project.clone(), name.clone());
                 item = item.child(dialog::confirm_button(
@@ -739,7 +744,10 @@ impl SecretsPage {
         for (i, vault) in services.into_iter().enumerate() {
             let (text, tone) = summary(vault, theme);
             let app = vault.service.clone();
-            let action = if vault.removed {
+            let sets = crate::launch::may_in("secrets", vault.project.as_deref(), cx);
+            let action = if vault.removed && !sets {
+                div().into_any_element()
+            } else if vault.removed {
                 let this = cx.entity().downgrade();
                 let count = vault.own.len();
                 let description = format!(
@@ -809,6 +817,7 @@ impl Render for SecretsPage {
             return div().into_any_element();
         };
         let live = self.live.clone();
+        let sets = crate::launch::admin(cx);
         let add = button(
             "add-shared",
             "Add a shared secret",
@@ -826,7 +835,7 @@ impl Render for SecretsPage {
             .flex()
             .flex_col()
             .gap_3()
-            .child(heading("Shared", Some(add.into_any_element())));
+            .child(heading("Shared", sets.then(|| add.into_any_element())));
         if view.vaults.shared.is_empty() {
             shared = shared.child(hint("Nothing shared yet.", &theme));
         } else {
@@ -874,10 +883,12 @@ impl Render for SecretsPage {
             }
             shared = shared.child(rows);
         }
-        shared = shared.child(hint(
-            "Change or delete shared secrets in the Secrets app.",
-            &theme,
-        ));
+        shared = shared.when(sets, |el| {
+            el.child(hint(
+                "Change or delete shared secrets in the Secrets app.",
+                &theme,
+            ))
+        });
         div()
             .flex()
             .flex_col()

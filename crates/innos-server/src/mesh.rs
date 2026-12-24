@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
     alerts::{Raise, Severity},
+    databases::{Engine, READS, read_name},
     deploy::Reading,
     node::{Hosted, Node},
 };
@@ -28,6 +29,8 @@ pub const IMAGE: &str =
 const EVERY: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 const HELD_RETRY: Duration = Duration::from_millis(250);
+const READS_CHECKED: Duration = Duration::from_secs(2);
+const READS_OPEN: Duration = Duration::from_secs(8);
 const UNREADABLE: &str = "deploy-file";
 const UNREADABLE_FOR: Duration = Duration::from_secs(30);
 const STUB: &str = "innos-mesh-";
@@ -40,7 +43,51 @@ const LOCKED: [&str; 4] = [
 pub(crate) const SPEC_LABEL: &str = "innos.mesh";
 const SERVICE_LABEL: &str = "innos.mesh.service";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Route {
+    name: String,
+    service: String,
+}
+
+impl Route {
+    fn reads(&self) -> bool {
+        self.name != self.service
+    }
+}
+
+fn read_addresses(
+    reading: &Reading,
+    ports: &BTreeMap<String, Vec<u16>>,
+    stubs: &HashMap<String, (String, bool)>,
+) -> BTreeMap<String, String> {
+    let found: Vec<&String> = match reading.spec() {
+        Some(spec) => ports
+            .iter()
+            .filter(|(_, ports)| ports.contains(&Engine::Postgres.port()))
+            .map(|(service, _)| service)
+            .filter(|service| {
+                spec.services
+                    .get(*service)
+                    .and_then(|wanted| wanted.database.as_ref())
+                    .is_some_and(|db| db.engine == Engine::Postgres)
+                    && !spec.services.contains_key(&read_name(service))
+            })
+            .collect(),
+        None => stubs
+            .keys()
+            .filter_map(|name| ports.get_key_value(name.strip_suffix(READS)?))
+            .map(|(service, _)| service)
+            .collect(),
+    };
+    found
+        .into_iter()
+        .map(|service| (read_name(service), service.clone()))
+        .filter(|(name, _)| !ports.contains_key(name))
+        .collect()
+}
+
 struct Listening {
+    service: String,
     gateway: IpAddr,
     local: u16,
     task: JoinHandle<()>,
@@ -131,8 +178,13 @@ impl Mesh {
         if let Err(error) = self.note_reading(server, &reading).await {
             tracing::warn!(%error, "noting whether the deploy file can be read");
         }
-        let wanted: BTreeMap<String, Vec<u16>> = state.ports;
+        let mut wanted: BTreeMap<String, Vec<u16>> = state.ports;
         let stubs = self.stubs(server).await.unwrap_or_default();
+        let readers = read_addresses(&reading, &wanted, &stubs);
+        for name in readers.keys() {
+            wanted.insert(name.clone(), vec![Engine::Postgres.port()]);
+        }
+        let service_of = |name: &String| readers.get(name).unwrap_or(name).clone();
         if wanted.is_empty() && stubs.is_empty() && self.listening.is_empty() {
             return Ok(());
         }
@@ -149,6 +201,7 @@ impl Mesh {
 
         self.listening.retain(|(service, port), listening| {
             listening.gateway == gateway
+                && listening.service == service_of(service)
                 && wanted.get(service).is_some_and(|ports| ports.contains(port))
         });
         for (service, ports) in &wanted {
@@ -162,7 +215,10 @@ impl Mesh {
                 let task = tokio::spawn(accept(
                     server.clone(),
                     listener,
-                    service.clone(),
+                    Route {
+                        name: service.clone(),
+                        service: service_of(service),
+                    },
                     *port,
                     Arc::new(AtomicUsize::new(0)),
                     self.stub_ips.clone(),
@@ -170,6 +226,7 @@ impl Mesh {
                 self.listening.insert(
                     key,
                     Listening {
+                        service: service_of(service),
                         gateway,
                         local,
                         task,
@@ -247,7 +304,12 @@ impl Mesh {
         }
         let mut ips = HashMap::new();
         for service in wanted.keys() {
-            match self.join(server, service, &networks, reachers(&reading, service)).await {
+            let route = Route {
+                name: service.clone(),
+                service: service_of(service),
+            };
+            let reachers = reachers(&reading, &route.service);
+            match self.join(server, &route, &networks, reachers).await {
                 Ok(Some(ip)) => {
                     ips.insert(service.clone(), ip);
                 }
@@ -268,10 +330,11 @@ impl Mesh {
     async fn join(
         &self,
         server: &Hosted,
-        service: &str,
+        route: &Route,
         networks: &BTreeSet<String>,
         reachers: Reachers,
     ) -> Result<Option<IpAddr>> {
+        let service = route.name.as_str();
         let stub = format!("{STUB}{service}");
         let have = server.services.networks_of(&stub).await?;
         let ip = have.get(MESH_NETWORK).copied().flatten();
@@ -282,7 +345,7 @@ impl Mesh {
         };
         let allowed: BTreeSet<String> = networks
             .iter()
-            .filter(|name| *name == service || only.as_ref().is_none_or(|o| o.contains(*name)))
+            .filter(|name| **name == route.service || only.as_ref().is_none_or(|o| o.contains(*name)))
             .map(|name| crate::services::service_network(name))
             .collect();
         for network in allowed.iter().filter(|n| !have.contains_key(*n)) {
@@ -343,11 +406,12 @@ fn hex(bytes: &[u8]) -> String {
 async fn accept(
     server: Node,
     listener: TcpListener,
-    service: String,
+    route: Route,
     port: u16,
     turn: Arc<AtomicUsize>,
     stubs: Stubs,
 ) {
+    let service = route.name.clone();
     loop {
         let Ok((socket, peer)) = listener.accept().await else {
             continue;
@@ -357,11 +421,11 @@ async fn accept(
             continue;
         }
         let server = server.clone();
-        let service = service.clone();
+        let route = route.clone();
         let turn = turn.clone();
         tokio::spawn(async move {
-            if let Err(error) = carry(&server, &service, port, socket, &turn).await {
-                tracing::debug!(%error, service, port, "a service connection");
+            if let Err(error) = carry(&server, &route, port, socket, &turn).await {
+                tracing::debug!(%error, service = route.name, port, "a service connection");
             }
         });
     }
@@ -487,23 +551,125 @@ async fn local(
             "{service} doesn't take writes on this server"
         )));
     }
+    let local = connect(services, service, port).await?;
+    Ok(Box::new(services.leases.guard(service, local)))
+}
+
+async fn connect(
+    services: &crate::services::Services,
+    service: &str,
+    port: u16,
+) -> Result<TcpStream> {
     let address = services
         .mesh_address(service, port)
         .await?
         .ok_or_else(|| AppError::internal(format!("{service} isn't running here")))?;
-    let local = timeout(CONNECT, TcpStream::connect(address))
+    Ok(timeout(CONNECT, TcpStream::connect(address))
         .await
-        .map_err(|_| AppError::internal(format!("{service} didn't answer")))??;
-    Ok(Box::new(services.leases.guard(service, local)))
+        .map_err(|_| AppError::internal(format!("{service} didn't answer")))??)
+}
+
+pub(crate) async fn may_read(
+    cluster: &crate::cluster::Cluster,
+    services: &crate::services::Services,
+    service: &str,
+) -> bool {
+    let (Some(me), Some(state)) = (cluster.me().await, cluster.deploy_state().await) else {
+        return false;
+    };
+    let Some(writer) = state.writers.get(service).map(|writer| writer.server) else {
+        return false;
+    };
+    writer != me && !cluster.unreachable(writer) && services.follows(service).await
+}
+
+pub(crate) async fn carry_reads<A, B>(
+    cluster: &crate::cluster::Cluster,
+    services: &crate::services::Services,
+    service: &str,
+    round: Option<u64>,
+    a: &mut A,
+    b: &mut B,
+) -> Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let stopped = async {
+        loop {
+            sleep(READS_CHECKED).await;
+            if !may_read(cluster, services, service).await {
+                return;
+            }
+        }
+    };
+    let key = crate::services::reads(service);
+    tokio::select! {
+        done = services.carry(&key, round, a, b) => done,
+        () = stopped => Ok(()),
+    }
+}
+
+enum Standby {
+    Here(TcpStream),
+    Elsewhere(Box<dyn Io>),
+}
+
+async fn open_standby(server: &Hosted, service: &str, port: u16) -> Option<Standby> {
+    let me = server.cluster.me().await?;
+    let state = server.cluster.deploy_state().await?;
+    let writer = state.writers.get(service)?.server;
+    let mut standbys: Vec<u64> = state
+        .placed
+        .get(service)?
+        .iter()
+        .copied()
+        .filter(|id| *id != writer && (*id == me || !server.cluster.unreachable(*id)))
+        .collect();
+    standbys.sort_by_key(|id| *id != me);
+    for id in standbys {
+        if id == me {
+            if may_read(&server.cluster, &server.services, service).await
+                && let Ok(socket) = connect(&server.services, service, port).await
+            {
+                return Some(Standby::Here(socket));
+            }
+            continue;
+        }
+        let dialed = server.cluster.mesh_dial_reads(id, service, port);
+        match timeout(READS_OPEN, dialed).await {
+            Ok(Ok(upgraded)) => {
+                return Some(Standby::Elsewhere(Box::new(TokioIo::new(upgraded))));
+            }
+            Ok(Err(error)) => tracing::debug!(%error, service, server = id, "reading from the writer"),
+            Err(_) => tracing::debug!(service, server = id, "the standby didn't answer in time"),
+        }
+    }
+    None
 }
 
 async fn carry(
     server: &Hosted,
-    service: &str,
+    route: &Route,
     port: u16,
     mut socket: TcpStream,
     turn: &AtomicUsize,
 ) -> Result<()> {
+    let service = route.service.as_str();
+    if route.reads() {
+        let key = crate::services::reads(service);
+        let round = server.services.round(&key);
+        match open_standby(server, service, port).await {
+            Some(Standby::Here(mut upstream)) => {
+                let (cluster, services) = (&server.cluster, &server.services);
+                return carry_reads(cluster, services, service, round, &mut socket, &mut upstream).await;
+            }
+            Some(Standby::Elsewhere(mut upstream)) => {
+                return server.services.carry(&key, round, &mut socket, &mut upstream).await;
+            }
+            None => {}
+        }
+    }
     let round = server.services.round(service);
     let held = std::time::Instant::now() + crate::lease::HOLD;
     let mut upstream = loop {
@@ -561,6 +727,23 @@ mod tests {
         assert_eq!(reachers(&stale, "new"), Reachers::Unknown);
         assert_eq!(reachers(&Reading::Unreadable, "api"), Reachers::Unknown);
         assert_eq!(reachers(&Reading::Nothing, "api"), Reachers::Anyone);
+    }
+
+    #[test]
+    fn postgres_gets_an_address_for_reads() {
+        let source = "[databases.main]\nengine = \"postgres\"\n[databases.cache]\nengine = \"redis\"\n\
+                      [databases.old]\nengine = \"postgres\"\n[services.old-read]\nimage = \"a\"\n";
+        let spec = Arc::new(parse_toml(source).unwrap());
+        let ports = BTreeMap::from([
+            ("main".to_owned(), vec![5432]),
+            ("cache".to_owned(), vec![6379]),
+            ("old".to_owned(), vec![5432]),
+        ]);
+        let found = read_addresses(&Reading::Current(spec), &ports, &HashMap::new());
+        let main = BTreeMap::from([("main-read".to_owned(), "main".to_owned())]);
+        assert_eq!(found, main);
+        let stubs = ["main", "main-read", "gone-read"].map(|n| (n.to_owned(), (String::new(), true)));
+        assert_eq!(read_addresses(&Reading::Unreadable, &ports, &stubs.into()), main);
     }
 
     #[test]

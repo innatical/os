@@ -96,7 +96,15 @@ pub fn message(code: &str) -> Option<&'static str> {
         "no_account" => "Your account on this server is missing. Ask an admin to add you again.",
         "invalid_password" => "Use at least 12 characters for the password.",
         "invalid_email" => "Enter a valid email address.",
-        "invalid_role" => "Pick Admin or Standard.",
+        "invalid_role" => "Pick one of the listed roles.",
+        "invalid_permission" => "That isn't one of the permissions.",
+        "role_in_use" => "Someone or a token still has this role. Take it away from them first.",
+        "project_token" => "That token doesn't reach this project.",
+        "project_only" => "Only admins can make tokens for the whole cluster.",
+        "too_many_roles" => "That's more roles than fit. Delete ones you don't use.",
+        "admin_has_everything" => {
+            "Admins can already do everything. Change their account type first."
+        }
         "owner_email" => "That's the owner's email. They already have access.",
         "already_invited" => "That person is already invited.",
         "reauthentication_required" => "Sign in to innaticalID again to confirm, then try again.",

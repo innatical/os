@@ -9,7 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Admin, AppState};
+use super::{AppState, May, needs};
 use crate::{
     cluster::MaintenanceChange,
     packages::{Choice, View, overview, set_schedule},
@@ -33,11 +33,11 @@ fn failed(error: String) -> AppError {
     AppError::Internal(error)
 }
 
-async fn packages(State(state): State<AppState>, _: Admin) -> Json<View> {
+async fn packages(State(state): State<AppState>, _: May<needs::Servers>) -> Json<View> {
     Json(state.packages.view())
 }
 
-async fn check(State(state): State<AppState>, _: Admin) -> Result<Json<View>> {
+async fn check(State(state): State<AppState>, _: May<needs::Servers>) -> Result<Json<View>> {
     if !state.packages.supported() {
         return Err(AppError::Api(StatusCode::CONFLICT, "packages_unsupported"));
     }
@@ -57,7 +57,7 @@ struct Apply {
 
 async fn apply(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Json(body): Json<Apply>,
 ) -> Result<Json<View>> {
     if !state.packages.supported() {
@@ -76,7 +76,7 @@ async fn apply(
     Ok(Json(state.packages.view()))
 }
 
-async fn reboot(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn reboot(State(state): State<AppState>, _: May<needs::Servers>) -> Result<StatusCode> {
     if !innos::power::managed() {
         return Err(AppError::Api(StatusCode::CONFLICT, "power_unmanaged"));
     }
@@ -90,19 +90,19 @@ async fn reboot(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn updates(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn updates(State(state): State<AppState>, _: May<needs::Servers>) -> Result<Json<Value>> {
     Ok(Json(overview(&state).await?))
 }
 
 async fn schedule(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Servers>,
     Json(body): Json<UpdateSchedule>,
 ) -> Result<Json<Value>> {
     Ok(Json(set_schedule(&state, body).await?))
 }
 
-async fn now(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn now(State(state): State<AppState>, _: May<needs::Servers>) -> Result<Json<Value>> {
     if state.cluster.in_cluster() {
         state
             .cluster
@@ -121,7 +121,7 @@ async fn now(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
     Ok(Json(overview(&state).await?))
 }
 
-async fn resume(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn resume(State(state): State<AppState>, _: May<needs::Servers>) -> Result<Json<Value>> {
     state
         .cluster
         .maintenance_change(MaintenanceChange::Resume)

@@ -5,6 +5,7 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 
+use super::roles::{Choice, Chooses, describe};
 use crate::{
     MONO,
     data::{self, Query},
@@ -117,6 +118,7 @@ pub struct Developer {
     tokens: Entity<Query<data::DevTokens>>,
     remote: Entity<Query<data::Remote>>,
     name: Entity<TextInput>,
+    choice: Choice,
     secret: Option<SharedString>,
     copied: bool,
     installing: bool,
@@ -141,8 +143,11 @@ impl Developer {
         data::refresh::<data::Native>(cx);
         if !crate::place::desktop() {
             data::refresh::<data::DevTokens>(cx);
+            data::watch::<data::Roles, _>(cx);
+            data::watch::<data::Projects, _>(cx);
         }
         Self {
+            choice: Choice::new(""),
             native: data::watch::<data::Native, _>(cx),
             tokens: data::watch::<data::DevTokens, _>(cx),
             remote: data::watch::<data::Remote, _>(cx),
@@ -172,11 +177,12 @@ impl Developer {
             return;
         }
         let api = cx.global::<Session>().api.clone();
+        let grant = self.choice.grant();
         self.pending = true;
         self.problem = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = api.create_dev_token(&name).await;
+            let result = api.create_dev_token_for(&name, &grant).await;
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 match result {
@@ -363,12 +369,12 @@ impl Developer {
         section.into_any_element()
     }
 
-    fn tokens_section(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn tokens_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let address = self.address(cx);
         let tokens = self.tokens.read(cx).data.clone().unwrap_or_default();
         let mut section = div().flex().flex_col().gap_3().child(heading(
             "Developer tokens",
-            Some("The inn command-line tool uses a token to install the apps you're building. A token can only install and remove native apps."),
+            Some("Tokens let the inn command-line tool, CI and scripts use this server. Without a role, a token can deploy and set secrets, and one for the whole cluster can also read logs and install native apps. Tokens can never manage people."),
             theme,
         ));
         if let Some(secret) = self.secret.clone() {
@@ -442,10 +448,12 @@ impl Developer {
             );
         } else {
             let ready = !self.name.read(cx).value().trim().is_empty() && !self.pending;
+            let selects = self.selects(Some(("", "Deploys, no role")), theme, cx);
             section = section.child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_3()
                     .child(
                         div()
@@ -454,6 +462,7 @@ impl Developer {
                             .max_w(px(320.))
                             .child(self.name.clone()),
                     )
+                    .child(selects)
                     .child(
                         button(
                             "create-token",
@@ -483,6 +492,11 @@ impl Developer {
                     .map(|t| format!("Last used {}", day(t)))
                     .unwrap_or_else(|| "Never used".into());
                 let revoke = token.clone();
+                let reach = match (token.roles.is_empty(), &token.project) {
+                    (false, _) => describe(&token.roles),
+                    (true, Some(project)) => format!("Deploys {project}"),
+                    (true, None) => "Whole cluster".to_owned(),
+                };
                 list = list.child(
                     div()
                         .flex()
@@ -510,6 +524,7 @@ impl Developer {
                                         .gap_x_3()
                                         .text_size(px(14.))
                                         .text_color(theme.mist)
+                                        .child(reach)
                                         .child(format!("Made {}", day(token.created_at)))
                                         .child(used),
                                 ),
@@ -534,6 +549,12 @@ impl Developer {
             section = section.child(list);
         }
         section.into_any_element()
+    }
+}
+
+impl Chooses for Developer {
+    fn choice(&mut self) -> &mut Choice {
+        &mut self.choice
     }
 }
 

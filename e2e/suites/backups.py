@@ -77,6 +77,7 @@ def rewind(b):
     back_up(b, "main", writer)
     psql(b, "create table bulk(v int, x text); insert into bulk select i, repeat('x', 300) from generate_series(1, 300000) i; create index on bulk(x, v)")
     psql(b, "insert into t values ('kept')")
+    psql(b, "create extension if not exists vector; create table places(name text, spot vector(3)); insert into places values ('near', '[1,0,1]'), ('far', '[9,9,9]')")
     pause(3)
     at = int(writer.sh("date +%s"))
     pause(3)
@@ -85,7 +86,8 @@ def rewind(b):
     writer.api("POST", "/services/main/database/rewind", {"at": at}, timeout=300)
     until("the database to be back", lambda: psql(b, "select v from t order by v") == "first\nkept", 120)
     check(psql(b, "select count(*) from bulk") == "300000", "going back lost some of the changes before that second")
-    psql(b, "drop table bulk")
+    check(psql(b, "select name from places order by spot <-> '[1,0,0]' limit 1") == "near", "vectors didn't come back")
+    psql(b, "drop table bulk, places")
     psql(b, "insert into t values ('after')")
     settled(b, copies=copies(b))
     if copies(b) > 1:

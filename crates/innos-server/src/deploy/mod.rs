@@ -2,6 +2,7 @@ pub mod address;
 mod backups;
 pub mod container;
 pub mod disks;
+pub mod environments;
 pub mod git;
 pub mod jobs;
 pub mod plan;
@@ -44,6 +45,8 @@ pub struct Spec {
     pub projects: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shares: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub environments: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,6 +281,26 @@ impl Spec {
             .map(|(name, _)| name.as_str())
     }
 
+    pub fn read_clashes(&self, deployed: &BTreeSet<String>) -> Vec<Problem> {
+        self.services
+            .iter()
+            .filter(|(_, service)| {
+                service.database.as_ref().is_some_and(|db| db.engine == Engine::Postgres)
+            })
+            .map(|(name, _)| (name, crate::databases::read_name(name)))
+            .filter(|(name, read)| {
+                self.services.contains_key(read)
+                    && !(deployed.contains(*name) && deployed.contains(read))
+            })
+            .map(|(name, read)| {
+                Problem::service(
+                    &read,
+                    format!("{read} is the address for reading from {name}'s standby. Use another name."),
+                )
+            })
+            .collect()
+    }
+
     fn may_share(&self, project: &str, host: &str) -> bool {
         self.shares
             .get(project)
@@ -420,6 +443,16 @@ pub struct GithubTrust {
     pub audience: String,
     #[serde(default = "default_branches")]
     pub branches: Vec<String>,
+    #[serde(default)]
+    pub environments: BTreeMap<String, Vec<String>>,
+}
+
+impl GithubTrust {
+    pub fn branches_for(&self, environment: Option<&str>) -> &[String] {
+        environment
+            .and_then(|name| self.environments.get(name))
+            .unwrap_or(&self.branches)
+    }
 }
 
 fn default_audience() -> String {
@@ -443,6 +476,8 @@ struct RawProject {
     members: BTreeSet<String>,
     #[serde(default)]
     shares: Vec<String>,
+    #[serde(default)]
+    environments: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -693,6 +728,7 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
         .map(|d| d.keys().cloned().collect())
         .unwrap_or_default();
     let mut members: BTreeMap<String, toml::value::Array> = BTreeMap::new();
+    let mut environments: BTreeMap<String, toml::value::Array> = BTreeMap::new();
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for section in PROJECT_SECTIONS {
         for name in merged
@@ -718,6 +754,14 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
             }
         };
         for (section, entries) in file {
+            if section == environments::SECTION {
+                let names = environments::listed(source);
+                if !names.is_empty() {
+                    let names = names.into_iter().map(toml::Value::String).collect();
+                    environments.insert(project.clone(), names);
+                }
+                continue;
+            }
             if section == "logins" {
                 add_logins(
                     &mut merged,
@@ -778,10 +822,15 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
     if let Some(declared) = merged.get_mut("projects").and_then(|p| p.as_table_mut()) {
         for (project, entry) in declared.iter_mut() {
             if let Some(entry) = entry.as_table_mut() {
-                match members.remove(project) {
-                    Some(names) => entry.insert("members".into(), toml::Value::Array(names)),
-                    None => entry.remove("members"),
-                };
+                for (key, found) in [
+                    ("members", &mut members),
+                    (environments::SECTION, &mut environments),
+                ] {
+                    match found.remove(project) {
+                        Some(names) => entry.insert(key.into(), toml::Value::Array(names)),
+                        None => entry.remove(key),
+                    };
+                }
             }
         }
     }
@@ -1073,15 +1122,25 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
     if let Some(RawTrust {
         github: Some(github),
     }) = &file.deploy
-        && (github.owners.is_empty() || github.branches.is_empty() || github.audience.is_empty())
+        && (github.owners.is_empty()
+            || github.branches.is_empty()
+            || github.audience.is_empty()
+            || github.environments.values().any(Vec::is_empty))
     {
         problems.push(Problem::file(
             "[deploy.github] needs at least one owner and branch, and an audience that isn't empty. List owners with their GitHub ID, like owners = { acme = 1234 }.",
         ));
     }
+    let mut environments: BTreeSet<String> = file
+        .deploy
+        .iter()
+        .filter_map(|trust| trust.github.as_ref())
+        .flat_map(|github| github.environments.keys().cloned())
+        .collect();
     let mut projects = BTreeMap::new();
     let mut shares: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (name, project) in file.projects {
+        environments.extend(project.environments);
         for host in project.shares {
             let host = host.trim().to_lowercase();
             if address::valid_host(&host) {
@@ -1106,6 +1165,7 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
         jobs,
         projects,
         shares,
+        environments,
     };
     let mut tokens: BTreeMap<(Option<&str>, &str), &str> = BTreeMap::new();
     for (name, service) in &spec.services {
@@ -1977,6 +2037,7 @@ mod tests {
                 owners: BTreeMap::from([("acme".to_owned(), 7)]),
                 audience: "innos".into(),
                 branches: vec!["main".into()],
+                environments: BTreeMap::new(),
             }
         );
         let shop = "[services.api]\nbackground = true\nimage = 'api'\ndatabases = { main = 'shop' }\n\n\
@@ -2708,6 +2769,20 @@ mod tests {
 
     fn on(name: &str, domain: &str, more: &str) -> String {
         format!("[services.{name}]\nimage = 'a'\nport = 80\ndomains = ['{domain}']\n{more}\n")
+    }
+
+    #[test]
+    fn nothing_new_takes_the_address_for_reads() {
+        let source = |engine: &str| {
+            format!("[databases.main]\nengine = '{engine}'\n[services.main-read]\nimage = 'a'\n")
+        };
+        let spec = parse_toml(&source("postgres")).unwrap();
+        let clashes = spec.read_clashes(&BTreeSet::new());
+        assert_eq!(clashes[0].service.as_deref(), Some("main-read"));
+        let before = ["main".to_owned(), "main-read".to_owned()].into();
+        assert!(spec.read_clashes(&before).is_empty());
+        let spec = parse_toml(&source("redis")).unwrap();
+        assert!(spec.read_clashes(&BTreeSet::new()).is_empty());
     }
 
     #[test]

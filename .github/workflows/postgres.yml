@@ -1,0 +1,62 @@
+name: Postgres images
+
+on:
+  workflow_dispatch:
+    inputs:
+      pgvector:
+        description: The pgvector package to add, from apt.postgresql.org
+        required: true
+        default: 0.8.7-2.pgdg13+1
+
+permissions:
+  contents: read
+
+concurrency: postgres-images
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: publish
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        base:
+          - postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+          - postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+          - postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build, publish and print the digest for databases.rs
+        env:
+          BASE: ${{ matrix.base }}
+          PGVECTOR: ${{ inputs.pgvector }}
+        run: |
+          tag="${BASE#postgres:}"
+          image="ghcr.io/innatical/postgres:${tag%@*}-vector${PGVECTOR%%-*}"
+          docker buildx build docker/postgres \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg BASE="$BASE" --build-arg PGVECTOR="$PGVECTOR" \
+            --label org.opencontainers.image.source=https://github.com/innatical/os \
+            --tag "$image" --push --metadata-file "$RUNNER_TEMP/built.json"
+          pinned="$image@$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/built.json")"
+          name="innos-check-$$"
+          docker run --detach --name "$name" -e POSTGRES_PASSWORD=check "$pinned"
+          for _ in $(seq 60); do docker exec "$name" pg_isready -h 127.0.0.1 && break; sleep 1; done
+          docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
+            -c "create role owner" -c "create database shop owner owner" \
+            -c "\connect shop" -c "set role owner" -c "create extension vector" \
+            -c "select '[1,2,3]'::vector <-> '[1,2,4]'::vector"
+          echo "\`$pinned\`" >> "$GITHUB_STEP_SUMMARY"

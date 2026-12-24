@@ -541,14 +541,17 @@ impl Deploy {
                     .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Run your stack across the cluster"))
                     .child(div().text_color(theme.mist).child("A deploy file lists your services and where they run. The cluster keeps it that way, moves them when a server goes down, and shows everything here. Background services stay off the desktop.")),
             )
-            .child(
+            .child(if !crate::launch::may("deploy", cx) {
+                hint("Nothing is deployed yet. An admin can start here.", theme).into_any_element()
+            } else {
                 div()
                     .grid()
                     .grid_cols(2)
                     .gap_3()
                     .child(choice("start-git", "code-branch", "Deploy from a git repository", "Every new commit on your branch goes out by itself, and services are built from your code.").on_click(cx.listener(|this, _, _, cx| this.git(cx))))
-                    .child(choice("start-upload", "file-arrow-up", "Upload a deploy file", "Review what changes, then deploy. Upload a new version whenever you like.").on_click(cx.listener(|this, _, _, cx| this.upload(cx)))),
-            )
+                    .child(choice("start-upload", "file-arrow-up", "Upload a deploy file", "Review what changes, then deploy. Upload a new version whenever you like.").on_click(cx.listener(|this, _, _, cx| this.upload(cx))))
+                    .into_any_element()
+            })
             .child(div().p_4().rounded_2xl().bg(theme.foreground.alpha(0.05)).font_family(MONO).text_size(px(12.)).line_height(px(20.)).text_color(theme.mist).children(example.lines().map(|l| div().whitespace_nowrap().child(if l.is_empty() { " ".to_owned() } else { l.to_owned() }))))
             .into_any_element()
     }
@@ -606,7 +609,16 @@ impl Deploy {
             (Route::Settings, "sliders", "Settings", None),
         ];
         let mut nav: Vec<AnyElement> = Vec::new();
+        let (deploys, sees) = (crate::launch::may("deploy", cx), crate::launch::may("see", cx));
         for (route, glyph, name, badge) in top {
+            let shown = match route {
+                Route::Settings => deploys,
+                Route::Traffic | Route::Source => sees,
+                _ => true,
+            };
+            if !shown {
+                continue;
+            }
             let current = self.route == route;
             let mut el = nav_item(cx.entity_id(), name, glyph, current, theme, cx);
             if let Some(badge) = badge {

@@ -11,6 +11,7 @@ pub mod inn;
 mod keychain;
 mod logs;
 mod overview;
+mod roles;
 mod saved;
 mod sdk;
 pub mod secret;

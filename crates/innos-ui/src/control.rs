@@ -275,6 +275,10 @@ fn run(act: fn(&api::Api) -> PowerCall, cx: &mut App) {
     cx.foreground_executor().spawn(act(&api)).detach();
 }
 
+fn dismisses(cx: &App) -> bool {
+    !crate::launch::limited(cx) || crate::launch::may("operate", cx)
+}
+
 fn card(theme: &Theme) -> gpui::Div {
     let fill = if theme.dark { theme.panel.alpha(0.94) } else { Color::WHITE.alpha(0.92) };
     div()
@@ -465,17 +469,17 @@ impl ControlCenter {
                     })
                     .child(div().mt_1().text_size(px(12.)).text_color(theme.mist).child(footer.join(" · "))),
             )
-            .child(
+            .children(dismisses(cx).then(|| {
                 icon_button(SharedString::from(format!("cc-dismiss-{}", notice.id)), "xmark", theme)
                     .flex_none()
-                    .on_click(cx.listener(move |this, _, window, cx| this.emit(event.clone(), window, cx))),
-            )
+                    .on_click(cx.listener(move |this, _, window, cx| this.emit(event.clone(), window, cx)))
+            }))
             .into_any_element()
     }
 
     fn notifications(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let notices = &self.state.notices;
-        let clear = (!notices.is_empty()).then(|| {
+        let clear = (!notices.is_empty() && dismisses(cx)).then(|| {
             div()
                 .id("cc-clear")
                 .text_size(px(13.))

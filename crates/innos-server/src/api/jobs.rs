@@ -9,7 +9,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Admin, AppState};
+use super::{
+    Admin, AppState, May, needs,
+    scope::{On, Sees, Somewhere},
+};
 use crate::deploy::{
     Container, Reading,
     jobs::{self, Overlap},
@@ -33,15 +36,19 @@ async fn deployed(state: &AppState) -> Result<(Reading, crate::cluster::DeploySt
     Ok((state.cluster.read_deploy(&deploy), deploy))
 }
 
-async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+async fn list(
+    State(state): State<AppState>,
+    Somewhere(who, _): Somewhere<needs::See>,
+) -> Result<Json<Value>> {
     let (reading, deploy) = deployed(&state).await?;
     let spec = reading.or_default();
-    Ok(Json(jobs::view(&spec, &deploy, innos::now())))
+    let view = jobs::view(&spec, &deploy, innos::now());
+    Ok(Json(Sees::of(&state, &who).await.jobs(view)))
 }
 
 async fn run_now(
     State(state): State<AppState>,
-    _: Admin,
+    _: On<needs::Operate>,
     Path(job): Path<String>,
 ) -> Result<Json<jobs::Run>> {
     let (reading, deploy) = deployed(&state).await?;
@@ -130,7 +137,7 @@ async fn start(
 
 async fn status(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::See>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     Ok(Json(state.services.run_status(&id).await?))

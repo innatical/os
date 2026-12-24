@@ -57,7 +57,7 @@ inn os exec api -- cat /var/lib/acme/export.csv > export.csv
 
 It picks a healthy copy. Use `--on <server>` or `--copy <number>` to choose one yourself, and `--part <name>` for a service made of several containers. `inn` ends with the same exit code as the command, so it works in scripts too.
 
-Only admins can do this, because a session can read the service's secrets. The server's own log records who opened one, where and when, but not what they typed.
+Only admins and people whose [role](people.md#roles) lets them run commands can do this, because a session can read the service's secrets. The [audit log](people.md#the-audit-log) records who opened one, where and when, but not what they typed.
 
 ## In scripts and CI
 
@@ -69,7 +69,16 @@ inn os tokens create ci
 
 Set `INNOS_SERVER` to the server's address and `INNOS_TOKEN` to the token. If the server uses its own certificate, set `INNOS_FINGERPRINT` as well, which that command prints along with the token.
 
-A token can deploy, read logs and install native apps. It can't change servers, people or backups. Add `--project <name>` to limit it to a single [project](projects.md), which is the better choice whenever it's enough.
+A token can deploy, set secrets, read logs and install native apps. Add `--project <name>` to only let it deploy a single [project](projects.md), which is the better choice whenever it's enough.
+
+For anything else, give the token a [role](people.md#roles):
+
+```sh
+inn os tokens create dashboard --role viewer
+inn os tokens create nightly --role operator --project shop
+```
+
+No token can manage people, whatever its role allows. If the server is on innaticalCloud, use its own address or its [tailnet name](tailscale.md) for a token with a role, because the innaticalCloud address only lets tokens deploy.
 
 ## Calling the API
 

@@ -33,6 +33,7 @@ use crate::{
 use innos::{
     accounts::Accounts,
     api::CloudUser,
+    auth::LIMITED,
     error::{AppError, Result},
     store::{Mode, Store, User},
 };
@@ -294,6 +295,9 @@ impl Gate {
         let strict = port.is_none() && !ask.method.is_safe();
         if !same_origin(&ask, host) || (strict && !ask.headers.contains_key(header::ORIGIN)) {
             return Ok(page(StatusCode::FORBIDDEN, "Cross-site request refused"));
+        }
+        if user.0.role == LIMITED && (service.is_some() || ask.uri.path().starts_with(EMBED)) {
+            return Ok(page(StatusCode::FORBIDDEN, "Limited accounts can't open services"));
         }
         if let Some(name) = ask.uri.path().strip_prefix(EMBED)
             && service.is_none()

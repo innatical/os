@@ -88,6 +88,10 @@ fn answer(ask: &Ask, world: &mut World, base: &str) -> (u16, String, Value) {
             { "id": "p1", "name": "Sam", "role": "standard", "account": "sam" },
         ] }),
         ),
+        ("GET", "/api/roles") => plain(
+            200,
+            json!({ "roles": [], "permissions": [], "people": {} }),
+        ),
         ("PUT", "/api/people/p1") if world.visits < world.recent => {
             plain(403, json!({ "error": "reauthentication_required" }))
         }

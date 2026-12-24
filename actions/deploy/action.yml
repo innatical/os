@@ -10,6 +10,9 @@ inputs:
   file:
     description: The project's deploy file.
     default: innos.toml
+  environment:
+    description: Which of the file's environments to deploy, like staging. Leave it out for production.
+    default: ""
   audience:
     description: The audience the cluster expects in GitHub's identity token.
     default: innos
@@ -35,6 +38,7 @@ runs:
       env:
         INNOS_SERVER: ${{ inputs.server }}
         INNOS_FILE: ${{ inputs.file }}
+        INNOS_ENVIRONMENT: ${{ inputs.environment }}
         INNOS_AUDIENCE: ${{ inputs.audience }}
         INNOS_PIN: ${{ inputs.pin-images }}
         INNOS_WAIT: ${{ inputs.wait }}

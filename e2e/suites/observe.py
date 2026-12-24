@@ -1,9 +1,9 @@
-"""Alerts, webhooks and metrics."""
+"""Alerts, webhooks, metrics, roles and the audit log."""
 
 import hashlib
 import hmac
 
-from bed import check, until
+from bed import PASSWORD, check, until
 from suites._shared import client, pause, suite, web
 
 LAYOUTS = ["standalone", "single", "pair"]
@@ -76,6 +76,39 @@ def cluster_metrics(bed):
     until("every server to be in the metrics", lambda: all(s.hostname in page() for s in bed.servers.values()), 60)
     ups = [l for l in page().splitlines() if l.startswith("innos_service_up") and '"web"' in l]
     check(len(ups) == min(2, bed.layout.workers) and all(l.endswith(" 1") for l in ups), f"web's metrics are {ups}")
+
+
+@scenario("roles, tokens and the audit log work on every server", lambda layout: layout.cluster and len(layout.servers) > 1)
+def roles(bed):
+    bed.deploy(web(health=False) + "\n[projects.shop]\n")
+    bed.main.api("PUT", "/dev/projects/shop", {"source": client("cart")})
+    until("the project to run", lambda: bed.where("cart"), 120)
+    password = "a password for the test"
+    bed.main.api("POST", "/people", {"username": "kit", "password": password, "role": "limited", "confirm": PASSWORD})
+    kit = next(p["id"] for p in bed.main.api("GET", "/people")["people"] if p["name"] == "kit")
+    bed.main.api("PUT", f"/people/{kit}/roles", {"roles": [{"role": "developer", "project": "shop"}]})
+    made = bed.main.api("POST", "/dev/tokens", {"name": "watcher", "roles": [{"role": "viewer", "project": "shop"}]})
+    other = next(s for s in bed.servers.values() if s is not bed.main)
+
+    def sign_in():
+        reply = other.request("POST", "/api/login", {"username": "kit", "password": password})
+        return reply.json["token"] if reply.status == 200 else None
+
+    session = until("kit to reach the other server", sign_in, 60)
+    for who in (session, made["secret"]):
+        seen = until("the roles to reach the other server", lambda: other.request("GET", "/api/dev/deploy", token=who).status == 200
+                     and other.api("GET", "/dev/deploy", token=who), 60)
+        check([item["name"] for item in seen["items"]] == ["cart"], f"they see {seen['items']}")
+    other.api("PUT", "/deploy/services/cart/secrets/KEY", {"value": "hush"}, token=session)
+    other.api("PUT", "/deploy/services/web/secrets/KEY", {"value": "hush"}, token=session, want=403)
+    other.api("PUT", "/dev/projects/shop", {"source": client("cart")}, token=made["secret"], want=403)
+    log = bed.main.api("GET", "/audit?who=kit")
+    check(not log["unreachable"], f"the log is missing {log['unreachable']}")
+    kept = {(e["action"], e["target"], e["result"]) for e in log["entries"]}
+    check({("Set a secret", "KEY for cart", "done"), ("Set a secret", "KEY for web", "refused")} <= kept, f"the log has {kept}")
+    bed.main.api("DELETE", f"/people/{kit}")
+    until("kit to lose access everywhere", lambda: other.request("GET", "/api/deploy", token=session).status == 401, 60)
+    bed.main.api("DELETE", f"/dev/tokens/{made['token']['id']}")
 
 
 @scenario("a server going offline alerts and resolves, even with nothing on it", lambda layout: layout.fails_over)

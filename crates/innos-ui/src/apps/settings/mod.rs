@@ -20,6 +20,8 @@ mod sound;
 mod system_updates;
 mod tailscale;
 mod alerts;
+mod audit;
+mod roles;
 pub mod bluetooth;
 mod updates;
 
@@ -78,6 +80,7 @@ enum Section {
     Cloud,
     Tailscale,
     Alerts,
+    Audit,
     Account,
     Developer,
 }
@@ -105,7 +108,7 @@ impl Group {
 
 type Entry = (Section, &'static str, &'static str, Group, bool, bool);
 
-const SECTIONS: [Entry; 22] = [
+const SECTIONS: [Entry; 23] = [
     (Section::About, "About", "laptop", Group::System, false, true),
     (Section::Network, "Wi-Fi and network", "wifi", Group::System, false, true),
     (Section::Bluetooth, "Bluetooth", "bluetooth", Group::System, false, true),
@@ -125,6 +128,7 @@ const SECTIONS: [Entry; 22] = [
     (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
     (Section::Servers, "Servers", "server", Group::System, true, false),
     (Section::Alerts, "Alerts", "triangle-exclamation", Group::System, true, false),
+    (Section::Audit, "Audit log", "list", Group::System, true, false),
     (Section::Cloud, "innaticalCloud", "cloud", Group::Advanced, true, false),
     (Section::Tailscale, "Tailscale", "link", Group::Advanced, true, false),
     (Section::Developer, "Developer", "code", Group::Advanced, true, false),
@@ -160,6 +164,7 @@ pub struct Settings {
     innatical_id: Option<InnaticalIdLink>,
     tailscale: Option<Entity<tailscale::Tailscale>>,
     alerts: Option<Entity<alerts::Alerts>>,
+    audit: Option<Entity<audit::Audit>>,
     width: Width,
 }
 
@@ -219,6 +224,7 @@ impl Settings {
             innatical_id: None,
             tailscale: None,
             alerts: None,
+            audit: None,
             width: Width::default(),
         };
         this.load(cx);
@@ -235,7 +241,7 @@ impl Settings {
             let admin = status
                 .as_ref()
                 .and_then(|s| s.user.as_ref())
-                .is_none_or(|u| u.role != "standard");
+                .is_none_or(|u| u.role == "admin");
             let pro = if admin {
                 api.edition().await.is_ok_and(|e| e.edition != "home")
             } else {
@@ -266,7 +272,21 @@ impl Settings {
         self.status
             .as_ref()
             .and_then(|s| s.user.as_ref())
-            .is_none_or(|u| u.role != "standard")
+            .is_none_or(|u| u.role == "admin")
+    }
+
+    /// Whether someone's roles let them into a section that's otherwise for admins.
+    fn may_open(&self, section: Section) -> bool {
+        let permission = match section {
+            Section::People => "people",
+            Section::Updates => "servers",
+            Section::Audit => "audit",
+            _ => return false,
+        };
+        self.status
+            .as_ref()
+            .and_then(|s| s.reach.as_ref())
+            .is_some_and(|reach| reach.may(permission))
     }
 
     fn cloud(&self) -> bool {
@@ -302,11 +322,11 @@ impl Settings {
             .iter()
             .map(|entry| if entry.0 == Section::Cloud && !server { &DESKTOP_ACCOUNT } else { entry })
             .filter(|(section, _, _, _, admin, desktop_only)| {
-                if (*admin && !self.admin()) || (*desktop_only && !self.on_desktop) {
+                if (*admin && !self.admin() && !self.may_open(*section)) || (*desktop_only && !self.on_desktop) {
                     return false;
                 }
                 match section {
-                    Section::Apps | Section::Backups | Section::Tailscale | Section::Alerts if !server => false,
+                    Section::Apps | Section::Backups | Section::Tailscale | Section::Alerts | Section::Audit if !server => false,
                     Section::Servers => server && self.pro,
                     Section::Cloud => self.cloud() || !server || self.local(),
                     Section::Account => !self.cloud() || !self.admin() || self.local(),
@@ -339,6 +359,7 @@ impl Settings {
             Section::Account => self.load_innatical_id(cx),
             Section::Tailscale => refresh(&self.tailscale, cx, tailscale::Tailscale::refresh),
             Section::Alerts => refresh(&self.alerts, cx, alerts::Alerts::refresh),
+            Section::Audit => refresh(&self.audit, cx, audit::Audit::refresh),
             _ => {}
         }
     }
@@ -696,6 +717,7 @@ impl Render for Settings {
             Some(Section::Cloud) => self.cloud_page(&theme, cx),
             Some(Section::Tailscale) => page(&mut self.tailscale, cx, tailscale::Tailscale::new),
             Some(Section::Alerts) => page(&mut self.alerts, cx, alerts::Alerts::new),
+            Some(Section::Audit) => page(&mut self.audit, cx, audit::Audit::new),
             Some(Section::Updates) => self
                 .updates
                 .get_or_insert_with(|| cx.new(Updates::new))

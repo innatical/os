@@ -56,9 +56,23 @@ pub const FEATURES: &[Feature] = &[
         name: "dns",
         used: |spec| spec.services.values().any(|s| s.dns.is_some()),
     },
+    Feature {
+        name: "environments",
+        used: |spec| !spec.environments.is_empty(),
+    },
+    Feature {
+        name: READ_ADDRESSES,
+        used: |_| false,
+    },
+    Feature {
+        name: ROLES,
+        used: |_| false,
+    },
 ];
 
 pub const STACKED_COPIES: &str = "stacked-copies";
+pub const READ_ADDRESSES: &str = "read-addresses";
+pub const ROLES: &str = "roles";
 
 pub fn known() -> Vec<String> {
     FEATURES.iter().map(|f| f.name.to_owned()).collect()

@@ -24,6 +24,22 @@ use crate::{
 
 pub const ADMIN: &str = "admin";
 pub const STANDARD: &str = "standard";
+/// Someone who only gets what their roles allow, without files, a terminal or a desktop.
+pub const LIMITED: &str = "limited";
+const TOKEN_ID: &str = "token:";
+
+/// The id that stands for a token wherever a person's would.
+pub fn token_id(token: &str) -> String {
+    format!("{TOKEN_ID}{token}")
+}
+
+pub fn token_of(user: &User) -> Option<&str> {
+    user.id.strip_prefix(TOKEN_ID)
+}
+
+pub fn is_token(user: &User) -> bool {
+    token_of(user).is_some()
+}
 const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// The account a live USB is used as. It has no password, so only the screen can sign in to it.
@@ -172,6 +188,8 @@ impl Auth {
             .await?;
         if role == ADMIN {
             self.accounts.allow_admin(username, false)?;
+        } else if role == LIMITED {
+            self.accounts.set_login(username, false).await?;
         }
         self.store
             .create_user(username, &hash, role)

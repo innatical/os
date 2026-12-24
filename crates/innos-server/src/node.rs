@@ -8,10 +8,12 @@ use std::{
 
 use axum::extract::FromRef;
 use innos::{
-    api::{Boxed, Role, Server, Standing},
+    api::{Asked, Boxed, Role, Server, Standing},
     auth::ADMIN,
     cloud::{GrantedKeys, VaultGrant, VaultWrap},
     error::Result,
+    roles::{Caller, Reach},
+    store::User,
     vault::{Link, NAMED, PERSON, Vaults, hybrid::Public},
 };
 
@@ -90,6 +92,51 @@ impl Role for Hooks {
                     .and_then(|summary| serde_json::to_value(summary).ok()),
             }
         })
+    }
+
+    fn takes_roles(&self) -> Boxed<'_, Result<()>> {
+        Box::pin(async {
+            let behind = self
+                .cluster
+                .lacking(&[crate::deploy::reading::ROLES].into())
+                .await;
+            if behind.is_empty() {
+                return Ok(());
+            }
+            Err(crate::failed::behind_on(
+                "Not every server knows about roles yet.",
+                &behind,
+            ))
+        })
+    }
+
+    fn reach<'a>(&'a self, server: &'a Server, user: &'a User) -> Boxed<'a, Result<Reach>> {
+        Box::pin(crate::roles::reach(server.auth.store(), user))
+    }
+
+    fn token_caller<'a>(
+        &'a self,
+        server: &'a Server,
+        token: &'a str,
+    ) -> Boxed<'a, Result<Option<Caller>>> {
+        Box::pin(async move {
+            let store = server.auth.store();
+            match crate::access::dev_token(store, token).await? {
+                Some(token) => crate::roles::token_caller(store, token).await.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn person_removed<'a>(&'a self, server: &'a Server, name: &'a str) -> Boxed<'a, Result<()>> {
+        Box::pin(async move {
+            let subject = name.trim().to_lowercase();
+            crate::roles::set_grants(server.auth.store(), &subject, &[]).await
+        })
+    }
+
+    fn audit(&self, asked: Asked) -> Boxed<'_, ()> {
+        Box::pin(crate::audit::asked(self.remote.store(), asked))
     }
 
     fn linked(&self) -> Option<&dyn innos::api::Linked> {

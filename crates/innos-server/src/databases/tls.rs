@@ -36,15 +36,24 @@ pub fn issue(service: &str, ca_key: &str) -> Result<(String, String)> {
         KeyPair::from_pem(ca_key).map_err(AppError::internal)?,
     );
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(AppError::internal)?;
-    let mut params =
-        CertificateParams::new(vec![service.to_owned(), super::address(service)])
-            .map_err(AppError::internal)?;
+    let reads = super::read_name(service);
+    let mut params = CertificateParams::new(vec![
+        service.to_owned(),
+        super::address(service),
+        super::address(&reads),
+        reads,
+    ])
+    .map_err(AppError::internal)?;
     let mut name = DistinguishedName::new();
     name.push(DnType::CommonName, super::address(service));
     params.distinguished_name = name;
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params.signed_by(&key, &issuer).map_err(AppError::internal)?;
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+pub fn issued_id(ca_cert: &str) -> String {
+    format!("{}{}", issuer_id(ca_cert), super::READS)
 }
 
 pub fn issuer_id(ca_cert: &str) -> String {
@@ -77,7 +86,7 @@ mod tests {
         .build()
         .unwrap();
         let leaf = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
-        for name in ["main", "main.innos"] {
+        for name in ["main", "main.innos", "main-read", "main-read.innos"] {
             verifier
                 .verify_server_cert(
                     &leaf,

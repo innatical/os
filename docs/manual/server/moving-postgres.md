@@ -11,7 +11,7 @@ The old server needs:
 - a superuser login,
 - a way for your cluster to reach it, like your tailnet.
 
-Any extensions the old database uses have to be available in the new one too.
+Any extensions the old database uses have to be available in the new one too. innaticalOS has the ones that come with Postgres, like `pg_trgm`, `pgcrypto`, `hstore` and `postgres_fdw`, and it has [pgvector](https://github.com/pgvector/pgvector), which is called `vector`. PostGIS isn't available.
 
 Don't change the schema on the old server until the move is over. Changes to tables themselves aren't copied.
 

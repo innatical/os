@@ -322,6 +322,9 @@ impl Render for GroupPage {
                     .child("Nothing matches."),
             );
         }
+        let operates = items
+            .iter()
+            .all(|item| crate::launch::may_in("operate", item.project.as_deref(), cx));
         div()
             .flex()
             .flex_col()
@@ -357,7 +360,7 @@ impl Render for GroupPage {
                                     )),
                             ),
                     )
-                    .child(
+                    .children(operates.then(|| {
                         button("restart-all", "", Variant::Outline, Size::Small, &theme)
                             .disabled(self.pending)
                             .child(
@@ -382,8 +385,8 @@ impl Render for GroupPage {
                                         Ok(Done::Nothing)
                                     });
                                 }))
-                            }),
-                    ),
+                            })
+                    })),
             )
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .child(controls)

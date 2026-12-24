@@ -865,7 +865,7 @@ impl Files {
     fn admin(&self, cx: &gpui::App) -> bool {
         data::query_ref::<data::Status>(cx)
             .and_then(|s| s.user.clone())
-            .is_none_or(|u| u.role != "standard")
+            .is_none_or(|u| u.role == "admin")
     }
 
     fn load_places(&mut self, cx: &mut Context<Self>) {

@@ -109,6 +109,18 @@ def other_version(bed):
     bed.deploy(full(bed))
 
 
+NEAREST = "select name from places order by spot <-> '[1,0,0]' limit 1"
+
+
+@scenario("a service can store vectors and search them")
+def vectors(bed):
+    psql(bed, "create extension if not exists vector; create table if not exists places(name text, spot vector(3)); "
+              "create index on places using hnsw (spot vector_l2_ops); insert into places values ('near', '[1,0,1]'), ('far', '[9,9,9]')")
+    check(psql(bed, NEAREST) == "near", "the search found the wrong row")
+    if copies(bed) > 1:
+        until("the standby to search too", lambda: bed.standby("main").sql("main", NEAREST, inside="shop") == "near", 30)
+
+
 @scenario("both copies hold the same data", many)
 def replicates(bed):
     settled(bed)
@@ -116,6 +128,51 @@ def replicates(bed):
     until("the standby to have it", lambda: bed.standby("main").sql("main", "select count(*) from users where id = 3", inside="shop") == "1", 30)
     check(bed.standby("main").sql("main", "select pg_is_in_recovery()") == "t", "the standby takes writes")
     check(bed.writer("main").sql("main", "select sync_state from pg_stat_replication") == "sync", "it isn't synchronous")
+
+
+def read(bed, query, check=True):
+    return psql(bed, query, url="$DATABASE_READ_URL", check=check)
+
+
+@scenario("reads go to the standby, which refuses writes", many)
+def reads(bed):
+    settled(bed)
+    until("reads to reach the standby", lambda: read(bed, "select pg_is_in_recovery()", check=False) == "t", 30)
+    check(psql(bed, "select pg_is_in_recovery()") == "f", "writes don't reach the writer")
+    read(bed, "insert into users values (9, 'eve', '')", check=False)
+    read(bed, "set default_transaction_read_only = off; insert into users values (9, 'eve', '')", check=False)
+    check(psql(bed, "select count(*) from users where id = 9") == "0", "something was written through the read address")
+    out = bed.where("stranger")[0].inside("stranger", "pg_isready -h main-read.innos -t 5", check=False)
+    check("accepting" not in out, f"a service that isn't listed got {out}")
+    standby = bed.standby("main")
+    standby.sql("main", "select pg_wal_replay_pause()")
+    try:
+        psql(bed, "update users set name = name")
+        until("reads to go to the writer while the standby is behind", lambda: read(bed, "select pg_is_in_recovery()", check=False) == "f", 90)
+    finally:
+        standby.sql("main", "select pg_wal_replay_resume()")
+    until("reads to go back to the standby", lambda: read(bed, "select pg_is_in_recovery()", check=False) == "t", 60)
+
+
+@scenario("with one copy, reads go to it", lambda layout: layout.workers == 1)
+def reads_alone(bed):
+    check(read(bed, "select pg_is_in_recovery()") == "f", "reads don't work without a standby")
+
+
+@scenario("a read connection never lives on into a writer", many)
+def reads_closed(bed):
+    settled(bed)
+    after = bed.standby("main")
+    until("reads to reach the standby", lambda: read(bed, "select pg_is_in_recovery()", check=False) == "t", 30)
+    where = bed.where("client")[0]
+    held = "(echo 'select pg_is_in_recovery();'; sleep 45; echo \"insert into users values (99, 'late', '');\") | psql \"$DATABASE_READ_URL\" -AtqX > /tmp/held 2>&1; echo closed >> /tmp/held"
+    where.inside("client", f"nohup sh -c '{held.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}' > /dev/null 2>&1 &")
+    until("the connection to open", lambda: where.inside("client", "cat /tmp/held", check=False).startswith("t"), 20)
+    bed.main.api("POST", "/deploy/databases/main/switch", {"server": bed.id(after.name)})
+    until("the writer to change", lambda: bed.writer("main") is after, 60)
+    until("the connection to end", lambda: "closed" in where.inside("client", "cat /tmp/held"), 60)
+    check(psql(bed, "select count(*) from users where id = 99") == "0", "a read connection wrote after the takeover")
+    settled(bed)
 
 
 def ledger(bed, seconds):
@@ -154,6 +211,7 @@ def restored(bed):
     check(reply.status == 409 and writer.name in reply.text, f"restoring on the standby answered {reply}")
     writer.api("POST", f"/services/main/backups/{id}/restore")
     until("the app to see it", lambda: psql(bed, "select v from kept") == "1", 60)
+    check(psql(bed, NEAREST) == "near", "vectors didn't come back")
     until("the standby to have it too", lambda: standby.sql("main", "select v from kept", inside="shop") == "1", 120)
     bed.replicating("main")
     psql(bed, "update kept set v = 3")
@@ -192,6 +250,7 @@ def writer_killed(bed):
     until("the standby to take over", lambda: bed.writer("main", standby) is standby, 60)
     pause(25)
     none_lost(bed, seen, 45, via=standby)
+    check(standby.sql("main", NEAREST, inside="shop") == "near", "vectors can't be searched after the takeover")
     writer.start()
     until("every server to be up", lambda: all(m["health"] == "up" for m in bed.members()), 120)
     settled(bed)

@@ -12,7 +12,11 @@ use hyper::{Request, body::Bytes, header};
 use serde::Deserialize;
 use tokio::time::timeout;
 
-use crate::{cluster::Repository, deploy::GithubTrust, node::Node};
+use crate::{
+    cluster::Repository,
+    deploy::{GithubTrust, environments},
+    node::Node,
+};
 use innos::error::{AppError, Result};
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -92,9 +96,10 @@ pub fn may_deploy(
             owner.name
         )));
     }
+    let main = base(project, repository);
     let other = repositories
         .iter()
-        .find(|(name, owner)| owner.id == repository.id && *name != project);
+        .find(|(name, owner)| owner.id == repository.id && base(name, owner) != main);
     if let Some((other, _)) = other {
         return Err(crate::failed::repository(format!(
             "The {} repository already deploys {other}. If it was renamed, run `inn os deploy forget-repository {other}` to let it deploy {project} instead. {other} keeps running until you remove it.",
@@ -104,7 +109,54 @@ pub fn may_deploy(
     Ok(())
 }
 
-pub async fn project_for(server: &Node, token: &str) -> Result<(String, Repository)> {
+fn base<'a>(project: &'a str, repository: &Repository) -> &'a str {
+    repository
+        .environment
+        .as_deref()
+        .and_then(|environment| environments::base(project, environment))
+        .unwrap_or(project)
+}
+
+#[derive(Clone, Debug)]
+pub struct Workflow {
+    pub project: String,
+    pub repository: Repository,
+    branch: String,
+    trust: GithubTrust,
+    repositories: BTreeMap<String, Repository>,
+}
+
+impl Workflow {
+    pub fn may(&self, project: &str) -> Result<Repository> {
+        let environment = match project.strip_prefix(&self.project) {
+            Some("") => None,
+            Some(rest) => match rest.strip_prefix('-') {
+                Some(environment) if !environment.is_empty() => Some(environment.to_owned()),
+                _ => return Err(wrong_project()),
+            },
+            None => return Err(wrong_project()),
+        };
+        if !self
+            .trust
+            .branches_for(environment.as_deref())
+            .contains(&self.branch)
+        {
+            return Err(untrusted());
+        }
+        let repository = Repository {
+            environment,
+            ..self.repository.clone()
+        };
+        may_deploy(&self.repositories, project, &repository)?;
+        Ok(repository)
+    }
+}
+
+pub fn wrong_project() -> AppError {
+    AppError::Api(StatusCode::FORBIDDEN, "wrong_project")
+}
+
+pub async fn workflow(server: &Node, token: &str) -> Result<Workflow> {
     let deployed = server
         .cluster
         .deploy_state()
@@ -114,9 +166,14 @@ pub async fn project_for(server: &Node, token: &str) -> Result<(String, Reposito
     let trust = crate::deploy::github_trust(deployed.cluster_file()).ok_or_else(untrusted)?;
     let kid = header(token)?.kid;
     let keys = keys(server, &kid).await?;
-    let (project, repository) = verify(token, &keys, &trust, innos::now())?;
-    may_deploy(&deployed.repositories, &project, &repository)?;
-    Ok((project, repository))
+    let (project, repository, branch) = verify(token, &keys, &trust, innos::now())?;
+    Ok(Workflow {
+        project,
+        repository,
+        branch,
+        trust,
+        repositories: deployed.repositories,
+    })
 }
 
 fn header(token: &str) -> Result<Header> {
@@ -180,7 +237,7 @@ pub fn verify(
     keys: &[Key],
     trust: &GithubTrust,
     now: u64,
-) -> Result<(String, Repository)> {
+) -> Result<(String, Repository, String)> {
     let header = header(token)?;
     let (signed, signature) = token.rsplit_once('.').ok_or_else(refused)?;
     let key = keys
@@ -213,21 +270,27 @@ pub fn verify(
         && trust
             .owners
             .values()
-            .any(|id| id.to_string() == claims.repository_owner_id)
-        && trust
-            .branches
-            .iter()
-            .any(|b| claims.git_ref == format!("refs/heads/{b}"));
-    if !trusted {
-        return Err(untrusted());
-    }
+            .any(|id| id.to_string() == claims.repository_owner_id);
+    let branch = claims
+        .git_ref
+        .strip_prefix("refs/heads/")
+        .filter(|branch| {
+            let mut every = trust.environments.values().chain([&trust.branches]);
+            trusted && every.any(|branches| branches.iter().any(|b| b == branch))
+        })
+        .ok_or_else(untrusted)?
+        .to_owned();
     let project = repo.to_ascii_lowercase();
     if !crate::services::valid_name(&project) {
         return Err(AppError::Api(StatusCode::FORBIDDEN, "invalid_project"));
     }
     let id = claims.repository_id.parse().map_err(|_| refused())?;
-    let name = claims.repository;
-    Ok((project, Repository { id, name }))
+    let repository = Repository {
+        id,
+        name: claims.repository,
+        environment: None,
+    };
+    Ok((project, repository, branch))
 }
 
 #[cfg(test)]
@@ -245,6 +308,7 @@ mod tests {
             owners: BTreeMap::from([("acme".to_owned(), 7)]),
             audience: "innos".into(),
             branches: vec!["main".into()],
+            environments: BTreeMap::from([("staging".to_owned(), vec!["develop".to_owned()])]),
         }
     }
 
@@ -292,6 +356,7 @@ mod tests {
         let repository = |id, name: &str| Repository {
             id,
             name: name.into(),
+            environment: None,
         };
         let owners = BTreeMap::from([("shop".to_owned(), repository(42, "acme/shop"))]);
         let refused = |project: &str, by: Repository| match may_deploy(&owners, project, &by) {
@@ -312,6 +377,53 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_only_deploys_the_environments_that_trust_it() {
+        let workflow = |id: u64, project: &str, branch: &str, owned: &[(&str, u64, Option<&str>)]| Workflow {
+            project: project.into(),
+            repository: Repository {
+                id,
+                name: format!("acme/{project}"),
+                environment: None,
+            },
+            branch: branch.into(),
+            trust: trust(),
+            repositories: owned
+                .iter()
+                .map(|(project, id, environment)| {
+                    let owner = Repository {
+                        id: *id,
+                        name: "acme/owner".into(),
+                        environment: environment.map(str::to_owned),
+                    };
+                    ((*project).to_owned(), owner)
+                })
+                .collect(),
+        };
+        let untrusted = |result| matches!(result, Err(AppError::Api(_, "github_not_trusted")));
+        let taken = |result| matches!(result, Err(AppError::Failed { code: "wrong_repository", .. }));
+        let both = [("shop", 42, None), ("shop-staging", 42, Some("staging"))];
+
+        let main = workflow(42, "shop", "main", &both);
+        assert_eq!(main.may("shop").unwrap().environment, None);
+        assert!(untrusted(main.may("shop-staging")));
+        assert_eq!(main.may("shop-preview").unwrap().environment.as_deref(), Some("preview"));
+        for other in ["blog", "shopping", "shop-", "sho"] {
+            assert!(matches!(main.may(other), Err(AppError::Api(_, "wrong_project"))), "{other}");
+        }
+
+        let develop = workflow(42, "shop", "develop", &both);
+        assert_eq!(develop.may("shop-staging").unwrap().environment.as_deref(), Some("staging"));
+        assert!(untrusted(develop.may("shop")));
+        assert!(untrusted(develop.may("shop-preview")));
+
+        assert!(taken(workflow(7, "shop-staging", "main", &both).may("shop-staging")));
+        let theirs = [("shop-staging", 7, None)];
+        assert!(taken(workflow(42, "shop", "develop", &theirs).may("shop-staging")));
+        let renamed = workflow(42, "store", "develop", &both);
+        assert!(taken(renamed.may("store-staging")));
+    }
+
+    #[test]
     fn a_trusted_repository_deploys_the_project_named_after_it() {
         let (pair, key) = signer();
         let keys = [key];
@@ -319,8 +431,17 @@ mod tests {
         let shop = Repository {
             id: 42,
             name: "acme/Shop".into(),
+            environment: None,
         };
-        assert_eq!(ok(json!({})).unwrap(), ("shop".to_owned(), shop));
+        assert_eq!(
+            ok(json!({})).unwrap(),
+            ("shop".to_owned(), shop, "main".to_owned())
+        );
+        assert_eq!(ok(json!({ "ref": "refs/heads/develop" })).unwrap().2, "develop");
+        assert!(matches!(
+            ok(json!({ "ref": "refs/tags/main" })),
+            Err(AppError::Api(_, "github_not_trusted"))
+        ));
         assert!(matches!(
             ok(
                 json!({ "repository_owner": "other", "repository": "other/shop", "repository_owner_id": "8" })

@@ -2,29 +2,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
-use innos_ui_client::{NewPerson, NewToken, Person};
+use innos_ui_client::{Grant, NewPerson, NewToken, Person};
 use innterm::{Progress, Table, accent, bold, dim, done, next, note, prompt, red, warn, yellow};
 use serde_json::json;
 
 use crate::{
+    roles::{ACCOUNTS, describe, grants},
     server::Server,
     show::{self, ago, confirm, node},
 };
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Role {
-    Standard,
-    Admin,
-}
-
-impl Role {
-    fn name(self) -> &'static str {
-        match self {
-            Role::Standard => "standard",
-            Role::Admin => "admin",
-        }
-    }
-}
 
 #[derive(Subcommand)]
 pub enum People {
@@ -33,14 +19,28 @@ pub enum People {
     /// Adds someone, by username, or by their innaticalID's email on a Cloud server
     Add {
         person: String,
+        /// admin, standard, limited, or a role from: inn os roles
         #[arg(long, default_value = "standard")]
-        role: Role,
+        role: String,
+        /// Only gives them the role in this project. Can be given more than once
+        #[arg(long)]
+        project: Vec<String>,
         /// Their username on a Cloud server, instead of one made from their email
         #[arg(long)]
         username: Option<String>,
     },
-    /// Changes what someone may do
-    Role { person: String, role: Role },
+    /// Changes what someone may do, by account type or by giving them a role
+    Role {
+        person: String,
+        /// admin, standard, limited, or a role from: inn os roles
+        role: String,
+        /// Only changes the role in this project. Can be given more than once
+        #[arg(long)]
+        project: Vec<String>,
+        /// Takes the role away instead
+        #[arg(long)]
+        remove: bool,
+    },
     /// Takes away someone's access
     Remove {
         person: String,
@@ -89,6 +89,55 @@ fn new_password(who: &str) -> Result<String> {
     }
 }
 
+fn is_account(role: &str, projects: &[String]) -> Result<bool> {
+    let account = ACCOUNTS.contains(&role);
+    if account && !projects.is_empty() {
+        bail!("{role} is an account type, so it can't be for one project. Give a role instead");
+    }
+    Ok(account)
+}
+
+async fn check_role(server: &Server, role: &str) -> Result<()> {
+    let known = server.roles().await?.roles;
+    if known.iter().any(|known| known.name == role) {
+        return Ok(());
+    }
+    let names: Vec<_> = known.iter().map(|known| known.name.as_str()).collect();
+    bail!(
+        "there's no {role:?} role. Pick from {}, or an account type: {}",
+        names.join(", "),
+        ACCOUNTS.join(", ")
+    );
+}
+
+/// What someone has after a role is given to them or taken away.
+fn changed(have: &[Grant], change: &[Grant], remove: bool) -> Vec<Grant> {
+    let mut now: Vec<Grant> = have
+        .iter()
+        .filter(|grant| !change.contains(grant))
+        .cloned()
+        .collect();
+    if !remove {
+        now.extend_from_slice(change);
+    }
+    now
+}
+
+async fn give(server: &Server, wanted: &str, account: &str, change: &[Grant]) -> Result<()> {
+    let people = server.people().await?.people;
+    let added = people
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(wanted) || p.id.eq_ignore_ascii_case(wanted))
+        .or_else(|| people.iter().find(|p| p.account.as_deref() == Some(account)));
+    let given = match added {
+        Some(person) => server.give_roles(&person.id, change).await.map(|_| ()),
+        None => bail!("{wanted} was added without a role. Give it with: inn os people role"),
+    };
+    given.with_context(|| {
+        format!("{wanted} was added without a role. Give it with: inn os people role")
+    })
+}
+
 pub async fn people(server: &Server, command: Option<People>, json: bool) -> Result<()> {
     let found = server.people().await?;
     match command.unwrap_or(People::List) {
@@ -96,13 +145,19 @@ pub async fn people(server: &Server, command: Option<People>, json: bool) -> Res
             if json {
                 return show::json(&found);
             }
-            let mut table = Table::new(["Name", "Username", "Role", ""]);
+            let given = server.roles().await.ok();
+            let mut table = Table::new(["Name", "Username", "Account", "Roles", ""]);
             for person in &found.people {
                 let role = if person.owner {
                     "owner"
                 } else {
                     person.role.as_str()
                 };
+                let roles = given
+                    .as_ref()
+                    .map(|given| describe(given.of(&person.name)))
+                    .filter(|roles| !roles.is_empty() && person.role != "admin")
+                    .unwrap_or_else(|| "-".into());
                 let mark = match (person.me, person.pending) {
                     (true, _) => "you",
                     (_, true) => "invited",
@@ -112,6 +167,7 @@ pub async fn people(server: &Server, command: Option<People>, json: bool) -> Res
                     &accent(&person.name),
                     &person.account.as_deref().unwrap_or("-"),
                     &role,
+                    &roles,
                     &dim(mark),
                 ]);
             }
@@ -119,19 +175,30 @@ pub async fn people(server: &Server, command: Option<People>, json: bool) -> Res
         }
         People::Add {
             person,
-            role,
+            role: wanted_role,
+            project,
             username: wanted,
         } => {
-            let role = role.name().to_owned();
+            let is_account = is_account(&wanted_role, &project)?;
+            if !is_account {
+                check_role(server, &wanted_role).await?;
+            }
+            let role = match is_account {
+                true => wanted_role.clone(),
+                false => "limited".to_owned(),
+            };
+            let account = wanted.unwrap_or_else(|| match found.cloud {
+                true => username(&person),
+                false => person.clone(),
+            });
             let new = if found.cloud {
                 if !person.contains('@') {
                     bail!("this server is on innaticalCloud, so add people by their email");
                 }
-                let account = wanted.unwrap_or_else(|| username(&person));
                 NewPerson::Cloud {
                     role,
                     email: person.clone(),
-                    account,
+                    account: account.clone(),
                 }
             } else {
                 let confirm = Some(prompt::hidden("Your own password:")?);
@@ -144,6 +211,9 @@ pub async fn people(server: &Server, command: Option<People>, json: bool) -> Res
                 }
             };
             server.add_person(&new).await?;
+            if !is_account {
+                give(server, &person, &account, &grants(&wanted_role, &project)).await?;
+            }
             done(match found.cloud {
                 true => format!("Invited {person}"),
                 false => format!("Added {person}"),
@@ -152,17 +222,46 @@ pub async fn people(server: &Server, command: Option<People>, json: bool) -> Res
         People::Role {
             person: wanted,
             role,
+            project,
+            remove,
         } => {
             let cloud = found.cloud;
             let person = person(found.people, &wanted)?;
-            let password = match (role, cloud) {
-                (Role::Admin, false) => Some(prompt::hidden("Your own password:")?),
-                _ => None,
-            };
-            server
-                .set_role(&person.id, role.name(), password.as_deref())
-                .await?;
-            done(format!("{}'s role is {} now", person.name, role.name()));
+            if is_account(&role, &project)? {
+                if remove {
+                    bail!("{role} is an account type. Pick another one instead of removing it");
+                }
+                let password = match (role.as_str(), cloud) {
+                    ("admin", false) => Some(prompt::hidden("Your own password:")?),
+                    _ => None,
+                };
+                server
+                    .set_role(&person.id, &role, password.as_deref())
+                    .await?;
+                done(format!("{}'s account is {role} now", person.name));
+                return Ok(());
+            }
+            let change = grants(&role, &project);
+            if !remove {
+                check_role(server, &role).await?;
+            }
+            let given = server.roles().await?;
+            let have = given.of(&person.name);
+            if remove && !have.iter().any(|grant| change.contains(grant)) {
+                bail!("{} doesn't have {}", person.name, describe(&change));
+            }
+            let now = changed(have, &change, remove);
+            if person.role == "admin" {
+                if remove {
+                    bail!("{} is an admin, so roles don't change anything", person.name);
+                }
+                server.set_role(&person.id, "limited", None).await?;
+            }
+            server.give_roles(&person.id, &now).await?;
+            done(match now.is_empty() {
+                true => format!("{} has no roles now", person.name),
+                false => format!("{} has {} now", person.name, describe(&now)),
+            });
         }
         People::Remove {
             person: wanted,
@@ -507,9 +606,12 @@ pub enum Tokens {
     /// Makes a developer token, which can deploy, read logs and install apps
     Create {
         name: String,
-        /// Only lets it deploy one project
+        /// Only lets it do what a role allows. Can be given more than once
         #[arg(long)]
-        project: Option<String>,
+        role: Vec<String>,
+        /// Only lets it reach one project. Can be given more than once with --role
+        #[arg(long)]
+        project: Vec<String>,
     },
     /// Deletes a developer token, by name or id
     Delete {
@@ -530,22 +632,43 @@ pub async fn tokens(server: &Server, command: Option<Tokens>, json: bool) -> Res
                 note("There are no developer tokens");
                 return Ok(());
             }
-            let mut table = Table::new(["Token", "Id", "Made", "Used"]);
+            let mut table = Table::new(["Token", "Id", "Reach", "Made", "Used"]);
             for token in &tokens {
                 let used = token.last_used_at.map_or("never".into(), ago);
+                let reach = match token.roles.is_empty() {
+                    true => token.project.as_deref().unwrap_or("whole cluster").into(),
+                    false => describe(&token.roles),
+                };
                 table.row([
                     &accent(&token.name),
                     &dim(&token.id),
+                    &reach,
                     &ago(token.created_at),
                     &used,
                 ]);
             }
             table.print();
         }
-        Tokens::Create { name, project } => {
-            let made: NewToken = server
-                .post("/dev/tokens", json!({ "name": name, "project": project }))
-                .await?;
+        Tokens::Create {
+            name,
+            role,
+            project,
+        } => {
+            let body = match (role.is_empty(), project.as_slice()) {
+                (true, []) => json!({ "name": name }),
+                (true, [project]) => json!({ "name": name, "project": project }),
+                (true, _) => bail!("say what it may do in those projects with --role"),
+                (false, _) => {
+                    let roles: Vec<Grant> =
+                        role.iter().flat_map(|role| grants(role, &project)).collect();
+                    json!({ "name": name, "roles": roles })
+                }
+            };
+            let made: NewToken = server.post("/dev/tokens", body).await?;
+            if !role.is_empty() && made.token.roles.is_empty() {
+                server.delete_dev_token(&made.token.id).await?;
+                bail!("this server is too old for tokens with roles. Update it first");
+            }
             if json {
                 return show::json(&made);
             }

@@ -28,6 +28,17 @@ Normally, a write counts as soon as the main copy has it. If that server dies in
 
 If you can't accept that, set `synchronous = true` on a Postgres database. Each write then waits for the standby as well. It costs a little speed. If the standby itself is down, writes stop waiting for it, so the database stays available.
 
+### Reading from the standby
+
+Services that use a Postgres database also get a `DATABASE_READ_URL`. It goes to the standby at `main-read.innos`, so heavy reads like reports don't slow down your writes.
+
+- **Reads can be slightly behind**, usually by less than a second. If something has to see what it just wrote, read it with `DATABASE_URL`.
+- Writes there are refused.
+- If there's no standby, or it's more than 30 seconds behind, new connections go to the main copy instead. That one does accept writes, so only use this address for reading.
+- When the standby takes over or stops following, its read connections are closed and your app has to reconnect.
+
+If a service uses several databases, each has its own, like `MAIN_READ_URL` for `main`. A service that was already running gets these the next time it's updated. MySQL and Redis don't have them.
+
 ### Why there are never two writers
 
 The server taking writes holds a five-second lease, which it renews every second through the cluster. If it loses touch, its lease runs out, and it stops accepting anything within those five seconds. The standby waits until two seconds after that before it starts. The old copy has always stopped before the new one begins, so they never both accept writes. Apps that connect in between wait for up to 30 seconds instead of failing.
@@ -46,6 +57,14 @@ settings = { shared_buffers = "1GB", work_mem = "16MB" }
 ```
 
 `settings` is for Postgres only.
+
+## Vectors
+
+Postgres databases have [pgvector](https://github.com/pgvector/pgvector) for storing embeddings and searching them. Turn it on from your app or a migration:
+
+```sql
+create extension vector;
+```
 
 ## Looking inside
 

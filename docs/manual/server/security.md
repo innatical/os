@@ -6,7 +6,7 @@ This page explains what your server protects, what it doesn't, and what innatica
 
 Treat an admin account like root on the server. Admins can run any container, and a container can be given the whole machine.
 
-Give everyone else a standard account. They can use the services you share with them, their own files and their own passwords.
+Give everyone else a standard account. They can use the services you share with them, their own files and their own passwords. If someone works on what you deploy, give them a [role](people.md#roles) for just the projects they need.
 
 ## Before it's set up
 

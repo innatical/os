@@ -35,6 +35,7 @@ use super::{Cluster, Member, Types, identity};
 use innos::error::{AppError, Result};
 
 pub(super) const CONNECT: Duration = Duration::from_secs(3);
+const SILENT_FOR: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOT: usize = 1024 * 1024 * 1024;
@@ -103,6 +104,7 @@ impl Link {
             .await
             .map_err(|_| unreachable())?
             .map_err(|_| unreachable())?;
+        notice_silence(&tcp);
         let local = tcp.local_addr().map_err(|_| unreachable())?;
         let name = ServerName::try_from(self.name.clone())
             .map_err(|e| CallError::Failed(e.to_string()))?;
@@ -559,6 +561,22 @@ impl Pool {
     }
 }
 
+/// A server that loses power never closes its connections, so a request to it would wait forever.
+fn notice_silence(tcp: &TcpStream) {
+    let socket = socket2::SockRef::from(tcp);
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(SILENT_FOR)
+        .with_interval(SILENT_FOR / 2)
+        .with_retries(3);
+    if let Err(error) = socket.set_tcp_keepalive(&probes) {
+        tracing::debug!(%error, "watching a connection for silence");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = socket.set_tcp_user_timeout(Some(SILENT_FOR * 3)) {
+        tracing::debug!(%error, "watching a connection for silence");
+    }
+}
+
 pub(super) async fn connect(
     address: &str,
     name: &str,
@@ -569,6 +587,7 @@ pub(super) async fn connect(
         .await
         .map_err(|_| unreachable())?
         .map_err(|_| unreachable())?;
+    notice_silence(&tcp);
     let server =
         ServerName::try_from(name.to_owned()).map_err(|e| CallError::Failed(e.to_string()))?;
     let stream = timeout(CONNECT, TlsConnector::from(tls).connect(server, tcp))

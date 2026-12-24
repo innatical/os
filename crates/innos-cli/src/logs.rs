@@ -33,7 +33,7 @@ pub(crate) fn encode(text: &str) -> String {
         .collect()
 }
 
-fn part(service: &str, container: &str) -> String {
+pub(crate) fn part(service: &str, container: &str) -> String {
     let container = container
         .strip_prefix(&format!("innos-{service}-"))
         .unwrap_or(container);

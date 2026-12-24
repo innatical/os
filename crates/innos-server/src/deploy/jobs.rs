@@ -16,7 +16,8 @@ use super::{
     Container, Grant, Placement, Problem, RawPlacement, RawUses, ServiceSpec, Spec, container,
     duration, placement,
     plan::{Server, Step},
-    run::{Current, Secrets, ask, hex, repo_ref, secrets, send, world_seen},
+    room::{Needs, RawNeeds, Room},
+    run::{Current, Secrets, ask, hex, repo_ref, secrets, send, world_seen, Look},
     uses,
 };
 use crate::{
@@ -46,6 +47,16 @@ pub struct JobSpec {
     pub on: Placement,
     pub secrets: Vec<String>,
     pub databases: BTreeMap<String, Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Needs>,
+}
+
+impl JobSpec {
+    pub fn room(&self) -> Room {
+        self.needs
+            .unwrap_or_default()
+            .or(self.container.memory, self.container.cpus)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +108,7 @@ pub(super) struct RawJob {
     shm: Option<toml::Value>,
     registry: Option<container::Registry>,
     capabilities: Option<Vec<String>>,
+    needs: Option<RawNeeds>,
 }
 
 impl Schedule {
@@ -252,6 +264,7 @@ pub(super) fn check(
                     ports: Vec::new(),
                     volumes: BTreeMap::new(),
                     health: None,
+                    ready: None,
                     ..base.clone()
                 };
                 container.command = own.command.or(container.command);
@@ -279,6 +292,8 @@ pub(super) fn check(
             }
         },
     };
+    let limits = container.as_ref().map(|c| (c.memory, c.cpus)).unwrap_or_default();
+    let needs = raw.needs.map(|raw| raw.check(limits.0, limits.1, &mut problem));
     match (container, schedule) {
         (Some(container), Ok(schedule)) if problems.is_empty() => Ok(JobSpec {
             container,
@@ -290,6 +305,7 @@ pub(super) fn check(
             on,
             secrets,
             databases,
+            needs,
         }),
         _ => Err(problems),
     }
@@ -447,12 +463,14 @@ pub fn pick(
     on: &Placement,
     busy: &BTreeMap<u64, usize>,
     preferred: &BTreeSet<u64>,
+    fits: impl Fn(&Server) -> bool,
 ) -> Option<u64> {
     servers
         .iter()
         .filter(|s| s.up && !s.draining && on.allows(s))
         .min_by_key(|s| {
             (
+                !fits(s),
                 !preferred.contains(&s.id),
                 busy.get(&s.id).copied().unwrap_or(0),
                 s.id,
@@ -482,7 +500,7 @@ pub async fn fire(
     due: Option<u64>,
     key: Option<String>,
 ) -> Result<Run> {
-    let world = world_seen(server, false).await?;
+    let world = world_seen(server, Look::Loose).await?;
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let preferred = job
         .from
@@ -490,7 +508,22 @@ pub async fn fire(
         .and_then(|from| state.placed.get(from))
         .cloned()
         .unwrap_or_default();
-    let on = pick(&world.servers, &job.on, &busy(&state), &preferred);
+    let reading = server.cluster.deploy_reading().await;
+    let mut used = super::plan::loads(&reading.or_default().scaled(&state.scaled), &world);
+    if let Some(spec) = reading.spec() {
+        for (other, jobs) in &state.jobs {
+            let Some(room) = spec.jobs.get(other).map(JobSpec::room) else {
+                continue;
+            };
+            for on in jobs.runs.iter().filter(|r| !r.status.finished()).filter_map(|r| r.server) {
+                let load = used.entry(on).or_default();
+                load.used = load.used.plus(room);
+            }
+        }
+    }
+    let on = pick(&world.servers, &job.on, &busy(&state), &preferred, |server| {
+        super::plan::free(server, &used).is_none_or(|free| free.holds(job.room()) > 0)
+    });
     let now = innos::now();
     let run = Run {
         id: uuid::Uuid::new_v4().simple().to_string(),
@@ -544,7 +577,7 @@ fn retry_after(failures: usize) -> u64 {
     (RETRY_FIRST << doublings).min(RETRY_LONGEST)
 }
 
-fn changes_code(step: &Step) -> bool {
+pub fn changes_code(step: &Step) -> bool {
     matches!(
         step,
         Step::Install { .. } | Step::Update { revision: Some(_), .. }
@@ -1331,6 +1364,8 @@ mod tests {
             temporary: false,
             draining: false,
             witness: false,
+            room: None,
+            machine: None,
         };
         let servers = vec![
             server(1, "tower"),
@@ -1346,13 +1381,18 @@ mod tests {
         ];
         let none = BTreeSet::new();
         let busy = BTreeMap::from([(1, 2)]);
-        assert_eq!(pick(&servers, &Placement::Any, &busy, &none), Some(3));
-        assert_eq!(pick(&servers, &Placement::Primary, &busy, &none), Some(1));
+        assert_eq!(pick(&servers, &Placement::Any, &busy, &none, |_| true), Some(3));
+        assert_eq!(pick(&servers, &Placement::Primary, &busy, &none, |_| true), Some(1));
         assert_eq!(
-            pick(&servers, &Placement::Any, &busy, &BTreeSet::from([1])),
+            pick(&servers, &Placement::Any, &busy, &BTreeSet::from([1]), |_| true),
             Some(1)
         );
+        assert_eq!(
+            pick(&servers, &Placement::Any, &busy, &BTreeSet::from([1]), |s| s.id != 1),
+            Some(3)
+        );
+        assert_eq!(pick(&servers, &Placement::Primary, &busy, &none, |_| false), Some(1));
         let named = Placement::Servers(vec!["nas".into(), "old".into()]);
-        assert_eq!(pick(&servers, &named, &busy, &none), None);
+        assert_eq!(pick(&servers, &named, &busy, &none, |_| true), None);
     }
 }

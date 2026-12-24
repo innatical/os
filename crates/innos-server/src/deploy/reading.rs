@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::{Spec, parse_toml};
+use super::{ServiceSpec, Spec, parse_toml};
 use crate::cluster::Deployed;
 
 pub struct Feature {
@@ -12,7 +12,37 @@ pub struct Feature {
 }
 
 // Every new deploy file key needs an entry, or servers that haven't updated yet can't read the file.
-pub const FEATURES: &[Feature] = &[];
+pub const FEATURES: &[Feature] = &[
+    Feature {
+        name: STACKED_COPIES,
+        used: |spec| spec.services.values().any(ServiceSpec::needs_stacking),
+    },
+    Feature {
+        name: "cloud-disks",
+        used: |spec| spec.services.values().any(|s| !s.disks.is_empty()),
+    },
+    Feature {
+        name: "needs",
+        used: |spec| {
+            spec.services.values().any(|s| s.needs.is_some())
+                || spec.jobs.values().any(|j| j.needs.is_some())
+        },
+    },
+    Feature {
+        name: "ready",
+        used: |spec| {
+            spec.services
+                .values()
+                .any(|s| s.container().is_some_and(|c| c.ready.is_some()))
+        },
+    },
+    Feature {
+        name: "h2c",
+        used: |spec| spec.services.values().any(|s| s.h2c),
+    },
+];
+
+pub const STACKED_COPIES: &str = "stacked-copies";
 
 pub fn known() -> Vec<String> {
     FEATURES.iter().map(|f| f.name.to_owned()).collect()

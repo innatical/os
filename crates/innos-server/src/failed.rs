@@ -28,6 +28,15 @@ pub fn git(detail: String) -> AppError {
     }
 }
 
+pub fn disk(detail: String) -> AppError {
+    AppError::Failed {
+        status: StatusCode::BAD_GATEWAY,
+        code: "disk_failed",
+        detail,
+        shown: true,
+    }
+}
+
 pub fn database_change(detail: String) -> AppError {
     AppError::Failed {
         status: StatusCode::CONFLICT,

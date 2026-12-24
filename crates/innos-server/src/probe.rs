@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,21 +10,54 @@ use std::{
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
+use serde_json::{Map, Value, json};
 use tokio::{
     net::TcpStream,
     time::{Instant, MissedTickBehavior, timeout},
 };
 
-use crate::docker::{Container, Docker};
-
-pub const HTTP: &str = "innos.health.http";
-pub const PORT: &str = "innos.health.port";
-pub const INTERVAL: &str = "innos.health.interval";
-pub const TIMEOUT: &str = "innos.health.timeout";
-pub const START: &str = "innos.health.start";
-pub const RETRIES: &str = "innos.health.retries";
+use crate::{
+    deploy::container::{Command, Health},
+    docker::{Container, Docker},
+};
 
 const TICK: Duration = Duration::from_secs(1);
+
+/// Health decides restarts, and Ready only decides traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Health,
+    Ready,
+}
+
+impl Kind {
+    fn label(self, key: &str) -> String {
+        match self {
+            Self::Health => format!("innos.health.{key}"),
+            Self::Ready => format!("innos.ready.{key}"),
+        }
+    }
+
+    pub fn labels(self, health: &Health, port: Option<u16>) -> Map<String, Value> {
+        let command = health.command.as_ref().map(|command| match command {
+            Command::Line(line) => json!(["sh", "-c", line]).to_string(),
+            Command::Args(args) => json!(args).to_string(),
+        });
+        let port = health.port.or(port).filter(|_| health.http.is_some());
+        [
+            ("http", health.http.clone()),
+            ("command", command),
+            ("port", port.map(|p| p.to_string())),
+            ("interval", health.interval.map(|s| s.to_string())),
+            ("timeout", health.timeout.map(|s| s.to_string())),
+            ("start", health.start.map(|s| s.to_string())),
+            ("retries", health.retries.map(|r| r.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((self.label(key), json!(value?))))
+        .collect()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -41,10 +76,15 @@ impl Verdict {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Ask {
+    Http { path: String, port: u16 },
+    Command(Vec<String>),
+}
+
 #[derive(Debug, PartialEq)]
 struct Rules {
-    path: String,
-    port: u16,
+    ask: Ask,
     interval: Duration,
     timeout: Duration,
     start: Duration,
@@ -52,25 +92,28 @@ struct Rules {
 }
 
 impl Rules {
-    fn read(labels: &HashMap<String, String>) -> Option<Self> {
-        let path = labels.get(HTTP).filter(|p| valid_path(p))?.clone();
-        let port = labels.get(PORT)?.parse().ok()?;
+    fn read(labels: &HashMap<String, String>, kind: Kind) -> Option<Self> {
+        let label = |key: &str| labels.get(&kind.label(key));
+        let ask = match label("http") {
+            Some(path) => Ask::Http {
+                path: Some(path).filter(|p| valid_path(p))?.clone(),
+                port: label("port")?.parse().ok()?,
+            },
+            None if kind == Kind::Ready => {
+                let command: Vec<String> = serde_json::from_str(label("command")?).ok()?;
+                Ask::Command(Some(command).filter(|c| !c.is_empty())?)
+            }
+            None => return None,
+        };
         let seconds = |key: &str, default: u64| {
-            Duration::from_secs(
-                labels
-                    .get(key)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(default),
-            )
+            Duration::from_secs(label(key).and_then(|v| v.parse().ok()).unwrap_or(default))
         };
         Some(Self {
-            path,
-            port,
-            interval: seconds(INTERVAL, 10),
-            timeout: seconds(TIMEOUT, 5),
-            start: seconds(START, 0),
-            retries: labels
-                .get(RETRIES)
+            ask,
+            interval: seconds("interval", 10),
+            timeout: seconds("timeout", 5),
+            start: seconds("start", 0),
+            retries: label("retries")
                 .and_then(|v| v.parse().ok())
                 .filter(|r| *r > 0)
                 .unwrap_or(3),
@@ -113,32 +156,43 @@ impl Check {
     }
 }
 
+#[derive(Debug)]
+struct Due {
+    id: String,
+    kind: Kind,
+    rules: Rules,
+    address: Option<IpAddr>,
+}
+
 #[derive(Default)]
 pub struct Probes {
-    checks: Mutex<HashMap<String, Check>>,
+    checks: Mutex<HashMap<(String, Kind), Check>>,
 }
 
 impl Probes {
     pub fn overlay(&self, containers: &mut [Container]) {
         let checks = self.checks.lock().unwrap();
-        for container in containers
-            .iter_mut()
-            .filter(|c| c.state == "running" && c.labels.contains_key(HTTP))
-        {
-            let verdict = checks
-                .get(&container.id)
-                .map_or(Verdict::Starting, |c| c.verdict);
-            container.status = format!("{} ({})", container.status, verdict.text());
+        for container in containers.iter_mut().filter(|c| c.state == "running") {
+            let verdict = |kind| {
+                Rules::read(&container.labels, kind)?;
+                let check = checks.get(&(container.id.clone(), kind));
+                Some(check.map_or(Verdict::Starting, |c| c.verdict))
+            };
+            let (health, ready) = (verdict(Kind::Health), verdict(Kind::Ready));
+            if let Some(health) = health {
+                container.status = format!("{} ({})", container.status, health.text());
+            }
+            container.ready = ready.map(|v| v == Verdict::Healthy);
         }
     }
 
     pub fn forget(&self, id: &str) {
-        self.checks.lock().unwrap().remove(id);
+        self.checks.lock().unwrap().retain(|(of, _), _| of != id);
     }
 
-    fn due(&self, containers: &[Container], now: Instant) -> Vec<(String, Rules, SocketAddr)> {
+    fn due(&self, containers: &[Container], now: Instant) -> Vec<Due> {
         let mut checks = self.checks.lock().unwrap();
-        checks.retain(|id, _| {
+        checks.retain(|(id, _), _| {
             containers
                 .iter()
                 .any(|c| &c.id == id && c.state == "running")
@@ -146,28 +200,36 @@ impl Probes {
         containers
             .iter()
             .filter(|c| c.state == "running")
-            .filter_map(|c| {
-                let rules = Rules::read(&c.labels)?;
+            .flat_map(|c| [(c, Kind::Health), (c, Kind::Ready)])
+            .filter_map(|(c, kind)| {
+                let rules = Rules::read(&c.labels, kind)?;
                 let check = checks
-                    .entry(c.id.clone())
+                    .entry((c.id.clone(), kind))
                     .or_insert_with(|| Check::new(now));
                 if check.busy || check.next > now {
                     return None;
                 }
-                let Some(ip) = address(c) else {
+                let address = address(c);
+                if address.is_none() && matches!(rules.ask, Ask::Http { .. }) {
                     check.record(false, now, &rules);
                     return None;
-                };
+                }
                 check.busy = true;
-                let port = rules.port;
-                Some((c.id.clone(), rules, SocketAddr::new(ip, port)))
+                Some(Due {
+                    id: c.id.clone(),
+                    kind,
+                    rules,
+                    address,
+                })
             })
             .collect()
     }
 
-    fn record(&self, id: &str, ok: bool, rules: &Rules) {
-        if let Some(check) = self.checks.lock().unwrap().get_mut(id) {
-            check.record(ok, Instant::now(), rules);
+    fn record(&self, due: &Due, ok: bool, done: bool) {
+        let mut checks = self.checks.lock().unwrap();
+        if let Some(check) = checks.get_mut(&(due.id.clone(), due.kind)) {
+            check.record(ok, Instant::now(), &due.rules);
+            check.busy = !done;
         }
     }
 }
@@ -185,7 +247,7 @@ pub fn valid_path(path: &str) -> bool {
     path.starts_with('/') && path.len() <= 1024 && path.bytes().all(|b| b.is_ascii_graphic())
 }
 
-pub async fn keep_probing(docker: Arc<Docker>) {
+pub async fn keep_probing(docker: Arc<Docker>, program: PathBuf) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -193,12 +255,45 @@ pub async fn keep_probing(docker: Arc<Docker>) {
         let Ok(containers) = docker.listed().await else {
             continue;
         };
-        for (id, rules, address) in docker.probes.due(&containers, Instant::now()) {
-            let docker = docker.clone();
+        for due in docker.probes.due(&containers, Instant::now()) {
+            let (docker, program) = (docker.clone(), program.clone());
             tokio::spawn(async move {
-                let ok = http(address, &rules.path, rules.timeout).await;
-                docker.probes.record(&id, ok, &rules);
+                match (&due.rules.ask, due.address) {
+                    (Ask::Http { path, port }, Some(ip)) => {
+                        let ok = http(SocketAddr::new(ip, *port), path, due.rules.timeout).await;
+                        docker.probes.record(&due, ok, true);
+                    }
+                    (Ask::Http { .. }, None) => docker.probes.record(&due, false, true),
+                    (Ask::Command(command), _) => {
+                        command_check(&docker, &program, &due, command).await;
+                    }
+                }
             });
+        }
+    }
+}
+
+/// Docker leaves the command running if we stop waiting, so a stuck one is never joined by a second.
+async fn command_check(docker: &Docker, program: &Path, due: &Due, command: &[String]) {
+    let mut asked = tokio::process::Command::new(program);
+    asked
+        .args(["exec", &due.id])
+        .args(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut asked = crate::services::docker_env(asked, &docker.socket);
+    let running = asked.status();
+    tokio::pin!(running);
+    if let Ok(ended) = timeout(due.rules.timeout, &mut running).await {
+        docker.probes.record(due, ended.is_ok_and(|s| s.success()), true);
+        return;
+    }
+    loop {
+        docker.probes.record(due, false, false);
+        if timeout(due.rules.interval, &mut running).await.is_ok() {
+            docker.probes.record(due, false, true);
+            return;
         }
     }
 }
@@ -230,8 +325,10 @@ mod tests {
 
     fn rules(start: u64, retries: u32) -> Rules {
         Rules {
-            path: "/healthz".into(),
-            port: 80,
+            ask: Ask::Http {
+                path: "/healthz".into(),
+                port: 80,
+            },
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
             start: Duration::from_secs(start),
@@ -254,20 +351,39 @@ mod tests {
     #[test]
     fn reads_rules_from_labels_with_defaults() {
         let labels = HashMap::from([
-            (HTTP.to_owned(), "/healthz".to_owned()),
-            (PORT.to_owned(), "3000".to_owned()),
-            (START.to_owned(), "30".to_owned()),
+            (Kind::Health.label("http"), "/healthz".to_owned()),
+            (Kind::Health.label("port"), "3000".to_owned()),
+            (Kind::Health.label("start"), "30".to_owned()),
         ]);
-        let read = Rules::read(&labels).unwrap();
-        assert_eq!(read.port, 3000);
+        assert!(Rules::read(&labels, Kind::Ready).is_none());
+        let read = Rules::read(&labels, Kind::Health).unwrap();
+        let path = "/healthz".to_owned();
+        assert_eq!(read.ask, Ask::Http { path, port: 3000 });
         assert_eq!(read.interval, Duration::from_secs(10));
         assert_eq!(read.start, Duration::from_secs(30));
         assert_eq!(read.retries, 3);
         let bad = HashMap::from([
-            (HTTP.to_owned(), "healthz".to_owned()),
-            (PORT.to_owned(), "3000".to_owned()),
+            (Kind::Health.label("http"), "healthz".to_owned()),
+            (Kind::Health.label("port"), "3000".to_owned()),
         ]);
-        assert!(Rules::read(&bad).is_none());
+        assert!(Rules::read(&bad, Kind::Health).is_none());
+        let ready = Health {
+            command: Some(Command::Line("bin/ready".into())),
+            http: None,
+            port: None,
+            interval: Some(2),
+            timeout: None,
+            start: None,
+            retries: None,
+        };
+        let labels: HashMap<String, String> = Kind::Ready
+            .labels(&ready, Some(3000))
+            .into_iter()
+            .map(|(key, value)| (key, value.as_str().unwrap().to_owned()))
+            .collect();
+        let read = Rules::read(&labels, Kind::Ready).unwrap();
+        assert_eq!(read.ask, Ask::Command(["sh", "-c", "bin/ready"].map(str::to_owned).into()));
+        assert_eq!(read.interval, Duration::from_secs(2));
     }
 
     #[test]
@@ -307,17 +423,44 @@ mod tests {
         let now = Instant::now();
         let due = probes.due(&listed, now);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].2, "172.19.0.9:3000".parse().unwrap());
+        assert_eq!(due[0].address, "172.19.0.9".parse().ok());
         assert!(probes.due(&listed, now).is_empty());
         probes.overlay(&mut listed);
         assert_eq!(listed[0].status, "Up 3 seconds (health: starting)");
         assert_eq!(listed[1].status, "Up 3 seconds");
-        probes.record("a", true, &due[0].1);
+        probes.record(&due[0], true, true);
         let mut again = vec![container("a", labels)];
         probes.overlay(&mut again);
         assert_eq!(again[0].status, "Up 3 seconds (healthy)");
         probes.due(&[], now);
         assert!(probes.checks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_isnt_ready_stays_healthy() {
+        let probes = Probes::default();
+        let labels = json!({
+            "innos.health.http": "/healthz", "innos.health.port": "3000",
+            "innos.ready.command": "[\"bin/ready\"]", "innos.ready.retries": "1",
+        });
+        let seen = || {
+            let mut listed = vec![container("a", labels.clone())];
+            probes.overlay(&mut listed);
+            (listed[0].status.contains("(healthy)"), listed[0].ready)
+        };
+        let due = probes.due(&[container("a", labels.clone())], Instant::now());
+        assert_eq!(due.len(), 2);
+        assert_eq!(seen(), (false, Some(false)));
+        due.iter().for_each(|d| probes.record(d, true, true));
+        assert_eq!(seen(), (true, Some(true)));
+        probes.record(&due[1], false, false);
+        assert_eq!(seen(), (true, Some(false)));
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(probes.due(&[container("a", labels.clone())], later).len(), 1);
+        probes.record(&due[1], true, true);
+        assert_eq!(seen(), (true, Some(true)));
+        probes.forget("a");
+        assert_eq!(seen(), (false, Some(false)));
     }
 
     async fn serve(reply: &'static str) -> SocketAddr {

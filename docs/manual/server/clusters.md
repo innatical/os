@@ -28,11 +28,16 @@ Servers talk to each other on port 8091, so keep them on the same network or joi
 
 You can make one server the **primary**, which the cluster prefers as its leader and for database writes. That's useful when one machine is much better than the others. If they're all alike, you don't need one.
 
+It isn't preferred for anything else. Services go wherever there's [the most room](deploy-file.md#choosing-a-server), unless you set `on = "primary"`.
+
 ## When a server goes offline
 
 - A service without volumes starts on another server after a minute.
 - A service with volumes is restored from its latest backup after ten minutes. It waits longer because anything saved since that backup is left behind on the server that's offline, and most servers come back within ten minutes. Backups run once a day by default, so this can be up to a day of changes. For less, [back it up more often](deploy-file.md#keeping-data).
+- A service on a [cloud disk](deploy-file.md#cloud-disks) starts on another server after two minutes, with everything it had saved.
 - A database with a standby switches to it in about eight seconds.
+
+Services only move to servers with enough room for them. Leave some spare, or whatever doesn't fit waits until the server is back.
 
 You can change these times for each service with `heal_after` in the [deploy file](deploy-file.md).
 

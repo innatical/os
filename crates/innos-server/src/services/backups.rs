@@ -12,7 +12,7 @@ mod offsite;
 use crate::store::Schedule;
 pub use offsite::RemoteBackup;
 
-const HELPER: &str =
+pub(super) const HELPER: &str =
     "busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4";
 const VOLUME_LABEL: &str = "com.docker.compose.volume";
 const META: &str = "backup.json";
@@ -237,7 +237,7 @@ impl Services {
         self.run(command)
     }
 
-    async fn run_helper(mut command: Command) -> Result<Vec<u8>> {
+    pub(super) async fn run_helper(mut command: Command) -> Result<Vec<u8>> {
         let output = timeout(COPY_TIMEOUT, command.output())
             .await
             .map_err(|_| crate::failed::compose("copying the service's data timed out".into()))??;
@@ -1299,9 +1299,11 @@ impl Services {
         if let Some(install) = &mut meta.install {
             let port = install.port;
             let free =
-                !used.contains(&port) && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+                !used.contains(&port)
+                    && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+                    && self.reserve(port, name);
             if !free {
-                let new = self.free_port().await?;
+                let new = self.free_port(name).await?;
                 meta.compose = swap_port(&meta.compose, port, new);
                 install.port = new;
                 let text = serde_json::to_string(&meta).map_err(AppError::internal)?;

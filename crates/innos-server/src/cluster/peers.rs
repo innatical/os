@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -15,6 +15,10 @@ use super::{
     Cluster, identity,
     leave::{REMOVED_AFTER, Refusal},
     net::{CallError, Link},
+};
+use crate::deploy::{
+    disks::{self, Machine},
+    room::Room,
 };
 use innos::error::Result;
 
@@ -41,6 +45,10 @@ pub struct Hello {
     pub knows: Vec<String>,
     #[serde(default)]
     pub reads: Option<bool>,
+    #[serde(default)]
+    pub room: Option<Room>,
+    #[serde(default)]
+    pub machine: Option<Machine>,
 }
 
 #[derive(Default)]
@@ -79,7 +87,27 @@ impl Cluster {
             leases: true,
             knows: crate::deploy::reading::known(),
             reads: Some(reads),
+            room: Some(Room::here()),
+            machine: disks::machine(),
         })
+    }
+
+    pub async fn hardware(&self) -> BTreeMap<u64, (Option<Room>, Option<Machine>)> {
+        let mut found: BTreeMap<u64, _> = self
+            .heard
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, peer)| {
+                let hello = &peer.hello.as_ref()?.0;
+                Some((*id, (hello.room, hello.machine.clone())))
+            })
+            .collect();
+        if let Some(me) = self.me().await {
+            found.insert(me, (Some(Room::here()), disks::machine()));
+        }
+        found
     }
 
     pub async fn lacking(&self, needs: &BTreeSet<&'static str>) -> Vec<String> {

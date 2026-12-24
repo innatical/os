@@ -21,7 +21,7 @@ base64 = "=0.23.1"
 croner = { version = "=5.0.2", default-features = false, features = ["std", "jiff"] }
 http-body-util = { version = "=0.1.5", features = ["channel"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
-hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
+hyper = { version = "=1.13.0", features = ["client", "http1", "http2", "server"] }
 instant-acme = { version = "=0.8.5" }
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
@@ -33,8 +33,9 @@ mime_guess = { version = "=2.0.5", default-features = false }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "=1.16.0"
-serde = { version = "=1.0.229", features = ["derive", "rc"] }
+serde = { version = "=1.0.230", features = ["derive", "rc"] }
 serde_json = "=1.0.154"
+socket2 = { version = "=0.6.5", features = ["all"] }
 sha-crypt = { version = "=0.6.0" }
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }
 sysinfo = { version = "=0.38.4", default-features = false, features = ["system", "disk", "network"] }

@@ -458,7 +458,10 @@ async fn overview(server: &Server, json: bool) -> Result<()> {
                 .iter()
                 .map(|s| match (s.up, &s.status) {
                     (false, _) => format!("{} {}", s.name, red("offline")),
-                    (true, Some(now)) => format!("{} {}", s.name, status(now)),
+                    (true, Some(now)) => match s.copies_running() {
+                        copies @ 2.. => format!("{} {} ({copies} copies)", s.name, status(now)),
+                        _ => format!("{} {}", s.name, status(now)),
+                    },
                     (true, None) => format!("{} {}", s.name, yellow("missing")),
                 })
                 .collect();

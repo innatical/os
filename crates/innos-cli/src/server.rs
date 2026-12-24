@@ -43,6 +43,7 @@ pub struct Server {
     pub address: String,
     pub fingerprint: Option<String>,
     pub developer: bool,
+    pub line: Arc<Line>,
     api: Api,
 }
 
@@ -56,7 +57,8 @@ impl Deref for Server {
 
 impl Server {
     pub fn new(saved: Saved, keep: bool) -> Result<Self> {
-        let api = Api::over(&saved.address, Arc::new(Line::new(saved.clone(), keep)?));
+        let line = Arc::new(Line::new(saved.clone(), keep)?);
+        let api = Api::over(&saved.address, line.clone());
         match &saved.access {
             Access::Session { token, .. } | Access::Developer { token } => {
                 api.set_token(Some(token.clone()))
@@ -68,6 +70,7 @@ impl Server {
             address: saved.address,
             fingerprint: saved.fingerprint,
             developer: matches!(saved.access, Access::Developer { .. }),
+            line,
             api,
         })
     }

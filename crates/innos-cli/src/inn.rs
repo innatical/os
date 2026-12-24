@@ -5,7 +5,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use innterm::{accent, bold, dim, println};
 
 use crate::{
-    admin, backups, client, cluster, databases, deploy, logs, overview,
+    admin, backups, client, cluster, databases, deploy, disks, exec, logs, overview,
     saved::Servers,
     sdk, secret, secrets,
     server::{self, Pick, Server},
@@ -52,6 +52,8 @@ enum Command {
     },
     /// Prints a service's logs from every server in the cluster
     Logs(logs::Logs),
+    /// Runs a command inside a running service
+    Exec(exec::Exec),
     /// Deploys services from a file or a git repository
     Deploy {
         #[command(subcommand)]
@@ -77,6 +79,11 @@ enum Command {
     Backups {
         #[command(subcommand)]
         command: Option<backups::Backups>,
+    },
+    /// Lists and deletes the cloud disks volumes are on
+    Disks {
+        #[command(subcommand)]
+        command: Option<disks::Disks>,
     },
     /// Manages the cluster's servers
     Cluster {
@@ -141,12 +148,17 @@ const GROUPS: [(&str, Lines); 6] = [
                 "Print a service's logs from every server",
             ),
             (
+                "exec <service>",
+                "Open a shell or run a command inside a service",
+            ),
+            (
                 "deploy",
                 "Plan, apply, follow, approve and roll back deploys",
             ),
             ("secrets", "Read and change secrets"),
             ("db", "Query, rewind and switch databases"),
             ("backups", "Make and restore backups, here and in a bucket"),
+            ("disks", "List and delete cloud disks"),
         ],
     ),
     (
@@ -317,12 +329,14 @@ async fn go(args: Vec<String>) -> Result<()> {
         Command::Status => overview::run(&open().await?, json).await,
         Command::Services { command } => services::run(&open().await?, command, json).await,
         Command::Logs(args) => logs::run(&open().await?, args, json).await,
+        Command::Exec(args) => exec::run(&open().await?, args).await,
         Command::Deploy { command } => deploy::run(&open().await?, command, json).await,
         Command::Plan(file) => deploy::plan_file(&open().await?, file, json).await,
         Command::Apply(args) => deploy::apply(&open().await?, args).await,
         Command::Secrets { command } => secrets::run(&open().await?, command, json).await,
         Command::Db { command } => databases::run(&open().await?, command, json).await,
         Command::Backups { command } => backups::run(&open().await?, command, json).await,
+        Command::Disks { command } => disks::run(&open().await?, command, json).await,
         Command::Cluster { command } => cluster::run(&open().await?, command, json).await,
         Command::People { command } => admin::people(&open().await?, command, json).await,
         Command::Alerts { command } => admin::alerts(&open().await?, command, json).await,

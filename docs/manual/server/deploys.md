@@ -50,6 +50,8 @@ A service without volumes gets its new copy started next to the old one. The old
 
 That's only as good as your health check. A service without one counts as healthy when it starts, so [add a check](deploy-file.md) to anything you care about.
 
+Services roll out side by side, a few at a time on each server, so one that's slow or broken doesn't hold up the others. A service that uses one of your databases waits until that database is ready.
+
 A service with volumes stops before the new copy starts, because two copies writing to the same files would damage them.
 
 ## Going back

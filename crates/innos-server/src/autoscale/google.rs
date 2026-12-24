@@ -187,6 +187,22 @@ impl Google {
         }
     }
 
+    pub(super) async fn megabytes(&self, keys: &Keys) -> Result<Option<(u64, u64)>, String> {
+        let (token, project) = self.sign_in(keys).await?;
+        let reply = call(
+            Method::GET,
+            &format!("{API}/projects/{project}/zones/{}/machineTypes/{}", self.zone, self.size),
+            &[("authorization", format!("Bearer {token}"))],
+            Vec::new(),
+        )
+        .await?;
+        if !reply.status.is_success() {
+            return Err(problem(&reply));
+        }
+        let size = reply.json();
+        Ok(size["memoryMb"].as_u64().zip(size["guestCpus"].as_u64()))
+    }
+
     pub(super) async fn delete(&self, keys: &Keys, name: &str) -> Result<(), String> {
         let (token, project) = self.sign_in(keys).await?;
         let reply = call(

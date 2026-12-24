@@ -135,6 +135,18 @@ fn between<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
         .collect()
 }
 
+fn size_in(found: &str) -> Option<(u64, u64)> {
+    let gpus = between(found, "gpuInfo").first().copied().unwrap_or_default();
+    let found = match gpus.is_empty() {
+        true => found.to_owned(),
+        false => found.replace(gpus, ""),
+    };
+    let number = |within: &str, tag: &str| {
+        between(between(&found, within).first()?, tag).first()?.trim().parse().ok()
+    };
+    Some((number("memoryInfo", "sizeInMiB")?, number("vCpuInfo", "defaultVCpus")?))
+}
+
 impl Aws {
     pub fn launch(&self, name: &str, script: &str) -> Vec<(String, String)> {
         let image = self.image.clone().unwrap_or_else(|| {
@@ -248,6 +260,16 @@ impl Aws {
         self.ec2(keys, &self.launch(name, script)).await.map(drop)
     }
 
+    pub(super) async fn megabytes(&self, keys: &Keys) -> Result<Option<(u64, u64)>, String> {
+        let params = [
+            ("Action", "DescribeInstanceTypes"),
+            ("Version", VERSION),
+            ("InstanceType.1", &self.size),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        Ok(size_in(&self.ec2(keys, &params).await?))
+    }
+
     pub(super) async fn delete(&self, keys: &Keys, name: &str) -> Result<(), String> {
         let mut params: Vec<(String, String)> = [
             ("Action", "DescribeInstances"),
@@ -313,6 +335,14 @@ mod tests {
             authorization,
             "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
         );
+    }
+
+    #[test]
+    fn reads_the_size_of_an_instance_type() {
+        let found = "<item><gpuInfo><gpus><item><memoryInfo><sizeInMiB>24576</sizeInMiB></memoryInfo></item></gpus></gpuInfo>\
+                     <memoryInfo><sizeInMiB>16384</sizeInMiB></memoryInfo><vCpuInfo><defaultVCpus>4</defaultVCpus></vCpuInfo></item>";
+        assert_eq!(size_in(found), Some((16384, 4)));
+        assert_eq!(size_in("<item></item>"), None);
     }
 
     #[test]

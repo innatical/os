@@ -15,6 +15,12 @@ const MAX_MOUNTS: usize = 20;
 const MAX_FILE: u64 = 1024 * 1024;
 const MIN_MEMORY: u64 = 6 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub enum Copies<'a> {
+    Same(u8),
+    Numbered { numbers: &'a [u8], of: u8 },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Container {
@@ -42,6 +48,8 @@ pub struct Container {
     pub registry: Option<Registry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Health>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +121,7 @@ pub(super) struct Raw {
     #[serde(default)]
     pub init: bool,
     pub health: Option<RawHealth>,
+    pub ready: Option<RawHealth>,
     pub stop_signal: Option<String>,
     pub stop_timeout: Option<String>,
     pub memory: Option<toml::Value>,
@@ -150,6 +159,43 @@ pub(super) enum RawHealth {
     },
 }
 
+impl RawHealth {
+    fn convert(
+        self,
+        key: &str,
+        time: &mut impl FnMut(&str, Option<String>, u64, &str) -> Option<u64>,
+    ) -> Health {
+        match self {
+            Self::Command(command) => Health {
+                command: Some(command),
+                http: None,
+                port: None,
+                interval: None,
+                timeout: None,
+                start: None,
+                retries: None,
+            },
+            Self::Full {
+                command,
+                http,
+                port,
+                interval,
+                timeout,
+                start,
+                retries,
+            } => Health {
+                command,
+                http,
+                port,
+                interval: time(&format!("{key}.interval"), interval, 3600, "10s"),
+                timeout: time(&format!("{key}.timeout"), timeout, 3600, "5s"),
+                start: time(&format!("{key}.start"), start, 3600, "1m"),
+                retries,
+            },
+        }
+    }
+}
+
 impl Raw {
     pub fn is_empty(&self) -> bool {
         self.image.is_none()
@@ -167,6 +213,7 @@ impl Raw {
             && !self.read_only
             && !self.init
             && self.health.is_none()
+            && self.ready.is_none()
             && self.stop_signal.is_none()
             && self.stop_timeout.is_none()
             && self.memory.is_none()
@@ -240,34 +287,8 @@ impl Raw {
             }
             found.as_ref().map(Duration::as_secs)
         };
-        let health = self.health.map(|health| match health {
-            RawHealth::Command(command) => Health {
-                command: Some(command),
-                http: None,
-                port: None,
-                interval: None,
-                timeout: None,
-                start: None,
-                retries: None,
-            },
-            RawHealth::Full {
-                command,
-                http,
-                port,
-                interval,
-                timeout,
-                start,
-                retries,
-            } => Health {
-                command,
-                http,
-                port,
-                interval: time("health.interval", interval, 3600, "10s"),
-                timeout: time("health.timeout", timeout, 3600, "5s"),
-                start: time("health.start", start, 3600, "1m"),
-                retries,
-            },
-        });
+        let health = self.health.map(|raw| raw.convert("health", &mut time));
+        let ready = self.ready.map(|raw| raw.convert("ready", &mut time));
         let stop_timeout = time("stop_timeout", self.stop_timeout, 600, "30s");
         let mut sized = |what: &str, value: Option<toml::Value>, example: &str| {
             let value = value?;
@@ -313,6 +334,7 @@ impl Raw {
             cpus,
             shm,
             registry: self.registry,
+            ready,
             capabilities: self.capabilities.map(|mut caps| {
                 caps.iter_mut().for_each(|cap| {
                     *cap = cap.trim_start_matches("CAP_").to_ascii_uppercase();
@@ -464,33 +486,36 @@ impl Container {
         if targets.windows(2).any(|pair| pair[0] == pair[1]) {
             note("Each path in the container can only have one volume, file or tmpfs.".into());
         }
-        if let Some(health) = &self.health {
+        for (key, health) in [("health", &self.health), ("ready", &self.ready)] {
+            let Some(health) = health else {
+                continue;
+            };
             match (&health.command, &health.http) {
                 (Some(_), Some(_)) => {
-                    note("Give health either a command or an http path, not both.".into())
+                    note(format!("Give {key} either a command or an http path, not both."))
                 }
-                (None, None) => note("Give health a command or an http path.".into()),
+                (None, None) => note(format!("Give {key} a command or an http path.")),
                 (Some(command), None) if !valid_command(command) => {
-                    note("Set the health command to a line of text or a list of arguments.".into())
+                    note(format!("Set the {key} command to a line of text or a list of arguments."))
                 }
                 _ => {}
             }
             if let Some(path) = &health.http {
                 if !crate::probe::valid_path(path) {
-                    note("Set health.http to a path like \"/healthz\".".into());
+                    note(format!("Set {key}.http to a path like \"/healthz\"."));
                 }
                 match health.port.or(self.port) {
-                    None => note("Give the service a port, or set health.port.".into()),
+                    None => note(format!("Give the service a port, or set {key}.port.")),
                     Some(port) if Some(port) != self.port && !self.ports.contains(&port) => {
-                        note("Set health.port to one of the service's ports.".into())
+                        note(format!("Set {key}.port to one of the service's ports."))
                     }
                     _ => {}
                 }
             } else if health.port.is_some() {
-                note("health.port only goes with an http path.".into());
+                note(format!("{key}.port only goes with an http path."));
             }
             if health.retries.is_some_and(|r| !(1..=100).contains(&r)) {
-                note("Set health.retries between 1 and 100.".into());
+                note(format!("Set {key}.retries between 1 and 100."));
             }
         }
         if self.stop_signal.as_ref().is_some_and(|s| !valid_signal(s)) {
@@ -578,18 +603,18 @@ impl Container {
         secrets: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> Result<String, String> {
-        self.compose_numbered(name, checkout, secrets, env, None).await
+        self.compose_copies(name, checkout, secrets, env, Copies::Same(1)).await
     }
 
-    pub async fn compose_numbered(
+    pub async fn compose_copies(
         &self,
         name: &str,
         checkout: Option<&Path>,
         secrets: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
-        numbered: Option<(&[u8], u8)>,
+        copies: Copies<'_>,
     ) -> Result<String, String> {
-        let compose = self.document(name, checkout, secrets, env, numbered).await?;
+        let compose = self.document(name, checkout, secrets, env, copies).await?;
         finish(compose)
     }
 
@@ -601,7 +626,7 @@ impl Container {
         secrets: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> Result<String, String> {
-        let mut compose = self.document(name, checkout, secrets, env, None).await?;
+        let mut compose = self.document(name, checkout, secrets, env, Copies::Same(1)).await?;
         if let Some(entry) = compose["services"][name].as_object_mut() {
             for key in ["ports", "expose", "labels"] {
                 entry.remove(key);
@@ -620,7 +645,7 @@ impl Container {
         checkout: Option<&Path>,
         secrets: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
-        numbered: Option<(&[u8], u8)>,
+        copies: Copies<'_>,
     ) -> Result<Value, String> {
         let mut entry = Map::new();
         entry.insert("restart".into(), json!("unless-stopped"));
@@ -721,25 +746,17 @@ impl Container {
         if self.init {
             entry.insert("init".into(), json!(true));
         }
-        if let Some(health) = &self.health
-            && let Some(path) = &health.http
-        {
-            let mut labels = Map::new();
-            labels.insert(crate::probe::HTTP.into(), json!(path));
-            if let Some(port) = health.port.or(self.port) {
-                labels.insert(crate::probe::PORT.into(), json!(port.to_string()));
-            }
-            for (key, value) in [
-                (crate::probe::INTERVAL, health.interval),
-                (crate::probe::TIMEOUT, health.timeout),
-                (crate::probe::START, health.start),
-                (crate::probe::RETRIES, health.retries.map(u64::from)),
-            ] {
-                if let Some(value) = value {
-                    labels.insert(key.into(), json!(value.to_string()));
-                }
-            }
+        let mut labels = Map::new();
+        if let Some(health) = self.health.as_ref().filter(|h| h.http.is_some()) {
+            labels.extend(crate::probe::Kind::Health.labels(health, self.port));
+        }
+        if let Some(ready) = &self.ready {
+            labels.extend(crate::probe::Kind::Ready.labels(ready, self.port));
+        }
+        if !labels.is_empty() {
             entry.insert("labels".into(), Value::Object(labels));
+        }
+        if self.health.as_ref().is_some_and(|h| h.http.is_some()) {
             entry.insert("healthcheck".into(), json!({ "disable": true }));
         } else if let Some(health) = &self.health
             && let Some(command) = &health.command
@@ -800,9 +817,14 @@ impl Container {
             json!({ "driver": "local", "options": { "max-size": LOG_SIZE, "max-file": LOG_FILES } }),
         );
         let mut compose = Map::new();
-        let services = match numbered {
-            None => json!({ name: entry }),
-            Some((numbers, copies)) => {
+        let services = match copies {
+            Copies::Same(copies) => {
+                if copies > 1 {
+                    entry.insert("scale".into(), json!(copies));
+                }
+                json!({ name: entry })
+            }
+            Copies::Numbered { numbers, of: copies } => {
                 let mut services = Map::new();
                 for number in numbers {
                     let mut filled = secrets.clone();
@@ -1165,6 +1187,27 @@ mod tests {
         .unwrap();
         assert_eq!(admin.health.unwrap().port, Some(9090));
 
+        let both = checked(
+            "image = \"api\"\nport = 3000\nhealth = \"bin/check\"\nready = { http = \"/ready\", interval = \"2s\" }",
+            &[],
+        )
+        .unwrap();
+        let text = both
+            .compose("api", None, &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .unwrap();
+        let compose: Value = serde_json::from_str(&text).unwrap();
+        let api = &compose["services"]["api"];
+        assert_eq!(api["healthcheck"]["test"], json!(["CMD-SHELL", "bin/check"]));
+        assert_eq!(
+            api["labels"],
+            json!({
+                "innos.ready.http": "/ready",
+                "innos.ready.port": "3000",
+                "innos.ready.interval": "2",
+            })
+        );
+
         for (text, problem) in [
             (
                 "image = \"a\"\nhealth = { http = \"/healthz\" }",
@@ -1185,6 +1228,10 @@ mod tests {
             (
                 "image = \"a\"\nhealth = { retries = 2 }",
                 "a command or an http path",
+            ),
+            (
+                "image = \"a\"\nready = { retries = 2 }",
+                "Give ready a command or an http path",
             ),
             (
                 "image = \"a\"\nhealth = { command = \"true\", port = 80 }",
@@ -1270,7 +1317,13 @@ mod tests {
         .unwrap();
         let secrets = BTreeMap::from([("TOKEN".to_owned(), "t".to_owned())]);
         let text = container
-            .compose_numbered("gateway", None, &secrets, &BTreeMap::new(), Some((&[1, 3], 4)))
+            .compose_copies(
+                "gateway",
+                None,
+                &secrets,
+                &BTreeMap::new(),
+                Copies::Numbered { numbers: &[1, 3], of: 4 },
+            )
             .await
             .unwrap();
         let compose: Value = serde_json::from_str(&text).unwrap();
@@ -1282,6 +1335,24 @@ mod tests {
         assert_eq!(three["SHARD"], "3");
         assert_eq!(three["KEY"], "t");
         assert_eq!(services["gateway-1"]["environment"]["SHARD"], "1");
+    }
+
+    #[tokio::test]
+    async fn only_the_scale_changes_with_the_number_of_copies() {
+        let container = checked("image = \"web\"\nport = 80", &[]).unwrap();
+        let compose = async |copies| -> Value {
+            let nothing = BTreeMap::new();
+            let text = container
+                .compose_copies("web", None, &nothing, &nothing, Copies::Same(copies))
+                .await
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let one = compose(1).await;
+        let mut three = compose(3).await;
+        let part = three["services"]["web"].as_object_mut().unwrap();
+        assert_eq!(part.remove("scale"), Some(json!(3)));
+        assert_eq!(one, three);
     }
 
     #[tokio::test]

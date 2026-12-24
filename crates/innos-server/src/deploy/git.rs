@@ -169,6 +169,8 @@ impl Git<'_> {
         if !valid_commit(commit) {
             return Err(crate::failed::git("that isn't a commit".into()));
         }
+        static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ONE_AT_A_TIME.lock().await;
         let dir = self.checkout_dir(repo, commit);
         if fs::try_exists(dir.join(".git")).await? {
             return Ok(dir);

@@ -56,6 +56,9 @@ pub struct Container {
     pub mounts: Vec<Mount>,
     #[serde(rename(deserialize = "NetworkSettings"), default, skip_serializing)]
     pub network: NetworkSettings,
+    /// Whether it passes its own check for traffic, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

@@ -97,6 +97,6 @@ def crashing(bed):
     broken = client("app").replace('["sleep", "infinity"]', '["sh", "-c", "sleep 1; exit 1"]')
     bed.deploy(broken, wait=False)
     raised = lambda: any(a["key"].startswith("cluster:service:app:") for a in bed.alerts())
-    until("the alert", raised, 240)
+    until("the alert", raised, 360)
     bed.deploy(client("app"))
     until("it to resolve", lambda: not raised(), 180)

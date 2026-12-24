@@ -1,9 +1,11 @@
 mod backups;
 pub mod container;
+pub mod disks;
 pub mod git;
 pub mod jobs;
 pub mod plan;
 pub mod reading;
+pub mod room;
 pub mod run;
 pub mod scale;
 
@@ -20,7 +22,7 @@ use crate::{
 };
 
 pub use crate::databases::accounts::{Access, Rules};
-pub use container::Container;
+pub use container::{Container, Copies};
 pub use jobs::JobSpec;
 pub use reading::Reading;
 
@@ -76,6 +78,12 @@ pub struct ServiceSpec {
     pub logins: BTreeMap<String, Grant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<room::Needs>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disks: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub h2c: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,10 +122,31 @@ impl ServiceSpec {
     }
 
     pub fn stacks(&self) -> bool {
+        self.stateless() || self.stacked_before()
+    }
+
+    pub fn stacked_before(&self) -> bool {
         self.numbered
             && self
                 .container()
                 .is_some_and(|c| c.port.is_none() && c.ports.is_empty())
+    }
+
+    pub fn needs_stacking(&self) -> bool {
+        let crowded = match &self.on {
+            Placement::Servers(names) => names.len() < self.running(),
+            _ => false,
+        };
+        let many = !self.numbered && self.scale.is_none() && self.copies > MAX_COPIES;
+        self.stacks() && !self.stacked_before() && (many || crowded)
+    }
+
+    pub fn room(&self) -> room::Room {
+        let container = self.container();
+        self.needs.unwrap_or_default().or(
+            container.and_then(|c| c.memory).or(self.limits.memory),
+            container.and_then(|c| c.cpus).or(self.limits.cpus),
+        )
     }
 
     pub fn stateless(&self) -> bool {
@@ -346,6 +375,7 @@ struct RawDatabase {
     backups: Option<backups::RawBackups>,
     memory: Option<toml::Value>,
     cpus: Option<toml::Value>,
+    needs: Option<room::RawNeeds>,
 }
 
 #[derive(Deserialize, Default)]
@@ -384,7 +414,7 @@ struct RawService {
     #[serde(default)]
     ports: Vec<u16>,
     #[serde(default)]
-    volumes: BTreeMap<String, String>,
+    volumes: BTreeMap<String, RawVolume>,
     #[serde(default)]
     files: BTreeMap<String, String>,
     #[serde(default)]
@@ -394,6 +424,7 @@ struct RawService {
     #[serde(default)]
     init: bool,
     health: Option<container::RawHealth>,
+    ready: Option<container::RawHealth>,
     stop_signal: Option<String>,
     stop_timeout: Option<String>,
     memory: Option<toml::Value>,
@@ -406,6 +437,31 @@ struct RawService {
     numbered: bool,
     surge: Option<bool>,
     backups: Option<backups::RawBackups>,
+    needs: Option<room::RawNeeds>,
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawVolume {
+    Path(String),
+    Disk(RawDisk),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisk {
+    path: String,
+    disk: toml::Value,
+}
+
+impl RawVolume {
+    fn path(&self) -> String {
+        match self {
+            Self::Path(path) => path.clone(),
+            Self::Disk(disk) => disk.path.clone(),
+        }
+    }
 }
 
 impl RawService {
@@ -420,12 +476,13 @@ impl RawService {
             env: self.env,
             port: self.port,
             ports: self.ports,
-            volumes: self.volumes,
+            volumes: self.volumes.iter().map(|(name, v)| (name.clone(), v.path())).collect(),
             files: self.files,
             tmpfs: self.tmpfs,
             read_only: self.read_only,
             init: self.init,
             health: self.health,
+            ready: self.ready,
             stop_signal: self.stop_signal,
             stop_timeout: self.stop_timeout,
             memory: self.memory,
@@ -453,6 +510,9 @@ impl RawService {
             reached_by: self.reached_by,
             numbered: self.numbered,
             surge: self.surge,
+            needs: self.needs,
+            protocol: self.protocol,
+            volumes: self.volumes,
             ..Self::default()
         };
         (rest, container)
@@ -1013,17 +1073,14 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         problem("Settings only apply to store services. Use env for your own services.");
     }
     let on = placement(raw.on, &mut problem);
+    let stateless = matches!(&source, Some(Source::Container(c)) if c.volumes.is_empty());
+    let stacks = stateless || (raw.numbered && container_portless);
     let (copies, scale) = match raw.copies {
         None => (1, None),
-        Some(RawCopies::Fixed(copies)) if raw.numbered => {
-            if !(1..=MAX_SCALE).contains(&copies) {
-                problem("Run between 1 and 20 numbered copies.");
-            }
-            (copies, None)
-        }
         Some(RawCopies::Fixed(copies)) => {
-            if !(1..=MAX_COPIES).contains(&copies) {
-                problem("Run between 1 and 5 copies.");
+            let most = if stacks || raw.numbered { MAX_SCALE } else { MAX_COPIES };
+            if !(1..=most).contains(&copies) {
+                problem(&format!("Run between 1 and {most} copies."));
             }
             (copies, None)
         }
@@ -1051,8 +1108,6 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     {
         problem("Set numbered = true to use INNOS_COPY or INNOS_COPIES.");
     }
-    let stacks = raw.numbered && container_portless;
-    let stateless = matches!(&source, Some(Source::Container(c)) if c.volumes.is_empty());
     if raw.surge == Some(true) && !stateless {
         problem(
             "Only your own services without volumes can start a new copy before stopping the old one.",
@@ -1084,7 +1139,29 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         }
         settings.insert(key, value);
     }
+    let plain = raw.volumes.values().filter(|v| matches!(v, RawVolume::Path(_))).count();
+    let mut disks = BTreeMap::new();
+    for (volume, wanted) in &raw.volumes {
+        let RawVolume::Disk(wanted) = wanted else {
+            continue;
+        };
+        match disks::gigabytes(&wanted.disk) {
+            Some(size) => {
+                disks.insert(volume.clone(), size);
+            }
+            None => problem(&format!(
+                "Set the disk of {volume} to a size in whole gigabytes, like \"10g\"."
+            )),
+        }
+    }
+    if plain > 0 && plain < raw.volumes.len() {
+        problem("Put all of its volumes on cloud disks, or none of them. They have to move to another server together.");
+    }
+    if plain < raw.volumes.len() && (copies > 1 || scale.is_some()) {
+        problem("A service with a cloud disk runs one copy, since a disk is only attached to one server at a time.");
+    }
     let heal_after = match raw.heal_after.as_deref() {
+        None if !disks.is_empty() => Some(disks::HEAL),
         None if matches!(&source, Some(Source::Container(c)) if c.volumes.is_empty()) => {
             Some(STATELESS_HEAL)
         }
@@ -1142,11 +1219,29 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             }
         },
     };
+    let h2c = match raw.protocol.as_deref() {
+        None | Some("http") => false,
+        Some("h2c") => {
+            if !matches!(source, Some(Source::Container(_))) {
+                problem("Only your own services can set a protocol.");
+            }
+            true
+        }
+        Some(_) => {
+            problem("Set protocol to \"h2c\" for gRPC and other HTTP/2 services, or leave it out.");
+            false
+        }
+    };
     let databases = uses(name, raw.databases, &mut problem);
     if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Only your own services can use databases.");
     }
     let backups = raw.backups.map(|raw| backups::policy(raw, &mut problem));
+    let limits = match &source {
+        Some(Source::Container(c)) => (c.memory, c.cpus),
+        _ => (None, None),
+    };
+    let needs = raw.needs.map(|raw| raw.check(limits.0, limits.1, &mut problem));
     match source {
         Some(source) if problems.is_empty() => Ok(ServiceSpec {
             kind,
@@ -1173,6 +1268,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             surge: stateless && !raw.numbered && raw.surge != Some(false),
             logins: BTreeMap::new(),
             tunnel,
+            needs,
+            disks,
+            h2c,
         }),
         _ => Err(problems),
     }
@@ -1440,6 +1538,11 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
     if let Some(problem) = limits.problem() {
         problems.push(Problem::service(name, problem));
     }
+    let needs = raw.needs.map(|raw| {
+        raw.check(limits.memory, limits.cpus, &mut |message: &str| {
+            problems.push(Problem::service(name, message));
+        })
+    });
     let buffers = tuned
         .get("shared_buffers")
         .filter(|text| text.ends_with(['B', 'b']))
@@ -1536,6 +1639,7 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             synchronous,
             settings: tuned,
             limits,
+            needs,
             tls,
             surge: false,
             logins,
@@ -2195,7 +2299,7 @@ mod tests {
         let gateway = &spec.services["gateway"];
         assert!(gateway.numbered && gateway.stacks());
         assert_eq!(gateway.copies, 16);
-        assert!(parse_toml("[services.web]\nimage = \"web\"\ncopies = 6").is_err());
+        assert!(!gateway.needs_stacking());
         let problems = |text: &str| -> Vec<String> {
             parse_toml(text)
                 .unwrap_err()
@@ -2217,7 +2321,80 @@ mod tests {
         let web =
             parse_toml("[services.web]\nimage = \"web\"\nport = 80\ncopies = 2\nnumbered = true")
                 .unwrap();
-        assert!(!web.services["web"].stacks());
+        assert!(web.services["web"].stacks() && !web.services["web"].stacked_before());
+    }
+
+    #[test]
+    fn services_without_volumes_can_share_a_server() {
+        let read = |extra: &str| {
+            parse_toml(&format!("[services.web]\nimage = \"web\"\nport = 80\n{extra}"))
+                .map(|spec| spec.services["web"].clone())
+        };
+        let web = read("copies = 5").unwrap();
+        assert!(web.stacks() && !web.needs_stacking());
+        assert!(read("copies = 20").unwrap().needs_stacking());
+        assert!(read("copies = 21").is_err());
+        assert!(read("copies = 3\non = [\"tower\", \"nas\"]").unwrap().needs_stacking());
+        assert!(!read("copies = 2\non = [\"tower\", \"nas\"]").unwrap().needs_stacking());
+        assert!(!read("copies = { max = 10 }").unwrap().needs_stacking());
+
+        let volumes = "volumes = { data = \"/data\" }";
+        assert!(!read(volumes).unwrap().stacks());
+        assert!(read(&format!("{volumes}\ncopies = 6")).is_err());
+        assert!(read(&format!("{volumes}\ncopies = 3\non = [\"tower\", \"nas\"]")).is_err());
+    }
+
+    #[test]
+    fn services_can_speak_http2() {
+        let read = |text: &str| {
+            parse_toml(&format!("[services.web]\n{text}")).map(|spec| spec.services["web"].h2c)
+        };
+        assert_eq!(read("image = \"web\"").ok(), Some(false));
+        assert_eq!(read("image = \"web\"\nprotocol = \"http\"").ok(), Some(false));
+        assert_eq!(read("image = \"web\"\nprotocol = \"h2c\"").ok(), Some(true));
+        assert!(read("image = \"web\"\nprotocol = \"grpc\"").is_err());
+        assert!(read("from = \"store:wiki\"\nprotocol = \"h2c\"").is_err());
+    }
+
+    #[test]
+    fn volumes_can_be_on_cloud_disks() {
+        let read = |text: &str| {
+            parse_toml(&format!("[services.web]\nimage = \"web\"\n{text}"))
+                .map(|spec| spec.services["web"].clone())
+        };
+        let web = read("volumes = { data = { path = \"/data\", disk = \"10g\" } }").unwrap();
+        assert_eq!(web.disks, BTreeMap::from([("data".to_owned(), 10)]));
+        assert_eq!(web.container().unwrap().volumes["data"], "/data");
+        assert_eq!(web.heal_after, Some(disks::HEAL));
+        let plain = read("volumes = { data = \"/data\" }").unwrap();
+        assert!(plain.disks.is_empty());
+        assert_eq!(plain.container(), web.container());
+        for bad in [
+            "volumes = { data = { path = \"/data\", disk = \"1.5g\" } }",
+            "volumes = { data = { path = \"/data\" } }",
+            "volumes = { a = \"/a\", b = { path = \"/b\", disk = \"1g\" } }",
+            "copies = 2\nvolumes = { data = { path = \"/data\", disk = \"10g\" } }",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn services_say_what_they_need() {
+        let read = |text: &str| parse_toml(text).map(|spec| spec.services["web"].room());
+        let web = |extra: &str| format!("[services.web]\nimage = \"web\"\n{extra}");
+        let room = |memory: u64, millis: u64| room::Room { memory: memory << 20, millis };
+        assert!(read(&web("")).unwrap().is_nothing());
+        assert_eq!(read(&web("memory = \"1g\"\ncpus = 0.5")).unwrap(), room(1024, 500));
+        let both = "memory = \"1g\"\nneeds = { memory = \"256m\", cpus = 2 }";
+        assert_eq!(read(&web(both)).unwrap(), room(256, 2000));
+        assert!(read(&web("memory = \"1g\"\nneeds = { memory = \"2g\" }")).is_err());
+        assert!(read(&web("needs = { memory = \"lots\" }")).is_err());
+        assert!(read(&web("needs = { disk = \"1g\" }")).is_err());
+        let store = "[services.web]\nfrom = \"store:memos\"\nneeds = { memory = \"1g\" }";
+        assert_eq!(read(store).unwrap(), room(1024, 0));
+        let database = "[databases.web]\nengine = \"redis\"\nneeds = { memory = \"1g\" }";
+        assert_eq!(read(database).unwrap(), room(1024, 0));
     }
 
     #[test]

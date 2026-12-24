@@ -139,7 +139,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
         tokio::spawn(ui.clone().keep_fresh());
     }
     let docker = Arc::new(Docker::new(config.docker_socket.clone()));
-    tokio::spawn(innos_server::probe::keep_probing(docker.clone()));
+    tokio::spawn(innos_server::probe::keep_probing(docker.clone(), "docker".into()));
     if let Err(error) = docker.ping().await {
         tracing::warn!(%error, "services won't work until docker is reachable");
     }

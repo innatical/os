@@ -471,7 +471,18 @@ pub struct Port {
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Container {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
     pub ports: Vec<Port>,
+    /// Whether it passes its own check for traffic, if it has one.
+    #[serde(default)]
+    pub ready: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1070,6 +1081,20 @@ pub struct DeployProblem {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct CloudDisk {
+    pub name: String,
+    pub service: String,
+    pub volume: String,
+    pub cloud: String,
+    pub zone: String,
+    /// In gigabytes.
+    pub size: u64,
+    #[serde(default)]
+    pub server: Option<String>,
+    pub used: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployStep {
     pub kind: String,
     pub service: String,
@@ -1123,6 +1148,26 @@ pub struct DeployedServer {
     pub revision: Option<String>,
     #[serde(default)]
     pub temporary: bool,
+    #[serde(default)]
+    pub running: Option<u32>,
+}
+
+impl DeployedServer {
+    pub fn copies_running(&self) -> u32 {
+        match self.up {
+            true => self
+                .running
+                .unwrap_or_else(|| u32::from(self.status.as_deref() == Some("running"))),
+            false => 0,
+        }
+    }
+}
+
+impl DeployedItem {
+    pub fn copies_running(&self) -> u32 {
+        let running: u32 = self.servers.iter().map(DeployedServer::copies_running).sum();
+        running.min(self.copies)
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1449,6 +1494,8 @@ pub struct GitCheck {
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Activity {
     pub working_on: Option<String>,
+    #[serde(default)]
+    pub rolling: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub failures: std::collections::BTreeMap<String, String>,
     pub checked_at: Option<i64>,

@@ -1,0 +1,643 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::OnceLock,
+    time::Duration,
+};
+
+use hyper::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::container;
+use crate::{
+    autoscale::{call, disks::DigitalOceanDisks, plain},
+    cluster::DeployChange,
+    node::Hosted,
+};
+
+pub const DIGITALOCEAN: &str = "digitalocean";
+pub const HEAL: Duration = Duration::from_secs(2 * 60);
+const MOST: u64 = 16 * 1024;
+const GB: u64 = 1 << 30;
+const MACHINE_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub cloud: String,
+    pub id: String,
+    pub zone: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disk {
+    pub service: String,
+    pub volume: String,
+    pub cloud: String,
+    pub zone: String,
+    pub size: u64,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub server: Option<u64>,
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default)]
+    pub machines: BTreeSet<String>,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub filled: bool,
+    #[serde(default)]
+    pub fitted: u64,
+}
+
+pub fn gigabytes(size: &toml::Value) -> Option<u64> {
+    let bytes = container::size(size)?;
+    (bytes % GB == 0 && (GB..=MOST * GB).contains(&bytes)).then_some(bytes / GB)
+}
+
+pub fn supported(cloud: &str) -> bool {
+    cloud == DIGITALOCEAN
+}
+
+pub fn slots(cloud: &str) -> usize {
+    match cloud {
+        DIGITALOCEAN => 15,
+        _ => 0,
+    }
+}
+
+pub fn device(cloud: &str, name: &str) -> Option<String> {
+    (supported(cloud) && plain(name)).then(|| format!("/dev/disk/by-id/scsi-0DO_Volume_{name}"))
+}
+
+pub fn machine() -> Option<Machine> {
+    static MACHINE: OnceLock<Machine> = OnceLock::new();
+    static ASKING: OnceLock<()> = OnceLock::new();
+    ASKING.get_or_init(|| {
+        let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+        if vendor.trim() != "DigitalOcean" {
+            return;
+        }
+        tokio::spawn(async {
+            loop {
+                if let Some(found) = droplet().await {
+                    let _ = MACHINE.set(found);
+                    return;
+                }
+                tokio::time::sleep(MACHINE_EVERY).await;
+            }
+        });
+    });
+    MACHINE.get().cloned()
+}
+
+async fn droplet() -> Option<Machine> {
+    let url = "http://169.254.169.254/metadata/v1.json";
+    let reply = call(Method::GET, url, &[], Vec::new()).await.ok()?;
+    let found = reply.json();
+    Some(Machine {
+        cloud: DIGITALOCEAN.into(),
+        id: found["droplet_id"].as_u64()?.to_string(),
+        zone: found["region"].as_str()?.to_owned(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub id: String,
+    pub size: u64,
+    pub on: BTreeSet<String>,
+}
+
+pub trait DiskCloud: Sync {
+    fn named(&self, name: &str, zone: &str) -> impl Future<Output = Result<Option<Found>, String>> + Send;
+    fn get(&self, id: &str) -> impl Future<Output = Result<Option<Found>, String>> + Send;
+    fn create(&self, name: &str, zone: &str, size: u64) -> impl Future<Output = Result<Found, String>> + Send;
+    fn attach(&self, id: &str, zone: &str, machine: &str) -> impl Future<Output = Result<(), String>> + Send;
+    fn detach(&self, id: &str, zone: &str, machine: &str) -> impl Future<Output = Result<(), String>> + Send;
+    fn resize(&self, id: &str, zone: &str, size: u64) -> impl Future<Output = Result<(), String>> + Send;
+    fn delete(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+pub trait Book: Sync {
+    fn disks(&self) -> impl Future<Output = BTreeMap<String, Disk>> + Send;
+    fn note(&self, name: &str, disk: Option<&Disk>) -> impl Future<Output = Result<(), String>> + Send;
+    fn leading(&self) -> impl Future<Output = bool> + Send;
+}
+
+pub struct Want<'a> {
+    pub service: &'a str,
+    pub volume: &'a str,
+    pub size: u64,
+    pub server: u64,
+    pub machine: &'a Machine,
+}
+
+async fn still_leading(book: &impl Book) -> Result<(), String> {
+    match book.leading().await {
+        true => Ok(()),
+        false => Err("Another server leads the cluster now, so it carries on with the disk.".into()),
+    }
+}
+
+async fn note(book: &impl Book, name: &str, disk: &Disk) -> Result<(), String> {
+    still_leading(book).await?;
+    book.note(name, Some(disk)).await
+}
+
+fn ours(name: &str, disk: &Disk, found: &Found) -> Result<(), String> {
+    match found.on.iter().find(|on| !disk.machines.contains(*on)) {
+        None => Ok(()),
+        Some(stranger) => Err(format!(
+            "The disk {name} is attached to the machine {stranger}, and the cluster didn't put it there. Detach it in the cloud account first."
+        )),
+    }
+}
+
+/// Makes the disk if it's new and attaches it to one server, after the cloud confirms no other machine has it.
+pub async fn bring(cloud: &impl DiskCloud, book: &impl Book, want: &Want<'_>) -> Result<(String, Disk), String> {
+    let known = book
+        .disks()
+        .await
+        .into_iter()
+        .find(|(_, d)| d.service == want.service && d.volume == want.volume);
+    let (name, mut disk) = match known {
+        Some(known) => known,
+        None => {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let name = format!("innos-{}", &id[..16]);
+            let disk = Disk {
+                service: want.service.into(),
+                volume: want.volume.into(),
+                cloud: want.machine.cloud.clone(),
+                zone: want.machine.zone.clone(),
+                size: want.size,
+                ..Disk::default()
+            };
+            note(book, &name, &disk).await?;
+            (name, disk)
+        }
+    };
+    if disk.cloud != want.machine.cloud || disk.zone != want.machine.zone {
+        return Err(format!("The disk {name} is in {}, and this server isn't.", disk.zone));
+    }
+    let found = match &disk.id {
+        Some(id) => cloud.get(id).await?.ok_or_else(|| {
+            format!("The disk {name} is gone from the cloud account, so nothing was started without its data.")
+        })?,
+        None => {
+            let found = match cloud.named(&name, &disk.zone).await? {
+                Some(found) => found,
+                None => cloud.create(&name, &disk.zone, disk.size).await?,
+            };
+            disk.id = Some(found.id.clone());
+            note(book, &name, &disk).await?;
+            found
+        }
+    };
+    let id = found.id.clone();
+    disk.size = disk.size.max(found.size);
+    let target = &want.machine.id;
+    let only_here = |found: &Found| found.on.len() == 1 && found.on.contains(target);
+    if !only_here(&found) {
+        ours(&name, &disk, &found)?;
+        disk.server = Some(want.server);
+        disk.attached = false;
+        disk.machines.insert(target.clone());
+        note(book, &name, &disk).await?;
+        for on in &found.on {
+            cloud.detach(&id, &disk.zone, on).await?;
+        }
+        if !cloud.get(&id).await?.is_some_and(|now| now.on.is_empty()) {
+            return Err(format!("The cloud hasn't confirmed that the disk {name} is detached yet."));
+        }
+        still_leading(book).await?;
+        cloud.attach(&id, &disk.zone, target).await?;
+        if !cloud.get(&id).await?.is_some_and(|now| only_here(&now)) {
+            return Err(format!("The cloud hasn't confirmed that the disk {name} is attached yet."));
+        }
+    }
+    if want.size > disk.size {
+        cloud.resize(&id, &disk.zone, want.size).await?;
+        disk.size = want.size;
+    }
+    disk.server = Some(want.server);
+    disk.attached = true;
+    disk.machines = [target.clone()].into();
+    note(book, &name, &disk).await?;
+    Ok((name, disk))
+}
+
+pub async fn forget(cloud: &impl DiskCloud, book: &impl Book, name: &str, disk: &Disk) -> Result<(), String> {
+    let found = match &disk.id {
+        Some(id) => cloud.get(id).await?,
+        None => cloud.named(name, &disk.zone).await?,
+    };
+    if let Some(found) = found {
+        ours(name, disk, &found)?;
+        for on in &found.on {
+            cloud.detach(&found.id, &disk.zone, on).await?;
+        }
+        cloud.delete(&found.id).await?;
+    }
+    book.note(name, None).await
+}
+
+impl Book for Hosted {
+    async fn disks(&self) -> BTreeMap<String, Disk> {
+        self.cluster.deploy_state().await.unwrap_or_default().disks
+    }
+
+    async fn note(&self, name: &str, disk: Option<&Disk>) -> Result<(), String> {
+        let change = DeployChange::Disk {
+            name: name.to_owned(),
+            disk: disk.cloned().map(Box::new),
+        };
+        self.cluster.deploy_change(change).await.map_err(|e| e.to_string())
+    }
+
+    async fn leading(&self) -> bool {
+        self.cluster.leading().await
+    }
+}
+
+pub async fn cloud_of(server: &Hosted, cloud: &str) -> Result<DigitalOceanDisks, String> {
+    match cloud {
+        DIGITALOCEAN => DigitalOceanDisks::open(server).await,
+        other => Err(format!("This version can't use disks on {other}.")),
+    }
+}
+
+pub async fn bring_all(
+    server: &Hosted,
+    service: &str,
+    volumes: &BTreeMap<String, u64>,
+    on: &super::plan::Server,
+    installed: bool,
+) -> Result<Value, String> {
+    let machine = on
+        .machine
+        .as_ref()
+        .filter(|m| supported(&m.cloud))
+        .ok_or_else(|| format!("{} isn't on a cloud that can attach disks.", on.name))?;
+    let cloud = cloud_of(server, &machine.cloud).await?;
+    let mut mounted = BTreeMap::new();
+    for (volume, size) in volumes {
+        let want = Want {
+            service,
+            volume,
+            size: *size,
+            server: on.id,
+            machine,
+        };
+        let (name, mut disk) = bring(&cloud, server, &want).await?;
+        let prepare = json!({
+            "service": service,
+            "volume": volume,
+            "cloud": disk.cloud,
+            "name": name,
+            "format": !disk.ready,
+            "grow": disk.ready && disk.fitted < disk.size,
+            "copy": installed && !disk.filled,
+        });
+        super::run::send(server, on.id, "POST", "/api/deploy/disks/ready".into(), prepare)
+            .await
+            .map_err(|error| super::run::explained(&error))?;
+        if !disk.ready || disk.fitted != disk.size {
+            disk.ready = true;
+            disk.fitted = disk.size;
+            note(server, &name, &disk).await?;
+        }
+        mounted.insert(volume.clone(), json!({ "cloud": disk.cloud, "name": name }));
+    }
+    Ok(json!(mounted))
+}
+
+pub async fn filled(server: &Hosted, service: &str) -> Result<(), String> {
+    for (name, mut disk) in server.disks().await {
+        if disk.service == service && disk.ready && !disk.filled {
+            disk.filled = true;
+            note(server, &name, &disk).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn let_go(server: &Hosted, service: &str, from: u64) -> innos::error::Result<()> {
+    for (name, disk) in server.disks().await {
+        if disk.service == service && disk.server == Some(from) {
+            let body = json!({ "cloud": disk.cloud, "name": name });
+            super::run::send(server, from, "POST", "/api/deploy/disks/release".into(), body).await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Mounted {
+    pub cloud: String,
+    pub name: String,
+}
+
+pub fn volume_name(disk: &str) -> String {
+    format!("innos-disk-{disk}")
+}
+
+pub fn on_disks(compose: &str, disks: &BTreeMap<String, Mounted>) -> Option<String> {
+    let mut config: Value = serde_json::from_str(compose).ok()?;
+    let volumes = config.get_mut("volumes")?.as_object_mut()?;
+    for (volume, disk) in disks {
+        let device = device(&disk.cloud, &disk.name)?;
+        *volumes.get_mut(volume)? = json!({
+            "name": volume_name(&disk.name),
+            "driver": "local",
+            "driver_opts": { "type": "ext4", "o": "noatime", "device": device },
+        });
+    }
+    serde_json::to_string_pretty(&config).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Account {
+        disks: BTreeMap<String, (String, Found)>,
+        refuse: BTreeSet<&'static str>,
+        slow: bool,
+        made: usize,
+        twice: bool,
+    }
+
+    #[derive(Default)]
+    struct Pretend(Mutex<Account>);
+
+    impl Pretend {
+        fn change(&self, with: impl FnOnce(&mut Account)) {
+            with(&mut self.0.lock().unwrap());
+        }
+
+        fn made(&self) -> usize {
+            self.0.lock().unwrap().made
+        }
+
+        fn on(&self) -> Vec<String> {
+            let account = self.0.lock().unwrap();
+            account.disks.values().flat_map(|(_, d)| d.on.clone()).collect()
+        }
+
+        fn ask(&self, what: &'static str, id: &str, with: impl FnOnce(&mut Found)) -> Result<(), String> {
+            let mut account = self.0.lock().unwrap();
+            if account.refuse.contains(what) {
+                return Err(format!("the cloud refused to {what}"));
+            }
+            if account.slow && what == "detach" {
+                return Ok(());
+            }
+            let disk = &mut account.disks.get_mut(id).unwrap().1;
+            with(disk);
+            let twice = disk.on.len() > 1;
+            account.twice |= twice;
+            Ok(())
+        }
+    }
+
+    impl DiskCloud for Pretend {
+        async fn named(&self, name: &str, _: &str) -> Result<Option<Found>, String> {
+            let account = self.0.lock().unwrap();
+            Ok(account.disks.values().find(|(n, _)| n == name).map(|(_, d)| d.clone()))
+        }
+
+        async fn get(&self, id: &str) -> Result<Option<Found>, String> {
+            Ok(self.0.lock().unwrap().disks.get(id).map(|(_, d)| d.clone()))
+        }
+
+        async fn create(&self, name: &str, _: &str, size: u64) -> Result<Found, String> {
+            let mut account = self.0.lock().unwrap();
+            account.made += 1;
+            let found = Found {
+                id: format!("id-{}", account.made),
+                size,
+                on: BTreeSet::new(),
+            };
+            account.disks.insert(found.id.clone(), (name.to_owned(), found.clone()));
+            match account.refuse.contains("answer") {
+                true => Err("the cloud didn't answer in time".into()),
+                false => Ok(found),
+            }
+        }
+
+        async fn attach(&self, id: &str, _: &str, machine: &str) -> Result<(), String> {
+            self.ask("attach", id, |disk| drop(disk.on.insert(machine.to_owned())))
+        }
+
+        async fn detach(&self, id: &str, _: &str, machine: &str) -> Result<(), String> {
+            self.ask("detach", id, |disk| drop(disk.on.remove(machine)))
+        }
+
+        async fn resize(&self, id: &str, _: &str, size: u64) -> Result<(), String> {
+            self.ask("resize", id, |disk| disk.size = size)
+        }
+
+        async fn delete(&self, id: &str) -> Result<(), String> {
+            self.change(|account| drop(account.disks.remove(id)));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Notes {
+        disks: Mutex<BTreeMap<String, Disk>>,
+        left: Mutex<Option<usize>>,
+    }
+
+    impl Notes {
+        fn only(&self) -> Disk {
+            let disks = self.disks.lock().unwrap();
+            assert_eq!(disks.len(), 1);
+            disks.values().next().unwrap().clone()
+        }
+
+        fn leads_for(&self, notes: Option<usize>) {
+            *self.left.lock().unwrap() = notes;
+        }
+    }
+
+    impl Book for Notes {
+        async fn disks(&self) -> BTreeMap<String, Disk> {
+            self.disks.lock().unwrap().clone()
+        }
+
+        async fn note(&self, name: &str, disk: Option<&Disk>) -> Result<(), String> {
+            if let Some(left) = self.left.lock().unwrap().as_mut() {
+                *left -= 1;
+            }
+            let mut disks = self.disks.lock().unwrap();
+            match disk {
+                Some(disk) => disks.insert(name.to_owned(), disk.clone()),
+                None => disks.remove(name),
+            };
+            Ok(())
+        }
+
+        async fn leading(&self) -> bool {
+            *self.left.lock().unwrap() != Some(0)
+        }
+    }
+
+    fn at(id: u64) -> Machine {
+        Machine {
+            cloud: DIGITALOCEAN.into(),
+            id: format!("m{id}"),
+            zone: "nyc3".into(),
+        }
+    }
+
+    async fn sized(cloud: &Pretend, book: &Notes, server: u64, size: u64) -> Result<(String, Disk), String> {
+        let machine = at(server);
+        let want = Want {
+            service: "web",
+            volume: "data",
+            size,
+            server,
+            machine: &machine,
+        };
+        let done = bring(cloud, book, &want).await;
+        assert!(!cloud.0.lock().unwrap().twice, "the disk was on two servers");
+        done
+    }
+
+    async fn go(cloud: &Pretend, book: &Notes, server: u64) -> Result<(String, Disk), String> {
+        sized(cloud, book, server, 10).await
+    }
+
+    #[tokio::test]
+    async fn moves_the_same_disk_to_another_server() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        let (name, disk) = go(&cloud, &book, 1).await.unwrap();
+        assert!(name.starts_with("innos-") && disk.attached);
+        assert_eq!(cloud.on(), ["m1"]);
+        assert_eq!(go(&cloud, &book, 1).await.unwrap().0, name);
+        let (again, disk) = go(&cloud, &book, 2).await.unwrap();
+        assert_eq!((again, disk.server), (name, Some(2)));
+        assert_eq!(cloud.on(), ["m2"]);
+        assert_eq!(cloud.made(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_leader_that_stops_halfway_never_makes_two() {
+        for notes in 0..=4 {
+            let (cloud, book) = (Pretend::default(), Notes::default());
+            book.leads_for(Some(notes));
+            let first = go(&cloud, &book, 1).await;
+            assert_eq!(first.is_ok(), notes == 4, "{notes}: {first:?}");
+            book.leads_for(None);
+            go(&cloud, &book, 1).await.unwrap();
+            assert_eq!(cloud.made(), 1, "{notes}");
+
+            book.leads_for(Some(1));
+            assert!(go(&cloud, &book, 2).await.is_err());
+            assert_eq!(book.only().server, Some(2));
+            book.leads_for(None);
+            go(&cloud, &book, 2).await.unwrap();
+            assert_eq!(cloud.on(), ["m2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_a_disk_whose_creation_was_never_confirmed() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        cloud.change(|account| drop(account.refuse.insert("answer")));
+        assert!(go(&cloud, &book, 1).await.is_err());
+        cloud.change(|account| account.refuse.clear());
+        go(&cloud, &book, 1).await.unwrap();
+        assert_eq!(cloud.made(), 1);
+    }
+
+    #[tokio::test]
+    async fn waits_until_the_cloud_confirms_the_disk_is_free() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        go(&cloud, &book, 1).await.unwrap();
+        cloud.change(|account| account.slow = true);
+        assert!(go(&cloud, &book, 2).await.unwrap_err().contains("detached yet"));
+        assert_eq!(cloud.on(), ["m1"]);
+        cloud.change(|account| account.slow = false);
+        cloud.change(|account| drop(account.refuse.insert("attach")));
+        assert!(go(&cloud, &book, 2).await.is_err());
+        cloud.change(|account| account.refuse.clear());
+        go(&cloud, &book, 2).await.unwrap();
+        assert_eq!(cloud.on(), ["m2"]);
+    }
+
+    #[tokio::test]
+    async fn refuses_disks_that_others_attached_or_deleted() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        go(&cloud, &book, 1).await.unwrap();
+        cloud.change(|account| {
+            for (_, disk) in account.disks.values_mut() {
+                disk.on = ["elsewhere".to_owned()].into();
+            }
+        });
+        assert!(go(&cloud, &book, 2).await.unwrap_err().contains("elsewhere"));
+        assert_eq!(cloud.on(), ["elsewhere"]);
+        cloud.change(|account| account.disks.clear());
+        assert!(go(&cloud, &book, 2).await.unwrap_err().contains("is gone"));
+        assert_eq!(cloud.made(), 1);
+    }
+
+    #[tokio::test]
+    async fn stays_in_its_zone_and_only_grows() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        go(&cloud, &book, 1).await.unwrap();
+        let far = Machine {
+            zone: "ams3".into(),
+            ..at(2)
+        };
+        let want = Want {
+            service: "web",
+            volume: "data",
+            size: 10,
+            server: 2,
+            machine: &far,
+        };
+        assert!(bring(&cloud, &book, &want).await.unwrap_err().contains("nyc3"));
+        assert_eq!(sized(&cloud, &book, 1, 20).await.unwrap().1.size, 20);
+        let (name, disk) = go(&cloud, &book, 1).await.unwrap();
+        assert_eq!(disk.size, 20);
+        forget(&cloud, &book, &name, &disk).await.unwrap();
+        assert!(cloud.on().is_empty() && book.disks().await.is_empty());
+    }
+
+    #[test]
+    fn mounts_the_disk_as_the_volume() {
+        let compose = json!({ "services": {}, "volumes": { "data": {} } }).to_string();
+        let mounted = |name: &str| {
+            let disk = Mounted {
+                cloud: DIGITALOCEAN.into(),
+                name: name.into(),
+            };
+            BTreeMap::from([("data".to_owned(), disk)])
+        };
+        let config: Value = serde_json::from_str(&on_disks(&compose, &mounted("innos-a")).unwrap()).unwrap();
+        let volume = &config["volumes"]["data"];
+        assert_eq!(volume["name"], "innos-disk-innos-a");
+        assert_eq!(volume["driver_opts"]["device"], "/dev/disk/by-id/scsi-0DO_Volume_innos-a");
+        assert!(on_disks(&compose, &mounted("a; b")).is_none());
+        assert!(on_disks("{}", &mounted("innos-a")).is_none());
+    }
+
+    #[test]
+    fn sizes_are_whole_gigabytes() {
+        let size = |text: &str| gigabytes(&toml::Value::String(text.into()));
+        assert_eq!(size("10g"), Some(10));
+        assert_eq!(size("2048m"), Some(2));
+        for bad in ["512m", "0", "20000g", "lots"] {
+            assert_eq!(size(bad), None, "{bad}");
+        }
+    }
+}

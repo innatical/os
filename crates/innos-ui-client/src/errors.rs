@@ -76,6 +76,13 @@ pub fn message(code: &str) -> Option<&'static str> {
         "not_a_folder" => "That isn't a folder.",
         "is_a_folder" => "That's a folder.",
         "into_itself" => "A folder can't go inside itself.",
+        "copy_not_found" => "That copy isn't running anymore. Try again.",
+        "invalid_command" => "That command can't be run.",
+        "disk_in_use" => {
+            "A service still uses this disk. Take the service out of the deploy file first."
+        }
+        "disk_not_found" => "That disk is already gone.",
+        "invalid_disk" => "That disk can't be used on this server.",
         "disk_full" => "There isn't enough space on this server.",
         "upload_interrupted" => "The upload stopped before it finished. Try again.",
         "permission_denied" => "You don't have permission to do that.",

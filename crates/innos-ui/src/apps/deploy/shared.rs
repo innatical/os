@@ -278,11 +278,7 @@ pub fn health(item: &DeployedItem, view: &Deployment) -> (Level, String) {
             .into(),
         );
     }
-    let running = item
-        .servers
-        .iter()
-        .filter(|s| s.up && s.status.as_deref() == Some("running"))
-        .count() as u32;
+    let running = item.copies_running();
     if running < item.copies {
         if item
             .servers
@@ -302,7 +298,10 @@ pub fn health(item: &DeployedItem, view: &Deployment) -> (Level, String) {
     (
         Level::Ok,
         if item.copies > 1 {
-            format!("Running on {} servers", item.copies)
+            match item.servers.iter().filter(|s| s.copies_running() > 0).count() {
+                1 => format!("{} copies running on one server", item.copies),
+                servers => format!("{} copies running on {servers} servers", item.copies),
+            }
         } else {
             "Running".into()
         },
@@ -445,7 +444,7 @@ pub fn steps(plan: &DeployPlan, empty: Option<&str>, theme: &Theme) -> Option<An
                     },
                 ),
                 "remove" => ("\u{2212}", red_text(theme)),
-                "move" => ("\u{2192}", theme.primary),
+                "move" | "reattach" => ("\u{2192}", theme.primary),
                 "restore" => ("\u{21ba}", theme.primary),
                 "start" => ("\u{25b8}", theme.primary),
                 _ => ("~", theme.primary),

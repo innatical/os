@@ -37,6 +37,21 @@ def strangers(bed):
     bed.destroy("stranger")
 
 
+def hungry(bed, copies):
+    memory = int(bed.main.sh("awk '/MemTotal/ {print $2}' /proc/meminfo")) * 1024
+    return web() + client() + client("hungry", copies=copies, extra=f'needs = {{ memory = "{memory * 55 // 100}b" }}')
+
+
+@scenario("a copy that doesn't fit waits and says why")
+def no_room(bed):
+    before = len(bed.workers)
+    bed.deploy(hungry(bed, before + 1), wait=False)
+    until("a copy on each server", lambda: len(bed.where("hungry")) == before, 180)
+    note = until("the plan to say why", lambda: next((n["text"] for n in bed.view()["plan"]["notes"] if n["service"] == "hungry"), None), 60)
+    check("waiting for room" in note and "of memory" in note, f"the plan says {note!r}")
+    check(all(len(s.containers("hungry")) == 1 for s in bed.workers), "a server got more than it can hold")
+
+
 @scenario("a server joins with a token from Settings")
 def token(bed):
     server = bed.add("extra", {"cluster_advertise": "innos-extra:8091"})
@@ -48,6 +63,7 @@ def token(bed):
     server.wait()
     server.api("GET", "/servers")
     ask(bed, "client", "http://web.innos:8080/", want="hello")
+    until("the copy that waited to start there", lambda: server.containers("hungry"), 180)
 
 
 @scenario("a server is added from the cluster with its address and code")

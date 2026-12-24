@@ -55,6 +55,7 @@ env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 | `port` | The port its page or API answers on |
 | `ports` | Any others |
 | `domains` | [Addresses on the internet](domains.md) |
+| `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc) |
 | `tunnel` | Publishes those domains through Cloudflare |
 | `databases` | The [databases](databases.md) it can use |
 | `reached_by` | The only services that may connect to it |
@@ -71,13 +72,36 @@ volumes = { data = "/var/lib/acme" }
 
 `tmpfs` lists folders to keep in memory, and `read_only = true` makes everything except volumes and `tmpfs` read-only.
 
-A volume lives on one server. If that server is lost, the service is restored on another one from its latest backup, and anything saved since then is gone. [Backups](backups.md) run once a day by default, so that can be a whole day of changes. Back it up more often if that's too much:
+A volume like this lives on one server. If that server is lost, the service is restored on another one from its latest backup, and anything saved since then is gone. [Backups](backups.md) run once a day by default, so that can be a whole day of changes. Back it up more often if that's too much:
 
 ```toml
 backups = { every = "1h" }
 ```
 
 The service pauses for a moment each time.
+
+### Cloud disks
+
+On DigitalOcean, a volume can be on a disk of its own instead, which outlives the server it's attached to:
+
+```toml
+volumes = { data = { path = "/var/lib/acme", disk = "10g" } }
+```
+
+If the server is lost, the disk is attached to another one after two minutes, and the service starts there with everything it had saved. Moving the service brings the disk along too, so nothing is copied.
+
+Put a DigitalOcean API token in the server vault as `DIGITALOCEAN_TOKEN`. The cluster makes the disk, and DigitalOcean charges you for it. A disk can only be attached to servers in its own region, so you need a second server there with room for the service.
+
+- Either all of a service's volumes are on disks, or none are, and the service runs a single copy.
+- Sizes are whole gigabytes. You can make a disk bigger later, but not smaller.
+- When you give a volume a disk, the service stops while its data is copied over.
+- A disk isn't a backup, because it can't undo a mistake. Keep the backups on.
+
+Disks are never deleted with their service. Once you're sure you don't need one, delete it with `inn os disks delete`. `inn os disks` lists them all.
+
+Databases can't use cloud disks. Give them a [standby](databases.md) instead, which takes over sooner.
+
+### Without volumes
 
 A service with volumes can't be updated without a short stop, and it's slower to come back when a server goes offline. If a service can keep its data in a database instead, it's worth doing.
 
@@ -86,16 +110,29 @@ A service with volumes can't be updated without a short stop, and it's slower to
 | Setting | What it does |
 | --- | --- |
 | `on` | A server's name, a list of them, `"primary"`, or `"any"`, which is the default |
-| `copies` | How many to run, from 1 to 5, each on a server of its own |
+| `copies` | How many to run, up to 20, or up to 5 for a service with volumes |
 | `heal_after` | How long to wait before replacing it when its server is offline, like `"5m"` or `"never"` |
 | `memory`, `cpus` | The most each copy can use, like `"512m"` and `0.5` |
+| `needs` | What each copy needs to run, like `{ memory = "256m", cpus = 0.25 }`, for choosing a server |
 | `shm` | The size of its shared memory, like `"1g"` |
+
+Copies are spread evenly over your servers, and share them when there are more copies than servers. When a server goes offline, the others take over its copies, and they spread out again once it's back. A service with volumes runs at most one copy on each server.
 
 `copies` can also be a range that [grows and shrinks](autoscaling.md) with how busy the service is.
 
+### Choosing a server
+
+The cluster adds up what the services on each server need, and only puts a new one where there's room. If it fits on several, it goes where the largest share is left. When it doesn't fit anywhere, it waits, and Deploy says how much it needs and how much is free.
+
+`needs` is what counts here. Without it, `memory` and `cpus` are counted instead. A service with none of these isn't counted, so set at least `needs.memory` on everything if you want servers never to run out. Store services and databases can have `needs` too.
+
+Part of each server is held back for the system, which is a quarter of the first 2 GB of memory and a twentieth of the rest. Anything that's already running stays where it is, even if its server turns out to be too full. Jobs prefer a server with room, but run anyway if there isn't one.
+
+If there's no room for the extra copy during an update, and other servers are running the service, the old copy stops first.
+
 ## Health checks
 
-A check tells the cluster whether a copy is working, not just running. Deploys and traffic both wait for it, and a copy that keeps failing for a minute is restarted.
+A check tells the cluster whether a copy is working, not just running. Deploys and traffic both wait for it. A copy that was working and starts to fail is restarted after about ten seconds, and one that never worked after a minute. If it keeps failing, the restarts get further apart.
 
 ```toml
 health = { http = "/healthz", start = "30s" }
@@ -114,11 +151,24 @@ You can run a command inside the container instead, with `health = "bin/check"`.
 
 Set `start` for anything that takes a while to warm up.
 
+### Pausing traffic
+
+Sometimes a copy is fine but shouldn't get visitors for a while, such as when it's loading a cache or has lost its connection to something it needs. Restarting wouldn't help, so give the service a second check for that:
+
+```toml
+health = { http = "/healthz" }
+ready = { http = "/ready", interval = "2s" }
+```
+
+`ready` takes the same settings as `health`. A copy that fails it gets no new connections until it passes again, and is never restarted for it. Connections that are already open stay open. A deploy waits for both checks.
+
+If every copy fails `ready`, nothing answers. Don't let it depend on something all of them share, like a database, unless an error is worse than a slow page.
+
 ## Stopping and updating
 
 `stop_timeout` is how long a service gets to finish what it's doing before it's killed, and `stop_signal` is the signal it's sent.
 
-New copies normally start before the old ones stop, so for a moment both are running. If that would cause trouble, set `surge = false` and the old copy stops first.
+New copies normally start before the old ones stop, so for a moment both are running. When a server runs several, they're replaced a few at a time. If that would cause trouble, set `surge = false` and the old copy stops first.
 
 ## Numbered copies
 
@@ -133,7 +183,7 @@ numbered = true
 env = { SHARD_ID = "${INNOS_COPY}", SHARD_COUNT = "${INNOS_COPIES}" }
 ```
 
-No number ever runs twice at once, and a copy keeps its number when servers come and go. Without any ports, a numbered service can have up to 20 copies, and several can share a server.
+No number ever runs twice at once, and a copy keeps its number when servers come and go.
 
 ## What services are allowed to do
 

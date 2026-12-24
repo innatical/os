@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::{Keys, Reply, call};
 
-const API: &str = "https://api.digitalocean.com/v2";
+pub(super) const API: &str = "https://api.digitalocean.com/v2";
 const IMAGE: &str = "debian-13-x64";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20,7 +20,7 @@ pub struct DigitalOcean {
     pub ssh_keys: Vec<String>,
 }
 
-fn headers(keys: &Keys) -> Result<Vec<(&'static str, String)>, String> {
+pub(super) fn headers(keys: &Keys) -> Result<Vec<(&'static str, String)>, String> {
     Ok(vec![
         (
             "authorization",
@@ -30,7 +30,7 @@ fn headers(keys: &Keys) -> Result<Vec<(&'static str, String)>, String> {
     ])
 }
 
-fn problem(reply: &Reply) -> String {
+pub(super) fn problem(reply: &Reply) -> String {
     reply.json()["message"]
         .as_str()
         .map_or_else(|| reply.text(), str::to_owned)
@@ -72,6 +72,18 @@ impl DigitalOcean {
         } else {
             Err(problem(&reply))
         }
+    }
+
+    pub(super) async fn megabytes(&self, keys: &Keys) -> Result<Option<(u64, u64)>, String> {
+        let url = format!("{API}/sizes?per_page=200");
+        let reply = call(Method::GET, &url, &headers(keys)?, Vec::new()).await?;
+        if !reply.status.is_success() {
+            return Err(problem(&reply));
+        }
+        Ok(reply.json()["sizes"].as_array().into_iter().flatten().find_map(|size| {
+            (size["slug"] == self.size.as_str())
+                .then(|| Some((size["memory"].as_u64()?, size["vcpus"].as_u64()?)))?
+        }))
     }
 
     pub(super) async fn delete(&self, keys: &Keys, name: &str) -> Result<(), String> {

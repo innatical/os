@@ -42,6 +42,8 @@ pub struct DeployState {
     pub numbers: BTreeMap<String, BTreeMap<u8, u64>>,
     #[serde(default)]
     pub jobs: BTreeMap<String, crate::deploy::jobs::JobState>,
+    #[serde(default)]
+    pub disks: BTreeMap<String, Disk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +215,11 @@ pub enum DeployChange {
         numbers: BTreeMap<u8, u64>,
     },
     Job(crate::deploy::jobs::JobChange),
+    // Only written for deploy files that need the cloud-disks feature, so every server knows it.
+    Disk {
+        name: String,
+        disk: Option<Box<Disk>>,
+    },
 }
 
 impl std::fmt::Display for DeployChange {
@@ -243,6 +250,8 @@ impl std::fmt::Display for DeployChange {
             },
             DeployChange::Numbers { service, .. } => write!(f, "number {service}'s copies"),
             DeployChange::Job(change) => write!(f, "{change}"),
+            DeployChange::Disk { name, disk: Some(_) } => write!(f, "note the disk {name}"),
+            DeployChange::Disk { name, disk: None } => write!(f, "forget the disk {name}"),
         }
     }
 }
@@ -394,6 +403,7 @@ impl DeployState {
                     key: self.key.take(),
                     history: std::mem::take(&mut self.history),
                     jobs: std::mem::take(&mut self.jobs),
+                    disks: std::mem::take(&mut self.disks),
                     approve: self.approve,
                     ..Self::default()
                 };
@@ -416,6 +426,14 @@ impl DeployState {
             DeployChange::Git(repo) => self.git = repo.clone(),
             DeployChange::Key(key) => self.key = key.clone(),
             DeployChange::Job(change) => crate::deploy::jobs::apply(&mut self.jobs, change),
+            DeployChange::Disk { name, disk } => match disk {
+                Some(disk) => {
+                    self.disks.insert(name.clone(), (**disk).clone());
+                }
+                None => {
+                    self.disks.remove(name);
+                }
+            },
         }
     }
 }
@@ -572,6 +590,29 @@ mod tests {
             hold: false,
             project: None,
         }
+    }
+
+    #[test]
+    fn remembers_disks_after_their_service_is_gone() {
+        let mut state = DeployState::default();
+        let disk = crate::deploy::disks::Disk {
+            service: "a".into(),
+            volume: "data".into(),
+            ..Default::default()
+        };
+        state.apply(&DeployChange::Release(deployed(&["a"]), about("first")));
+        state.apply(&DeployChange::Disk {
+            name: "innos-1".into(),
+            disk: Some(Box::new(disk.clone())),
+        });
+        state.apply(&DeployChange::Release(deployed(&[]), about("second")));
+        state.apply(&DeployChange::Stop);
+        assert_eq!(state.disks.get("innos-1"), Some(&disk));
+        state.apply(&DeployChange::Disk {
+            name: "innos-1".into(),
+            disk: None,
+        });
+        assert!(state.disks.is_empty());
     }
 
     #[test]

@@ -45,6 +45,20 @@ inn os cluster
 - `--json` prints something a script can read.
 - `--yes` skips the questions, on commands that ask one.
 
+## Running a command in a service
+
+`inn os exec` opens a shell inside a running service, whichever server it's on. Put a command after `--` to run just that:
+
+```sh
+inn os exec api
+inn os exec api -- bin/console
+inn os exec api -- cat /var/lib/acme/export.csv > export.csv
+```
+
+It picks a healthy copy. Use `--on <server>` or `--copy <number>` to choose one yourself, and `--part <name>` for a service made of several containers. `inn` ends with the same exit code as the command, so it works in scripts too.
+
+Only admins can do this, because a session can read the service's secrets. The server's own log records who opened one, where and when, but not what they typed.
+
 ## In scripts and CI
 
 Make a developer token and give it to the script in place of your own sign-in:

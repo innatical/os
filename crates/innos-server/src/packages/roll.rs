@@ -375,7 +375,7 @@ async fn cluster_round(server: &Hosted, schedule: &UpdateSchedule) -> Result<(),
         return Ok(());
     }
     if let Some(current) = run::current(server).await.map_err(|e| e.to_string())?
-        && !current.plan.steps.is_empty()
+        && !(current.plan.steps.is_empty() && current.world.rolling.is_empty())
     {
         return Ok(());
     }

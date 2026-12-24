@@ -418,8 +418,11 @@ pub async fn open_with(
     {
         placed.rotate_left(at);
     } else if !placed.is_empty() {
-        let start = turn.fetch_add(1, Ordering::Relaxed) % placed.len();
-        placed.rotate_left(start);
+        let copies: Vec<usize> = placed
+            .iter()
+            .map(|id| crate::deploy::plan::copies_on(state.numbers.get(service), *id))
+            .collect();
+        placed.rotate_left(starting_at(&copies, turn.fetch_add(1, Ordering::Relaxed)));
     }
     for server_id in placed {
         if Some(server_id) == me {
@@ -434,6 +437,18 @@ pub async fn open_with(
         }
     }
     Err(AppError::internal(format!("no copy of {service} answered")))
+}
+
+fn starting_at(copies: &[usize], turn: usize) -> usize {
+    let mut left = turn % copies.iter().sum::<usize>().max(1);
+    copies
+        .iter()
+        .position(|here| {
+            let mine = left < *here;
+            left = left.saturating_sub(*here);
+            mine
+        })
+        .unwrap_or(0)
 }
 
 pub async fn open_on_server(
@@ -517,6 +532,16 @@ async fn carry(
 mod tests {
     use super::*;
     use crate::deploy::parse_toml;
+
+    #[test]
+    fn servers_with_more_copies_get_more_connections() {
+        let mut seen = [0; 3];
+        for turn in 0..60 {
+            seen[starting_at(&[3, 1, 2], turn)] += 1;
+        }
+        assert_eq!(seen, [30, 10, 20]);
+        assert_eq!(starting_at(&[], 7), 0);
+    }
 
     #[test]
     fn a_file_it_cant_read_never_opens_a_service_to_more() {

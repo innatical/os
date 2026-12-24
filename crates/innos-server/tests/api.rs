@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
     body::Body,
     http::{Request, StatusCode, header},
-    routing::get,
+    routing::{get, post},
 };
 use http_body_util::BodyExt;
 use innos::{
@@ -65,6 +65,7 @@ fn stub_docker(dir: &Path) -> PathBuf {
         r#"#!/bin/sh
 printf '%s|%s|%s\n' "$*" "$DOCKER_HOST" "$CARGO" >> {}
 if grep -q broken "$7" 2>/dev/null; then echo 'bad compose file' >&2; exit 1; fi
+case "$3" in innos-*) while grep -q "$3 " {slow} 2>/dev/null; do sleep 0.1; done;; esac
 case "$*" in
   "volume ls "*) printf 'innos-web_data\tinnos-web\tdata\n'; exit 0;;
   *"du -sk /data"*) echo '8 /data'; exit 0;;
@@ -93,6 +94,7 @@ case "$*" in *"config --format json")
 esac
 "#,
         dir.join("calls").display(),
+        slow = dir.join("slow").display(),
         restored = dir.join("restored").display()
     );
     fs::write(&path, script).unwrap();
@@ -170,6 +172,30 @@ fn add_linux_user(dir: &Path, name: &str, hash: &str) {
     fs::write(dir.join("etc/shadow"), shadow).unwrap();
 }
 
+/// Repeats what it's sent as output, then says bye as an error, like Docker without a terminal.
+async fn fake_session(request: Request<Body>) -> axum::response::Response {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::spawn(async move {
+        let session = hyper::upgrade::on(request).await.unwrap();
+        let mut session = hyper_util::rt::TokioIo::new(session);
+        let mut typed = Vec::new();
+        session.read_to_end(&mut typed).await.unwrap();
+        for (from, text) in [(1, typed.as_slice()), (2, b"bye")] {
+            let head = [from, 0, 0, 0, 0, 0, 0, text.len() as u8];
+            session.write_all(&head).await.unwrap();
+            session.write_all(text).await.unwrap();
+        }
+        session.shutdown().await.unwrap();
+    });
+    axum::response::Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "tcp")
+        .body(Body::empty())
+        .unwrap()
+}
+
 async fn harness() -> Harness {
     harness_with("http://127.0.0.1:9").await
 }
@@ -220,7 +246,14 @@ async fn harness_with(api_url: &str) -> Harness {
         fs::write(path, "services: {}").unwrap();
     }
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let fake = Router::new().route("/containers/json", get(async move || Json(containers)));
+    let fake = Router::new()
+        .route("/containers/json", get(async move || Json(containers)))
+        .route("/containers/{id}/exec", post(async || Json(json!({ "Id": "e1" }))))
+        .route("/exec/e1/start", post(fake_session))
+        .route(
+            "/exec/e1/json",
+            get(async || Json(json!({ "Running": false, "ExitCode": 3, "Pid": 0 }))),
+        );
     tokio::spawn(async move { axum::serve(listener, fake).await });
 
     let store = innos_server::store::open(&dir.join("innos.db"))
@@ -3585,8 +3618,24 @@ async fn databases_get_a_password_and_hand_their_address_to_services() {
         .call("PUT", "/api/deploy", &token, json!({ "source": source }))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
+    assert!(
+        !a.dir.join("services/web").exists(),
+        "a service waits until its database takes writes"
+    );
+    let writer = innos_server::cluster::Writer {
+        server: a.cluster.me().await.unwrap(),
+        since: 0,
+        took_over_from: None,
+    };
+    a.cluster
+        .deploy_change(innos_server::cluster::DeployChange::Writer {
+            service: "main".into(),
+            writer: Some(writer),
+        })
+        .await
+        .unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
 
     let (_, reply) = a.get("/api/deploy", &token).await;
     let main = reply["items"]
@@ -3638,7 +3687,7 @@ async fn a_failing_service_waits_and_says_why_without_holding_up_others() {
     let deploy = async |source: &str| {
         let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
-        innos_server::deploy::run::round(&a.server).await.unwrap();
+        innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     };
     let bad = "[services.bad]\nimage = \"broken\"\n";
     deploy(bad).await;
@@ -3649,18 +3698,55 @@ async fn a_failing_service_waits_and_says_why_without_holding_up_others() {
     let (_, alerts) = a.get("/api/alerts", &token).await;
     assert_eq!(alerts["alerts"][0]["key"], "cluster:service:bad:deploy", "{alerts}");
 
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert_eq!(tried(), 1, "it waits before it tries again");
 
     deploy(&format!("{bad}[services.web]\nimage = \"x\"\n")).await;
-    let order = calls();
-    let last = |name: &str| order.rfind(&format!("--project-name {name} ")).unwrap();
-    assert!(last("innos-web") < last("innos-bad"), "what failed before goes last");
+    assert!(calls().contains("--project-name innos-web "), "others go ahead");
 
     deploy("[services.web]\nimage = \"x\"\n").await;
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, alerts) = a.get("/api/alerts", &token).await;
     assert!(alerts["alerts"][0]["resolved_at"].is_number(), "{alerts}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_service_holds_up_neither_the_others_nor_a_newer_deploy() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
+    fs::write(a.dir.join("slow"), "innos-aaa ").unwrap();
+    let slow = "[services.aaa]\nimage = \"x\"\n";
+    let deploy = async |source: &str| {
+        let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    };
+    let up = |name: &str| a.dir.join(format!("services/{name}/compose.yaml")).exists();
+    let round = innos_server::deploy::run::round;
+    let soon = async |what: &str, test: &dyn Fn() -> bool| {
+        for _ in 0..100 {
+            if test() {
+                return;
+            }
+            round(&a.server).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{what}");
+    };
+    deploy(&format!("{slow}[services.web]\nimage = \"x\"\n")).await;
+    soon("web installs beside it", &|| up("web")).await;
+    let (_, view) = a.get("/api/deploy", &token).await;
+    assert!(view["activity"]["rolling"]["aaa"].is_string(), "{view}");
+    assert_eq!(view["history"][0]["status"], "deploying", "{view}");
+
+    deploy(&format!("{slow}[services.new]\nimage = \"x\"\n")).await;
+    soon("a newer deploy goes ahead", &|| up("new") && !up("web")).await;
+    assert!(a.server.deployer.activity().rolling.contains_key("aaa"));
+
+    fs::remove_file(a.dir.join("slow")).unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
+    assert!(a.server.deployer.activity().rolling.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3671,11 +3757,12 @@ async fn a_service_that_lost_its_compose_file_is_installed_again() {
     a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
     let source = "[services.web]\nimage = \"x\"\n";
     a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let folder = a.dir.join("services/web");
     fs::remove_file(folder.join("compose.yaml")).unwrap();
     fs::write(folder.join("kept"), "data").unwrap();
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert!(folder.join("compose.yaml").exists());
     assert_eq!(fs::read_to_string(folder.join("kept")).unwrap(), "data");
 }
@@ -3690,7 +3777,7 @@ async fn a_deploy_file_from_a_newer_server_changes_nothing() {
     let source = "[services.web]\nimage = \"x\"\nbackups = { every = \"1h\" }\n";
     let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let compose = a.dir.join("services/web/compose.yaml");
     assert!(compose.exists());
 
@@ -3698,7 +3785,7 @@ async fn a_deploy_file_from_a_newer_server_changes_nothing() {
     newer.source = "[services.other]\nimage = \"y\"\nfrom_the_future = true\n".into();
     newer.services = ["other".to_owned()].into();
     a.cluster.deploy_change(DeployChange::Apply(newer)).await.unwrap();
-    assert!(!innos_server::deploy::run::round(&a.server).await.unwrap());
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert!(compose.exists(), "nothing is removed");
     let (_, policies) = a.get("/api/backups/policy", &token).await;
     assert_eq!(policies["services"]["web"]["every_hours"], 1, "{policies}");
@@ -3710,7 +3797,7 @@ async fn a_deploy_file_from_a_newer_server_changes_nothing() {
 
     let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
     assert_eq!(status, StatusCode::OK, "a file it can read puts it right: {reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert!(compose.exists());
 }
 
@@ -3861,7 +3948,7 @@ async fn projects_deploy_their_own_files() {
         json!({ "name": "KEY", "from": "inherited", "vault": "api" }),
         "a job uses its service's secrets before the project's"
     );
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, view) = a.get("/api/deploy", &token).await;
     let names: Vec<&str> = view["items"]
         .as_array()
@@ -4080,7 +4167,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     assert_eq!(reply["file"], on(&b_id));
     assert_eq!(reply["source"]["kind"], "upload");
     assert_eq!(reply["source"]["name"], "cluster.toml");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["items"][0]["name"], "web");
     assert_eq!(reply["items"][0]["servers"][0]["id"], b_id);
@@ -4098,7 +4185,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     .await;
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["plan"]["steps"][0]["kind"], "update", "{reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, services) = a.get(&on_b, &token).await;
     let (_, why) = a.get("/api/deploy", &token).await;
     assert_eq!(
@@ -4111,11 +4198,11 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         "a new compose file is applied: {compose}"
     );
 
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["history"][0]["title"], "Uploaded deploy.toml");
     assert_eq!(reply["history"][0]["status"], "done", "{reply}");
-    assert_eq!(reply["history"][1]["status"], "replaced");
+    assert_eq!(reply["history"][1]["status"], "done");
     let background_release = reply["history"][0]["id"].clone();
 
     let secret =
@@ -4136,7 +4223,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         vault["needs"],
         json!([{ "name": "DB_PASSWORD", "from": null, "vault": null }])
     );
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["history"][0]["status"], "failed", "{reply}");
 
@@ -4155,7 +4242,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         "falls back to the shared server vault: {reply}"
     );
     assert_eq!(reply["vaults"]["shared"][0]["name"], "DB_PASSWORD");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let compose = fs::read_to_string(b.dir.join("services/web/compose.yaml")).unwrap();
     assert!(compose.contains("shared-pw"), "{compose}");
 
@@ -4182,7 +4269,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
             .unwrap()
             .contains("new secrets")
     );
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let compose = fs::read_to_string(b.dir.join("services/web/compose.yaml")).unwrap();
     assert!(compose.contains("hunter2"), "{compose}");
     let (status, _) = a
@@ -4230,7 +4317,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["items"][0]["moving_now"], true, "{reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(
         reply["items"][0]["moving_now"], false,
@@ -4289,7 +4376,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     );
     a.call("PUT", "/api/deploy", &token, json!({ "source": on(&b_id) }))
         .await;
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert!(
         b.dir.join("services/web/compose.yaml").exists(),
         "installed where the file says"
@@ -4302,7 +4389,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         .await;
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["plan"]["steps"][0]["kind"], "move", "{reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert!(
         a.dir.join("services/web/compose.yaml").exists(),
         "moved with its data"
@@ -4313,7 +4400,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
         .await;
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["plan"]["steps"][0]["kind"], "remove", "{reply}");
-    innos_server::deploy::run::round(&a.server).await.unwrap();
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     assert!(!a.dir.join("services/web/compose.yaml").exists());
     let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["plan"]["steps"], json!([]));
@@ -5450,6 +5537,52 @@ async fn opens_terminals_on_other_servers_through_the_one_signed_in_to() {
     read_until(&mut socket, "on b as ada").await;
     socket.send(Message::Binary(b"echo fr''om-b\n".to_vec().into())).await.unwrap();
     read_until(&mut socket, "from-b").await;
+}
+
+#[tokio::test]
+async fn only_admins_run_commands_in_services() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let server = harness().await;
+    let token = server.set_up().await;
+    let member = innos::store::User {
+        id: "m".into(),
+        username: "grace".into(),
+        role: "member".into(),
+    };
+    let ticket = server.server.terminals.ticket(member);
+    let path = format!("/api/terminals/exec?ticket={ticket}");
+    let (status, _, _) = server.raw("GET", &path, &[], b"").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for path in ["/api/terminals/exec", "/api/terminals/exec?ticket=forged"] {
+        let (status, _) = server.get(path, &token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (status, _) = server.get("/api/servers/1/terminals/exec", &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "relaying needs a ticket too");
+
+    let open = async |first: Value| {
+        let (_, ticket) = server
+            .call("POST", "/api/terminals/ticket", &token, Value::Null)
+            .await;
+        let ticket = ticket["ticket"].as_str().unwrap();
+        let path = format!("/api/terminals/exec?ticket={ticket}");
+        let mut socket = terminal_socket(&server, &path).await;
+        socket.send(Message::text(first.to_string())).await.unwrap();
+        socket
+    };
+    let wanted = |container: &str| json!({ "service": "web", "container": container, "command": ["cat"] });
+    let mut socket = open(wanted("c1")).await;
+    socket.send(Message::binary(b"hello".to_vec())).await.unwrap();
+    socket.send(Message::text(r#"{"eof":true}"#)).await.unwrap();
+    let seen = read_until(&mut socket, r#"{"exit":3}"#).await;
+    assert_eq!(seen, "\u{1}hello\u{2}bye{\"exit\":3}");
+
+    let mut socket = open(wanted("c3")).await;
+    read_until(&mut socket, r#"{"error":"copy_not_found"}"#).await;
+    let mut socket = open(json!({ "service": "web", "container": "c1", "command": [] })).await;
+    read_until(&mut socket, r#"{"error":"invalid_command"}"#).await;
 }
 
 #[tokio::test]

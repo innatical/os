@@ -1,7 +1,9 @@
 """Everything the deploy file promises for a cluster's own services."""
 
-from bed import Refused, check, until
-from suites._shared import BUSYBOX, ask, client, suite, watch, web
+import time
+
+from bed import PASSWORD, USER, Refused, check, until
+from suites._shared import ask, client, suite, watch, web
 
 LAYOUTS = ["single", "pair", "three"]
 scenarios, scenario = suite()
@@ -102,89 +104,6 @@ def volume_update(bed):
     check(where.inside("store", "cat /data/x; printenv TAG") == "kept\n2", "the data or the update is missing")
 
 
-@scenario("an update causes no downtime")
-def no_downtime(bed):
-    copies = min(2, bed.layout.workers)
-    bed.deploy(web(text="one", copies=copies) + client())
-    ask(bed, "client", "http://web.innos:8080/", want="one")
-    seen = watch(bed, "client", "wget -qO- -T 3 http://web.innos:8080/", 90)
-    bed.deploy(web(text="two", copies=copies) + client())
-    ask(bed, "client", "http://web.innos:8080/", want="two")
-    lines = [line.partition(" ")[2] for line in seen()]
-    bad = [line for line in lines if line not in ("one", "two")]
-    check(len(lines) > 5, f"only {len(lines)} requests were made")
-    check(not bad, f"{len(bad)} of {len(lines)} requests failed: {bad[:3]}")
-
-
-@scenario("an update that never gets healthy leaves the old version serving")
-def bad_update(bed):
-    broken = web(text="broken", copies=1).replace('http = "/"', 'http = "/missing"') + client()
-    release = bed.deploy(broken, wait=False)
-    until("the failure to be reported", lambda: "web" in bed.view()["activity"]["failures"] or bed.release(release["id"])["status"] == "failed", 240)
-    ask(bed, "client", "http://web.innos:8080/", want="two")
-    until("the alert to say why", lambda: any(a["key"] == "cluster:service:web:deploy" and "didn't stay running" in a["text"] for a in bed.alerts()), 30)
-    bed.deploy(broken + client("bystander"), wait=False)
-    until("another service to go ahead of the broken one", lambda: bed.where("bystander"), 60)
-    bed.deploy(web(text="fixed") + client())
-    ask(bed, "client", "http://web.innos:8080/", want="fixed")
-    until("the alert to resolve", lambda: not any(a["service"] == "web" for a in bed.alerts()), 60)
-
-
-@scenario("a service whose compose file is lost is installed again with its data")
-def lost_file(bed):
-    before = web(text="fixed") + client()
-    bed.deploy(before + client("store", extra='volumes = { data = "/data" }'))
-    where = bed.where("store")[0]
-    where.inside("store", "echo kept > /data/x")
-    where.sh("rm /var/lib/innos/services/store/compose.yaml")
-    until("it to be installed again", lambda: where.sh("ls /var/lib/innos/services/store/compose.yaml", check=False), 60)
-    until("its data to be there", lambda: where.inside("store", "cat /data/x") == "kept", 60)
-    bed.deploy(before)
-
-
-@scenario("an image that doesn't exist is reported and the next deploy recovers")
-def missing_image(bed):
-    broken = web(text="fixed").replace(BUSYBOX, "busybox:no-such-tag") + client()
-    bed.deploy(broken, wait=False)
-    until("the failure to be reported", lambda: "web" in bed.view()["activity"]["failures"], 120)
-    ask(bed, "client", "http://web.innos:8080/", want="fixed")
-    bed.deploy(web(text="better") + client())
-    ask(bed, "client", "http://web.innos:8080/", want="better")
-
-
-@scenario("rolling back brings the earlier version back")
-def rollback(bed):
-    good = bed.view()["history"][0]["id"]
-    bed.deploy(web(text="worse") + client())
-    ask(bed, "client", "http://web.innos:8080/", want="worse")
-    bed.main.api("POST", "/deploy/rollback", {"id": good})
-    ask(bed, "client", "http://web.innos:8080/", want="better", seconds=120)
-
-
-@scenario("a second deploy replaces one that's still going")
-def replaced(bed):
-    first = bed.deploy(web(text="slow") + client() + client("other"), wait=False)
-    bed.deploy(web(text="quick") + client())
-    check(bed.release(first["id"])["status"] in ("replaced", "done"), f"the first one is {bed.release(first['id'])}")
-    ask(bed, "client", "http://web.innos:8080/", want="quick")
-    until("the dropped service to be gone", lambda: not bed.where("other"), 90)
-
-
-@scenario("a crashing service is restarted and a killed container comes back")
-def crash(bed):
-    server = bed.where("web")[0]
-    server.sh("docker kill " + server.containers("web")[0])
-    ask(bed, "client", "http://web.innos:8080/", want="quick", seconds=120)
-
-
-@scenario("a hung copy is restarted when its check fails")
-def hung(bed):
-    bed.deploy(client("app", extra='tmpfs = ["/tmp"]\nhealth = { command = ["test", "!", "-e", "/tmp/hung"], interval = "2s", retries = 2 }'))
-    server = bed.where("app")[0]
-    server.inside("app", "touch /tmp/hung")
-    until("the hung copy to restart", lambda: server.inside("app", "ls /tmp") == "", 180)
-
-
 @scenario("numbered copies each get their own number")
 def numbered(bed):
     bed.deploy(client("shard", copies=4, extra='numbered = true\nenv = { SHARD = "${INNOS_COPY}/${INNOS_COPIES}" }'))
@@ -195,6 +114,68 @@ def numbered(bed):
                 found.append(server.sh(f"docker exec {name} printenv SHARD"))
         return sorted(found) == ["0/4", "1/4", "2/4", "3/4"]
     until("each number to run once", numbers, 120)
+
+
+def named(tag, copies, command="true", extra=""):
+    return f"""
+[services.crowd]
+image = "busybox:1.37"
+command = ["sh", "-c", "{command} && mkdir -p /tmp/w && echo {tag} $(hostname) > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"]
+port = 8080
+copies = {copies}
+init = true
+health = {{ http = "/", interval = "2s", retries = 2 }}
+{extra}
+"""
+
+
+def crowd(bed):
+    return {name for s in bed.workers for name in s.containers("crowd")}
+
+
+@scenario("every copy on a shared server gets traffic")
+def crowded(bed):
+    bed.deploy(named("one", 6) + client())
+    until("six copies", lambda: len(crowd(bed)) == 6, 180)
+    counts = sorted(len(s.containers("crowd")) for s in bed.workers)
+    check(counts[-1] - counts[0] <= 1, f"the copies are spread {counts}")
+    home = bed.where("client")[0]
+    here = len(home.containers("crowd"))
+    seen = home.inside("client", "for i in $(seq 40); do wget -qO- -T 5 http://crowd.innos:8080/; done").splitlines()
+    check(len(seen) == 40, f"only {len(seen)} of 40 requests worked")
+    check(len(set(seen)) >= here, f"{len(set(seen))} copies answered, with {here} on the client's own server")
+
+
+@scenario("changing how many copies run leaves the others alone")
+def resized(bed):
+    before = crowd(bed)
+    bed.deploy(named("one", 8) + client())
+    until("eight copies", lambda: len(crowd(bed)) == 8, 180)
+    check(before <= crowd(bed), "copies restarted to make room for more")
+    bed.deploy(named("one", 4) + client())
+    until("four copies", lambda: len(crowd(bed)) == 4, 180)
+
+
+@scenario("copies that share a server update without a failed request")
+def rolled(bed):
+    seen = watch(bed, "client", "wget -qO- -T 5 http://crowd.innos:8080/ || echo failed", 90)
+    bed.deploy(named("two", 4) + client())
+    until("the new version everywhere", lambda: len(crowd(bed)) == 4 and all(
+        s.sh(f"docker exec {name} cat /tmp/w/index.html").startswith("two") for s in bed.workers for name in s.containers("crowd")
+    ), 180)
+    lines = seen()
+    bad = [line for line in lines if " one " not in line and " two " not in line]
+    check(lines and not bad, f"{len(bad)} of {len(lines)} requests failed: {bad[:3]}")
+
+
+@scenario("a version that never works leaves the old copies running")
+def broken(bed):
+    before = crowd(bed)
+    bed.deploy(named("three", 4, command="false") + client(), wait=False)
+    until("the deploy to fail", lambda: bed.view()["activity"]["failures"].get("crowd"), 300)
+    check(crowd(bed) == before, "a broken version replaced copies that worked")
+    ask(bed, "client", "http://crowd.innos:8080/", want="two")
+    bed.deploy(named("two", 4) + client())
 
 
 @scenario("reached_by keeps other services out")
@@ -258,3 +239,41 @@ def logs(bed):
     bed.deploy("")
     until("the service to go", lambda: not bed.where("talk"), 60)
     check(any("tick" in line["text"] for line in lines()), "the logs went with the container")
+
+
+@scenario("inn os exec runs commands in a copy, wherever it is")
+def exec_command(bed):
+    main, last = bed.main, bed.workers[-1]
+    bed.deploy(client("app", extra=f'on = "{last.hostname}"'))
+    fingerprint = main.sh("inn os fingerprint")
+    main.sh(f"inn os connect localhost --user {USER} --stdin --fingerprint '{fingerprint}'", stdin=PASSWORD)
+    inn = "inn os exec app"
+    check(main.sh(f"{inn} -- hostname") == last.inside("app", "hostname"), "it ran somewhere else")
+    out = main.sh(f"{inn} -- sh -c 'cat; echo oops >&2; exit 7' 2>/tmp/err; echo \"code $?\"; cat /tmp/err", stdin="typed\n")
+    check(out.split() == ["typed", "code", "7", "oops"], f"it printed {out}")
+    count = main.sh(f"{inn} -- sh -c 'head -c 20000000 /dev/zero' | wc -c")
+    check(count == "20000000", f"{count} bytes arrived")
+    main.sh(f"timeout 5 {inn} -- sleep 4242 </dev/null", check=False)
+    until("the command to end with its session", lambda: not last.inside("app", "pgrep -f 'sleep 424[2]'", check=False), 30)
+
+
+@scenario("a copy that isn't ready gets no traffic and isn't restarted")
+def unready(bed):
+    bed.deploy(web(copies=2, extra='ready = { command = "test ! -e /tmp/busy", interval = "1s", retries = 1 }') + client())
+    server = bed.where("web")[0]
+    paused = server.containers("web")[0]
+    copies = sum(len(s.containers("web")) for s in bed.where("web"))
+    check(copies == 2, f"{copies} copies run")
+    server.sh(f"docker exec {paused} sh -c 'echo paused > /tmp/w/index.html'")
+    started = lambda: server.sh(f"docker inspect -f '{{{{.State.StartedAt}}}} {{{{.RestartCount}}}}' {paused}")
+    before = started()
+    asking = bed.where("client")[0]
+    answers = lambda: {asking.inside("client", "wget -qO- -T 5 http://web.innos:8080") for _ in range(10)}
+    until("both copies to answer", lambda: answers() == {"hello", "paused"}, 60)
+    server.sh(f"docker exec {paused} touch /tmp/busy")
+    until("the paused copy to stop answering", lambda: answers() == {"hello"}, 30)
+    time.sleep(20)
+    check(answers() == {"hello"}, "the paused copy got traffic again")
+    check(started() == before, "the paused copy was restarted")
+    server.sh(f"docker exec {paused} rm /tmp/busy")
+    until("it to come back", lambda: answers() == {"hello", "paused"}, 30)

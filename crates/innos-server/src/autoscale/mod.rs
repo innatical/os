@@ -1,6 +1,7 @@
 pub(crate) mod aws;
 mod azure;
 mod digitalocean;
+pub(crate) mod disks;
 mod google;
 
 use crate::node::Hosted;
@@ -21,7 +22,7 @@ pub use google::Google;
 
 use crate::{
     cluster::{AutoscaleChange, AutoscaleState, Made},
-    deploy::{plan::holders, run::Current},
+    deploy::{plan::holders, room::Room, run::Current},
 };
 
 pub const INSTALL: &str = "https://innatical.cloud/install";
@@ -246,6 +247,16 @@ impl Cloud {
         }
     }
 
+    async fn room(&self, keys: &Keys) -> Result<Option<Room>, String> {
+        let size = match self {
+            Cloud::DigitalOcean(c) => c.megabytes(keys).await,
+            Cloud::Aws(c) => c.megabytes(keys).await,
+            Cloud::Google(c) => c.megabytes(keys).await,
+            Cloud::Azure(c) => c.megabytes(keys).await,
+        }?;
+        Ok(size.map(|(megabytes, cores)| Room::usable((megabytes << 20) / 20 * 19, cores)))
+    }
+
     async fn delete(&self, keys: &Keys, name: &str) -> Result<(), String> {
         match self {
             Cloud::DigitalOcean(c) => c.delete(keys, name).await,
@@ -340,9 +351,22 @@ pub struct Autoscaler {
     idle: Mutex<BTreeMap<u64, Instant>>,
     wait: Mutex<Option<(Instant, Duration)>>,
     status: Mutex<Status>,
+    size: Mutex<Option<(Cloud, Option<Room>)>>,
 }
 
 impl Autoscaler {
+    pub fn new_server(&self) -> Option<Room> {
+        self.size.lock().unwrap().as_ref().and_then(|(_, room)| *room)
+    }
+
+    fn learned(&self, cloud: &Cloud, room: Option<Room>) {
+        *self.size.lock().unwrap() = Some((cloud.clone(), room));
+    }
+
+    fn knows(&self, cloud: &Cloud) -> bool {
+        self.size.lock().unwrap().as_ref().is_some_and(|(known, _)| known == cloud)
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -417,6 +441,7 @@ async fn round(server: &Hosted, now: &Current, state: &AutoscaleState) -> Result
         .chain(world.retired.iter())
         .flat_map(|service| holders(world, service))
         .map(|s| s.id)
+        .chain(world.rolling.values().flatten().copied())
         .collect();
     let member = |id: u64| world.servers.iter().find(|s| s.id == id);
 
@@ -489,6 +514,21 @@ async fn round(server: &Hosted, now: &Current, state: &AutoscaleState) -> Result
                 .is_none_or(|node| !member(node).is_some_and(|s| s.up))
         })
         .count();
+    let seen = live
+        .iter()
+        .filter(|(_, m)| m.cloud == wanted.cloud)
+        .find_map(|(_, m)| member(m.node?)?.room);
+    if let Some(room) = seen {
+        scaler.learned(&wanted.cloud, Some(room));
+    } else if !scaler.knows(&wanted.cloud) && now.plan.short > 0 {
+        let keys = keys(server, &wanted.cloud).await?;
+        let room = wanted.cloud.room(&keys).await.unwrap_or_else(|error| {
+            tracing::warn!(error, "asking how big a new server is");
+            None
+        });
+        scaler.learned(&wanted.cloud, room);
+        return Ok(());
+    }
     let short = now.plan.short.saturating_sub(joining);
     let below = usize::from(wanted.min).saturating_sub(live.len());
     let room = usize::from(wanted.max).saturating_sub(live.len());

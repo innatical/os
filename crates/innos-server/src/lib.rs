@@ -12,6 +12,7 @@ pub mod deploy;
 pub mod docker;
 pub mod embeds;
 pub mod entry;
+pub mod exec;
 pub mod failed;
 pub mod fence;
 pub mod gate;

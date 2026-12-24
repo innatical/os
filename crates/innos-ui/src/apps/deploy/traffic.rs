@@ -423,7 +423,7 @@ impl TrafficPage {
                     .join(", ");
                 section = section.child(hint(
                     format!(
-                        "Point each domain at {} public IP with an A record: {targets}. List more than one so visitors still get through if one goes down.",
+                        "Point each domain at {} public IP with an A record, or an AAAA record for IPv6: {targets}. List more than one so visitors still get through if one goes down.",
                         if public.len() == 1 { "this entry's" } else { "these entries'" }
                     ),
                     theme,

@@ -5,7 +5,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,6 +25,7 @@ use tokio::{
 mod backups;
 pub mod chunks;
 pub(crate) mod contain;
+pub mod disks;
 mod found;
 mod logs;
 pub mod policies;
@@ -54,6 +58,7 @@ const GENERATION_FILE: &str = "innos.generation";
 const PREVIOUS_FILE: &str = "innos.previous.yaml";
 const REGISTRY_DIR: &str = "innos.docker";
 const MIN_FREE: u64 = 2_000_000_000;
+const PORT_HELD_FOR: Duration = Duration::from_secs(10 * 60);
 const SETTLE_POLL: Duration = Duration::from_secs(2);
 const PORTS: [std::ops::RangeInclusive<u16>; 2] = [8080..=8099, 20000..=29999];
 const PROJECT_LABEL: &str = "com.docker.compose.project";
@@ -120,6 +125,10 @@ pub struct Services {
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
+    reserved: Mutex<HashMap<u16, (String, Instant)>>,
+    making_mesh: tokio::sync::Mutex<()>,
+    given_up: Mutex<HashSet<String>>,
+    turns: AtomicUsize,
     pub leases: crate::lease::Leases,
     runs: runs::Runs,
     pub logbook: Arc<crate::logbook::Logbook>,
@@ -132,9 +141,11 @@ pub struct Cut {
 }
 
 pub(crate) const FENCE_WITHIN: Duration = Duration::from_secs(5);
-const HEALTH_EVERY: Duration = Duration::from_secs(15);
-const SICK_FOR: Duration = Duration::from_secs(60);
-const RESTART_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const HEALTH_EVERY: Duration = Duration::from_secs(5);
+const SICK_FOR: Duration = Duration::from_secs(10);
+const NEVER_WELL_FOR: Duration = Duration::from_secs(60);
+const RESTART_BACKOFF: Duration = Duration::from_secs(60);
+const RESTART_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn valid_name(name: &str) -> bool {
     name != "local"
@@ -235,17 +246,65 @@ fn health(containers: &[Container]) -> bool {
     let running = containers.iter().filter(|c| c.state == "running").count();
     running > 0
         && containers.iter().all(|c| match c.state.as_str() {
-            "running" => !c.status.contains("health: starting") && !c.status.contains("unhealthy"),
+            "running" => ready(std::slice::from_ref(c)),
             "exited" => c.status.starts_with("Exited (0)"),
             _ => false,
         })
+}
+
+fn checked(containers: &[Container]) -> bool {
+    let mut running = containers.iter().filter(|c| c.state == "running").peekable();
+    running.peek().is_some()
+        && running.all(|c| match health_of(&c.status) {
+            "healthy" => c.ready != Some(false),
+            "" => c.ready == Some(true),
+            _ => false,
+        })
+}
+
+fn restart_wait(tries: u32) -> Duration {
+    (RESTART_BACKOFF * 2u32.pow(tries.clamp(1, 10) - 1)).min(RESTART_BACKOFF_CAP)
 }
 
 fn ready(containers: &[Container]) -> bool {
     containers
         .iter()
         .filter(|c| c.state == "running")
-        .all(|c| !c.status.contains("health: starting") && !c.status.contains("unhealthy"))
+        .all(|c| c.ready != Some(false) && !matches!(health_of(&c.status), "starting" | "unhealthy"))
+}
+
+fn same_ports(containers: &[Container], port: u16) -> Vec<u16> {
+    let part = |c: &Container| c.labels.get("com.docker.compose.service").cloned();
+    let offered = containers.iter().find_map(|c| {
+        let open = c.ports.iter().find(|p| p.public == Some(port))?;
+        Some((part(c), open.private))
+    });
+    let mut ports: Vec<u16> = containers
+        .iter()
+        .filter(|c| c.state == "running" && ready(std::slice::from_ref(c)))
+        .filter_map(|c| {
+            let (from, private) = offered.as_ref()?;
+            let open = c.ports.iter().filter(|p| p.private == *private && p.protocol == "tcp");
+            open.filter_map(|p| p.public).min().filter(|_| part(c) == *from)
+        })
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+fn scale_of(compose: &str) -> Option<(Value, usize)> {
+    let mut config: Value = serde_json::from_str(compose).ok()?;
+    let parts = config["services"].as_object_mut().filter(|parts| parts.len() == 1)?;
+    let part = parts.values_mut().next()?.as_object_mut()?;
+    let scale = part.remove("scale").and_then(|n| n.as_u64()).unwrap_or(1);
+    Some((config, usize::try_from(scale).ok()?))
+}
+
+fn only_scales(previous: &str, compose: &str) -> bool {
+    match (scale_of(previous), scale_of(compose)) {
+        (Some((had, before)), Some((wanted, after))) => had == wanted && before != after,
+        _ => false,
+    }
 }
 
 fn free_space(path: &Path) -> Option<u64> {
@@ -286,6 +345,10 @@ impl Services {
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
             cuts: tokio::sync::watch::Sender::default(),
+            reserved: Mutex::default(),
+            making_mesh: tokio::sync::Mutex::default(),
+            given_up: Mutex::default(),
+            turns: AtomicUsize::default(),
             leases: crate::lease::Leases::default(),
             dir,
             docker,
@@ -344,20 +407,25 @@ impl Services {
 
     pub async fn keep_healthy(self: Arc<Self>) {
         let mut sick: HashMap<String, Instant> = HashMap::new();
-        let mut restarted: HashMap<String, Instant> = HashMap::new();
+        let mut restarted: HashMap<String, (u32, Instant)> = HashMap::new();
+        let mut well: HashSet<String> = HashSet::new();
         let mut seen = Vec::new();
         loop {
             tokio::time::sleep(HEALTH_EVERY).await;
             let Ok(containers) = self.docker.containers().await else {
                 continue;
             };
-            let mut states: Vec<(String, String, &'static str)> =
-                containers.iter().map(|c| (c.id.clone(), c.state.clone(), health_of(&c.status))).collect();
+            let mut states: Vec<_> = containers
+                .iter()
+                .map(|c| (c.id.clone(), c.state.clone(), health_of(&c.status), c.ready))
+                .collect();
             states.sort();
             if states != seen {
                 seen = states;
                 innos::changes::emit(&["services", "deploy"]);
             }
+            well.retain(|id| containers.iter().any(|c| &c.id == id && c.state == "running"));
+            well.extend(containers.iter().filter(|c| c.status.contains("(healthy)")).map(|c| c.id.clone()));
             let unhealthy: Vec<(String, String)> = containers
                 .into_iter()
                 .filter(|c| c.state == "running" && c.status.contains("(unhealthy)"))
@@ -371,10 +439,15 @@ impl Services {
                 })
                 .collect();
             sick.retain(|id, _| unhealthy.iter().any(|(sick, _)| sick == id));
-            restarted.retain(|_, at| at.elapsed() < RESTART_BACKOFF);
+            restarted.retain(|_, (_, at)| at.elapsed() < 2 * RESTART_BACKOFF_CAP);
             for (id, name) in unhealthy {
                 let since = *sick.entry(id.clone()).or_insert_with(Instant::now);
-                if since.elapsed() < SICK_FOR || restarted.contains_key(&id) {
+                let sick_for = if well.contains(&id) { SICK_FOR } else { NEVER_WELL_FOR };
+                let tries = restarted.get(&id).map_or(0, |(tries, _)| *tries);
+                let waiting = restarted
+                    .get(&id)
+                    .is_some_and(|(tries, at)| at.elapsed() < restart_wait(*tries));
+                if since.elapsed() < sick_for || waiting {
                     continue;
                 }
                 let lock = self.locks.lock().unwrap().entry(name.clone()).or_default().clone();
@@ -385,7 +458,8 @@ impl Services {
                 match self.docker(&["restart", &id]).await {
                     Ok(_) => {
                         self.docker.probes.forget(&id);
-                        restarted.insert(id.clone(), Instant::now());
+                        restarted.insert(id.clone(), (tries + 1, Instant::now()));
+                        well.remove(&id);
                         sick.remove(&id);
                     }
                     Err(error) => tracing::warn!(%error, service = name, "restarting an unhealthy copy"),
@@ -504,14 +578,11 @@ impl Services {
             .find(|service| service.name == name);
         Ok(service.and_then(|service| {
             let port = service.port?;
-            let serving = service.containers.iter().any(|c| {
-                c.state == "running"
-                    && ready(std::slice::from_ref(c))
-                    && c.ports.iter().any(|p| p.public == Some(port))
-            });
+            let serving = same_ports(&service.containers, port);
+            let turn = self.turns.fetch_add(1, Ordering::Relaxed);
             Some(Target {
-                up: service.is_up() && (serving || ready(&service.containers)),
-                port,
+                up: service.is_up() && (!serving.is_empty() || ready(&service.containers)),
+                port: serving.get(turn % serving.len().max(1)).copied().unwrap_or(port),
                 public: service.public,
                 embed: service.embed,
                 screen: service.screen,
@@ -1154,7 +1225,17 @@ impl Services {
         Ok(())
     }
 
-    async fn free_port(&self) -> Result<u16> {
+    fn reserve(&self, port: u16, name: &str) -> bool {
+        let mut reserved = self.reserved.lock().unwrap();
+        reserved.retain(|_, (_, at)| at.elapsed() < PORT_HELD_FOR);
+        if reserved.get(&port).is_some_and(|(holder, _)| holder != name) {
+            return false;
+        }
+        reserved.insert(port, (name.to_owned(), Instant::now()));
+        true
+    }
+
+    async fn free_port(&self, name: &str) -> Result<u16> {
         let mut used: HashSet<u16> = published(&self.docker.containers().await?)
             .into_iter()
             .collect();
@@ -1163,7 +1244,9 @@ impl Services {
             .into_iter()
             .flatten()
             .find(|port| {
-                !used.contains(port) && TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok()
+                !used.contains(port)
+                    && TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok()
+                    && self.reserve(*port, name)
             })
             .ok_or(AppError::Api(StatusCode::CONFLICT, "no_free_port"))
     }
@@ -1361,15 +1444,21 @@ impl Services {
         sizes
     }
 
-    async fn settle(&self, job: &Running, name: &str) -> Result<()> {
-        self.settle_without(job, name, None).await
+    /// Stops waiting for a version that isn't healthy yet, because a newer one replaces it.
+    pub fn give_up(&self, name: &str) {
+        self.given_up.lock().unwrap().insert(name.to_owned());
     }
 
-    async fn settle_without(&self, job: &Running, name: &str, old: Option<&str>) -> Result<()> {
+    async fn settle(&self, job: &Running, name: &str) -> Result<()> {
+        self.settle_without(job, name, &[]).await
+    }
+
+    async fn settle_without(&self, job: &Running, name: &str, old: &[String]) -> Result<()> {
         job.step("checking");
         let project = format!("{PREFIX}{name}");
         let started = Instant::now();
         let mut steady: Option<Instant> = None;
+        self.given_up.lock().unwrap().remove(name);
         loop {
             let containers: Vec<_> = self
                 .docker
@@ -1377,15 +1466,24 @@ impl Services {
                 .await?
                 .into_iter()
                 .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
-                .filter(|c| Some(c.id.as_str()) != old)
+                .filter(|c| !old.contains(&c.id))
                 .collect();
             if health(&containers) {
                 let since = *steady.get_or_insert_with(Instant::now);
-                if since.elapsed() >= self.steady_for {
+                let steady_for = match checked(&containers) {
+                    true => self.steady_for.min(SETTLE_POLL),
+                    false => self.steady_for,
+                };
+                if since.elapsed() >= steady_for {
                     return Ok(());
                 }
             } else {
                 steady = None;
+                if self.given_up.lock().unwrap().remove(name) {
+                    return Err(crate::failed::compose(format!(
+                        "{name} wasn't running well yet when a newer version came."
+                    )));
+                }
             }
             if started.elapsed() >= self.settle_within {
                 let logs = self
@@ -1404,7 +1502,7 @@ impl Services {
     async fn record(&self, name: &str, template: &str, from: FromStore) -> Result<String> {
         let mut values = Values {
             version: from.version.clone(),
-            port: self.free_port().await?,
+            port: self.free_port(name).await?,
             timezone: from.timezone,
             secrets: BTreeMap::new(),
             settings: from.settings,
@@ -1487,7 +1585,7 @@ impl Services {
         result
     }
 
-    async fn serving(&self, name: &str, compose: &str) -> Result<Option<(String, String)>> {
+    async fn serving(&self, name: &str, compose: &str) -> Result<Option<(String, Vec<String>)>> {
         let config: Value = serde_json::from_str(compose).unwrap_or_default();
         let parts = config["services"].as_object();
         let Some((part, _)) = parts.filter(|p| p.len() == 1).and_then(|p| p.iter().next()) else {
@@ -1496,59 +1594,74 @@ impl Services {
         if config.get("volumes").is_some_and(|v| !v.is_null()) {
             return Ok(None);
         }
-        let project = format!("{PREFIX}{name}");
-        let running: Vec<Container> = self
-            .docker
-            .containers()
-            .await?
-            .into_iter()
-            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
-            .collect();
-        match running.as_slice() {
-            [only]
-                if only.state == "running"
-                    && only.labels.get("com.docker.compose.service") == Some(part) =>
-            {
-                Ok(Some((part.clone(), only.id.clone())))
-            }
-            _ => Ok(None),
-        }
+        let old = self.containers_of(name).await?;
+        let serves = old.iter().any(|c| c.state == "running")
+            && old
+                .iter()
+                .all(|c| c.labels.get("com.docker.compose.service") == Some(part));
+        Ok(serves.then(|| (part.clone(), old.into_iter().map(|c| c.id).collect())))
     }
 
-    async fn surge(&self, job: &Running, name: &str, part: &str, old: &str) -> Result<()> {
-        let started = self
-            .compose(
-                name,
-                &["up", "--detach", "--no-recreate", "--scale", &format!("{part}=2"), part],
-            )
-            .await;
-        let settled = match started {
-            Ok(_) => self.settle_without(job, name, Some(old)).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = settled {
-            let project = format!("{PREFIX}{name}");
+    async fn containers_of(&self, name: &str) -> Result<Vec<Container>> {
+        let project = format!("{PREFIX}{name}");
+        let mut containers = self.docker.containers().await?;
+        containers.retain(|c| c.labels.get(PROJECT_LABEL) == Some(&project));
+        Ok(containers)
+    }
+
+    async fn surge(
+        &self,
+        job: &Running,
+        name: &str,
+        part: &str,
+        mut old: Vec<String>,
+        copies: usize,
+    ) -> Result<()> {
+        let mut fresh = 0;
+        while fresh < copies {
+            let more = match old.is_empty() {
+                true => copies - fresh,
+                false => copies.div_ceil(4).min(copies - fresh),
+            };
+            let before: Vec<String> =
+                self.containers_of(name).await?.into_iter().map(|c| c.id).collect();
+            let scale = format!("{part}={}", old.len() + fresh + more);
+            let started = self
+                .compose(name, &["up", "--detach", "--no-recreate", "--scale", &scale, part])
+                .await;
+            let settled = match started {
+                Ok(()) => self.settle_without(job, name, &old).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = settled {
+                self.keeping_logs(name, async {
+                    for extra in self.containers_of(name).await? {
+                        if !before.contains(&extra.id) {
+                            let _ = self.docker(&["rm", "--force", &extra.id]).await;
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Err(error);
+            }
+            fresh += more;
+            let done = match fresh < copies {
+                true => old.split_off(old.len().saturating_sub(more)),
+                false => std::mem::take(&mut old),
+            };
+            if done.is_empty() {
+                continue;
+            }
+            job.step("stopping the old copy");
             self.keeping_logs(name, async {
-                for extra in self
-                    .docker
-                    .containers()
-                    .await?
-                    .into_iter()
-                    .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.id != old)
-                {
-                    let _ = self.docker(&["rm", "--force", &extra.id]).await;
-                }
-                Ok(())
+                let ids = done.iter().map(String::as_str);
+                self.docker(&["stop"].into_iter().chain(ids.clone()).collect::<Vec<_>>()).await?;
+                self.docker(&["rm"].into_iter().chain(ids).collect::<Vec<_>>()).await.map(drop)
             })
             .await?;
-            return Err(error);
         }
-        job.step("stopping the old copy");
-        self.keeping_logs(name, async {
-            self.docker(&["stop", old]).await?;
-            self.docker(&["rm", old]).await.map(drop)
-        })
-        .await
+        Ok(())
     }
 
     async fn redeploy_now(&self, job: &Running, name: &str, compose: &str, surge: bool) -> Result<()> {
@@ -1571,6 +1684,11 @@ impl Services {
         let applied = async {
             self.compose(name, &["config", "--quiet"]).await?;
             self.match_mode(name, &dir).await?;
+            if only_scales(&previous, compose) && self.serving(name, compose).await?.is_some() {
+                job.step("starting");
+                self.compose(name, &["up", "--detach", "--no-recreate"]).await?;
+                return self.settle(job, name).await;
+            }
             self.download(job, name).await?;
             job.step("starting");
             let old = match surge {
@@ -1578,7 +1696,8 @@ impl Services {
                 false => None,
             };
             if let Some((part, old)) = old {
-                return self.surge(job, name, &part, &old).await;
+                let copies = scale_of(compose).map_or(1, |(_, copies)| copies);
+                return self.surge(job, name, &part, old, copies).await;
             }
             self.compose(name, &["up", "--detach", "--build", "--remove-orphans"])
                 .await?;
@@ -1852,9 +1971,12 @@ impl Services {
         {
             return Ok(gateway(found));
         }
-        let _ = self
-            .docker(&["network", "create", "--driver", "bridge", MESH_NETWORK])
-            .await;
+        let _guard = self.making_mesh.lock().await;
+        if self.docker(&["network", "inspect", MESH_NETWORK]).await.is_err() {
+            let _ = self
+                .docker(&["network", "create", "--driver", "bridge", MESH_NETWORK])
+                .await;
+        }
         let found = self
             .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
             .await?;
@@ -1942,7 +2064,9 @@ impl Services {
                     .any(|p| p.private == port && p.protocol == "tcp")
             })
             .collect();
-        for container in offering {
+        let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+        let start = turn % offering.len().max(1);
+        for container in offering[start..].iter().chain(&offering[..start]) {
             let inspected = self.docker.inspect(&container.id).await?;
             let networks = inspected["NetworkSettings"]["Networks"]
                 .as_object()
@@ -2109,7 +2233,7 @@ fn memory_used(stats: &serde_json::Value) -> Option<u64> {
     Some(usage.saturating_sub(cache))
 }
 
-fn docker_env(mut command: Command, socket: &Path) -> Command {
+pub(crate) fn docker_env(mut command: Command, socket: &Path) -> Command {
     command
         .env_clear()
         .env("DOCKER_HOST", format!("unix://{}", socket.display()))
@@ -2291,6 +2415,45 @@ mod tests {
             mesh_overlay(&json!({ "services": { "h": { "network_mode": "host" } } }), &network)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn notices_when_only_the_number_of_copies_changes() {
+        let web = |image: &str, scale: Value| {
+            json!({ "services": { "web": { "image": image, "scale": scale } } }).to_string()
+        };
+        let one = json!({ "services": { "web": { "image": "a" } } }).to_string();
+        assert!(only_scales(&one, &web("a", json!(3))));
+        assert!(only_scales(&web("a", json!(3)), &web("a", json!(2))));
+        assert!(!only_scales(&web("a", json!(3)), &web("a", json!(3))));
+        assert!(!only_scales(&one, &web("b", json!(3))));
+        let two = json!({ "services": { "a": {}, "b": {} } }).to_string();
+        assert!(!only_scales(&two, &two));
+        assert!(!only_scales("services: {}", &one));
+    }
+
+    #[test]
+    fn takes_turns_between_copies_that_are_ready() {
+        let copy = |part: &str, status: &str, ports: Value| -> Container {
+            serde_json::from_value(json!({
+                "Id": "c", "Names": ["/c"], "Image": "i", "State": "running", "Status": status,
+                "Labels": { "com.docker.compose.service": part }, "Ports": ports,
+            }))
+            .unwrap()
+        };
+        let port = |private: u16, public: u16| {
+            json!({ "PrivatePort": private, "PublicPort": public, "Type": "tcp" })
+        };
+        let containers = [
+            copy("web", "Up 1 minute", json!([port(80, 9001), port(81, 9002)])),
+            copy("web", "Up 1 minute", json!([port(80, 9003)])),
+            copy("web", "Up 1 second (health: starting)", json!([port(80, 9004)])),
+            copy("admin", "Up 1 minute", json!([port(80, 9005)])),
+        ];
+        assert_eq!(same_ports(&containers, 9001), [9001, 9003]);
+        assert_eq!(same_ports(&containers, 9002), [9002]);
+        assert_eq!(same_ports(&containers, 9005), [9005]);
+        assert!(same_ports(&containers, 1).is_empty());
     }
 
     #[test]

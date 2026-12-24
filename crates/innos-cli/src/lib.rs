@@ -5,6 +5,8 @@ mod cloud;
 mod cluster;
 mod databases;
 mod deploy;
+mod disks;
+mod exec;
 pub mod inn;
 mod keychain;
 mod logs;

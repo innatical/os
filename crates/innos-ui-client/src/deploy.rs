@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    Api, Backup, Connection, ContainerStats, DatabaseAnswer, DatabaseReading, DatabaseTable,
+    Api, Backup, CloudDisk, Connection, ContainerStats, DatabaseAnswer, DatabaseReading, DatabaseTable,
     DeployKey, Deployment, EntryStatus, LogLine, PlanReply, Result, RewindWindow, ops::encode,
 };
 
@@ -44,6 +44,14 @@ impl Api {
 
     pub async fn pull_deploy(&self) -> Result<Deployment> {
         self.post("/deploy/pull", json!({})).await
+    }
+
+    pub async fn disks(&self) -> Result<Vec<CloudDisk>> {
+        self.get("/deploy/disks").await
+    }
+
+    pub async fn delete_disk(&self, name: &str) -> Result<Value> {
+        self.delete(&format!("/deploy/disks/{}", encode(name))).await
     }
 
     pub async fn stop_deploy(&self) -> Result<Value> {

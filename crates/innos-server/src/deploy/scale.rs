@@ -127,7 +127,7 @@ pub fn wanted(scale: &Scale, current: u8, usage: &[Usage]) -> u8 {
     wanted.unwrap_or(current).clamp(scale.min, scale.max)
 }
 
-fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Usage> {
+fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Vec<Usage>> {
     let containers: Vec<&Value> = measured
         .as_array()?
         .iter()
@@ -136,28 +136,26 @@ fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Usage> {
     if containers.is_empty() {
         return None;
     }
-    let mut cpu = 0.0;
-    let mut memory = 0.0;
-    for container in containers {
-        cpu += container["cpu_percent"].as_f64()? / 100.0;
-        let used = container["memory_bytes"].as_f64()?;
-        let limit = service
-            .container()
-            .and_then(|c| c.memory)
-            .map(|m| m as f64)
-            .or_else(|| container["memory_limit"].as_f64())
-            .filter(|limit| *limit > 0.0)?;
-        memory += used / limit;
-    }
     let cores = service
         .container()
         .and_then(|c| c.cpus)
         .filter(|cpus| *cpus > 0.0)
         .unwrap_or(1.0);
-    Some(Usage {
-        cpu: cpu / cores,
-        memory,
-    })
+    containers
+        .into_iter()
+        .map(|container| {
+            let limit = service
+                .container()
+                .and_then(|c| c.memory)
+                .map(|m| m as f64)
+                .or_else(|| container["memory_limit"].as_f64())
+                .filter(|limit| *limit > 0.0)?;
+            Some(Usage {
+                cpu: container["cpu_percent"].as_f64()? / 100.0 / cores,
+                memory: container["memory_bytes"].as_f64()? / limit,
+            })
+        })
+        .collect()
 }
 
 fn room(service: &ServiceSpec, servers: &[Member]) -> u8 {
@@ -186,7 +184,7 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
         let Some(scale) = spec.scale else {
             continue;
         };
-        if now.plan.steps.iter().any(|s| s.service() == service) {
+        if now.world.rolling.contains_key(service) || now.plan.steps.iter().any(|s| s.service() == service) {
             continue;
         }
         let running: Vec<u64> = holders(&now.world, service)
@@ -200,16 +198,16 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
         let path = format!("/api/services/{service}/stats");
         let measured =
             futures_util::future::join_all(running.iter().map(|id| ask(server, *id, &path))).await;
-        let usage: Option<Vec<Usage>> = measured
+        let usage: Option<Vec<Vec<Usage>>> = measured
             .iter()
             .map(|m| m.as_ref().ok().and_then(|m| usage_of(spec, m)))
             .collect();
-        let Some(usage) = usage else {
+        let Some(usage) = usage.map(|copies| copies.concat()) else {
             continue;
         };
         let current = spec.copies;
         let mut target = wanted(&scale, current, &usage);
-        if !growing {
+        if !growing && !(now.world.stacks && spec.stacks()) {
             target = target.min(room(spec, &now.world.servers).max(scale.min));
         }
         let Some(to) = scaler.note(service, Instant::now(), target, current) else {
@@ -267,6 +265,23 @@ mod tests {
         assert_eq!(wanted(&scale(1, 10), 2, &busy(0.2, 2)), 1);
         assert_eq!(wanted(&scale(1, 3), 2, &busy(2.0, 2)), 3);
         assert_eq!(wanted(&scale(2, 10), 3, &busy(0.01, 3)), 2);
+    }
+
+    #[test]
+    fn measures_each_copy_on_a_server() {
+        let spec = crate::deploy::parse_toml(
+            "[services.web]\nimage = \"web\"\ncpus = 0.5\nmemory = \"10m\"\ncopies = { max = 4 }",
+        );
+        let spec = spec.unwrap().services["web"].clone();
+        let copy = |cpu: f64| {
+            serde_json::json!({ "state": "running", "cpu_percent": cpu, "memory_bytes": 5 * 1024 * 1024 })
+        };
+        let gone = serde_json::json!({ "state": "exited" });
+        let usage = usage_of(&spec, &serde_json::json!([copy(50.0), copy(25.0), gone])).unwrap();
+        let cpu: Vec<f64> = usage.iter().map(|u| u.cpu).collect();
+        assert_eq!(cpu, [1.0, 0.5]);
+        assert!(usage.iter().all(|u| u.memory == 0.5));
+        assert!(usage_of(&spec, &serde_json::json!([])).is_none());
     }
 
     #[test]

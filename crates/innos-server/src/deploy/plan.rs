@@ -5,7 +5,11 @@ use std::{
 
 use serde::Serialize;
 
-use super::{ServiceSpec, Kind, Placement, Source, Spec};
+use super::{
+    Kind, Placement, ServiceSpec, Source, Spec,
+    disks::{self, Disk, Machine},
+    room::{Room, cores_text, memory_text},
+};
 use crate::{services::policy::Policy, visits::sha256};
 
 #[derive(Clone, Debug, Default)]
@@ -23,10 +27,106 @@ pub struct World {
     pub hurry: BTreeSet<String>,
     pub writers: BTreeMap<String, u64>,
     pub numbers: BTreeMap<String, Numbers>,
+    pub rolling: BTreeMap<String, BTreeSet<u64>>,
     pub default_backups: Option<Policy>,
+    pub stacks: bool,
+    pub new_server: Option<Room>,
+    pub disks: BTreeMap<String, Disk>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Load {
+    pub services: usize,
+    pub used: Room,
+}
+
+pub type Loads = BTreeMap<u64, Load>;
+
+fn held(world: &World, service: &str) -> Vec<(u64, usize)> {
+    let numbers = world.numbers.get(service);
+    let mut on: BTreeSet<u64> = holders(world, service).iter().map(|s| s.id).collect();
+    on.extend(world.rolling.get(service).into_iter().flatten());
+    on.into_iter().map(|id| (id, copies_on(numbers, id))).collect()
+}
+
+pub fn loads(spec: &Spec, world: &World) -> Loads {
+    let mut loads: Loads = world
+        .services
+        .iter()
+        .map(|(id, a)| (*id, Load { services: a.len(), used: Room::default() }))
+        .collect();
+    for (service, servers) in &world.rolling {
+        for id in servers.iter().filter(|id| installed(world, **id, service).is_none()) {
+            loads.entry(*id).or_default().services += 1;
+        }
+    }
+    for (service, wanted) in &spec.services {
+        count(&mut loads, wanted.room(), &held(world, service));
+    }
+    loads
+}
+
+fn count(loads: &mut Loads, needs: Room, on: &[(u64, usize)]) {
+    if needs.is_nothing() {
+        return;
+    }
+    for (id, copies) in on {
+        let load = loads.entry(*id).or_default();
+        load.used = load.used.plus(needs.times(*copies));
+    }
+}
+
+pub fn free(server: &Server, loads: &Loads) -> Option<Room> {
+    let used = loads.get(&server.id).map_or(Room::default(), |l| l.used);
+    server.room.map(|room| room.minus(used))
+}
+
+fn fits(server: &Server, needs: Room, loads: &Loads) -> usize {
+    match free(server, loads) {
+        Some(free) => free.holds(needs),
+        None => usize::MAX,
+    }
+}
+
+fn no_room(needs: Room, asked: &[&Server], loads: &Loads) -> String {
+    let most = asked.iter().filter_map(|s| free(s, loads)).fold(Room::default(), |most, free| Room {
+        memory: most.memory.max(free.memory),
+        millis: most.millis.max(free.millis),
+    });
+    if needs.memory > most.memory {
+        return format!(
+            "It needs {} of memory, and the most any server has free is {}.",
+            memory_text(needs.memory),
+            memory_text(most.memory)
+        );
+    }
+    if needs.millis > most.millis {
+        return format!(
+            "It needs {}, and the most any server has free is {}.",
+            cores_text(needs.millis),
+            cores_text(most.millis)
+        );
+    }
+    format!(
+        "It needs {} of memory and {}, and no server has both free.",
+        memory_text(needs.memory),
+        cores_text(needs.millis)
+    )
 }
 
 pub type Numbers = BTreeMap<u8, u64>;
+
+pub fn copies_on(numbers: Option<&Numbers>, server: u64) -> usize {
+    numbers_on(numbers, server).len().max(1)
+}
+
+fn copies_in(revision: Option<&str>) -> (&str, usize) {
+    let revision = revision.unwrap_or_default();
+    revision
+        .rsplit_once("-x")
+        .and_then(|(base, copies)| Some((base, copies.parse().ok()?)))
+        .unwrap_or((revision, 1))
+}
 
 pub fn numbers_on(numbers: Option<&Numbers>, server: u64) -> Vec<u8> {
     numbers
@@ -37,10 +137,18 @@ pub fn numbers_on(numbers: Option<&Numbers>, server: u64) -> Vec<u8> {
         .collect()
 }
 
-pub fn revision_on(revision: Option<&String>, numbers: Option<&Numbers>, server: u64) -> Option<String> {
+pub fn revision_on(
+    revision: Option<&String>,
+    numbered: bool,
+    numbers: Option<&Numbers>,
+    server: u64,
+) -> Option<String> {
     let revision = revision?;
-    if numbers.is_none() {
-        return Some(revision.clone());
+    if !numbered || numbers.is_none() {
+        return Some(match copies_on(numbers, server) {
+            1 => revision.clone(),
+            copies => format!("{revision}-x{copies}"),
+        });
     }
     let mine: Vec<String> = numbers_on(numbers, server)
         .iter()
@@ -60,6 +168,8 @@ pub struct Server {
     pub temporary: bool,
     pub draining: bool,
     pub witness: bool,
+    pub room: Option<Room>,
+    pub machine: Option<Machine>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +180,7 @@ pub struct Installed {
     pub background: bool,
     pub revision: Option<String>,
     pub status: String,
+    pub running: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -122,9 +233,34 @@ pub enum Step {
         service: String,
         on: u64,
     },
+    Reattach {
+        service: String,
+        on: u64,
+        lost: u64,
+    },
+    Grow {
+        service: String,
+        on: u64,
+        size: u64,
+    },
 }
 
 impl Step {
+    pub fn servers(&self) -> Vec<u64> {
+        match self {
+            Step::Move { from, to, .. } => vec![*from, *to],
+            Step::Install { on, .. }
+            | Step::Upgrade { on, .. }
+            | Step::Configure { on, .. }
+            | Step::Restore { on, .. }
+            | Step::Remove { on, .. }
+            | Step::Update { on, .. }
+            | Step::Start { on, .. }
+            | Step::Reattach { on, .. }
+            | Step::Grow { on, .. } => vec![*on],
+        }
+    }
+
     pub fn service(&self) -> &str {
         match self {
             Step::Install { service, .. }
@@ -134,7 +270,9 @@ impl Step {
             | Step::Restore { service, .. }
             | Step::Remove { service, .. }
             | Step::Update { service, .. }
-            | Step::Start { service, .. } => service,
+            | Step::Start { service, .. }
+            | Step::Reattach { service, .. }
+            | Step::Grow { service, .. } => service,
         }
     }
 
@@ -174,8 +312,32 @@ impl Step {
             Step::Remove { service, on } => {
                 format!("Remove {service} from {} (its data is kept)", name(on))
             }
+            Step::Reattach { service, on, lost } => {
+                match world.servers.iter().find(|s| s.id == *lost) {
+                    Some(lost) => format!(
+                        "Move {service}'s disk to {} and start it there, since {} is offline",
+                        name(on),
+                        lost.name
+                    ),
+                    None => format!("Move {service}'s disk to {} and start it there", name(on)),
+                }
+            }
+            Step::Grow { service, on, size } => {
+                format!("Grow {service}'s disk on {} to {size} GB", name(on))
+            }
             Step::Start { service, on } => format!("Start {service} on {}, which had stopped", name(on)),
             Step::Update { service, on, revision } => match revision {
+                Some(revision)
+                    if installed(world, *on, service).is_some_and(|a| {
+                        let (had, wanted) = (copies_in(a.revision.as_deref()), copies_in(Some(revision)));
+                        had.0 == wanted.0 && had.1 != wanted.1
+                    }) =>
+                {
+                    match copies_in(Some(revision)).1 {
+                        1 => format!("Run one copy of {service} on {}", name(on)),
+                        copies => format!("Run {copies} copies of {service} on {}", name(on)),
+                    }
+                }
                 Some(revision)
                     if installed(world, *on, service)
                         .and_then(|a| a.revision.as_deref())
@@ -208,14 +370,24 @@ pub struct Plan {
     pub notes: Vec<Note>,
     pub short: usize,
     pub numbers: BTreeMap<String, Numbers>,
+    #[serde(skip)]
+    pub tight: BTreeSet<(String, u64)>,
 }
 
 pub fn plan(spec: &Spec, world: &World) -> Plan {
     let mut out = Plan::default();
-    let mut load: BTreeMap<u64, usize> = world.services.iter().map(|(id, a)| (*id, a.len())).collect();
+    let mut load = loads(spec, world);
+    let counted = spec.services.values().any(|s| s.room().memory > 0);
     for (service, wanted) in &spec.services {
-        plan_service(service, wanted, world, &mut load, &mut out);
+        let (needs, before) = (wanted.room(), held(world, service));
+        for (id, copies) in &before {
+            let load = load.entry(*id).or_default();
+            load.used = load.used.minus(needs.times(*copies));
+        }
+        let after = plan_service(service, wanted, world, &mut load, counted, &mut out);
+        count(&mut load, needs, after.as_ref().unwrap_or(&before));
     }
+    crowded(spec, world, &load, &mut out);
     for service in &world.retired {
         if spec.services.contains_key(service) {
             continue;
@@ -273,13 +445,41 @@ fn minutes(duration: Duration) -> String {
     }
 }
 
+fn crowded(spec: &Spec, world: &World, loads: &Loads, out: &mut Plan) {
+    for server in world.servers.iter().filter(|s| s.up) {
+        let (Some(room), Some(load)) = (server.room, loads.get(&server.id)) else {
+            continue;
+        };
+        if load.used.memory <= room.memory {
+            continue;
+        }
+        let biggest = spec
+            .services
+            .iter()
+            .filter(|(service, _)| installed(world, server.id, service).is_some())
+            .max_by_key(|(_, wanted)| wanted.room().memory);
+        if let Some((service, _)) = biggest {
+            out.notes.push(Note {
+                service: service.clone(),
+                text: format!(
+                    "The services on {} need {} of memory together, and it has {} for them. They stay where they are.",
+                    server.name,
+                    memory_text(load.used.memory),
+                    memory_text(room.memory)
+                ),
+            });
+        }
+    }
+}
+
 fn plan_service(
     service: &str,
     wanted: &ServiceSpec,
     world: &World,
-    load: &mut BTreeMap<u64, usize>,
+    load: &mut Loads,
+    counted: bool,
     out: &mut Plan,
-) {
+) -> Option<Vec<(u64, usize)>> {
     let note = |out: &mut Plan, text: String| {
         out.notes.push(Note {
             service: service.to_owned(),
@@ -314,7 +514,7 @@ fn plan_service(
             }
         };
         note(out, text);
-        return;
+        return None;
     }
     let unready: Vec<&str> = wanted
         .databases
@@ -342,16 +542,34 @@ fn plan_service(
             format!("It waits for {} to be set up.", unready.join(" and "))
         };
         note(out, text);
-        return;
+        return None;
+    }
+    let on_disk = world.disks.values().find(|d| {
+        d.service == service
+            && d.filled
+            && !wanted.disks.contains_key(&d.volume)
+            && wanted.container().is_some_and(|c| c.volumes.contains_key(&d.volume))
+    });
+    if let Some(disk) = on_disk {
+        note(
+            out,
+            format!(
+                "Its volume {} is on a cloud disk, and the deploy file doesn't say so any more. Put disk back, or give the volume another name to start with an empty one.",
+                disk.volume
+            ),
+        );
+        return None;
     }
     if wanted.on == Placement::Primary && !world.servers.iter().any(|s| s.primary) {
         note(
             out,
             "It's set to run on the primary, but no server is the primary.".into(),
         );
-        return;
+        return None;
     }
     let eligible = |server: &Server| wanted.on.allows(server);
+    let needs = wanted.room();
+    let is_database = wanted.database.is_some();
     if let Placement::Servers(names) = &wanted.on {
         for witness in world
             .servers
@@ -375,6 +593,9 @@ fn plan_service(
             );
         }
     }
+    if !wanted.disks.is_empty() {
+        return Some(plan_on_disk(service, wanted, world, load, out));
+    }
     let placed = world.placed.get(service);
     let mut holders = holders(world, service);
     let writer = world.writers.get(service).copied();
@@ -382,7 +603,7 @@ fn plan_service(
         (
             Some(s.id) != writer,
             !placed.is_some_and(|p| p.contains(&s.id)),
-            !s.primary,
+            is_database && !s.primary,
             s.temporary,
             s.id,
         )
@@ -411,32 +632,54 @@ fn plan_service(
         }
     }
 
-    let available = world.servers.iter().filter(|s| s.up && eligible(s)).count()
-        + kept.iter().filter(|s| !s.up).count();
-    let copies = match wanted.stacks() {
+    let open = |s: &&Server| s.up && eligible(s) && !holders.iter().any(|h| h.id == s.id);
+    let available =
+        kept.len() + world.servers.iter().filter(|s| open(s) && fits(s, needs, load) > 0).count();
+    let stacked = world.numbers.get(service).is_some_and(|had| {
+        had.values().collect::<BTreeSet<_>>().len() < had.len()
+    });
+    let stacks = wanted.stacked_before() || (wanted.stacks() && (world.stacks || stacked));
+    let copies = match stacks {
         true => wanted.running().min(available.max(1)),
         false => wanted.running(),
     };
     let first_step = out.steps.len();
     let mut taken: BTreeSet<u64> = holders.iter().map(|s| s.id).collect();
-    let pick = |taken: &mut BTreeSet<u64>, load: &mut BTreeMap<u64, usize>| {
+    let pick = |taken: &mut BTreeSet<u64>, load: &mut Loads| {
         let chosen = world
             .servers
             .iter()
             .filter(|s| s.up && eligible(s) && !taken.contains(&s.id))
+            .filter(|s| fits(s, needs, load) > 0)
             .min_by_key(|s| {
+                let here = load.get(&s.id).copied().unwrap_or_default();
+                let share = match s.room {
+                    _ if needs.is_nothing() => 0,
+                    Some(room) => here.used.plus(needs).share_of(room),
+                    None => 1000,
+                };
                 (
-                    !s.primary,
+                    is_database && !s.primary,
                     s.temporary,
-                    load.get(&s.id).copied().unwrap_or(0),
+                    share,
+                    here.services,
                     sha256(&format!("{service}:{}", s.id)),
                 )
             })?
             .id;
         taken.insert(chosen);
-        *load.entry(chosen).or_default() += 1;
+        load.entry(chosen).or_default().services += 1;
         Some(chosen)
     };
+    let full = |taken: &BTreeSet<u64>, load: &Loads| {
+        let asked: Vec<&Server> = world
+            .servers
+            .iter()
+            .filter(|s| s.up && eligible(s) && !taken.contains(&s.id))
+            .collect();
+        (!asked.is_empty() && !needs.is_nothing()).then(|| no_room(needs, &asked, load))
+    };
+    let per_new_server = world.new_server.map_or(usize::MAX, |room| room.holds(needs));
 
     while kept.len() > copies {
         let Some(at) = kept.iter().rposition(|s| s.up && Some(s.id) != writer) else {
@@ -450,6 +693,7 @@ fn plan_service(
     }
     let mut need = copies - kept.len().min(copies);
 
+    let mut stuck: Vec<&Server> = Vec::new();
     for server in &misplaced {
         if need == 0 {
             out.steps.push(Step::Remove {
@@ -467,13 +711,17 @@ fn plan_service(
                 });
                 need -= 1;
             }
-            None => note(
-                out,
-                format!(
-                    "It should move off {}, but no suitable server is online.",
-                    server.name
-                ),
-            ),
+            None => {
+                stuck.push(server);
+                let text = match full(&taken, load) {
+                    Some(full) => format!("It should move off {}. {full}", server.name),
+                    None => format!(
+                        "It should move off {}, but no suitable server is online.",
+                        server.name
+                    ),
+                };
+                note(out, text);
+            }
         }
     }
 
@@ -482,20 +730,26 @@ fn plan_service(
         if need == 0 || standby {
             break;
         }
-        let backup = world.backups.get(service).and_then(|held| {
+        let holding = |least: usize| {
+            let held = world.backups.get(service)?;
             held.iter()
                 .filter(|b| {
-                    world
-                        .servers
-                        .iter()
-                        .any(|s| s.id == b.server && s.up && eligible(s) && !taken.contains(&s.id))
+                    world.servers.iter().any(|s| {
+                        s.id == b.server
+                            && s.up
+                            && eligible(s)
+                            && !taken.contains(&s.id)
+                            && fits(s, needs, load) >= least
+                    })
                 })
                 .max_by_key(|b| b.created_at)
-        });
+        };
+        let backup = holding(1);
+        let too_full = backup.is_none() && holding(0).is_some();
         match backup {
             Some(backup) => {
                 taken.insert(backup.server);
-                *load.entry(backup.server).or_default() += 1;
+                load.entry(backup.server).or_default().services += 1;
                 out.steps.push(Step::Restore {
                     service: service.to_owned(),
                     on: backup.server,
@@ -505,6 +759,16 @@ fn plan_service(
                 need -= 1;
             }
             None if wanted.stateless() => {}
+            None if too_full => {
+                note(
+                    out,
+                    format!(
+                        "{} is offline, and the servers with a backup of it don't have room for it.",
+                        server.name
+                    ),
+                );
+                need -= 1;
+            }
             None => {
                 note(
                     out,
@@ -552,11 +816,15 @@ fn plan_service(
                 version: wanted.version.clone(),
             }),
             None => {
+                let full = full(&taken, load);
+                let helps = full.is_none() || per_new_server > 0;
                 note(
                     out,
-                    "There aren't enough suitable servers online for every copy.".into(),
+                    full.unwrap_or_else(|| {
+                        "There aren't enough suitable servers online for every copy.".into()
+                    }),
                 );
-                if wanted.on == Placement::Any {
+                if wanted.on == Placement::Any && helps {
                     out.short = out.short.max(need - placed);
                 }
                 break;
@@ -564,37 +832,87 @@ fn plan_service(
         }
     }
 
-    let numbers = wanted.numbered.then(|| {
-        let mut hosts: Vec<(u64, bool)> = kept
-            .iter()
-            .filter(|s| {
-                !out.steps[first_step..].iter().any(
-                    |step| matches!(step, Step::Remove { on, .. } if *on == s.id),
-                )
-            })
-            .map(|s| (s.id, s.up))
-            .collect();
-        for step in &out.steps[first_step..] {
-            if let Step::Install { on, .. } | Step::Move { to: on, .. } | Step::Restore { on, .. } =
-                step
-            {
-                hosts.push((*on, true));
-            }
+    if fresh && counted && needs.memory == 0 {
+        note(
+            out,
+            "It doesn't say how much memory it needs, so it isn't counted when a server fills up. Set needs to change that.".into(),
+        );
+    }
+
+    if stacks && !wanted.stacked_before() && wanted.on == Placement::Any && per_new_server > 0 {
+        out.short = out.short.max(wanted.running().saturating_sub(available));
+    }
+
+    let mut hosts: Vec<(u64, bool)> = kept
+        .iter()
+        .filter(|s| {
+            !out.steps[first_step..]
+                .iter()
+                .any(|step| matches!(step, Step::Remove { on, .. } if *on == s.id))
+        })
+        .map(|s| (s.id, s.up))
+        .collect();
+    for step in &out.steps[first_step..] {
+        if let Step::Install { on, .. } | Step::Move { to: on, .. } | Step::Restore { on, .. } = step {
+            hosts.push((*on, true));
         }
-        number(
-            world.numbers.get(service),
-            wanted.running(),
-            &hosts,
-            wanted.stacks(),
-        )
+    }
+    let numbers = (wanted.numbered || (stacks && wanted.running() > 1)).then(|| {
+        let had = world.numbers.get(service);
+        let hosts: Vec<Host> = hosts
+            .iter()
+            .map(|(id, up)| {
+                let here = match holders.iter().any(|s| s.id == *id) {
+                    true => copies_on(had, *id),
+                    false => 0,
+                };
+                let server = world.servers.iter().find(|s| s.id == *id);
+                let most = match (stacks, up) {
+                    (false, _) => 1,
+                    (true, false) => here,
+                    (true, true) => server.map_or(here, |s| fits(s, needs, load)).max(here),
+                };
+                Host { id: *id, up: *up, most }
+            })
+            .collect();
+        number(had, wanted.running(), &hosts)
     });
+    let unplaced = match &numbers {
+        Some(numbers) if stacks && !hosts.is_empty() => wanted.running() - numbers.len(),
+        _ => 0,
+    };
+    if unplaced > 0 {
+        let here: Loads = hosts
+            .iter()
+            .map(|(id, _)| {
+                let mut load = load.get(id).copied().unwrap_or_default();
+                load.used = load.used.plus(needs.times(copies_on(numbers.as_ref(), *id)));
+                (*id, load)
+            })
+            .collect();
+        let mut after = load.clone();
+        after.extend(here);
+        let asked: Vec<&Server> = world.servers.iter().filter(|s| s.up && eligible(s)).collect();
+        note(
+            out,
+            format!(
+                "{unplaced} of {} copies {} waiting for room. {}",
+                wanted.running(),
+                if unplaced == 1 { "is" } else { "are" },
+                no_room(needs, &asked, &after)
+            ),
+        );
+        if wanted.on == Placement::Any && per_new_server > 0 {
+            out.short = out.short.max(unplaced.div_ceil(per_new_server));
+        }
+    }
     let background = wanted.kind == Kind::Background;
     let base = world.revisions.get(service);
     for server in kept.iter().filter(|s| s.up) {
         let Some(current) = installed(world, server.id, service) else {
             continue;
         };
-        let revision = revision_on(base, numbers.as_ref(), server.id);
+        let revision = revision_on(base, wanted.numbered, numbers.as_ref(), server.id);
         let stale = revision.is_some() && current.revision != revision;
         if stale || current.background != background {
             out.steps.push(Step::Update {
@@ -648,11 +966,264 @@ fn plan_service(
                 .iter()
                 .any(|n| numbers.get(n) != Some(&on))
         };
-        out.steps[first_step..].sort_by_key(|step| match step {
-            Step::Update { on, .. } | Step::Remove { on, .. } => !sheds(*on),
-            _ => true,
-        });
+        if wanted.numbered {
+            out.steps[first_step..].sort_by_key(|step| match step {
+                Step::Update { on, .. } | Step::Remove { on, .. } => !sheds(*on),
+                _ => true,
+            });
+        } else {
+            out.steps[first_step..].sort_by_key(|step| match step {
+                Step::Remove { .. } => 2,
+                Step::Update { on, .. } => {
+                    let had = installed(world, *on, service)
+                        .map_or(1, |a| copies_in(a.revision.as_deref()).1);
+                    u8::from(copies_on(Some(&numbers), *on) < had)
+                }
+                _ => 0,
+            });
+        }
         out.numbers.insert(service.to_owned(), numbers);
+    }
+    let after: Vec<(u64, usize)> = hosts
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(stuck.iter().map(|s| s.id))
+        .map(|id| (id, copies_on(out.numbers.get(service), id)))
+        .collect();
+    if wanted.surge && needs.memory > 0 {
+        no_extra_copy(service, needs, world, load, &after, &out.steps[first_step..].to_vec(), out);
+    }
+    Some(after)
+}
+
+fn can_attach(server: &Server, disk: Option<&Disk>, volumes: usize, world: &World) -> bool {
+    let Some(machine) = server.machine.as_ref().filter(|m| disks::supported(&m.cloud)) else {
+        return false;
+    };
+    let used = world.disks.values().filter(|d| d.server == Some(server.id)).count();
+    disk.is_none_or(|d| d.cloud == machine.cloud && d.zone == machine.zone)
+        && used + volumes <= disks::slots(&machine.cloud)
+}
+
+fn plan_on_disk(
+    service: &str,
+    wanted: &ServiceSpec,
+    world: &World,
+    load: &mut Loads,
+    out: &mut Plan,
+) -> Vec<(u64, usize)> {
+    let note = |out: &mut Plan, text: String| {
+        out.notes.push(Note {
+            service: service.to_owned(),
+            text,
+        });
+    };
+    let service_name = || service.to_owned();
+    let needs = wanted.room();
+    let mine: Vec<&Disk> = world
+        .disks
+        .values()
+        .filter(|d| d.service == service && wanted.disks.contains_key(&d.volume))
+        .collect();
+    let holders = holders(world, service);
+    let home = mine
+        .iter()
+        .find_map(|d| d.server)
+        .or_else(|| holders.first().map(|s| s.id));
+    for server in holders.iter().filter(|s| s.up && Some(s.id) != home) {
+        out.steps.push(Step::Remove {
+            service: service_name(),
+            on: server.id,
+        });
+    }
+    let disk = mine.first().copied();
+    let mut place = |out: &mut Plan| -> Option<u64> {
+        let near: Vec<&Server> = world
+            .servers
+            .iter()
+            .filter(|s| s.up && wanted.on.allows(s) && !holders.iter().any(|h| h.id == s.id))
+            .filter(|s| can_attach(s, disk, wanted.disks.len(), world))
+            .collect();
+        let chosen = near.iter().filter(|s| fits(s, needs, load) > 0).min_by_key(|s| {
+            let here = load.get(&s.id).copied().unwrap_or_default();
+            let share = match s.room {
+                Some(room) if !needs.is_nothing() => here.used.plus(needs).share_of(room),
+                _ => 0,
+            };
+            (s.temporary, share, here.services, s.id)
+        });
+        if let Some(chosen) = chosen {
+            load.entry(chosen.id).or_default().services += 1;
+            return Some(chosen.id);
+        }
+        let text = match (disk, near.is_empty()) {
+            (_, false) => no_room(needs, &near, load),
+            (Some(disk), true) => format!(
+                "Its disk is in {}, and no other server there can take it right now.",
+                disk.zone
+            ),
+            (None, true) => {
+                "Cloud disks need a server on DigitalOcean, and none it may run on is ready for one.".into()
+            }
+        };
+        note(out, text);
+        None
+    };
+    let Some(home) = home else {
+        return match place(out) {
+            Some(on) => {
+                out.steps.push(Step::Install {
+                    service: service_name(),
+                    on,
+                    version: None,
+                });
+                vec![(on, 1)]
+            }
+            None => Vec::new(),
+        };
+    };
+    let server = world.servers.iter().find(|s| s.id == home);
+    let up = server.filter(|s| s.up);
+    if let Some(server) = up.filter(|s| wanted.on.allows(s) || disk.is_none()) {
+        if disk.is_none() && !can_attach(server, None, wanted.disks.len(), world) {
+            note(
+                out,
+                format!("{} can't attach cloud disks, so its volumes stay where they are.", server.name),
+            );
+            return vec![(home, 1)];
+        }
+        let Some(current) = installed(world, home, service) else {
+            out.steps.push(Step::Install {
+                service: service_name(),
+                on: home,
+                version: None,
+            });
+            return vec![(home, 1)];
+        };
+        let revision = world.revisions.get(service).cloned();
+        let stale = revision.is_some() && current.revision != revision;
+        let grown = mine
+            .iter()
+            .filter_map(|d| Some((*wanted.disks.get(&d.volume)?, d.fitted.min(d.size))))
+            .filter(|(size, had)| size > had)
+            .map(|(size, _)| size)
+            .max();
+        if stale || current.background != (wanted.kind == Kind::Background) {
+            out.steps.push(Step::Update {
+                service: service_name(),
+                on: home,
+                revision: revision.filter(|_| stale),
+            });
+        } else if matches!(current.status.as_str(), "stopped" | "not_created") {
+            out.steps.push(Step::Start {
+                service: service_name(),
+                on: home,
+            });
+        }
+        if let Some(size) = grown.filter(|_| !stale) {
+            out.steps.push(Step::Grow {
+                service: service_name(),
+                on: home,
+                size,
+            });
+        }
+        for disk in &mine {
+            if wanted.disks.get(&disk.volume).is_some_and(|size| *size < disk.size) {
+                note(
+                    out,
+                    format!("The disk of {} has {} GB. Disks can grow but not shrink.", disk.volume, disk.size),
+                );
+            }
+        }
+        return vec![(home, 1)];
+    }
+    if up.is_some() {
+        return match place(out) {
+            Some(to) => {
+                out.steps.push(Step::Move {
+                    service: service_name(),
+                    from: home,
+                    to,
+                });
+                vec![(to, 1)]
+            }
+            None => vec![(home, 1)],
+        };
+    }
+    if disk.is_none() {
+        let name = server.map_or("Its server", |s| s.name.as_str());
+        note(
+            out,
+            format!("{name} is offline, and its volumes aren't on a cloud disk yet, so it waits for it to come back."),
+        );
+        return vec![(home, 1)];
+    }
+    let lost = server.is_none_or(|s| {
+        world.hurry.contains(service) || wanted.heal_after.is_some_and(|after| s.offline_for >= after)
+    });
+    if lost {
+        return match place(out) {
+            Some(on) => {
+                out.steps.push(Step::Reattach {
+                    service: service_name(),
+                    on,
+                    lost: home,
+                });
+                vec![(on, 1)]
+            }
+            None => Vec::new(),
+        };
+    }
+    if let Some(server) = server {
+        note(
+            out,
+            match wanted.heal_after {
+                Some(after) => format!(
+                    "{} is offline. If it's still offline in {}, its disk moves to another server with everything on it.",
+                    server.name,
+                    minutes(after.saturating_sub(server.offline_for))
+                ),
+                None => format!("{} is offline. It waits for it to come back.", server.name),
+            },
+        );
+    }
+    vec![(home, 1)]
+}
+
+fn no_extra_copy(
+    service: &str,
+    needs: Room,
+    world: &World,
+    load: &Loads,
+    after: &[(u64, usize)],
+    steps: &[Step],
+    out: &mut Plan,
+) {
+    for step in steps {
+        let Step::Update { on, revision: Some(_), .. } = step else {
+            continue;
+        };
+        let Some(server) = world.servers.iter().find(|s| s.id == *on) else {
+            continue;
+        };
+        let copies = after.iter().find(|(id, _)| id == on).map_or(1, |(_, copies)| *copies);
+        let elsewhere = after.iter().any(|(id, _)| {
+            id != on
+                && world.servers.iter().any(|s| s.id == *id && s.up)
+                && installed(world, *id, service).is_some_and(|a| a.status == "running")
+        });
+        let wanted = copies + copies.div_ceil(4);
+        let memory = Room { memory: needs.memory, millis: 0 };
+        if elsewhere && fits(server, memory, load) < wanted {
+            out.tight.insert((service.to_owned(), *on));
+            out.notes.push(Note {
+                service: service.to_owned(),
+                text: format!(
+                    "{} doesn't have room for an extra copy during the update, so the old one stops first.",
+                    server.name
+                ),
+            });
+        }
     }
 }
 
@@ -679,47 +1250,47 @@ fn at_risk(wanted: &ServiceSpec, backups: &Policy) -> Option<String> {
     ))
 }
 
-fn number(had: Option<&Numbers>, copies: usize, hosts: &[(u64, bool)], stacks: bool) -> Numbers {
-    let mut numbers: Numbers = had
-        .into_iter()
-        .flatten()
-        .filter(|(number, on)| usize::from(**number) < copies && hosts.iter().any(|(id, _)| id == *on))
-        .map(|(number, on)| (*number, *on))
-        .collect();
-    if !stacks {
-        let mut seen = BTreeSet::new();
-        numbers.retain(|_, on| seen.insert(*on));
-    }
+struct Host {
+    id: u64,
+    up: bool,
+    most: usize,
+}
+
+fn number(had: Option<&Numbers>, copies: usize, hosts: &[Host]) -> Numbers {
     let count = |numbers: &Numbers, id: u64| numbers.values().filter(|on| **on == id).count();
-    let limit = if stacks { usize::MAX } else { 1 };
+    let mut numbers = Numbers::new();
+    for (number, on) in had.into_iter().flatten() {
+        let host = hosts.iter().find(|host| host.id == *on);
+        if usize::from(*number) < copies && host.is_some_and(|host| count(&numbers, *on) < host.most) {
+            numbers.insert(*number, *on);
+        }
+    }
     for missing in (0..copies).filter_map(|n| u8::try_from(n).ok()) {
         if numbers.contains_key(&missing) {
             continue;
         }
-        let Some((id, _)) = hosts
+        let Some(host) = hosts
             .iter()
-            .filter(|(id, _)| count(&numbers, *id) < limit)
-            .min_by_key(|(id, up)| (!up, count(&numbers, *id), *id))
+            .filter(|host| count(&numbers, host.id) < host.most)
+            .min_by_key(|host| (!host.up, count(&numbers, host.id), host.id))
         else {
             break;
         };
-        numbers.insert(missing, *id);
+        numbers.insert(missing, host.id);
     }
-    let up: Vec<u64> = hosts.iter().filter(|(_, up)| *up).map(|(id, _)| *id).collect();
-    loop {
-        let Some(&most) = up.iter().max_by_key(|id| (count(&numbers, **id), std::cmp::Reverse(**id))) else {
+    let up = || hosts.iter().filter(|host| host.up);
+    while let Some(most) = up().max_by_key(|h| (count(&numbers, h.id), std::cmp::Reverse(h.id))) {
+        let spare = up().filter(|h| count(&numbers, h.id) < h.most);
+        let Some(least) = spare.min_by_key(|h| (count(&numbers, h.id), h.id)) else {
             break;
         };
-        let Some(&least) = up.iter().min_by_key(|id| (count(&numbers, **id), **id)) else {
-            break;
-        };
-        if count(&numbers, most) <= count(&numbers, least) + 1 {
+        if count(&numbers, most.id) <= count(&numbers, least.id) + 1 {
             break;
         }
-        let Some(moved) = numbers.iter().rev().find(|(_, on)| **on == most).map(|(n, _)| *n) else {
+        let Some(moved) = numbers.iter().rev().find(|(_, on)| **on == most.id).map(|(n, _)| *n) else {
             break;
         };
-        numbers.insert(moved, least);
+        numbers.insert(moved, least.id);
     }
     numbers
 }
@@ -740,6 +1311,8 @@ mod tests {
             temporary: false,
             draining: false,
             witness: false,
+            room: None,
+            machine: None,
         }
     }
 
@@ -751,6 +1324,7 @@ mod tests {
             background: false,
             revision: None,
             status: "running".into(),
+            running: 1,
         }
     }
 
@@ -760,8 +1334,382 @@ mod tests {
         World {
             servers: vec![server(1, "tower"), server(2, "nas"), beast],
             listed: BTreeSet::from([1, 2, 3]),
+            stacks: true,
             ..World::default()
         }
+    }
+
+    fn settled(world: &mut World, out: &Plan, spec: &Spec, name: &str) {
+        let numbers = &out.numbers[name];
+        world.numbers.insert(name.into(), numbers.clone());
+        let hosts: BTreeSet<u64> = numbers.values().copied().collect();
+        for id in world.listed.clone() {
+            let mut here: Vec<Installed> = world.services.remove(&id).unwrap_or_default();
+            here.retain(|a| a.name != name);
+            if hosts.contains(&id) {
+                let numbered = spec.services[name].numbered;
+                here.push(Installed {
+                    revision: revision_on(world.revisions.get(name), numbered, Some(numbers), id),
+                    ..service(name, "")
+                });
+            }
+            world.services.insert(id, here);
+        }
+        world.placed.insert(name.into(), hosts);
+    }
+
+    fn spread(out: &Plan, name: &str) -> Vec<usize> {
+        let numbers = &out.numbers[name];
+        let hosts: BTreeSet<u64> = numbers.values().copied().collect();
+        hosts
+            .iter()
+            .map(|id| numbers_on(Some(numbers), *id).len())
+            .collect()
+    }
+
+    #[test]
+    fn copies_share_servers_and_follow_them() {
+        let read = |copies: u8| {
+            parse_toml(&format!(
+                "[services.web]\nimage = \"web\"\nport = 80\ncopies = {copies}"
+            ))
+            .unwrap()
+        };
+        let spec = read(5);
+        let mut world = world();
+        world.revisions.insert("web".into(), "r1".into());
+        let out = plan(&spec, &world);
+        assert_eq!(out.steps.len(), 3);
+        assert_eq!(spread(&out, "web"), [2, 2, 1]);
+        assert_eq!(out.short, 2);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        settled(&mut world, &out, &spec, "web");
+        assert!(plan(&spec, &world).steps.is_empty());
+
+        let mut without = world.clone();
+        without.listed.remove(&1);
+        without.services.remove(&1);
+        without.servers[0].up = false;
+        assert!(plan(&spec, &without).steps.is_empty());
+        without.servers[0].offline_for = Duration::from_secs(600);
+        let out = plan(&spec, &without);
+        assert_eq!(out.numbers["web"].len(), 5);
+        assert_eq!(numbers_on(out.numbers.get("web"), 1), Vec::<u8>::new());
+        assert!(out.steps.iter().all(|s| matches!(s, Step::Update { .. })), "{:?}", out.steps);
+        settled(&mut without, &out, &spec, "web");
+
+        without.servers[0].up = true;
+        without.servers[0].offline_for = Duration::ZERO;
+        without.listed.insert(1);
+        let out = plan(&spec, &without);
+        assert_eq!(spread(&out, "web").iter().sum::<usize>(), 5);
+        assert!(matches!(out.steps[0], Step::Install { on: 1, .. }), "{:?}", out.steps);
+        assert!(
+            matches!(out.steps.last(), Some(Step::Update { revision: Some(r), .. }) if !r.ends_with("-x3")),
+            "{:?}",
+            out.steps
+        );
+
+        let out = plan(&read(2), &world);
+        assert_eq!(spread(&out, "web"), [1, 1]);
+        assert!(matches!(out.steps.last(), Some(Step::Remove { .. })), "{:?}", out.steps);
+        let out = plan(&read(3), &world);
+        assert_eq!(out.steps.len(), 2, "{:?}", out.steps);
+        assert!(out.steps[0].describe(&world).starts_with("Run one copy of web on "));
+        world.revisions.insert("web".into(), "r2".into());
+        let steps = plan(&read(5), &world).steps;
+        assert!(
+            steps.iter().all(|s| s.describe(&world).starts_with("Update web on")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn copies_only_share_servers_that_all_know_how() {
+        let spec =
+            parse_toml("[services.web]\nimage = \"web\"\nport = 80\ncopies = 5").unwrap();
+        let mut world = World {
+            stacks: false,
+            ..world()
+        };
+        let out = plan(&spec, &world);
+        assert!(out.numbers.is_empty());
+        assert_eq!(out.short, 2);
+        assert!(out.notes[0].text.contains("aren't enough suitable servers"));
+
+        world.stacks = true;
+        let out = plan(&spec, &world);
+        settled(&mut world, &out, &spec, "web");
+        world.stacks = false;
+        assert!(plan(&spec, &world).steps.is_empty());
+
+        let volumes = "[services.web]\nimage = \"web\"\ncopies = 5\nvolumes = { data = \"/data\" }";
+        let out = plan(&parse_toml(volumes).unwrap(), &World { stacks: true, ..world.clone() });
+        assert!(!out.numbers.contains_key("web"));
+    }
+
+    fn with_room(gigs: [u64; 3]) -> World {
+        let mut world = world();
+        for (server, gigs) in world.servers.iter_mut().zip(gigs) {
+            server.room = Some(Room {
+                memory: gigs << 30,
+                millis: 4000,
+            });
+        }
+        world
+    }
+
+    fn installs(out: &Plan) -> Vec<(&str, u64)> {
+        out.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Install { service, on, .. } => Some((service.as_str(), *on)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn needing(name: &str, extra: &str) -> String {
+        format!("[services.{name}]\nimage = \"{name}\"\nport = 80\n{extra}\n")
+    }
+
+    #[test]
+    fn places_services_where_the_most_is_left_and_never_over() {
+        let big = needing("a", "needs = { memory = \"3g\" }");
+        let small = needing("b", "memory = \"1g\"");
+        let spec = parse_toml(&format!("{big}{small}")).unwrap();
+        let out = plan(&spec, &with_room([4, 8, 2]));
+        assert_eq!(installs(&out), [("a", 2), ("b", 1)]);
+
+        let two = needing("c", "needs = { memory = \"3g\" }\ncopies = 3");
+        let out = plan(&parse_toml(&two).unwrap(), &with_room([4, 8, 2]));
+        assert_eq!(out.numbers["c"].values().filter(|on| **on == 2).count(), 2);
+        assert_eq!(installs(&out), [("c", 2), ("c", 1)]);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        assert_eq!(out.short, 1);
+
+        let cores = needing("d", "needs = { cpus = 3 }\ncopies = 4");
+        let out = plan(&parse_toml(&cores).unwrap(), &with_room([4, 8, 2]));
+        assert_eq!(out.numbers["d"].len(), 3);
+        assert!(out.notes[0].text.starts_with("1 of 4 copies is waiting for room. It needs 3 cores"));
+    }
+
+    #[test]
+    fn waits_for_a_server_with_room_and_asks_for_one_that_helps() {
+        let spec = parse_toml(&needing("api", "needs = { memory = \"6g\" }")).unwrap();
+        let mut world = with_room([4, 1, 2]);
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty());
+        assert_eq!(
+            out.notes[0].text,
+            "It needs 6 GB of memory, and the most any server has free is 4 GB."
+        );
+        assert_eq!(out.short, 1);
+        world.new_server = Some(Room { memory: 2 << 30, millis: 2000 });
+        assert_eq!(plan(&spec, &world).short, 0);
+        world.new_server = Some(Room { memory: 8 << 30, millis: 2000 });
+        assert_eq!(plan(&spec, &world).short, 1);
+    }
+
+    #[test]
+    fn services_that_say_nothing_are_spread_by_count() {
+        let source: String = ["a", "b", "c"].map(|name| needing(name, "")).concat();
+        let out = plan(&parse_toml(&source).unwrap(), &with_room([4, 64, 4]));
+        let on: BTreeSet<u64> = installs(&out).iter().map(|(_, on)| *on).collect();
+        assert_eq!(on.len(), 3);
+        assert!(out.notes.is_empty());
+        let source = format!("{source}{}", needing("d", "memory = \"1g\""));
+        let out = plan(&parse_toml(&source).unwrap(), &with_room([4, 64, 4]));
+        assert!(out.notes.iter().all(|n| n.text.starts_with("It doesn't say how much memory")));
+        assert_eq!(out.notes.len(), 3);
+    }
+
+    #[test]
+    fn full_servers_keep_what_they_run_and_survivors_take_what_fits() {
+        let spec = parse_toml(&needing("web", "needs = { memory = \"2g\" }\ncopies = 3")).unwrap();
+        let mut world = with_room([4, 4, 4]);
+        world.revisions.insert("web".into(), "r1".into());
+        let out = plan(&spec, &world);
+        assert_eq!(installs(&out).len(), 3);
+        settled(&mut world, &out, &spec, "web");
+        for server in &mut world.servers {
+            server.room = Some(Room { memory: 1 << 30, millis: 4000 });
+        }
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty(), "{:?}", out.steps);
+        assert!(out.notes.iter().all(|n| n.text.ends_with("They stay where they are.")));
+
+        for (server, gigs) in world.servers.iter_mut().zip([4, 3, 4]) {
+            server.room = Some(Room { memory: gigs << 30, millis: 4000 });
+        }
+        world.listed.remove(&3);
+        world.services.remove(&3);
+        world.servers[2].up = false;
+        world.servers[2].offline_for = Duration::from_secs(600);
+        let out = plan(&spec, &world);
+        assert_eq!(numbers_on(out.numbers.get("web"), 1).len(), 2);
+        assert_eq!(numbers_on(out.numbers.get("web"), 2).len(), 1);
+        world.servers[0].room = Some(Room { memory: 3 << 30, millis: 4000 });
+        let out = plan(&spec, &world);
+        assert_eq!(out.numbers["web"].len(), 2);
+        assert!(out.notes[0].text.starts_with("1 of 3 copies is waiting for room."));
+        assert!(out.steps.is_empty(), "{:?}", out.steps);
+    }
+
+    #[test]
+    fn stops_first_when_an_extra_copy_would_not_fit() {
+        let read = |copies: u8| {
+            let extra = format!("needs = {{ memory = \"3g\" }}\ncopies = {copies}");
+            parse_toml(&needing("web", &extra)).unwrap()
+        };
+        let mut world = with_room([4, 8, 1]);
+        world.revisions.insert("web".into(), "r1".into());
+        let spec = read(2);
+        let out = plan(&spec, &world);
+        settled(&mut world, &out, &spec, "web");
+        world.revisions.insert("web".into(), "r2".into());
+        let out = plan(&spec, &world);
+        assert_eq!(out.tight, BTreeSet::from([("web".to_owned(), 1)]));
+
+        let mut alone = with_room([4, 1, 1]);
+        alone.revisions.insert("web".into(), "r1".into());
+        let spec = read(1);
+        let out = plan(&spec, &alone);
+        settled_alone(&mut alone, 1);
+        assert_eq!(installs(&out), [("web", 1)]);
+        let out = plan(&spec, &alone);
+        assert!(!out.steps.is_empty() && out.tight.is_empty());
+    }
+
+    fn settled_alone(world: &mut World, on: u64) {
+        let old = Installed {
+            revision: Some("r0".into()),
+            ..service("web", "")
+        };
+        world.services.insert(on, vec![old]);
+    }
+
+    const ON_DISK: &str =
+        "[services.files]\nimage = \"files\"\nport = 80\nvolumes = { data = { path = \"/data\", disk = \"10g\" } }";
+
+    fn droplets(zones: [&str; 3]) -> World {
+        let mut world = with_room([4, 4, 4]);
+        for (server, zone) in world.servers.iter_mut().zip(zones) {
+            server.machine = (!zone.is_empty()).then(|| Machine {
+                cloud: disks::DIGITALOCEAN.into(),
+                id: format!("m{}", server.id),
+                zone: zone.into(),
+            });
+        }
+        world.revisions.insert("files".into(), "r1".into());
+        world
+    }
+
+    fn disk_on(world: &mut World, server: u64) {
+        let disk = Disk {
+            service: "files".into(),
+            volume: "data".into(),
+            cloud: disks::DIGITALOCEAN.into(),
+            zone: "nyc3".into(),
+            size: 10,
+            fitted: 10,
+            id: Some("d".into()),
+            server: Some(server),
+            attached: true,
+            ready: true,
+            filled: true,
+            ..Disk::default()
+        };
+        world.disks.insert("innos-d".into(), disk);
+        let files = Installed {
+            revision: Some("r1".into()),
+            ..service("files", "")
+        };
+        world.services.insert(server, vec![files]);
+        world.placed.insert("files".into(), [server].into());
+    }
+
+    fn goes_down(world: &mut World, server: u64, seconds: u64) {
+        world.listed.remove(&server);
+        world.services.remove(&server);
+        let server = world.servers.iter_mut().find(|s| s.id == server).unwrap();
+        server.up = false;
+        server.offline_for = Duration::from_secs(seconds);
+    }
+
+    #[test]
+    fn a_disk_follows_its_service_to_a_server_in_the_same_zone() {
+        let spec = parse_toml(ON_DISK).unwrap();
+        let mut world = droplets(["", "nyc3", "ams3"]);
+        world.servers[2].machine = None;
+        assert_eq!(installs(&plan(&spec, &world)), [("files", 2)]);
+
+        let mut world = droplets(["nyc3", "nyc3", "ams3"]);
+        disk_on(&mut world, 1);
+        assert!(plan(&spec, &world).steps.is_empty());
+        goes_down(&mut world, 1, 30);
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty());
+        assert!(out.notes[0].text.contains("its disk moves to another server"));
+        goes_down(&mut world, 1, 121);
+        let out = plan(&spec, &world);
+        assert_eq!(
+            out.steps,
+            [Step::Reattach { service: "files".into(), on: 2, lost: 1 }]
+        );
+        assert!(out.steps[0].describe(&world).contains("since tower is offline"));
+
+        world.servers.remove(0);
+        assert!(matches!(plan(&spec, &world).steps[..], [Step::Reattach { on: 2, .. }]));
+        world.servers[0].machine = None;
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty());
+        assert!(out.notes[0].text.contains("in nyc3"));
+    }
+
+    #[test]
+    fn a_server_that_comes_back_gives_up_its_old_copy() {
+        let spec = parse_toml(ON_DISK).unwrap();
+        let mut world = droplets(["nyc3", "nyc3", "nyc3"]);
+        disk_on(&mut world, 1);
+        disk_on(&mut world, 2);
+        let out = plan(&spec, &world);
+        assert_eq!(out.steps, [Step::Remove { service: "files".into(), on: 1 }]);
+        world.services.remove(&2);
+        let out = plan(&spec, &world);
+        assert!(out.steps.contains(&Step::Install { service: "files".into(), on: 2, version: None }));
+
+        world.services.remove(&1);
+        world.servers[1].draining = true;
+        let out = plan(&spec, &world);
+        assert!(matches!(out.steps[..], [Step::Move { from: 2, .. }]), "{:?}", out.steps);
+    }
+
+    #[test]
+    fn disks_grow_and_are_never_dropped_silently() {
+        let mut world = droplets(["nyc3", "nyc3", "nyc3"]);
+        disk_on(&mut world, 1);
+        let bigger = parse_toml(&ON_DISK.replace("10g", "20g")).unwrap();
+        let out = plan(&bigger, &world);
+        assert_eq!(out.steps, [Step::Grow { service: "files".into(), on: 1, size: 20 }]);
+        let smaller = parse_toml(&ON_DISK.replace("10g", "5g")).unwrap();
+        let out = plan(&smaller, &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("not shrink"));
+        let plain = "[services.files]\nimage = \"files\"\nport = 80\nvolumes = { data = \"/data\" }";
+        let out = plan(&parse_toml(plain).unwrap(), &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("cloud disk"));
+    }
+
+    #[test]
+    fn only_databases_prefer_the_primary() {
+        let source = format!("{}[databases.main]\nengine = \"redis\"\n", needing("web", ""));
+        let mut world = world();
+        world.secrets.insert("main".into(), ["PASSWORD".to_owned()].into());
+        world.services.insert(3, vec![service("one", "1"), service("two", "1")]);
+        let out = plan(&parse_toml(&source).unwrap(), &world);
+        let on: BTreeMap<&str, u64> = installs(&out).into_iter().collect();
+        assert_eq!(on["main"], 3);
+        assert_ne!(on["web"], 3);
     }
 
     #[test]
@@ -901,7 +1849,7 @@ mod tests {
         for id in [1, 2, 3] {
             let mut installed = service("gateway", "");
             installed.background = true;
-            installed.revision = revision_on(Some(&"r1".into()), Some(&had), id);
+            installed.revision = revision_on(Some(&"r1".into()), true, Some(&had), id);
             world.services.insert(id, vec![installed]);
         }
         world.numbers.insert("gateway".into(), had.clone());
@@ -944,12 +1892,19 @@ mod tests {
     }
 
     #[test]
-    fn numbered_copies_with_ports_keep_one_per_server() {
+    fn numbered_copies_with_ports_share_servers_too() {
         let spec = parse_toml(
             "[services.web]\nimage = \"web\"\nport = 80\ncopies = 4\nnumbered = true",
         )
         .unwrap();
         let out = plan(&spec, &world());
+        assert_eq!(out.numbers["web"].len(), 4);
+        assert!(out.notes.is_empty());
+        let old = World {
+            stacks: false,
+            ..world()
+        };
+        let out = plan(&spec, &old);
         assert_eq!(out.numbers["web"].len(), 3);
         assert_eq!(out.short, 1);
         assert!(out.notes[0].text.contains("aren't enough suitable servers"));

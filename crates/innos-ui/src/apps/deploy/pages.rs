@@ -570,16 +570,7 @@ impl Pages {
     }
 
     fn overview(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let running: usize = view
-            .items
-            .iter()
-            .map(|i| {
-                i.servers
-                    .iter()
-                    .filter(|s| s.up && s.status.as_deref() == Some("running"))
-                    .count()
-            })
-            .sum();
+        let running: u32 = view.items.iter().map(|i| i.copies_running()).sum();
         let wanted: u32 = view.items.iter().map(|i| i.copies).sum();
         let mut servers: Vec<(String, bool)> = Vec::new();
         for s in view.items.iter().flat_map(|i| &i.servers) {
@@ -597,8 +588,8 @@ impl Pages {
             (
                 "Copies running",
                 format!("{running} of {wanted}"),
-                if (running as u32) < wanted {
-                    format!("{} missing", wanted - running as u32)
+                if running < wanted {
+                    format!("{} missing", wanted - running)
                 } else {
                     "Everything is up".into()
                 },
@@ -657,7 +648,14 @@ impl Pages {
                     ),
             );
         }
-        let working = view.activity.as_ref().and_then(|a| a.working_on.clone());
+        let working: Vec<String> = view
+            .activity
+            .as_ref()
+            .map(|a| match a.rolling.is_empty() {
+                true => a.working_on.iter().cloned().collect(),
+                false => a.rolling.values().cloned().collect(),
+            })
+            .unwrap_or_default();
         let mut page = div()
             .flex()
             .flex_col()
@@ -669,7 +667,7 @@ impl Pages {
             .child(tiles)
             .children(self.attention(view, theme, cx))
             .children(self.made_servers(view, theme));
-        if working.is_some() || !view.plan.steps.is_empty() {
+        if !working.is_empty() || !view.plan.steps.is_empty() {
             let plan = DeployPlan {
                 steps: view.plan.steps.clone(),
                 notes: Vec::new(),
@@ -685,13 +683,13 @@ impl Pages {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .children(working.map(|w| {
+                            .children(working.into_iter().enumerate().map(|(n, w)| {
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .text_size(px(14.))
-                                    .child(spinner("working-on", 14., theme.primary))
+                                    .child(spinner(("working-on", n), 14., theme.primary))
                                     .child(format!("{w}…"))
                             }))
                             .children(steps(&plan, None, theme)),

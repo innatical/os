@@ -1,7 +1,8 @@
 use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12,14 +13,14 @@ use std::{
 use crate::node::{Hosted, Node};
 use axum::body::Body;
 use hyper::{
-    Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
     body::Incoming,
-    client::conn::http1::SendRequest,
+    client,
     header::{self, HeaderName, HeaderValue},
-    server::conn::http1,
+    server::conn::{http1, http2},
     service::service_fn,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use instant_acme::{
     Account, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder,
     OrderStatus, RetryPolicy,
@@ -32,6 +33,7 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Serialize;
+use socket2::{Domain, Socket, Type};
 use tokio::{net::TcpListener, task::JoinHandle, time::sleep};
 use tokio_rustls::TlsAcceptor;
 
@@ -53,6 +55,12 @@ const CHALLENGE: &str = "/.well-known/acme-challenge/";
 const RENEW_WITHIN: u64 = 30 * 24 * 60 * 60;
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const FIRST_REQUEST: Duration = Duration::from_secs(30);
+const PING_EVERY: Duration = Duration::from_secs(20);
+const MAX_STREAMS: u32 = 128;
+const MAX_RESETS: usize = 20;
+const MAX_HEADERS: u32 = 64 * 1024;
+const KEPT_OPEN: usize = 16;
 const PREFERRED: [u16; 6] = [80, 8080, 3000, 8000, 5000, 443];
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -67,6 +75,7 @@ struct Route {
     service: String,
     port: Option<u16>,
     server: Option<u64>,
+    h2c: bool,
 }
 
 #[derive(Default)]
@@ -183,7 +192,7 @@ pub fn tls_config(front: Arc<Front>) -> Arc<ServerConfig> {
         .expect("TLS is available")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(Resolver(front)));
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(config)
 }
 
@@ -267,17 +276,20 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
                 service: site.service.clone(),
                 port: Some(site.port),
                 server: Some(site.server),
+                h2c: false,
             };
             (domain.clone(), route)
         })
         .collect();
     routes.extend(spec.routes().into_iter().map(|(domain, service)| {
         let declared = spec.services.get(&service).and_then(|a| a.port());
+        let h2c = spec.services.get(&service).is_some_and(|a| a.h2c);
         let port = declared.or_else(|| port_for(state.ports.get(&service)));
         let route = Route {
             service,
             port,
             server: None,
+            h2c,
         };
         (domain, route)
     }));
@@ -289,10 +301,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     let public = role.is_some_and(|r| r.ports);
     if public && listeners.public.is_empty() {
         let (http, https) = ports();
-        match (
-            TcpListener::bind(("0.0.0.0", http)).await,
-            TcpListener::bind(("0.0.0.0", https)).await,
-        ) {
+        match (listen(http), listen(https)) {
             (Ok(plain), Ok(secure)) => {
                 listeners.public.push(tokio::spawn(accept(
                     server.clone(),
@@ -446,6 +455,26 @@ enum Kind {
     Tunnel,
 }
 
+fn listen(port: u16) -> std::io::Result<TcpListener> {
+    let bind = |domain, address: SocketAddr| {
+        let socket = Socket::new(domain, Type::STREAM, None)?;
+        if domain == Domain::IPV6 {
+            socket.set_only_v6(false)?;
+        }
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    };
+    match bind(Domain::IPV6, (Ipv6Addr::UNSPECIFIED, port).into()) {
+        Err(error) if !matches!(error.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
+            bind(Domain::IPV4, (Ipv4Addr::UNSPECIFIED, port).into())
+        }
+        bound => bound,
+    }
+}
+
 async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Kind) {
     let acceptor = TlsAcceptor::from(tls_config(front.clone()));
     loop {
@@ -461,7 +490,11 @@ async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Ki
                 else {
                     return;
                 };
-                serve(server, front, stream, client, kind).await;
+                if stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]) {
+                    serve_http2(server, front, stream, client, kind).await;
+                } else {
+                    serve(server, front, stream, client, kind).await;
+                }
             } else {
                 serve(server, front, socket, client, kind).await;
             }
@@ -469,13 +502,45 @@ async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Ki
     }
 }
 
-type Upstreams = Arc<tokio::sync::Mutex<HashMap<String, SendRequest<Body>>>>;
+/// One visitor's open connections to services, by domain.
+#[derive(Default)]
+struct Upstreams {
+    http1: Mutex<HashMap<String, Vec<client::conn::http1::SendRequest<Body>>>>,
+    http2: Mutex<HashMap<String, client::conn::http2::SendRequest<Body>>>,
+}
+
+impl Upstreams {
+    fn idle(&self, host: &str) -> Option<client::conn::http1::SendRequest<Body>> {
+        let mut held = self.http1.lock().unwrap();
+        let open = held.get_mut(host)?;
+        open.retain(|sender| !sender.is_closed());
+        let at = open.iter().position(|sender| sender.is_ready())?;
+        Some(open.swap_remove(at))
+    }
+
+    fn keep(&self, host: &str, sender: client::conn::http1::SendRequest<Body>) {
+        let mut held = self.http1.lock().unwrap();
+        let open = held.entry(host.to_owned()).or_default();
+        if open.len() < KEPT_OPEN {
+            open.push(sender);
+        }
+    }
+
+    fn shared(&self, host: &str) -> Option<client::conn::http2::SendRequest<Body>> {
+        let held = self.http2.lock().unwrap();
+        held.get(host).filter(|sender| !sender.is_closed()).cloned()
+    }
+
+    fn share(&self, host: &str, sender: client::conn::http2::SendRequest<Body>) {
+        self.http2.lock().unwrap().insert(host.to_owned(), sender);
+    }
+}
 
 async fn serve<S>(server: Node, front: Arc<Front>, stream: S, client: SocketAddr, kind: Kind)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let upstreams: Upstreams = Arc::default();
+    let upstreams: Arc<Upstreams> = Arc::default();
     let service = service_fn(move |request: Request<Incoming>| {
         let (server, front, upstreams) = (server.clone(), front.clone(), upstreams.clone());
         async move {
@@ -488,6 +553,72 @@ where
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades()
         .await;
+}
+
+async fn serve_http2<S>(server: Node, front: Arc<Front>, stream: S, client: SocketAddr, kind: Kind)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let upstreams: Arc<Upstreams> = Arc::default();
+    let asked = Arc::new(AtomicBool::new(false));
+    let first = asked.clone();
+    let service = service_fn(move |request: Request<Incoming>| {
+        first.store(true, Ordering::Relaxed);
+        let (server, front, upstreams) = (server.clone(), front.clone(), upstreams.clone());
+        async move {
+            Ok::<_, Infallible>(handle(&server, &front, request, client, kind, &upstreams).await)
+        }
+    });
+    let connection = http2_server().serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => return,
+        () = sleep(FIRST_REQUEST) => {}
+    }
+    if asked.load(Ordering::Relaxed) {
+        let _ = connection.await;
+    }
+}
+
+fn http2_server() -> http2::Builder<TokioExecutor> {
+    let mut builder = http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .keep_alive_interval(PING_EVERY)
+        .keep_alive_timeout(PING_EVERY)
+        .max_concurrent_streams(MAX_STREAMS)
+        .max_pending_accept_reset_streams(MAX_RESETS)
+        .max_header_list_size(MAX_HEADERS);
+    builder
+}
+
+/// HTTP/2 names the host in its own field and may split cookies over several headers. Services expect neither.
+fn as_http1<B>(request: &mut Request<B>) {
+    if request.version() != Version::HTTP_2 {
+        return;
+    }
+    *request.version_mut() = Version::HTTP_11;
+    let named = request
+        .uri()
+        .authority()
+        .and_then(|a| HeaderValue::from_str(a.as_str()).ok());
+    if let Some(host) = named {
+        request.headers_mut().insert(header::HOST, host);
+    }
+    join_cookies(request.headers_mut());
+}
+
+fn join_cookies(headers: &mut HeaderMap) {
+    let parts: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if parts.len() > 1
+        && let Ok(joined) = HeaderValue::from_bytes(&parts.join(&b"; "[..]))
+    {
+        headers.insert(header::COOKIE, joined);
+    }
 }
 
 fn page(status: StatusCode, text: &str) -> Response<Body> {
@@ -517,11 +648,15 @@ fn host_of(request: &Request<Incoming>) -> Option<String> {
 async fn handle(
     server: &Hosted,
     front: &Front,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     client: SocketAddr,
     kind: Kind,
     upstreams: &Upstreams,
 ) -> Response<Body> {
+    if request.method() == Method::CONNECT {
+        return page(StatusCode::METHOD_NOT_ALLOWED, "This isn't a proxy.");
+    }
+    as_http1(&mut request);
     let path = request.uri().path().to_owned();
     if kind == Kind::Plain
         && let Some(token) = path.strip_prefix(CHALLENGE)
@@ -536,12 +671,7 @@ async fn handle(
         return page(StatusCode::BAD_REQUEST, "No host");
     };
     let route = front.routes.read().unwrap().get(&host).cloned();
-    let Some(Route {
-        service,
-        port,
-        server: on,
-    }) = route
-    else {
+    let Some(route) = route else {
         return page(
             StatusCode::NOT_FOUND,
             &format!("There's no service at {host}."),
@@ -559,19 +689,25 @@ async fn handle(
             .body(Body::empty())
             .unwrap_or_default();
     }
-    let Some(port) = port else {
+    let service = &route.service;
+    let Some(port) = route.port else {
         return page(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!("{service} isn't running yet."),
         );
     };
-    let (visitor, cloudflare) = visitor(kind, &front.cloudflare, client.ip(), request.headers());
+    let peer = client.ip().to_canonical();
+    let (visitor, cloudflare) = visitor(kind, &front.cloudflare, peer, request.headers());
     let secure = kind != Kind::Plain;
-    match forward(
-        server, front, request, &service, port, on, visitor, &host, secure, cloudflare, upstreams,
-    )
-    .await
-    {
+    let to = To {
+        server,
+        front,
+        route: &route,
+        port,
+        host: &host,
+        upstreams,
+    };
+    match to.forward(request, visitor, secure, cloudflare).await {
         Ok(response) => response,
         Err(error) => {
             tracing::debug!(%error, service, "an entry request");
@@ -587,7 +723,7 @@ fn visitor(
     kind: Kind,
     cloudflare: &crate::cloudflare::Ranges,
     peer: IpAddr,
-    headers: &hyper::HeaderMap,
+    headers: &HeaderMap,
 ) -> (IpAddr, bool) {
     if kind != Kind::Tunnel && !cloudflare.contains(peer) {
         return (peer, false);
@@ -609,101 +745,183 @@ const HOP: [&str; 8] = [
     "upgrade",
 ];
 
-#[allow(clippy::too_many_arguments)]
-async fn forward(
-    server: &Hosted,
-    front: &Front,
-    mut request: Request<Incoming>,
-    service: &str,
+struct To<'a> {
+    server: &'a Hosted,
+    front: &'a Front,
+    route: &'a Route,
     port: u16,
-    on: Option<u64>,
-    visitor: IpAddr,
-    host: &str,
-    secure: bool,
-    cloudflare: bool,
-    upstreams: &Upstreams,
-) -> Result<Response<Body>> {
-    let upgrade = request.headers().get(header::UPGRADE).cloned();
-    let visitor_side = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
-    let (mut parts, body) = request.into_parts();
-    for name in HOP {
-        parts.headers.remove(name);
-    }
-    if !cloudflare {
-        crate::cloudflare::strip(&mut parts.headers);
-    }
-    if let Some(upgrade) = &upgrade {
-        parts.headers.insert(header::UPGRADE, upgrade.clone());
-        parts
-            .headers
-            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-    }
-    let forwarded_for = match parts
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(before) => format!("{before}, {visitor}"),
-        None => visitor.to_string(),
-    };
-    for (name, value) in [
-        ("x-forwarded-for", forwarded_for),
-        ("x-forwarded-host", host.to_owned()),
-        (
-            "x-forwarded-proto",
-            if secure { "https" } else { "http" }.to_owned(),
-        ),
-    ] {
-        parts.headers.insert(
-            HeaderName::from_static(name),
-            HeaderValue::from_str(&value).map_err(AppError::internal)?,
-        );
-    }
-    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    parts.uri = path.parse().map_err(AppError::internal)?;
-    let request = Request::from_parts(parts, Body::new(body));
+    host: &'a str,
+    upstreams: &'a Upstreams,
+}
 
-    let reused = if upgrade.is_none() {
-        let mut cached = upstreams.lock().await;
-        cached.remove(host).filter(|sender| !sender.is_closed())
-    } else {
-        None
-    };
-    let mut sender = match reused {
-        Some(sender) => sender,
-        None => {
-            let io = match on {
-                Some(server_id) => mesh::open_on_server(server, service, port, server_id).await?,
-                None => mesh::open(server, service, port, &front.turn(service), false).await?,
-            };
-            let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-                .await
-                .map_err(AppError::internal)?;
-            tokio::spawn(connection.with_upgrades());
-            sender
+impl To<'_> {
+    async fn forward(
+        &self,
+        mut request: Request<Incoming>,
+        visitor: IpAddr,
+        secure: bool,
+        cloudflare: bool,
+    ) -> Result<Response<Body>> {
+        let upgrade = request.headers().get(header::UPGRADE).cloned();
+        let visitor_side = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
+        let (mut parts, body) = request.into_parts();
+        let trailers = wants_trailers(&parts.headers);
+        for name in HOP {
+            parts.headers.remove(name);
         }
-    };
-    sender.ready().await.map_err(AppError::internal)?;
-    let mut response = sender
-        .send_request(request)
-        .await
-        .map_err(AppError::internal)?;
-    if upgrade.is_none() {
-        upstreams.lock().await.insert(host.to_owned(), sender);
-    }
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS
-        && let Some(visitor_side) = visitor_side
-    {
-        let service_side = hyper::upgrade::on(&mut response);
-        tokio::spawn(async move {
-            if let (Ok(service), Ok(visitor)) = tokio::join!(service_side, visitor_side) {
-                let mut service = TokioIo::new(service);
-                let mut visitor = TokioIo::new(visitor);
-                let _ = tokio::io::copy_bidirectional(&mut service, &mut visitor).await;
+        if !cloudflare {
+            crate::cloudflare::strip(&mut parts.headers);
+        }
+        if let Some(upgrade) = &upgrade {
+            parts.headers.insert(header::UPGRADE, upgrade.clone());
+            parts
+                .headers
+                .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        }
+        let forwarded_for = match parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(before) => format!("{before}, {visitor}"),
+            None => visitor.to_string(),
+        };
+        for (name, value) in [
+            ("x-forwarded-for", forwarded_for),
+            ("x-forwarded-host", self.host.to_owned()),
+            (
+                "x-forwarded-proto",
+                if secure { "https" } else { "http" }.to_owned(),
+            ),
+        ] {
+            parts.headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(&value).map_err(AppError::internal)?,
+            );
+        }
+        let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        parts.uri = path.parse().map_err(AppError::internal)?;
+
+        let mut response = if self.route.h2c && upgrade.is_none() {
+            if trailers {
+                parts
+                    .headers
+                    .insert(header::TE, HeaderValue::from_static("trailers"));
             }
-        });
+            parts.uri = self.full_uri(&mut parts.headers, &parts.uri)?;
+            parts.version = Version::HTTP_2;
+            self.send_http2(Request::from_parts(parts, Body::new(body)))
+                .await?
+        } else {
+            self.send(Request::from_parts(parts, Body::new(body)), upgrade.is_some())
+                .await?
+        };
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS
+            && let Some(visitor_side) = visitor_side
+        {
+            let service_side = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                if let (Ok(service), Ok(visitor)) = tokio::join!(service_side, visitor_side) {
+                    let mut service = TokioIo::new(service);
+                    let mut visitor = TokioIo::new(visitor);
+                    let _ = tokio::io::copy_bidirectional(&mut service, &mut visitor).await;
+                }
+            });
+        }
+        if response.version() == Version::HTTP_2 {
+            *response.version_mut() = Version::HTTP_11;
+        }
+        Ok(response.map(Body::new))
     }
-    Ok(response.map(Body::new))
+
+    fn full_uri(&self, headers: &mut HeaderMap, path: &Uri) -> Result<Uri> {
+        let host = headers.remove(header::HOST);
+        let host = host.as_ref().map_or(self.host.as_bytes(), HeaderValue::as_bytes);
+        Uri::builder()
+            .scheme("http")
+            .authority(host)
+            .path_and_query(path.path_and_query().map_or("/", |p| p.as_str()))
+            .build()
+            .map_err(AppError::internal)
+    }
+
+    async fn open(&self) -> Result<Box<dyn mesh::Io>> {
+        let (service, port) = (&self.route.service, self.port);
+        match self.route.server {
+            Some(id) => mesh::open_on_server(self.server, service, port, id).await,
+            None => {
+                let turn = self.front.turn(service);
+                mesh::open(self.server, service, port, &turn, false).await
+            }
+        }
+    }
+
+    async fn send(&self, mut request: Request<Body>, upgrade: bool) -> Result<Response<Incoming>> {
+        while !upgrade && let Some(mut sender) = self.upstreams.idle(self.host) {
+            let sent = sender.try_send_request(request).await;
+            match sent {
+                Ok(response) => {
+                    self.upstreams.keep(self.host, sender);
+                    return Ok(response);
+                }
+                Err(mut error) => match error.take_message() {
+                    Some(unsent) => request = unsent,
+                    None => return Err(AppError::internal(error.into_error())),
+                },
+            }
+        }
+        let io = TokioIo::new(self.open().await?);
+        let (mut sender, connection) = client::conn::http1::handshake(io)
+            .await
+            .map_err(AppError::internal)?;
+        tokio::spawn(connection.with_upgrades());
+        sender.ready().await.map_err(AppError::internal)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(AppError::internal)?;
+        if !upgrade {
+            self.upstreams.keep(self.host, sender);
+        }
+        Ok(response)
+    }
+
+    async fn send_http2(&self, mut request: Request<Body>) -> Result<Response<Incoming>> {
+        if let Some(mut sender) = self.upstreams.shared(self.host) {
+            let sent = sender.try_send_request(request).await;
+            match sent {
+                Ok(response) => return Ok(response),
+                Err(mut error) => match error.take_message() {
+                    Some(unsent) => request = unsent,
+                    None => return Err(AppError::internal(error.into_error())),
+                },
+            }
+        }
+        let io = TokioIo::new(self.open().await?);
+        let (mut sender, connection) = client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(PING_EVERY)
+            .keep_alive_timeout(PING_EVERY)
+            .handshake(io)
+            .await
+            .map_err(AppError::internal)?;
+        tokio::spawn(connection);
+        self.upstreams.share(self.host, sender.clone());
+        sender.ready().await.map_err(AppError::internal)?;
+        sender
+            .send_request(request)
+            .await
+            .map_err(AppError::internal)
+    }
+}
+
+fn wants_trailers(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::TE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case("trailers"))
 }
 
 async fn tunnel_running(server: &Hosted) -> bool {
@@ -1156,6 +1374,50 @@ mod tests {
             .unwrap();
         assert_eq!(not_after(&der), Some(1_931_212_800));
         assert_eq!(days_from_civil(1970, 1, 1), 0);
+    }
+
+    #[test]
+    fn turns_http2_requests_into_what_services_expect() {
+        let mut request = Request::builder()
+            .version(Version::HTTP_2)
+            .uri("https://app.example.com/a?b=c")
+            .header(header::HOST, "other.example.com")
+            .header(header::COOKIE, "a=1")
+            .header(header::COOKIE, "b=2")
+            .body(())
+            .unwrap();
+        as_http1(&mut request);
+        assert_eq!(request.version(), Version::HTTP_11);
+        assert_eq!(request.headers()[header::HOST], "app.example.com");
+        let cookies: Vec<_> = request.headers().get_all(header::COOKIE).iter().collect();
+        assert_eq!(cookies, ["a=1; b=2"]);
+    }
+
+    #[test]
+    fn notices_who_wants_trailers() {
+        let asking = |value| HeaderMap::from_iter([(header::TE, HeaderValue::from_static(value))]);
+        assert!(wants_trailers(&asking("trailers")));
+        assert!(wants_trailers(&asking("gzip, Trailers")));
+        assert!(!wants_trailers(&asking("gzip")));
+        assert!(!wants_trailers(&HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn listens_for_both_kinds_of_address() {
+        let listener = listen(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _visitor = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let (_, client) = listener.accept().await.unwrap();
+        assert_eq!(client.ip().to_canonical(), Ipv4Addr::LOCALHOST);
+        if listener.local_addr().unwrap().is_ipv6() {
+            let _visitor = tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            let (_, client) = listener.accept().await.unwrap();
+            assert_eq!(client.ip(), Ipv6Addr::LOCALHOST);
+        }
     }
 
     #[test]

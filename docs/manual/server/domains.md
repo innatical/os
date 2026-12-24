@@ -6,7 +6,7 @@ To put a service on the internet at an address of your own, you need two things.
 
 ## Setting up an entry
 
-Open **Deploy**, then **Traffic**, and turn on a server you want visitors to arrive at. It starts listening on ports 80 and 443. Point your domain at that server's public address with an A record, and forward both ports to it if it's behind a router.
+Open **Deploy**, then **Traffic**, and turn on a server you want visitors to arrive at. It starts listening on ports 80 and 443. Point your domain at that server's public address with an A record, and forward both ports to it if it's behind a router. If the server has a public IPv6 address too, add it with an AAAA record.
 
 ![Traffic in Deploy, with nova turned on as an entry that listens on ports 80 and 443](../images/server-traffic.webp)
 
@@ -26,6 +26,22 @@ domains = ["example.com", "www.example.com"]
 ```
 
 For a service from the store, add the domain on its page in **Apps**, or run `inn os services domain wiki wiki.example.com`.
+
+## HTTP/2 and gRPC
+
+Browsers use HTTP/2 with an entry by themselves. Services don't have to do anything for that, because the entry talks HTTP/1.1 to them.
+
+A gRPC service needs HTTP/2 the whole way, so say so in the deploy file:
+
+```toml
+[services.api]
+image = "ghcr.io/acme/api:1.4"
+port = 50051
+protocol = "h2c"
+domains = ["api.example.com"]
+```
+
+The entry takes care of encryption, so the service should answer without TLS. This needs an entry with open ports, because gRPC doesn't work through a tunnel. HTTP health checks use HTTP/1.1, so give a service like this a [command](deploy-file.md#health-checks) instead.
 
 ## Without opening ports
 

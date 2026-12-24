@@ -583,14 +583,26 @@ impl Api {
         self.delete::<Value>(&self.on(server, &format!("/terminals/{}", encode(id)))).await.map(drop)
     }
 
-    pub async fn terminal_socket(&self, server: Option<&str>, id: &str, cols: u16, rows: u16) -> Result<String> {
+    async fn terminal_ticket(&self) -> Result<String> {
         #[derive(serde::Deserialize)]
         struct Ticket {
             ticket: String,
         }
         let ticket: Ticket = self.post("/terminals/ticket", Value::Null).await?;
+        Ok(encode(&ticket.ticket))
+    }
+
+    /// Where to open a session in a service's container. It works once.
+    pub async fn exec_socket(&self, server: Option<&str>) -> Result<String> {
+        let ticket = self.terminal_ticket().await?;
+        let path = self.on(server, "/terminals/exec");
+        Ok(self.url(&format!("/api{path}?ticket={ticket}")))
+    }
+
+    pub async fn terminal_socket(&self, server: Option<&str>, id: &str, cols: u16, rows: u16) -> Result<String> {
+        let ticket = self.terminal_ticket().await?;
         let path = self.on(server, &format!("/terminals/{}/socket", encode(id)));
-        let url = self.url(&format!("/api{path}?ticket={}&cols={cols}&rows={rows}", encode(&ticket.ticket)));
+        let url = self.url(&format!("/api{path}?ticket={ticket}&cols={cols}&rows={rows}"));
         Ok(match url.split_once("://") {
             Some(("https", rest)) => format!("wss://{rest}"),
             Some(("http", rest)) => format!("ws://{rest}"),

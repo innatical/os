@@ -193,6 +193,27 @@ impl Azure {
         }
     }
 
+    pub(super) async fn megabytes(&self, keys: &Keys) -> Result<Option<(u64, u64)>, String> {
+        let token = self.sign_in(keys).await?;
+        let reply = call(
+            Method::GET,
+            &format!(
+                "{API}/subscriptions/{}/providers/Microsoft.Compute/locations/{}/vmSizes?api-version={VERSION}",
+                self.subscription, self.location
+            ),
+            &[("authorization", format!("Bearer {token}"))],
+            Vec::new(),
+        )
+        .await?;
+        if !reply.status.is_success() {
+            return Err(problem(&reply));
+        }
+        Ok(reply.json()["value"].as_array().into_iter().flatten().find_map(|size| {
+            let named = size["name"].as_str()?.eq_ignore_ascii_case(&self.size);
+            named.then(|| Some((size["memoryInMB"].as_u64()?, size["numberOfCores"].as_u64()?)))?
+        }))
+    }
+
     pub(super) async fn delete(&self, keys: &Keys, name: &str) -> Result<(), String> {
         let token = self.sign_in(keys).await?;
         let reply = call(

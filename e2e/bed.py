@@ -12,6 +12,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 IMAGE = os.environ.get("INNOS_E2E_IMAGE", "innos-drill")
@@ -37,7 +38,24 @@ while :; do
     sleep 1
 done
 LOOP
+if [ -n "${E2E_DISK:-}" ]; then
+    disk=/disk/$(hostname)-$E2E_BED.img
+    [ -f "$disk" ] || { truncate -s "$E2E_DISK" "$disk"; mkfs.ext4 -q -m 0 "$disk"; }
+    for n in $(seq 0 63); do [ -b /dev/loop$n ] || mknod /dev/loop$n b 7 $n; done
+    mkdir -p /mnt/disk
+    mount -o loop "$disk" /mnt/disk
+    for part in /var/lib/innos /var/lib/docker /home /var/lib/innos-accounts; do
+        mkdir -p "/mnt/disk$part" "$part"
+        mount --bind "/mnt/disk$part" "$part"
+    done
+fi
 exec sh /run/start-e2e
+"""
+
+# Asks ext4 to stop at once and forget what it hasn't written (EXT4_IOC_SHUTDOWN, without flushing its log).
+POWER_CUT = """
+import fcntl, os, struct
+fcntl.ioctl(os.open("/proc/1/root/mnt/disk", os.O_RDONLY), 0x8004587D, struct.pack("I", 2))
 """
 
 INSECURE = ssl.create_default_context()
@@ -195,10 +213,20 @@ class Server:
     def stop(self, kill=False):
         docker(*(["kill"] if kill else ["stop", "-t", "20"]), self.container)
 
-    def start(self):
+    def start(self, wait=True):
         docker("start", self.container)
         self.find_port()
-        self.wait()
+        if wait:
+            self.wait()
+
+    def cut_power(self):
+        """Loses everything that wasn't flushed to the disk. Needs a bed with a disk."""
+        docker("run", "--rm", "--privileged", f"--pid=container:{self.container}", PYTHON, "python3", "-Ic", POWER_CUT)
+        docker("kill", self.container)
+        disk = f"{self.hostname}-{self.bed.name}.img"
+        until(f"{self.name}'s disk to let go", lambda: docker(
+            "run", "--rm", "--privileged", BUSYBOX, "sh", "-c", f"! cat /sys/block/loop*/loop/backing_file 2>/dev/null | grep -q {disk}",
+            check=False).returncode == 0, 60)
 
     def cut(self):
         docker("network", "disconnect", self.bed.network, self.container)
@@ -239,8 +267,9 @@ def quote(text):
 
 
 class Bed:
-    def __init__(self, name, servers=SERVERS, cluster=True, bucket=None, key=None, extra=None, shared=None, setup=True, env=None, files=None):
-        """bucket: the S3 bucket to connect from the config. shared: another bed whose S3 server and network to use."""
+    def __init__(self, name, servers=SERVERS, cluster=True, bucket=None, key=None, extra=None, shared=None, setup=True, env=None, files=None, disk=None):
+        """bucket: the S3 bucket to connect from the config. shared: another bed whose S3 server and network to use.
+        disk: the size of a real filesystem to keep each server's data on, so its power can be cut."""
         self.name = f"innos-e2e-{name}"
         self.shared = shared
         self.next = None
@@ -253,6 +282,8 @@ class Bed:
         self.admin = None
         self.env = env or {}
         self.files = files or {}
+        self.disk = disk
+        self.measured = {}
         self.cluster = cluster
         self.servers = {}
         self.first = servers[0]
@@ -260,7 +291,14 @@ class Bed:
         self.helpers = []
         atexit.register(self.close)
         self.clear()
-        if not shared:
+        try:
+            self.build(servers, setup)
+        except Exception:
+            self.collect("start")
+            raise
+
+    def build(self, servers, setup):
+        if not self.shared:
             docker("network", "create", self.network)
             self.start_helpers()
         for server in servers:
@@ -270,8 +308,20 @@ class Bed:
             self.sign_in()
             for server in self.servers.values():
                 server.wait()
-            if cluster:
+            if self.cluster:
                 self.settle(len(servers))
+
+    def measure(self, what, value):
+        self.measured[what] = value
+        say(f"        {what}: {value}")
+
+    @contextmanager
+    def timed(self, what, within=None):
+        began = time.monotonic()
+        yield
+        took = round(time.monotonic() - began, 1)
+        self.measure(what, took)
+        check(within is None or took <= within, f"{what} took {took}s, more than {within}s")
 
     def settle(self, count):
         until(f"{count} servers to join", lambda: len(self.members()) == count, 120)
@@ -338,14 +388,18 @@ class Bed:
 
     def add(self, name, config=None):
         server = Server(self, name)
+        volumes = {"innos": "/var/lib/innos", "docker": "/var/lib/docker", "home": "/home", "accounts": "/var/lib/innos-accounts"}
+        env = dict(self.env)
+        if self.disk:
+            volumes = {"disk": "/disk"}
+            env |= {"E2E_DISK": self.disk, "E2E_BED": self.name}
         docker(
             "create", "--name", server.container, "--hostname", server.hostname, "--privileged", "--init",
             "--network", self.network, "--network-alias", server.hostname,
             "-e", "DOCKER_TLS_CERTDIR=", "-e", "TINI_SUBREAPER=",
-            *[part for name, value in self.env.items() for part in ("-e", f"{name}={value}")],
+            *[part for name, value in env.items() for part in ("-e", f"{name}={value}")],
             "-p", "127.0.0.1::8090",
-            "-v", f"{server.container}-innos:/var/lib/innos", "-v", f"{server.container}-docker:/var/lib/docker",
-            "-v", f"{server.container}-home:/home", "-v", f"{server.container}-accounts:/var/lib/innos-accounts",
+            *[part for volume, path in volumes.items() for part in ("-v", f"{server.container}-{volume}:{path}")],
             "--entrypoint", "sh", IMAGE, "-c", START,
         )
         server.put({
@@ -354,15 +408,15 @@ class Bed:
             **self.files,
         })
         docker("start", server.container)
-        server.find_port()
         self.servers[name] = server
+        server.find_port()
         return server
 
     def destroy(self, name):
         """Loses a server for good, disk included."""
         container = self.servers.pop(name).container
         docker("rm", "-fv", container)
-        for part in ("innos", "docker", "home", "accounts"):
+        for part in ("innos", "docker", "home", "accounts", "disk"):
             docker("volume", "rm", "-f", f"{container}-{part}")
 
     def sign_in(self):
@@ -497,7 +551,7 @@ class Bed:
         if mine:
             docker("rm", "-fv", *mine, check=False)
         volumes = docker("volume", "ls", "-q").stdout.split()
-        mine = [v for v in volumes if re.fullmatch(prefix + "-[a-z0-9]+-(innos|docker|home|accounts)", v)]
+        mine = [v for v in volumes if re.fullmatch(prefix + "-[a-z0-9]+-(innos|docker|home|accounts|disk)", v)]
         if mine:
             docker("volume", "rm", "-f", *mine, check=False)
         if not self.shared:

@@ -48,6 +48,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/services/{name}", delete(remove_service))
         .route("/services/{name}/export", post(export_service))
         .route("/services/{name}/move-here", post(move_service_here))
+        .route("/services/{name}/give-up", post(give_up))
         .route("/services/{name}/backups/{id}/files", get(backup_files))
         .route(
             "/services/{name}/backups/{id}/files/{file}",
@@ -64,6 +65,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/sites/entry", get(site_entries).post(set_up_site_entry))
         .route("/services/{name}/deploy", put(redeploy_service))
         .route("/deploy/checkout", post(deploy_checkout))
+        .route("/deploy/disks", get(list_disks))
+        .route("/deploy/disks/{name}", delete(delete_disk))
+        .route("/deploy/disks/ready", post(ready_disk))
+        .route("/deploy/disks/release", post(release_disk))
         .route("/edition", get(edition).put(set_edition))
         .route("/servers", get(list_servers))
         .route("/folders", get(list_folders).post(replicate_folder))
@@ -75,6 +80,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             get(crate::terminal::list).post(crate::terminal::open),
         )
         .route("/terminals/ticket", post(crate::terminal::ticket))
+        .route("/terminals/exec", get(crate::exec::socket))
         .route("/terminals/{id}", delete(crate::terminal::close))
         .route("/terminals/{id}/socket", get(crate::terminal::socket))
         .route(
@@ -678,9 +684,12 @@ struct Deployed {
     env: BTreeMap<String, String>,
     numbers: Option<Vec<u8>>,
     #[serde(default)]
+    instances: u8,
+    #[serde(default)]
     copies: u8,
     #[serde(default)]
     surge: bool,
+    disks: Option<BTreeMap<String, crate::deploy::disks::Mounted>>,
 }
 
 #[derive(Deserialize)]
@@ -757,6 +766,8 @@ async fn deployed_compose(
         return Ok(None);
     };
     if !container.problems().is_empty()
+        || deployed.instances > crate::deploy::MAX_SCALE
+        || (deployed.instances > 1 && !container.volumes.is_empty() && deployed.numbers.is_none())
         || deployed.numbers.as_ref().is_some_and(|numbers| {
             numbers.is_empty() || numbers.iter().any(|n| *n >= deployed.copies)
         })
@@ -776,16 +787,27 @@ async fn deployed_compose(
         }
     };
     container
-        .compose_numbered(
+        .compose_copies(
             name,
             checkout.as_deref(),
             &deployed.secrets,
             &deployed.env,
-            deployed.numbers.as_deref().map(|numbers| (numbers, deployed.copies)),
+            match deployed.numbers.as_deref() {
+                Some(numbers) => crate::deploy::Copies::Numbered {
+                    numbers,
+                    of: deployed.copies,
+                },
+                None => crate::deploy::Copies::Same(deployed.instances.max(1)),
+            },
         )
         .await
-        .map(Some)
         .map_err(crate::failed::git)
+        .and_then(|compose| match &deployed.disks {
+            Some(disks) => crate::deploy::disks::on_disks(&compose, disks)
+                .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_disk")),
+            None => Ok(compose),
+        })
+        .map(Some)
 }
 
 async fn install_service(
@@ -893,6 +915,94 @@ async fn redeploy_service(
         state.services.mark_deployed(&deployed).await
     };
     respond(&headers, StatusCode::NO_CONTENT, work).await
+}
+
+async fn ready_disk(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<crate::services::disks::Prepare>,
+) -> Result<StatusCode> {
+    to_completion(async move { state.services.prepare_disk(&body).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn release_disk(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<crate::deploy::disks::Mounted>,
+) -> Result<StatusCode> {
+    to_completion(async move { state.services.release_disk(&body).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_disks(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<Value>>> {
+    let deploy = state.cluster.deploy_state().await.unwrap_or_default();
+    let servers = state.cluster.view().await?.map(|view| view.servers).unwrap_or_default();
+    let used = state.cluster.read_deploy(&deploy).or_default();
+    Ok(Json(
+        deploy
+            .disks
+            .iter()
+            .map(|(name, disk)| {
+                let on = disk.server.map(|id| id.to_string());
+                json!({
+                    "name": name,
+                    "service": disk.service,
+                    "volume": disk.volume,
+                    "cloud": disk.cloud,
+                    "zone": disk.zone,
+                    "size": disk.size,
+                    "server": servers.iter().find(|s| Some(&s.id) == on.as_ref()).map(|s| s.name.clone()),
+                    "used": disk_used(&used, disk),
+                })
+            })
+            .collect(),
+    ))
+}
+
+fn disk_used(spec: &crate::deploy::Spec, disk: &crate::deploy::disks::Disk) -> bool {
+    spec.services
+        .get(&disk.service)
+        .and_then(|service| service.container())
+        .is_some_and(|container| container.volumes.contains_key(&disk.volume))
+}
+
+async fn delete_disk(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(name): Path<String>,
+) -> Result<StatusCode> {
+    let deploy = state.cluster.deploy_state().await.unwrap_or_default();
+    let disk = deploy
+        .disks
+        .get(&name)
+        .cloned()
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "disk_not_found"))?;
+    let reading = state.cluster.read_deploy(&deploy);
+    let leaving = deploy.retired.contains(&disk.service);
+    if !reading.is_current() || disk_used(&reading.or_default(), &disk) || leaving {
+        return Err(AppError::Api(StatusCode::CONFLICT, "disk_in_use"));
+    }
+    to_completion(async move {
+        let up = state.cluster.view().await?.is_some_and(|view| {
+            view.servers.iter().any(|s| {
+                Some(&s.id) == disk.server.map(|id| id.to_string()).as_ref()
+                    && s.health == crate::cluster::Health::Up
+            })
+        });
+        if let Some(server) = disk.server.filter(|_| up) {
+            crate::deploy::disks::let_go(&state, &disk.service, server).await?;
+        }
+        let cloud = crate::deploy::disks::cloud_of(&state, &disk.cloud)
+            .await
+            .map_err(crate::failed::disk)?;
+        let hosted: &Hosted = &state;
+        crate::deploy::disks::forget(&cloud, hosted, &name, &disk)
+            .await
+            .map_err(crate::failed::disk)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -1436,6 +1546,9 @@ async fn relay_to_server(
     let first = |name| files::query_values(&query, name).and_then(|v| v.into_iter().next());
     let terminal = rest.starts_with("terminals/");
     let ticket = first("ticket").filter(|_| terminal);
+    if rest == "terminals/exec" && ticket.is_none() {
+        return Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"));
+    }
     let person = match (first("key"), ticket) {
         (_, Some(ticket)) => state
             .terminals
@@ -1745,6 +1858,10 @@ fn items_json(
                         "status": installed.map(|a| a.status.clone()),
                         "version": installed.and_then(|a| a.version.clone()),
                         "revision": installed.and_then(|a| a.revision.clone()),
+                        "running": installed.map(|a| match service.stacks() {
+                            true => a.running,
+                            false => usize::from(a.status == "running"),
+                        }),
                         "temporary": server.temporary,
                     })
                 })
@@ -3576,6 +3693,11 @@ async fn delete_backup(
 ) -> Result<StatusCode> {
     state.services.delete_backup(&name, &id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn give_up(State(state): State<AppState>, _: Admin, Path(name): Path<String>) -> StatusCode {
+    state.services.give_up(&name);
+    StatusCode::NO_CONTENT
 }
 
 async fn service_action(

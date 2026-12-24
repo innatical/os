@@ -96,17 +96,16 @@ def copies(bed):
     ask(bed, "client", "http://web.innos:8080/", want="hello")
 
 
-@scenario("asking for more copies than there are servers still runs one on each", lambda layout: clustered(layout) and layout.workers < 5)
+@scenario("more copies than there are servers share them evenly", clustered)
 def too_many(bed):
-    source = web(text="crowded", copies=bed.layout.workers + 1) + client()
-    planned = bed.main.api("POST", "/dev/deploy/plan", {"source": source}, bed.token)
-    bed.deploy(source, wait=False)
-    until("a copy on every server", lambda: len(bed.where("web")) == bed.layout.workers, 120)
+    copies = bed.layout.workers + 1
+    bed.deploy(web(text="crowded", copies=copies) + client())
+    spread = lambda: sorted(len(s.containers("web")) for s in bed.workers)
+    until("the copies to share the servers", lambda: spread() == [1] * (bed.layout.workers - 1) + [2], 180)
     ask(bed, "client", "http://web.innos:8080/", want="crowded")
-    check(planned is not None, "the plan was empty")
 
 
-@scenario("a power cut on every server at once loses nothing", clustered)
+@scenario("killing every server at once loses nothing", clustered)
 def power_cut(bed):
     volume = client("keeper", extra='volumes = { data = "/data" }')
     bed.deploy(web(copies=min(2, bed.layout.workers)) + client() + volume)
@@ -125,7 +124,7 @@ def power_cut(bed):
     bed.main.api("GET", "/dev/check", token=bed.token)
 
 
-@scenario("a standalone server keeps everything through a power cut", alone)
+@scenario("a standalone server keeps everything when it is killed", alone)
 def standalone_power_cut(bed):
     bed.main.stop(kill=True)
     bed.main.start()

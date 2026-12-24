@@ -7,15 +7,20 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
+    rt::{TokioExecutor, TokioIo},
 };
-use innos_ui_client::{Reply, Transport};
+use innos_ui_client::{Reply, Transport, message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{handshake::derive_accept_key, protocol::Role},
+};
 
 use crate::{
     cloud,
@@ -25,6 +30,9 @@ use crate::{
 
 const CONNECT: Duration = Duration::from_secs(10);
 const LIMIT: Duration = Duration::from_secs(15 * 60);
+const OPEN: Duration = Duration::from_secs(30);
+
+pub type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
 /// An HTTPS client for one server, or for innatical without a pinned certificate.
 #[derive(Clone)]
@@ -117,6 +125,57 @@ impl Line {
             renewed: Arc::default(),
             keep,
         })
+    }
+
+    /// Opens a WebSocket at an address with a ticket in it, which a request just before this got.
+    pub async fn socket(&self, url: &str) -> Result<Socket> {
+        let now = self.saved.lock().unwrap().clone();
+        let mut random = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut random).map_err(|_| anyhow!("no randomness"))?;
+        let key = STANDARD.encode(random);
+        let request = Request::get(url)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, &key)
+            .body(Vec::new())?;
+        let request = match &now.access {
+            Access::Cloud {
+                visit: Some(visit), ..
+            } => through(&request, &now.address, &visit.cookie)?,
+            _ => request,
+        };
+        let request = request.map(|body| Full::new(Bytes::from(body)));
+        let work = async {
+            let reply = self.web.client.request(request).await?;
+            let status = reply.status();
+            if status != StatusCode::SWITCHING_PROTOCOLS {
+                let body = reply.into_body().collect().await?.to_bytes().to_vec();
+                let code = code(&Response::new(body));
+                if let Some(text) = code.as_deref().and_then(message) {
+                    bail!("{text}");
+                }
+                if matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ) {
+                    bail!("that server can't do this yet. Update it first, with: inn os updates");
+                }
+                bail!("{} answered {status}", now.name);
+            }
+            let accepted = reply
+                .headers()
+                .get(header::SEC_WEBSOCKET_ACCEPT)
+                .is_some_and(|found| found.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes());
+            if !accepted {
+                bail!("{} didn't open the connection properly", now.name);
+            }
+            Ok(TokioIo::new(hyper::upgrade::on(reply).await?))
+        };
+        let io = tokio::time::timeout(OPEN, work)
+            .await
+            .map_err(|_| anyhow!("{} took too long to answer", now.name))??;
+        Ok(WebSocketStream::from_raw_socket(io, Role::Client, None).await)
     }
 }
 

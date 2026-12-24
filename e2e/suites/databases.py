@@ -136,7 +136,8 @@ def none_lost(bed, seen, limit, via=None):
     times = [at for at, _ in saved]
     times.append(max(times[-1], min(now, int(rows[0][0]) + seen.seconds)))
     gap = max(b - a for a, b in zip(times, times[1:]))
-    print(f"  writes stopped for {gap}s at most, {len(saved)} saved", flush=True)
+    bed.measure("seconds without a saved write", gap)
+    bed.measure("rows saved", len(saved))
     check(gap <= limit, f"writes stopped for {gap}s, more than {limit}s")
 
 
@@ -247,7 +248,7 @@ def new_password(bed):
         bed.replicating("main")
 
 
-@scenario("a power cut on every server keeps every saved write")
+@scenario("killing every server at once keeps every saved write")
 def power_cut(bed):
     psql(bed, "create table if not exists ledger(id serial primary key)")
     last = psql(bed, "insert into ledger default values returning id").splitlines()[0]

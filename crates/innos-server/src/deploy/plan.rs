@@ -6,7 +6,7 @@ use std::{
 use serde::Serialize;
 
 use super::{ServiceSpec, Kind, Placement, Source, Spec};
-use crate::visits::sha256;
+use crate::{services::policy::Policy, visits::sha256};
 
 #[derive(Clone, Debug, Default)]
 pub struct World {
@@ -23,6 +23,7 @@ pub struct World {
     pub hurry: BTreeSet<String>,
     pub writers: BTreeMap<String, u64>,
     pub numbers: BTreeMap<String, Numbers>,
+    pub default_backups: Option<Policy>,
 }
 
 pub type Numbers = BTreeMap<u8, u64>;
@@ -535,6 +536,14 @@ fn plan_service(
         note(out, text);
     }
 
+    let fresh = holders.is_empty() && !world.placed.contains_key(service);
+    if let Some(default) = &world.default_backups
+        && fresh
+        && let Some(text) = at_risk(wanted, wanted.backups.as_ref().unwrap_or(default))
+    {
+        note(out, text);
+    }
+
     for placed in 0..need {
         match pick(&mut taken, load) {
             Some(on) => out.steps.push(Step::Install {
@@ -647,6 +656,29 @@ fn plan_service(
     }
 }
 
+fn at_risk(wanted: &ServiceSpec, backups: &Policy) -> Option<String> {
+    let Source::Container(container) = &wanted.source else {
+        return None;
+    };
+    if container.volumes.is_empty() {
+        return None;
+    }
+    if !backups.enabled {
+        return Some("Its volumes aren't backed up, so losing its server loses what's in them.".into());
+    }
+    let days = backups.log_days(0);
+    if backups.every_hours < 24 && days == 1 {
+        return None;
+    }
+    let span = match days {
+        1 => "day".to_owned(),
+        days => format!("{days} days"),
+    };
+    Some(format!(
+        "Its volumes are on one server and backed up every {span}, so losing that server can lose the changes since the last backup. Set backups = {{ every = \"1h\" }} to lose less."
+    ))
+}
+
 fn number(had: Option<&Numbers>, copies: usize, hosts: &[(u64, bool)], stacks: bool) -> Numbers {
     let mut numbers: Numbers = had
         .into_iter()
@@ -730,6 +762,35 @@ mod tests {
             listed: BTreeSet::from([1, 2, 3]),
             ..World::default()
         }
+    }
+
+    #[test]
+    fn says_what_a_lost_server_would_take_with_it() {
+        let notes = |extra: &str, default: Option<Policy>| {
+            let source = format!(
+                "[services.web]\nimage = \"web\"\nport = 80\nvolumes = {{ data = \"/data\" }}\n{extra}"
+            );
+            let world = World {
+                default_backups: default,
+                ..world()
+            };
+            let out = plan(&parse_toml(&source).unwrap(), &world);
+            out.notes.into_iter().map(|n| n.text).collect::<Vec<_>>()
+        };
+        let daily = Some(Policy::default());
+        assert!(notes("", None).is_empty());
+        assert!(notes("", daily)[0].contains("every day"));
+        assert!(notes("backups = { every = \"1h\" }", daily).is_empty());
+        assert!(notes("backups = { every = \"7d\" }", daily)[0].contains("7 days"));
+        assert!(notes("backups = { enabled = false }", daily)[0].contains("aren't backed up"));
+        let mut placed = World {
+            default_backups: daily,
+            ..world()
+        };
+        placed.placed.insert("web".into(), [1].into());
+        placed.services.insert(1, vec![service("web", "1")]);
+        let spec = parse_toml("[services.web]\nimage = \"web\"\nvolumes = { data = \"/data\" }\nport = 80").unwrap();
+        assert!(plan(&spec, &placed).notes.is_empty());
     }
 
     #[test]

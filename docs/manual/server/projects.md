@@ -13,7 +13,9 @@ owners = { acme = 1234567 }
 
 The number is the account's ID, which you can get with `gh api users/acme --jq .id`. It's there because names can change hands. If someone takes over an old name, their ID won't match.
 
-Any repository that account owns can now deploy the project with its own name, so `acme/shop` deploys `shop`. There's no token to store, because GitHub vouches for the workflow:
+Any repository that account owns can now deploy the project with its own name, so `acme/shop` deploys `shop`. There's no token to store, because GitHub vouches for the workflow.
+
+The first repository to deploy a project owns it from then on. If you trust two accounts and both have a repository called `shop`, the second one is refused.
 
 ![You push to main, GitHub sends the file, the cluster checks who sent it, and the new version is deployed](../images/project.webp)
 
@@ -33,6 +35,16 @@ The action sends `innos.toml` and waits for the deploy to finish. If the file li
 It also pins each image to exactly what its tag points at right now. That's why pushing a new `latest` deploys even though the file is the same. Set `pin-images: false` if you don't want that.
 
 Only pushes to `main` count unless you list others in `branches`. If the same account deploys to more than one cluster, give each its own `audience`, so a workflow meant for one can't be used on another.
+
+### Moving or renaming a repository
+
+A repository keeps its project when it moves to another account that the cluster trusts. If you rename it, its name no longer matches the project, and its deploys are refused until you say what should happen. Either change the name back, or let go of the old project:
+
+```sh
+inn os deploy forget-repository shop
+```
+
+The renamed repository can then deploy a project with its new name. The old project keeps running until you remove it, and its services have to go before the new one can use the same names. The same command hands a project to a different repository.
 
 ## Without GitHub
 

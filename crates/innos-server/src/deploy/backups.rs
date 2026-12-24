@@ -97,7 +97,8 @@ pub(super) fn policy(raw: RawBackups, problem: &mut impl FnMut(&str)) -> Policy 
     if policy.start > 23 {
         problem("Set backups.start to an hour in UTC, from 0 to 23.");
     }
-    policy.hours = raw.hours.unwrap_or(policy.hours);
+    let all_day = policy.every_hours < 24;
+    policy.hours = raw.hours.unwrap_or(if all_day { 24 } else { policy.hours });
     if !(1..=24).contains(&policy.hours) {
         problem("Set backups.hours to how long backups may start for, from 1 to 24.");
     }
@@ -134,4 +135,30 @@ pub(super) fn policy(raw: RawBackups, problem: &mut impl FnMut(&str)) -> Policy 
         problem("Keep at least one backup.");
     }
     policy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: u64 = 3600;
+
+    fn read(text: &str) -> Policy {
+        policy(toml::from_str(text).unwrap(), &mut |problem| panic!("{problem}"))
+    }
+
+    fn hours_due(policy: Policy) -> usize {
+        (0..24u64)
+            .filter(|hour| policy.due(Some((23 + hour) * HOUR), (24 + hour) * HOUR))
+            .count()
+    }
+
+    #[test]
+    fn hourly_backups_run_every_hour_of_the_day() {
+        assert_eq!(hours_due(read("every = '1h'")), 24);
+        assert_eq!(hours_due(read("every = '1h'\nstart = 9")), 24);
+        assert_eq!(hours_due(read("every = '1h'\nhours = 5")), 5);
+        assert_eq!(read("every = '1d'").hours, Policy::default().hours);
+        assert_eq!(read("").hours, Policy::default().hours);
+    }
 }

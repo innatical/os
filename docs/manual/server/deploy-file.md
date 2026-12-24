@@ -71,6 +71,14 @@ volumes = { data = "/var/lib/acme" }
 
 `tmpfs` lists folders to keep in memory, and `read_only = true` makes everything except volumes and `tmpfs` read-only.
 
+A volume lives on one server. If that server is lost, the service is restored on another one from its latest backup, and anything saved since then is gone. [Backups](backups.md) run once a day by default, so that can be a whole day of changes. Back it up more often if that's too much:
+
+```toml
+backups = { every = "1h" }
+```
+
+The service pauses for a moment each time.
+
 A service with volumes can't be updated without a short stop, and it's slower to come back when a server goes offline. If a service can keep its data in a database instead, it's worth doing.
 
 ## Where it runs

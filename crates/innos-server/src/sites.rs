@@ -89,14 +89,11 @@ pub async fn claim(server: &Hosted, service: &str, domain: &str) -> Result<()> {
         .sites
         .get(domain)
         .is_some_and(|site| site.server != me || site.service != service);
-    let deployed = server
-        .cluster
-        .deploy_state()
-        .await
-        .unwrap_or_default()
-        .deployed
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
+    let reading = server.cluster.deploy_reading().await;
+    if matches!(reading, crate::deploy::Reading::Unreadable) {
+        return Err(crate::failed::unreadable());
+    }
+    let deployed = reading.or_default();
     if taken_by_site || deployed.routes().contains_key(domain) {
         return Err(AppError::Api(StatusCode::CONFLICT, "domain_taken"));
     }

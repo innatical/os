@@ -37,6 +37,39 @@ pub fn database_change(detail: String) -> AppError {
     }
 }
 
+pub fn unreadable() -> AppError {
+    AppError::Failed {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "deploy_unreadable",
+        detail: "This server can't read the deploy file. A newer version of innaticalOS probably wrote it, so update this server.".into(),
+        shown: true,
+    }
+}
+
+pub fn servers_behind(names: &[String]) -> AppError {
+    let names = match names {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        one => one.concat(),
+    };
+    AppError::Failed {
+        status: StatusCode::CONFLICT,
+        code: "servers_behind",
+        detail: format!(
+            "This deploy file uses something new that not every server can read. Update {names} first."
+        ),
+        shown: true,
+    }
+}
+
+pub fn repository(detail: String) -> AppError {
+    AppError::Failed {
+        status: StatusCode::FORBIDDEN,
+        code: "wrong_repository",
+        detail,
+        shown: true,
+    }
+}
+
 pub fn not_the_writer(detail: String) -> AppError {
     AppError::Failed {
         status: StatusCode::CONFLICT,

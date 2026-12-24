@@ -98,6 +98,36 @@ impl Cluster {
                 learner
             }
         };
+        self.hand_to(running, next).await
+    }
+
+    pub async fn hand_to_a_reader(&self) -> Result<bool> {
+        let running = self.current().await?;
+        if !Self::is_leader(&running) {
+            return Ok(false);
+        }
+        let voters: Vec<u64> = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        let me = running.identity.node;
+        let health = self.health().await.unwrap_or_default();
+        let Some(next) = voters.into_iter().find(|id| {
+            *id != me && health.get(id) == Some(&Health::Up) && self.reads_deploy(*id) == Some(true)
+        }) else {
+            return Ok(false);
+        };
+        tracing::info!(next, "handing leadership to a server that can read the deploy file");
+        self.hand_to(&running, next).await?;
+        Ok(true)
+    }
+
+    async fn hand_to(&self, running: &super::Running, next: u64) -> Result<()> {
+        let me = running.identity.node;
         running
             .raft
             .trigger()

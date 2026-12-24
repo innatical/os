@@ -31,12 +31,16 @@ You can make one server the **primary**, which the cluster prefers as its leader
 ## When a server goes offline
 
 - A service without volumes starts on another server after a minute.
-- A service with volumes is restored from its latest backup after ten minutes. It waits longer because anything saved since that backup is left behind on the server that's offline, and most servers come back within ten minutes.
+- A service with volumes is restored from its latest backup after ten minutes. It waits longer because anything saved since that backup is left behind on the server that's offline, and most servers come back within ten minutes. Backups run once a day by default, so this can be up to a day of changes. For less, [back it up more often](deploy-file.md#keeping-data).
 - A database with a standby switches to it in about eight seconds.
 
 You can change these times for each service with `heal_after` in the [deploy file](deploy-file.md).
 
 ![Deploy while a server is offline, listing which services are missing a copy and what happens next](../images/server-offline.webp)
+
+## When servers run different versions
+
+During an update, some servers have the new version before others. A deploy file that uses something new is refused until every server can read it, and the message says which ones to update.
 
 ## Removing a server
 

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{Admin, AppState};
 use crate::deploy::{
-    Container, Spec,
+    Container, Reading,
     jobs::{self, Overlap},
 };
 use innos::error::{AppError, Result};
@@ -24,22 +24,18 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/deploy/runs/{id}/stop", post(stop))
 }
 
-async fn deployed(state: &AppState) -> Result<(Spec, crate::cluster::DeployState)> {
+async fn deployed(state: &AppState) -> Result<(Reading, crate::cluster::DeployState)> {
     let deploy = state
         .cluster
         .deploy_state()
         .await
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
-    let spec = deploy
-        .deployed
-        .as_ref()
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
-    Ok((spec, deploy))
+    Ok((state.cluster.read_deploy(&deploy), deploy))
 }
 
 async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
-    let (spec, deploy) = deployed(&state).await?;
+    let (reading, deploy) = deployed(&state).await?;
+    let spec = reading.or_default();
     Ok(Json(jobs::view(&spec, &deploy, innos::now())))
 }
 
@@ -48,7 +44,11 @@ async fn run_now(
     _: Admin,
     Path(job): Path<String>,
 ) -> Result<Json<jobs::Run>> {
-    let (spec, deploy) = deployed(&state).await?;
+    let (reading, deploy) = deployed(&state).await?;
+    if !reading.is_current() {
+        return Err(crate::failed::unreadable());
+    }
+    let spec = reading.or_default();
     let wanted = spec
         .jobs
         .get(&job)

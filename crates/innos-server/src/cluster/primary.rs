@@ -111,6 +111,7 @@ impl Cluster {
                 .voter_ids()
                 .filter(|id| *id != me && !witnesses.contains(id))
                 .filter(|id| health.get(id) == Some(&Health::Up) && caught_up(*id))
+                .filter(|id| self.reads_deploy(*id) != Some(false))
                 .max_by_key(|id| (writes(*id), std::cmp::Reverse(*id)))?;
             (witnesses.contains(&me) || writes(best) > writes(me)).then_some(best)
         }) else {
@@ -132,6 +133,7 @@ impl Cluster {
         let ready = primary != me
             && health.get(&primary) == Some(&Health::Up)
             && caught_up(primary)
+            && self.reads_deploy(primary) != Some(false)
             && outage.is_none_or(|at| at.elapsed() >= OUTAGE_HOLD);
         if !ready {
             *self.primary_ready.lock().unwrap() = None;

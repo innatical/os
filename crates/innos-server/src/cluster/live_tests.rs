@@ -164,6 +164,79 @@ async fn going_from_three_servers_to_two_leaves_one_voter() {
     .await;
 }
 
+fn pretend(node: &Node, id: u64, change: impl Fn(&mut super::peers::Hello)) {
+    let mut heard = node.cluster.heard.0.lock().unwrap();
+    if let Some(hello) = heard.get_mut(&id).and_then(super::peers::Peer::hello_mut) {
+        change(hello);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_deploy_features_wait_for_every_server() {
+    let nodes = cluster_of(2).await;
+    let other: u64 = nodes[1].id().await.parse().unwrap();
+    let name = nodes[0]
+        .view()
+        .await
+        .servers
+        .into_iter()
+        .find(|s| s.id == other.to_string())
+        .unwrap()
+        .name;
+    let needs = ["later"].into();
+    assert!(nodes[0].cluster.lacking(&Default::default()).await.is_empty());
+    assert_eq!(nodes[0].cluster.lacking(&needs).await, [name]);
+    eventually("the updated server is known to understand it", || async {
+        pretend(&nodes[0], other, |hello| hello.knows.push("later".into()));
+        nodes[0].cluster.lacking(&needs).await.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_that_cant_read_the_deploy_file_hands_over() {
+    let nodes = cluster_of(3).await;
+    let view = nodes[0].view().await;
+    let leader = view.servers.iter().find(|s| s.leader).unwrap().id.clone();
+    let ids = ids(&nodes).await;
+    let at = ids.iter().position(|id| *id == leader).unwrap();
+    let reader: u64 = ids[(at + 1) % 3].parse().unwrap();
+    let newer = super::Deployed {
+        source: "from_the_future = true".into(),
+        format: "toml".into(),
+        services: Default::default(),
+        applied_at: 1,
+        by: "ada".into(),
+        origin: super::Origin::Editor,
+        root: None,
+        projects: Default::default(),
+        claims: Default::default(),
+        repositories: Default::default(),
+    };
+    nodes[at]
+        .cluster
+        .deploy_change(super::DeployChange::Apply(newer))
+        .await
+        .unwrap();
+    assert!(!nodes[at].cluster.deploy_reading().await.is_current());
+    eventually("the others say they can't read it either", || async {
+        ids.iter().filter(|id| **id != leader).all(|id| {
+            nodes[at].cluster.reads_deploy(id.parse().unwrap()) == Some(false)
+        })
+    })
+    .await;
+    assert!(!nodes[at].cluster.hand_to_a_reader().await.unwrap());
+    eventually("it hands over to the one that can", || async {
+        pretend(&nodes[at], reader, |hello| hello.reads = Some(true));
+        nodes[at].cluster.hand_to_a_reader().await.unwrap_or(false)
+    })
+    .await;
+    eventually("the reader leads", || async {
+        nodes[at].cluster.leader_id().await == Some(reader)
+    })
+    .await;
+}
+
 async fn a_change_is_refused_when_only_one_of_three_is_left(leads: bool) {
     let nodes = cluster_of(3).await;
     let ids = ids(&nodes).await;

@@ -81,6 +81,12 @@ pub enum Deploy {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Lets another GitHub repository deploy a project
+    ForgetRepository {
+        project: String,
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Deploys from a git repository
     Git {
         #[command(subcommand)]
@@ -697,6 +703,20 @@ pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result
             })
             .await?;
             done(format!("Removed {project}"));
+        }
+        Deploy::ForgetRepository { project, yes } => {
+            confirm(
+                yes,
+                &format!(
+                    "Forget which GitHub repository deploys {project}? The next trusted one named {project} takes it over."
+                ),
+            )?;
+            let path = format!("/dev/projects/{}/repository", crate::logs::encode(&project));
+            as_developer(server, async |server| {
+                Ok(server.delete::<Value>(&path).await?)
+            })
+            .await?;
+            done(format!("Forgot {project}'s repository"));
         }
         Deploy::Git { command } => git(server, command).await?,
         Deploy::Jobs => {

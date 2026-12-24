@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -11,7 +12,7 @@ use hyper::{Request, body::Bytes, header};
 use serde::Deserialize;
 use tokio::time::timeout;
 
-use crate::{deploy::GithubTrust, node::Node};
+use crate::{cluster::Repository, deploy::GithubTrust, node::Node};
 use innos::error::{AppError, Result};
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -57,6 +58,7 @@ struct Claims {
     #[serde(default)]
     nbf: Option<u64>,
     repository: String,
+    repository_id: String,
     repository_owner: String,
     repository_owner_id: String,
     #[serde(rename = "ref", default)]
@@ -77,17 +79,44 @@ fn untrusted() -> AppError {
     AppError::Api(StatusCode::FORBIDDEN, "github_not_trusted")
 }
 
-pub async fn project_for(server: &Node, token: &str) -> Result<String> {
-    let trust = server
+pub fn may_deploy(
+    repositories: &BTreeMap<String, Repository>,
+    project: &str,
+    repository: &Repository,
+) -> Result<()> {
+    if let Some(owner) = repositories.get(project)
+        && owner.id != repository.id
+    {
+        return Err(crate::failed::repository(format!(
+            "{project} belongs to the {} repository. To let another one deploy it, run `inn os deploy forget-repository {project}` first.",
+            owner.name
+        )));
+    }
+    let other = repositories
+        .iter()
+        .find(|(name, owner)| owner.id == repository.id && *name != project);
+    if let Some((other, _)) = other {
+        return Err(crate::failed::repository(format!(
+            "The {} repository already deploys {other}. If it was renamed, run `inn os deploy forget-repository {other}` to let it deploy {project} instead. {other} keeps running until you remove it.",
+            repository.name
+        )));
+    }
+    Ok(())
+}
+
+pub async fn project_for(server: &Node, token: &str) -> Result<(String, Repository)> {
+    let deployed = server
         .cluster
         .deploy_state()
         .await
         .and_then(|state| state.deployed)
-        .and_then(|deployed| crate::deploy::github_trust(deployed.cluster_file()))
         .ok_or_else(untrusted)?;
+    let trust = crate::deploy::github_trust(deployed.cluster_file()).ok_or_else(untrusted)?;
     let kid = header(token)?.kid;
     let keys = keys(server, &kid).await?;
-    verify(token, &keys, &trust, innos::now())
+    let (project, repository) = verify(token, &keys, &trust, innos::now())?;
+    may_deploy(&deployed.repositories, &project, &repository)?;
+    Ok((project, repository))
 }
 
 fn header(token: &str) -> Result<Header> {
@@ -146,7 +175,12 @@ async fn fetch(server: &Node) -> std::result::Result<Vec<Key>, String> {
     Ok(keys.keys)
 }
 
-pub fn verify(token: &str, keys: &[Key], trust: &GithubTrust, now: u64) -> Result<String> {
+pub fn verify(
+    token: &str,
+    keys: &[Key],
+    trust: &GithubTrust,
+    now: u64,
+) -> Result<(String, Repository)> {
     let header = header(token)?;
     let (signed, signature) = token.rsplit_once('.').ok_or_else(refused)?;
     let key = keys
@@ -191,7 +225,9 @@ pub fn verify(token: &str, keys: &[Key], trust: &GithubTrust, now: u64) -> Resul
     if !crate::services::valid_name(&project) {
         return Err(AppError::Api(StatusCode::FORBIDDEN, "invalid_project"));
     }
-    Ok(project)
+    let id = claims.repository_id.parse().map_err(|_| refused())?;
+    let name = claims.repository;
+    Ok((project, Repository { id, name }))
 }
 
 #[cfg(test)]
@@ -203,7 +239,6 @@ mod tests {
         signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair},
     };
     use serde_json::json;
-    use std::collections::BTreeMap;
 
     fn trust() -> GithubTrust {
         GithubTrust {
@@ -243,7 +278,7 @@ mod tests {
     fn claims(changes: serde_json::Value) -> serde_json::Value {
         let mut claims = json!({
             "iss": ISSUER, "aud": "innos", "exp": 2000, "nbf": 900,
-            "repository": "acme/Shop", "repository_owner": "acme", "repository_owner_id": "7",
+            "repository": "acme/Shop", "repository_id": "42", "repository_owner": "acme", "repository_owner_id": "7",
             "ref": "refs/heads/main",
         });
         for (k, v) in changes.as_object().unwrap() {
@@ -253,11 +288,39 @@ mod tests {
     }
 
     #[test]
+    fn a_project_belongs_to_the_repository_that_first_deployed_it() {
+        let repository = |id, name: &str| Repository {
+            id,
+            name: name.into(),
+        };
+        let owners = BTreeMap::from([("shop".to_owned(), repository(42, "acme/shop"))]);
+        let refused = |project: &str, by: Repository| match may_deploy(&owners, project, &by) {
+            Err(AppError::Failed { code, detail, .. }) => {
+                assert_eq!(code, "wrong_repository");
+                Some(detail)
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(()) => None,
+        };
+        assert_eq!(refused("shop", repository(42, "acme/shop")), None);
+        assert_eq!(refused("shop", repository(42, "renamed/shop")), None);
+        assert_eq!(refused("blog", repository(7, "acme/blog")), None);
+        let taken = refused("shop", repository(7, "other/shop")).unwrap();
+        assert!(taken.contains("belongs to the acme/shop repository"), "{taken}");
+        let renamed = refused("store", repository(42, "acme/store")).unwrap();
+        assert!(renamed.contains("forget-repository shop"), "{renamed}");
+    }
+
+    #[test]
     fn a_trusted_repository_deploys_the_project_named_after_it() {
         let (pair, key) = signer();
         let keys = [key];
         let ok = |changes| verify(&token(&pair, claims(changes)), &keys, &trust(), 1000);
-        assert_eq!(ok(json!({})).unwrap(), "shop");
+        let shop = Repository {
+            id: 42,
+            name: "acme/Shop".into(),
+        };
+        assert_eq!(ok(json!({})).unwrap(), ("shop".to_owned(), shop));
         assert!(matches!(
             ok(
                 json!({ "repository_owner": "other", "repository": "other/shop", "repository_owner_id": "8" })
@@ -269,7 +332,9 @@ mod tests {
             Err(AppError::Api(_, "github_not_trusted"))
         ));
         assert_eq!(
-            ok(json!({ "repository_owner": "renamed", "repository": "renamed/shop" })).unwrap(),
+            ok(json!({ "repository_owner": "renamed", "repository": "renamed/shop" }))
+                .unwrap()
+                .0,
             "shop"
         );
         assert!(matches!(

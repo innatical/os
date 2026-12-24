@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -37,12 +37,23 @@ pub struct Hello {
     pub login_rules: bool,
     #[serde(default)]
     pub leases: bool,
+    #[serde(default)]
+    pub knows: Vec<String>,
+    #[serde(default)]
+    pub reads: Option<bool>,
 }
 
 #[derive(Default)]
 pub(super) struct Peer {
     hello: Option<(Hello, Instant)>,
     failing: Option<Instant>,
+}
+
+#[cfg(test)]
+impl Peer {
+    pub(super) fn hello_mut(&mut self) -> Option<&mut Hello> {
+        self.hello.as_mut().map(|(hello, _)| hello)
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +69,7 @@ impl Cluster {
     pub(super) async fn hello(&self) -> Result<Hello> {
         let running = self.current().await?;
         let leader = running.raft.metrics().borrow_watched().current_leader;
+        let reads = self.read_deploy(&running.shared.borrow().deploy).is_current();
         Ok(Hello {
             node: running.identity.node,
             leader,
@@ -65,7 +77,49 @@ impl Cluster {
             seals: true,
             login_rules: true,
             leases: true,
+            knows: crate::deploy::reading::known(),
+            reads: Some(reads),
         })
+    }
+
+    pub async fn lacking(&self, needs: &BTreeSet<&'static str>) -> Vec<String> {
+        if needs.is_empty() {
+            return Vec::new();
+        }
+        let Some(running) = self.running.read().await.clone() else {
+            return Vec::new();
+        };
+        let me = running.identity.node;
+        let membership = running
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .clone();
+        let heard = self.heard.0.lock().unwrap();
+        membership
+            .nodes()
+            .filter(|(id, _)| **id != me)
+            .filter(|(id, _)| {
+                let hello = heard.get(id).and_then(|peer| peer.hello.as_ref());
+                !hello.is_some_and(|(hello, _)| {
+                    needs
+                        .iter()
+                        .all(|need| hello.knows.iter().any(|known| known == need))
+                })
+            })
+            .map(|(_, member)| member.name.clone())
+            .collect()
+    }
+
+    pub(super) fn reads_deploy(&self, node: u64) -> Option<bool> {
+        let heard = self.heard.0.lock().unwrap();
+        heard
+            .get(&node)
+            .and_then(|peer| peer.hello.as_ref())
+            .filter(|(_, at)| at.elapsed() < ALIVE)
+            .and_then(|(hello, _)| hello.reads)
     }
 
     pub(super) fn heard(&self) -> Vec<Hello> {

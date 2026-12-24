@@ -3681,6 +3681,78 @@ async fn a_service_that_lost_its_compose_file_is_installed_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_file_from_a_newer_server_changes_nothing() {
+    use innos_server::cluster::DeployChange;
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
+    let source = "[services.web]\nimage = \"x\"\nbackups = { every = \"1h\" }\n";
+    let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    let compose = a.dir.join("services/web/compose.yaml");
+    assert!(compose.exists());
+
+    let mut newer = a.cluster.deploy_state().await.unwrap().deployed.unwrap();
+    newer.source = "[services.other]\nimage = \"y\"\nfrom_the_future = true\n".into();
+    newer.services = ["other".to_owned()].into();
+    a.cluster.deploy_change(DeployChange::Apply(newer)).await.unwrap();
+    assert!(!innos_server::deploy::run::round(&a.server).await.unwrap());
+    assert!(compose.exists(), "nothing is removed");
+    let (_, policies) = a.get("/api/backups/policy", &token).await;
+    assert_eq!(policies["services"]["web"]["every_hours"], 1, "{policies}");
+    let (status, view) = a.get("/api/deploy", &token).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let (status, reply) = a.call("POST", "/api/deploy/jobs/report/run", &token, json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"], "deploy_unreadable");
+
+    let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::OK, "a file it can read puts it right: {reply}");
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    assert!(compose.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_can_be_let_go_by_its_repository() {
+    use innos_server::cluster::{DeployChange, Repository};
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
+    let source = "[projects.shop]\n\n[services.web]\nimage = \"x\"\n";
+    a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+    let mut deployed = a.cluster.deploy_state().await.unwrap().deployed.unwrap();
+    let owner = Repository {
+        id: 42,
+        name: "acme/shop".into(),
+    };
+    deployed.repositories.insert("shop".into(), owner);
+    a.cluster.deploy_change(DeployChange::Apply(deployed)).await.unwrap();
+
+    let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let kept = a.cluster.deploy_state().await.unwrap().deployed.unwrap();
+    assert_eq!(kept.repositories["shop"].id, 42, "a new cluster file keeps it");
+
+    let (_, made) = a
+        .call("POST", "/api/dev/tokens", &token, json!({ "name": "ci", "project": "shop" }))
+        .await;
+    let ci = made["secret"].as_str().unwrap().to_owned();
+    let path = "/api/dev/projects/shop/repository";
+    let (status, _) = a.call("DELETE", path, &ci, json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a project can't let itself go");
+    let (_, project) = a.get("/api/dev/projects/shop", &ci).await;
+    assert_eq!(project["repository"], "acme/shop");
+    let (status, reply) = a.call("DELETE", path, &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["repository"], Value::Null);
+    let (status, _) = a.call("DELETE", path, &token, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn projects_deploy_their_own_files() {
     let a = harness().await;
     let token = a.set_up().await;

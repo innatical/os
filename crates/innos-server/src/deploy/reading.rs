@@ -1,0 +1,152 @@
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+
+use super::{Spec, parse_toml};
+use crate::cluster::Deployed;
+
+pub struct Feature {
+    pub name: &'static str,
+    pub used: fn(&Spec) -> bool,
+}
+
+// Every new deploy file key needs an entry, or servers that haven't updated yet can't read the file.
+pub const FEATURES: &[Feature] = &[];
+
+pub fn known() -> Vec<String> {
+    FEATURES.iter().map(|f| f.name.to_owned()).collect()
+}
+
+pub fn needs(spec: &Spec) -> BTreeSet<&'static str> {
+    FEATURES
+        .iter()
+        .filter(|feature| (feature.used)(spec))
+        .map(|feature| feature.name)
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub enum Reading {
+    Nothing,
+    Current(Arc<Spec>),
+    Stale(Arc<Spec>),
+    Unreadable,
+}
+
+impl Reading {
+    pub fn spec(&self) -> Option<&Spec> {
+        match self {
+            Self::Current(spec) | Self::Stale(spec) => Some(spec),
+            Self::Nothing | Self::Unreadable => None,
+        }
+    }
+
+    pub fn or_default(&self) -> Spec {
+        self.spec().cloned().unwrap_or_default()
+    }
+
+    pub fn is_current(&self) -> bool {
+        matches!(self, Self::Nothing | Self::Current(_))
+    }
+}
+
+#[derive(Default)]
+struct Held {
+    source: Option<String>,
+    read: bool,
+    good: Option<Arc<Spec>>,
+}
+
+#[derive(Default)]
+pub struct Book(Mutex<Held>);
+
+impl Book {
+    pub fn read(&self, deployed: Option<&Deployed>) -> Reading {
+        let Some(deployed) = deployed else {
+            return Reading::Nothing;
+        };
+        let mut held = self.0.lock().unwrap();
+        if held.source.as_ref() != Some(&deployed.source) {
+            match parse_toml(&deployed.source) {
+                Ok(spec) => {
+                    held.good = Some(Arc::new(spec));
+                    held.read = true;
+                }
+                Err(problems) => {
+                    held.read = false;
+                    tracing::warn!(
+                        problem = problems.first().map(|p| p.message.as_str()),
+                        "this server can't read the deploy file"
+                    );
+                }
+            }
+            held.source = Some(deployed.source.clone());
+        }
+        match &held.good {
+            Some(spec) if held.read => Reading::Current(spec.clone()),
+            Some(spec) => {
+                let mut spec = Spec::clone(spec);
+                spec.services.retain(|name, _| deployed.services.contains(name));
+                Reading::Stale(Arc::new(spec))
+            }
+            None => Reading::Unreadable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deployed(source: &str, services: &[&str]) -> Deployed {
+        Deployed {
+            source: source.into(),
+            format: "toml".into(),
+            services: services.iter().map(|s| (*s).to_owned()).collect(),
+            applied_at: 1,
+            by: "ada".into(),
+            origin: crate::cluster::Origin::Editor,
+            root: None,
+            projects: Default::default(),
+            claims: Default::default(),
+            repositories: Default::default(),
+        }
+    }
+
+    const OLD: &str = "[services.web]\nimage = \"web\"\nport = 80\ndomains = [\"example.com\"]\nreached_by = [\"api\"]\n\
+                       [services.api]\nimage = \"api\"\n[services.gone]\nimage = \"gone\"\n";
+    const NEWER: &str = "[services.web]\nimage = \"web\"\nfrom_the_future = true\n[services.api]\nimage = \"api\"\n";
+
+    #[test]
+    fn keeps_the_last_file_it_could_read() {
+        let book = Book::default();
+        assert!(matches!(book.read(None), Reading::Nothing));
+        let old = book.read(Some(&deployed(OLD, &["web", "api", "gone"])));
+        assert!(old.is_current());
+        let newer = book.read(Some(&deployed(NEWER, &["web", "api"])));
+        assert!(!newer.is_current());
+        let Reading::Stale(spec) = &newer else {
+            panic!("{newer:?}");
+        };
+        assert_eq!(spec.routes().get("example.com").map(String::as_str), Some("web"));
+        assert_eq!(spec.reachers("web"), Some(["api".to_owned()].into()));
+        assert!(!spec.services.contains_key("gone"));
+        assert!(book.read(Some(&deployed(OLD, &["web", "api", "gone"]))).is_current());
+    }
+
+    #[test]
+    fn says_so_when_it_never_read_one() {
+        let reading = Book::default().read(Some(&deployed(NEWER, &["web", "api"])));
+        assert!(matches!(reading, Reading::Unreadable));
+        assert!(!reading.is_current() && reading.spec().is_none());
+    }
+
+    #[test]
+    fn files_only_need_the_features_they_use() {
+        let spec = parse_toml(OLD).unwrap();
+        assert!(needs(&spec).iter().all(|name| known().iter().any(|k| k == name)));
+        let names = known().into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(names.len(), FEATURES.len(), "each feature has a name of its own");
+    }
+}

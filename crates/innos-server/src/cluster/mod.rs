@@ -17,8 +17,8 @@ mod reach;
 pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use deploy::{
     ProjectFile,
-    About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus, Waiting,
-    Writer,
+    About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus,
+    Repository, Waiting, Writer,
 };
 pub use lease::{LEASE, LEASE_MARGIN};
 pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
@@ -502,6 +502,7 @@ pub struct Cluster {
     outage_since: std::sync::Mutex<Option<std::time::Instant>>,
     leases: Arc<lease::LeaseBook>,
     heard: peers::Heard,
+    specs: crate::deploy::reading::Book,
     lost: std::sync::Mutex<BTreeMap<u64, std::time::Instant>>,
     standby: std::sync::Mutex<peers::Standby>,
     remote: std::sync::OnceLock<Arc<crate::remote::Remote>>,
@@ -647,6 +648,7 @@ impl Cluster {
             outage_since: std::sync::Mutex::default(),
             leases: Arc::default(),
             heard: peers::Heard::default(),
+            specs: Default::default(),
             lost: std::sync::Mutex::default(),
             standby: std::sync::Mutex::default(),
             remote: std::sync::OnceLock::new(),

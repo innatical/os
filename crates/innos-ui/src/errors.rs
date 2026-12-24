@@ -29,6 +29,10 @@ pub fn error_text(error: &api::ApiError) -> String {
             .detail
             .clone()
             .unwrap_or_else(|| "Docker couldn't do that.".into()),
+        "deploy_unreadable" | "servers_behind" | "wrong_repository" => error
+            .detail
+            .clone()
+            .unwrap_or_else(|| "Something went wrong. Try again.".into()),
         "disk_password_failed" => format!(
             "This computer couldn't change who can unlock its disk. {}",
             error.detail.as_deref().unwrap_or_default()

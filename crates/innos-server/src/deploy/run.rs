@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use tokio::time::{interval, sleep};
 
 use super::{
-    Kind, Source, Spec,
+    Kind, Reading, Source, Spec,
     git::Git,
     parse_toml,
     plan::{Held, Installed, Plan, Server as Member, Step, World, plan},
 };
 use crate::{
-    cluster::{About, DeployChange, DeployState, Health, Origin, ReleaseStatus, Waiting},
+    cluster::{About, DeployChange, DeployState, Health, Origin, ReleaseStatus, Repository, Waiting},
     copies::robot,
 };
 use innos::{
@@ -566,13 +566,23 @@ pub fn revisions_at(
         .collect()
 }
 
+async fn all_can_read(server: &Hosted, spec: &Spec) -> Result<()> {
+    let behind = server.cluster.lacking(&super::reading::needs(spec)).await;
+    match behind.is_empty() {
+        true => Ok(()),
+        false => Err(crate::failed::servers_behind(&behind)),
+    }
+}
+
 pub async fn preview(
     server: &Hosted,
     spec: &Spec,
     commit: Option<&str>,
     state: &DeployState,
 ) -> Result<(World, super::plan::Plan)> {
+    all_can_read(server, spec).await?;
     let mut world = world(server).await?;
+    world.default_backups = Some(server.services.store().backup_policy().await?);
     let found = secrets(server, spec).await;
     found.fill(&mut world);
     world.retired = state.retiring(&spec.services.keys().cloned().collect());
@@ -593,6 +603,12 @@ async fn changes(
     }
 }
 
+#[derive(Default)]
+struct Files {
+    projects: BTreeMap<String, crate::cluster::ProjectFile>,
+    repositories: BTreeMap<String, Repository>,
+}
+
 pub async fn release(
     server: &Hosted,
     source: String,
@@ -602,12 +618,15 @@ pub async fn release(
     about: About,
 ) -> Result<()> {
     let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let projects = state
+    let files = state
         .deployed
         .as_ref()
-        .map(|deployed| deployed.projects.clone())
+        .map(|deployed| Files {
+            projects: deployed.projects.clone(),
+            repositories: deployed.repositories.clone(),
+        })
         .unwrap_or_default();
-    publish(server, &state, source, projects, by, origin, about).await
+    publish(server, &state, source, files, by, origin, about).await
 }
 
 pub fn effective(
@@ -663,15 +682,19 @@ pub async fn release_project(
     source: Option<String>,
     by: String,
     rollback_of: Option<u64>,
+    repository: Option<&Repository>,
 ) -> Result<()> {
     let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let (root, mut projects, origin) = match &state.deployed {
+    let (root, mut files, origin) = match &state.deployed {
         Some(deployed) => (
             deployed.cluster_file().to_owned(),
-            deployed.projects.clone(),
+            Files {
+                projects: deployed.projects.clone(),
+                repositories: deployed.repositories.clone(),
+            },
             deployed.origin.clone(),
         ),
-        None if source.is_some() => (String::new(), BTreeMap::new(), Origin::Editor),
+        None if source.is_some() => (String::new(), Files::default(), Origin::Editor),
         None => {
             return Err(AppError::Api(
                 axum::http::StatusCode::CONFLICT,
@@ -685,9 +708,15 @@ pub async fn release_project(
             "invalid_project",
         ));
     }
+    if let Some(repository) = repository {
+        crate::github::may_deploy(&files.repositories, project, repository)?;
+        files
+            .repositories
+            .insert(project.to_owned(), repository.clone());
+    }
     let title = match &source {
         Some(source) => {
-            projects.insert(
+            files.projects.insert(
                 project.to_owned(),
                 crate::cluster::ProjectFile {
                     source: source.clone(),
@@ -698,7 +727,7 @@ pub async fn release_project(
             format!("Deployed {project}")
         }
         None => {
-            projects.remove(project);
+            files.projects.remove(project);
             format!("Removed {project}")
         }
     };
@@ -710,24 +739,29 @@ pub async fn release_project(
         hold: false,
         project: Some(project.to_owned()),
     };
-    publish(server, &state, root, projects, by, origin, about).await
+    publish(server, &state, root, files, by, origin, about).await
 }
 
 async fn publish(
     server: &Hosted,
     state: &DeployState,
     root: String,
-    projects: BTreeMap<String, crate::cluster::ProjectFile>,
+    files: Files,
     by: String,
     origin: Origin,
     about: About,
 ) -> Result<()> {
+    let Files {
+        projects,
+        repositories,
+    } = files;
     let sources = projects
         .iter()
         .map(|(name, file)| (name.clone(), file.source.clone()))
         .collect();
     let merged = super::merge(&root, &sources).map_err(refused)?;
     let spec = parse_toml(&merged).map_err(refused)?;
+    all_can_read(server, &spec).await?;
     let held = state
         .deployed
         .as_ref()
@@ -752,6 +786,7 @@ async fn publish(
         root: (!projects.is_empty()).then_some(root),
         projects,
         claims,
+        repositories,
     };
     server.cluster.apply_deploy(deployed, about).await
 }
@@ -776,12 +811,13 @@ async fn current_seen(server: &Hosted, strict: bool) -> Result<Option<Current>> 
     let Some(state) = server.cluster.deploy_state().await else {
         return Ok(None);
     };
-    let spec = match &state.deployed {
-        Some(deployed) => parse_toml(&deployed.source)
-            .unwrap_or_default()
-            .scaled(&state.scaled),
-        None if state.retired.is_empty() => return Ok(None),
-        None => Spec::default(),
+    let reading = server.cluster.read_deploy(&state);
+    let spec = match &reading {
+        Reading::Nothing if state.retired.is_empty() => return Ok(None),
+        Reading::Nothing => Spec::default(),
+        Reading::Current(spec) => Spec::clone(spec).scaled(&state.scaled),
+        Reading::Stale(spec) if !strict => Spec::clone(spec).scaled(&state.scaled),
+        Reading::Stale(_) | Reading::Unreadable => return Err(crate::failed::unreadable()),
     };
     let mut world = world_seen(server, strict).await?;
     let found = secrets(server, &spec).await;
@@ -1233,7 +1269,7 @@ pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
             "release_not_found",
         ))?;
     if let Some(project) = &target.project {
-        return release_project(server, project, Some(target.source), by, Some(id)).await;
+        return release_project(server, project, Some(target.source), by, Some(id), None).await;
     }
     let from_git = matches!(target.origin, Origin::Git { .. });
     if from_git != state.git.is_some() {
@@ -1341,6 +1377,9 @@ pub async fn keep_databases(server: Node) {
         if let Err(error) = note_offline(&server).await {
             tracing::warn!(%error, "noting servers that are offline");
         }
+        if matches!(server.cluster.deploy_reading().await, Reading::Unreadable) {
+            continue;
+        }
         let now = match current_seen(&server, false).await {
             Ok(Some(now)) => now,
             Ok(None) => continue,
@@ -1425,17 +1464,16 @@ fn explained(error: &AppError) -> String {
 
 /// Carries out what's left of the deploy. True when a release is moving and needs another look right away.
 pub async fn round(server: &Node) -> Result<bool> {
-    if let Some(deployed) = server
-        .cluster
-        .deploy_state()
-        .await
-        .and_then(|state| state.deployed)
-        && let Ok(spec) = parse_toml(&deployed.source)
-    {
-        if let Err(error) = set_up_databases(server, &spec).await {
+    let reading = server.cluster.deploy_reading().await;
+    if !reading.is_current() {
+        server.cluster.hand_to_a_reader().await?;
+        return Ok(false);
+    }
+    if let Some(spec) = reading.spec() {
+        if let Err(error) = set_up_databases(server, spec).await {
             tracing::debug!(%error, "setting up database passwords");
         }
-        keep_backup_policies(server.services.store(), &spec).await?;
+        keep_backup_policies(server.services.store(), spec).await?;
     }
     let Some(mut now) = current(server).await? else {
         server.deployer.activity.lock().unwrap().failures.clear();

@@ -258,11 +258,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     };
     let keys = traffic_keys(server).await.unwrap_or_default();
     let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let spec = state
-        .deployed
-        .as_ref()
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
+    let spec = server.cluster.read_deploy(&state).or_default();
     let mut routes: BTreeMap<String, Route> = traffic
         .sites
         .iter()

@@ -513,13 +513,7 @@ impl Tailscale {
             ),
             Err(error) => tracing::debug!(%error, "listing services for the tailnet"),
         }
-        let spec = self
-            .cluster
-            .deploy_state()
-            .await
-            .and_then(|state| state.deployed)
-            .and_then(|deployed| crate::deploy::parse_toml(&deployed.source).ok())
-            .unwrap_or_default();
+        let spec = self.cluster.deploy_reading().await.or_default();
         for (name, wanted) in &spec.services {
             let shown = matches!(wanted.kind, Kind::Shown);
             let reach = match (&wanted.database, &wanted.source) {

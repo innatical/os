@@ -3,6 +3,7 @@ pub mod container;
 pub mod git;
 pub mod jobs;
 pub mod plan;
+pub mod reading;
 pub mod run;
 pub mod scale;
 
@@ -21,6 +22,7 @@ use crate::{
 pub use crate::databases::accounts::{Access, Rules};
 pub use container::Container;
 pub use jobs::JobSpec;
+pub use reading::Reading;
 
 pub const MAX_COPIES: u8 = 5;
 pub const MAX_SCALE: u8 = 20;

@@ -8,7 +8,11 @@ use std::{
     time::Duration,
 };
 
-use crate::node::{Hosted, Node};
+use crate::{
+    alerts::{Raise, Severity},
+    deploy::Reading,
+    node::{Hosted, Node},
+};
 use hyper_util::rt::TokioIo;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -24,6 +28,8 @@ pub const IMAGE: &str =
 const EVERY: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 const HELD_RETRY: Duration = Duration::from_millis(250);
+const UNREADABLE: &str = "deploy-file";
+const UNREADABLE_FOR: Duration = Duration::from_secs(30);
 const STUB: &str = "innos-mesh-";
 const LOCKED: [&str; 4] = [
     "--cap-drop=ALL",
@@ -52,6 +58,27 @@ type Stubs = Arc<std::sync::Mutex<HashMap<String, IpAddr>>>;
 struct Mesh {
     listening: HashMap<(String, u16), Listening>,
     stub_ips: Stubs,
+    readable: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Reachers {
+    Anyone,
+    Only(BTreeSet<String>),
+    Unknown,
+}
+
+fn reachers(reading: &Reading, service: &str) -> Reachers {
+    let spec = match reading {
+        Reading::Nothing => return Reachers::Anyone,
+        Reading::Current(spec) => spec,
+        Reading::Stale(spec) if spec.services.contains_key(service) => spec,
+        Reading::Stale(_) | Reading::Unreadable => return Reachers::Unknown,
+    };
+    match spec.reachers(service) {
+        Some(only) => Reachers::Only(only),
+        None => Reachers::Anyone,
+    }
 }
 
 pub async fn keep_meshed(server: Node) {
@@ -76,12 +103,34 @@ pub fn script(gateway: IpAddr, forwards: &[(u16, u16)]) -> String {
 }
 
 impl Mesh {
+    async fn note_reading(&mut self, server: &Hosted, reading: &Reading) -> Result<()> {
+        let alerts = &server.services.alerts;
+        if reading.is_current() {
+            if !self.readable {
+                alerts.resolve(UNREADABLE).await?;
+                self.readable = true;
+            }
+            return Ok(());
+        }
+        self.readable = false;
+        let raise = Raise {
+            key: UNREADABLE.into(),
+            kind: "server",
+            severity: Severity::Warn,
+            title: "This server can't read the deploy file".into(),
+            text: "A newer version of innaticalOS probably wrote it. Services keep running as they were, but changes won't reach this server until it's updated.".into(),
+            service: None,
+            server: None,
+        };
+        alerts.raise_after(raise, UNREADABLE_FOR).await
+    }
+
     async fn tick(&mut self, server: &Node) -> Result<()> {
         let state = server.cluster.deploy_state().await.unwrap_or_default();
-        let spec = state
-            .deployed
-            .as_ref()
-            .and_then(|deployed| crate::deploy::parse_toml(&deployed.source).ok());
+        let reading = server.cluster.read_deploy(&state);
+        if let Err(error) = self.note_reading(server, &reading).await {
+            tracing::warn!(%error, "noting whether the deploy file can be read");
+        }
         let wanted: BTreeMap<String, Vec<u16>> = state.ports;
         let stubs = self.stubs(server).await.unwrap_or_default();
         if wanted.is_empty() && stubs.is_empty() && self.listening.is_empty() {
@@ -179,7 +228,8 @@ impl Mesh {
                 .await?;
         }
         let mut networks = server.services.service_networks().await?;
-        for job in spec.iter().flat_map(|spec| spec.jobs.keys()) {
+        let current = reading.spec().filter(|_| reading.is_current());
+        for job in current.into_iter().flat_map(|spec| spec.jobs.keys()) {
             let network = crate::services::service_network(job);
             if networks.contains(job) {
                 continue;
@@ -197,8 +247,7 @@ impl Mesh {
         }
         let mut ips = HashMap::new();
         for service in wanted.keys() {
-            let reachers = spec.as_ref().and_then(|spec| spec.reachers(service));
-            match self.join(server, service, &networks, reachers).await {
+            match self.join(server, service, &networks, reachers(&reading, service)).await {
                 Ok(Some(ip)) => {
                     ips.insert(service.clone(), ip);
                 }
@@ -221,15 +270,19 @@ impl Mesh {
         server: &Hosted,
         service: &str,
         networks: &BTreeSet<String>,
-        reachers: Option<BTreeSet<String>>,
+        reachers: Reachers,
     ) -> Result<Option<IpAddr>> {
         let stub = format!("{STUB}{service}");
         let have = server.services.networks_of(&stub).await?;
+        let ip = have.get(MESH_NETWORK).copied().flatten();
+        let only = match reachers {
+            Reachers::Anyone => None,
+            Reachers::Only(only) => Some(only),
+            Reachers::Unknown => return Ok(ip),
+        };
         let allowed: BTreeSet<String> = networks
             .iter()
-            .filter(|name| {
-                *name == service || reachers.as_ref().is_none_or(|r| r.contains(*name))
-            })
+            .filter(|name| *name == service || only.as_ref().is_none_or(|o| o.contains(*name)))
             .map(|name| crate::services::service_network(name))
             .collect();
         for network in allowed.iter().filter(|n| !have.contains_key(*n)) {
@@ -255,7 +308,7 @@ impl Mesh {
                 .docker(&["network", "disconnect", "--force", network, &stub])
                 .await?;
         }
-        Ok(have.get(MESH_NETWORK).copied().flatten())
+        Ok(ip)
     }
 
     async fn stubs(&self, server: &Hosted) -> Result<HashMap<String, (String, bool)>> {
@@ -463,6 +516,27 @@ async fn carry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deploy::parse_toml;
+
+    #[test]
+    fn a_file_it_cant_read_never_opens_a_service_to_more() {
+        let spec = Arc::new(
+            parse_toml(
+                "[services.api]\nimage = \"a\"\nreached_by = [\"web\"]\n\
+                 [services.web]\nimage = \"w\"\n",
+            )
+            .unwrap(),
+        );
+        let only = || Reachers::Only(["web".to_owned()].into());
+        let current = Reading::Current(spec.clone());
+        let stale = Reading::Stale(spec);
+        assert_eq!(reachers(&current, "api"), only());
+        assert_eq!(reachers(&current, "web"), Reachers::Anyone);
+        assert_eq!(reachers(&stale, "api"), only());
+        assert_eq!(reachers(&stale, "new"), Reachers::Unknown);
+        assert_eq!(reachers(&Reading::Unreadable, "api"), Reachers::Unknown);
+        assert_eq!(reachers(&Reading::Nothing, "api"), Reachers::Anyone);
+    }
 
     #[test]
     fn forwards_each_port_to_its_listener() {

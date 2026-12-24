@@ -261,7 +261,11 @@ impl PolicyEditor {
                         let every_hours = value.parse().unwrap_or(policy.every_hours);
                         let _ = b.update(cx, |this, cx| {
                             this.menu = None;
-                            this.set(BackupPolicy { every_hours, ..policy }, cx);
+                            let hours = match every_hours < 24 && policy.every_hours >= 24 {
+                                true => 24,
+                                false => policy.hours,
+                            };
+                            this.set(BackupPolicy { every_hours, hours, ..policy }, cx);
                         });
                     },
                 ),

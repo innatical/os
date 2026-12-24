@@ -59,7 +59,7 @@ rewind = "7d"
 | --- | --- |
 | `every` | `1h`, `2h`, `4h`, `6h`, `12h`, `1d` or `7d` |
 | `days` | The days backups may start on |
-| `start`, `hours` | When the window opens, in UTC, and how long it stays open |
+| `start`, `hours` | When the window opens, in UTC, and how many hours it stays open. If `every` is shorter than a day, it's open all day unless you set `hours` |
 | `keep` | How many `hourly`, `daily`, `weekly` and `monthly` backups to keep |
 | `rewind` | How far back a Postgres or MySQL database can go to any second |
 | `bucket` | A `keep` and `rewind` for the bucket, like `{ keep = { monthly = 12 }, rewind = "30d" }` |

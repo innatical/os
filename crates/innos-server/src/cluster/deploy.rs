@@ -4,6 +4,7 @@ use openraft::async_runtime::WatchReceiver;
 use serde::{Deserialize, Serialize};
 
 use super::{Cluster, Command, unix_now};
+use crate::deploy::Reading;
 use innos::error::Result;
 
 const QUORUM_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
@@ -39,6 +40,7 @@ pub struct DeployState {
     pub scaled: BTreeMap<String, u8>,
     #[serde(default)]
     pub numbers: BTreeMap<String, BTreeMap<u8, u64>>,
+    #[serde(default)]
     pub jobs: BTreeMap<String, crate::deploy::jobs::JobState>,
 }
 
@@ -136,8 +138,17 @@ pub struct Deployed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub projects: BTreeMap<String, ProjectFile>,    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectFile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub claims: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repositories: BTreeMap<String, Repository>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repository {
+    pub id: u64,
+    pub name: String,
 }
 
 impl Deployed {
@@ -410,6 +421,17 @@ impl DeployState {
 }
 
 impl Cluster {
+    pub fn read_deploy(&self, state: &DeployState) -> Reading {
+        self.specs.read(state.deployed.as_ref())
+    }
+
+    pub async fn deploy_reading(&self) -> Reading {
+        match self.running.read().await.clone() {
+            Some(running) => self.read_deploy(&running.shared.borrow().deploy),
+            None => Reading::Nothing,
+        }
+    }
+
     pub async fn deploy_state(&self) -> Option<DeployState> {
         let running = self.running.read().await.clone()?;
         Some(running.shared.borrow().deploy.clone())
@@ -537,6 +559,7 @@ mod tests {
             root: None,
             projects: BTreeMap::new(),
             claims: BTreeMap::new(),
+            repositories: BTreeMap::new(),
         }
     }
 

@@ -102,6 +102,10 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         )
         .route("/dev/projects/{name}/plan", post(dev_plan_project))
         .route(
+            "/dev/projects/{name}/repository",
+            delete(dev_forget_repository),
+        )
+        .route(
             "/deploy",
             get(deployment).put(apply_deploy).delete(stop_deploy),
         )
@@ -2027,7 +2031,12 @@ async fn deploy_view(state: &Hosted) -> Result<Value> {
         .deploy_state()
         .await
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
-    let (mut plan, items) = match crate::deploy::run::current_view(state).await? {
+    let reading = state.cluster.read_deploy(&deploy);
+    let shown = match reading {
+        crate::deploy::Reading::Unreadable => None,
+        _ => crate::deploy::run::current_view(state).await?,
+    };
+    let (mut plan, items) = match shown {
         Some(now) => {
             let tunnels = crate::project_tunnels::problems(state).await;
             (plan_json(&now.world, &now.plan), items_json(&now, &tunnels))
@@ -2071,11 +2080,7 @@ async fn deploy_view(state: &Hosted) -> Result<Value> {
         }
         None => Value::Null,
     };
-    let spec = deploy
-        .deployed
-        .as_ref()
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
+    let spec = reading.or_default();
     let vaults = service_vaults_json(state, &spec).await?;
     let autoscale = autoscale_json(state, &spec, &activity).await;
     let traffic = traffic_json(state, &spec, &deploy).await;
@@ -2742,13 +2747,11 @@ async fn database_connection(
     _: Admin,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
-    let spec = state
-        .cluster
-        .deploy_state()
-        .await
-        .and_then(|s| s.deployed)
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
+    let reading = state.cluster.deploy_reading().await;
+    if matches!(reading, crate::deploy::Reading::Unreadable) {
+        return Err(crate::failed::unreadable());
+    }
+    let spec = reading.or_default();
     let engine = spec
         .services
         .get(&name)
@@ -2785,13 +2788,11 @@ async fn database_login(
     _: Operator,
     Path((name, login)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
-    let spec = state
-        .cluster
-        .deploy_state()
-        .await
-        .and_then(|s| s.deployed)
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
+    let reading = state.cluster.deploy_reading().await;
+    if matches!(reading, crate::deploy::Reading::Unreadable) {
+        return Err(crate::failed::unreadable());
+    }
+    let spec = reading.or_default();
     let wanted = spec
         .services
         .get(&name)
@@ -2973,10 +2974,14 @@ impl FromRequestParts<Node> for ProjectWriter {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
-        if let Ok(who) = ProjectDeveloper::from_request_parts(parts, state).await {
-            return Ok(Self {
-                project: who.project,
-            });
+        match ProjectDeveloper::from_request_parts(parts, state).await {
+            Ok(who) => {
+                return Ok(Self {
+                    project: who.project,
+                });
+            }
+            Err(error @ AppError::Failed { .. }) => return Err(error),
+            Err(_) => {}
         }
         Admin::from_request_parts(parts, state)
             .await
@@ -3188,7 +3193,7 @@ impl FromRequestParts<Node> for Developer {
 
 pub struct ProjectDeveloper {
     project: Option<String>,
-    github: bool,
+    repository: Option<crate::cluster::Repository>,
 }
 
 impl ProjectDeveloper {
@@ -3208,16 +3213,16 @@ impl FromRequestParts<Node> for ProjectDeveloper {
     async fn from_request_parts(parts: &mut Parts, state: &Node) -> Result<Self> {
         let Token(token) = Token::from_request_parts(parts, state).await?;
         if crate::github::looks_like(&token) {
-            let project = crate::github::project_for(state, &token).await?;
+            let (project, repository) = crate::github::project_for(state, &token).await?;
             return Ok(Self {
                 project: Some(project),
-                github: true,
+                repository: Some(repository),
             });
         }
         match crate::access::dev_token(state.auth.store(), &token).await? {
             Some(project) => Ok(Self {
                 project,
-                github: false,
+                repository: None,
             }),
             None => Err(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated")),
         }
@@ -3372,6 +3377,7 @@ fn project_json(state: &crate::cluster::DeployState, name: &str) -> Value {
         "file": file.map(|f| f.source.clone()),
         "applied_at": file.map(|f| f.applied_at),
         "by": file.map(|f| f.by.clone()),
+        "repository": deployed.and_then(|d| d.repositories.get(name)).map(|r| &r.name),
         "release": release.map(|release| json!({
             "id": release.id,
             "status": release.status,
@@ -3437,11 +3443,19 @@ async fn dev_apply_project(
         return Ok(refused);
     }
     let by = match &who.project {
-        Some(project) if who.github => format!("GitHub Actions in the {project} repository"),
+        Some(project) if who.repository.is_some() => format!("GitHub Actions in the {project} repository"),
         Some(project) => format!("the {project} project token"),
         None => "a developer token".into(),
     };
-    crate::deploy::run::release_project(&state, &name, Some(body.source), by, None).await?;
+    crate::deploy::run::release_project(
+        &state,
+        &name,
+        Some(body.source),
+        by,
+        None,
+        who.repository.as_ref(),
+    )
+    .await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     Ok(Json(project_json(&current, &name)).into_response())
 }
@@ -3451,18 +3465,40 @@ async fn dev_remove_project(
     who: ProjectDeveloper,
     Path(name): Path<String>,
 ) -> Result<Response> {
-    if who.project.is_some() && !who.github {
+    if who.project.is_some() && who.repository.is_none() {
         return Err(AppError::Api(StatusCode::FORBIDDEN, "project_token"));
     }
     who.may(&name)?;
-    let by = if who.github {
+    let by = if who.repository.is_some() {
         format!("GitHub Actions in the {name} repository")
     } else {
         "a developer token".into()
     };
-    crate::deploy::run::release_project(&state, &name, None, by, None).await?;
+    crate::deploy::run::release_project(&state, &name, None, by, None, who.repository.as_ref()).await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     Ok(Json(project_json(&current, &name)).into_response())
+}
+
+async fn dev_forget_repository(
+    State(state): State<AppState>,
+    _: Operator,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    let mut deployed = state
+        .cluster
+        .deploy_state()
+        .await
+        .and_then(|deploy| deploy.deployed)
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "unknown_project"))?;
+    if deployed.repositories.remove(&name).is_none() {
+        return Err(AppError::Api(StatusCode::NOT_FOUND, "no_repository"));
+    }
+    state
+        .cluster
+        .deploy_change(crate::cluster::DeployChange::Apply(deployed))
+        .await?;
+    let current = state.cluster.deploy_state().await.unwrap_or_default();
+    Ok(Json(project_json(&current, &name)))
 }
 
 async fn list_backups(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<Backup>>> {
@@ -3581,6 +3617,9 @@ async fn relayed_error(response: Response) -> AppError {
         "git_failed",
         "database_change_refused",
         "not_the_writer",
+        "deploy_unreadable",
+        "servers_behind",
+        "wrong_repository",
     ];
     if let Some(code) = explained.into_iter().find(|k| *k == code)
         && let Some(detail) = body["detail"].as_str()

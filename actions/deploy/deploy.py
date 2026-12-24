@@ -109,7 +109,7 @@ def main():
             continue
         status, reply = cluster.call("PUT", f"/deploy/projects/{project}/secrets/{name}", {"value": value})
         if status != 200:
-            fail(f"Setting {name} failed ({status}): {reply.get('error', reply)}")
+            fail(f"Setting {name} failed ({status}): {reply.get('detail') or reply.get('error', reply)}")
         print(f"Set {name}")
 
     if os.environ["INNOS_PIN"] == "true":
@@ -117,7 +117,7 @@ def main():
 
     status, reply = cluster.call("PUT", f"/dev/projects/{project}", {"source": source})
     if status != 200:
-        fail(f"The cluster refused the deploy ({status}): {json.dumps(reply)}")
+        fail(f"The cluster refused the deploy ({status}): {reply.get('detail') or json.dumps(reply)}")
     release = (reply.get("release") or {}).get("id")
     print(f"Release {release}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:

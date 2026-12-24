@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    deploy::Spec,
+    deploy::{Reading, Spec},
     entry::{INTERNAL, PROJECT_TUNNEL_LABEL, keep_connector},
     node::Node,
     vaults::{Lookup, ServiceVaults},
@@ -175,12 +175,11 @@ async fn round(server: &Node, memory: &mut Memory) {
     let Some(traffic) = server.cluster.traffic_state().await else {
         return;
     };
-    let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let spec = state
-        .deployed
-        .as_ref()
-        .and_then(|d| crate::deploy::parse_toml(&d.source).ok())
-        .unwrap_or_default();
+    let reading = server.cluster.deploy_reading().await;
+    if matches!(reading, Reading::Unreadable) {
+        return;
+    }
+    let spec = reading.or_default();
     let groups = wanted(&spec);
     let cluster = server
         .cluster
@@ -197,7 +196,7 @@ async fn round(server: &Node, memory: &mut Memory) {
             None => memory.say(&format!("{key} token"), Err(missing_token(&group.secret))),
         }
     }
-    if server.cluster.leading().await {
+    if reading.is_current() && server.cluster.leading().await {
         reconcile(server, &cluster, &groups, &tokens, memory).await;
     }
     let me = server.cluster.me().await;

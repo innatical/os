@@ -653,13 +653,12 @@ async fn round(server: &Node, alerted: &mut BTreeMap<String, String>) -> Result<
     let Some(state) = server.cluster.deploy_state().await else {
         return Ok(());
     };
-    let (spec, since) = match &state.deployed {
-        Some(deployed) => (
-            super::parse_toml(&deployed.source).unwrap_or_default(),
-            deployed.applied_at,
-        ),
-        None => (Spec::default(), u64::MAX),
-    };
+    let reading = server.cluster.read_deploy(&state);
+    if !reading.is_current() {
+        return Ok(());
+    }
+    let spec = reading.or_default();
+    let since = state.deployed.as_ref().map_or(u64::MAX, |d| d.applied_at);
     if spec.jobs.is_empty() && state.jobs.is_empty() {
         return Ok(());
     }

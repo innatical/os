@@ -9,11 +9,13 @@ use innos::{config::BackupSetup, error::Result};
 const EVERY: Duration = Duration::from_secs(10);
 const TAILSCALE_DONE: &str = "tailscale-provisioned";
 const BACKUPS_DONE: &str = "backups-provisioned";
+const WEBHOOK_DONE: &str = "alert-webhook-provisioned";
 
 pub struct Provision {
     pub tailscale_auth_key: Option<String>,
     pub entry: bool,
     pub backups: Option<BackupSetup>,
+    pub alert_webhook: Option<String>,
     pub clustered: bool,
 }
 
@@ -25,7 +27,14 @@ pub async fn keep_provisioned(server: Node, mut wanted: Provision) {
         if let Err(error) = connect_backups(&server, &mut wanted).await {
             tracing::warn!(%error, "connecting the backup bucket from the config");
         }
-        if wanted.tailscale_auth_key.is_none() && !wanted.entry && wanted.backups.is_none() {
+        if let Err(error) = set_alert_webhook(&server, &mut wanted).await {
+            tracing::warn!(%error, "setting the alert webhook from the config");
+        }
+        if wanted.tailscale_auth_key.is_none()
+            && !wanted.entry
+            && wanted.backups.is_none()
+            && wanted.alert_webhook.is_none()
+        {
             return;
         }
         tokio::time::sleep(EVERY).await;
@@ -68,6 +77,25 @@ async fn connect_backups(server: &Node, wanted: &mut Provision) -> Result<()> {
         std::fs::write(&done, "")?;
     }
     wanted.backups = None;
+    Ok(())
+}
+
+async fn set_alert_webhook(server: &Node, wanted: &mut Provision) -> Result<()> {
+    let Some(url) = &wanted.alert_webhook else {
+        return Ok(());
+    };
+    let done = server.data_dir.join(WEBHOOK_DONE);
+    if !done.exists() {
+        if wanted.clustered && !server.cluster.in_cluster() {
+            return Ok(());
+        }
+        let alerts = &server.services.alerts;
+        if alerts.webhook().await?.is_none() {
+            alerts.set_webhook(Some(url.trim())).await?;
+        }
+        std::fs::write(&done, "")?;
+    }
+    wanted.alert_webhook = None;
     Ok(())
 }
 

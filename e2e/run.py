@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Runs innos end to end: python3 e2e/run.py [suite[:layout] ...], or --list to see them all.
 
---list --quick     what a pull request runs: one layout for each suite
+changed            instead of suites: what changed or failed since it last passed on GitHub
+changed=<ref>      what changed since a commit
+--quick            one layout for each suite
 --only=<text>      only scenarios with this in their title
 INNOS_E2E_KEEP=1   leave the servers up afterwards
 INNOS_E2E_IMAGE    the server image (docker/drill.sh build makes innos-drill)
@@ -20,6 +22,7 @@ sys.dont_write_bytecode = True
 os.chdir(Path(__file__).parent.parent)
 
 from bed import Bed, say
+from changed import affected
 from layouts import LAYOUTS
 
 SUITES = sorted(p.stem for p in (Path(__file__).parent / "suites").glob("[a-z]*.py"))
@@ -34,6 +37,22 @@ def plan(quick=False):
         return every
     kept = lambda suite, layout: layout in QUICK.get(suite, ("pair",)) or "pair" not in importlib.import_module(f"suites.{suite}").LAYOUTS
     return [name for name in every if kept(*name.split(":"))]
+
+
+def choose(wanted, quick=False):
+    every = plan(quick)
+    chosen = set()
+    for want in wanted or ["all"]:
+        if want == "all":
+            found = every
+        elif want.split("=")[0] == "changed":
+            found = affected(every, plan(quick=True), want.partition("=")[2])
+        else:
+            found = [p for p in every if want in (p, p.split(":")[0])]
+            if not found:
+                sys.exit(f"nothing matches {want}; pick from {every}")
+        chosen.update(found)
+    return [p for p in every if p in chosen]
 
 
 def run(suite, layout, only):
@@ -78,16 +97,11 @@ def run(suite, layout, only):
 
 def main():
     args = sys.argv[1:]
+    chosen = choose([a for a in args if not a.startswith("--")], "--quick" in args)
     if "--list" in args:
-        names = [a for a in args if not a.startswith("--")]
-        print(json.dumps([p for p in plan("--quick" in args and not names) if not names or p in names or p.split(":")[0] in names]))
+        print(json.dumps(chosen))
         return
     only = next((a.removeprefix("--only=") for a in args if a.startswith("--only=")), None)
-    wanted = [a for a in args if not a.startswith("--")]
-    everything = plan()
-    chosen = [p for p in everything if not wanted or any(p == w or p.split(":")[0] == w for w in wanted)]
-    if not chosen:
-        sys.exit(f"nothing matches {wanted}; pick from {everything}")
     failed = []
     summary = []
     for name in chosen:

@@ -142,11 +142,16 @@ docker/drill.sh build                       # the server image, from your code
 python3 e2e/run.py --list                   # every suite and layout
 python3 e2e/run.py loss:five databases      # one layout, or every layout of a suite
 python3 e2e/run.py deploys:pair --only=rolling
+python3 e2e/run.py --list changed           # what your changes since each suite last passed on GitHub affect
+just e2e                                    # run those on GitHub, for the branch as pushed
+just e2e loss engines:pair                  # run only these on GitHub
 ```
+
+`e2e/changed.py` says which suites test which files. A change that could affect anything runs the short set. Add a line there when you add a file or a suite.
 
 When a scenario fails, its logs go to `target/e2e-logs`. Set `INNOS_E2E_KEEP=1` to leave the servers running so you can look around.
 
-Pull requests run a short set, and everything runs each night. A full release of the server isn't published until everything passes. Betas skip these tests.
+Pull requests run the part of the short set that their changes affect, and everything runs each night. A full release of the server isn't published until everything passes. Betas skip these tests.
 
 `e2e/install.sh` tests `install.sh` on the machine you run it on, so only use it on one you can throw away.
 

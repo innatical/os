@@ -130,9 +130,11 @@ def change(bed):
 
 @scenario("a wrong fingerprint and a wrong token are refused")
 def refused(bed):
-    done = subprocess.run([shutil.which("terraform") or shutil.which("tofu"), "plan", "-input=false"], cwd=bed.folder, capture_output=True, text=True, timeout=120,
-                          env={**os.environ, "INNOS_TOKEN": bed.token, "TF_VAR_server": f"https://127.0.0.1:{bed.main.port}", "TF_VAR_fingerprint": "ab" * 32, "TF_VAR_greeting": "x", "TF_VAR_copies": "1"})
-    check(done.returncode == 1, "it trusted a server with another certificate")
+    right = {"INNOS_TOKEN": bed.token, "TF_VAR_fingerprint": bed.main.sh("innos fingerprint")}
+    for what, wrong in (("another certificate", {"TF_VAR_fingerprint": "ab" * 32}), ("a wrong token", {"INNOS_TOKEN": "innd_" + "x" * 40})):
+        done = subprocess.run([shutil.which("terraform") or shutil.which("tofu"), "plan", "-input=false"], cwd=bed.folder, capture_output=True, text=True, timeout=120,
+                              env={**os.environ, **right, **wrong, "TF_VAR_server": f"https://127.0.0.1:{bed.main.port}", "TF_VAR_greeting": "x", "TF_VAR_copies": "1"})
+        check(done.returncode == 1, f"it planned with {what}")
 
 
 @scenario("destroying takes the services away")

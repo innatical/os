@@ -610,13 +610,12 @@ impl Services {
 
     async fn set_generation(&self, name: &str, generation: Option<u64>) -> Result<()> {
         let path = self.service_dir(name)?.join(GENERATION_FILE);
-        if fs::try_exists(&path).await? {
-            fs::remove_file(&path).await?;
-        }
         match generation {
-            Some(generation) => Ok(write_private(&path, &generation.to_string()).await?),
-            None => Ok(()),
+            Some(generation) => write_private(&path, &generation.to_string()).await?,
+            None if fs::try_exists(&path).await? => fs::remove_file(&path).await?,
+            None => {}
         }
+        Ok(())
     }
 
     async fn change_admin(
@@ -1206,12 +1205,21 @@ impl Services {
         let dir = self.service_dir(name)?;
         let _guard = self.lock(name).await;
         fs::create_dir_all(&self.dir).await?;
-        match fs::create_dir(&dir).await {
+        let leftover = match fs::create_dir(&dir).await {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(AppError::Api(StatusCode::CONFLICT, "service_exists"));
+                for file in [COMPOSE_FILE, PREVIOUS_FILE] {
+                    if fs::try_exists(dir.join(file)).await? {
+                        return Err(AppError::Api(StatusCode::CONFLICT, "service_exists"));
+                    }
+                }
+                tracing::warn!(service = name, "installing into a folder that lost its compose file");
+                true
             }
-            result => result?,
-        }
+            result => {
+                result?;
+                false
+            }
+        };
         let saved = self.access(name).await?;
         let access = ServiceAccess {
             local: local && screen.is_none(),
@@ -1231,7 +1239,12 @@ impl Services {
             Err(error) => Err(error),
         };
         if installed.is_err() {
-            fs::remove_dir_all(&dir).await?;
+            let compose = dir.join(COMPOSE_FILE);
+            if !leftover {
+                fs::remove_dir_all(&dir).await?;
+            } else if fs::try_exists(&compose).await? {
+                fs::remove_file(&compose).await?;
+            }
             self.store.forget_service(name).await?;
         }
         installed
@@ -1554,7 +1567,6 @@ impl Services {
         {
             self.change_admin(name, from, to).await?;
         }
-        fs::remove_file(&path).await?;
         write_private(&path, compose).await?;
         let applied = async {
             self.compose(name, &["config", "--quiet"]).await?;
@@ -1584,7 +1596,6 @@ impl Services {
         }
         .await;
         if applied.is_err() {
-            fs::remove_file(&path).await?;
             write_private(&path, &previous).await?;
             if let Err(error) = self
                 .compose(name, &["up", "--detach", "--remove-orphans"])
@@ -1652,8 +1663,8 @@ impl Services {
             fs::remove_file(&previous).await?;
         }
         fs::rename(&current, &previous).await?;
-        write_private(&current, &compose).await?;
         let switched = async {
+            write_private(&current, &compose).await?;
             self.compose(name, &["config", "--quiet"]).await?;
             self.contained(name).await?;
             self.match_mode(name, &dir).await?;
@@ -1674,7 +1685,6 @@ impl Services {
         .await;
         if let Err(error) = switched {
             job.step("restoring");
-            fs::remove_file(&current).await?;
             fs::rename(&previous, &current).await?;
             if let Err(error) = self.restore(name, &dir, running).await {
                 tracing::warn!(%error, service = name, "going back to the previous version");
@@ -2185,14 +2195,33 @@ async fn registry_login(dir: &Path) -> Result<Option<PathBuf>> {
 
 async fn write_private(path: &Path, content: &str) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .await?;
-    file.write_all(content.as_bytes()).await?;
-    file.sync_all().await
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    match fs::remove_file(&part).await {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = async {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)
+            .await?;
+        file.write_all(content.as_bytes()).await?;
+        file.sync_all().await?;
+        fs::rename(&part, path).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = fs::remove_file(&part).await;
+        return written;
+    }
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir).await?.sync_all().await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

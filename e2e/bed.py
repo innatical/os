@@ -23,6 +23,7 @@ PYTHON = "python:3.14-alpine"
 BUSYBOX = "busybox:1.37"
 USER, PASSWORD = "ada", "innos-e2e-password"
 ACCESS, SECRET = "e2e-access", "e2e-secret-key"
+RETRIED_FOR = 90
 SERVERS = ("witness", "one", "two")
 
 # Starts innos again when it dies, like systemd does.
@@ -407,9 +408,17 @@ class Bed:
         return next(r for r in self.view(via)["history"] if r["id"] == id)
 
     def finished(self, id, seconds=420, via=None):
+        failing = None
+
         def done():
+            nonlocal failing
             release = self.release(id, via)
-            check(release["status"] != "failed", f"release {id} failed: {release['error']}")
+            if release["status"] == "failed":
+                failing = failing or time.monotonic()
+                if time.monotonic() - failing > RETRIED_FOR:
+                    raise Stopped(f"release {id} failed: {release['error']}")
+                raise Failed(f"release {id} failed: {release['error']}")
+            failing = None
             return release if release["status"] == "done" else None
         return until(f"release {id} to finish", done, seconds)
 

@@ -49,6 +49,13 @@ pub struct Writer {
     pub took_over_from: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Urgent {
+    release: Option<u64>,
+    hurry: BTreeSet<String>,
+    writers: BTreeMap<String, Writer>,
+}
+
 pub const HISTORY: usize = 30;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -243,6 +250,14 @@ impl DeployState {
             .collect()
     }
 
+    fn urgent(&self) -> Urgent {
+        Urgent {
+            release: self.history.last().map(|r| r.id),
+            hurry: self.hurry.clone(),
+            writers: self.writers.clone(),
+        }
+    }
+
     pub fn live(&self) -> Option<&Release> {
         self.history
             .iter()
@@ -398,6 +413,30 @@ impl Cluster {
     pub async fn deploy_state(&self) -> Option<DeployState> {
         let running = self.running.read().await.clone()?;
         Some(running.shared.borrow().deploy.clone())
+    }
+
+    pub async fn urgent(&self) -> Option<Urgent> {
+        let running = self.running.read().await.clone()?;
+        let urgent = running.shared.borrow().deploy.urgent();
+        Some(urgent)
+    }
+
+    /// Returns once something changed since `seen` that shouldn't wait for the next look.
+    pub async fn urgent_change(&self, seen: &Option<Urgent>) {
+        loop {
+            let running = self.running.read().await.clone();
+            if let Some(running) = running {
+                let mut shared = running.shared.clone();
+                let changed = shared
+                    .wait_for(|shared| Some(shared.deploy.urgent()) != *seen)
+                    .await
+                    .is_ok();
+                if changed {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
     }
 
     pub async fn apply_deploy(&self, deployed: Deployed, about: About) -> Result<()> {

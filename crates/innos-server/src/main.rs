@@ -338,6 +338,7 @@ fn hosting(
             tailscale_auth_key: config.tailscale_auth_key.clone(),
             entry: config.entry && !config.witness,
             backups: config.backups.clone(),
+            alert_webhook: config.alert_webhook.clone(),
             clustered: config.cluster.is_some(),
         },
     ));

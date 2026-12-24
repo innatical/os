@@ -32,6 +32,8 @@ use crate::{
 };
 
 const EVERY: Duration = Duration::from_secs(15);
+const STEP_RETRY: Duration = Duration::from_secs(15);
+const STEP_RETRY_CAP: Duration = Duration::from_secs(10 * 60);
 const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
 const ACCOUNTS_EVERY: Duration = Duration::from_secs(10 * 60);
 
@@ -52,6 +54,40 @@ pub struct Pulled {
     pub error: Option<String>,
 }
 
+#[derive(Default)]
+struct Failing {
+    release: Option<u64>,
+    steps: BTreeMap<String, (Step, u32, Instant)>,
+}
+
+impl Failing {
+    fn start(&mut self, release: Option<u64>, steps: &[Step], now: Instant) {
+        self.steps.retain(|_, (step, ..)| steps.contains(step));
+        if self.release != release {
+            self.release = release;
+            for (_, _, until) in self.steps.values_mut() {
+                *until = now;
+            }
+        }
+    }
+
+    fn waits(&self, step: &Step, now: Instant) -> bool {
+        self.steps
+            .get(step.service())
+            .is_some_and(|(failed, _, until)| failed == step && now < *until)
+    }
+
+    fn note(&mut self, step: &Step, now: Instant) {
+        let tries = match self.steps.get(step.service()) {
+            Some((failed, tries, _)) if failed == step => tries + 1,
+            _ => 1,
+        };
+        let wait = (STEP_RETRY * 2u32.pow(tries.min(10) - 1)).min(STEP_RETRY_CAP);
+        self.steps
+            .insert(step.service().to_owned(), (step.clone(), tries, now + wait));
+    }
+}
+
 type Retries = BTreeMap<(String, u64), (u32, Instant)>;
 
 #[derive(Default)]
@@ -61,6 +97,7 @@ pub struct Deployer {
     seeding: Arc<Mutex<BTreeSet<(String, u64)>>>,
     drifting: Mutex<BTreeMap<(String, u64), Instant>>,
     retry: Arc<Mutex<Retries>>,
+    failing: Mutex<Failing>,
     activity: Mutex<Activity>,
     accounts: Mutex<BTreeMap<String, (String, Instant)>>,
     generations: Mutex<BTreeMap<String, u64>>,
@@ -1227,11 +1264,21 @@ pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
 
 pub async fn keep_deployed(server: Node) {
     let mut tick = interval(EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pulled: Option<Instant> = None;
+    let mut seen = None;
+    let mut again = false;
     loop {
-        tick.tick().await;
+        if !again {
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = server.cluster.urgent_change(&seen) => {}
+            }
+        }
+        seen = server.cluster.urgent().await;
         if !server.cluster.leading().await {
             pulled = None;
+            again = false;
             continue;
         }
         let before = server.deployer.shown();
@@ -1241,13 +1288,20 @@ pub async fn keep_deployed(server: Node) {
                 tracing::warn!(%error, "checking the deploy repository");
             }
         }
-        if let Err(error) = round(&server).await {
-            tracing::warn!(%error, "keeping services as deployed");
-        }
+        again = match round(&server).await {
+            Ok(moving) => moving && !again,
+            Err(error) => {
+                tracing::warn!(%error, "keeping services as deployed");
+                false
+            }
+        };
         server.deployer.tell_if_changed(&before);
     }
 }
 
+const UNREACHED_FOR: Duration = Duration::from_secs(2 * 60);
+const STOPPED_FOR: Duration = Duration::from_secs(60);
+const ALERT_TEXT: usize = 1000;
 const OFFLINE_AFTER: Duration = Duration::from_secs(2 * 60);
 
 async fn note_offline(server: &Node) -> Result<()> {
@@ -1320,7 +1374,57 @@ pub async fn keep_backup_policies(store: &innos::store::Store, spec: &Spec) -> R
     Ok(())
 }
 
-pub async fn round(server: &Node) -> Result<()> {
+async fn note_services(server: &Node, now: Option<&Current>, quiet: &BTreeSet<String>) {
+    use crate::alerts::{Raise, Severity};
+    let mut still = BTreeSet::new();
+    let failures = server.deployer.activity().failures;
+    for (service, error) in failures.iter().filter(|(service, _)| !quiet.contains(*service)) {
+        let explained = server.deployer.failing.lock().unwrap().steps.contains_key(service);
+        let after = if explained { Duration::ZERO } else { UNREACHED_FOR };
+        let raise = Raise {
+            key: format!("cluster:service:{service}:deploy"),
+            kind: "service",
+            severity: Severity::Bad,
+            title: format!("{service} couldn't be deployed"),
+            text: error.chars().take(ALERT_TEXT).collect(),
+            service: Some(service),
+            server: None,
+        };
+        note(server, &mut still, after, raise).await;
+    }
+    for step in now.into_iter().flat_map(|now| &now.plan.steps) {
+        let (Step::Start { service, on }, Some(now)) = (step, now) else {
+            continue;
+        };
+        if quiet.contains(service) || failures.contains_key(service) {
+            continue;
+        }
+        let name = named(now, *on);
+        let raise = Raise {
+            key: format!("cluster:service:{service}:stopped:{on}"),
+            kind: "service",
+            severity: Severity::Bad,
+            title: format!("{service} keeps stopping on {name}"),
+            text: "It's started again each time, but it doesn't stay running. Its logs may say why.".into(),
+            service: Some(service),
+            server: Some(name),
+        };
+        note(server, &mut still, STOPPED_FOR, raise).await;
+    }
+    if let Err(error) = server.services.alerts.keep_only("cluster:service:", &still).await {
+        tracing::warn!(%error, "resolving service alerts");
+    }
+}
+
+fn explained(error: &AppError) -> String {
+    match error {
+        AppError::Failed { detail, shown: true, .. } => detail.clone(),
+        error => error.to_string(),
+    }
+}
+
+/// Carries out what's left of the deploy. True when a release is moving and needs another look right away.
+pub async fn round(server: &Node) -> Result<bool> {
     if let Some(deployed) = server
         .cluster
         .deploy_state()
@@ -1335,7 +1439,8 @@ pub async fn round(server: &Node) -> Result<()> {
     }
     let Some(mut now) = current(server).await? else {
         server.deployer.activity.lock().unwrap().failures.clear();
-        return Ok(());
+        note_services(server, None, &BTreeSet::new()).await;
+        return Ok(false);
     };
     {
         let mut activity = server.deployer.activity.lock().unwrap();
@@ -1455,13 +1560,31 @@ pub async fn round(server: &Node) -> Result<()> {
         }
         any
     };
+    let release = now.state.live().map(|r| r.id);
+    let mut steps = now.plan.steps.clone();
+    {
+        let mut failing = server.deployer.failing.lock().unwrap();
+        failing.start(release, &steps, Instant::now());
+        steps.sort_by_key(|step| failing.steps.contains_key(step.service()));
+    }
     let mut failed: BTreeSet<String> = BTreeSet::new();
-    for step in now.plan.steps.clone() {
+    let mut waiting: BTreeSet<String> = BTreeSet::new();
+    let mut quiet: BTreeSet<String> = held.keys().cloned().collect();
+    let mut worked = false;
+    for step in steps {
+        if server.deployer.failing.lock().unwrap().waits(&step, Instant::now()) {
+            waiting.insert(step.service().to_owned());
+        }
         if failed.contains(step.service())
+            || waiting.contains(step.service())
             || super::jobs::holds(&held, &step)
             || !server.cluster.leading().await
         {
             continue;
+        }
+        let latest = server.cluster.deploy_state().await;
+        if latest.as_ref().and_then(|s| s.live()).map(|r| r.id) != release {
+            return Ok(true);
         }
         let text = step.describe(&now.world);
         tracing::info!(step = text, "deploying");
@@ -1470,21 +1593,32 @@ pub async fn round(server: &Node) -> Result<()> {
         server.deployer.working_on(None);
         {
             let mut activity = server.deployer.activity.lock().unwrap();
+            let mut failing = server.deployer.failing.lock().unwrap();
             match result {
                 Ok(()) => {
+                    worked = true;
+                    failing.steps.remove(step.service());
                     activity.failures.remove(step.service());
                 }
                 Err(error) => {
                     tracing::warn!(%error, step = text, "a deploy step failed");
+                    match &error {
+                        AppError::Failed { shown: true, .. } => failing.note(&step, Instant::now()),
+                        AppError::Api(_, "busy") => {
+                            quiet.insert(step.service().to_owned());
+                        }
+                        _ => {}
+                    }
                     activity
                         .failures
-                        .insert(step.service().to_owned(), format!("{text}: {error}"));
+                        .insert(step.service().to_owned(), format!("{text}: {}", explained(&error)));
                     failed.insert(step.service().to_owned());
                 }
             }
         }
         sleep(Duration::from_millis(200)).await;
     }
+    note_services(server, Some(&now), &quiet).await;
     if let Some(live) = now.state.live() {
         let error = server
             .deployer
@@ -1508,8 +1642,9 @@ pub async fn round(server: &Node) -> Result<()> {
             }
             _ => {}
         }
+        return Ok(worked && live.status == ReleaseStatus::Deploying);
     }
-    Ok(())
+    Ok(false)
 }
 
 const DRIFT: Duration = Duration::from_secs(45);
@@ -2036,7 +2171,7 @@ async fn keep_writers_noting(
                             let tries =
                                 retry.get(&(service.clone(), follower)).map_or(0, |(n, _)| *n) + 1;
                             let wait =
-                                Duration::from_secs(30 * 2u64.pow(tries.min(6))).min(RETRY_CAP);
+                                (STEP_RETRY * 2u32.pow(tries.min(10) - 1)).min(RETRY_CAP);
                             retry.insert((service.clone(), follower), (tries, Instant::now() + wait));
                         }
                     }
@@ -2108,6 +2243,37 @@ pub async fn switch_writer(server: &Hosted, service: &str, to: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_step_waits_longer_each_time_and_a_new_release_tries_it_again() {
+        let update = |service: &str, revision: &str| Step::Update {
+            service: service.into(),
+            on: 1,
+            revision: Some(revision.into()),
+        };
+        let (broken, fixed) = (update("web", "a"), update("web", "b"));
+        let start = Instant::now();
+        let mut failing = Failing::default();
+        failing.start(Some(1), std::slice::from_ref(&broken), start);
+        assert!(!failing.waits(&broken, start));
+        failing.note(&broken, start);
+        assert!(failing.waits(&broken, start + STEP_RETRY / 2));
+        assert!(!failing.waits(&broken, start + STEP_RETRY));
+        assert!(!failing.waits(&update("api", "a"), start), "others go ahead");
+        assert!(!failing.waits(&fixed, start), "a fix doesn't wait");
+        failing.note(&broken, start);
+        assert!(failing.waits(&broken, start + STEP_RETRY));
+        for _ in 0..40 {
+            failing.note(&broken, start);
+        }
+        assert!(!failing.waits(&broken, start + STEP_RETRY_CAP));
+        failing.start(Some(1), std::slice::from_ref(&broken), start);
+        assert!(failing.waits(&broken, start));
+        failing.start(Some(2), std::slice::from_ref(&broken), start);
+        assert!(!failing.waits(&broken, start), "deploying again tries right away");
+        failing.start(Some(2), &[fixed], start);
+        assert!(failing.steps.is_empty());
+    }
 
     #[test]
     fn a_cut_off_writer_is_read_only_before_a_standby_takes_over() {

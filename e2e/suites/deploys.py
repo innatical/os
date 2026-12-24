@@ -122,8 +122,24 @@ def bad_update(bed):
     release = bed.deploy(broken, wait=False)
     until("the failure to be reported", lambda: "web" in bed.view()["activity"]["failures"] or bed.release(release["id"])["status"] == "failed", 240)
     ask(bed, "client", "http://web.innos:8080/", want="two")
+    until("the alert to say why", lambda: any(a["key"] == "cluster:service:web:deploy" and "didn't stay running" in a["text"] for a in bed.alerts()), 30)
+    bed.deploy(broken + client("bystander"), wait=False)
+    until("another service to go ahead of the broken one", lambda: bed.where("bystander"), 60)
     bed.deploy(web(text="fixed") + client())
     ask(bed, "client", "http://web.innos:8080/", want="fixed")
+    until("the alert to resolve", lambda: not any(a["service"] == "web" for a in bed.alerts()), 60)
+
+
+@scenario("a service whose compose file is lost is installed again with its data")
+def lost_file(bed):
+    before = web(text="fixed") + client()
+    bed.deploy(before + client("store", extra='volumes = { data = "/data" }'))
+    where = bed.where("store")[0]
+    where.inside("store", "echo kept > /data/x")
+    where.sh("rm /var/lib/innos/services/store/compose.yaml")
+    until("it to be installed again", lambda: where.sh("ls /var/lib/innos/services/store/compose.yaml", check=False), 60)
+    until("its data to be there", lambda: where.inside("store", "cat /data/x") == "kept", 60)
+    bed.deploy(before)
 
 
 @scenario("an image that doesn't exist is reported and the next deploy recovers")

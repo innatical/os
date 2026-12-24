@@ -273,7 +273,7 @@ async fn harness_with(api_url: &str) -> Harness {
             cluster: cluster.clone(),
         }),
         vaults,
-        linux: Default::default(),
+        linux: innos::linux::Linux::new(cloud.clone()),
         auth: Auth::new(store.clone(), &dir, stub_accounts(&dir))
             .await
             .unwrap(),
@@ -1939,6 +1939,7 @@ async fn the_config_connects_the_backup_bucket_once() {
             }))
             .unwrap(),
         ),
+        alert_webhook: None,
         clustered,
     };
     let waiting = keep_provisioned(server.server.clone(), wanted(true));
@@ -1966,6 +1967,34 @@ async fn the_config_connects_the_backup_bucket_once() {
     keep_provisioned(server.server.clone(), wanted(false)).await;
     let (_, view) = server.get("/api/backups/offsite", &token).await;
     assert_eq!(view["target"], Value::Null, "stays disconnected");
+}
+
+#[tokio::test]
+async fn the_config_sets_the_alert_webhook_once() {
+    use innos_server::provision::{Provision, keep_provisioned};
+    let server = harness().await;
+    let token = server.set_up().await;
+    let wanted = |clustered| Provision {
+        tailscale_auth_key: None,
+        entry: false,
+        backups: None,
+        alert_webhook: Some("https://hooks.example.com/innos\n".into()),
+        clustered,
+    };
+    let waiting = keep_provisioned(server.server.clone(), wanted(true));
+    assert!(tokio::time::timeout(Duration::from_millis(300), waiting).await.is_err());
+    let (_, view) = server.get("/api/alerts/webhook", &token).await;
+    assert_eq!(view["url"], Value::Null, "waits for the cluster");
+
+    keep_provisioned(server.server.clone(), wanted(false)).await;
+    let (_, view) = server.get("/api/alerts/webhook", &token).await;
+    assert_eq!(view["url"], "https://hooks.example.com/innos");
+
+    let (status, _) = server.call("DELETE", "/api/alerts/webhook", &token, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    keep_provisioned(server.server.clone(), wanted(false)).await;
+    let (_, view) = server.get("/api/alerts/webhook", &token).await;
+    assert_eq!(view["url"], Value::Null, "stays removed");
 }
 
 #[tokio::test]
@@ -3596,6 +3625,59 @@ async fn databases_get_a_password_and_hand_their_address_to_services() {
         "services get their own database: {compose}"
     );
     assert!(compose.contains("\"PGHOST\": \"main.innos\""), "{compose}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_service_waits_and_says_why_without_holding_up_others() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
+    let calls = || fs::read_to_string(a.dir.join("calls")).unwrap_or_default();
+    let tried = || calls().lines().filter(|l| l.contains("innos-bad ") && l.contains(" config --quiet")).count();
+    let deploy = async |source: &str| {
+        let (status, reply) = a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        innos_server::deploy::run::round(&a.server).await.unwrap();
+    };
+    let bad = "[services.bad]\nimage = \"broken\"\n";
+    deploy(bad).await;
+    assert_eq!(tried(), 1);
+    let (_, view) = a.get("/api/deploy", &token).await;
+    assert_eq!(view["history"][0]["status"], "failed", "{view}");
+    assert!(view["history"][0]["error"].as_str().unwrap().contains("bad compose file"), "{view}");
+    let (_, alerts) = a.get("/api/alerts", &token).await;
+    assert_eq!(alerts["alerts"][0]["key"], "cluster:service:bad:deploy", "{alerts}");
+
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    assert_eq!(tried(), 1, "it waits before it tries again");
+
+    deploy(&format!("{bad}[services.web]\nimage = \"x\"\n")).await;
+    let order = calls();
+    let last = |name: &str| order.rfind(&format!("--project-name {name} ")).unwrap();
+    assert!(last("innos-web") < last("innos-bad"), "what failed before goes last");
+
+    deploy("[services.web]\nimage = \"x\"\n").await;
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    let (_, alerts) = a.get("/api/alerts", &token).await;
+    assert!(alerts["alerts"][0]["resolved_at"].is_number(), "{alerts}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_lost_its_compose_file_is_installed_again() {
+    let a = harness().await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
+    let source = "[services.web]\nimage = \"x\"\n";
+    a.call("PUT", "/api/deploy", &token, json!({ "source": source })).await;
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    let folder = a.dir.join("services/web");
+    fs::remove_file(folder.join("compose.yaml")).unwrap();
+    fs::write(folder.join("kept"), "data").unwrap();
+    innos_server::deploy::run::round(&a.server).await.unwrap();
+    assert!(folder.join("compose.yaml").exists());
+    assert_eq!(fs::read_to_string(folder.join("kept")).unwrap(), "data");
 }
 
 #[tokio::test(flavor = "multi_thread")]

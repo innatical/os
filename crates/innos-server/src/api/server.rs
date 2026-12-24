@@ -3574,10 +3574,24 @@ async fn relayed_error(response: Response) -> AppError {
     .await
     .map(|b| b.to_bytes())
     .unwrap_or_default();
-    let code = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v["error"].as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let code = body["error"].as_str().unwrap_or_default();
+    let explained = [
+        "compose_failed",
+        "git_failed",
+        "database_change_refused",
+        "not_the_writer",
+    ];
+    if let Some(code) = explained.into_iter().find(|k| *k == code)
+        && let Some(detail) = body["detail"].as_str()
+    {
+        return AppError::Failed {
+            status,
+            code,
+            detail: detail.to_owned(),
+            shown: true,
+        };
+    }
     let known = [
         "file_not_found",
         "not_a_folder",
@@ -3587,6 +3601,7 @@ async fn relayed_error(response: Response) -> AppError {
         "disk_full",
         "invalid_path",
         "forbidden",
+        "busy",
     ];
     match known.into_iter().find(|k| *k == code) {
         Some(code) => AppError::Api(status, code),

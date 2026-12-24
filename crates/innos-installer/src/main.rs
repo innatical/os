@@ -41,7 +41,7 @@ fn main() {
     #[cfg(windows)]
     update::tidy();
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("innos_setup=info,warn"),
+        env_logger::Env::default().default_filter_or("innos_installer=info,warn"),
     )
     .init();
     #[cfg(target_os = "linux")]

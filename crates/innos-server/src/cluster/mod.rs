@@ -1163,6 +1163,9 @@ impl Cluster {
             }
             return Ok(index);
         }
+        if !self.leading().await {
+            return Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"));
+        }
         let written = running
             .raft
             .client_write(command)
@@ -2071,18 +2074,19 @@ fn not_shared_yet() -> AppError {
     AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader")
 }
 
+const PATIENCE: Duration = Duration::from_secs(10);
+
 async fn retry<F, Fut>(mut attempt: F) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let mut left = 20;
+    let started = std::time::Instant::now();
     loop {
         match attempt().await {
             Err(AppError::Api(_, "no_leader" | "membership_changing" | "server_unreachable"))
-                if left > 0 =>
+                if started.elapsed() < PATIENCE =>
             {
-                left -= 1;
                 sleep(Duration::from_millis(300)).await;
             }
             result => return result,

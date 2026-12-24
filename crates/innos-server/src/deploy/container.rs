@@ -783,7 +783,7 @@ impl Container {
         if let Some(bytes) = self.shm {
             entry.insert("shm_size".into(), json!(bytes));
         }
-        entry.insert("security_opt".into(), json!(["no-new-privileges:true"]));
+        entry.insert("security_opt".into(), json!(["no-new-privileges=true"]));
         match &self.capabilities {
             Some(caps) => {
                 entry.insert("cap_drop".into(), json!(["ALL"]));
@@ -1217,7 +1217,7 @@ mod tests {
             .unwrap();
         let compose: Value = serde_json::from_str(&text).unwrap();
         let api = &compose["services"]["api"];
-        assert_eq!(api["security_opt"], json!(["no-new-privileges:true"]));
+        assert_eq!(api["security_opt"], json!(["no-new-privileges=true"]));
         assert_eq!(api["cap_drop"], json!(["ALL"]));
         assert_eq!(api["cap_add"], json!(["CHOWN", "NET_BIND_SERVICE"]));
         assert_eq!(api["logging"]["options"]["max-size"], LOG_SIZE);

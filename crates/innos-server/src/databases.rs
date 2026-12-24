@@ -817,6 +817,7 @@ impl Database {
                 Seed::Stopped(format!(
                     "export PGPASSWORD=\"$POSTGRES_PASSWORD\"; seed=\"$PGDATA.seed\"; \
                      rm -rf \"$seed\" && mkdir -p \"$seed\" && chown postgres:postgres \"$seed\" && chmod 700 \"$seed\" && \
+                     for i in $(seq 30); do pg_isready -q -h {host} -p {port} && break; sleep 1; done; \
                      psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXq -c \"select pg_create_physical_replication_slot('{slot}', true) \
                      where not exists (select from pg_replication_slots where slot_name = '{slot}')\" >/dev/null && \
                      gosu postgres pg_basebackup -h {host} -p {port} -U {ADMIN} -D \"$seed\" -R -X stream -S {slot} -c fast && \

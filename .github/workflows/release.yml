@@ -88,6 +88,7 @@ jobs:
     uses: ./.github/workflows/e2e.yml
     permissions:
       contents: read
+      actions: read
       id-token: write
 
   build:

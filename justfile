@@ -47,6 +47,10 @@ installer-appimage:
 installer-icons:
     ./scripts/installer-icons.sh
 
+# Run end-to-end tests on GitHub for this branch, as pushed: "changed", "all" or suites like loss:five
+e2e *suites="changed":
+    gh workflow run e2e.yml --ref "$(git branch --show-current)" -f suites="{{suites}}"
+
 # Print the next release tag: [--beta] [server] [desktop] [installer] [ui]
 next-version *args:
     packaging/next-version.sh {{args}}

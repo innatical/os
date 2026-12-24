@@ -120,7 +120,9 @@ def replicates(bed):
 
 def ledger(bed, seconds):
     psql(bed, "create table if not exists ledger(id serial primary key)")
-    return watch(bed, "client", 'psql "$DATABASE_URL" -AtqX -c "insert into ledger default values returning id"', seconds)
+    seen = watch(bed, "client", 'psql "$DATABASE_URL" -AtqX -c "insert into ledger default values returning id"', seconds)
+    seen.seconds = seconds
+    return seen
 
 
 def none_lost(bed, seen, limit, via=None):
@@ -130,7 +132,11 @@ def none_lost(bed, seen, limit, via=None):
     have = {int(i) for i in psql(bed, "select id from ledger", via=via).split()}
     lost = [id for _, id in saved if id not in have]
     check(not lost, f"{len(lost)} of {len(saved)} saved writes were lost: {lost[:10]}")
-    gap = max(b[0] - a[0] for a, b in zip(saved, saved[1:]))
+    now = int(bed.where("client")[0].inside("client", "date +%s"))
+    times = [at for at, _ in saved]
+    times.append(max(times[-1], min(now, int(rows[0][0]) + seen.seconds)))
+    gap = max(b - a for a, b in zip(times, times[1:]))
+    print(f"  writes stopped for {gap}s at most, {len(saved)} saved", flush=True)
     check(gap <= limit, f"writes stopped for {gap}s, more than {limit}s")
 
 
@@ -212,14 +218,17 @@ def writer_cut_off(bed):
 def two_servers(bed):
     settled(bed)
     psql(bed, "create table if not exists ledger(id serial primary key)")
-    writer, standby = bed.writer("main"), bed.standby("main")
+    leader = bed.servers[bed.leader()]
+    if bed.writer("main") is not leader:
+        bed.main.api("POST", "/deploy/databases/main/switch", {"server": bed.id(leader.name)})
+        until("the leader to take the writes", lambda: bed.writer("main") is leader, 60)
+        settled(bed)
+    writer, standby = leader, bed.standby("main")
     standby.admin()
-    leader = bed.leader()
     writer.stop(kill=True)
     pause(25)
-    wrote = standby.sql("main", "select pg_is_in_recovery()", check=False)
-    if writer.name == leader:
-        check(wrote == "t", "a standby took over without a majority, which risks two writers")
+    wrote = standby.sql("main", "select pg_is_in_recovery()")
+    check(wrote == "t", "a standby took over without a majority, which risks two writers")
     writer.start()
     until("both servers to be up", lambda: all(m["health"] == "up" for m in bed.members()), 120)
     settled(bed)

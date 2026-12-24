@@ -164,6 +164,33 @@ async fn going_from_three_servers_to_two_leaves_one_voter() {
     .await;
 }
 
+async fn a_change_is_refused_when_only_one_of_three_is_left(leads: bool) {
+    let nodes = cluster_of(3).await;
+    let ids = ids(&nodes).await;
+    let view = nodes[0].view().await;
+    let left = (0..3)
+        .find(|i| view.servers.iter().any(|s| s.leader == leads && s.id == ids[*i]))
+        .unwrap();
+    for i in (0..3).filter(|i| *i != left) {
+        nodes[i].cluster.stop().await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let refused = tokio::time::timeout(Duration::from_secs(20), nodes[left].cluster.rename("Docky 2"))
+        .await
+        .expect("an answer instead of waiting for the others");
+    assert!(refused.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_that_lost_its_majority_refuses_changes() {
+    a_change_is_refused_when_only_one_of_three_is_left(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_that_lost_its_majority_refuses_changes() {
+    a_change_is_refused_when_only_one_of_three_is_left(false).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_whose_raft_stops_on_its_own_comes_back() {
     let node = Node::new();

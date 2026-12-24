@@ -27,7 +27,7 @@ const HELD_RETRY: Duration = Duration::from_millis(250);
 const STUB: &str = "innos-mesh-";
 const LOCKED: [&str; 4] = [
     "--cap-drop=ALL",
-    "--security-opt=no-new-privileges:true",
+    "--security-opt=no-new-privileges=true",
     "--read-only",
     "--log-opt=max-size=1m",
 ];

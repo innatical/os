@@ -1,6 +1,7 @@
 /target
 /web/node_modules
 /dev
+/docs/plans
 .env
 .DS_Store
 /crates/innos-sdk/target

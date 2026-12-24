@@ -35,6 +35,7 @@ pub struct Config {
     pub entry: bool,
     pub setup_code: Option<String>,
     pub backups: Option<BackupSetup>,
+    pub alert_webhook: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -102,6 +103,7 @@ impl Default for Config {
             entry: false,
             setup_code: None,
             backups: None,
+            alert_webhook: None,
         }
     }
 }

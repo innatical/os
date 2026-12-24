@@ -726,9 +726,7 @@ impl Services {
             }
             _ => 0,
         };
-        if installed {
-            fs::remove_file(dir.join(COMPOSE_FILE)).await?;
-        } else {
+        if !installed {
             fs::create_dir_all(&dir).await?;
             self.store
                 .set_service_access(&ServiceAccess {
@@ -743,11 +741,7 @@ impl Services {
         }
         write_private(&dir.join(COMPOSE_FILE), &meta.compose).await?;
         if let Some(folder) = &meta.folder {
-            let path = dir.join(FOLDER_FILE);
-            if fs::try_exists(&path).await? {
-                fs::remove_file(&path).await?;
-            }
-            write_private(&path, folder).await?;
+            write_private(&dir.join(FOLDER_FILE), folder).await?;
         }
         self.store
             .forget_origin(name, meta.install.is_none(), meta.deployed.is_none())

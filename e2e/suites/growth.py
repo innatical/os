@@ -16,6 +16,11 @@ def code(server):
     return until("a setup code", lambda: server.sh("inn os setup-code 2>/dev/null || innos setup-code").split()[-1], 30)
 
 
+def running(server):
+    """A server that never started would be kept out too."""
+    check(server.sh("kill -0 $(cat /var/lib/innos/innos.pid) && echo up", check=False) == "up", f"innos isn't running on {server.name}")
+
+
 @scenario("a server with the wrong secret or a bad token is kept out")
 def strangers(bed):
     bed.deploy(web() + client())
@@ -23,6 +28,7 @@ def strangers(bed):
     config["cluster"] = {"secret": "f" * 48, "join": f"innos-{bed.first}:8091"}
     stranger = bed.add("stranger", config)
     pause(15)
+    running(stranger)
     check(all(m["name"] != "innos-stranger" for m in bed.members()), "a server with the wrong secret got in")
     token = bed.main.api("GET", "/cluster/token")["token"]
     bad = token[:-6] + ("aaaaaa" if token[-6:] != "aaaaaa" else "bbbbbb")
@@ -101,6 +107,7 @@ def removed(bed):
     bed.destroy("extra")
     again = bed.add("again")
     pause(20)
+    running(again)
     check(all(m["name"] != "innos-again" for m in bed.members()), "the old secret still lets servers in")
     bed.destroy("again")
 

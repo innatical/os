@@ -96,6 +96,7 @@ def offline(bed):
 def crashing(bed):
     broken = client("app").replace('["sleep", "infinity"]', '["sh", "-c", "sleep 1; exit 1"]')
     bed.deploy(broken, wait=False)
-    until("the crash to be reported", lambda: "app" in str(bed.alerts()) or "app" in bed.view()["activity"]["failures"], 240)
+    raised = lambda: any(a["key"].startswith("cluster:service:app:") for a in bed.alerts())
+    until("the alert", raised, 240)
     bed.deploy(client("app"))
-    until("it to resolve", lambda: "app" not in str(bed.alerts()), 180)
+    until("it to resolve", lambda: not raised(), 180)

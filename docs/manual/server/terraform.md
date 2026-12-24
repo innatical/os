@@ -68,3 +68,11 @@ The owner gets an email with a link, and only their innaticalID can approve it. 
 `key` encrypts the backups and is also the recovery key, so keep a copy outside the cluster. Terraform can make one with `random_bytes`. If you leave it out, the server makes its own and Settings can show it to you. A new cluster with the same bucket and key can restore the old one's backups.
 
 `region`, `prefix` and `path_style` are there if your storage provider needs them. All of this is only read once, so change it in Settings afterwards.
+
+### Alerts
+
+```json
+{ "alert_webhook": "https://discord.com/api/webhooks/<id>/<token>" }
+```
+
+The first server can also set the [alert webhook](alerts.md), so you hear about problems from the start. This is only read once too, and you can change it in Settings.

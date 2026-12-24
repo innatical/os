@@ -24,10 +24,11 @@ pub enum Builtin {
     Deploy,
     Secrets,
     Terminal,
+    Manual,
 }
 
 impl Builtin {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Files,
         Self::Store,
         Self::System,
@@ -35,6 +36,7 @@ impl Builtin {
         Self::Secrets,
         Self::Terminal,
         Self::Settings,
+        Self::Manual,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +48,7 @@ impl Builtin {
             Self::Deploy => "Deploy",
             Self::Secrets => "Secrets",
             Self::Terminal => "Terminal",
+            Self::Manual => "Manual",
         }
     }
 
@@ -58,6 +61,7 @@ impl Builtin {
             Self::Deploy => "deploy",
             Self::Secrets => "secrets",
             Self::Terminal => "terminal",
+            Self::Manual => "manual",
         }
     }
 
@@ -70,6 +74,7 @@ impl Builtin {
             Self::Deploy => &glyphs::ROCKET_LAUNCH,
             Self::Secrets => &glyphs::KEY,
             Self::Terminal => &glyphs::TERMINAL,
+            Self::Manual => &glyphs::BOOK_OPEN,
         }
     }
 
@@ -100,7 +105,7 @@ fn duotone(glyph: &Glyph, primary: &str, secondary: &str, fade: f32, swap: bool)
 fn tile(fill: &str, shade: Color, extra: &str) -> String {
     let shade = shade.alpha(1.0).css();
     format!(
-        r##"<defs><filter id="t" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity=".14"/><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="{shade}" flood-opacity=".14"/></filter></defs><path d="{SQUIRCLE}" {fill} filter="url(#t)"/>{extra}"##
+        r##"<defs><filter id="t" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity=".07"/><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="{shade}" flood-opacity=".14"/></filter></defs><path d="{SQUIRCLE}" {fill} filter="url(#t)"/>{extra}"##
     )
 }
 
@@ -110,9 +115,15 @@ pub fn shade_of(theme: &Theme) -> Color {
 }
 
 fn svg(body: String) -> Arc<Image> {
+    svg_at(64.0, body)
+}
+
+/// Drawn for a tile shown at `tile` points: gpui rasterizes at the SVG's own size, and scaling that down breaks up thin borders.
+fn svg_at(tile: f32, body: String) -> Arc<Image> {
     let (min, size) = (-BLEED, 64.0 + BLEED * 2.0);
+    let shown = size * tile / 64.0;
     let text = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{min} {min} {size} {size}" width="{size}" height="{size}">{body}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{min} {min} {size} {size}" width="{shown}" height="{shown}">{body}</svg>"#
     );
     Arc::new(Image::from_bytes(ImageFormat::Svg, text.into_bytes()))
 }
@@ -236,7 +247,17 @@ fn dithered_gradient(top: Color, bottom: Color) -> String {
     )
 }
 
-fn plain_tile(theme: &Theme, image: Option<&str>) -> Arc<Image> {
+/// A squircle on the icon tile's 64-unit grid. [`SQUIRCLE`] is 3.4; a higher power is squarer.
+fn squircle(power: f32) -> String {
+    let at = |v: f32| 32.0 + 31.5 * v.signum() * v.abs().powf(2.0 / power);
+    let points: Vec<String> = (0..128)
+        .map(|i| (i as f32 * std::f32::consts::TAU / 128.0).sin_cos())
+        .map(|(sin, cos)| format!("{:.2} {:.2}", at(cos), at(sin)))
+        .collect();
+    format!("M{}Z", points.join("L"))
+}
+
+fn plain_tile(theme: &Theme, image: Option<&str>, shape: &str, size: f32) -> Arc<Image> {
     let picture = image
         .map(|image| {
             format!(
@@ -248,10 +269,35 @@ fn plain_tile(theme: &Theme, image: Option<&str>) -> Arc<Image> {
     if theme.dark {
         let accent = theme.accent;
         let body = dark_base(accent.color, accent.dark, 0.3, "") + &picture;
-        return svg(tile(r#"fill="url(#b)""#, shade_of(theme), &body));
+        let fill = r#"fill="url(#b)""#;
+        return svg_at(size, tile(fill, shade_of(theme), &body).replace(SQUIRCLE, shape));
     }
-    let fill = format!(r##"fill="#fff" stroke="{}""##, theme.outline.css());
-    svg(tile(&fill, shade_of(theme), &picture))
+    let fill = format!(r##"fill="#fff" stroke="{}" stroke-width="{}""##, theme.outline.css(), 64.0 / size);
+    svg_at(size, tile(&fill, shade_of(theme), &picture).replace(SQUIRCLE, shape))
+}
+
+/// A tile covered edge to edge by `art`, a square picture with a background of its own.
+/// The filter is sRGB because linear RGB, the default, bands dark art at 8 bits.
+fn full_tile(theme: &Theme, art: &str, shape: &str, size: f32) -> Arc<Image> {
+    let shade = shade_of(theme).alpha(1.0).css();
+    let line = 64.0 / size;
+    let (under, over) = if theme.dark {
+        let rim = format!(
+            r##"<path d="{SQUIRCLE}" fill="none" stroke="url(#r)" stroke-width="1.2" transform="translate(.6 .6) scale(.981)"/>"##
+        );
+        (String::new(), rim)
+    } else {
+        let edge = format!(
+            r#"<path d="{SQUIRCLE}" fill="none" stroke="{}" stroke-width="{line}"/>"#,
+            theme.outline.css()
+        );
+        (edge, String::new())
+    };
+    let body = format!(
+        r##"<defs><filter id="t" color-interpolation-filters="sRGB" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity=".07"/><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="{shade}" flood-opacity=".14"/></filter><linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath></defs>{under}<g filter="url(#t)"><image href="{}" width="64" height="64" clip-path="url(#q)"/></g>{over}"##,
+        attr(art)
+    );
+    svg_at(size, body.replace(SQUIRCLE, shape))
 }
 
 impl Builtin {
@@ -265,6 +311,7 @@ impl Builtin {
             (Self::Deploy, _) => (0xffb766, 0xef6a1d),
             (Self::Secrets, _) => (0xb9a2ff, 0x6a3fe0),
             (Self::Terminal, _) => (0xffd866, 0xc98a00),
+            (Self::Manual, _) => (0xff9f94, 0xd63d34),
         };
         Hue {
             soft: Color::hex(soft),
@@ -402,8 +449,29 @@ impl Icons {
             .entry(hasher.finish())
             .or_insert_with(|| match image {
                 Some(image) if glyph => themed(&Art::Glyph { image, hue: Hue::of(hue) }, theme, true, theme.icons),
-                other => plain_tile(theme, other),
+                other => plain_tile(theme, other, SQUIRCLE, 64.0),
             })
+            .clone()
+    }
+
+    /// An app's tile with its own [`squircle`] power, drawn for the size it's shown at.
+    pub fn shaped(&mut self, image: Option<&str>, size: f32, power: f32, theme: &Theme) -> Arc<Image> {
+        use std::hash::{Hash, Hasher};
+        let c = theme.accent.color;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("shaped", image, size.to_bits(), power.to_bits(), theme.dark, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
+        self.apps.entry(hasher.finish()).or_insert_with(|| plain_tile(theme, image, &squircle(power), size)).clone()
+    }
+
+    /// An app's own [`full_tile`], with the usual shape unless it has a [`squircle`] power.
+    pub fn full(&mut self, art: &str, size: f32, power: Option<f32>, theme: &Theme) -> Arc<Image> {
+        use std::hash::{Hash, Hasher};
+        let c = theme.accent.color;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("full", art, size.to_bits(), power.map(f32::to_bits), theme.dark, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
+        self.apps
+            .entry(hasher.finish())
+            .or_insert_with(|| full_tile(theme, art, &power.map_or_else(|| SQUIRCLE.to_owned(), squircle), size))
             .clone()
     }
 }
@@ -415,11 +483,11 @@ pub const EDGE: f32 = crate::home::ICON / 64.;
 
 /// The icon tile's drop shadow (its SVG feDropShadow, where stdDeviation is gpui's blur_radius).
 pub fn tile_shadow(radius: f32, theme: &Theme) -> impl IntoElement {
-    let shade = shade_of(theme).alpha(0.14);
+    let shade = |alpha: f32| shade_of(theme).alpha(alpha);
     crate::widgets::outer_shadow(
         vec![
-            BoxShadow::new(px(0.), px(0.6 * EDGE), shade.into()).blur_radius(px(0.6 * EDGE)),
-            BoxShadow::new(px(0.), px(3. * EDGE), shade.into()).blur_radius(px(3.5 * EDGE)),
+            BoxShadow::new(px(0.), px(0.6 * EDGE), shade(0.07).into()).blur_radius(px(0.6 * EDGE)),
+            BoxShadow::new(px(0.), px(3. * EDGE), shade(0.14).into()).blur_radius(px(3.5 * EDGE)),
         ],
         radius,
     )

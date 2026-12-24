@@ -1,9 +1,11 @@
 //! Starts a loose program, like an AppImage, so that it can only reach what it's been allowed. A
-//! prototype: see `docs/desktop/permissions.md`.
+//! prototype: see `docs/development/permissions.md`.
 
 mod policy;
 mod publisher;
 
+#[cfg(target_os = "linux")]
+mod again;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
@@ -17,9 +19,13 @@ mod identity;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
+mod package;
+#[cfg(target_os = "linux")]
 mod portals;
 #[cfg(target_os = "linux")]
 mod run;
+#[cfg(target_os = "linux")]
+mod service;
 #[cfg(target_os = "linux")]
 mod space;
 #[cfg(target_os = "linux")]

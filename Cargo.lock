@@ -1971,6 +1971,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
 ]
 
 [[package]]
@@ -1986,6 +1987,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "innos-desktop-protocol",
  "innos-look",
  "innos-seal",
  "innship-update",

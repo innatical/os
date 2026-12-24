@@ -82,6 +82,12 @@ impl State {
                     self.start_pick(Asker::Portal { seq }, pick, parent);
                 }
                 Ok(PortalRequest::CancelPick { pick }) => self.cancel_portal_pick(pick),
+                Ok(PortalRequest::OpenLink { app, link }) => {
+                    let opened = self.open_link(&app, &link);
+                    if let Some(bridge) = self.portal.bridge() {
+                        bridge.reply(seq, opened.map(|()| serde_json::Value::Null));
+                    }
+                }
                 Err(error) => {
                     if let Some(bridge) = self.portal.bridge() {
                         bridge.reply(seq, Err(error));

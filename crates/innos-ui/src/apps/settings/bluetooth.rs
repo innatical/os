@@ -106,7 +106,7 @@ impl Bluetooth {
             (false, true, false) => Some("Not connected"),
             _ => None,
         };
-        let hover = theme.foreground.alpha(0.05);
+        let hover = theme.hover;
         let mut actions = div().flex().items_center().gap_1();
         if device.paired && !busy {
             let (label, action) = if device.connected { ("Disconnect", "disconnect") } else { ("Connect", "connect") };

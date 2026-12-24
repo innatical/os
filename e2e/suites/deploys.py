@@ -15,7 +15,7 @@ def mistakes(bed):
     before = bed.view()["history"][0]["id"]
     bad = {
         "not toml": "[services.web",
-        "an unknown field": '[services.web]\nimage = "a"\ncolour = "red"',
+        "an unknown field": '[services.web]\nimage = "a"\ncolor = "red"',
         "no image": "[services.web]\nport = 80",
         "a bad name": '[services."Not OK"]\nimage = "a"',
         "an unknown engine": '[databases.main]\nengine = "oracle"',

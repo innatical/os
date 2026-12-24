@@ -9,8 +9,8 @@ use exports::innos::os::{
     widgets::{self, Size, Widget},
 };
 use innos::os::ui::{
-    Button, Icon, MenuItem, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Image, Node, NodeId, Row, SidebarItem,
-    Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
+    Button, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Icon, Image, MenuItem, Node,
+    NodeId, Row, SidebarItem, Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
 };
 
 struct Showcase;
@@ -34,7 +34,9 @@ const TINTS: [(&str, &str); 5] = [
     ("Sky", "#0ea5e9"),
 ];
 
-const WAVE: [f32; 12] = [0.2, 0.35, 0.3, 0.5, 0.45, 0.6, 0.4, 0.55, 0.7, 0.5, 0.65, 0.8];
+const WAVE: [f32; 12] = [
+    0.2, 0.35, 0.3, 0.5, 0.45, 0.6, 0.4, 0.55, 0.7, 0.5, 0.65, 0.8,
+];
 
 const DOT: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%238da0c4'/></svg>";
 const SQUARE: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect x='2' y='2' width='12' height='12' rx='3' fill='%238da0c4'/></svg>";
@@ -54,7 +56,11 @@ impl State {
     }
 
     fn write(&self) -> String {
-        format!("{}\n{}", self.tint.as_deref().unwrap_or(""), self.note.as_deref().unwrap_or(""))
+        format!(
+            "{}\n{}",
+            self.tint.as_deref().unwrap_or(""),
+            self.note.as_deref().unwrap_or("")
+        )
     }
 }
 
@@ -115,7 +121,12 @@ impl Ui {
     }
 
     fn text(&mut self, text: &str, tone: Tone, size: Gap, strong: bool) {
-        self.put(Node::Text(Text { value: text.into(), tone, size, strong }));
+        self.put(Node::Text(Text {
+            value: text.into(),
+            tone,
+            size,
+            strong,
+        }));
     }
 
     fn button(&mut self, label: &str, action: &str, tone: Tone) -> NodeId {
@@ -132,7 +143,11 @@ impl Ui {
     }
 
     fn row_of(&mut self, children: Vec<NodeId>) {
-        self.put(Node::Stack(Stack { horizontal: true, gap: Gap::Small, children }));
+        self.put(Node::Stack(Stack {
+            horizontal: true,
+            gap: Gap::Small,
+            children,
+        }));
     }
 
     fn rows(&mut self, count: usize, prefix: &str) {
@@ -157,9 +172,16 @@ impl Ui {
 
     fn finish(mut self, state: &State, route: Option<String>) -> Screen {
         let body = std::mem::take(&mut self.body);
-        self.nodes[0] = Node::Stack(Stack { horizontal: false, gap: Gap::Medium, children: body });
+        self.nodes[0] = Node::Stack(Stack {
+            horizontal: false,
+            gap: Gap::Medium,
+            children: body,
+        });
         Screen {
-            tree: Tree { title: None, nodes: self.nodes },
+            tree: Tree {
+                title: None,
+                nodes: self.nodes,
+            },
             chrome: self.chrome,
             state: Some(state.write()),
             route,
@@ -170,7 +192,12 @@ impl Ui {
 fn overview(ui: &mut Ui, state: &State) {
     ui.heading("Every kind of node");
     ui.note(state);
-    ui.text("Text comes in tones and sizes.", Tone::Normal, Gap::Large, true);
+    ui.text(
+        "Text comes in tones and sizes.",
+        Tone::Normal,
+        Gap::Large,
+        true,
+    );
     for (label, tone) in [
         ("Normal", Tone::Normal),
         ("Muted", Tone::Muted),
@@ -181,21 +208,56 @@ fn overview(ui: &mut Ui, state: &State) {
     ] {
         ui.text(&format!("{label} text"), tone, Gap::Medium, false);
     }
-    ui.text("Small print sits under things.", Tone::Muted, Gap::Small, false);
+    ui.text(
+        "Small print sits under things.",
+        Tone::Muted,
+        Gap::Small,
+        false,
+    );
     ui.put(Node::Divider);
     let stats = vec![
-        ui.node(Node::Stat(Stat { label: "Visitors".into(), value: "1,204".into(), fraction: None })),
-        ui.node(Node::Stat(Stat { label: "Storage".into(), value: "62%".into(), fraction: Some(0.62) })),
-        ui.node(Node::Stat(Stat { label: "Battery".into(), value: "18%".into(), fraction: Some(0.18) })),
+        ui.node(Node::Stat(Stat {
+            label: "Visitors".into(),
+            value: "1,204".into(),
+            fraction: None,
+        })),
+        ui.node(Node::Stat(Stat {
+            label: "Storage".into(),
+            value: "62%".into(),
+            fraction: Some(0.62),
+        })),
+        ui.node(Node::Stat(Stat {
+            label: "Battery".into(),
+            value: "18%".into(),
+            fraction: Some(0.18),
+        })),
     ];
-    ui.put(Node::Stack(Stack { horizontal: true, gap: Gap::Large, children: stats }));
+    ui.put(Node::Stack(Stack {
+        horizontal: true,
+        gap: Gap::Large,
+        children: stats,
+    }));
     ui.put(Node::Divider);
     let gauges = vec![
-        ui.node(Node::Gauge(Gauge { label: "CPU".into(), detail: Some("4 cores".into()), fraction: 0.37 })),
-        ui.node(Node::Gauge(Gauge { label: "Memory".into(), detail: Some("2.1 GB / 8 GB".into()), fraction: 0.26 })),
+        ui.node(Node::Gauge(Gauge {
+            label: "CPU".into(),
+            detail: Some("4 cores".into()),
+            fraction: 0.37,
+        })),
+        ui.node(Node::Gauge(Gauge {
+            label: "Memory".into(),
+            detail: Some("2.1 GB / 8 GB".into()),
+            fraction: 0.26,
+        })),
     ];
-    ui.put(Node::Stack(Stack { horizontal: true, gap: Gap::Large, children: gauges }));
-    ui.put(Node::Sparkline(Sparkline { points: WAVE.to_vec() }));
+    ui.put(Node::Stack(Stack {
+        horizontal: true,
+        gap: Gap::Large,
+        children: gauges,
+    }));
+    ui.put(Node::Sparkline(Sparkline {
+        points: WAVE.to_vec(),
+    }));
     ui.put(Node::Divider);
     let buttons = vec![
         ui.button("Primary", "press:Primary", Tone::Primary),
@@ -224,7 +286,10 @@ fn rows(ui: &mut Ui, state: &State) {
     ui.chrome.tint = Some("#8b5cf6".into());
     ui.heading("Rows and images");
     ui.note(state);
-    ui.put(Node::Image(Image { source: PICTURE.into(), alt: "Mountains under a sun".into() }));
+    ui.put(Node::Image(Image {
+        source: PICTURE.into(),
+        alt: "Mountains under a sun".into(),
+    }));
     for (n, icon) in [(1, Some(DOT)), (2, Some(SQUARE)), (3, None)] {
         let trailing = vec![ui.button("Open", &format!("press:Open {n}"), Tone::Normal)];
         ui.put(Node::Row(Row {
@@ -283,13 +348,53 @@ fn forms(ui: &mut Ui, state: &State) {
     ui.heading("Every kind of field");
     ui.note(state);
     let fields = vec![
-        field(ui, "name", "Name", Some("Plain text"), FieldKind::Text, "Ada", true),
+        field(
+            ui,
+            "name",
+            "Name",
+            Some("Plain text"),
+            FieldKind::Text,
+            "Ada",
+            true,
+        ),
         field(ui, "email", "Email", None, FieldKind::Email, "", false),
         field(ui, "site", "Website", None, FieldKind::Url, "", false),
-        field(ui, "secret", "Password", Some("Never shown back"), FieldKind::Password, "", false),
-        field(ui, "about", "About you", None, FieldKind::Multiline, "", false),
-        field(ui, "age", "Age", Some("Between 13 and 120"), FieldKind::Number((Some(13), Some(120))), "30", false),
-        field(ui, "news", "Send me news", None, FieldKind::Switch, "true", false),
+        field(
+            ui,
+            "secret",
+            "Password",
+            Some("Never shown back"),
+            FieldKind::Password,
+            "",
+            false,
+        ),
+        field(
+            ui,
+            "about",
+            "About you",
+            None,
+            FieldKind::Multiline,
+            "",
+            false,
+        ),
+        field(
+            ui,
+            "age",
+            "Age",
+            Some("Between 13 and 120"),
+            FieldKind::Number((Some(13), Some(120))),
+            "30",
+            false,
+        ),
+        field(
+            ui,
+            "news",
+            "Send me news",
+            None,
+            FieldKind::Switch,
+            "true",
+            false,
+        ),
         field(
             ui,
             "plan",
@@ -308,7 +413,15 @@ fn forms(ui: &mut Ui, state: &State) {
     ui.put(Node::Form(Form { fields, submit }));
 }
 
-fn field(ui: &mut Ui, name: &str, label: &str, description: Option<&str>, kind: FieldKind, value: &str, required: bool) -> NodeId {
+fn field(
+    ui: &mut Ui,
+    name: &str,
+    label: &str,
+    description: Option<&str>,
+    kind: FieldKind,
+    value: &str,
+    required: bool,
+) -> NodeId {
     ui.node(Node::Field(Field {
         name: name.into(),
         label: label.into(),
@@ -332,11 +445,20 @@ fn empty(ui: &mut Ui, state: &State) {
 fn tints(ui: &mut Ui, state: &State) {
     ui.chrome.tint = state.tint.clone();
     ui.heading("Pick a tint");
-    ui.text("The wash behind the title follows the colour you pick.", Tone::Muted, Gap::Medium, false);
+    ui.text(
+        "The wash behind the title follows the color you pick.",
+        Tone::Muted,
+        Gap::Medium,
+        false,
+    );
     let mut buttons: Vec<NodeId> = TINTS
         .iter()
         .map(|(name, hex)| {
-            let tone = if state.tint.as_deref() == Some(*hex) { Tone::Primary } else { Tone::Normal };
+            let tone = if state.tint.as_deref() == Some(*hex) {
+                Tone::Primary
+            } else {
+                Tone::Normal
+            };
             ui.button(name, &format!("tint:{hex}"), tone)
         })
         .collect();
@@ -355,7 +477,11 @@ fn plain(ui: &mut Ui, state: &State) {
 }
 
 fn page(route: &str, state: &State, moved: Option<String>) -> Screen {
-    let route = PAGES.iter().map(|(path, _)| *path).find(|path| *path == route).unwrap_or("/");
+    let route = PAGES
+        .iter()
+        .map(|(path, _)| *path)
+        .find(|path| *path == route)
+        .unwrap_or("/");
     let mut ui = Ui::new(route, route != "/plain");
     match route {
         "/rows" => rows(&mut ui, state),
@@ -391,7 +517,11 @@ impl app::Guest for Showcase {
         } else if let Some(label) = action.strip_prefix("row:") {
             state.note = Some(format!("You chose {label}."));
         } else if action == "save" {
-            let values: Vec<String> = event.values.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            let values: Vec<String> = event
+                .values
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect();
             state.note = Some(format!("Saved {}.", values.join(", ")));
         }
         Ok(page(&context.route, &state, None))
@@ -410,8 +540,16 @@ impl widgets::Guest for Showcase {
             fraction: None,
         })];
         if matches!(size, Size::Medium | Size::Large) {
-            nodes[0] = Node::Stack(Stack { horizontal: false, gap: Gap::Small, children: vec![1, 2] });
-            nodes.push(Node::Stat(Stat { label: "Pages".into(), value: PAGES.len().to_string(), fraction: Some(0.5) }));
+            nodes[0] = Node::Stack(Stack {
+                horizontal: false,
+                gap: Gap::Small,
+                children: vec![1, 2],
+            });
+            nodes.push(Node::Stat(Stat {
+                label: "Pages".into(),
+                value: PAGES.len().to_string(),
+                fraction: Some(0.5),
+            }));
             nodes.push(Node::Button(Button {
                 label: "Open forms".into(),
                 icon: None,
@@ -423,11 +561,18 @@ impl widgets::Guest for Showcase {
                 menu: Vec::new(),
             }));
         }
-        Ok(Widget { tree: Tree { title: None, nodes }, refresh_seconds: None })
+        Ok(Widget {
+            tree: Tree { title: None, nodes },
+            refresh_seconds: None,
+        })
     }
 
     fn handle(_name: String, event: Event) -> Result<Option<String>, String> {
-        Ok(Some(if event.action == "forms" { "/forms".into() } else { "/".into() }))
+        Ok(Some(if event.action == "forms" {
+            "/forms".into()
+        } else {
+            "/".into()
+        }))
     }
 }
 

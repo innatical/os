@@ -123,16 +123,19 @@ pub fn list(apps: &[App]) -> Vec<DefaultApp> {
         .collect()
 }
 
+/// The app someone chose for `mime`, whether or not others can open it too.
+pub fn chosen<'a>(mime: &str, apps: &'a [App]) -> Option<&'a App> {
+    let texts: Vec<String> = lists().iter().filter_map(|path| fs::read_to_string(path).ok()).collect();
+    texts.iter().flat_map(|text| defaults_in(text, mime)).find_map(|desktop| {
+        let id = desktop.strip_suffix(".desktop").unwrap_or(desktop);
+        apps.iter().find(|a| a.id == id)
+    })
+}
+
 /// The app that opens `mime`: the one chosen for it, or else one that says it can, except for
 /// folders, which Files opens unless another app was chosen.
 pub fn app_for<'a>(mime: &str, apps: &'a [App]) -> Option<&'a App> {
-    let texts: Vec<String> = lists().iter().filter_map(|path| fs::read_to_string(path).ok()).collect();
-    let chosen = |mime: &str| {
-        texts.iter().flat_map(|text| defaults_in(text, mime)).find_map(|desktop| {
-            let id = desktop.strip_suffix(".desktop").unwrap_or(desktop);
-            apps.iter().find(|a| a.id == id)
-        })
-    };
+    let chosen = |mime: &str| chosen(mime, apps);
     let able = |mime: &str| apps.iter().find(|a| a.mime.iter().any(|m| m == mime));
     if mime == "inode/directory" {
         return chosen(mime);

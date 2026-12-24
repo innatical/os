@@ -330,7 +330,7 @@ impl Stats {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hover = theme.foreground.alpha(0.06);
+        let hover = theme.card_hover;
         div()
             .id(title)
             .flex()

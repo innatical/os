@@ -12,6 +12,8 @@ pub mod accounts;
 #[cfg(feature = "daemon")]
 pub mod api;
 #[cfg(feature = "daemon")]
+pub mod app_services;
+#[cfg(feature = "daemon")]
 pub mod auth;
 #[cfg(feature = "daemon")]
 pub mod changes;
@@ -21,6 +23,8 @@ pub mod cloud;
 pub mod config;
 #[cfg(feature = "daemon")]
 pub mod daemon;
+#[cfg(feature = "daemon")]
+pub mod downloads;
 #[cfg(feature = "daemon")]
 pub mod edition;
 #[cfg(feature = "daemon")]

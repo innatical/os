@@ -10,6 +10,7 @@ on:
       - crates/innos-desktop-ui/**
       - crates/innos-ui/**
       - crates/innos-server-ui/**
+      - docs/manual/**
       - docker/native/**
       - docker/desktop/Dockerfile
       - patches/**
@@ -25,6 +26,7 @@ on:
       - crates/innos-desktop-ui/**
       - crates/innos-ui/**
       - crates/innos-server-ui/**
+      - docs/manual/**
       - docker/native/**
       - docker/desktop/Dockerfile
       - patches/**

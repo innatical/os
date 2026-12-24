@@ -428,7 +428,7 @@ impl Welcome {
         } else {
             machine.timezones.iter().filter(|zone| zone.to_lowercase().contains(&query)).take(5).cloned().collect()
         };
-        let hover = theme.foreground.alpha(0.05);
+        let hover = theme.hover;
         let mut list = div().flex().flex_col().gap_1();
         for zone in matches.iter().cloned() {
             let current = zone == self.zone;

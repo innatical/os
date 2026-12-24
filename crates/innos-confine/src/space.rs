@@ -12,9 +12,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use innos_desktop_protocol::service::StoreService;
+
 use crate::{
     door::Door,
-    policy, portals,
+    package, policy, portals,
+    store::Program,
     sys::{self, check, said},
 };
 
@@ -24,7 +27,7 @@ const STAGE: &str = "/run/innos-confine";
 const SYSTEM: [&str; 8] = [
     "/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/sys",
 ];
-const DEVICES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
+pub const DEVICES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
 pub const FOLDERS: [&str; 6] = [
     "Documents",
     "Downloads",
@@ -159,7 +162,7 @@ pub fn temporary() -> io::Result<PathBuf> {
     Ok(folder)
 }
 
-fn put(tree: &OwnedFd, at: &Path) -> io::Result<()> {
+pub fn put(tree: &OwnedFd, at: &Path) -> io::Result<()> {
     said(
         sys::attach(tree, &spot(at)?),
         format_args!("placing {}", at.display()),
@@ -172,7 +175,21 @@ fn spot(at: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }
 
-fn bring(root: &Path, path: &Path, readonly: bool) -> io::Result<()> {
+/// The system, with a package's own files among it.
+pub fn bring_system(root: &Path, program: &Program) -> io::Result<()> {
+    for path in SYSTEM {
+        let theirs = program.package && program.path.join(&path[1..]).is_dir();
+        if !theirs {
+            bring(root, Path::new(path), true)?;
+        }
+    }
+    if program.package {
+        package::lay_over(&program.path, root)?;
+    }
+    Ok(())
+}
+
+pub fn bring(root: &Path, path: &Path, readonly: bool) -> io::Result<()> {
     let Ok(found) = fs::symlink_metadata(path) else {
         return Ok(());
     };
@@ -195,10 +212,11 @@ fn bring(root: &Path, path: &Path, readonly: bool) -> io::Result<()> {
 pub fn enter(
     person: &Person,
     id: &str,
-    program: &Path,
+    program: &Program,
     temporary: &Path,
     instance: &str,
     wayland: Option<&str>,
+    shared: Option<&Path>,
 ) -> io::Result<Vec<Door>> {
     check(unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWIPC) })?;
     sys::mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
@@ -206,16 +224,21 @@ pub fn enter(
     let root = Path::new(STAGE);
     let plain = libc::MS_NOSUID | libc::MS_NODEV;
     sys::mount("innos", root, "tmpfs", plain, "mode=0755")?;
-    for path in SYSTEM {
-        bring(root, Path::new(path), true)?;
-    }
+    bring_system(root, program)?;
     bring(root, Path::new("/run/systemd/resolve"), true)?;
 
-    let program_at = root.join(&PROGRAM[1..]);
-    fs::create_dir_all(program_at.parent().expect("a folder"))?;
-    fs::File::create(&program_at)?;
-    put(&sys::detached(program, true)?, &program_at)?;
+    if !program.package {
+        let program_at = root.join(&PROGRAM[1..]);
+        fs::create_dir_all(program_at.parent().expect("a folder"))?;
+        fs::File::create(&program_at)?;
+        put(&sys::detached(&program.path, true)?, &program_at)?;
+    }
 
+    if let Some(shared) = shared {
+        let at = root.join(&StoreService::SHARED[1..]);
+        fs::create_dir_all(&at)?;
+        put(&sys::detached(shared, true)?, &at)?;
+    }
     for path in ["tmp", "var", "dev", "proc"] {
         fs::create_dir_all(root.join(path))?;
     }
@@ -308,7 +331,7 @@ pub fn enter(
     Ok(doors)
 }
 
-fn bring_device(root: &Path, path: &str) -> io::Result<()> {
+pub fn bring_device(root: &Path, path: &str) -> io::Result<()> {
     let at = root.join(&path[1..]);
     if Path::new(path).is_dir() {
         fs::create_dir(&at)?

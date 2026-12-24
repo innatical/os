@@ -31,6 +31,7 @@ pub enum Part {
     Edge(ResizeEdge),
 }
 
+#[derive(Clone, Copy)]
 pub struct Chrome {
     pub panel: [f32; 4],
     pub border: [f32; 4],
@@ -442,12 +443,14 @@ impl RenderElement<GlesRenderer> for Rounded {
 
 #[derive(Default)]
 pub struct Painted {
-    key: Option<(Rectangle<i32, Logical>, bool, u32, [u32; 8])>,
-    panel: Option<PixelShaderElement>,
-    shadow: Option<PixelShaderElement>,
+    key: Option<(Rectangle<i32, Logical>, bool, bool, u32, [u32; 8])>,
+    pieces: Option<Pieces>,
 }
 
+#[derive(Clone)]
 pub struct Pieces {
+    /// The outline, apart from the panel when what the app draws would cover it.
+    pub edge: Option<PixelShaderElement>,
     pub panel: PixelShaderElement,
     pub shadow: Option<PixelShaderElement>,
 }
@@ -459,41 +462,37 @@ impl Painted {
         chrome: &Chrome,
         frame: Rectangle<i32, Logical>,
         max: bool,
+        over: bool,
         scale: f64,
     ) -> Pieces {
         let colors: Vec<u32> = chrome.panel.iter().chain(&chrome.border).map(|c| c.to_bits()).collect();
-        let key = (frame, max, scale.to_bits() as u32, colors.try_into().unwrap_or_default());
-        if self.key != Some(key) || self.panel.is_none() {
+        let key = (frame, max, over, scale.to_bits() as u32, colors.try_into().unwrap_or_default());
+        if self.key != Some(key) {
             self.key = Some(key);
-            let (radius, width) = if max { (0.0, 0.0) } else { (RADIUS, 1.0) };
-            let uniforms = vec![
-                Uniform::new("fill", UniformValue::_4f(chrome.panel[0], chrome.panel[1], chrome.panel[2], 1.0)),
-                Uniform::new("stroke", UniformValue::_4f(chrome.border[0], chrome.border[1], chrome.border[2], chrome.border[3])),
-                Uniform::new("radius", UniformValue::_1f(radius)),
-                Uniform::new("width", UniformValue::_1f(width)),
-            ];
-            self.panel = Some(PixelShaderElement::new(shaders.panel.clone(), frame, None, 1.0, uniforms, Kind::Unspecified));
-            self.shadow = (!max).then(|| shadow(shaders, frame));
+            self.pieces = None;
         }
-        Pieces { panel: self.panel.clone().unwrap(), shadow: self.shadow.clone() }
+        self.pieces.get_or_insert_with(|| faded(shaders, chrome, frame, max, over, 1.0)).clone()
     }
 }
 
-pub fn shadow(shaders: &Shaders, frame: Rectangle<i32, Logical>) -> PixelShaderElement {
-    faded_shadow(shaders, frame, 1.0)
-}
-
-/// The panel and shadow for a frame that's animating, made fresh at `alpha` rather than cached.
-pub fn faded(shaders: &Shaders, chrome: &Chrome, frame: Rectangle<i32, Logical>, max: bool, alpha: f32) -> Pieces {
+/// The panel, outline and shadow for a frame, made fresh at `alpha` rather than cached. With `over`,
+/// the outline comes apart from the panel, to go on top of the app.
+pub fn faded(shaders: &Shaders, chrome: &Chrome, frame: Rectangle<i32, Logical>, max: bool, over: bool, alpha: f32) -> Pieces {
     let (radius, width) = if max { (0.0, 0.0) } else { (RADIUS, 1.0) };
-    let uniforms = vec![
-        Uniform::new("fill", UniformValue::_4f(chrome.panel[0], chrome.panel[1], chrome.panel[2], 1.0)),
-        Uniform::new("stroke", UniformValue::_4f(chrome.border[0], chrome.border[1], chrome.border[2], chrome.border[3])),
-        Uniform::new("radius", UniformValue::_1f(radius)),
-        Uniform::new("width", UniformValue::_1f(width)),
-    ];
+    let [r, g, b, a] = chrome.border;
+    let uniforms = |stroke: f32| {
+        vec![
+            Uniform::new("fill", UniformValue::_4f(chrome.panel[0], chrome.panel[1], chrome.panel[2], 1.0)),
+            Uniform::new("stroke", UniformValue::_4f(r, g, b, stroke)),
+            Uniform::new("radius", UniformValue::_1f(radius)),
+            Uniform::new("width", UniformValue::_1f(width)),
+        ]
+    };
+    let inner = if over { 0.0 } else { a };
     Pieces {
-        panel: PixelShaderElement::new(shaders.panel.clone(), frame, None, alpha, uniforms, Kind::Unspecified),
+        edge: (over && !max)
+            .then(|| PixelShaderElement::new(shaders.outline.clone(), frame, None, alpha, uniforms(a), Kind::Unspecified)),
+        panel: PixelShaderElement::new(shaders.panel.clone(), frame, None, alpha, uniforms(inner), Kind::Unspecified),
         shadow: (!max).then(|| faded_shadow(shaders, frame, alpha)),
     }
 }

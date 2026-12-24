@@ -183,7 +183,7 @@ impl Render for GroupPage {
             .child(div().flex_1().min_w(px(192.)).child(self.filter.clone()));
         if chips.len() > 1 {
             let mist = theme.mist;
-            let hover = theme.foreground.alpha(0.05);
+            let hover = theme.hover;
             for (id, label) in chips {
                 let on = self.only == id;
                 controls = controls.child(
@@ -223,7 +223,7 @@ impl Render for GroupPage {
                 .child(cell(144.).child("CPU"))
                 .child(cell(96.).text_right().child("Memory")),
         );
-        let hover = theme.foreground.alpha(0.02);
+        let hover = theme.hover;
         for item in &shown {
             let (level, text) = states[&item.name].clone();
             let sum = totals(self.stats.get(&item.name).into_iter().flatten());

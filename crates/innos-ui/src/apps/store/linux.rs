@@ -1,9 +1,9 @@
 use std::{collections::HashMap, time::Duration};
 
-use api::{LinuxApp, LinuxDetail, LinuxDiscover, LinuxStatus};
+use api::{LinuxApp, LinuxDetail, LinuxDiscover, LinuxFeature, LinuxStatus};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EntityId, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    AnyElement, AppContext, BoxShadow, Context, Entity, EntityId, Focusable, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     StyledImage, Task, Window, div, img, linear_color_stop, linear_gradient,
     prelude::FluentBuilder, px, relative,
 };
@@ -11,20 +11,21 @@ use gpui::{
 use crate::{
     apps::sidebar,
     data::{self, Query},
-    dock::{app_icon, decode_image, icon_element},
+    dock::{decode_image, icon_element, store_icon},
     errors::error_text,
     format::bytes,
+    input::{Down, Up},
     linux::{self as installed, Act},
     parts::{display, facts, link, meter, pending, problem, section},
     session::Session,
     compositor,
-    theme::Theme,
+    theme::{IconPack, Theme},
     widgets::{Disable, Size, TextInput, Variant, button, icon},
+    wm::COMPACT,
 };
 
 #[derive(Clone, PartialEq)]
 pub enum Page {
-    Search,
     Discover,
     Library,
     Category(String),
@@ -35,7 +36,6 @@ pub enum Page {
 impl Page {
     pub fn title(&self, discover: Option<&LinuxDiscover>) -> SharedString {
         match self {
-            Page::Search => "Search".into(),
             Page::Discover => "Discover".into(),
             Page::Library => "Library".into(),
             Page::Category(name) => name.clone().into(),
@@ -56,6 +56,7 @@ pub fn glyph(category: &str) -> &'static str {
         "Create" => "palette",
         "Games" => "gamepad",
         "Developer tools" => "code",
+        "Learn" => "book",
         "Utilities" => "sliders",
         _ => "grid-2",
     }
@@ -69,6 +70,13 @@ fn runs(app: &LinuxApp, arch: Option<&str>) -> bool {
     arch.is_none_or(|arch| app.arches.is_empty() || app.arches.iter().any(|a| a == arch))
 }
 
+const FEATURE_HEIGHT: f32 = 316.;
+const CLUSTER: f32 = 78.;
+const CLUSTER_GAP: f32 = 6.;
+/// How square each icon's squircle is: lower is rounder.
+const LEAD_POWER: f32 = 3.9;
+const SMALL_POWER: f32 = 2.8;
+
 fn card_bg(theme: &Theme) -> crate::color::Color {
     theme.card
 }
@@ -78,7 +86,16 @@ pub struct LinuxApps {
     store: Entity<Query<data::Store>>,
     pub search: Entity<TextInput>,
     found: Option<Result<Vec<LinuxApp>, SharedString>>,
-    searching: Option<Task<()>>,
+    search_task: Option<Task<()>>,
+    searching: bool,
+    /// Whether the search results are showing.
+    listing: bool,
+    active: usize,
+    results_scroll: ScrollHandle,
+    /// Set when a search result opened an app, for the store to leave its Services tab.
+    pub jumped: bool,
+    /// The whole window's width, where `width` is the page's.
+    pub window: f32,
     problems: HashMap<String, SharedString>,
     details: HashMap<String, Result<LinuxDetail, SharedString>>,
     known: HashMap<String, LinuxApp>,
@@ -90,19 +107,45 @@ pub struct LinuxApps {
 
 impl LinuxApps {
     pub fn new(owner: EntityId, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search apps").leading("magnifying-glass"));
+        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search apps").leading("magnifying-glass").height(36.));
         let this = cx.entity().downgrade();
         search.update(cx, |field, _| {
+            let (submit, cancel) = (this.clone(), this.clone());
             field.on_change(move |_, cx| {
                 let _ = this.update(cx, |this, cx| this.searched(cx));
-            })
+            });
+            field.on_submit(move |window, cx| {
+                let _ = submit.update(cx, |this, cx| {
+                    let (ours, more) = this.results(cx);
+                    if let Some(app) = ours.iter().chain(&more).nth(this.active) {
+                        this.open_result(app, window, cx);
+                    }
+                });
+            });
+            field.on_cancel(move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| {
+                    if this.showing(cx) {
+                        this.listing = false;
+                        cx.notify();
+                    } else {
+                        this.search.update(cx, |field, cx| field.set_value("", cx));
+                        this.leave_search(window, cx);
+                    }
+                });
+            });
         });
         Self {
             status: data::watch::<data::Linux, _>(cx),
             store: data::watch::<data::Store, _>(cx),
             search,
             found: None,
-            searching: None,
+            search_task: None,
+            searching: false,
+            listing: false,
+            active: 0,
+            results_scroll: ScrollHandle::new(),
+            jumped: false,
+            window: 1024.,
             problems: HashMap::new(),
             details: HashMap::new(),
             known: HashMap::new(),
@@ -116,9 +159,9 @@ impl LinuxApps {
     /// The categories of our picks that run here, in the order desktop.json lists them.
     pub fn categories(&self, cx: &gpui::App) -> Vec<String> {
         let mut categories: Vec<String> = Vec::new();
-        for app in self.picks(cx) {
+        for app in self.runnable(cx) {
             if !categories.contains(&app.category) {
-                categories.push(app.category);
+                categories.push(app.category.clone());
             }
         }
         categories
@@ -128,21 +171,14 @@ impl LinuxApps {
         self.store.read(cx).data.as_ref().and_then(|s| s.linux_discover.as_ref())
     }
 
-    fn picks(&self, cx: &gpui::App) -> Vec<LinuxApp> {
-        let arch = self.status.read(cx).data.as_ref().and_then(|s| s.arch.clone());
-        self.store
-            .read(cx)
-            .data
-            .as_ref()
-            .map(|s| s.linux.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|a| runs(a, arch.as_deref()))
-            .collect()
+    fn runnable<'a>(&self, cx: &'a gpui::App) -> impl Iterator<Item = &'a LinuxApp> + use<'a> {
+        let arch = self.status.read(cx).data.as_ref().and_then(|s| s.arch.as_deref());
+        let listed = self.store.read(cx).data.as_ref().map_or(&[][..], |s| &s.linux);
+        listed.iter().filter(move |a| runs(a, arch))
     }
 
     fn pick(&self, id: &str, cx: &gpui::App) -> Option<LinuxApp> {
-        self.picks(cx).into_iter().find(|a| a.id == id)
+        self.runnable(cx).find(|a| a.id == id).cloned()
     }
 
     fn picked(&self, ids: &[String], cx: &gpui::App) -> Vec<LinuxApp> {
@@ -169,9 +205,14 @@ impl LinuxApps {
         if !matches!(self.page, Page::App(_)) {
             self.back = Some(self.page.clone());
         }
-        if !matches!(self.details.get(&app.id), Some(Ok(_))) {
-            self.details.remove(&app.id);
-            let (api, id) = (cx.global::<Session>().api.clone(), app.id.clone());
+        self.load(app.id.clone(), cx);
+        self.go(Page::App(app.id.clone()), cx);
+    }
+
+    fn load(&mut self, id: String, cx: &mut Context<Self>) {
+        if !matches!(self.details.get(&id), Some(Ok(_))) {
+            self.details.remove(&id);
+            let api = cx.global::<Session>().api.clone();
             cx.spawn(async move |this, cx| {
                 let found = api.linux_app(&id).await.map_err(|e| SharedString::from(error_text(&e)));
                 let _ = this.update(cx, |this, cx| {
@@ -181,10 +222,17 @@ impl LinuxApps {
             })
             .detach();
         }
-        self.go(Page::App(app.id.clone()), cx);
     }
 
-    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if let Page::Category(name) = &page
+            && let Some(feature) = self.featured(name, cx)
+        {
+            self.load(feature.flatpak, cx);
+        }
+        if self.page != page {
+            sidebar::to_top(self.owner, cx);
+        }
         self.page = page;
         sidebar::show(self.owner, self.title(cx), cx);
         cx.notify();
@@ -196,18 +244,28 @@ impl LinuxApps {
 
     fn searched(&mut self, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if query.chars().count() < 2 {
+        self.listing = true;
+        self.active = 0;
+        self.results_scroll.set_offset(Default::default());
+        self.searching = query.chars().count() >= 2;
+        if !self.searching {
             self.found = None;
-            self.searching = None;
+            self.search_task = None;
             cx.notify();
             return;
         }
         let api = cx.global::<Session>().api.clone();
-        self.searching = Some(cx.spawn(async move |this, cx| {
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             let result = api.search_linux(&query).await;
             let _ = this.update(cx, |this, cx| {
-                this.found = Some(result.map(|f| f.apps).map_err(|e| error_text(&e).into()));
+                let picks: Vec<&LinuxApp> = this.runnable(cx).collect();
+                let drawn = |mut app: LinuxApp| {
+                    app.art = picks.iter().find(|p| p.id == app.id).and_then(|p| p.art.clone());
+                    app
+                };
+                this.searching = false;
+                this.found = Some(result.map(|f| f.apps.into_iter().map(drawn).collect()).map_err(|e| error_text(&e).into()));
                 cx.notify();
             });
         }));
@@ -216,13 +274,14 @@ impl LinuxApps {
 
     fn act(&mut self, id: String, install: Option<(String, Option<String>)>, retry: bool, cx: &mut Context<Self>) {
         self.problems.remove(&id);
+        let download = self.lookup(&id, cx).is_some_and(|a| a.download.is_some());
         let api = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
             if retry {
                 let _ = api.dismiss_linux(&id).await;
             }
             let result = match &install {
-                Some((name, icon)) => api.install_linux(&id, Some(name), icon.as_deref()).await,
+                Some((name, icon)) => api.install_linux(&id, Some(name), icon.as_deref(), download).await,
                 None => api.remove_linux(&id).await,
             };
             let _ = this.update(cx, |this, cx| {
@@ -344,7 +403,7 @@ impl LinuxApps {
     }
 
     fn opens(&self, id: impl Into<SharedString>, app: &LinuxApp, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let hover = theme.foreground.alpha(0.06);
+        let hover = theme.card_hover;
         let open = app.clone();
         div()
             .id(id.into())
@@ -362,7 +421,7 @@ impl LinuxApps {
             .p_4()
             .rounded_2xl()
             .bg(card_bg(theme))
-            .child(app_icon(&app.name, app.icon.as_deref(), 48., theme, cx))
+            .child(store_icon(app, 48., None, theme, cx))
             .child(Self::named(app, theme))
             .child(self.action(app, status, theme, cx))
             .into_any_element()
@@ -391,11 +450,28 @@ impl LinuxApps {
             .into_any_element()
     }
 
-    fn feature(&self, discover: &LinuxDiscover, status: &LinuxStatus, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let feature = discover.feature.as_ref()?;
+    /// The app a category's page leads with: the catalog's choice, or else the category's first app.
+    fn featured(&self, category: &str, cx: &gpui::App) -> Option<LinuxFeature> {
+        let chosen = self.discover(cx).and_then(|d| d.categories.get(category)).filter(|f| self.pick(&f.flatpak, cx).is_some());
+        chosen.cloned().or_else(|| {
+            let app = self.runnable(cx).find(|a| a.category == category)?.clone();
+            Some(LinuxFeature {
+                flatpak: app.id,
+                kicker: "Editor’s pick".into(),
+                headline: if app.tagline.is_empty() { app.name } else { app.tagline },
+                ..Default::default()
+            })
+        })
+    }
+
+    fn feature(&self, feature: &LinuxFeature, status: &LinuxStatus, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let app = self.pick(&feature.flatpak, cx)?;
-        let solid = theme.foreground.mix_oklab(3.5, theme.panel);
-        let shot = feature.screenshot.as_deref().and_then(|s| decode_image(s, cx));
+        let solid = if theme.dark { card_bg(theme) } else { theme.accent.color.mix_oklab(7., theme.panel) };
+        let shot = feature
+            .screenshot
+            .as_deref()
+            .or_else(|| self.details.get(&feature.flatpak)?.as_ref().ok()?.screenshots.first().map(String::as_str))
+            .and_then(|s| decode_image(s, cx));
         let wide = self.width >= 720.;
         let open = app.clone();
         Some(
@@ -406,25 +482,33 @@ impl LinuxApps {
                 .relative()
                 .flex()
                 .flex_col()
-                .flex_1()
+                .when(wide, |el| el.col_span(3))
                 .min_w_0()
-                .h(px(316.))
+                .h(px(FEATURE_HEIGHT))
                 .p_5()
                 .rounded_2xl()
                 .overflow_hidden()
                 .bg(solid)
                 .when_some(shot.filter(|_| wide), |el, shot| {
                     el.child(
-                        img(shot)
+                        div()
                             .absolute()
                             .top_0()
                             .bottom_0()
                             .left(relative(0.38))
                             .right_0()
-                            .object_fit(ObjectFit::Cover)
-                            .opacity(0.9),
+                            .child(
+                                img(shot)
+                                    .w_full()
+                                    .h(px(FEATURE_HEIGHT))
+                                    // taffy grows images to width / ratio, past the set height.
+                                    .aspect_ratio(16.)
+                                    .rounded_r(px(16.))
+                                    .object_fit(ObjectFit::Cover)
+                                    .opacity(0.9),
+                            ),
                     )
-                    .child(div().absolute().inset_0().bg(linear_gradient(
+                    .child(div().absolute().inset_0().rounded_2xl().bg(linear_gradient(
                         90.,
                         linear_color_stop(solid, 0.42),
                         linear_color_stop(solid.alpha(0.), 0.85),
@@ -439,7 +523,7 @@ impl LinuxApps {
                         .max_w(px(320.))
                         .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme.mist).child(feature.kicker.clone()))
                         .child(display(30., 34.).child(feature.headline.clone()))
-                        .child(div().pt_1().text_color(theme.mist).child(feature.blurb.clone())),
+                        .when(!feature.blurb.is_empty(), |el| el.child(div().pt_1().text_color(theme.mist).child(feature.blurb.clone()))),
                 )
                 .child(
                     div()
@@ -447,17 +531,20 @@ impl LinuxApps {
                         .mt_auto()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .child(app_icon(&app.name, app.icon.as_deref(), 40., theme, cx))
+                        .gap_4()
+                        .child(store_icon(&app, CLUSTER, Some(LEAD_POWER), theme, cx))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_1()
                                 .min_w_0()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(app.name.clone()))
-                                .children(app.developer.clone().map(|d| div().text_size(px(14.)).text_color(theme.mist).truncate().child(d))),
-                        )
-                        .child(div().pl_2().child(self.action(&app, status, theme, cx))),
+                                .child(div().text_size(px(18.)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).truncate().child(app.name.clone()))
+                                .children(app.developer.clone().map(|d| {
+                                    div().text_size(px(13.)).line_height(px(16.)).text_color(theme.mist).truncate().child(d)
+                                }))
+                                .child(div().flex().pt_2().child(self.action(&app, status, theme, cx))),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -479,27 +566,33 @@ impl LinuxApps {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme.mist).child(kicker.to_owned()))
-                    .child(icon("star").size_4().flex_none().text_color(theme.mist)),
+                    .child(store_icon(app, 40., None, theme, cx))
+                    .child(self.action(app, status, theme, cx)),
             )
             .child(
                 div()
                     .mt_auto()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(app_icon(&app.name, app.icon.as_deref(), 40., theme, cx))
-                    .child(Self::named(app, theme))
-                    .child(self.action(app, status, theme, cx)),
+                    .flex_col()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme.mist).child(kicker.to_owned()))
+                    .child(div().flex().child(Self::named(app, theme))),
             )
             .into_any_element()
     }
 
     fn collection(&self, at: usize, title: &str, apps: &[LinuxApp], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let hover = theme.foreground.alpha(0.06);
-        let mut stack = div().flex();
-        for (i, app) in apps.iter().take(5).enumerate() {
-            stack = stack.child(div().when(i > 0, |el| el.ml(px(-6.))).child(app_icon(&app.name, app.icon.as_deref(), 36., theme, cx)));
+        let hover = theme.card_hover;
+        let columns = if self.width >= 720. { 4. } else { 2. };
+        let inner = (self.width - 12. * (columns - 1.)) / columns - 32.;
+        let lead = CLUSTER.min((inner - 8.) / 2.).floor();
+        let small = ((lead - CLUSTER_GAP) / 2.).floor();
+        let mut cluster = div().flex().gap_2();
+        if let Some((first, rest)) = apps.split_first() {
+            let mut others = div().flex().flex_wrap().content_start().w(px(lead + 1.)).gap(px(CLUSTER_GAP));
+            for app in rest.iter().take(4) {
+                others = others.child(store_icon(app, small, Some(SMALL_POWER), theme, cx));
+            }
+            cluster = cluster.child(store_icon(first, lead, Some(LEAD_POWER), theme, cx)).child(others);
         }
         div()
             .id(SharedString::from(format!("collection-{at}")))
@@ -513,26 +606,8 @@ impl LinuxApps {
             .hover(move |s| s.bg(hover))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Collection(at), cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .size_7()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(theme.raised)
-                            .child(icon("chevron-right").size(px(10.)).text_color(theme.foreground)),
-                    ),
-            )
-            .child(div().mt_auto().child(stack))
+            .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(title.to_owned()))
+            .child(div().mt_auto().child(cluster))
             .into_any_element()
     }
 
@@ -540,7 +615,7 @@ impl LinuxApps {
         let discover = self.discover(cx).cloned().unwrap_or_default();
         let wide = self.width >= 720.;
         let mut page = div().flex().flex_col().gap_10();
-        let feature = self.feature(&discover, status, theme, cx);
+        let feature = discover.feature.as_ref().and_then(|f| self.feature(f, status, theme, cx));
         let spotlights: Vec<AnyElement> = discover
             .spotlights
             .iter()
@@ -561,12 +636,12 @@ impl LinuxApps {
             .collect();
         let mut bento = div().flex().flex_col().gap_3();
         if feature.is_some() || !spotlights.is_empty() {
-            let side = div().flex().flex_col().gap_3().when(wide, |el| el.w(relative(0.25)).flex_none()).children(spotlights);
+            let side = div().flex().flex_col().gap_3().children(spotlights);
             bento = bento.child(
                 div()
-                    .flex()
+                    .grid()
+                    .grid_cols(if wide { 4 } else { 1 })
                     .gap_3()
-                    .when(!wide, |el| el.flex_col())
                     .children(feature)
                     .child(side),
             );
@@ -576,7 +651,7 @@ impl LinuxApps {
         }
         page = page.child(bento);
         let start = if discover.start.is_empty() {
-            self.picks(cx).into_iter().take(6).collect()
+            self.runnable(cx).take(6).cloned().collect()
         } else {
             self.picked(&discover.start, cx)
         };
@@ -587,17 +662,20 @@ impl LinuxApps {
     }
 
     fn category_page(&self, name: &str, status: &LinuxStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let apps: Vec<LinuxApp> = self.picks(cx).into_iter().filter(|a| a.category == name).collect();
+        let apps: Vec<LinuxApp> = self.runnable(cx).filter(|a| a.category == name).cloned().collect();
         let count = match apps.len() {
             1 => "1 app".to_owned(),
             n => format!("{n} apps"),
         };
+        let featured = self.featured(name, cx);
+        let feature = featured.as_ref().and_then(|f| self.feature(f, status, theme, cx));
+        let rest: Vec<LinuxApp> = apps.into_iter().filter(|a| featured.as_ref().is_none_or(|f| f.flatpak != a.id)).collect();
         div()
             .flex()
             .flex_col()
-            .gap_10()
+            .gap_5()
             .child(Self::header(name.to_owned(), Some(count), theme))
-            .child(self.grid(&apps, status, theme, cx))
+            .child(div().flex().flex_col().gap_3().children(feature).child(self.grid(&rest, status, theme, cx)))
             .into_any_element()
     }
 
@@ -609,61 +687,198 @@ impl LinuxApps {
         div()
             .flex()
             .flex_col()
-            .gap_10()
+            .gap_5()
             .child(Self::header(collection.title, None, theme))
             .child(self.grid(&apps, status, theme, cx))
             .into_any_element()
     }
 
-    fn search_page(&self, status: &LinuxStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.query(cx);
-        let mut page = div()
+    /// What the search bar's popover lists: our picks first, then the rest of Flathub.
+    fn results(&self, cx: &gpui::App) -> (Vec<LinuxApp>, Vec<LinuxApp>) {
+        let needle = self.query(cx).to_lowercase();
+        if needle.chars().count() < 2 {
+            return Default::default();
+        }
+        let matches = |a: &LinuxApp| format!("{} {} {}", a.name, a.tagline, a.category).to_lowercase().contains(&needle);
+        let ours: Vec<LinuxApp> = self.runnable(cx).filter(|a| matches(a)).cloned().collect();
+        let status = self.status.read(cx).data.as_ref();
+        let arch = status.and_then(|s| s.arch.as_deref());
+        let more = self.found.iter().flatten().flatten();
+        let more = more
+            .filter(|a| runs(a, arch) && !ours.iter().any(|o| o.id == a.id))
+            // Until the new search answers, only the last one's apps that still match.
+            .filter(|a| !self.searching || matches(a))
+            .cloned()
+            .collect();
+        (ours, more)
+    }
+
+    fn showing(&self, cx: &gpui::App) -> bool {
+        self.listing && self.query(cx).chars().count() >= 2
+    }
+
+    fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.listing = false;
+        if self.search.focus_handle(cx).is_focused(window) {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
+    fn open_result(&mut self, app: &LinuxApp, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_search(window, cx);
+        self.jumped = true;
+        self.open_app(app, cx);
+    }
+
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let (ours, more) = self.results(cx);
+        let count = ours.len() + more.len();
+        if count == 0 {
+            return;
+        }
+        self.listing = true;
+        self.active = (self.active.min(count - 1) as isize + by).rem_euclid(count as isize) as usize;
+        let headings = if ours.is_empty() || self.active < ours.len() { 1 } else { 2 };
+        self.results_scroll.scroll_to_item(self.active + headings);
+        cx.notify();
+    }
+
+    fn result(&self, at: usize, app: &LinuxApp, status: &LinuxStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open = app.clone();
+        div()
+            .id(SharedString::from(format!("result-{}", app.id)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded(px(14.))
+            .cursor_pointer()
+            .when(at == self.active, |el| el.bg(theme.raised))
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                if *inside && this.active != at {
+                    this.active = at;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_result(&open, window, cx)))
+            .child(store_icon(app, 40., None, theme, cx))
+            .child(Self::named(app, theme))
+            .child(self.action(app, status, theme, cx))
+            .into_any_element()
+    }
+
+    fn popover(&self, status: &LinuxStatus, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let (ours, more) = self.results(cx);
+        let heading = |text: &'static str| {
+            div()
+                .flex_none()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.mist)
+                .child(text)
+        };
+        let mut list = div()
+            .id("results")
             .flex()
             .flex_col()
-            .gap_10()
+            .max_h(px((f32::from(window.viewport_size().height) - 120.).clamp(160., 480.)))
+            .p_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.results_scroll);
+        if !ours.is_empty() {
+            list = list.child(heading("Our picks"));
+            for (i, app) in ours.iter().enumerate() {
+                list = list.child(self.result(i, app, status, theme, cx));
+            }
+        }
+        if !more.is_empty() {
+            list = list.child(heading("On Flathub"));
+            for (i, app) in more.iter().enumerate() {
+                list = list.child(self.result(ours.len() + i, app, status, theme, cx));
+            }
+        }
+        let note = |text: &'static str| div().flex_none().px_3().py_2().text_size(px(14.)).text_color(theme.mist).child(text).into_any_element();
+        let tail = match &self.found {
+            _ if self.searching => Some(note("Searching Flathub…")),
+            Some(Err(e)) => Some(div().flex_none().p_2().child(problem(e.clone(), theme)).into_any_element()),
+            _ if ours.is_empty() && more.is_empty() => Some(note("No apps match.")),
+            _ => None,
+        };
+        div()
+            .id("search-popover")
+            .occlude()
+            .absolute()
+            .overflow_hidden()
+            .rounded(px(22.))
+            .bg(theme.panel)
+            .border_1()
+            .border_color(theme.outline)
+            .shadow(vec![BoxShadow::new(px(0.), px(20.), crate::color::Color::BLACK.alpha(0.35).into()).blur_radius(px(40.)).spread_radius(px(-10.))])
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.leave_search(window, cx)))
+            .child(list.children(tail))
+    }
+
+    /// The search field for the window's header, with its results below it.
+    pub fn search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.global::<Theme>();
+        let Some(status) = self.status.read(cx).data.clone().filter(|s| s.available) else {
+            return div().into_any_element();
+        };
+        let narrow = self.window < COMPACT;
+        let back = div().absolute().inset_0().rounded_full();
+        let back = if sidebar::scrolled(self.owner, cx) {
+            let (fill, edge, shade) = if theme.dark {
+                (theme.line, theme.accent.soft.alpha(0.25), 0.45)
+            } else {
+                (theme.panel, theme.line, 0.14)
+            };
+            let shadow = BoxShadow::new(px(0.), px(4.), crate::color::Color::BLACK.alpha(shade).into()).blur_radius(px(14.));
+            back.bg(fill).border_1().border_color(edge).shadow(vec![shadow])
+        } else {
+            back.bg(theme.panel)
+        };
+        let field = (self.window - 360.).clamp(150., 420.);
+        let list = 500_f32.min(self.window - 24.);
+        let popover = self.showing(cx).then(|| {
+            let popover = self.popover(&status, window, &theme, cx).top(px(44.)).w(px(list));
+            // Narrow windows keep the field beside the window's buttons, so the list reaches under them.
+            if narrow { popover.right(px(-116.)) } else { popover.left(px((field - list) / 2.)) }
+        });
+        div()
+            .flex()
+            .w_full()
+            .map(|el| if narrow { el.justify_end() } else { el.justify_center().pl(px(30.)) })
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(Self::header("Search", None, theme))
-                    .child(div().max_w(px(480.)).child(self.search.clone())),
-            );
-        if query.chars().count() < 2 {
-            return page
-                .child(div().text_color(theme.mist).child("Find apps by name or what they do."))
-                .into_any_element();
-        }
-        let arch = status.arch.as_deref();
-        let needle = query.to_lowercase();
-        let ours: Vec<LinuxApp> = self
-            .picks(cx)
-            .into_iter()
-            .filter(|a| format!("{} {} {}", a.name, a.tagline, a.category).to_lowercase().contains(&needle))
-            .collect();
-        if !ours.is_empty() {
-            page = page.child(section("Our picks", None, self.grid(&ours, status, theme, cx)));
-        }
-        let more: AnyElement = match &self.found {
-            None => div().text_color(theme.mist).child("Searching Flathub…").into_any_element(),
-            Some(Err(e)) => problem(e.clone(), theme).into_any_element(),
-            Some(Ok(found)) => {
-                let found: Vec<LinuxApp> = found
-                    .iter()
-                    .filter(|a| runs(a, arch) && !ours.iter().any(|o| o.id == a.id))
-                    .cloned()
-                    .collect();
-                if found.is_empty() {
-                    div()
-                        .text_color(theme.mist)
-                        .child(if ours.is_empty() { "No apps match." } else { "Nothing else matches." })
-                        .into_any_element()
-                } else {
-                    self.grid(&found, status, theme, cx)
-                }
-            }
-        };
-        page.child(section("On Flathub", None, more)).into_any_element()
+                    .relative()
+                    .flex_none()
+                    .w(px(field))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.listing = true;
+                        cx.notify();
+                    }))
+                    .when(popover.is_none(), |el| {
+                        el.on_mouse_down_out(cx.listener(|this, _, window, cx| this.leave_search(window, cx)))
+                    })
+                    .capture_action(cx.listener(|this, _: &Up, _, cx| {
+                        this.step(-1, cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &Down, _, cx| {
+                        this.step(1, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(back)
+                    .child(self.search.clone())
+                    .children(popover),
+            )
+            .into_any_element()
     }
 
     fn library_page(&self, status: &LinuxStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -775,9 +990,9 @@ impl LinuxApps {
 
     fn installed_icon(&self, app: &installed::LinuxApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let shown = matches!(&app.icon, crate::dock::DockIcon::App { image: Some(_), .. });
-        match self.pick(&app.id, cx).filter(|_| !shown) {
-            Some(pick) => app_icon(&app.name, pick.icon.as_deref(), 40., theme, cx),
-            None => icon_element(&app.icon, 40., theme, cx),
+        match self.pick(&app.id, cx).filter(|pick| pick.art.is_some() || !shown) {
+            Some(pick) => store_icon(&pick, 40., None, theme, cx),
+            None => icon_element(&app.icon, 40., &theme.with_icons(IconPack::Duo), cx),
         }
     }
 
@@ -802,7 +1017,7 @@ impl LinuxApps {
         let line = failed.clone().or(line);
         let ids = vec![app.id.clone()];
         let pick = self.lookup(&app.id, cx).unwrap_or_else(|| LinuxApp { id: app.id.clone(), name: app.name.to_string(), ..Default::default() });
-        let hover = theme.foreground.alpha(0.04);
+        let hover = theme.hover;
         let opened = pick.clone();
         div()
             .id(SharedString::from(format!("row-{}", app.id)))
@@ -902,6 +1117,7 @@ impl LinuxApps {
                 developer: d.developer.clone(),
                 icon: d.icon.clone(),
                 verified: d.verified,
+                download: d.download.clone(),
                 ..Default::default()
             },
             (None, None) => LinuxApp { id: id.to_owned(), name: id.rsplit('.').next().unwrap_or(id).to_owned(), ..Default::default() },
@@ -921,7 +1137,7 @@ impl LinuxApps {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(app_icon(&app.name, app.icon.as_deref(), 80., theme, cx))
+                    .child(store_icon(&app, 80., None, theme, cx))
                     .child(
                         div()
                             .flex()
@@ -976,7 +1192,8 @@ impl LinuxApps {
         if let Some(developer) = app.developer.clone().or(detail.developer.clone()) {
             rows.push(("Made by", developer));
         }
-        if let Some(version) = self.version(id, cx) {
+        let listed = detail.download.as_ref().map(|d| d.version.clone());
+        if let Some(version) = self.version(id, cx).or(listed) {
             rows.push(("Version", version));
         }
         if let Some(size) = detail.download_size {
@@ -988,7 +1205,10 @@ impl LinuxApps {
         if let Some(license) = detail.license.clone() {
             rows.push(("License", license));
         }
-        rows.push(("Flathub ID", detail.id.clone()));
+        match &detail.download {
+            Some(download) => rows.push(("From", download.publisher.clone())),
+            None => rows.push(("Flathub ID", detail.id.clone())),
+        }
         let mut links = div().flex().gap_4();
         for (label, url) in [("Website", detail.website.clone()), ("Help", detail.help.clone())] {
             if let Some(url) = url {
@@ -1082,7 +1302,6 @@ impl Render for LinuxApps {
         };
         let store_error = self.store.read(cx).error.as_ref().map(error_text);
         let body = match self.page.clone() {
-            Page::Search => self.search_page(&status, &theme, cx),
             Page::Discover => self.discover_page(&status, &theme, cx),
             Page::Library => self.library_page(&status, &theme, cx),
             Page::App(id) => self.detail_page(&id, &status, &theme, cx),

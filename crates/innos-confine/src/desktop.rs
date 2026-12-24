@@ -15,8 +15,13 @@ use innos_desktop_protocol::{Argument, FromConfined, ToConfined};
 
 use crate::sys::check;
 
+pub enum Source {
+    File(String),
+    Store(String),
+}
+
 pub struct Start {
-    pub path: String,
+    pub source: Source,
     pub args: Vec<Argument>,
     pub opening: Option<String>,
     pub wayland: String,
@@ -68,13 +73,19 @@ impl Desktop {
     }
 
     pub fn wants(&mut self) -> io::Result<Wants> {
-        let (path, args, opening, wayland) = match self.hear()? {
+        let (source, args, opening, wayland) = match self.hear()? {
             ToConfined::Start {
                 path,
                 args,
                 opening,
                 wayland,
-            } => (path, args, opening, wayland),
+            } => (Source::File(path), args, opening, wayland),
+            ToConfined::StartStore {
+                app,
+                args,
+                opening,
+                wayland,
+            } => (Source::Store(app), args, opening, wayland),
             ToConfined::Permissions => return Ok(Wants::Permissions(None)),
             ToConfined::Decide { app, what, allow } => {
                 return Ok(Wants::Permissions(Some(Change::Decide(app, what, allow))));
@@ -89,7 +100,7 @@ impl Desktop {
             return Err(io::Error::other("that isn't a Wayland socket"));
         }
         Ok(Wants::Start(Start {
-            path,
+            source,
             args,
             opening,
             wayland,
@@ -112,6 +123,11 @@ impl Desktop {
         self.answer(&FromConfined::Same {
             name: name.to_owned(),
         })
+    }
+
+    /// innos hears a yes itself. This only waits until the question is over, and says whether it was refused.
+    pub fn service(&mut self, question: &FromConfined) -> bool {
+        self.answer(question) == Some(false)
     }
 
     pub fn ask(&mut self, what: &str) -> Option<bool> {

@@ -881,6 +881,7 @@ pub struct Store {
 #[serde(default)]
 pub struct LinuxDiscover {
     pub feature: Option<LinuxFeature>,
+    pub categories: std::collections::HashMap<String, LinuxFeature>,
     pub spotlights: Vec<LinuxSpotlight>,
     pub collections: Vec<LinuxCollection>,
     pub start: Vec<String>,
@@ -919,8 +920,26 @@ pub struct LinuxApp {
     pub category: String,
     pub developer: Option<String>,
     pub icon: Option<String>,
+    pub art: Option<LinuxArt>,
     pub verified: bool,
     pub arches: Vec<String>,
+    pub download: Option<LinuxDownload>,
+}
+
+/// Set for an app that comes straight from its developer instead of Flathub.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxDownload {
+    pub version: String,
+    pub publisher: String,
+}
+
+/// Our own drawing of an app's icon: the whole tile, and just its symbol for the accent color.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LinuxArt {
+    pub tile: String,
+    pub glyph: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
@@ -947,6 +966,7 @@ pub struct LinuxBusy {
     pub paused: bool,
     pub name: Option<String>,
     pub icon: Option<String>,
+    pub download: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
@@ -983,6 +1003,7 @@ pub struct LinuxDetail {
     pub download_size: Option<u64>,
     pub installed_size: Option<u64>,
     pub screenshots: Vec<String>,
+    pub download: Option<LinuxDownload>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]

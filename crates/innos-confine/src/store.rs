@@ -14,7 +14,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::sys::{check, said};
+use crate::{
+    package,
+    sys::{check, said},
+};
 
 pub const ROOT: &str = "/var/lib/innos/programs";
 const FS_IOC_ENABLE_VERITY: libc::Ioctl = 0x40806685_u32 as libc::Ioctl;
@@ -22,13 +25,16 @@ const FS_IOC_MEASURE_VERITY: libc::Ioctl = 0xc0046686_u32 as libc::Ioctl;
 const SHA256: u32 = 1;
 
 pub struct Program {
+    /// The program, or the folder of a package's files.
     pub path: PathBuf,
+    pub package: bool,
     pub sha256: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Added {
-    verity: String,
+    /// Nothing for a package.
+    verity: Option<String>,
 }
 
 #[repr(C)]
@@ -74,19 +80,40 @@ fn measure(path: &Path) -> io::Result<String> {
 }
 
 /// Copies and hashes in one pass, so what's hashed is what runs even if the original changes meanwhile.
-pub fn add(source: File, root: &Path) -> io::Result<Program> {
+/// With `expected`, only a program with that hash is kept.
+pub fn add(source: File, root: &Path, expected: Option<&str>) -> io::Result<Program> {
+    keep(source, root, expected, None)
+}
+
+/// Keeps a Debian package's files, if it has the `program` that starts it.
+pub fn add_package(source: File, root: &Path, sha256: &str, program: &str) -> io::Result<Program> {
+    keep(source, root, Some(sha256), Some(program))
+}
+
+fn keep(
+    source: File,
+    root: &Path,
+    expected: Option<&str>,
+    package: Option<&str>,
+) -> io::Result<Program> {
     fs::create_dir_all(root)?;
     let staging = root.join(format!(".new-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir(&staging)?;
-    let added = place(source, &staging, root);
+    let added = place(source, &staging, root, expected, package);
     if added.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
     added
 }
 
-fn place(mut source: File, staging: &Path, root: &Path) -> io::Result<Program> {
+fn place(
+    mut source: File,
+    staging: &Path,
+    root: &Path,
+    expected: Option<&str>,
+    package: Option<&str>,
+) -> io::Result<Program> {
     if !source.metadata()?.is_file() {
         return Err(io::Error::other("that isn't a file"));
     }
@@ -110,30 +137,49 @@ fn place(mut source: File, staging: &Path, root: &Path) -> io::Result<Program> {
     drop(out);
     fs::set_permissions(&copy, Permissions::from_mode(0o555))?;
     let sha256 = hex(&hash.finalize());
+    if expected.is_some_and(|expected| expected != sha256) {
+        return Err(io::Error::other("that isn't the expected program"));
+    }
     let home = root.join(&sha256);
     if home.exists() {
         fs::remove_dir_all(staging)?;
         return open(&sha256, root);
     }
-    said(seal(&copy), "sealing the program")?;
-    let added = Added {
-        verity: measure(&copy)?,
+    let verity = match package {
+        Some(program) => {
+            let files = staging.join("files");
+            package::unpack(&copy, &files)?;
+            fs::remove_file(&copy)?;
+            if !package::has(&files, program) {
+                return Err(io::Error::other("the package doesn't have the app's program"));
+            }
+            None
+        }
+        None => {
+            said(seal(&copy), "sealing the program")?;
+            Some(measure(&copy)?)
+        }
     };
+    let added = Added { verity };
     fs::write(staging.join("added.json"), serde_json::to_vec(&added)?)?;
     fs::set_permissions(staging, Permissions::from_mode(0o755))?;
     fs::rename(staging, &home)?;
     open(&sha256, root)
 }
 
-fn open(sha256: &str, root: &Path) -> io::Result<Program> {
+pub fn open(sha256: &str, root: &Path) -> io::Result<Program> {
     let home = root.join(sha256);
     let added: Added = serde_json::from_slice(&fs::read(home.join("added.json"))?)?;
-    let path = home.join("program");
-    if measure(&path)? != added.verity {
+    let package = added.verity.is_none();
+    let path = home.join(if package { "files" } else { "program" });
+    if let Some(verity) = added.verity
+        && measure(&path)? != verity
+    {
         return Err(io::Error::other("the program changed since it was added"));
     }
     Ok(Program {
         path,
+        package,
         sha256: sha256.to_owned(),
     })
 }

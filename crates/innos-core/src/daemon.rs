@@ -166,7 +166,7 @@ impl Base {
             role,
             seats: self.seats.clone(),
             vaults: self.vaults.clone(),
-            linux: Default::default(),
+            linux: crate::linux::Linux::new(self.cloud.clone()),
             auth: self.auth.take().expect("the server is made once"),
             native: self.native.clone(),
             limiter: Default::default(),
@@ -207,6 +207,7 @@ impl Base {
                 }
                 Err(error) => tracing::error!(%error, "the admin socket is unavailable"),
             }
+            tokio::spawn(crate::app_services::start_all());
             if let Some(opened) = self.opened_seats {
                 tokio::spawn(front.clone().serve_seats(opened));
             }

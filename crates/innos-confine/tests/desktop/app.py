@@ -1,12 +1,32 @@
 #!/usr/bin/python3
-"""A window with a button for each folder. Reading one waits for permission. Adds a line to a file it's opened with."""
+"""A window with a button for each folder. Reading one waits for permission. Adds a line to a file it's opened with. Passes a link on to the copy that's running, if there is one."""
 import os
+import socket
 import sys
+import threading
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk
 
 held = None
+link = sys.argv[1] if sys.argv[1:] and not sys.argv[1].startswith("/") else None
+running = socket.socket(socket.AF_UNIX)
+try:
+    running.connect("/tmp/acme.sock")
+    running.sendall((link or "nothing").encode())
+    raise SystemExit
+except OSError:
+    running = socket.socket(socket.AF_UNIX)
+    running.bind("/tmp/acme.sock")
+    running.listen()
+
+
+def follow():
+    while True:
+        print(f"Another copy: {running.accept()[0].recv(999).decode()}", flush=True)
+
+
+threading.Thread(target=follow, daemon=True).start()
 
 
 def read(button, folder):
@@ -43,7 +63,7 @@ def start(app):
     button = Gtk.Button(label="Keep Pictures open")
     button.connect("clicked", hold)
     box.append(button)
-    said = Gtk.Label(label=edit(sys.argv[1]) if sys.argv[1:] else "Nothing read yet")
+    said = Gtk.Label(label=f"Link: {link}" if link else edit(sys.argv[1]) if sys.argv[1:] else "Nothing read yet")
     print(said.get_text(), flush=True)
     box.append(said)
     window.set_child(box)

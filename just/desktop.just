@@ -33,6 +33,14 @@ app name *args: base2histogram
     case "{{name}}" in deploy|terminal|displays) exec "$ui" app {{name}} ;; esac
     RUST_LOG="${RUST_LOG:-warn}" cargo run -p innos-desktop --example mac -- "$ui" app {{name}}
 
+# Open the store with the live app catalog, no server needed: dark or light
+store mode="dark":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{mode}}" in dark|light) ;; *) echo "dark or light?" >&2; exit 1 ;; esac
+    cargo build --manifest-path crates/innos-ui/Cargo.toml -p innos-desktop-ui
+    exec python3 -I scripts/store-preview.py crates/innos-ui/target/debug/innos-desktop-ui {{mode}}
+
 [private]
 dev-image:
     docker build -q -t innos-desktop-dev docker/desktop >/dev/null

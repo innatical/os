@@ -14,7 +14,7 @@ cp target/aarch64-unknown-linux-musl/debug/innos-confine "$stage/bin/"
 cp image/layer/etc/systemd/system/innos-desktop*.service image/bin/innos.service "$stage/layer/etc/systemd/system/"
 cp image/layer/usr/local/bin/{innos-desktop-session,innos-brew-owner} "$stage/layer/usr/local/bin/"
 cp -r image/layer/etc/systemd/user/* "$stage/layer/etc/systemd/user/"
-cp -r image/layer/usr/share/xdg-desktop-portal "$stage/layer/usr/share/"
+cp -r image/layer/usr/share/{xdg-desktop-portal,polkit-1} "$stage/layer/usr/share/"
 cp image/base/config/includes.chroot/etc/pam.d/innos-desktop "$stage/layer/etc/pam.d/"; cp image/layer/etc/innos/config.json "$stage/layer/etc/innos/"
 # A socket's path can't be long, so it isn't kept with the rest.
 qmp=/tmp/innos-vm-$$.qmp

@@ -20,6 +20,8 @@ use crate::{
 };
 
 const SIZE: (i32, i32) = (460, 300);
+/// Has room for an account name, a password and what was wrong with them.
+const SERVICE_SIZE: (i32, i32) = (500, 460);
 const LONGEST_NAME: usize = 60;
 
 #[derive(Clone, Copy)]
@@ -28,8 +30,15 @@ pub struct Opener {
     pub seq: u64,
 }
 
+pub enum Source {
+    File(PathBuf),
+    /// An app from the store, by ID.
+    Store(String),
+}
+
 pub struct Start {
-    pub file: PathBuf,
+    pub source: Source,
+    pub name: String,
     pub args: Vec<Argument>,
     /// A file to open in the app.
     pub opening: Option<PathBuf>,
@@ -80,7 +89,7 @@ pub fn loose(file: &Path) -> bool {
 }
 
 /// A file can be called anything, so this keeps its name from passing for part of the question.
-fn shown_name(file: &Path) -> String {
+pub fn shown_name(file: &Path) -> String {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let plain: String = name.chars().filter(|c| c.is_alphanumeric() || " .-_()+".contains(*c)).collect();
     if plain.chars().count() <= LONGEST_NAME {
@@ -146,7 +155,7 @@ impl State {
             Request::OpenFile { path } => {
                 let file = crate::pins::local(path).filter(|file| file.exists())?;
                 if loose(&file) {
-                    return Some(Start { file, args: Vec::new(), opening: None });
+                    return Some(Start { name: shown_name(&file), source: Source::File(file), args: Vec::new(), opening: None });
                 }
                 self.app_for(&file)?.confined(Some(&file))
             }
@@ -155,29 +164,29 @@ impl State {
     }
 
     pub fn start_confined(&mut self, start: Start, opener: Opener) {
-        let file = start.file.clone();
-        if let Err(error) = self.spawn_confined(start, opener) {
-            tracing::warn!(%error, file = %file.display(), "couldn't start an app");
+        let name = start.name.clone();
+        if let Err(error) = self.spawn_confined(start, Some(opener)) {
+            tracing::warn!(%error, name, "couldn't start an app");
             self.answer_opener(opener, Err(error.to_string()));
         }
     }
 
-    fn spawn_confined(&mut self, start: Start, opener: Opener) -> io::Result<()> {
+    pub fn spawn_confined(&mut self, start: Start, opener: Option<Opener>) -> io::Result<()> {
         let stream = crate::innos::new_program()?;
         let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| ErrorKind::InvalidFilename);
-        let name = shown_name(&start.file);
-        let start = ToConfined::Start {
-            path: text(start.file)?,
-            args: start.args,
-            opening: start.opening.map(text).transpose()?,
-            wayland: self.socket.to_string_lossy().into_owned(),
+        let (name, args) = (start.name, start.args);
+        let opening = start.opening.map(text).transpose()?;
+        let wayland = self.socket.to_string_lossy().into_owned();
+        let start = match start.source {
+            Source::File(file) => ToConfined::Start { path: text(file)?, args, opening, wayland },
+            Source::Store(app) => ToConfined::StartStore { app, args, opening, wayland },
         };
         say(&stream, &start)?;
         stream.set_nonblocking(true)?;
         let source = stream.try_clone()?;
         let id = self.confined.next();
         tracing::info!(id, name, "starting an app confined");
-        self.confined.programs.push(Program { id, name, stream, inbox: Vec::new(), opener: Some(opener), asking: None, app: None, publisher: None, kept: Vec::new() });
+        self.confined.programs.push(Program { id, name, stream, inbox: Vec::new(), opener, asking: None, app: None, publisher: None, kept: Vec::new() });
         self.handle
             .insert_source(Generic::new(source, Interest::READ, Mode::Level), move |_, _, state| {
                 let running = state.on_confined(id);
@@ -247,6 +256,10 @@ impl State {
             }
             FromConfined::Ask { what } => self.ask_about(id, About::Folder(what)),
             FromConfined::Same { name } => self.ask_about(id, About::Same(shown_name(Path::new(&name)))),
+            FromConfined::Service { app, publisher, powers, more } => {
+                program.publisher = Some(publisher);
+                self.ask_about(id, About::Service { app, powers, more });
+            }
         }
     }
 
@@ -256,8 +269,9 @@ impl State {
         let question = self.confined.next();
         let parent = self.focused_window();
         tracing::info!(id, app, ?about, "asking for permission");
+        let size = if matches!(about, About::Service { .. }) { SERVICE_SIZE } else { SIZE };
         let permission = Permission { id: question, app, publisher, about };
-        let window = self.open_dialog("permission", question, &permission, SIZE, parent);
+        let window = self.open_dialog("permission", question, &permission, size, parent);
         let Some(program) = self.confined(id) else { return };
         match window {
             Some(window) => program.asking = Some(Question { id: question, window }),

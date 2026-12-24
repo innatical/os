@@ -1,6 +1,4 @@
-<p align="center"><img src="docs/images/hero.png" alt="innaticalOS: Your computer, minus the junk."></p>
-
-<p align="center"><img src="docs/images/features.png" alt="Private by default. Updates itself. Fits right in."></p>
+<p align="center"><img src="docs/images/hero.png" alt="innaticalOS: Your computer, minus the junk. Private by default, updates itself, and fits right in."></p>
 
 <p align="center"><img src="docs/images/apps.png" alt="The apps you already use."></p>
 
@@ -16,10 +14,10 @@ Then open `http://<your server>:8090` and enter the code from `sudo inn os setup
 
 ## More
 
-- [Running it on a server](docs/server.md): install, update, configure, and open your files from other computers
-- [Security](docs/security.md)
-- [Developing innaticalOS](docs/development.md)
-- [The desktop](docs/desktop/README.md)
+- [The desktop manual](docs/manual/desktop/welcome.md)
+- [The server manual](docs/manual/server/welcome.md)
+- [Developing innaticalOS](docs/development/README.md)
+- [Everything else](docs/README.md)
 
 ## License
 

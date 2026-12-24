@@ -1,0 +1,205 @@
+# Developing innaticalOS
+
+innaticalOS is one repository with two products in it. A server is the `innos` binary on somebody's Linux machine. A desktop is a whole system image with its own compositor. They share a core library and the same interface, which runs natively on the desktop and in the browser on a server.
+
+## Where things are
+
+| Path | What's in it |
+| --- | --- |
+| `crates/innos-core` | Code the server and desktop share |
+| `crates/innos-server` | The server, which builds the `innos` binary |
+| `crates/innos-cli` | `inn`, the command-line tool for servers, desktops and Macs |
+| `crates/innos-desktop` | The desktop's own `innos` service |
+| `crates/innos-compositor` | The desktop's compositor, which builds `innos-desktop` |
+| `crates/innos-desktop-protocol` | The messages between the compositor and the desktop UI |
+| `crates/innos-diskd`, `-keyring`, `-portal`, `-unlock`, `-confine` | The desktop's system programs, all Linux only |
+| `crates/innos-ui` | The interface, written with GPUI |
+| `crates/innos-ui-client` | The API client the interface and `inn` use |
+| `crates/innos-desktop-ui`, `-server-ui` | The interface as a native program, and built for browsers |
+| `crates/innos-installer` | The installer app, which makes USB sticks and installs next to Windows |
+| `crates/innos-sdk`, `apps/` | The SDK for native apps (MIT), and the built-in ones |
+| `docs/manual/` | The manuals, which are also compiled into the Manual app |
+| `image/` | The live and installer ISO |
+| `patches/`, `scripts/` | Our patches to smithay and base2histogram, and build scripts |
+| `docker/`, `packaging/` | Build and test containers, and release packaging |
+
+### Three workspaces
+
+Cargo commands only see the workspace you're in, and there are three of them.
+
+- **The root** builds `innos-core` and `innos-server` by default.
+- **The interface** is rooted at `crates/innos-ui`. Run cargo inside one of its crates, or pass `--manifest-path crates/innos-ui/Cargo.toml`. It uses innui and our patched gpui from the [ui repo](https://github.com/innatical/ui), pinned by tag in that `Cargo.toml`.
+- **The compositor** is on its own in `crates/innos-compositor`.
+
+### Patched dependencies
+
+Two dependencies are patched, and cargo can't build without the patched copies.
+
+| Run | Makes | Needed by |
+| --- | --- | --- |
+| `just base2histogram` | `.base2histogram`, a library openraft uses | The root workspace |
+| `just smithay` | `.smithay` | The compositor |
+
+Run them once, and again when their patches change. In both, every patch is one commit. To change one, commit in that folder and run `just base2histogram-save` or `just smithay-save`, which writes each commit back to `patches/`. Saving refuses to run while there are uncommitted edits. The gpui patches work the same way in the ui repo.
+
+## Building
+
+You need stable Rust.
+
+```sh
+just base2histogram
+cargo build --release --locked
+```
+
+That gives you the server at `target/release/innos`.
+
+`cargo build -p innos-desktop --bin innos` builds the desktop's version of the same service. It leaves out clustering, services, deploys, file sharing and the innaticalCloud link, because a desktop never joins a cluster.
+
+`cargo build -p innos-cli` builds `inn`. It talks to servers through their API, installs them over ssh, builds native apps, and passes commands like `setup` to the `innos` on the same machine. Every release archive includes it. Server releases also attach it to GitHub as `innos-cli-*`, which is what `inn add os` from [innatical/cli](https://github.com/innatical/cli) installs.
+
+## Running a server
+
+Straight from the checkout:
+
+```sh
+mkdir -p dev
+echo '{"listen":"127.0.0.1:8090","data_dir":"dev/data"}' > dev/config.json
+cargo run --locked -p innos-server -- --config dev/config.json
+```
+
+Or in Docker, which is closer to a real server:
+
+```sh
+just server up        # with the real innaticalCloud API
+just server up dev    # with a local backend, and the interface from your checkout
+just server code      # prints the setup code
+```
+
+Open http://localhost:8090 and enter the code. Only ports 8080 to 8099 are published, so give test services those. `just server reset real` or `dev` wipes that server's data. The container is privileged, so don't use it for a server you care about.
+
+To try your checkout on a machine you already have, run `just server deploy user@server`. It installs the server and its interface over ssh. The interface isn't signed, so that server stops looking for updates to it until `inn os update` puts it back on a release. If you'd rather install a binary you've built by hand, run `sudo sh install.sh target/release/innos` there.
+
+To use a different innaticalCloud API, set `api_url` in `/etc/innos/config.json`.
+
+### Where a server gets its interface
+
+Release archives come with a signed build in `server-ui/`, which `install.sh` puts in `/usr/local/share/innos/server-ui`. The server also downloads newer signed builds for its channel from `cdn.innatical.com/releases/os/server-ui`, and serves whichever is newest.
+
+A server you built yourself has neither at first, so it shows a waiting page until the download finishes. `just server up dev` avoids that by setting `INNOS_DESKTOP_LOCAL` to the folder with your own build.
+
+## Running the desktop
+
+You can work on most of the interface without leaving your computer, and use a VM or a dev stick for the rest. Adding `dev` to an ISO lets you in over ssh.
+
+| Command | What you get |
+| --- | --- |
+| `just desktop preview` | The desktop UI in a window on a Mac |
+| `just desktop app files` | One app in its own window. On a Mac, it shows the Mac's own files. |
+| `just desktop app manual#backups` | The manual, open at a page |
+| `just desktop store`, `just desktop store light` | The store with the live app catalog, without a server |
+| `just desktop build`, `just desktop ui` | The compositor, or the UI, built for Linux |
+| `just desktop iso [dev]` | The arm64 ISO for a VM |
+| `just desktop iso-pc [dev]` | The x86_64 ISO for a PC |
+| `just desktop iso-mac [dev]` | The ISO for Apple silicon Macs, on Asahi's kernel |
+| `just desktop vm [no]` | That ISO in QEMU, or the installed disk with `no` |
+| `just desktop update [target]` | Your changes on a system installed from a dev ISO |
+| `just desktop usb [iso]` | A USB stick made from an ISO |
+| `just desktop push [host]`, `just desktop pc-logs [host]` | Your checkout on a PC running a dev stick, and that PC's journal |
+| `just desktop vmtest [names]` | Tests of the encrypted boot chain in QEMU |
+
+Builds use Font Awesome Pro when `FONTAWESOME_PACKAGE_TOKEN` is set, and the free icons otherwise. [Building images and testing on a PC](image.md) goes through the VM and the stick step by step.
+
+## Writing the manual
+
+The pages in `docs/manual/desktop` and `docs/manual/server` are what people read in the Manual app, so write them for someone using the computer and not for someone building it.
+
+To add a page, put the file in the right folder and list it in `crates/innos-ui/src/apps/manual/contents.rs`. The app understands headings, paragraphs, lists, tables, code blocks, pictures and links to other pages. The only HTML it knows is `<kbd>` for keys, like `<kbd>Ctrl</kbd> <kbd>C</kbd>`.
+
+Show it whenever you can. A page about a screen should have a picture of that screen, and an idea with several parts is often easier to draw than to explain. Pictures go in `docs/manual/images` as WebP, at twice the size they're shown at and about 1400 pixels across for a whole window. They're built into the app, so keep each one under 80 KB. Add its name to `pictures.rs`, and put it on a line of its own between paragraphs:
+
+```md
+![People in Settings, with the Add person button in the top right](../images/desktop-people.webp)
+```
+
+The text in brackets is for people who can't see the picture, so say what it shows. Only use example names and data in it.
+
+The tests fail if a page isn't listed, a link goes nowhere, or a picture is missing, unused or has no description:
+
+```sh
+cargo test --manifest-path crates/innos-ui/Cargo.toml -p innos-ui manual
+```
+
+## Tests
+
+`cargo test` in each workspace covers most things. The root one needs `rustup target add wasm32-wasip2` for the example app in `crates/innos-sdk`, which [`DESIGN.md`](../../crates/innos-sdk/DESIGN.md) explains.
+
+### Real clusters
+
+`e2e/` starts real clusters in Docker and tests them from the outside. Each suite runs on several layouts, from a single server to five, with and without a witness.
+
+```sh
+docker/drill.sh build                       # the server image, from your code
+python3 e2e/run.py --list                   # every suite and layout
+python3 e2e/run.py loss:five databases      # one layout, or every layout of a suite
+python3 e2e/run.py deploys:pair --only=rolling
+```
+
+When a scenario fails, its logs go to `target/e2e-logs`. Set `INNOS_E2E_KEEP=1` to leave the servers running so you can look around.
+
+Pull requests run a short set, and everything runs each night. A full release of the server isn't published until everything passes. Betas skip these tests.
+
+`e2e/install.sh` tests `install.sh` on the machine you run it on, so only use it on one you can throw away.
+
+## The installer app
+
+`just installer` runs it. You can check the Windows code from a Mac with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
+
+```sh
+cargo xwin clippy --tests --locked --manifest-path crates/innos-ui/Cargo.toml -p innos-installer --target x86_64-pc-windows-msvc
+```
+
+`just installer-dmg` builds the Mac DMG and `just installer-appimage` the Linux AppImage. `.github/workflows/installer.yml` builds all three and tests the Windows code on a real Windows machine.
+
+An OS release that changes the installer publishes it to `cdn.innatical.com/releases/os/installer` and attaches it to the GitHub release. Released copies look for a newer one when they start, and replace themselves after you click Update.
+
+CI signs and notarizes the DMG with the secrets in the `publish` environment. To sign one yourself, set `INNOS_SIGN_IDENTITY` (see `scripts/installer-dmg.sh`) and notarize it with `innship macos notarize`. The Windows exe isn't signed yet, so Windows warns people before opening it.
+
+The icon is `crates/innos-installer/icons/AppIcon.icon`, which opens in Icon Composer. Xcode compiles it so that macOS 26 draws it in Liquid Glass. Run `just installer-icons` on a Mac after changing it to export the Windows and Linux versions. The DMG background isn't in this repository, but if you have it in `../assets/os/dmg`, the same command exports it too.
+
+## Release
+
+Versions look like `26.50.2`, for the year, the week and a patch number. The year and week make a release line, and every part on a line works with every other part on it.
+
+```sh
+just release                 # everything that needs releasing
+just release desktop ui      # a patch with only these parts
+just release --beta          # a pre-release, or the next beta of one
+just next-version            # only print the tag
+```
+
+`just release` pulls `main`, works out the tag, checks it, and pushes it after you confirm. The first release of a week starts that week's line, and later ones are patches on it.
+
+Pushing a tag is what releases. Actions builds, tests and attaches both architectures, signs everything with [innship](https://github.com/innatical/ship), publishes it to `cdn.innatical.com/releases/os/<project>`, and bumps the versions on `main`. The projects are `server`, `desktop`, `installer`, `desktop-ui` and `server-ui`. Their settings are in `innship.toml`, and they share the signing key in `packaging/keys/release.pub`. Pushing to `main` only runs the tests.
+
+### Lines and parts
+
+A `.0` tag starts a line and always releases everything. A patch can name parts, like `v26.50.2+ui` or `v26.50.2+desktop.installer`, and only the crates in those parts are bumped, along with `innos-core` for a server or desktop release.
+
+A patch is refused if:
+
+- it leaves out a part that changed since that part's last release, or
+- `innos-desktop-protocol` or `innos-ui-client` changed since the line's `.0`.
+
+Those two crates are how the interface talks to the desktop and the server. Desktops and servers only take interface updates from their own line, so putting such changes on a new line keeps them away from machines that couldn't handle them. `just release` starts the new line for you.
+
+### Pre-releases
+
+A tag like `v26.50.0-beta.1` is built the same way but never becomes the latest. Install it with `inn os update --version 26.50.0-beta.1`. A server that ran a pre-release may not start on an older version afterwards.
+
+### Taking one back
+
+```sh
+innship --project <project> revoke <version>
+```
+
+This needs `INNSHIP_SIGNING_KEY` and the CDN's keys. Clients stop offering the release, and channels that were on it go back to the newest one before it.

@@ -142,6 +142,7 @@ struct Stack {
     beside: bool,
     page: Option<SharedString>,
     shown: bool,
+    scroll: gpui::ScrollHandle,
     list: Point<Pixels>,
 }
 
@@ -170,6 +171,7 @@ pub fn retitle(owner: EntityId, title: Option<SharedString>, cx: &mut App) {
 pub(crate) fn layout(owner: EntityId, width: f32, scroll: &gpui::ScrollHandle, cx: &mut App) -> Option<SharedString> {
     let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
     stack.narrow = width < STACK;
+    stack.scroll = scroll.clone();
     let page = stack.page.clone().filter(|_| stack.narrow);
     if page.is_some() != stack.shown {
         stack.shown = page.is_some();
@@ -181,6 +183,26 @@ pub(crate) fn layout(owner: EntityId, width: f32, scroll: &gpui::ScrollHandle, c
         }
     }
     page
+}
+
+/// Whether the window's content has scrolled under its header.
+pub(crate) fn scrolled(owner: EntityId, cx: &App) -> bool {
+    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).is_some_and(|s| {
+        // The offset can briefly pass the end, or outlive a longer page.
+        (-s.scroll.offset().y).min(s.scroll.max_offset().y) > px(4.)
+    })
+}
+
+/// Starts a newly opened page at its top. A narrow window's list keeps its place, for going back to.
+pub(crate) fn to_top(owner: EntityId, cx: &App) {
+    if !listing(owner, cx) && let Some(scroll) = scroll(owner, cx) {
+        scroll.set_offset(Point::default());
+    }
+}
+
+/// How the window's content scrolls.
+pub(crate) fn scroll(owner: EntityId, cx: &App) -> Option<gpui::ScrollHandle> {
+    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).map(|s| s.scroll.clone())
 }
 
 pub(crate) fn forget(owner: EntityId, cx: &mut App) {
@@ -281,7 +303,7 @@ pub fn split_with(
         .flex_1()
         .min_w_0()
         .when(sheet, |el| el.mr(px(-8.)).rounded(px(14.)).bg(theme.sheet).p_4())
-        .when(!sheet, |el| el.pb_4())
+        .when(!sheet, |el| el.pb_4().when(!narrow, |el| el.mr(px(-OUTSET))))
         .child(body);
     if narrow {
         return div().flex().flex_grow(1.).when(sheet, |el| el.ml(px(-8.))).child(panel).into_any_element();
@@ -334,7 +356,7 @@ pub fn section_heading(text: &str, first: bool, add: Option<AnyElement>, theme: 
 /// The button for a [`section_heading`].
 pub fn heading_button(id: impl Into<SharedString>, glyph: &str, theme: &Theme) -> Stateful<gpui::Div> {
     let id: SharedString = id.into();
-    let (lit, ink) = (theme.foreground.alpha(0.08), theme.foreground);
+    let (lit, ink) = (theme.hover, theme.foreground);
     div()
         .id(id.clone())
         .group(id.clone())

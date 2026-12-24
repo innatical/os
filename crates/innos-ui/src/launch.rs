@@ -30,7 +30,8 @@ pub enum Go {
     Nothing,
 }
 
-const STANDARD: [Builtin; 4] = [Builtin::Files, Builtin::Secrets, Builtin::Terminal, Builtin::Settings];
+const STANDARD: [Builtin; 5] =
+    [Builtin::Files, Builtin::Secrets, Builtin::Terminal, Builtin::Settings, Builtin::Manual];
 
 pub fn admin(cx: &App) -> bool {
     data::query_ref::<data::Status>(cx)

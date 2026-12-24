@@ -93,6 +93,7 @@ impl CompositorHandler for State {
                 window.on_commit();
             }
             self.committed_fullscreen(&root);
+            self.drew(&root);
         }
 
         if let Some(header) = self.headers.iter_mut().find(|h| h.window.toplevel().is_some_and(|t| t.wl_surface() == surface)) {

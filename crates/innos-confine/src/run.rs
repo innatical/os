@@ -1,5 +1,6 @@
 use std::{
     ffi::CString,
+    fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -9,10 +10,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-use innos_desktop_protocol::{Argument, FromConfined};
+use innos_desktop_protocol::{Argument, FromConfined, Publisher, StoreApp};
 
 use crate::{
-    desktop::{Change, Desktop, Start, Wants},
+    again::{self, Place},
+    desktop::{Change, Desktop, Source, Start, Wants},
     door::Door,
     filter,
     grants::{self, Asker, Changes, Grants, Records},
@@ -20,6 +22,7 @@ use crate::{
     network::{Network, Reach},
     policy,
     portals::{self, Record},
+    service,
     space::{self, PROGRAM, Person},
     store,
     sys::{check, said},
@@ -27,10 +30,12 @@ use crate::{
 
 const USAGE: &str =
     "usage: innos-confine --user <name> [--id <id>] [--ask <program>] <file> [arguments...]
-       innos-confine --user <name> --desktop, with the desktop on standard input";
+       innos-confine --user <name> --desktop, with the desktop on standard input
+       innos-confine --add <file> <sha256> [<program inside the package>]
+       innos-confine --service <app>";
 
 struct App {
-    file: String,
+    source: Source,
     args: Vec<Argument>,
     opening: Option<String>,
     id: Option<String>,
@@ -41,6 +46,23 @@ struct App {
 
 pub fn main(args: Vec<String>) -> io::Result<u8> {
     let usage = || io::Error::other(USAGE);
+    if let [add, file, sha256] = args.as_slice()
+        && add == "--add"
+    {
+        store::add(File::open(file)?, Path::new(store::ROOT), Some(sha256))?;
+        return Ok(0);
+    }
+    if let [add, file, sha256, program] = args.as_slice()
+        && add == "--add"
+    {
+        store::add_package(File::open(file)?, Path::new(store::ROOT), sha256, program)?;
+        return Ok(0);
+    }
+    if let [service, app] = args.as_slice()
+        && service == "--service"
+    {
+        return service::main(app);
+    }
     let mut args = args.into_iter().peekable();
     let (mut user, mut id, mut asker, mut desktop) = (None, None, Asker::Nobody, false);
     while let Some(option) = args.next_if(|a| a.starts_with("--")) {
@@ -59,7 +81,7 @@ pub fn main(args: Vec<String>) -> io::Result<u8> {
     let person = Person::find(&user.ok_or_else(usage)?)?;
     if !desktop {
         let app = App {
-            file: args.next().ok_or_else(usage)?,
+            source: Source::File(args.next().ok_or_else(usage)?),
             args: args.map(Argument::Text).collect(),
             opening: None,
             id,
@@ -97,7 +119,7 @@ fn permissions(person: &Person, change: Option<Change>, desktop: &Desktop) -> io
 
 fn open(person: &Person, start: Start, desktop: &Desktop) -> io::Result<u8> {
     let app = App {
-        file: start.path,
+        source: start.source,
         args: start.args,
         opening: start.opening,
         id: None,
@@ -109,18 +131,42 @@ fn open(person: &Person, start: Start, desktop: &Desktop) -> io::Result<u8> {
 }
 
 fn run(person: &Person, app: App) -> io::Result<u8> {
-    let program = store::add(person.open(&app.file)?, Path::new(store::ROOT))?;
-    let name = Path::new(&app.file).file_name().unwrap_or_default();
-    let name = name.to_string_lossy();
     let records = Records::of(Path::new(grants::ROOT), person.uid)?;
-    let identity = match app.id {
-        Some(id) => Identity {
-            id,
-            publisher: None,
-        },
-        None => {
-            let mut desktop = app.desktop.as_ref().map(Desktop::another).transpose()?;
-            identity::of(&program, &name, &records, desktop.as_mut())?
+    let programs = Path::new(store::ROOT);
+    let (mut with_service, mut starts) = (None, PROGRAM.to_owned());
+    let (program, name, identity) = match app.source {
+        Source::Store(id) => {
+            let app = StoreApp::read(Path::new(StoreApp::FOLDER), &id)?;
+            with_service = app.service.is_some().then(|| app.clone());
+            let identity = Identity {
+                id: format!("store-{id}"),
+                publisher: Some(Publisher {
+                    name: app.publisher,
+                    vouched: true,
+                }),
+            };
+            let program = store::open(&app.sha256, programs)?;
+            if program.package {
+                let inside = app.program;
+                starts = inside.ok_or_else(|| io::Error::other("what starts it isn't recorded"))?;
+            }
+            (program, app.name, identity)
+        }
+        Source::File(file) => {
+            let program = store::add(person.open(&file)?, programs, None)?;
+            let name = Path::new(&file).file_name().unwrap_or_default();
+            let name = name.to_string_lossy().into_owned();
+            let identity = match app.id {
+                Some(id) => Identity {
+                    id,
+                    publisher: None,
+                },
+                None => {
+                    let mut desktop = app.desktop.as_ref().map(Desktop::another).transpose()?;
+                    identity::of(&program, &name, &records, desktop.as_mut())?
+                }
+            };
+            (program, name, identity)
         }
     };
     let (id, publisher) = (identity.id.clone(), identity.publisher.clone());
@@ -131,7 +177,25 @@ fn run(person: &Person, app: App) -> io::Result<u8> {
         Some(file) => portals::share(person, &policy::portal_id(&id), file)?,
         None => String::new(),
     };
-    let args = app.args.into_iter().map(|a| a.fill(&opening)).collect();
+    let args: Vec<String> = app.args.into_iter().map(|a| a.fill(&opening)).collect();
+    let mut place = None;
+    if let Some(desktop) = &app.desktop {
+        place = again::place(person.uid, &id, &args)?;
+        if place.is_none() {
+            desktop.say(&FromConfined::Started { app: id, publisher });
+            desktop.hang_up();
+            return Ok(0);
+        }
+    }
+    let shared = match &with_service {
+        Some(store_app) => {
+            if let Some(desktop) = &app.desktop {
+                service::ask(store_app, &records, &id, &mut desktop.another()?)?;
+            }
+            Some(service::shared(&store_app.id)?)
+        }
+        None => None,
+    };
     let services = policy::services(Path::new("/usr/share/dbus-1/services"));
     load(&policy::text(&id, &services))?;
     let changes = Changes::follow(&records, &id)?;
@@ -151,8 +215,16 @@ fn run(person: &Person, app: App) -> io::Result<u8> {
     let (outside, answers) = outside(person, grants, &network, &temporary)?;
     let ended = (|| {
         let wayland = app.wayland.as_deref();
-        let doors = space::enter(person, &id, &program.path, &temporary, &instance(), wayland)?;
-        let first = start(person, &id, args, wayland, &network, log, &answers)?;
+        let doors = space::enter(
+            person,
+            &id,
+            &program,
+            &temporary,
+            &instance(),
+            wayland,
+            shared.as_deref(),
+        )?;
+        let (first, init) = start(person, &id, &starts, args, wayland, &network, log, &answers)?;
         if let Some(desktop) = &app.desktop {
             desktop.say(&FromConfined::Started {
                 app: id.clone(),
@@ -165,6 +237,8 @@ fn run(person: &Person, app: App) -> io::Result<u8> {
             reach,
             changes,
             desktop: app.desktop.as_ref(),
+            place: place.as_ref(),
+            init,
         };
         watch(first, allowed, &answers)
     })();
@@ -188,7 +262,7 @@ fn journal(label: &str) -> io::Result<OwnedFd> {
     Ok(cat.stdin.take().expect("piped").into())
 }
 
-fn load(policy: &str) -> io::Result<()> {
+pub fn load(policy: &str) -> io::Result<()> {
     let mut parser = Command::new("apparmor_parser")
         .args(["--replace", "--skip-cache"])
         .stdin(Stdio::piped())
@@ -251,7 +325,7 @@ fn outside(
     Ok((child, ours))
 }
 
-fn wait_for(fds: &[(i32, libc::c_short)]) -> io::Result<Vec<bool>> {
+pub fn wait_for(fds: &[(i32, libc::c_short)]) -> io::Result<Vec<bool>> {
     let mut polls: Vec<libc::pollfd> = fds
         .iter()
         .map(|&(fd, events)| libc::pollfd {
@@ -271,6 +345,8 @@ struct Allowed<'a> {
     reach: Reach,
     changes: Changes,
     desktop: Option<&'a Desktop>,
+    place: Option<&'a Place>,
+    init: UnixStream,
 }
 
 impl Allowed<'_> {
@@ -329,20 +405,19 @@ impl Allowed<'_> {
     }
 }
 
-/// The first process of a new process list, which can't see or signal any other.
+/// The first process of a new process list, which can't see or signal any other. It also starts the app
+/// again with whatever arrives on the connection to it.
 fn start(
     person: &Person,
     id: &str,
+    program: &str,
     args: Vec<String>,
     wayland: Option<&str>,
     network: &Network,
     log: Option<OwnedFd>,
     mut outside: &UnixStream,
-) -> io::Result<libc::pid_t> {
-    let mut argv = vec![CString::new(PROGRAM)?];
-    for arg in args {
-        argv.push(CString::new(arg)?);
-    }
+) -> io::Result<(libc::pid_t, UnixStream)> {
+    let argv = command(program, args)?;
     let runtime = person.runtime();
     let mut environment = vec![
         format!("HOME={}", person.home.display()),
@@ -359,6 +434,8 @@ fn start(
         "ELECTRON_OZONE_PLATFORM_HINT=auto".to_owned(),
         // AppImages usually mount themselves, which needs more than an app gets.
         "APPIMAGE_EXTRACT_AND_RUN=1".to_owned(),
+        // Each start unpacks to the same place, so the first to end would take it from the others.
+        "NO_CLEANUP=1".to_owned(),
     ];
     if let Ok(language) = std::env::var("LANG") {
         environment.push(format!("LANG={language}"));
@@ -371,19 +448,20 @@ fn start(
         .map(CString::new)
         .collect::<Result<_, _>>()?;
     let (go, mut wait) = UnixStream::pair()?;
+    let (init_ours, init_theirs) = UnixStream::pair()?;
     check(unsafe { libc::unshare(libc::CLONE_NEWPID) })?;
     let first = check(unsafe { libc::fork() })?;
     if first != 0 {
         writeln!(outside, "{first}")?;
         outside.read_exact(&mut [0])?;
         (&go).write_all(&[1])?;
-        return Ok(first);
+        return Ok((first, init_ours));
     }
-    drop(go);
+    drop((go, init_ours));
     let ran = wait
         .read_exact(&mut [0])
         .and_then(|()| network.join())
-        .and_then(|()| init(person, id, &argv, &environment, log));
+        .and_then(|()| init(person, id, program, argv, &environment, log, init_theirs));
     let failed = match ran {
         Ok(code) => code,
         Err(error) => {
@@ -398,9 +476,11 @@ fn start(
 fn init(
     person: &Person,
     id: &str,
-    argv: &[CString],
+    program: &str,
+    argv: Vec<CString>,
     environment: &[CString],
     log: Option<OwnedFd>,
+    again: UnixStream,
 ) -> io::Result<i32> {
     check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) })?;
     check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) })?;
@@ -415,24 +495,65 @@ fn init(
         std::mem::forget(log);
     }
     // A folder can't be told apart from one in use while this process has it open too.
-    check(unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) } as i32)?;
-    let app = check(unsafe { libc::fork() })?;
-    if app == 0 {
-        let error = become_app(person, id, argv, environment).unwrap_err();
-        eprintln!("innos-confine: starting the program: {error}");
-        unsafe { libc::_exit(126) }
-    }
-    loop {
+    check(unsafe { libc::dup2(again.as_raw_fd(), 3) })?;
+    std::mem::forget(again);
+    check(unsafe { libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0) } as i32)?;
+    let mut again = BufReader::new(unsafe { UnixStream::from_raw_fd(3) });
+    let mut ended: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigemptyset(&mut ended) };
+    unsafe { libc::sigaddset(&mut ended, libc::SIGCHLD) };
+    check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &ended, std::ptr::null_mut()) })?;
+    let flags = libc::SFD_CLOEXEC | libc::SFD_NONBLOCK;
+    let news = check(unsafe { libc::signalfd(-1, &ended, flags) })?;
+    let mut news = File::from(unsafe { OwnedFd::from_raw_fd(news) });
+    let start = |argv: &[CString]| {
+        let app = check(unsafe { libc::fork() })?;
+        if app == 0 {
+            unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &ended, std::ptr::null_mut()) };
+            let error = become_app(person, id, argv, environment).unwrap_err();
+            eprintln!("innos-confine: starting the program: {error}");
+            unsafe { libc::_exit(126) }
+        }
+        io::Result::Ok(app)
+    };
+    let first = start(&argv)?;
+    let (mut apps, mut code) = (vec![first], 0);
+    while !apps.is_empty() {
+        let ready = wait_for(&[
+            (news.as_raw_fd(), libc::POLLIN),
+            (again.get_ref().as_raw_fd(), libc::POLLIN),
+        ])?;
+        while ready[1] {
+            let mut line = String::new();
+            if again.read_line(&mut line)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            apps.push(start(&command(program, serde_json::from_str(&line)?)?)?);
+            if again.buffer().is_empty() {
+                break;
+            }
+        }
+        if ready[0] {
+            let _ = news.read(&mut [0; 4096]);
+        }
         let mut status = 0;
-        let gone = check(unsafe { libc::wait(&mut status) })?;
-        if gone == app {
-            return Ok(if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else {
-                128 + libc::WTERMSIG(status)
-            });
+        while let gone @ 1.. = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
+            apps.retain(|&app| app != gone);
+            if gone == first {
+                code = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    128 + libc::WTERMSIG(status)
+                };
+            }
         }
     }
+    Ok(code)
+}
+
+fn command(program: &str, args: Vec<String>) -> io::Result<Vec<CString>> {
+    let args = [program.to_owned()].into_iter().chain(args);
+    Ok(args.map(CString::new).collect::<Result<_, _>>()?)
 }
 
 fn become_app(
@@ -493,6 +614,12 @@ fn watch(app: libc::pid_t, mut allowed: Allowed, answers: &UnixStream) -> io::Re
     fds.push((app_fd.as_raw_fd(), libc::POLLIN));
     fds.push((allowed.changes.fd(), libc::POLLIN));
     fds.extend(allowed.desktop.map(|d| (d.fd(), libc::POLLRDHUP)));
+    fds.extend(
+        allowed
+            .place
+            .map(|p| (p.listener.as_raw_fd(), libc::POLLIN)),
+    );
+    fds.push((allowed.network.fd(), libc::POLLIN));
     loop {
         let ready = wait_for(&fds)?;
         if ready[doors + 1] {
@@ -501,7 +628,16 @@ fn watch(app: libc::pid_t, mut allowed: Allowed, answers: &UnixStream) -> io::Re
         for at in (0..doors).filter(|&at| ready[at]) {
             allowed.answer(at, &app_fd, answers);
         }
-        let signed_out = ready.get(doors + 2) == Some(&true);
+        if let (Some(place), Some(true)) = (allowed.place, ready.get(doors + 3))
+            && let Err(error) = again::pass_on(&place.listener, &allowed.init)
+        {
+            eprintln!("innos-confine: opening the app again: {error}");
+        }
+        let unlimited = ready.last() == Some(&true);
+        if unlimited {
+            eprintln!("innos-confine: the app's network rules are gone, so it has to close");
+        }
+        let signed_out = unlimited || allowed.desktop.is_some() && ready[doors + 2];
         if signed_out {
             check(unsafe { libc::kill(app, libc::SIGKILL) })?;
         }

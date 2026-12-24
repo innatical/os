@@ -317,8 +317,8 @@ impl Api {
         self.get(&format!("/linux/search?q={}", encode(query))).await
     }
 
-    pub async fn install_linux(&self, id: &str, name: Option<&str>, icon: Option<&str>) -> Result<Value> {
-        self.post(&format!("/linux/{}", encode(id)), json!({ "name": name, "icon": icon })).await
+    pub async fn install_linux(&self, id: &str, name: Option<&str>, icon: Option<&str>, download: bool) -> Result<Value> {
+        self.post(&format!("/linux/{}", encode(id)), json!({ "name": name, "icon": icon, "download": download })).await
     }
 
     pub async fn pause_linux(&self, id: &str) -> Result<Value> {

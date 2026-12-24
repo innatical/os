@@ -231,7 +231,15 @@ key!(
     Store,
     api::Store,
     |api| api.store(),
+    every = |data| data.is_none().then_some(Duration::from_secs(30)),
     areas = ["services", "native", "store"]
+);
+key!(
+    AppServices,
+    Vec<innos_desktop_protocol::service::ServiceStatus>,
+    |api| async move { api.get("/linux/services").await },
+    every = |_data| Some(Duration::from_secs(5)),
+    areas = ["linux"]
 );
 key!(
     Linux,

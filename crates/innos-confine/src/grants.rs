@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-use innos_desktop_protocol::{AppPermissions, Publisher};
+use innos_desktop_protocol::{AppPermissions, Publisher, StoreApp, service::Power};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -38,6 +38,9 @@ struct Saved {
     publisher: Option<Publisher>,
     #[serde(default)]
     answers: Answers,
+    /// The powers this person didn't want the app's service to have.
+    #[serde(default)]
+    refused_service: Vec<Power>,
 }
 
 /// Each person's own records, one for every app they've opened.
@@ -161,6 +164,24 @@ impl Records {
             Some(allow) => saved.answers.insert(what.to_owned(), allow),
             None => saved.answers.remove(what),
         };
+        self.write(id, &saved)
+    }
+
+    pub fn refused_service(&self, id: &str, powers: &[Power]) -> io::Result<bool> {
+        let saved = self.read(id)?.unwrap_or_default();
+        Ok(!powers.is_empty() && powers.iter().all(|p| saved.refused_service.contains(p)))
+    }
+
+    /// The service is still off for everyone, but this person isn't asked again unless it wants more.
+    pub fn refuse_service(&self, id: &str, app: &StoreApp, powers: &[Power]) -> io::Result<()> {
+        let publisher = Publisher {
+            name: app.publisher.clone(),
+            vouched: true,
+        };
+        self.opened(id, &app.name, Some(&publisher))?;
+        let _held = self.lock()?;
+        let mut saved = self.read(id)?.unwrap_or_default();
+        saved.refused_service = powers.to_vec();
         self.write(id, &saved)
     }
 

@@ -21,7 +21,7 @@ interface ui {
         large,
     }
 
-    /// An OS symbol, drawn in the current text colour, or a picture.
+    /// An OS symbol, drawn in the current text color, or a picture.
     variant icon {
         /// One of: plus, compose, trash, pin, unpin, search, folder, note, back, more,
         /// share, edit, check, close, settings, star, archive, download,
@@ -233,10 +233,10 @@ interface ui {
     record chrome {
         /// Defaults to large, or collapsed when the screen has a toolbar.
         title-style: option<title-style>,
-        /// A colour like "#3b82f6", washed behind the large title.
+        /// A color like "#3b82f6", washed behind the large title.
         tint: option<string>,
-        /// A colour like "#f59e0b" for the window's primary buttons, selection,
-        /// cursor and focus rings. The sidebar keeps the desktop's own colour.
+        /// A color like "#f59e0b" for the window's primary buttons, selection,
+        /// cursor and focus rings. The sidebar keeps the desktop's own color.
         accent: option<string>,
         /// Nodes from the screen's tree to show in the window's toolbar, at
         /// its start and its end, beside the window's controls.

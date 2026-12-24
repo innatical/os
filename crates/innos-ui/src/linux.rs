@@ -1,4 +1,4 @@
-//! Linux apps from Flathub: what's installed or installing, how they look, and acting on them.
+//! Linux apps from the store: what's installed or installing, how they look, and acting on them.
 
 use std::collections::HashMap;
 
@@ -37,6 +37,17 @@ struct Entries {
 
 impl Global for Entries {}
 
+/// The icons the store has drawn, by app.
+#[derive(Default, PartialEq)]
+struct Drawn(HashMap<String, DockIcon>);
+
+impl Global for Drawn {}
+
+/// The icon we've drawn for an app, if there is one.
+pub fn drawn(id: &str, cx: &App) -> Option<DockIcon> {
+    cx.try_global::<Drawn>()?.0.get(id).cloned()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinuxApp {
     pub id: String,
@@ -60,15 +71,18 @@ pub fn apps(cx: &mut App) -> Vec<LinuxApp> {
     let installed: Vec<String> = status.installed.iter().map(|i| i.id.clone()).collect();
     fetch_entries(&installed, cx);
     let entries = cx.try_global::<Entries>();
-    let icon = |id: &str, name: &str, url: Option<&str>| DockIcon::App {
-        name: name.to_owned().into(),
-        image: entries
-            .and_then(|e| e.by_id.get(id))
-            .and_then(|e| e.icon.clone())
-            .or_else(|| url.map(str::to_owned))
-            .map(Into::into),
-        glyph: false,
-        hue: None,
+    let drawn = cx.try_global::<Drawn>();
+    let icon = |id: &str, name: &str, url: Option<&str>| {
+        drawn.and_then(|d| d.0.get(id)).cloned().unwrap_or_else(|| DockIcon::App {
+            name: name.to_owned().into(),
+            image: entries
+                .and_then(|e| e.by_id.get(id))
+                .and_then(|e| e.icon.clone())
+                .or_else(|| url.map(str::to_owned))
+                .map(Into::into),
+            glyph: false,
+            hue: None,
+        })
     };
     let mut out: Vec<LinuxApp> = status
         .installed
@@ -142,8 +156,8 @@ pub fn act(app: &LinuxApp, act: Act, cx: &mut App) {
             Act::Uninstall => api.remove_linux(&id).await,
             Act::Retry => {
                 let _ = api.dismiss_linux(&id).await;
-                let (name, icon) = busy.map_or((None, None), |b| (b.name, b.icon));
-                api.install_linux(&id, name.as_deref(), icon.as_deref()).await
+                let busy = busy.unwrap_or_default();
+                api.install_linux(&id, busy.name.as_deref(), busy.icon.as_deref(), busy.download).await
             }
         };
         let _ = result;
@@ -225,6 +239,27 @@ pub fn menu(app: &LinuxApp) -> Vec<Item> {
 /// Keeps what's installed and installing fresh in a process with no view to watch it from, calling
 /// `changed` each time it moves on.
 pub fn keep(cx: &mut App, changed: impl Fn(&mut App) + 'static) {
+    let changed = std::rc::Rc::new(changed);
     let query = data::keep::<data::Linux>(cx);
-    cx.observe(&query, move |_, cx| changed(cx)).detach();
+    let on_status = changed.clone();
+    cx.observe(&query, move |_, cx| on_status(cx)).detach();
+    let store = data::keep::<data::Store>(cx);
+    cx.observe(&store, move |store, cx| {
+        let Some(store) = &store.read(cx).data else { return };
+        let icons = store
+            .linux
+            .iter()
+            .filter_map(|app| {
+                let art = app.art.as_ref()?;
+                let icon = DockIcon::Drawn { tile: art.tile.clone().into(), glyph: art.glyph.clone().into() };
+                Some((app.id.clone(), icon))
+            })
+            .collect();
+        let icons = Drawn(icons);
+        if cx.try_global::<Drawn>() != Some(&icons) {
+            cx.set_global(icons);
+            changed(cx);
+        }
+    })
+    .detach();
 }

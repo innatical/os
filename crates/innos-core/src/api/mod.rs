@@ -179,6 +179,11 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/linux/{id}/update", post(linux_update))
         .route("/linux/check", post(linux_check))
         .route("/linux/app/{id}", get(linux_app))
+        .route("/linux/services", get(app_services))
+        .route(
+            "/linux/{id}/service",
+            post(allow_app_service).delete(turn_off_app_service),
+        )
         .route("/store/desktop", get(desktop_store))
         .route(
             "/native",
@@ -914,6 +919,58 @@ async fn unlock_desktop(
     if !state.auth.confirm(&user, &body.password).await? {
         return Err(wrong());
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn app_services(
+    _: SignedIn,
+) -> Json<Vec<innos_desktop_protocol::service::ServiceStatus>> {
+    Json(crate::app_services::list().await)
+}
+
+#[derive(Deserialize)]
+struct AllowService {
+    /// An administrator's account, for someone who isn't one.
+    #[serde(default)]
+    username: Option<String>,
+    password: String,
+    powers: Vec<innos_desktop_protocol::service::Power>,
+}
+
+/// Asks for a password every time, and only of someone sitting at this computer.
+async fn allow_app_service(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+    Path(id): Path<String>,
+    Json(body): Json<AllowService>,
+) -> Result<StatusCode> {
+    let Some(Extension(Seat::User(linux))) = seat else {
+        return Err(forbidden());
+    };
+    let wrong = || AppError::Api(StatusCode::UNAUTHORIZED, "invalid_credentials");
+    if body.password.chars().count() > 256 {
+        return Err(wrong());
+    }
+    state.limiter.check(format!("unlock:{linux}"), 20)?;
+    let user = match &body.username {
+        Some(name) => state.auth.store().user_named(name.trim()).await?,
+        None => state.auth.user_for_linux(&linux).await?,
+    };
+    let Some(user) = user else {
+        return Err(wrong());
+    };
+    if !state.auth.confirm(&user, &body.password).await? {
+        return Err(wrong());
+    }
+    if user.role != auth::ADMIN {
+        return Err(AppError::Api(StatusCode::FORBIDDEN, "not_an_administrator"));
+    }
+    crate::app_services::allow(&id, &body.powers).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn turn_off_app_service(_: Admin, Path(id): Path<String>) -> Result<StatusCode> {
+    crate::app_services::turn_off(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

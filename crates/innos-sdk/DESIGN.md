@@ -90,7 +90,7 @@ Some nodes are worth knowing about:
 - Icons are either an OS `symbol` from Font Awesome Free or an `image`.
 - `markdown` only opens web and mail links.
 
-Each screen also returns `chrome` for its window. `title-style` picks a large title that shrinks on scroll or a small one, `tint` colours the area behind the large title, `toolbar-start` and `toolbar-end` hold buttons, and `sidebar` lists items that turn into tabs on narrow windows. `accent` colours buttons, selection and focus rings.
+Each screen also returns `chrome` for its window. `title-style` picks a large title that shrinks on scroll or a small one, `tint` colors the area behind the large title, `toolbar-start` and `toolbar-end` hold buttons, and `sidebar` lists items that turn into tabs on narrow windows. `accent` colors buttons, selection and focus rings.
 
 ## Daemons
 

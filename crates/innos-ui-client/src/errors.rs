@@ -29,6 +29,8 @@ pub fn message(code: &str) -> Option<&'static str> {
         "account_not_found" => "That account isn't on this server.",
         "account_chosen" => "An account is already set up. Reload the page.",
         "rate_limited" => "Too many attempts. Wait 15 minutes, then try again.",
+        "not_an_administrator" => "That account isn't an administrator's.",
+        "service_changed" => "The app was updated while you were deciding. Open it again.",
         "invalid_name" => "Use lowercase letters, numbers and hyphens for the name.",
         "missing_setting" => "This app needs a setting filled in first. Reload Apps and try again.",
         "invalid_setting" => "One of the settings isn't valid. Check them and try again.",

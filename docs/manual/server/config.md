@@ -1,0 +1,23 @@
+# The config file
+
+Almost everything is in Settings. The few things a server has to know before it can show you Settings go in `/etc/innos/config.json`. The file is optional, and so is everything in it.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `listen` | `"0.0.0.0:8090"` | Where setup is served. `null` stops listening on the network. |
+| `listen_local` | `"0.0.0.0:443"` | Where the control panel is served on your own network |
+| `lan_ip` | `null` | The server's address at home, if it guesses wrong |
+| `data_dir` | `"/var/lib/innos"` | Where services and their data are kept |
+| `files_root` | `"/"` | The folder that Files calls Machine |
+| `docker_socket` | `"/var/run/docker.sock"` | How to reach Docker |
+| `witness` | `false` | Makes this server [only vote](clusters.md) |
+
+There are also settings for [building a cluster without clicking](terraform.md).
+
+Restart innaticalOS after you change the file:
+
+```sh
+sudo systemctl restart innos
+```
+
+A name it doesn't recognize stops it from starting, so a typo can't go unnoticed. If it won't start, `journalctl -u innos` says which one.

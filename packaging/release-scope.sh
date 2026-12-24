@@ -81,7 +81,7 @@ server_inputs="^($common|crates/innos-(server|cli|ui-client)/)"
 desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd|unlock|look)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
 client_inputs='^(crates/innos-(cli|core|seal|ui-client)/|crates/innos-sdk/wit/|install\.sh$|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/(release|sign-cli)\.sh$|\.github/workflows/release\.yml$)'
 installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|packaging/keys/(release|backup)\.pub$|innship\.toml$|scripts/installer-|rust-toolchain\.toml$|\.github/workflows/installer\.yml$)'
-ui_inputs='^(crates/innos-(ui|ui-client|desktop-ui|server-ui|look|desktop-protocol)/|docker/native/|scripts/web|rust-toolchain\.toml$|\.github/workflows/desktop-ui\.yml$)'
+ui_inputs='^(docs/manual/|crates/innos-(ui|ui-client|desktop-ui|server-ui|look|desktop-protocol)/|docker/native/|scripts/web|rust-toolchain\.toml$|\.github/workflows/desktop-ui\.yml$)'
 elsewhere='^(docs/|e2e/|dev/|just/|justfile$|compose\.yaml$|[^/]*\.md$|docker/(build-local\.sh$|cluster\.sh$|start\.sh$)|scripts/|\.github/)'
 
 unknown() {

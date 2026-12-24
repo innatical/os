@@ -476,7 +476,7 @@ impl Displays {
                         div()
                             .text_size(px(13.))
                             .text_color(theme.mist)
-                            .child("Games and videos made for HDR show brighter highlights and richer colour."),
+                            .child("Games and videos made for HDR show brighter highlights and richer color."),
                     ),
             )
             .child(toggle);
@@ -626,7 +626,7 @@ impl Displays {
             .gap_5()
             .p_5()
             .rounded_2xl()
-            .bg(theme.foreground.alpha(0.035))
+            .bg(theme.card)
             .child(
                 div()
                     .flex()
@@ -691,7 +691,7 @@ impl Render for Displays {
                 .gap_3()
                 .p_4()
                 .rounded_2xl()
-                .bg(theme.foreground.alpha(0.035))
+                .bg(theme.card)
                 .child(self.arrangement(&displays, &displays[chosen].name, &theme, cx))
                 .child(
                     div()

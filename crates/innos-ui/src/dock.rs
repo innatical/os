@@ -21,7 +21,7 @@ use crate::{
     icon::{Builtin, Icons, BLEED},
     menu::{item, Item},
     motion::{self, Change},
-    theme::Theme,
+    theme::{IconPack, Theme},
 };
 
 #[derive(Clone, Debug)]
@@ -34,6 +34,11 @@ pub enum DockIcon {
         image: Option<SharedString>,
         glyph: bool,
         hue: Option<SharedString>,
+    },
+    /// An app we've drawn an icon for, shown as its symbol or its full tile to suit the icon pack.
+    Drawn {
+        tile: SharedString,
+        glyph: SharedString,
     },
 }
 
@@ -57,6 +62,7 @@ impl PartialEq for DockIcon {
                     hue: j,
                 },
             ) => a == b && x == y && g == k && h == j,
+            (Self::Drawn { tile: a, glyph: x }, Self::Drawn { tile: b, glyph: y }) => a == b && x == y,
             _ => false,
         }
     }
@@ -252,6 +258,10 @@ pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> 
             .child(img(image.clone()).size(px(size)))
             .into_any_element(),
         DockIcon::Letter(letter) => app_art(letter, None, false, None, size, theme, cx),
+        DockIcon::Drawn { tile, glyph } => match theme.icons {
+            IconPack::Paper => app_art("", Some(glyph), true, None, size, theme, cx),
+            IconPack::Duo => full_icon(tile, size, None, theme, cx),
+        },
     }
 }
 
@@ -545,7 +555,7 @@ impl Dock {
                 .rounded_2xl()
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .when(n == self.active, |el| el.bg(theme.foreground.alpha(0.1)))
+                .when(n == self.active, |el| el.bg(theme.raised))
                 .on_hover({
                     let dock = dock.clone();
                     move |hovered, _, cx| {
@@ -859,7 +869,7 @@ impl Dock {
             .then(|| win.pin.clone().map(|pin| DockDrag { pin, icon: win.icon.clone() }))
             .flatten();
         let before = win.pinned.then(|| win.pin.clone()).flatten();
-        let lit = theme.foreground.alpha(0.1);
+        let lit = theme.raised;
         div()
             .id(ElementId::Name(win.key.clone()))
             .relative()
@@ -870,7 +880,7 @@ impl Dock {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .hover(|s| s.bg(theme.foreground.alpha(0.05)))
+            .hover(|s| s.bg(theme.hover))
             .on_click({
                 let bounds = bounds.clone();
                 let on = on.clone();
@@ -1218,6 +1228,30 @@ pub fn app_art(
 ) -> AnyElement {
     let image = image.filter(|i| i.starts_with("data:image/"));
     let art = cx.global_mut::<Icons>().app(image, glyph, hue, theme);
+    art_tile(name, art, image.is_none(), size, theme)
+}
+
+pub fn shaped_app_icon(name: &str, image: Option<&str>, size: f32, power: f32, theme: &Theme, cx: &mut App) -> AnyElement {
+    let image = image.filter(|i| i.starts_with("data:image/"));
+    let art = cx.global_mut::<Icons>().shaped(image, size, power, theme);
+    art_tile(name, art, image.is_none(), size, theme)
+}
+
+pub fn full_icon(art: &str, size: f32, power: Option<f32>, theme: &Theme, cx: &mut App) -> AnyElement {
+    let art = cx.global_mut::<Icons>().full(art, size, power, theme);
+    art_tile("", art, false, size, theme)
+}
+
+/// How an app looks in the store: always its full tile if we've drawn one, whatever the icon pack.
+pub fn store_icon(app: &api::LinuxApp, size: f32, power: Option<f32>, theme: &Theme, cx: &mut App) -> AnyElement {
+    match (&app.art, power) {
+        (Some(art), _) => full_icon(&art.tile, size, power, theme, cx),
+        (None, Some(power)) => shaped_app_icon(&app.name, app.icon.as_deref(), size, power, theme, cx),
+        (None, None) => app_icon(&app.name, app.icon.as_deref(), size, theme, cx),
+    }
+}
+
+fn art_tile(name: &str, art: Arc<Image>, lettered: bool, size: f32, theme: &Theme) -> AnyElement {
     let bleed = BLEED * size / 64.0;
     let ink = if theme.dark {
         theme.accent.soft
@@ -1244,7 +1278,7 @@ pub fn app_art(
                 .left(px(-bleed))
                 .size(px(size + bleed * 2.0)),
         )
-        .when(image.is_none(), |el| {
+        .when(lettered, |el| {
             el.child(
                 div()
                     .relative()

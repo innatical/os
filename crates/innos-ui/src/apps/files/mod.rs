@@ -2309,7 +2309,7 @@ impl Files {
         let entered = columns && entry.kind == "folder" && within(&self.path(), &entry.path);
         let tone = |el: gpui::Stateful<gpui::Div>| {
             el.when(selected, |el| el.bg(theme.primary.alpha(0.15)))
-                .when(entered, |el| el.bg(theme.foreground.alpha(0.08)))
+                .when(entered, |el| el.bg(theme.raised))
                 .when(cut, |el| el.opacity(0.5))
         };
         let (click, double, right) = (entry.path.clone(), entry.clone(), entry.path.clone());

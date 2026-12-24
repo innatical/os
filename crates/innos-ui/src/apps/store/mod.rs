@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use api::{ApiError, Service, StoreService, StoreVersion};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
@@ -114,6 +114,7 @@ fn chip(
 ) -> gpui::Stateful<gpui::Div> {
     let mist = theme.mist;
     let foreground = theme.foreground;
+    let raised = theme.raised;
     div()
         .id(id.into())
         .flex_none()
@@ -124,7 +125,7 @@ fn chip(
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
-        .when(on, |el| el.bg(foreground.alpha(0.1)).text_color(foreground))
+        .when(on, |el| el.bg(raised).text_color(foreground))
         .when(!on, |el| {
             el.text_color(mist).hover(move |s| s.text_color(foreground))
         })
@@ -140,6 +141,30 @@ struct Detail {
     backups: Entity<AppBackups>,
 }
 
+/// The height of a row of apps and the gap above it.
+const ROW: f32 = 92.;
+
+pub fn open(cx: &mut App) -> (AnyView, AnyView) {
+    let store = cx.new(Store::new);
+    let linux = store.read(cx).linux.clone();
+    let search = cx.new(|cx| {
+        cx.observe(&linux, |_, _, cx| cx.notify()).detach();
+        SearchBar { linux }
+    });
+    (store.into(), search.into())
+}
+
+struct SearchBar {
+    linux: Entity<linux::LinuxApps>,
+}
+
+impl Render for SearchBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = self.linux.update(cx, |linux, cx| linux.search_bar(window, cx));
+        div().flex_1().min_w_0().child(bar)
+    }
+}
+
 pub struct Store {
     store: Entity<Query<data::Store>>,
     apps: Entity<Query<data::Apps>>,
@@ -152,6 +177,8 @@ pub struct Store {
     linux: Entity<linux::LinuxApps>,
     linux_status: Entity<Query<data::Linux>>,
     servers_tab: bool,
+    /// Whether an empty row follows the page's apps.
+    tail: bool,
 }
 
 impl Store {
@@ -165,7 +192,7 @@ impl Store {
         data::watch::<data::Status, _>(cx);
         let search = cx.new(|cx| {
             TextInput::new(cx)
-                .placeholder("Search apps")
+                .placeholder("Search services")
                 .leading("magnifying-glass")
         });
         let this = cx.entity().downgrade();
@@ -186,12 +213,35 @@ impl Store {
             linux: {
                 let owner = cx.entity_id();
                 let linux = cx.new(|cx| linux::LinuxApps::new(owner, cx));
-                cx.observe(&linux, |_, _, cx| cx.notify()).detach();
+                cx.observe(&linux, |this, linux, cx| {
+                    if linux.update(cx, |l, _| std::mem::take(&mut l.jumped)) {
+                        this.servers_tab = false;
+                        this.detail = None;
+                    }
+                    cx.notify();
+                })
+                .detach();
                 linux
             },
             linux_status: data::watch::<data::Linux, _>(cx),
             servers_tab: false,
+            tail: false,
         }
+    }
+
+    /// A page only a little taller than the window would barely scroll, so any that overflows gets an empty row.
+    fn measure_tail(&mut self, wanted: bool, window: &mut Window, cx: &Context<Self>) -> bool {
+        let Some(scroll) = sidebar::scroll(cx.entity_id(), cx) else {
+            return false;
+        };
+        let room = scroll.max_offset().y;
+        self.tail = wanted && room > px(if self.tail { ROW } else { 0.5 });
+        window.on_next_frame(move |window, _| {
+            if scroll.max_offset().y != room {
+                window.refresh();
+            }
+        });
+        self.tail
     }
 
     fn nav(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -201,23 +251,17 @@ impl Store {
         let item = |page: linux::Page, name: SharedString, glyph: &'static str, cx: &mut Context<Self>| {
             let open = page.clone();
             nav_item(owner, name.clone(), glyph, current.as_ref() == Some(&page), theme, cx)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        sidebar::show(owner, name.clone(), cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.servers_tab {
+                            sidebar::to_top(owner, cx);
+                        }
                         this.servers_tab = false;
                         this.detail = None;
-                        let search = open == linux::Page::Search;
-                        this.linux.update(cx, |l, cx| {
-                            l.page = open.clone();
-                            if search {
-                                window.focus(&l.search.focus_handle(cx), cx);
-                            }
-                            cx.notify();
-                        });
+                        this.linux.update(cx, |l, cx| l.go(open.clone(), cx));
                         cx.notify();
                     }))
                     .into_any_element()
         };
-        nav.push(item(linux::Page::Search, "Search".into(), "magnifying-glass", cx));
         nav.push(item(linux::Page::Discover, "Discover".into(), "compass", cx));
         let updates = self.linux.read(cx).update_count(cx);
         let library = item(linux::Page::Library, "Library".into(), "grid-2", cx);
@@ -260,6 +304,9 @@ impl Store {
         nav.push(
             nav_item(owner, "Services", "server", self.servers_tab, theme, cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.servers_tab {
+                        sidebar::to_top(owner, cx);
+                    }
                     sidebar::show(owner, "Services", cx);
                     this.servers_tab = true;
                     cx.notify();
@@ -798,7 +845,7 @@ impl Store {
             .hover(move |s| s.border_color(line_hover))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open(&target, cx)))
-            .child(crate::dock::app_art(&app.name, Some(&app.icon), app.icon_style.as_deref() == Some("glyph"), app.hue.as_deref(), 64., theme, cx))
+            .child(crate::dock::app_art(&app.name, Some(&app.icon), app.icon_style.as_deref() == Some("glyph"), app.hue.as_deref(), 64., &theme.with_icons(crate::theme::IconPack::Duo), cx))
             .child(
                 div()
                     .min_w_0()
@@ -1443,9 +1490,9 @@ impl Store {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(theme.foreground.alpha(0.05))
+                    .bg(theme.card)
                     .hover({
-                        let hover = theme.foreground.alpha(0.1);
+                        let hover = theme.card_hover;
                         move |s| s.bg(hover)
                     })
                     .cursor_pointer()
@@ -1455,7 +1502,7 @@ impl Store {
                     }))
                     .child(icon("arrow-left").size_4().text_color(theme.foreground)),
             )
-            .child(crate::dock::app_art(&app.name, Some(&app.icon), app.icon_style.as_deref() == Some("glyph"), app.hue.as_deref(), 56., theme, cx))
+            .child(crate::dock::app_art(&app.name, Some(&app.icon), app.icon_style.as_deref() == Some("glyph"), app.hue.as_deref(), 56., &theme.with_icons(crate::theme::IconPack::Duo), cx))
             .child(
                 div()
                     .flex()
@@ -1596,7 +1643,7 @@ impl Store {
 }
 
 impl Render for Store {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let open = self.detail.as_ref().and_then(|d| self.find(&d.id, cx));
         let linux = self.linux_status.read(cx).data.as_ref().is_some_and(|s| s.available);
@@ -1620,17 +1667,24 @@ impl Render for Store {
         sidebar::retitle(owner, Some(title), cx);
         let narrow = width < sidebar::STACK;
         let content = if narrow { width } else { width - sidebar::width("store", cx) - sidebar::GAP };
-        let bare = !self.servers_tab && page == linux::Page::Discover;
+        let bare = !self.servers_tab && matches!(page, linux::Page::Discover | linux::Page::Category(_) | linux::Page::Collection(_));
         let body = if self.servers_tab {
             match open {
                 Some(app) => self.detail_page(&app, &theme, cx),
                 None => self.list(&theme, cx),
             }
         } else {
-            self.linux.update(cx, |l, _| l.width = if bare { content } else { content - 32. });
+            self.linux.update(cx, |l, _| l.width = match (bare, narrow) {
+                (true, true) => content,
+                (true, false) => content + sidebar::OUTSET,
+                (false, _) => content - 32.,
+            });
             self.linux.clone().into_any_element()
         };
+        self.linux.update(cx, |l, _| l.window = width + 40.);
         let nav = self.nav(&theme, cx);
+        let listed = !self.servers_tab && matches!(page, linux::Page::Category(_) | linux::Page::Collection(_));
+        let tail = self.measure_tail(listed, window, cx);
         div()
             .relative()
             .flex()
@@ -1638,6 +1692,7 @@ impl Render for Store {
             .flex_grow(1.)
             .child(probe)
             .child(sidebar::split_with(owner, "store", nav, body, !bare, &theme, cx))
+            .when(tail, |el| el.child(div().h(px(ROW)).flex_none()))
             .into_any_element()
     }
 }

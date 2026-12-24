@@ -374,7 +374,7 @@ pub struct Home {
     reveal: bool,
 }
 
-/// Tells the compositor the colours to frame windows in, and the look the dock should take.
+/// Tells the compositor the colors to frame windows in, and the look the dock should take.
 fn follow_look(cx: &mut gpui::App) {
     let api = cx.global::<Session>().api.clone();
     cx.spawn(async move |cx| {

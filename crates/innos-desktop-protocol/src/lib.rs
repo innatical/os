@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod channel;
 pub mod layout;
+pub mod service;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -355,6 +356,8 @@ pub enum PortalRequest {
     PickFiles(Pick),
     /// Closes the picker that the request numbered `pick` opened.
     CancelPick { pick: u64 },
+    /// Opens a link in a confined app, by ID.
+    OpenLink { app: String, link: String },
 }
 
 /// One of an app's arguments. A file the person opened may be somewhere else for a confined app, so its
@@ -401,6 +404,13 @@ pub enum ToConfined {
         opening: Option<String>,
         wayland: String,
     },
+    /// Starts an app from the store, which its record in [`StoreApp::FOLDER`] vouches for.
+    StartStore {
+        app: String,
+        args: Vec<Argument>,
+        opening: Option<String>,
+        wayland: String,
+    },
     /// Instead of starting something, answers with what each of the person's apps may do. The next two do too,
     /// after their change.
     Permissions,
@@ -423,6 +433,70 @@ pub enum FromConfined {
     /// The app is paused until this is answered. `what` is one of the person's folders, like `Documents`.
     Ask { what: String },
     Failed { error: String },
+    /// Before it starts: may the app's service run? innos takes the yes itself, with an administrator's password,
+    /// and the answer here only says the question is over.
+    Service { app: String, publisher: Publisher, powers: Vec<service::Power>, more: bool },
+}
+
+/// An app the store downloaded from its developer, for everyone on this computer. Only root can write these.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct StoreApp {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// Which of the sealed programs runs.
+    pub sha256: String,
+    /// Where it was downloaded from, like `acme.com` or `github.com/acme/editor`.
+    pub publisher: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// What its windows call themselves, when that isn't `id`.
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub mime: Vec<String>,
+    #[serde(default)]
+    pub service: Option<service::StoreService>,
+    /// What starts it, like `/usr/lib/acme/acme`. Only for a Debian package.
+    #[serde(default)]
+    pub program: Option<String>,
+}
+
+impl StoreApp {
+    /// Whether a package's program is somewhere packages' files are used from.
+    pub fn valid_program(program: &str) -> bool {
+        let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && !part.chars().any(char::is_control);
+        program.len() <= 200
+            && ["/usr/", "/opt/"].iter().any(|top| program.strip_prefix(top).is_some_and(|rest| rest.split('/').all(plain)))
+    }
+
+    pub const FOLDER: &str = "/var/lib/innos-apps";
+
+    pub fn valid_id(id: &str) -> bool {
+        id.len() <= 150
+            && id.split('.').count() >= 3
+            && id.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    }
+
+    pub fn read(folder: &std::path::Path, id: &str) -> std::io::Result<Self> {
+        if !Self::valid_id(id) {
+            return Err(std::io::Error::other("that isn't an app's ID"));
+        }
+        let app: Self = serde_json::from_slice(&std::fs::read(folder.join(format!("{id}.json")))?)?;
+        if app.id != id {
+            return Err(std::io::Error::other("that app's record is another's"));
+        }
+        Ok(app)
+    }
+
+    pub fn list(folder: &std::path::Path) -> Vec<Self> {
+        let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        files
+            .filter_map(|file| Self::read(folder, file.file_name().to_str()?.strip_suffix(".json")?).ok())
+            .collect()
+    }
 }
 
 /// Who an app says made it, like `acme.com` or `github.com/acme/editor`.
@@ -463,6 +537,8 @@ pub enum Question {
     Folder(String),
     /// Whether it's another version of the app with this name.
     Same(String),
+    /// Whether a store app's service may run with these powers. `more` when it was allowed fewer before.
+    Service { app: String, powers: Vec<service::Power>, more: bool },
 }
 
 /// What `innos-portal` tells apps about the desktop. It arrives as an event at the start and whenever it changes.
@@ -703,6 +779,15 @@ pub struct FrameState {
     /// Belongs to another window, like a dialog, so it can only be closed.
     #[serde(default)]
     pub child: bool,
+    /// The app's own background as sRGB, from 0 to 1, which the frame is filled with.
+    #[serde(default)]
+    pub tint: Option<[f32; 3]>,
+}
+
+/// Whether text over an sRGB color reads better dark than white.
+pub fn dark_ink(color: [f32; 3]) -> bool {
+    let [r, g, b] = color.map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
+    0.2126 * r + 0.7152 * g + 0.0722 * b > 0.27
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -735,6 +820,14 @@ pub enum Outgoing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ink_stands_out() {
+        assert!(dark_ink([1.0, 1.0, 1.0]));
+        assert!(dark_ink([1.0, 0.8, 0.2]));
+        assert!(!dark_ink([0.12, 0.12, 0.12]));
+        assert!(!dark_ink([0.345, 0.396, 0.949]));
+    }
 
     #[test]
     fn matches_on_year_and_week() {

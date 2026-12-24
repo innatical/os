@@ -34,10 +34,10 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
-use exports::innos::os::{app, widgets};
 use self::innos::os::{
     daemon, files as folder, identity, locale, log, notify, schedule, settings, storage, ui,
 };
+use exports::innos::os::{app, widgets};
 
 #[derive(RustEmbed)]
 #[folder = "../../builtin"]
@@ -140,7 +140,7 @@ impl Manifest {
             return Err("icon must be a png or webp file".into());
         }
         if self.hue.as_deref().is_some_and(|h| !tint(h)) {
-            return Err("hue must be a colour like #f59e0b".into());
+            return Err("hue must be a color like #f59e0b".into());
         }
         if self
             .permissions
@@ -332,7 +332,12 @@ fn compile_apart(program: &Path, folder: &Path, name: &str) -> wasmtime::Result<
     Ok(())
 }
 
-fn component(engine: &Engine, compiler: Option<&Path>, folder: &Path, name: &str) -> wasmtime::Result<Component> {
+fn component(
+    engine: &Engine,
+    compiler: Option<&Path>,
+    folder: &Path,
+    name: &str,
+) -> wasmtime::Result<Component> {
     let compiled = folder.join(COMPILED);
     // SAFETY: only innos can write here, and wasmtime refuses files from another version or configuration.
     if let Ok(component) = unsafe { Component::deserialize_file(engine, &compiled) } {
@@ -455,10 +460,12 @@ impl Native {
         let engine = self.engine.clone();
         let name = manifest.component.clone();
         let compiler = self.compiler.clone();
-        let component = tokio::task::spawn_blocking(move || component(&engine, compiler.as_deref(), &folder, &name))
-            .await
-            .map_err(AppError::internal)?
-            .map_err(failed)?;
+        let component = tokio::task::spawn_blocking(move || {
+            component(&engine, compiler.as_deref(), &folder, &name)
+        })
+        .await
+        .map_err(AppError::internal)?
+        .map_err(failed)?;
         let pre = self.linker.instantiate_pre(&component).map_err(failed)?;
         let pre = NativeAppPre::new(pre).map_err(failed)?;
         let data = self.data.join(id);
@@ -935,7 +942,7 @@ fn chrome(chrome: &ui::Chrome, nodes: usize) -> Result<Json> {
         .into_iter()
         .any(|color| color.as_deref().is_some_and(|color| !tint(color)))
     {
-        return Err(invalid("tints and accents are colours like #3b82f6"));
+        return Err(invalid("tints and accents are colors like #3b82f6"));
     }
     let short = |text: &str| !text.trim().is_empty() && text.chars().count() <= 40;
     if chrome.sidebar.len() > MAX_SIDEBAR
@@ -1394,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn chrome_tints_are_plain_colours() {
+    fn chrome_tints_are_plain_colors() {
         let with = |tint: &str| {
             chrome(
                 &ui::Chrome {

@@ -1,10 +1,12 @@
 mod deploy;
 pub(crate) mod gallery;
 pub(crate) mod files;
+mod manual;
 pub(crate) mod native;
 pub(crate) mod passwords;
 mod permission;
 mod secrets;
+mod service;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
 mod stats;
@@ -116,13 +118,23 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             tools: None,
         });
     }
+    if matches!(app, Builtin::Store | Builtin::Manual) {
+        let (view, search) =
+            if app == Builtin::Store { store::open(cx) } else { manual::open(route, cx) };
+        return Some(Opened {
+            title: app.name().into(),
+            icon: DockIcon::Builtin(app),
+            view,
+            chrome: None,
+            tools: Some(search),
+        });
+    }
     let view: AnyView = match app {
         Builtin::System => cx.new(Stats::new).into(),
         Builtin::Settings => cx.new(settings::Settings::new).into(),
         Builtin::Secrets => cx.new(secrets::Secrets::new).into(),
-        Builtin::Store => cx.new(store::Store::new).into(),
         Builtin::Deploy => cx.new(deploy::Deploy::new).into(),
-        Builtin::Terminal => return None,
+        Builtin::Store | Builtin::Terminal | Builtin::Manual => return None,
         other => cx.new(|_| Pending { name: other.name() }).into(),
     };
     Some(Opened {

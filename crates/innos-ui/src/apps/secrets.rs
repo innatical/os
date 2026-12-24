@@ -1191,7 +1191,7 @@ impl Render for PeopleDialog {
                             .py(px(6.))
                             .rounded_lg()
                             .cursor_pointer()
-                            .hover(|el| el.bg(theme.foreground.alpha(0.05)))
+                            .hover(|el| el.bg(theme.hover))
                             .child(checkbox(
                                 SharedString::from(format!("check-{}", person.id)),
                                 on,

@@ -4,8 +4,8 @@
 use std::{
     fs::{self, File},
     io::{self, Write},
-    os::fd::AsRawFd,
-    process::{Command, Stdio},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    process::{Child, Command, Stdio},
     time::Duration,
 };
 
@@ -37,10 +37,19 @@ impl Reach {
             nearby: allowed(NEARBY),
         }
     }
+
+    fn name(self) -> &'static str {
+        match (self.computer, self.nearby) {
+            (false, false) => "the internet",
+            (true, false) => "and this computer",
+            (false, true) => "and nearby",
+            (true, true) => "and everything",
+        }
+    }
 }
 
 pub struct Network {
-    table: String,
+    rules: Rules,
     path: String,
     group: String,
     parent: File,
@@ -64,17 +73,15 @@ impl Network {
             }
             _ => {}
         }
-        let table = format!("innos_app_{}", std::process::id());
         let made = File::options()
             .write(true)
             .open(format!("{folder}/cgroup.procs"))
             .and_then(|processes| {
-                nft(&rules(&table, &path, reach))?;
-                Ok(processes)
+                Ok((Rules::hold(&path, reach)?, processes))
             });
         match made {
-            Ok(processes) => Ok(Self {
-                table,
+            Ok((rules, processes)) => Ok(Self {
+                rules,
                 path,
                 group,
                 parent,
@@ -88,9 +95,12 @@ impl Network {
     }
 
     pub fn change(&self, reach: Reach) -> io::Result<()> {
-        let table = &self.table;
-        let new = rules(table, &self.path, reach);
-        nft(&format!("delete table inet {table}\n{new}"))
+        self.rules.set(&self.path, reach)
+    }
+
+    /// Readable once the rules are gone, and the app has to go too.
+    pub fn fd(&self) -> RawFd {
+        self.rules.alive.as_raw_fd()
     }
 
     pub fn join(&self) -> io::Result<()> {
@@ -114,33 +124,80 @@ impl Network {
                 _ => break,
             }
         }
-        if let Err(error) = nft(&format!("delete table inet {}\n", self.table)) {
-            eprintln!("innos-confine: {error}");
+        unsafe { libc::kill(self.rules.nft.id() as i32, libc::SIGKILL) };
+    }
+}
+
+/// The app's table belongs to one running `nft`. Until that ends nothing else can change it, not even a VPN's
+/// service that may change other rules, and the kernel removes it afterwards.
+struct Rules {
+    table: String,
+    nft: Child,
+    alive: OwnedFd,
+}
+
+impl Rules {
+    fn hold(path: &str, reach: Reach) -> io::Result<Self> {
+        let nft = said(
+            Command::new("nft")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn(),
+            "nft",
+        )?;
+        let alive = unsafe { libc::syscall(libc::SYS_pidfd_open, nft.id(), 0) } as i32;
+        let held = Self {
+            table: format!("innos_app_{}", std::process::id()),
+            alive: unsafe { OwnedFd::from_raw_fd(check(alive)?) },
+            nft,
+        };
+        if let Err(error) = held.set(path, reach) {
+            unsafe { libc::kill(held.nft.id() as i32, libc::SIGKILL) };
+            return Err(error);
         }
+        Ok(held)
     }
-}
 
-fn nft(rules: &str) -> io::Result<()> {
-    let mut nft = said(
-        Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .spawn(),
-        "nft",
-    )?;
-    nft.stdin
-        .take()
-        .expect("piped")
-        .write_all(rules.as_bytes())?;
-    if !nft.wait()?.success() {
-        return Err(io::Error::other(
+    /// Whether it worked shows in the kernel, since this `nft` doesn't end to say so.
+    fn set(&self, path: &str, reach: Reach) -> io::Result<()> {
+        let table = &self.table;
+        let known = |name: &str| self.listed().is_ok_and(|t| t.contains(&format!("comment \"{name}\"")));
+        let name = reach.name();
+        if known(name) {
+            return Ok(());
+        }
+        let before = if self.listed().is_ok() {
+            format!("delete table inet {table};")
+        } else {
+            String::new()
+        };
+        let line = rules(table, name, path, reach).replace('\n', ";");
+        let mut to = self.nft.stdin.as_ref().expect("piped");
+        to.write_all(format!("{before}{line}\n").as_bytes())?;
+        for _ in 0..200 {
+            if known(name) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(io::Error::other(
             "the kernel wouldn't take the app's network rules",
-        ));
+        ))
     }
-    Ok(())
+
+    fn listed(&self) -> io::Result<String> {
+        let listed = Command::new("nft")
+            .args(["list", "table", "inet", &self.table])
+            .output()?;
+        if !listed.status.success() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(String::from_utf8_lossy(&listed.stdout).into_owned())
+    }
 }
 
-fn rules(table: &str, path: &str, reach: Reach) -> String {
+fn rules(table: &str, name: &str, path: &str, reach: Reach) -> String {
     let path = path.trim_start_matches('/');
     let app = format!(
         "socket cgroupv2 level {} \"{path}\"",
@@ -167,6 +224,8 @@ fn rules(table: &str, path: &str, reach: Reach) -> String {
     };
     format!(
         "table inet {table} {{
+  comment \"{name}\"
+  flags owner
   set nearby4 {{ type ipv4_addr; flags interval; elements = {{ {NEARBY_4} }}; }}
   set nearby6 {{ type ipv6_addr; flags interval; elements = {{ {NEARBY_6} }}; }}
   set inside {{ typeof ct id; flags dynamic,timeout; timeout 2m; size 65535; }}

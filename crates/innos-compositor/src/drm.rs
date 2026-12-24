@@ -9,48 +9,48 @@ use std::{
 use smithay::{
     backend::{
         allocator::{
-            Fourcc,
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Fourcc,
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
             color::{Colorspace, ConnectorColorState, HdrOutputMetadata},
             compositor::{DrmCompositor, FrameFlags},
-            VrrSupport,
             exporter::gbm::GbmFramebufferExporter,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
+            VrrSupport,
         },
         egl::{EGLContext, EGLDevice, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            Bind, ImportDma, Offscreen, PresentationMode, Texture,
             damage::OutputDamageTracker,
             element::{Id, RenderElementStates},
             gles::{GlesRenderer, GlesTexture},
             utils::CommitCounter,
+            Bind, ImportDma, Offscreen, PresentationMode, Texture,
         },
-        session::{Event as SessionEvent, Session, libseat::LibSeatSession},
-        udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
+        session::{libseat::LibSeatSession, Event as SessionEvent, Session},
+        udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent},
     },
     desktop::utils::OutputPresentationFeedback,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
-            EventLoop,
             timer::{TimeoutAction, Timer},
+            EventLoop,
         },
         drm::{
             self,
-            control::{self, Device as _, ModeTypeFlags, connector, crtc},
+            control::{self, connector, crtc, Device as _, ModeTypeFlags},
         },
-        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
         input::Libinput,
         rustix::fs::OFlags,
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
     },
     utils::{DeviceFd, Monotonic, Physical, Rectangle, Size, Time, Transform},
     wayland::{
-        presentation::Refresh,
         dmabuf::DmabufFeedbackBuilder,
-        drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
+        drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState},
+        presentation::Refresh,
     },
 };
 
@@ -58,7 +58,12 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 
 use crate::{cursor, frame::Shaders, hdr, render::Final, state::State};
 
-type Compositor = DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Option<OutputPresentationFeedback>, DrmDeviceFd>;
+type Compositor = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<OutputPresentationFeedback>,
+    DrmDeviceFd,
+>;
 
 const CLEAR: [f32; 4] = [0.05, 0.05, 0.06, 1.0];
 
@@ -91,15 +96,38 @@ struct Target {
 
 impl Screen {
     /// Draws the frame into the half-float target, keeping what didn't change.
-    fn composite(&mut self, renderer: &mut GlesRenderer, elements: &[Final]) -> Result<RenderElementStates, String> {
+    fn composite(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        elements: &[Final],
+    ) -> Result<RenderElementStates, String> {
         let mode = self.output.current_mode().ok_or("the screen has no mode")?;
         let size: Size<i32, Physical> = mode.size;
-        if self.target.as_ref().is_none_or(|t| t.texture.size() != Size::from((size.w, size.h))) {
-            let texture = Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr16161616f, (size.w, size.h).into())
-                .map_err(|e| format!("couldn't make the HDR frame: {e:?}"))?;
-            let tracker = OutputDamageTracker::new(size, self.output.current_scale().fractional_scale(), Transform::Normal);
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| t.texture.size() != Size::from((size.w, size.h)))
+        {
+            let texture = Offscreen::<GlesTexture>::create_buffer(
+                renderer,
+                Fourcc::Abgr16161616f,
+                (size.w, size.h).into(),
+            )
+            .map_err(|e| format!("couldn't make the HDR frame: {e:?}"))?;
+            let tracker = OutputDamageTracker::new(
+                size,
+                self.output.current_scale().fractional_scale(),
+                Transform::Normal,
+            );
             let id = self.target.take().map_or_else(Id::new, |t| t.id);
-            self.target = Some(Target { texture, tracker, id, commit: CommitCounter::default(), damage: Vec::new(), drawn: false });
+            self.target = Some(Target {
+                texture,
+                tracker,
+                id,
+                commit: CommitCounter::default(),
+                damage: Vec::new(),
+                drawn: false,
+            });
         }
         let target = self.target.as_mut().unwrap();
         let mut texture = target.texture.clone();
@@ -117,7 +145,11 @@ impl Screen {
         Ok(result.states)
     }
 
-    fn encoded(&self, program: smithay::backend::renderer::gles::GlesTexProgram, params: hdr::Params) -> Option<Final> {
+    fn encoded(
+        &self,
+        program: smithay::backend::renderer::gles::GlesTexProgram,
+        params: hdr::Params,
+    ) -> Option<Final> {
         let target = self.target.as_ref()?;
         Some(Final::Composite(hdr::Composite {
             id: target.id.clone(),
@@ -168,16 +200,27 @@ impl Backend {
         let encode = state.color.screen(&output).encode();
         let through = encode.is_some() && state.passes_through(&output);
         let (flags, mode) = match (covered, state.tears(&output)) {
-            (true, true) => (FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY, PresentationMode::Async),
+            (true, true) => (
+                FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+                PresentationMode::Async,
+            ),
             (true, false) => (FrameFlags::DEFAULT, PresentationMode::VSync),
-            (false, _) => (FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT, PresentationMode::VSync),
+            (false, _) => (
+                FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+                PresentationMode::VSync,
+            ),
         };
-        let target = crate::pacing::next_frame(state.pacing.clock.now(), screen.last, frame_time(&output));
+        let target =
+            crate::pacing::next_frame(state.pacing.clock.now(), screen.last, frame_time(&output));
         state.pre_repaint(target);
         let elements = state.render_elements(&mut self.renderer, &output);
         let mut elements = state.colored(&output, elements, through);
         let mut composited = None;
-        if let (Some(params), false, Some(program)) = (encode, through, state.shaders.as_ref().map(|s| s.color.clone())) {
+        if let (Some(params), false, Some(program)) = (
+            encode,
+            through,
+            state.shaders.as_ref().map(|s| s.color.clone()),
+        ) {
             match screen.composite(&mut self.renderer, &elements) {
                 Ok(states) => {
                     composited = Some(states);
@@ -186,8 +229,15 @@ impl Backend {
                 Err(e) => tracing::warn!("HDR frame failed: {e}"),
             }
         }
-        let flags = if composited.is_some() { FrameFlags::empty() } else { flags };
-        match screen.compositor.render_frame(&mut self.renderer, &elements, CLEAR, flags, mode) {
+        let flags = if composited.is_some() {
+            FrameFlags::empty()
+        } else {
+            flags
+        };
+        match screen
+            .compositor
+            .render_frame(&mut self.renderer, &elements, CLEAR, flags, mode)
+        {
             Ok(frame) => {
                 let states = composited.as_ref().unwrap_or(&frame.states);
                 state.post_repaint(&output, states);
@@ -209,30 +259,58 @@ impl Backend {
 
 impl Backend {
     /// Switches a screen between SDR and HDR signalling: its framebuffer format and the
-    /// colour its connector tells the screen to expect, which takes effect with a modeset.
+    /// color its connector tells the screen to expect, which takes effect with a modeset.
     fn signal(&mut self, output: &Output, wanted: hdr::Screen) -> Result<(), String> {
         let formats = self.renderer.egl_context().dmabuf_render_formats().clone();
         let gbm = self.gbm.clone();
-        let screen = self.screens.iter_mut().find(|s| s.output == *output).ok_or("no such display")?;
+        let screen = self
+            .screens
+            .iter_mut()
+            .find(|s| s.output == *output)
+            .ok_or("no such display")?;
         let (codes, color) = match wanted {
-            hdr::Screen::Sdr => (vec![Fourcc::Xrgb8888, Fourcc::Argb8888], ConnectorColorState::default()),
+            hdr::Screen::Sdr => (
+                vec![Fourcc::Xrgb8888, Fourcc::Argb8888],
+                ConnectorColorState::default(),
+            ),
             hdr::Screen::Hdr { peak, min, .. } => {
                 let caps = screen.hdr.ok_or("this display can't show HDR")?;
-                let bpc = screen.compositor.max_bpc_range(screen.connector).ok().flatten().map(|r| 10.clamp(*r.start(), *r.end()));
-                let metadata = HdrOutputMetadata::pq_bt2020(peak as u16, (min * 10_000.0) as u16, peak as u16, caps.max_fall as u16);
+                let bpc = screen
+                    .compositor
+                    .max_bpc_range(screen.connector)
+                    .ok()
+                    .flatten()
+                    .map(|r| 10.clamp(*r.start(), *r.end()));
+                let metadata = HdrOutputMetadata::pq_bt2020(
+                    peak as u16,
+                    (min * 10_000.0) as u16,
+                    peak as u16,
+                    caps.max_fall as u16,
+                );
                 (
                     vec![Fourcc::Xrgb2101010, Fourcc::Xbgr2101010],
-                    ConnectorColorState { colorspace: Colorspace::Bt2020Rgb, hdr_metadata: Some(metadata), max_bpc: bpc },
+                    ConnectorColorState {
+                        colorspace: Colorspace::Bt2020Rgb,
+                        hdr_metadata: Some(metadata),
+                        max_bpc: bpc,
+                    },
                 )
             }
         };
         let mut result = Err("the display has no framebuffer format for that".to_string());
         for code in codes {
-            let modifiers: Vec<_> = formats.iter().filter(|f| f.code == code).map(|f| f.modifier).collect();
+            let modifiers: Vec<_> = formats
+                .iter()
+                .filter(|f| f.code == code)
+                .map(|f| f.modifier)
+                .collect();
             if modifiers.is_empty() {
                 continue;
             }
-            let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+            let allocator = GbmAllocator::new(
+                gbm.clone(),
+                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            );
             match screen.compositor.set_format(allocator, code, modifiers) {
                 Ok(()) => {
                     result = Ok(());
@@ -244,9 +322,16 @@ impl Backend {
         result?;
         screen.target = None;
         if let Err(e) = screen.compositor.use_color_state(color) {
-            let modifiers: Vec<_> = formats.iter().filter(|f| f.code == Fourcc::Xrgb8888).map(|f| f.modifier).collect();
-            let allocator = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-            let _ = screen.compositor.set_format(allocator, Fourcc::Xrgb8888, modifiers);
+            let modifiers: Vec<_> = formats
+                .iter()
+                .filter(|f| f.code == Fourcc::Xrgb8888)
+                .map(|f| f.modifier)
+                .collect();
+            let allocator =
+                GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+            let _ = screen
+                .compositor
+                .set_format(allocator, Fourcc::Xrgb8888, modifiers);
             return Err(format!("the display wouldn't switch: {e:?}"));
         }
         Ok(())
@@ -256,7 +341,9 @@ impl Backend {
 impl Backend {
     /// The screens worth drawing on: everything plugged in, less the built-in panel while the lid is shut over it.
     fn connected(&self, lid_closed: bool) -> Vec<connector::Info> {
-        let Ok(resources) = self.drm.resource_handles() else { return Vec::new() };
+        let Ok(resources) = self.drm.resource_handles() else {
+            return Vec::new();
+        };
         let mut connected: Vec<connector::Info> = resources
             .connectors()
             .iter()
@@ -270,7 +357,12 @@ impl Backend {
         connected
     }
 
-    fn connect(&mut self, connector: &connector::Info, taken: &[crtc::Handle], state: &mut State) -> Result<Screen, String> {
+    fn connect(
+        &mut self,
+        connector: &connector::Info,
+        taken: &[crtc::Handle],
+        state: &mut State,
+    ) -> Result<Screen, String> {
         let name = connector_name(connector);
         let preferred = connector
             .modes()
@@ -303,7 +395,9 @@ impl Backend {
         let (w, h) = mode.size();
         let size: Size<i32, _> = (w as i32, h as i32).into();
         let (mm_w, mm_h) = connector.size().unwrap_or((0, 0));
-        let (make, model) = names.as_ref().map_or((None, None), |n| (n.make.clone(), n.model.clone()));
+        let (make, model) = names
+            .as_ref()
+            .map_or((None, None), |n| (n.make.clone(), n.model.clone()));
         let output = Output::new(
             name.clone(),
             PhysicalProperties {
@@ -311,7 +405,10 @@ impl Backend {
                 subpixel: Subpixel::Unknown,
                 make: make.unwrap_or_else(|| "Unknown".into()),
                 model: model.unwrap_or_else(|| "Unknown".into()),
-                serial_number: names.as_ref().and_then(|n| n.serial.clone()).unwrap_or_else(|| "Unknown".into()),
+                serial_number: names
+                    .as_ref()
+                    .and_then(|n| n.serial.clone())
+                    .unwrap_or_else(|| "Unknown".into()),
             },
         );
         let scale = state.scale_for(&id, size, Some(mm_w));
@@ -321,14 +418,22 @@ impl Backend {
         for available in connector.modes() {
             output.add_mode(Mode::from(*available));
         }
-        output.change_current_state(Some(output_mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
+        output.change_current_state(
+            Some(output_mode),
+            Some(Transform::Normal),
+            Some(scale),
+            Some((0, 0).into()),
+        );
         output.set_preferred(Mode::from(preferred));
         tracing::info!(name, ?size, mm_w, ?scale, "screen");
         let compositor = DrmCompositor::new(
             &output,
             surface,
             None,
-            GbmAllocator::new(self.gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
+            GbmAllocator::new(
+                self.gbm.clone(),
+                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            ),
             GbmFramebufferExporter::new(self.gbm.clone(), self.render_node.into()),
             [Fourcc::Argb8888, Fourcc::Xrgb8888],
             self.renderer.egl_context().dmabuf_render_formats().clone(),
@@ -336,12 +441,24 @@ impl Backend {
             Some(self.gbm.clone()),
         )
         .map_err(|e| format!("couldn't set up this screen: {e:?}"))?;
-        let vrr = matches!(compositor.vrr_supported(connector.handle()), Ok(VrrSupport::Supported)).then_some(false);
+        let vrr = matches!(
+            compositor.vrr_supported(connector.handle()),
+            Ok(VrrSupport::Supported)
+        )
+        .then_some(false);
         tracing::info!(name, vrr = vrr.is_some(), "variable refresh rate");
         let hdr = edid(&self.drm, connector.handle())
             .and_then(|edid| crate::settings::hdr(&edid))
-            .filter(|_| compositor.supported_colorspaces(connector.handle()).is_ok_and(|c| c.contains(&Colorspace::Bt2020Rgb)))
-            .filter(|_| compositor.hdr_metadata_supported(connector.handle()).unwrap_or(false));
+            .filter(|_| {
+                compositor
+                    .supported_colorspaces(connector.handle())
+                    .is_ok_and(|c| c.contains(&Colorspace::Bt2020Rgb))
+            })
+            .filter(|_| {
+                compositor
+                    .hdr_metadata_supported(connector.handle())
+                    .unwrap_or(false)
+            });
         tracing::info!(name, ?hdr, "high dynamic range");
         if let Some(caps) = hdr {
             state.settings.hdr.insert(name.clone(), caps);
@@ -374,7 +491,13 @@ impl Backend {
             keep
         });
         let mut taken: Vec<crtc::Handle> = self.screens.iter().map(|s| s.crtc).collect();
-        taken.extend(state.leasing.as_ref().map(|l| l.crtcs()).unwrap_or_default());
+        taken.extend(
+            state
+                .leasing
+                .as_ref()
+                .map(|l| l.crtcs())
+                .unwrap_or_default(),
+        );
         let mut added = Vec::new();
         let driven: Vec<connector::Handle> = self.screens.iter().map(|s| s.connector).collect();
         for connector in connected.iter().filter(|c| !driven.contains(&c.handle())) {
@@ -411,13 +534,19 @@ impl Backend {
 fn builtin(connector: &connector::Info) -> bool {
     matches!(
         connector.interface(),
-        connector::Interface::EmbeddedDisplayPort | connector::Interface::LVDS | connector::Interface::DSI
+        connector::Interface::EmbeddedDisplayPort
+            | connector::Interface::LVDS
+            | connector::Interface::DSI
     )
 }
 
 fn lid_closed() -> bool {
-    let Ok(lids) = std::fs::read_dir("/proc/acpi/button/lid") else { return false };
-    lids.flatten().any(|lid| std::fs::read_to_string(lid.path().join("state")).is_ok_and(|s| s.contains("closed")))
+    let Ok(lids) = std::fs::read_dir("/proc/acpi/button/lid") else {
+        return false;
+    };
+    lids.flatten().any(|lid| {
+        std::fs::read_to_string(lid.path().join("state")).is_ok_and(|s| s.contains("closed"))
+    })
 }
 
 /// Brings the screens in use up to date with what's plugged in and whether the lid is shut.
@@ -432,10 +561,13 @@ fn replug(backend: &Rc<RefCell<Backend>>, state: &mut State) {
         }
     }
     for global in gone {
-        let removed = state.handle.insert_source(Timer::from_duration(Duration::from_secs(5)), move |_, _, state| {
-            state.display.remove_global::<State>(global.clone());
-            TimeoutAction::Drop
-        });
+        let removed = state.handle.insert_source(
+            Timer::from_duration(Duration::from_secs(5)),
+            move |_, _, state| {
+                state.display.remove_global::<State>(global.clone());
+                TimeoutAction::Drop
+            },
+        );
         if let Err(e) = removed {
             tracing::warn!("couldn't schedule an unplugged screen's removal: {e}");
         }
@@ -445,7 +577,9 @@ fn replug(backend: &Rc<RefCell<Backend>>, state: &mut State) {
 fn frame_time(output: &Output) -> Duration {
     output
         .current_mode()
-        .map_or(Duration::from_millis(16), |mode| Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1000) as u64))
+        .map_or(Duration::from_millis(16), |mode| {
+            Duration::from_nanos(1_000_000_000_000 / mode.refresh.max(1000) as u64)
+        })
 }
 
 fn flip_time(metadata: &Option<DrmEventMetadata>) -> Option<Time<Monotonic>> {
@@ -457,9 +591,12 @@ fn flip_time(metadata: &Option<DrmEventMetadata>) -> Option<Time<Monotonic>> {
 
 pub(crate) fn property(drm: &DrmDevice, connector: connector::Handle, name: &[u8]) -> Option<u64> {
     let properties = drm.get_properties(connector).ok()?;
-    properties
-        .iter()
-        .find_map(|(handle, value)| drm.get_property(*handle).ok().filter(|p| p.name().to_bytes() == name).map(|_| *value))
+    properties.iter().find_map(|(handle, value)| {
+        drm.get_property(*handle)
+            .ok()
+            .filter(|p| p.name().to_bytes() == name)
+            .map(|_| *value)
+    })
 }
 
 pub(crate) fn edid(drm: &DrmDevice, connector: connector::Handle) -> Option<Vec<u8>> {
@@ -468,7 +605,11 @@ pub(crate) fn edid(drm: &DrmDevice, connector: connector::Handle) -> Option<Vec<
 }
 
 pub(crate) fn connector_name(connector: &connector::Info) -> String {
-    format!("{}-{}", connector.interface().as_str(), connector.interface_id())
+    format!(
+        "{}-{}",
+        connector.interface().as_str(),
+        connector.interface_id()
+    )
 }
 
 struct Card(OwnedFd);
@@ -491,14 +632,20 @@ fn open_card(session: &mut LibSeatSession, seat: &str) -> Result<DrmDeviceFd, Bo
         return Err("no GPU found".into());
     }
     for path in paths {
-        let card = match session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK) {
+        let card = match session.open(
+            &path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+        ) {
             Ok(fd) => Card(fd),
             Err(e) => {
                 tracing::warn!(?path, "couldn't open this card: {e}");
                 continue;
             }
         };
-        if card.resource_handles().is_ok_and(|r| !r.connectors().is_empty()) {
+        if card
+            .resource_handles()
+            .is_ok_and(|r| !r.connectors().is_empty())
+        {
             tracing::info!(?path, "driving screens on");
             return Ok(DrmDeviceFd::new(DeviceFd::from(card.0)));
         }
@@ -511,7 +658,8 @@ fn open_card(session: &mut LibSeatSession, seat: &str) -> Result<DrmDeviceFd, Bo
 }
 
 pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<dyn Error>> {
-    let (mut session, notifier) = LibSeatSession::new().map_err(|e| format!("no seat session: {e}"))?;
+    let (mut session, notifier) =
+        LibSeatSession::new().map_err(|e| format!("no seat session: {e}"))?;
     let seat = session.seat();
     let fd = open_card(&mut session, &seat)?;
     let (drm, drm_events) = DrmDevice::new(fd.clone(), true)?;
@@ -532,13 +680,27 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         .or(node);
     tracing::info!(screens = ?node, gpu = ?render_node, "graphics devices");
     let formats = renderer.dmabuf_formats();
-    let feedback = render_node.and_then(|n| DmabufFeedbackBuilder::new(n.dev_id(), formats.clone()).build().ok());
+    let feedback = render_node.and_then(|n| {
+        DmabufFeedbackBuilder::new(n.dev_id(), formats.clone())
+            .build()
+            .ok()
+    });
     state.dmabuf_global = Some(match &feedback {
-        Some(feedback) => state.dmabuf_state.create_global_with_default_feedback::<State>(&state.display, feedback),
-        None => state.dmabuf_state.create_global::<State>(&state.display, formats),
+        Some(feedback) => state
+            .dmabuf_state
+            .create_global_with_default_feedback::<State>(&state.display, feedback),
+        None => state
+            .dmabuf_state
+            .create_global::<State>(&state.display, formats),
     });
 
-    let mut backend = Backend { gbm, render_node, drm, renderer, screens: Vec::new() };
+    let mut backend = Backend {
+        gbm,
+        render_node,
+        drm,
+        renderer,
+        screens: Vec::new(),
+    };
     state.lid_closed = lid_closed();
     let mut connectors = backend.connected(state.lid_closed);
     if connectors.is_empty() {
@@ -547,7 +709,10 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     let chosen = std::env::var("INNOS_DESKTOP_PRIMARY").ok();
     connectors.sort_by_key(|c| {
         let name = connector_name(c);
-        (Some(&name) != chosen.as_ref(), c.interface() != connector::Interface::EmbeddedDisplayPort)
+        (
+            Some(&name) != chosen.as_ref(),
+            c.interface() != connector::Interface::EmbeddedDisplayPort,
+        )
     });
     for connector in &connectors {
         let taken: Vec<crtc::Handle> = backend.screens.iter().map(|s| s.crtc).collect();
@@ -568,7 +733,12 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         .map(|mode| Duration::from_micros(1_000_000_000 / mode.refresh.max(1000) as u64))
         .min()
         .unwrap_or(Duration::from_millis(16));
-    let scale = backend.screens.iter().map(|s| s.output.current_scale().integer_scale()).max().unwrap_or(1);
+    let scale = backend
+        .screens
+        .iter()
+        .map(|s| s.output.current_scale().integer_scale())
+        .max()
+        .unwrap_or(1);
 
     match Shaders::compile(&mut backend.renderer) {
         Ok(shaders) => state.shaders = Some(shaders),
@@ -577,18 +747,23 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     state.cursor_image = Some(cursor::load(scale));
 
     let mut libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
-    libinput.udev_assign_seat(&seat).map_err(|()| "libinput couldn't use the seat")?;
+    libinput
+        .udev_assign_seat(&seat)
+        .map_err(|()| "libinput couldn't use the seat")?;
     state.session = Some(session);
 
     let backend = Rc::new(RefCell::new(backend));
     let signals = backend.clone();
-    state.settings.signal = Some(Box::new(move |output, wanted| signals.borrow_mut().signal(output, wanted)));
+    state.settings.signal = Some(Box::new(move |output, wanted| {
+        signals.borrow_mut().signal(output, wanted)
+    }));
     for output in state.outputs.clone() {
         if let Err(e) = state.apply_color(&output) {
             tracing::warn!(name = output.name(), "couldn't turn on HDR: {e}");
         }
     }
-    state.leasing = node.and_then(|node| crate::lease::Leasing::new(&state.display, node, backend.clone()));
+    state.leasing =
+        node.and_then(|node| crate::lease::Leasing::new(&state.display, node, backend.clone()));
     let redraws = backend.clone();
     state.redraw = Some(Rc::new(move |state, output| {
         let mut backend = redraws.borrow_mut();
@@ -597,25 +772,41 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
         }
     }));
     let importer = backend.clone();
-    state.import_dmabuf = Some(Box::new(move |dmabuf| importer.borrow_mut().renderer.import_dmabuf(dmabuf, None).is_ok()));
+    state.import_dmabuf = Some(Box::new(move |dmabuf| {
+        importer
+            .borrow_mut()
+            .renderer
+            .import_dmabuf(dmabuf, None)
+            .is_ok()
+    }));
 
     let handle = event_loop.handle();
-    handle.insert_source(LibinputInputBackend::new(libinput.clone()), |event, _, state| {
-        state.input_device(&event);
-        state.process_input_event(event);
-    })?;
+    handle.insert_source(
+        LibinputInputBackend::new(libinput.clone()),
+        |event, _, state| {
+            state.input_device(&event);
+            state.process_input_event(event);
+        },
+    )?;
 
     let modesets = backend.clone();
     state.settings.modeset = Some(Box::new(move |output, wanted| {
         let mut backend = modesets.borrow_mut();
-        let screen = backend.screens.iter_mut().find(|s| s.output == *output).ok_or("no such display")?;
+        let screen = backend
+            .screens
+            .iter_mut()
+            .find(|s| s.output == *output)
+            .ok_or("no such display")?;
         let mode = screen
             .modes
             .iter()
             .copied()
             .find(|m| crate::settings::display_mode(Mode::from(*m)) == wanted)
             .ok_or("that display can't use that resolution")?;
-        screen.compositor.use_mode(mode).map_err(|e| format!("couldn't change the resolution: {e}"))?;
+        screen
+            .compositor
+            .use_mode(mode)
+            .map_err(|e| format!("couldn't change the resolution: {e}"))?;
         Ok(Mode::from(mode))
     }));
 
@@ -623,7 +814,9 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
     handle.insert_source(drm_events, move |event, metadata, state| match event {
         DrmEvent::VBlank(crtc) => {
             let mut backend = flips.borrow_mut();
-            let Some(index) = backend.screens.iter().position(|s| s.crtc == crtc) else { return };
+            let Some(index) = backend.screens.iter().position(|s| s.crtc == crtc) else {
+                return;
+            };
             let screen = &mut backend.screens[index];
             let shown = flip_time(metadata);
             let time = shown.unwrap_or_else(|| state.pacing.clock.now());
@@ -662,7 +855,9 @@ pub fn init(event_loop: &EventLoop<State>, state: &mut State) -> Result<(), Box<
             let device = node.map(|n| n.dev_id());
             let plugs = backend.clone();
             handle.insert_source(udev, move |event, _, state| {
-                let UdevEvent::Changed { device_id } = event else { return };
+                let UdevEvent::Changed { device_id } = event else {
+                    return;
+                };
                 if Some(device_id) != device {
                     return;
                 }

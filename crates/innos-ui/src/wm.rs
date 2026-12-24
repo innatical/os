@@ -287,6 +287,8 @@ pub struct Standalone {
     pub child: bool,
     /// The Mac draws the frame and moves the window.
     pub mac: bool,
+    /// What the compositor filled the frame with, when that's the app's color.
+    pub tint: Option<[f32; 3]>,
     pub act: Rc<dyn Fn(serde_json::Value, &mut App)>,
 }
 
@@ -296,6 +298,7 @@ impl Standalone {
         self.fullscreen = state["fullscreen"].as_bool().unwrap_or(false);
         self.square = state["square"].as_bool().unwrap_or(self.max);
         self.child = state["child"].as_bool().unwrap_or(false);
+        self.tint = serde_json::from_value(state["tint"].clone()).ok();
     }
 }
 
@@ -412,7 +415,7 @@ impl WindowManager {
             (Layout::BottomRight, "bottom-right"),
         ];
         let fg = theme.foreground;
-        let soft = fg.alpha(0.06);
+        let soft = theme.hover;
         let fullscreen = self.standalone.as_ref().map_or(win.fullscreen, |s| s.fullscreen);
         let current = match &self.standalone {
             _ if fullscreen => None,
@@ -896,6 +899,9 @@ impl WindowManager {
         viewport: (f32, f32),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let system = theme;
+        let tinted = self.standalone.as_ref().and_then(|s| s.tint).map(|tint| theme.over(tint));
+        let theme = tinted.as_ref().unwrap_or(theme);
         let now = Instant::now();
         let [x, y, w, h, opacity, lift] = win.motion.value(now);
         let frame = rect(x, y + lift, w, h);
@@ -942,7 +948,7 @@ impl WindowManager {
         let this = cx.entity().downgrade();
         let fg = theme.foreground;
         let control = |id: &'static str, glyph: &'static str, open: bool| {
-            let (lit, ink) = if id == "close" { (theme.destructive, Color::WHITE) } else { (lit(theme), fg) };
+            let (lit, ink) = if id == "close" { (theme.destructive, Color::WHITE) } else { (if tinted.is_some() { fg.alpha(0.12) } else { lit(theme) }, fg) };
             div()
                 .id(id)
                 .group(id)
@@ -1017,7 +1023,7 @@ impl WindowManager {
                     let _ = this.update(cx, |wm, cx| wm.close(&key, cx));
                 }
             }))
-            .when(self.arrange.as_ref() == Some(&win.key), |el| el.child(self.arrange_menu(win, theme, cx)));
+            .when(self.arrange.as_ref() == Some(&win.key), |el| el.child(self.arrange_menu(win, system, cx)));
         let lead = if collapsed || sidebar::beside(owner, cx) { sidebar::TITLE } else { 20.0 };
         let header = div()
             .id("header")

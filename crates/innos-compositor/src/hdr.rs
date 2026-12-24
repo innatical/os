@@ -44,7 +44,16 @@ pub struct Params {
 }
 
 impl Params {
-    pub const NONE: Self = Self { mode: 0.0, wide: false, refer: 203.0, scale: 80.0, head: 1.0, hard: false, white: 203.0, peak: 1000.0 };
+    pub const NONE: Self = Self {
+        mode: 0.0,
+        wide: false,
+        refer: 203.0,
+        scale: 80.0,
+        head: 1.0,
+        hard: false,
+        white: 203.0,
+        peak: 1000.0,
+    };
 }
 
 pub const GLSL: &str = r#"
@@ -140,16 +149,18 @@ void main() {
 }
 "#;
 
-/// Puts the colour conversion into a texture shader at its `//_COLOR_` line.
+/// Puts the color conversion into a texture shader at its `//_COLOR_` line.
 pub fn shader(source: &str) -> String {
     source.replace("//_COLOR_", GLSL)
 }
 
 pub fn names() -> Vec<UniformName<'static>> {
-    ["cm_mode", "cm_wide", "cm_ref", "cm_scale", "cm_head", "cm_hard", "cm_white", "cm_peak"]
-        .into_iter()
-        .map(|name| UniformName::new(name, UniformType::_1f))
-        .collect()
+    [
+        "cm_mode", "cm_wide", "cm_ref", "cm_scale", "cm_head", "cm_hard", "cm_white", "cm_peak",
+    ]
+    .into_iter()
+    .map(|name| UniformName::new(name, UniformType::_1f))
+    .collect()
 }
 
 pub fn uniforms(p: Params) -> Vec<Uniform<'static>> {
@@ -178,12 +189,16 @@ pub fn active() -> Params {
     ACTIVE.with(Cell::get)
 }
 
-/// How a screen shows colour.
+/// How a screen shows color.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Screen {
     Sdr,
     /// PQ over BT.2020, with SDR white and the screen's peak and black in nits.
-    Hdr { white: f32, peak: f32, min: f32 },
+    Hdr {
+        white: f32,
+        peak: f32,
+        min: f32,
+    },
 }
 
 impl Screen {
@@ -205,14 +220,27 @@ impl Screen {
         };
         let wide = description.primaries.named == Some(Primaries::Bt2020);
         let hard = description.windows_scrgb || description.windows_bt2100;
-        Some(Params { mode, wide, refer: refer.max(1) as f32, scale, head: self.head(), hard, ..Params::NONE })
+        Some(Params {
+            mode,
+            wide,
+            refer: refer.max(1) as f32,
+            scale,
+            head: self.head(),
+            hard,
+            ..Params::NONE
+        })
     }
 
     /// How our SDR encoding is turned into the screen's PQ signal.
     pub fn encode(self) -> Option<Params> {
         match self {
             Screen::Sdr => None,
-            Screen::Hdr { white, peak, .. } => Some(Params { mode: 3.0, white, peak, ..Params::NONE }),
+            Screen::Hdr { white, peak, .. } => Some(Params {
+                mode: 3.0,
+                white,
+                peak,
+                ..Params::NONE
+            }),
         }
     }
 
@@ -222,7 +250,10 @@ impl Screen {
             Screen::Sdr => ImageDescription::SRGB,
             Screen::Hdr { white, peak, min } => ImageDescription {
                 transfer: TransferFunction::St2084Pq,
-                primaries: PrimariesOption { named: Some(Primaries::Bt2020), values: None },
+                primaries: PrimariesOption {
+                    named: Some(Primaries::Bt2020),
+                    values: None,
+                },
                 max_cll: None,
                 max_fall: None,
                 mastering_luminance: Some(((min * 10_000.0) as u32, peak as u32)),
@@ -244,7 +275,7 @@ impl Screen {
 
 pub struct Color {
     state: ColorManagementState,
-    /// How each screen shows colour, by output name.
+    /// How each screen shows color, by output name.
     pub screens: HashMap<String, Screen>,
 }
 
@@ -252,7 +283,12 @@ impl Color {
     pub fn new(display: &DisplayHandle) -> Self {
         let state = ColorManagementState::new::<State, _>(
             display,
-            [TransferFunction::Srgb, TransferFunction::Gamma22, TransferFunction::St2084Pq, TransferFunction::ExtLinear],
+            [
+                TransferFunction::Srgb,
+                TransferFunction::Gamma22,
+                TransferFunction::St2084Pq,
+                TransferFunction::ExtLinear,
+            ],
             [Primaries::Srgb, Primaries::Bt2020],
             [
                 Feature::Parametric,
@@ -266,16 +302,22 @@ impl Color {
             [RenderIntent::Perceptual],
             |_| true,
         );
-        Self { state, screens: HashMap::new() }
+        Self {
+            state,
+            screens: HashMap::new(),
+        }
     }
 
     pub fn screen(&self, output: &Output) -> Screen {
-        self.screens.get(&output.name()).copied().unwrap_or(Screen::Sdr)
+        self.screens
+            .get(&output.name())
+            .copied()
+            .unwrap_or(Screen::Sdr)
     }
 }
 
 impl State {
-    /// The colour space of every app surface that set one, by render element id.
+    /// The color space of every app surface that set one, by render element id.
     pub fn descriptions(&self) -> HashMap<Id, ImageDescription> {
         let mut found = HashMap::new();
         let mut visit = |surface: &WlSurface| {
@@ -284,7 +326,11 @@ impl State {
                 (),
                 |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
                 |surface, states, _| {
-                    let cached = states.cached_state.get::<ColorManagementSurfaceCachedState>().current().description;
+                    let cached = states
+                        .cached_state
+                        .get::<ColorManagementSurfaceCachedState>()
+                        .current()
+                        .description;
                     if let Some(description) = cached {
                         found.insert(Id::from_wayland_resource(surface), description);
                     }
@@ -306,10 +352,12 @@ impl State {
     }
 
     pub fn hdr_on(&self) -> bool {
-        self.outputs.iter().any(|output| matches!(self.color.screen(output), Screen::Hdr { .. }))
+        self.outputs
+            .iter()
+            .any(|output| matches!(self.color.screen(output), Screen::Hdr { .. }))
     }
 
-    /// Changes how a screen shows colour, and tells apps on it.
+    /// Changes how a screen shows color, and tells apps on it.
     pub fn set_screen_color(&mut self, output: &Output, screen: Screen) {
         if self.color.screen(output) == screen {
             return;
@@ -343,14 +391,21 @@ impl State {
     /// Whether the window covering this screen draws in the screen's own PQ signal.
     pub fn passes_through(&self, output: &Output) -> bool {
         let screen = self.color.screen(output);
-        let Some(id) = self.cover(output) else { return false };
+        let Some(id) = self.cover(output) else {
+            return false;
+        };
         if self.reveal {
             return false;
         }
-        let Some(surface) = self.native(id).and_then(|n| n.window.toplevel().map(|t| t.wl_surface().clone())) else {
+        let Some(surface) = self
+            .native(id)
+            .and_then(|n| n.window.toplevel().map(|t| t.wl_surface().clone()))
+        else {
             return false;
         };
-        get_surface_description(&surface).0.is_some_and(|d| screen.matches(&d))
+        get_surface_description(&surface)
+            .0
+            .is_some_and(|d| screen.matches(&d))
     }
 }
 
@@ -371,12 +426,17 @@ impl ColorManagementHandler for State {
         self.surface_screen(surface).description()
     }
 
-    fn schedule_image_description_info(&mut self, info: WpImageDescriptionInfoV1, description: ImageDescription) {
-        self.handle.insert_idle(move |_| send_image_description_info(&info, &description));
+    fn schedule_image_description_info(
+        &mut self,
+        info: WpImageDescriptionInfoV1,
+        description: ImageDescription,
+    ) {
+        self.handle
+            .insert_idle(move |_| send_image_description_info(&info, &description));
     }
 }
 
-/// An app's pixels drawn through a colour conversion.
+/// An app's pixels drawn through a color conversion.
 pub struct Colored<E> {
     inner: E,
     params: Params,
@@ -385,7 +445,11 @@ pub struct Colored<E> {
 
 impl<E> Colored<E> {
     pub fn new(inner: E, params: Params, program: GlesTexProgram) -> Self {
-        Self { inner, params, program }
+        Self {
+            inner,
+            params,
+            program,
+        }
     }
 }
 
@@ -414,7 +478,11 @@ impl<E: Element> Element for Colored<E> {
         self.inner.geometry(scale)
     }
 
-    fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         self.inner.damage_since(scale, commit)
     }
 
@@ -443,7 +511,9 @@ impl<E: RenderElement<GlesRenderer>> RenderElement<GlesRenderer> for Colored<E> 
     ) -> Result<(), GlesError> {
         ACTIVE.with(|active| active.set(self.params));
         frame.override_default_tex_program(self.program.clone(), uniforms(self.params));
-        let result = self.inner.draw(frame, src, dst, damage, opaque_regions, cache);
+        let result = self
+            .inner
+            .draw(frame, src, dst, damage, opaque_regions, cache);
         frame.clear_tex_program_override();
         ACTIVE.with(|active| active.set(Params::NONE));
         result
@@ -493,7 +563,11 @@ impl Element for Composite {
         Rectangle::from_size(self.size())
     }
 
-    fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         match self.commit.distance(commit) {
             Some(0) => DamageSet::default(),
             Some(1) => DamageSet::from_slice(&self.damage),
@@ -540,7 +614,11 @@ mod tests {
 
     #[test]
     fn hdr_games_pass_straight_through() {
-        let hdr = Screen::Hdr { white: 203.0, peak: 800.0, min: 0.05 };
+        let hdr = Screen::Hdr {
+            white: 203.0,
+            peak: 800.0,
+            min: 0.05,
+        };
         assert!(hdr.matches(&ImageDescription::WINDOWS_BT2100));
         assert!(!Screen::Sdr.matches(&ImageDescription::WINDOWS_BT2100));
         assert!(!hdr.matches(&ImageDescription::WINDOWS_SCRGB));
@@ -549,7 +627,12 @@ mod tests {
 
     #[test]
     fn apps_are_told_the_screen_is_brighter_than_white() {
-        let description = Screen::Hdr { white: 203.0, peak: 800.0, min: 0.05 }.description();
+        let description = Screen::Hdr {
+            white: 203.0,
+            peak: 800.0,
+            min: 0.05,
+        }
+        .description();
         let (_, max, white) = description.luminances.unwrap();
         assert!(max > white);
         assert_eq!(Screen::Sdr.description(), ImageDescription::SRGB);
@@ -557,7 +640,13 @@ mod tests {
 
     #[test]
     fn scrgb_is_clipped_not_eased() {
-        let params = Screen::Hdr { white: 203.0, peak: 1015.0, min: 0.05 }.decode(&ImageDescription::WINDOWS_SCRGB).unwrap();
+        let params = Screen::Hdr {
+            white: 203.0,
+            peak: 1015.0,
+            min: 0.05,
+        }
+        .decode(&ImageDescription::WINDOWS_SCRGB)
+        .unwrap();
         assert!(params.hard);
         assert_eq!(params.scale, 80.0);
         assert!((params.head - 5.0).abs() < 1e-3);

@@ -16,7 +16,11 @@ use tokio::{
     sync::oneshot,
 };
 
-use crate::error::{AppError, Result};
+use crate::{
+    cloud::Cloud,
+    downloads,
+    error::{AppError, Result},
+};
 
 const REMOTE: &str = "flathub";
 const RECHECK: Duration = Duration::from_secs(60 * 60);
@@ -57,6 +61,7 @@ pub struct Busy {
     pub paused: bool,
     pub name: Option<String>,
     pub icon: Option<String>,
+    pub download: bool,
 }
 
 #[derive(Serialize)]
@@ -75,6 +80,9 @@ pub struct Meta {
     pub name: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Whether the store lists it as a download from its developer.
+    #[serde(default)]
+    pub download: bool,
 }
 
 impl Meta {
@@ -89,7 +97,7 @@ impl Meta {
                     .iter()
                     .any(|p| i.len() > p.len() && i.starts_with(p))
         });
-        Meta { name, icon }
+        Meta { name, icon, download: self.download }
     }
 }
 
@@ -111,8 +119,8 @@ struct Checked {
 
 type Updates = Arc<Mutex<Checked>>;
 
-#[derive(Default)]
 pub struct Linux {
+    cloud: Arc<Cloud>,
     jobs: Jobs,
     generation: AtomicU64,
     updates: Updates,
@@ -234,7 +242,7 @@ async fn find_updates() -> std::result::Result<Vec<Update>, String> {
     finish(out).map(|text| parse_updates(&text))
 }
 
-fn check_updates(updates: &Updates) {
+fn check_updates(updates: &Updates, cloud: &Arc<Cloud>) {
     {
         let mut checked = updates.lock().unwrap();
         if checked.running {
@@ -242,15 +250,20 @@ fn check_updates(updates: &Updates) {
         }
         checked.running = true;
     }
-    let updates = updates.clone();
+    let (updates, cloud) = (updates.clone(), cloud.clone());
     tokio::spawn(async move {
-        let found = find_updates().await;
+        let (found, downloads) = tokio::join!(find_updates(), downloads::find_updates(&cloud));
         let mut checked = updates.lock().unwrap();
         checked.running = false;
         checked.at = Some(Instant::now());
-        match found {
-            Ok(found) => checked.updates = found,
-            Err(error) => tracing::warn!(error, "checking for flatpak updates"),
+        for (found, download) in [(found, false), (downloads, true)] {
+            match found {
+                Ok(found) => {
+                    checked.updates.retain(|u| downloads::has(&u.id) != download);
+                    checked.updates.extend(found);
+                }
+                Err(error) => tracing::warn!(error, download, "checking for app updates"),
+            }
         }
         crate::changes::emit(&["linux"]);
     });
@@ -332,6 +345,15 @@ async fn halt(stop: Stop) {
 }
 
 impl Linux {
+    pub fn new(cloud: Arc<Cloud>) -> Self {
+        Self {
+            cloud,
+            jobs: Jobs::default(),
+            generation: AtomicU64::default(),
+            updates: Updates::default(),
+        }
+    }
+
     pub async fn status(&self) -> Status {
         let Ok(arch) = flatpak(&["--default-arch"]).await else {
             return Status {
@@ -343,7 +365,7 @@ impl Linux {
                 checking: false,
             };
         };
-        let installed = flatpak(&[
+        let mut installed = flatpak(&[
             "list",
             "--system",
             "--app",
@@ -352,12 +374,13 @@ impl Linux {
         .await
         .map(|text| parse_list(&text))
         .unwrap_or_default();
+        installed.extend(downloads::installed());
         let stale = {
             let checked = self.updates.lock().unwrap();
             !checked.running && checked.at.is_none_or(|at| at.elapsed() > RECHECK)
         };
         if stale {
-            check_updates(&self.updates);
+            check_updates(&self.updates, &self.cloud);
         }
         let (updates, checking) = {
             let checked = self.updates.lock().unwrap();
@@ -386,7 +409,7 @@ impl Linux {
     }
 
     pub fn check(&self) {
-        check_updates(&self.updates);
+        check_updates(&self.updates, &self.cloud);
     }
 
     pub fn start(&self, id: &str, action: Action, meta: Meta) -> Result<()> {
@@ -398,6 +421,10 @@ impl Linux {
             return Err(conflict("busy"));
         }
         let meta = meta.clean();
+        let download = match action {
+            Action::Install => meta.download,
+            Action::Update | Action::Remove => downloads::has(id),
+        };
         self.launch(
             &mut jobs,
             Busy {
@@ -408,6 +435,7 @@ impl Linux {
                 paused: false,
                 name: meta.name,
                 icon: meta.icon,
+                download,
             },
         );
         Ok(())
@@ -421,7 +449,7 @@ impl Linux {
         let generation = self.next_generation();
         let (stop, stopped) = oneshot::channel();
         let id = busy.id.clone();
-        let action = busy.action.clone();
+        let (action, download) = (busy.action.clone(), busy.download);
         jobs.insert(
             id.clone(),
             Job {
@@ -430,7 +458,12 @@ impl Linux {
                 stop: Some(stop),
             },
         );
-        tokio::spawn(run(self.jobs.clone(), self.updates.clone(), id, action, generation, stopped));
+        let (jobs, updates) = (self.jobs.clone(), self.updates.clone());
+        if download {
+            tokio::spawn(run_download(self.cloud.clone(), jobs, updates, id, action, generation, stopped));
+        } else {
+            tokio::spawn(run(jobs, updates, id, action, generation, stopped));
+        }
     }
 
     pub async fn pause(&self, id: &str) -> Result<()> {
@@ -469,22 +502,34 @@ impl Linux {
     }
 
     pub async fn cancel(&self, id: &str) -> Result<()> {
-        let stop = {
+        let (stop, download) = {
             let mut jobs = self.jobs.lock().unwrap();
             let job = jobs.get(id).ok_or_else(not_found)?;
+            let download = job.busy.download;
             if !matches!(job.busy.action, Action::Install | Action::Update) || job.busy.error.is_some() {
                 return Err(conflict("not_running"));
             }
-            jobs.remove(id).and_then(|job| job.stop)
+            (jobs.remove(id).and_then(|job| job.stop), download)
         };
         if let Some(stop) = stop {
             halt(stop).await;
+        }
+        if download {
+            downloads::discard(id, None);
         }
         Ok(())
     }
 
     pub fn dismiss(&self, id: &str) {
-        self.jobs.lock().unwrap().remove(id);
+        let job = self.jobs.lock().unwrap().remove(id);
+        if let Some(job) = job
+            && job.busy.download
+        {
+            match job.stop {
+                Some(stop) => drop(stop),
+                None => downloads::discard(id, None),
+            }
+        }
     }
 }
 
@@ -541,6 +586,60 @@ async fn run(
     }
 }
 
+async fn run_download(
+    cloud: Arc<Cloud>,
+    jobs: Jobs,
+    updates: Updates,
+    id: String,
+    action: Action,
+    generation: u64,
+    mut stop: oneshot::Receiver<oneshot::Sender<()>>,
+) {
+    let result = if matches!(action, Action::Remove) {
+        let removed = downloads::remove(&id);
+        if removed.is_ok() {
+            crate::app_services::removed(&id).await;
+        }
+        removed
+    } else {
+        let progress = |progress| {
+            if let Some(job) = jobs.lock().unwrap().get_mut(&id)
+                && job.generation == generation
+            {
+                job.busy.progress = Some(progress);
+            }
+        };
+        let arrived = tokio::select! {
+            arrived = downloads::download(&cloud, &id, progress) => arrived,
+            Ok(done) = &mut stop => {
+                let _ = done.send(());
+                return;
+            }
+        };
+        match arrived {
+            Ok(arrived) => {
+                let placed = downloads::place(arrived).await;
+                if placed.is_ok() {
+                    crate::app_services::updated(&id).await;
+                }
+                placed
+            }
+            Err(error) => Err(error),
+        }
+    };
+    if result.is_ok() {
+        updates.lock().unwrap().updates.retain(|u| u.id != id);
+        // It may have been paused or cancelled too late to stop.
+        if let Ok(done) = stop.try_recv() {
+            jobs.lock().unwrap().remove(&id);
+            crate::changes::emit(&["linux"]);
+            let _ = done.send(());
+            return;
+        }
+    }
+    settle(&jobs, &id, generation, result).await;
+}
+
 async fn watch<R: AsyncRead + Unpin>(
     reader: Option<R>,
     jobs: Jobs,
@@ -589,7 +688,7 @@ async fn settle(jobs: &Jobs, id: &str, generation: u64, result: std::result::Res
             jobs.remove(id);
         }
         Err(error) => {
-            tracing::warn!(id, error, "flatpak");
+            tracing::warn!(id, error, "an app's install, update or removal failed");
             if let Some(job) = jobs.get_mut(id) {
                 job.busy.error = Some(error);
                 job.stop = None;
@@ -696,6 +795,7 @@ mod tests {
         let meta = Meta {
             name: Some("  Firefox ".into()),
             icon: Some("data:image/png;base64,AAAA".into()),
+            download: false,
         }
         .clean();
         assert_eq!(meta.name.as_deref(), Some("Firefox"));
@@ -703,12 +803,14 @@ mod tests {
         let meta = Meta {
             name: Some("x".repeat(201)),
             icon: Some("https://example.com/a.png".into()),
+            download: false,
         }
         .clean();
         assert!(meta.name.is_none() && meta.icon.is_none());
         let meta = Meta {
             name: None,
             icon: Some(format!("data:image/webp;base64,{}", "A".repeat(400_000))),
+            download: false,
         }
         .clean();
         assert!(meta.icon.is_none());

@@ -3,17 +3,21 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use innos_desktop_protocol::{AppPermissions, Publisher};
+use innos_desktop_protocol::{AppPermissions, Publisher, service::ServiceStatus};
 use serde_json::{Value, json};
 
 use super::kit::{ask, notice, setting};
 use crate::{
+    apps::service::{Approval, effect},
     compositor,
+    data::{self, Query},
+    errors::error_text,
     parts::{pending, problem},
     select::Select,
+    session::Session,
     theme::Theme,
     widgets::{Size, Variant, button, icon},
 };
@@ -35,6 +39,9 @@ pub struct Permissions {
     problem: Option<SharedString>,
     app: Option<String>,
     menu: Option<String>,
+    services: Entity<Query<data::AppServices>>,
+    /// The service being turned on.
+    approving: Option<(String, Entity<Approval>)>,
 }
 
 fn list(names: &[&str]) -> String {
@@ -61,7 +68,7 @@ fn from(app: &AppPermissions) -> String {
 
 impl Permissions {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut this = Self { state: None, problem: None, app: None, menu: None };
+        let mut this = Self { state: None, problem: None, app: None, menu: None, services: data::watch::<data::AppServices, _>(cx), approving: None };
         this.refresh(cx);
         this
     }
@@ -83,6 +90,108 @@ impl Permissions {
             }
             Err(error) => this.problem = Some(format!("That didn't change: {error}").into()),
         });
+    }
+
+    fn approve(&mut self, service: &ServiceStatus, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let done = move |_: &mut Window, cx: &mut gpui::App| {
+            let _ = this.update(cx, |this, cx| {
+                this.approving = None;
+                this.look_at_services(cx);
+            });
+        };
+        let approval = cx.new(|cx| Approval::new(service.id.clone(), service.powers.clone(), done, cx));
+        cx.observe(&approval, |_, _, cx| cx.notify()).detach();
+        self.approving = Some((service.id.clone(), approval));
+        cx.notify();
+    }
+
+    fn look_at_services(&mut self, cx: &mut Context<Self>) {
+        data::refresh::<data::AppServices>(cx);
+        cx.notify();
+    }
+
+    fn turn_off(&mut self, id: String, cx: &mut Context<Self>) {
+        self.problem = None;
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = api.delete::<Value>(&format!("/linux/{id}/service")).await;
+            let _ = this.update(cx, |this, cx| {
+                this.problem = result.err().map(|e| error_text(&e).into());
+                this.look_at_services(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn service(&self, service: &ServiceStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let approving = self.approving.as_ref().filter(|(id, _)| *id == service.id).map(|(_, a)| a.clone());
+        let state = match service {
+            ServiceStatus { waiting: true, .. } => "Off until an administrator allows what this version needs",
+            ServiceStatus { running: true, .. } => "Running",
+            ServiceStatus { on: true, .. } => "It keeps stopping",
+            _ => "Off",
+        };
+        let (id, wanted) = (service.id.clone(), service.clone());
+        let turn_on = button("service-on", if service.waiting { "Allow" } else { "Turn on" }, Variant::Outline, Size::Default, theme)
+            .on_click(cx.listener(move |this, _, _, cx| this.approve(&wanted, cx)));
+        let admin = crate::launch::admin(cx);
+        let turn_off = button("service-off", "Turn off", Variant::Outline, Size::Default, theme)
+            .on_click(cx.listener(move |this, _, _, cx| this.turn_off(id.clone(), cx)));
+        let restart = service.on && !service.waiting && !service.running;
+        div()
+            .id(SharedString::from(format!("service-{}", service.id)))
+            .p_4()
+            .rounded_2xl()
+            .bg(theme.foreground.alpha(0.04))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(service.name.clone()))
+                            .child(div().text_size(px(14.)).text_color(theme.mist).child(format!("From {}", service.publisher)))
+                            .child(div().text_size(px(14.)).text_color(theme.mist).child(effect(&service.powers)))
+                            .child(div().text_size(px(14.)).text_color(if service.running { theme.mist } else { theme.foreground }).child(state)),
+                    )
+                    .when(approving.is_none(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap_2()
+                                .when(service.on && admin, |el| el.child(turn_off))
+                                .when(!service.on || service.waiting || restart, |el| el.child(turn_on)),
+                        )
+                    }),
+            )
+            .children(approving.map(|approval| {
+                let ready = approval.read(cx).ready(cx);
+                let submit = approval.clone();
+                div().flex().flex_col().gap_3().child(approval).child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(button("service-cancel", "Cancel", Variant::Outline, Size::Default, theme).on_click(cx.listener(|this, _, _, cx| {
+                            this.approving = None;
+                            cx.notify();
+                        })))
+                        .child(
+                            button("service-allow", "Allow", Variant::Primary, Size::Default, theme)
+                                .when(!ready, |el| el.opacity(0.5))
+                                .when(ready, |el| el.on_click(move |_, window, cx| submit.update(cx, |a, cx| a.submit(window, cx)))),
+                        ),
+                )
+            }))
+            .into_any_element()
     }
 
     fn choice(&self, app: &AppPermissions, what: &'static str, asks: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -202,6 +311,7 @@ impl Render for Permissions {
             Some(Err(error)) => return problem(error.clone(), &theme).into_any_element(),
             Some(Ok(apps)) => apps.clone(),
         };
+        let services = self.services.read(cx).data.clone().unwrap_or_default();
         div()
             .flex()
             .flex_col()
@@ -212,6 +322,10 @@ impl Render for Permissions {
                 el.child(notice("shield-check", "Apps you open from a file, like AppImages, show up here with what they’re allowed to use.", &theme))
             })
             .children(apps.iter().map(|app| self.app(app, &theme, cx)))
+            .when(!services.is_empty(), |el| {
+                el.child(div().pt_4().font_weight(FontWeight::SEMIBOLD).child("Runs in the background"))
+                    .children(services.iter().map(|service| self.service(service, &theme, cx)))
+            })
             .into_any_element()
     }
 }

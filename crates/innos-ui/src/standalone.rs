@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn standalone(view: Option<u32>) -> Standalone {
-    Standalone { max: false, square: false, fullscreen: false, child: false, mac: false, act: Rc::new(move |body, cx| compositor::send_as(view, body, cx)) }
+    Standalone { max: false, square: false, fullscreen: false, child: false, mac: false, tint: None, act: Rc::new(move |body, cx| compositor::send_as(view, body, cx)) }
 }
 
 pub struct StandaloneWindow {

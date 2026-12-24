@@ -710,7 +710,7 @@ impl Pages {
             ));
         } else {
             let mut rows = list(theme);
-            let hover = theme.foreground.alpha(0.03);
+            let hover = theme.hover;
             for (i, (group, members)) in grouped(&view.items).into_iter().enumerate() {
                 let ok = members
                     .iter()

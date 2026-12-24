@@ -3,12 +3,13 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, FontWeight, IntoElement, ParentElement, Render, StatefulInteractiveElement,
+    AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
-use innos_desktop_protocol::{Permission, Publisher, Question};
+use innos_desktop_protocol::{Permission, Publisher, Question, service::Power};
 use serde_json::json;
 
+use super::service::{Approval, effect};
 use crate::{
     compositor,
     theme::Theme,
@@ -29,6 +30,8 @@ fn who(publisher: Option<&Publisher>) -> String {
 
 struct Ask {
     asked: Permission,
+    /// For a service, which takes a password.
+    approval: Option<Entity<Approval>>,
     ready: bool,
 }
 
@@ -42,7 +45,19 @@ pub fn open(asked: Permission, cx: &mut gpui::App) -> (gpui::AnyView, Chrome) {
             });
         })
         .detach();
-        Ask { asked, ready: false }
+        let approval = match &asked.about {
+            Question::Service { app, powers, .. } => {
+                let (this, app, powers) = (cx.entity().downgrade(), app.clone(), powers.clone());
+                let allowed = move |_: &mut Window, cx: &mut gpui::App| {
+                    let _ = this.update(cx, |this, cx| this.answer(true, cx));
+                };
+                let approval = cx.new(|cx| Approval::new(app, powers, allowed, cx));
+                cx.observe(&approval, |_, _, cx| cx.notify()).detach();
+                Some(approval)
+            }
+            _ => None,
+        };
+        Ask { asked, approval, ready: false }
     });
     let toolbar = cx.new(|_| gpui::Empty).into();
     (view.into(), Chrome { toolbar, scrolls: Vec::new() })
@@ -58,6 +73,7 @@ impl Render for Ask {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let ready = self.ready;
+        let filled = self.approval.as_ref().is_none_or(|a| a.read(cx).ready(cx));
         let Permission { app, publisher, about, .. } = &self.asked;
         let (glyph, title, detail, refuse, allow) = match about {
             Question::Folder(folder) => (
@@ -74,6 +90,20 @@ impl Render for Ask {
                 "No, It’s Separate",
                 "Yes",
             ),
+            Question::Service { powers, more, .. } => {
+                let network = powers.contains(&Power::Network);
+                let again = if *more { "It needs more than it did before. " } else { "" };
+                (
+                    if network { "globe" } else { "gear" },
+                    match network {
+                        true => format!("Allow “{app}” to run in the background and control this computer’s network?"),
+                        false => format!("Allow “{app}” to run in the background?"),
+                    },
+                    format!("{again}{} {}", effect(powers), who(publisher.as_ref())),
+                    "Don’t Allow",
+                    "Allow",
+                )
+            }
         };
         div()
             .size_full()
@@ -117,7 +147,8 @@ impl Render for Ask {
                                     .line_height(px(20.))
                                     .text_color(theme.mist)
                                     .child(detail),
-                            ),
+                            )
+                            .children(self.approval.clone().map(|a| div().pt_2().child(a))),
                     ),
             )
             .child(div().flex_1())
@@ -132,8 +163,11 @@ impl Render for Ask {
                     )
                     .child(
                         button("allow", allow, Variant::Primary, Size::Default, &theme)
-                            .when(!ready, |el| el.opacity(0.5))
-                            .when(ready, |el| el.on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)))),
+                            .when(!ready || !filled, |el| el.opacity(0.5))
+                            .when(ready && filled, |el| el.on_click(cx.listener(|this, _, window, cx| match &this.approval {
+                                Some(approval) => approval.clone().update(cx, |a, cx| a.submit(window, cx)),
+                                None => this.answer(true, cx),
+                            }))),
                     ),
             )
     }

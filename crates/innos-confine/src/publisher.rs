@@ -1,5 +1,5 @@
 //! Who made an app. An AppImage's update information names a GitHub repository or a website, and that
-//! place is asked whether this exact file is its own. See `docs/desktop/verified-apps.md`.
+//! place is asked whether this exact file is its own. See `docs/apps/verified-apps.md`.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::{

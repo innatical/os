@@ -281,6 +281,10 @@ impl Cloud {
             .await
     }
 
+    pub async fn linux_downloads(&self) -> Result<Bytes> {
+        self.catalog("/store/linux/downloads").await
+    }
+
     pub async fn linux_search(&self, query: &str) -> Result<Bytes> {
         let query: String = query.chars().take(80).collect();
         self.catalog(&format!("/store/linux/search?q={}", encode(&query)))
@@ -292,7 +296,7 @@ impl Cloud {
     }
 
     pub async fn desktop(&self) -> Result<Bytes> {
-        self.catalog("/store/desktop").await
+        self.catalog("/store/desktop?downloads=1").await
     }
 
     async fn form(&self, path: &str, fields: &[(&str, &str)]) -> Result<(StatusCode, Bytes)> {

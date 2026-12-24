@@ -135,7 +135,7 @@ impl Network {
         if state.networks.is_empty() {
             return pending("wifi-scanning", "Looking for networks…", theme);
         }
-        let hover = theme.foreground.alpha(0.05);
+        let hover = theme.hover;
         let mut list = div().flex().flex_col().gap_1().max_w(px(560.));
         for network in &state.networks {
             let ssid = network.ssid.clone();

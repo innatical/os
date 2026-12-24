@@ -1,6 +1,7 @@
 //! What Linux apps get from innaticalOS over the session bus: its file picker and accent through the
 //! desktop portal, and `com.innatical.os` for what only innaticalOS has. The compositor starts it.
 
+mod apps;
 mod caller;
 mod display;
 mod link;
@@ -340,6 +341,12 @@ async fn follow(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [open, app, link] = args.as_slice()
+        && open == "open"
+    {
+        return Ok(apps::open(app, link).await?);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -356,9 +363,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let connection = connection::Builder::session()
-        .serve_at(PATH, FileChooser { link })
+        .serve_at(PATH, FileChooser { link: link.clone() })
         .serve_at(PATH, Settings::new(state.clone()))
         .serve_at(OS_PATH, Display::new(state.clone()))
+        .serve_at(apps::PATH, apps::Apps { link })
         .name(NAME)
         .name(OS_NAME)
         .build()

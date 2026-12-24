@@ -1306,7 +1306,7 @@ impl DatabasePage {
                         )
                     })),
             );
-        let hover = theme.foreground.alpha(0.05);
+        let hover = theme.hover;
         match &self.tables {
             Some(Err(error)) => side = side.child(hint(error_text(error), theme).px_1()),
             Some(Ok(tables)) if tables.is_empty() => {
@@ -1430,7 +1430,7 @@ impl DatabasePage {
                 section = section.child(hint("No keys match.", theme))
             }
             Some(Ok(keys)) => {
-                let hover = theme.foreground.alpha(0.03);
+                let hover = theme.hover;
                 let mut rows = list(theme);
                 for (i, key) in keys.iter().enumerate() {
                     let kind = key.kind.clone().unwrap_or_default();
@@ -1636,7 +1636,7 @@ impl DatabasePage {
         if let Some(deploy) = last_deploy {
             presets.push(("Before the last deploy", deploy - 60));
         }
-        let hover = theme.foreground.alpha(0.1);
+        let hover = theme.card_hover;
         for (label, value) in presets {
             chips = chips.child(
                 div()
@@ -1644,7 +1644,7 @@ impl DatabasePage {
                     .px_3()
                     .py_1()
                     .rounded_full()
-                    .bg(theme.foreground.alpha(0.05))
+                    .bg(theme.card)
                     .hover(move |s| s.bg(hover))
                     .text_size(px(14.))
                     .cursor_pointer()

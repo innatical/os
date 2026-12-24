@@ -135,7 +135,7 @@ pub struct Body<'a> {
 }
 
 fn small_button(id: ElementId, glyph: &'static str, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let fg = theme.foreground;
+    let hover = theme.hover;
     div()
         .id(id)
         .flex()
@@ -145,7 +145,7 @@ fn small_button(id: ElementId, glyph: &'static str, on: bool, theme: &Theme) -> 
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .hover(move |s| s.bg(fg.alpha(0.08)))
+        .hover(move |s| s.bg(hover))
         .child(
             icon(glyph)
                 .size(px(13.))
@@ -244,7 +244,7 @@ fn row(n: usize, clip: &ClipItem, active: bool, body: &Body, theme: &Theme, cx: 
         .py_2p5()
         .rounded_2xl()
         .cursor_pointer()
-        .when(active, |el| el.bg(theme.foreground.alpha(0.1)))
+        .when(active, |el| el.bg(theme.raised))
         .on_hover(move |hovered, _, cx| {
             if *hovered {
                 hover(n, cx);
@@ -286,7 +286,7 @@ pub fn body(body: Body, theme: &Theme, cx: &mut App) -> AnyElement {
         .when(typed, |el| el.child(div().ml(px(1.)).w(px(1.)).h(px(18.)).bg(theme.foreground)));
     let any_unpinned = body.clips.iter().any(|c| !c.pinned);
     let clear = body.on.clone();
-    let fg = theme.foreground;
+    let hover = theme.hover;
     let header = div()
         .flex()
         .items_center()
@@ -307,7 +307,7 @@ pub fn body(body: Body, theme: &Theme, cx: &mut App) -> AnyElement {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.mist)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(fg.alpha(0.08)))
+                    .hover(move |s| s.bg(hover))
                     .on_click(move |_, window, cx| clear(DockEvent::ClearClips, window, cx))
                     .child("Clear"),
             )

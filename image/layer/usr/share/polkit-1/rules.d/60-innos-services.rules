@@ -1,0 +1,5 @@
+// Services from store apps may change DNS. Only ones allowed to control the network can reach this at all.
+polkit.addRule(function (action, subject) {
+    const dns = /^org\.freedesktop\.resolve1\.(set-[a-z0-9-]+|revert|flush-caches)$/.test(action.id);
+    if (dns && /^innos-service-\d+$/.test(subject.user)) return polkit.Result.YES;
+});

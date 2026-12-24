@@ -662,7 +662,7 @@ impl Views {
             Outgoing::Ok { seq, ok } => {
                 let waiting = self.live.borrow_mut().waiting.remove(&seq);
                 match waiting {
-                    Some(Waiting::Apps) => self.got_apps(ok),
+                    Some(Waiting::Apps) => self.got_apps(ok, cx),
                     Some(Waiting::System) => self.got_system(ok, cx),
                     Some(Waiting::Keys) => match serde_json::from_value::<Keys>(ok) {
                         Ok(keys) => return self.on_event(Event::Keys(keys), cx),
@@ -723,7 +723,7 @@ impl Views {
         self.on_event(event, cx);
     }
 
-    fn got_apps(&self, value: Value) {
+    fn got_apps(&self, value: Value, cx: &App) {
         let Ok(apps) = serde_json::from_value::<Vec<LinuxApp>>(value) else {
             return;
         };
@@ -733,9 +733,8 @@ impl Views {
         l.apps = apps
             .into_iter()
             .map(|app| {
-                let icon = known
-                    .get(&app.id)
-                    .cloned()
+                let icon = ui::linux::drawn(&app.id, cx)
+                    .or_else(|| known.get(&app.id).cloned())
                     .unwrap_or_else(|| DockIcon::App {
                         name: app.name.clone().into(),
                         image: app.icon.clone().filter(|i| i.starts_with("data:image/")).map(Into::into),
@@ -1016,6 +1015,11 @@ fn follow_installs(http: std::sync::Arc<dyn http_client::HttpClient>, live: Rc<R
         let mut l = live.borrow_mut();
         let changed = settled(&l.linux) != settled(&apps);
         l.linux = apps;
+        for (id, _, icon) in &mut l.apps {
+            if let Some(drawn) = ui::linux::drawn(id, cx) {
+                *icon = drawn;
+            }
+        }
         if changed {
             l.ask(Request::Apps, Waiting::Apps);
         }

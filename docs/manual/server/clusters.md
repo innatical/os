@@ -1,0 +1,49 @@
+# Clusters
+
+Servers in a cluster share their settings, people, secrets and services, and you can open any of them to manage all of them. When one goes offline, the others carry on and take over what it was running.
+
+You need Pro for this, which you can switch to in **Settings > Updates**.
+
+## How many servers
+
+Use three. Decisions in a cluster are made by a majority, so three servers keep working when one is offline. Two are no safer than one, because when they lose touch, neither can tell which of them is cut off, and both have to stop and wait.
+
+If you only want two servers doing real work, make the third a small one and turn it into a **witness**. A witness votes and does nothing else. It never runs services, databases or jobs and never holds backups, so the cheapest machine you can find will do. Choose **Make witness** next to it in **Settings > Servers**, or put `"witness": true` in its [config file](config.md) before you install.
+
+![Two servers run services and a witness votes. When one server goes offline, the other takes over because the witness agrees.](../images/cluster.webp)
+
+## Starting one
+
+1. On your first server, open **Settings > Servers** and choose **Start a cluster**.
+2. Install innaticalOS on the next server and run `sudo inn os setup` there to get its code.
+3. Back on the first, choose **Add a server** and enter its address and the code.
+
+![A cluster of three in Settings, with one server marked as a witness and a form to add another](../images/server-servers.webp)
+
+The new server doesn't need setting up in a browser. If the first server can't reach it, the same dialog has a command to run on the new one instead.
+
+Servers talk to each other on port 8091, so keep them on the same network or join them with something like a VPN.
+
+## The primary
+
+You can make one server the **primary**, which the cluster prefers as its leader and for database writes. That's useful when one machine is much better than the others. If they're all alike, you don't need one.
+
+## When a server goes offline
+
+- A service without volumes starts on another server after a minute.
+- A service with volumes is restored from its latest backup after ten minutes. It waits longer because anything saved since that backup is left behind on the server that's offline, and most servers come back within ten minutes.
+- A database with a standby switches to it in about eight seconds.
+
+You can change these times for each service with `heal_after` in the [deploy file](deploy-file.md).
+
+![Deploy while a server is offline, listing which services are missing a copy and what happens next](../images/server-offline.webp)
+
+## Removing a server
+
+Move what it's running first, then remove it in **Settings > Servers**. It goes back to running on its own.
+
+## When most of the servers are gone
+
+Without a majority, a cluster can't change anything. What's still running keeps running, but nothing moves or deploys until enough servers are back.
+
+If they're never coming back, open one that's left and choose **Recover with only this server**. Only do this when the others really are gone. If one turns up later, it finds that the cluster carried on without it and runs by itself.

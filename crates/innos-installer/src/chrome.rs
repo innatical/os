@@ -66,7 +66,7 @@ fn button(
     act: fn(&mut Window),
 ) -> impl IntoElement {
     let close = matches!(area, WindowControlArea::Close);
-    let hover = if close { Color::hex(0xc42b1c) } else { theme.foreground.alpha(0.1) };
+    let hover = if close { Color::hex(0xc42b1c) } else { theme.hover };
     div()
         .id(id)
         .w(px(46.))

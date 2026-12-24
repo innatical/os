@@ -567,7 +567,13 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
         };
         for (section, entries) in file {
             if section == "logins" {
-                add_logins(&mut merged, &cluster_databases, project, &entries, &mut problems);
+                add_logins(
+                    &mut merged,
+                    &cluster_databases,
+                    project,
+                    &entries,
+                    &mut problems,
+                );
                 continue;
             }
             let Some(entries) = entries
@@ -690,14 +696,24 @@ pub fn claims(
     for (name, service) in &spec.services {
         if let Some(project) = spec.project_of(name) {
             for (database, grant) in &service.databases {
-                wanted.push((project, database.clone(), grant.database.clone(), name.clone()));
+                wanted.push((
+                    project,
+                    database.clone(),
+                    grant.database.clone(),
+                    name.clone(),
+                ));
             }
         }
     }
     for (name, job) in &spec.jobs {
         if let Some(project) = spec.project_of(name) {
             for (database, grant) in &job.databases {
-                wanted.push((project, database.clone(), grant.database.clone(), name.clone()));
+                wanted.push((
+                    project,
+                    database.clone(),
+                    grant.database.clone(),
+                    name.clone(),
+                ));
             }
         }
     }
@@ -724,7 +740,11 @@ pub fn claims(
             }
         }
     }
-    if problems.is_empty() { Ok(claims) } else { Err(problems) }
+    if problems.is_empty() {
+        Ok(claims)
+    } else {
+        Err(problems)
+    }
 }
 
 pub fn project_logins(source: &str) -> Vec<(String, String)> {
@@ -809,7 +829,9 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
             let user = services
                 .iter()
                 .any(|(name, s)| s.databases.contains_key(db) && name == login)
-                || jobs.iter().any(|(name, j)| j.databases.contains_key(db) && name == login);
+                || jobs
+                    .iter()
+                    .any(|(name, j)| j.databases.contains_key(db) && name == login);
             if user {
                 problems.push(Problem::service(
                     db,
@@ -828,10 +850,7 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
     for (name, is_database, databases, from) in users {
         for (used, grant) in databases {
             match services.get(used) {
-                Some(other)
-                    if !is_database
-                        && let Some(db) = &other.database =>
-                {
+                Some(other) if !is_database && let Some(db) = &other.database => {
                     if let Some(message) = grant_problem(db.engine, name, grant)
                         && from.is_none_or(|from| grant_problem(db.engine, from, grant).is_some())
                     {
@@ -899,7 +918,9 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                 None
             }
         });
-    if let Some(RawTrust { github: Some(github) }) = &file.deploy
+    if let Some(RawTrust {
+        github: Some(github),
+    }) = &file.deploy
         && (github.owners.is_empty() || github.branches.is_empty() || github.audience.is_empty())
     {
         problems.push(Problem::file(
@@ -925,7 +946,9 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
     let mut tokens: BTreeMap<Option<&str>, &str> = BTreeMap::new();
     for (name, service) in &spec.services {
         if let Some(secret) = &service.tunnel
-            && tokens.insert(spec.project_of(name), secret).is_some_and(|other| other != secret)
+            && tokens
+                .insert(spec.project_of(name), secret)
+                .is_some_and(|other| other != secret)
         {
             problems.push(Problem::service(
                 name,
@@ -1029,7 +1052,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     let stacks = raw.numbered && container_portless;
     let stateless = matches!(&source, Some(Source::Container(c)) if c.volumes.is_empty());
     if raw.surge == Some(true) && !stateless {
-        problem("Only your own services without volumes can start a new copy before stopping the old one.");
+        problem(
+            "Only your own services without volumes can start a new copy before stopping the old one.",
+        );
     }
     if raw.surge == Some(true) && raw.numbered {
         problem("Numbered copies stop before they start again, so a number never runs twice.");
@@ -1108,7 +1133,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
                 Some(secret.to_owned())
             }
             _ => {
-                problem("Set tunnel to the secret holding a Cloudflare API token, like \"${CLOUDFLARE_TOKEN}\".");
+                problem(
+                    "Set tunnel to the secret holding a Cloudflare API token, like \"${CLOUDFLARE_TOKEN}\".",
+                );
                 None
             }
         },
@@ -1192,8 +1219,17 @@ pub(super) fn uses(
                                 Access::Full
                             }
                         };
-                        let rules = grant_rules(full.hide, full.hide_columns, full.connections, full.statement_timeout, problem);
-                        Grant { rules, ..own(full.name, access) }
+                        let rules = grant_rules(
+                            full.hide,
+                            full.hide_columns,
+                            full.connections,
+                            full.statement_timeout,
+                            problem,
+                        );
+                        Grant {
+                            rules,
+                            ..own(full.name, access)
+                        }
                     }
                 };
                 (db, grant)
@@ -1215,7 +1251,9 @@ fn grant_rules(
     statement_timeout: Option<String>,
     problem: &mut impl FnMut(&str),
 ) -> Rules {
-    use crate::databases::accounts::{LONGEST_STATEMENT, MOST_CONNECTIONS, valid_identifier, valid_table};
+    use crate::databases::accounts::{
+        LONGEST_STATEMENT, MOST_CONNECTIONS, valid_identifier, valid_table,
+    };
     for table in hide.iter().chain(hide_columns.keys()) {
         if !valid_table(table) {
             problem(&format!(
@@ -1225,26 +1263,39 @@ fn grant_rules(
     }
     for (table, columns) in &hide_columns {
         if columns.is_empty() {
-            problem(&format!("List the columns to hide in {table}, or take it out of hide_columns."));
+            problem(&format!(
+                "List the columns to hide in {table}, or take it out of hide_columns."
+            ));
         }
-        if hide.iter().any(|t| crate::databases::accounts::qualified(t) == crate::databases::accounts::qualified(table)) {
-            problem(&format!("{table} is already hidden, so take it out of hide_columns."));
+        if hide.iter().any(|t| {
+            crate::databases::accounts::qualified(t) == crate::databases::accounts::qualified(table)
+        }) {
+            problem(&format!(
+                "{table} is already hidden, so take it out of hide_columns."
+            ));
         }
         for column in columns {
             if !valid_identifier(column) {
-                problem(&format!("{column} isn't a column name. Use letters, numbers and underscores."));
+                problem(&format!(
+                    "{column} isn't a column name. Use letters, numbers and underscores."
+                ));
             }
         }
     }
     let connections = connections.and_then(|n| match u32::try_from(n) {
         Ok(n) if (1..=MOST_CONNECTIONS).contains(&n) => Some(n),
         _ => {
-            problem(&format!("Set connections between 1 and {MOST_CONNECTIONS}."));
+            problem(&format!(
+                "Set connections between 1 and {MOST_CONNECTIONS}."
+            ));
             None
         }
     });
     let statement_timeout = statement_timeout.and_then(|text| {
-        match duration(&text).map(|d| d.as_secs()).filter(|s| (1..=LONGEST_STATEMENT).contains(s)) {
+        match duration(&text)
+            .map(|d| d.as_secs())
+            .filter(|s| (1..=LONGEST_STATEMENT).contains(s))
+        {
             Some(seconds) => Some(seconds),
             None => {
                 problem("Set statement_timeout to a time like \"30s\" or \"5m\", up to a day.");
@@ -1378,7 +1429,10 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
     if let Some(value) = &raw.cpus {
         limits.cpus = value.as_float().or(value.as_integer().map(|n| n as f64));
         if limits.cpus.is_none() {
-            problems.push(Problem::service(name, "Set cpus to a number like 0.5 or 2."));
+            problems.push(Problem::service(
+                name,
+                "Set cpus to a number like 0.5 or 2.",
+            ));
         }
     }
     if let Some(problem) = limits.problem() {
@@ -1431,7 +1485,12 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
     }
     let mut logins = BTreeMap::new();
     for (login, grant) in raw.logins {
-        let mut problem = |message: &str| problems.push(Problem::service(name, format!("The login {login}: {message}")));
+        let mut problem = |message: &str| {
+            problems.push(Problem::service(
+                name,
+                format!("The login {login}: {message}"),
+            ))
+        };
         let named = match &grant {
             RawGrant::Name(_) => true,
             RawGrant::Full(full) => full.name.is_some(),
@@ -1444,7 +1503,11 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             problem("Use lowercase letters, numbers and hyphens for its name.");
             continue;
         }
-        let granted = uses(&login, RawUses::Named(BTreeMap::from([(name.to_owned(), grant)])), &mut problem);
+        let granted = uses(
+            &login,
+            RawUses::Named(BTreeMap::from([(name.to_owned(), grant)])),
+            &mut problem,
+        );
         if let Some(grant) = granted.into_values().next() {
             if let Some(message) = grant_problem(engine, &login, &grant) {
                 problem(&message);
@@ -1493,7 +1556,9 @@ fn grant_problem(engine: Engine, service: &str, grant: &Grant) -> Option<String>
                     .into()
             });
     }
-    if engine != Engine::Postgres && (grant.rules.hides() || grant.rules.statement_timeout.is_some()) {
+    if engine != Engine::Postgres
+        && (grant.rules.hides() || grant.rules.statement_timeout.is_some())
+    {
         return Some("hide, hide_columns and statement_timeout only work with Postgres.".into());
     }
     if grant.rules.hides() && grant.access != Access::Read {
@@ -1601,12 +1666,19 @@ mod tests {
 
     #[test]
     fn databases_take_memory_and_processor_limits() {
-        let file = |rest: &str| parse_toml(&format!("[databases.main]\nengine = 'postgres'\n{rest}\n"));
+        let file =
+            |rest: &str| parse_toml(&format!("[databases.main]\nengine = 'postgres'\n{rest}\n"));
         let limits = file("memory = '1280m'\ncpus = 2").unwrap().services["main"].limits;
         assert_eq!((limits.memory, limits.cpus), (Some(1280 << 20), Some(2.0)));
         assert!(file("").unwrap().services["main"].limits.is_empty());
         assert!(file("memory = '1g'\nsettings = { shared_buffers = '256MB' }").is_ok());
-        for bad in ["memory = '64m'", "memory = 'lots'", "cpus = 0", "cpus = 'two'", "memory = '1g'\nsettings = { shared_buffers = '1GB' }"] {
+        for bad in [
+            "memory = '64m'",
+            "memory = 'lots'",
+            "cpus = 0",
+            "cpus = 'two'",
+            "memory = '1g'\nsettings = { shared_buffers = '1GB' }",
+        ] {
             assert!(file(bad).is_err(), "{bad}");
         }
     }
@@ -1622,13 +1694,33 @@ mod tests {
         let main = spec.services["main"].backups.unwrap();
         assert!(main.valid() && main.deployed);
         assert_eq!((main.every_hours, main.days, main.start), (168, 1 << 6, 1));
-        assert_eq!((main.keep.weekly, main.keep.daily, main.offsite_keep.weekly), (2, 0, 2));
+        assert_eq!(
+            (main.keep.weekly, main.keep.daily, main.offsite_keep.weekly),
+            (2, 0, 2)
+        );
         assert_eq!((main.rewind_days, main.offsite_rewind_days), (7, 7));
         let cache = spec.services["cache"].backups.unwrap();
-        assert_eq!((cache.every_hours, cache.rewind_days, cache.offsite_rewind_days), (1, 7, 30));
+        assert_eq!(
+            (
+                cache.every_hours,
+                cache.rewind_days,
+                cache.offsite_rewind_days
+            ),
+            (1, 7, 30)
+        );
         assert!(spec.services["plain"].backups.is_none());
-        for bad in ["every = '3h'", "days = ['sun']", "days = []", "start = 24", "hours = 0", "rewind = '40d'", "keep = {}", "often = true"] {
-            let file = format!("[databases.main]\nengine = 'postgres'\n[databases.main.backups]\n{bad}\n");
+        for bad in [
+            "every = '3h'",
+            "days = ['sun']",
+            "days = []",
+            "start = 24",
+            "hours = 0",
+            "rewind = '40d'",
+            "keep = {}",
+            "often = true",
+        ] {
+            let file =
+                format!("[databases.main]\nengine = 'postgres'\n[databases.main.backups]\n{bad}\n");
             assert!(parse_toml(&file).is_err(), "{bad}");
         }
     }
@@ -1660,7 +1752,8 @@ mod tests {
 
     #[test]
     fn undeclared_projects_add_logins_and_own_the_names_they_use() {
-        let root = "[deploy.github]\nowners = { acme = 7 }\n\n[databases.main]\nengine = 'postgres'\n";
+        let root =
+            "[deploy.github]\nowners = { acme = 7 }\n\n[databases.main]\nengine = 'postgres'\n";
         assert_eq!(
             github_trust(root).unwrap(),
             GithubTrust {
@@ -1678,21 +1771,31 @@ mod tests {
         let claims = claims(&spec, &projects, &BTreeMap::new()).unwrap();
         assert_eq!(claims["main/shop"], "shop");
 
-        let thief = "[services.peek]\nbackground = true\nimage = 'peek'\ndatabases = { main = 'shop' }\n";
+        let thief =
+            "[services.peek]\nbackground = true\nimage = 'peek'\ndatabases = { main = 'shop' }\n";
         let both = BTreeMap::from([
             ("shop".to_owned(), shop.to_owned()),
             ("thief".to_owned(), thief.to_owned()),
         ]);
         let spec = parse_toml(&merge(root, &both).unwrap()).unwrap();
         let refused = super::claims(&spec, &both, &claims).unwrap_err();
-        assert!(refused[0].message.contains("belongs to the shop project"), "{refused:?}");
+        assert!(
+            refused[0].message.contains("belongs to the shop project"),
+            "{refused:?}"
+        );
         let alone = BTreeMap::from([("thief".to_owned(), thief.to_owned())]);
         let spec = parse_toml(&merge(root, &alone).unwrap()).unwrap();
-        assert!(super::claims(&spec, &alone, &claims).is_err(), "names stay owned after the owner leaves");
+        assert!(
+            super::claims(&spec, &alone, &claims).is_err(),
+            "names stay owned after the owner leaves"
+        );
 
         let doubled = BTreeMap::from([
             ("shop".to_owned(), shop.to_owned()),
-            ("other".to_owned(), "[logins.main]\nshop-reader = 'other'\n".to_owned()),
+            (
+                "other".to_owned(),
+                "[logins.main]\nshop-reader = 'other'\n".to_owned(),
+            ),
         ]);
         assert!(merge(root, &doubled).is_err());
         let elsewhere = BTreeMap::from([("x".to_owned(), "[logins.nope]\nr = 'x'\n".to_owned())]);
@@ -1787,10 +1890,20 @@ mod tests {
                 .map(|p| p.message)
                 .collect()
         };
-        assert!(about("[databases.c]\nengine = \"redis\"\nlogins = { a = \"x\" }")[0].contains("can't have its own logins"));
-        assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { access = \"read\" } }")[0].contains("Say which database"));
+        assert!(
+            about("[databases.c]\nengine = \"redis\"\nlogins = { a = \"x\" }")[0]
+                .contains("can't have its own logins")
+        );
+        assert!(
+            about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { access = \"read\" } }")
+                [0]
+            .contains("Say which database")
+        );
         assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { a = { name = \"shop\", hide = [\"x\"] } }")[0].contains("only go with access"));
-        assert!(about("[databases.m]\nengine = \"postgres\"\nlogins = { Bad = \"shop\" }")[0].contains("lowercase letters"));
+        assert!(
+            about("[databases.m]\nengine = \"postgres\"\nlogins = { Bad = \"shop\" }")[0]
+                .contains("lowercase letters")
+        );
         assert!(
             about("[databases.m]\nengine = \"postgres\"\nlogins = { api = \"shop\" }\n[services.api]\nbackground = true\nimage = \"a\"\ndatabases = [\"m\"]")
                 .iter()
@@ -1813,7 +1926,10 @@ mod tests {
         )
         .unwrap();
         let rules = &spec.services["reports"].databases["main"].rules;
-        assert_eq!(rules.hide, BTreeSet::from(["sessions".to_owned(), "billing.cards".to_owned()]));
+        assert_eq!(
+            rules.hide,
+            BTreeSet::from(["sessions".to_owned(), "billing.cards".to_owned()])
+        );
         assert_eq!(rules.hide_columns["settings"].len(), 2);
         assert_eq!(rules.connections, Some(5));
         assert_eq!(rules.statement_timeout, Some(30));
@@ -1828,15 +1944,48 @@ mod tests {
             .map(|p| p.message)
             .collect()
         };
-        assert!(about(r#"{ access = "read", connections = 5, statement_timeout = "1m" }"#, "postgres").is_empty());
+        assert!(
+            about(
+                r#"{ access = "read", connections = 5, statement_timeout = "1m" }"#,
+                "postgres"
+            )
+            .is_empty()
+        );
         assert!(about(r#"{ connections = 5 }"#, "mysql").is_empty());
-        assert!(about(r#"{ hide = ["sessions"] }"#, "postgres")[0].contains("only go with access = \"read\""));
-        assert!(about(r#"{ access = "read", hide = ["sessions"] }"#, "mysql")[0].contains("only work with Postgres"));
-        assert!(about(r#"{ access = "read", hide = ["drop table x"] }"#, "postgres")[0].contains("isn't a table name"));
-        assert!(about(r#"{ access = "read", hide_columns = { t = ["a-b"] } }"#, "postgres")[0].contains("isn't a column name"));
-        assert!(about(r#"{ access = "read", hide = ["t"], hide_columns = { t = ["a"] } }"#, "postgres")[0].contains("already hidden"));
+        assert!(
+            about(r#"{ hide = ["sessions"] }"#, "postgres")[0]
+                .contains("only go with access = \"read\"")
+        );
+        assert!(
+            about(r#"{ access = "read", hide = ["sessions"] }"#, "mysql")[0]
+                .contains("only work with Postgres")
+        );
+        assert!(
+            about(
+                r#"{ access = "read", hide = ["drop table x"] }"#,
+                "postgres"
+            )[0]
+            .contains("isn't a table name")
+        );
+        assert!(
+            about(
+                r#"{ access = "read", hide_columns = { t = ["a-b"] } }"#,
+                "postgres"
+            )[0]
+            .contains("isn't a column name")
+        );
+        assert!(
+            about(
+                r#"{ access = "read", hide = ["t"], hide_columns = { t = ["a"] } }"#,
+                "postgres"
+            )[0]
+            .contains("already hidden")
+        );
         assert!(about(r#"{ connections = 0 }"#, "postgres")[0].contains("Set connections"));
-        assert!(about(r#"{ statement_timeout = "2d" }"#, "postgres")[0].contains("Set statement_timeout"));
+        assert!(
+            about(r#"{ statement_timeout = "2d" }"#, "postgres")[0]
+                .contains("Set statement_timeout")
+        );
         assert!(about(r#"{ connections = 5 }"#, "redis")[0].contains("Redis is shared"));
     }
 
@@ -1861,7 +2010,10 @@ mod tests {
         let main = &spec.services["main"];
         let db = main.database.as_ref().unwrap();
         assert_eq!((db.engine, db.version.as_str()), (Engine::Postgres, "18"));
-        assert_eq!(main.secrets, ["PASSWORD", "TLS_CERT", "TLS_KEY"].map(str::to_owned));
+        assert_eq!(
+            main.secrets,
+            ["PASSWORD", "TLS_CERT", "TLS_KEY"].map(str::to_owned)
+        );
         assert!(main.tls);
         assert!(!spec.services["cache"].tls);
         assert_eq!(main.heal_after, Some(DATABASE_TAKEOVER));
@@ -2014,13 +2166,18 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(spec.reachers("main"), Some(BTreeSet::from(["api".to_owned()])));
-        assert_eq!(spec.reachers("admin"), Some(BTreeSet::from(["api".to_owned()])));
+        assert_eq!(
+            spec.reachers("main"),
+            Some(BTreeSet::from(["api".to_owned()]))
+        );
+        assert_eq!(
+            spec.reachers("admin"),
+            Some(BTreeSet::from(["api".to_owned()]))
+        );
         assert_eq!(spec.reachers("web"), None);
-        let problems = parse_toml(
-            "[services.a]\nbackground = true\nimage = \"a\"\nreached_by = [\"ghost\"]",
-        )
-        .unwrap_err();
+        let problems =
+            parse_toml("[services.a]\nbackground = true\nimage = \"a\"\nreached_by = [\"ghost\"]")
+                .unwrap_err();
         assert_eq!(
             problems[0].message,
             "There's no service called ghost in the deploy file."
@@ -2044,11 +2201,20 @@ mod tests {
                 .map(|p| p.message)
                 .collect()
         };
-        assert!(problems("[services.a]\nimage = \"a\"\nnumbered = true\ncopies = { max = 3 }")
-            .contains(&"Numbered copies need a fixed count, since each copy keeps its number.".to_owned()));
-        assert!(problems("[services.a]\nfrom = \"store:memos\"\nnumbered = true")
-            .contains(&"Only your own services can number their copies.".to_owned()));
-        let web = parse_toml("[services.web]\nimage = \"web\"\nport = 80\ncopies = 2\nnumbered = true").unwrap();
+        assert!(
+            problems("[services.a]\nimage = \"a\"\nnumbered = true\ncopies = { max = 3 }")
+                .contains(
+                    &"Numbered copies need a fixed count, since each copy keeps its number."
+                        .to_owned()
+                )
+        );
+        assert!(
+            problems("[services.a]\nfrom = \"store:memos\"\nnumbered = true")
+                .contains(&"Only your own services can number their copies.".to_owned())
+        );
+        let web =
+            parse_toml("[services.web]\nimage = \"web\"\nport = 80\ncopies = 2\nnumbered = true")
+                .unwrap();
         assert!(!web.services["web"].stacks());
     }
 
@@ -2075,15 +2241,19 @@ mod tests {
         let surges = |name: &str| spec.services[name].surge;
         assert!(surges("api"));
         assert!(!surges("files") && !surges("worker") && !surges("gateway") && !surges("main"));
-        assert!(parse_toml("[services.files]\nimage = \"files\"\nvolumes = { data = \"/data\" }\nsurge = true").is_err());
+        assert!(
+            parse_toml(
+                "[services.files]\nimage = \"files\"\nvolumes = { data = \"/data\" }\nsurge = true"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn only_postgres_with_a_standby_can_wait_for_it() {
-        let spec = parse_toml(
-            "[databases.main]\nengine = \"postgres\"\ncopies = 2\nsynchronous = true",
-        )
-        .unwrap();
+        let spec =
+            parse_toml("[databases.main]\nengine = \"postgres\"\ncopies = 2\nsynchronous = true")
+                .unwrap();
         assert!(spec.services["main"].synchronous);
         let problems = parse_toml(
             "[databases.main]\nengine = \"postgres\"\nsynchronous = true\n[databases.cache]\nengine = \"redis\"\ncopies = 2\nsynchronous = true",
@@ -2274,7 +2444,7 @@ mod tests {
         assert_eq!(about("Bad_Name"), 1);
         assert_eq!(about("both"), 1);
         assert_eq!(about("many"), 2);
-        assert!(parse_toml("[services.x]\nfrom = \"store:x\"\ncolour = \"red\"").is_err());
+        assert!(parse_toml("[services.x]\nfrom = \"store:x\"\ncolor = \"red\"").is_err());
         assert!(parse_toml("not toml at all [").is_err());
     }
 

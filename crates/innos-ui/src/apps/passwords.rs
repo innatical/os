@@ -826,7 +826,7 @@ impl LockedPane {
                     .px_4()
                     .py_3()
                     .cursor_pointer()
-                    .hover(|el| el.bg(theme.foreground.alpha(0.03)))
+                    .hover(|el| el.bg(theme.hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         touch(cx);
                         this.revealed.clear();

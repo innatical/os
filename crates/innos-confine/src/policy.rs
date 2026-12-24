@@ -47,6 +47,10 @@ pub fn text(id: &str, services: &[String]) -> String {
         .iter()
         .map(|name| format!("  deny dbus bind bus=session name=\"{name}\",\n"))
         .collect();
+    let own_service = id
+        .strip_prefix("store-")
+        .map(|app| format!("  unix peer=(label=\"innos.service.{app}\"),\n"))
+        .unwrap_or_default();
     format!(
         r#"abi <abi/5.0>,
 include <tunables/global>
@@ -60,6 +64,8 @@ profile "{label}" flags=(attach_disconnected) {{
   /sys/** r,
   /run/systemd/resolve/** r,
   /run/innos/program mrix,
+  /run/innos/service/ r,
+  /run/innos/service/** rw,
 
   /home/** mrwlkix,
   /tmp/ r,
@@ -95,7 +101,7 @@ profile "{label}" flags=(attach_disconnected) {{
   network inet6 dgram,
   network netlink raw,
   unix peer=(label="{label}"),
-  unix (create, bind, listen, getattr, setattr, getopt, setopt, shutdown),
+{own_service}  unix (create, bind, listen, getattr, setattr, getopt, setopt, shutdown),
 
   signal peer="{label}",
   signal receive peer=unconfined,

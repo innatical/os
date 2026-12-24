@@ -13,6 +13,7 @@ mod hdr;
 mod inhibit;
 mod innos;
 mod lease;
+mod links;
 mod pacing;
 mod input;
 mod diskd;
@@ -24,6 +25,7 @@ mod render;
 mod settings;
 mod state;
 mod tearing;
+mod tint;
 mod ui;
 mod winit;
 mod wm;
@@ -65,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (wayland, wayland_view) = UnixStream::pair()?;
 
     let mut state = State::new(&event_loop, display, bridge)?;
+    links::publish(&state.apps);
     settings::init(&state);
     appearance::install();
     state.home = url.clone();

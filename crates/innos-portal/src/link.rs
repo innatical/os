@@ -155,6 +155,17 @@ impl Link {
             .map_err(|_| "the desktop went away".to_owned())??;
         serde_json::from_value(answer).map_err(|e| e.to_string())
     }
+
+    pub async fn open(&self, app: String, link: String) -> Result<(), String> {
+        let seq = self.seq();
+        let (answer, answered) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(seq, answer);
+        self.send(seq, &PortalRequest::OpenLink { app, link });
+        let answer = answered.await;
+        answer
+            .map_err(|_| "the desktop went away".to_owned())?
+            .map(drop)
+    }
 }
 
 #[cfg(test)]

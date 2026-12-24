@@ -585,7 +585,7 @@ impl Gallery {
     }
 
     fn colors(&self, theme: &Theme) -> AnyElement {
-        let tokens: [(&str, Color); 24] = [
+        let tokens: [(&str, Color); 26] = [
             ("accent.color", theme.accent.color),
             ("accent.soft", theme.accent.soft),
             ("accent.dark", theme.accent.dark),
@@ -601,6 +601,8 @@ impl Gallery {
             ("line", theme.line),
             ("card_surface", theme.card_surface),
             ("card", theme.card),
+            ("card_hover", theme.card_hover),
+            ("hover", theme.hover),
             ("field", theme.field),
             ("border", theme.border),
             ("outline", theme.outline),

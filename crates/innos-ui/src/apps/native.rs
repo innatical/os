@@ -1092,7 +1092,7 @@ impl NativeWindow {
                 let current = dense && *selected;
                 let base = *cx.global::<Theme>();
                 let chosen = base.primary.mix_oklch(12.0, base.panel);
-                let hover = theme.foreground.alpha(0.05);
+                let hover = theme.hover;
                 let border_hover = theme.foreground.alpha(0.2);
                 let id = SharedString::from(format!("native-row-{index}"));
                 let plain = match glyph {

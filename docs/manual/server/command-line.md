@@ -1,0 +1,69 @@
+# The command line
+
+`inn` does from a terminal what you'd otherwise do here. It's already on your servers, and you can install it on any other computer:
+
+```sh
+curl -fsSL https://innatical.cloud/install | sh -s -- --client
+```
+
+## Signing in
+
+If your servers are on innaticalCloud:
+
+```sh
+inn login
+inn cloud             # list your servers
+inn cloud use home    # pick the one commands are for
+```
+
+For any other server, use its address, with your username and password there:
+
+```sh
+inn os connect 192.168.1.20
+```
+
+The first time, it shows the server's fingerprint. Compare it with `sudo inn os fingerprint` on the server, because that's what tells you it's really yours.
+
+Your sign-ins are encrypted with a key in your computer's keychain. If there's no keychain, `inn` warns you and saves them in `~/.config/innos/servers.json`, in a file only you can read.
+
+## Everyday commands
+
+```sh
+inn os status
+inn os services restart web
+inn os logs web -f
+inn os deploy apply deploy.toml
+inn os secrets set API_KEY
+inn os db query main "select count(*) from users"
+inn os backups run web
+inn os cluster
+```
+
+`inn os help` lists the rest, and `--help` after any command explains it. Three options work almost everywhere:
+
+- `--server <name>` uses another server, just this once.
+- `--json` prints something a script can read.
+- `--yes` skips the questions, on commands that ask one.
+
+## In scripts and CI
+
+Make a developer token and give it to the script in place of your own sign-in:
+
+```sh
+inn os tokens create ci
+```
+
+Set `INNOS_SERVER` to the server's address and `INNOS_TOKEN` to the token. If the server uses its own certificate, set `INNOS_FINGERPRINT` as well, which that command prints along with the token.
+
+A token can deploy, read logs and install native apps. It can't change servers, people or backups. Add `--project <name>` to limit it to a single [project](projects.md), which is the better choice whenever it's enough.
+
+## Calling the API
+
+A few things don't have a command yet, and other pages give you an address like `GET /api/metrics/token` for those. They need an admin, so sign in with a server account and send the token along:
+
+```sh
+TOKEN=$(curl -s https://<server>/api/login --json '{"username": "ada", "password": "<password>"}' | jq -r .token)
+curl -H "Authorization: Bearer $TOKEN" https://<server>/api/metrics/token
+```
+
+`--json` needs curl 7.82 or newer. If the server made its own certificate, curl will refuse to connect, and the easiest way around that is to use the server's [tailnet name](tailscale.md).

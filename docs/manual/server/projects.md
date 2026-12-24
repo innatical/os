@@ -1,0 +1,71 @@
+# Projects and GitHub Actions
+
+One deploy file is fine until several repositories want to change it. A **project** is a deploy file of its own that lives next to the code it deploys. The cluster adds it to the others, and nobody has to touch the main file to add a service.
+
+## Deploying from GitHub Actions
+
+Tell the cluster which GitHub accounts it trusts, in its main file:
+
+```toml
+[deploy.github]
+owners = { acme = 1234567 }
+```
+
+The number is the account's ID, which you can get with `gh api users/acme --jq .id`. It's there because names can change hands. If someone takes over an old name, their ID won't match.
+
+Any repository that account owns can now deploy the project with its own name, so `acme/shop` deploys `shop`. There's no token to store, because GitHub vouches for the workflow:
+
+![You push to main, GitHub sends the file, the cluster checks who sent it, and the new version is deployed](../images/project.webp)
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: innatical/os/actions/deploy@main
+    with:
+      server: https://acme.example.ts.net
+```
+
+The action sends `innos.toml` and waits for the deploy to finish. If the file lists a secret and the workflow has an environment variable with the same name, it sets the secret too.
+
+It also pins each image to exactly what its tag points at right now. That's why pushing a new `latest` deploys even though the file is the same. Set `pin-images: false` if you don't want that.
+
+Only pushes to `main` count unless you list others in `branches`. If the same account deploys to more than one cluster, give each its own `audience`, so a workflow meant for one can't be used on another.
+
+## Without GitHub
+
+Make a token that can only deploy one project, and use it from any CI:
+
+```sh
+inn os tokens create shop-ci --project shop
+```
+
+[The command line](command-line.md) explains how to use it there.
+
+## What projects share
+
+A project can use the cluster's databases:
+
+```toml
+[services.web]
+image = "ghcr.io/acme/shop:latest"
+port = 3000
+databases = { main = "shop" }
+
+[logins.main]
+shop-reports = { name = "shop", access = "read", hide = ["sessions"] }
+```
+
+It owns the names it uses inside them. Once `shop` uses the `shop` database in `main`, no other project can, even after the project is gone, because its data is still there.
+
+Names of services, databases and jobs are shared too. A project can't replace something that belongs to the main file or to another project.
+
+Each project has [a vault of its own](secrets.md) for secrets that several of its services need.
+
+## Removing one
+
+```sh
+inn os deploy remove-project shop
+```

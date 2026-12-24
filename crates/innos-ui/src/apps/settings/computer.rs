@@ -685,7 +685,7 @@ impl Computer {
                 .cloned()
                 .collect()
         };
-        let hover = theme.foreground.alpha(0.05);
+        let hover = theme.hover;
         let mut list = div().flex().flex_col().gap_1();
         for zone in matches {
             let current = zone == machine.timezone;

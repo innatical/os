@@ -160,8 +160,13 @@ fn act(body: Value, cx: &mut App) {
     });
 }
 
+fn builtin(route: &str) -> Option<Builtin> {
+    let key = route.split('#').next();
+    Builtin::ALL.into_iter().find(|b| Some(b.key()) == key)
+}
+
 fn open(key: &'static str, section: Option<&'static str>, cx: &mut App) {
-    let name = Builtin::ALL.into_iter().find(|b| b.key() == key).map_or(key, Builtin::name);
+    let name = builtin(key).map_or(key, Builtin::name);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -205,15 +210,16 @@ pub fn app(args: &[String]) {
     if name == "displays" {
         return run(args);
     }
-    let Some(app) = Builtin::ALL.into_iter().find(|b| b.key() == name) else {
+    if builtin(name).is_none() {
         let keys: Vec<_> = Builtin::ALL.into_iter().map(Builtin::key).collect();
         eprintln!("which app? displays, {}", keys.join(", "));
         std::process::exit(2);
-    };
+    }
+    let route: &'static str = name.to_owned().leak();
     let server = args.get(1).cloned().or_else(|| std::env::var("INNOS_MAC_SERVER").ok()).unwrap_or_else(|| "http://localhost:8090".into());
     application().with_http_client(crate::preview::http()).with_assets(Assets).run(move |cx: &mut App| {
         crate::preview::setup(&server, cx);
-        open(app.key(), None, cx);
+        open(route, None, cx);
     });
 }
 

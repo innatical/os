@@ -7,10 +7,10 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use innos_desktop_protocol::Argument;
+use innos_desktop_protocol::{Argument, StoreApp};
 use serde::Serialize;
 
-use crate::confine::Start;
+use crate::confine::{Source, Start, shown_name};
 
 const ICON_LIMIT: u64 = 512 * 1024;
 const SIZES: [&str; 8] = ["256x256", "512x512", "scalable", "192x192", "128x128", "96x96", "64x64", "48x48"];
@@ -29,6 +29,9 @@ pub struct App {
     /// Whether this launcher came with the system or an app installed for everyone.
     #[serde(skip)]
     system: bool,
+    /// Whether the store downloaded it. It has no launcher or program of its own to run.
+    #[serde(skip)]
+    store: bool,
     #[serde(skip)]
     wm_class: Option<String>,
     #[serde(skip)]
@@ -61,8 +64,14 @@ impl App {
 
     /// How to start an app that isn't part of the system, which has to run confined.
     pub fn confined(&self, opening: Option<&Path>) -> Option<Start> {
+        if self.store {
+            let opening = opening.map(Path::to_owned);
+            let args = opening.iter().map(|_| Argument::File).collect();
+            return Some(Start { source: Source::Store(self.id.clone()), name: self.name.clone(), args, opening });
+        }
         (!rooted(&self.program)).then(|| Start {
-            file: self.program.clone(),
+            source: Source::File(self.program.clone()),
+            name: shown_name(&self.program),
             args: expand(&self.exec[1..], opening.is_some()),
             opening: opening.map(Path::to_owned),
         })
@@ -80,7 +89,7 @@ impl App {
 
     fn start(&self, wayland: &std::ffi::OsStr, x11: Option<&str>, hdr: bool, file: Option<&Path>) -> Result<(), String> {
         let (program, args) = self.exec.split_first().ok_or("the app has no command")?;
-        if !rooted(&self.program) {
+        if self.store || !rooted(&self.program) {
             return Err(format!("{} can only run confined", self.name));
         }
         let given = file.unwrap_or(Path::new("")).to_string_lossy();
@@ -129,7 +138,29 @@ fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn scan() -> Vec<App> {
-    merge(read(&data_dirs(), rooted))
+    let mut found = read(&data_dirs(), rooted);
+    let store = StoreApp::list(Path::new(StoreApp::FOLDER));
+    found.retain(|app| !store.iter().any(|s| s.id == app.id));
+    found.extend(store.into_iter().map(App::from));
+    merge(found)
+}
+
+impl From<StoreApp> for App {
+    fn from(app: StoreApp) -> Self {
+        Self {
+            id: app.id,
+            name: app.name,
+            icon: app.icon,
+            exec: Vec::new(),
+            program: PathBuf::new(),
+            system: true,
+            store: true,
+            wm_class: app.window,
+            icon_name: None,
+            variants: Vec::new(),
+            mime: app.mime,
+        }
+    }
 }
 
 /// Whether only root can change what's at `path`.
@@ -214,6 +245,7 @@ fn parse(id: &str, text: &str, dirs: &[PathBuf], system: bool) -> Option<App> {
         exec,
         program,
         system,
+        store: false,
         wm_class: fields.get("StartupWMClass").map(|c| c.to_string()),
         icon_name: fields.get("Icon").map(|icon| icon.to_string()),
         variants: Vec::new(),

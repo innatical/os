@@ -112,10 +112,10 @@ jobs:
         if: inputs.tag != ''
         with:
           python-version: "3.13"
-      - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+      - uses: innatical/ship/setup@ebc92beabc1c9b89e24efcf76c230a37dc2e619d # v0.5.0
         if: inputs.tag != ''
         with:
-          version: 0.3.0
+          version: 0.5.0
       - name: Load the Developer ID certificate
         if: inputs.tag != ''
         env:
@@ -188,7 +188,7 @@ jobs:
           path: dist
           merge-multiple: true
       - run: mv dist/innos-installer.exe dist/innos-installer-windows-x86_64.exe
-      - uses: innatical/ship@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+      - uses: innatical/ship@ebc92beabc1c9b89e24efcf76c230a37dc2e619d # v0.5.0
         env:
           INNSHIP_PROJECT: installer
           INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
@@ -196,5 +196,5 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           GH_TOKEN: ${{ github.token }}
         with:
-          version: 0.3.0
+          version: 0.5.0
           args: publish --version ${{ inputs.tag }} --github-release ${{ inputs.tag }} dist/*

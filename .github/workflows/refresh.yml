@@ -18,9 +18,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+      - uses: innatical/ship/setup@ebc92beabc1c9b89e24efcf76c230a37dc2e619d # v0.5.0
         with:
-          version: 0.3.0
+          version: 0.5.0
       - name: Re-sign every project's channels before they expire
         env:
           INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}

@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 base64 = "=0.22.1"
-innship-core = { git = "https://github.com/innatical/ship", tag = "v0.3.0" }
+innship-core = { git = "https://github.com/innatical/ship", branch = "main" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 

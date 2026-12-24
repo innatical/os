@@ -34,7 +34,7 @@ libc = "0.2"
 jiff = { version = "0.2", features = ["js"] }
 
 [build-dependencies]
-innui-icons = { git = "https://github.com/innatical/ui", tag = "v0.2.0" }
+innui-icons = { git = "https://github.com/innatical/ui", branch = "main" }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
@@ -58,7 +58,7 @@ gpui_platform_web = { version = "=0.3.0", default-features = false }
 http_client = { package = "gpui_http_client", version = "=0.3.0" }
 innos-desktop-protocol = { path = "../innos-desktop-protocol" }
 innos-look = { path = "../innos-look" }
-innui = { git = "https://github.com/innatical/ui", tag = "v0.2.0" }
+innui = { git = "https://github.com/innatical/ui", branch = "main" }
 ui = { package = "innos-ui", path = "." }
 api = { package = "innos-ui-client", path = "../innos-ui-client" }
 

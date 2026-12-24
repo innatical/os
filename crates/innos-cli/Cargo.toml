@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 innos-core = { path = "../innos-core", default-features = false }
 innos-ui-client = { path = "../innos-ui-client", default-features = false }
-innterm = { git = "https://github.com/innatical/cli", tag = "v0.1.1" }
+innterm = { git = "https://github.com/innatical/cli", branch = "main" }
 anyhow = "=1.0.105"
 aws-lc-rs = "1"
 base64 = "0.22"

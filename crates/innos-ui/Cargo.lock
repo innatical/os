@@ -1652,7 +1652,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3106,8 +3106,8 @@ dependencies = [
 
 [[package]]
 name = "innship-core"
-version = "0.3.0"
-source = "git+https://github.com/innatical/ship?tag=v0.3.0#afddeb146f4d8182dd11831eeceb0028e885b956"
+version = "0.5.0"
+source = "git+https://github.com/innatical/ship?branch=main#2c31e61eea19069e901fc3e3c4323908063bcdf6"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3120,8 +3120,8 @@ dependencies = [
 
 [[package]]
 name = "innship-update"
-version = "0.3.0"
-source = "git+https://github.com/innatical/ship?tag=v0.3.0#afddeb146f4d8182dd11831eeceb0028e885b956"
+version = "0.5.0"
+source = "git+https://github.com/innatical/ship?branch=main#2c31e61eea19069e901fc3e3c4323908063bcdf6"
 dependencies = [
  "base64 0.22.1",
  "innship-core",
@@ -3132,8 +3132,8 @@ dependencies = [
 
 [[package]]
 name = "innui"
-version = "0.2.0"
-source = "git+https://github.com/innatical/ui?tag=v0.2.0#167a2363fd7434afb446704ed86e2c51ccce891f"
+version = "0.3.0"
+source = "git+https://github.com/innatical/ui?branch=main#def72d0152fbc521d73663c8443ce0a39f6a359e"
 dependencies = [
  "anyhow",
  "futures",
@@ -3146,8 +3146,8 @@ dependencies = [
 
 [[package]]
 name = "innui-icons"
-version = "0.2.0"
-source = "git+https://github.com/innatical/ui?tag=v0.2.0#167a2363fd7434afb446704ed86e2c51ccce891f"
+version = "0.3.0"
+source = "git+https://github.com/innatical/ui?branch=main#def72d0152fbc521d73663c8443ce0a39f6a359e"
 dependencies = [
  "flate2",
  "tar",
@@ -5360,7 +5360,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5417,7 +5417,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5987,7 +5987,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.40.0",
  "yazi",
  "zeno",
 ]
@@ -6089,10 +6089,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7134,7 +7134,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

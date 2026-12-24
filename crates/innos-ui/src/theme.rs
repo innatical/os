@@ -12,26 +12,11 @@ pub struct Theme {
     pub kit: innui::Theme,
     pub wallpaper: Wallpaper,
     pub icons: IconPack,
-    pub card_hover: Color,
-    /// A wash over things with no fill of their own.
-    pub hover: Color,
 }
 
 impl Theme {
     pub fn new(accent: Accent, dark: bool) -> Self {
-        let mut kit = innui::Theme::new(accent, dark);
-        kit.field = if dark { accent.soft.alpha(0.1) } else { accent.color.alpha(0.07) };
-        if !dark {
-            kit.card = accent.color.alpha(0.07);
-            kit.outline = accent.color.alpha(0.1);
-        }
-        Self {
-            kit,
-            wallpaper: Wallpaper::Lines,
-            icons: IconPack::Paper,
-            card_hover: if dark { accent.color.mix_oklch(28.0, accent.dark) } else { accent.color.alpha(0.13) },
-            hover: if dark { accent.soft.alpha(0.1) } else { accent.color.alpha(0.08) },
-        }
+        Self { kit: innui::Theme::new(accent, dark), wallpaper: Wallpaper::Lines, icons: IconPack::Paper }
     }
 
     pub fn sky(&self) -> (Color, Color) {

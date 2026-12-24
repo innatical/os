@@ -28,7 +28,7 @@ class Echo(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/slow":
             time.sleep(6)
-        body = str(self.headers).encode()
+        body = f"asked for {self.path}\\n{self.headers}".encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -53,12 +53,58 @@ with context.wrap_socket(socket.create_connection((sys.argv[1], 443), 10), serve
         got += more
     print(got.decode())
 """
+CLOUDFLARE = """
+import http.server, json, urllib.parse, urllib.request
+records = {"mine": {"id": "mine", "name": "taken.example.test", "type": "A", "content": "198.51.100.1", "comment": None}}
+
+def tell_dns(what, record):
+    if record["type"] == "TXT":
+        body = json.dumps({"host": record["name"] + ".", "value": record["content"].strip('"')}).encode()
+        urllib.request.urlopen(urllib.request.Request("http://dns:8055/" + what, body), timeout=5).read()
+
+class Api(http.server.BaseHTTPRequestHandler):
+    def answer(self, result, status=200):
+        body = json.dumps({"success": status == 200, "result": result, "errors": []}).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_any(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+        sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or "{}")
+        if url.path == "/all":
+            return self.answer(list(records.values()))
+        if self.headers.get("Authorization") != "Bearer e2e-token":
+            return self.answer(None, 403)
+        if url.path == "/zones":
+            return self.answer([{"id": "zone", "account": {"id": "account"}}] if query["name"] == "example.test" else [])
+        at = url.path.removeprefix("/zones/zone/dns_records").strip("/")
+        if self.command == "GET":
+            return self.answer([r for r in records.values()
+                                if query.get("name", r["name"]) == r["name"] and query.get("comment.exact", r["comment"]) == r["comment"]])
+        if self.command == "POST":
+            at = f"made{len(records)}-{sent['type']}-{id(sent)}"
+            records[at] = {**sent, "id": at}
+            tell_dns("set-txt", records[at])
+        elif self.command == "PATCH":
+            records[at].update(sent)
+        elif self.command == "DELETE":
+            tell_dns("clear-txt", records.pop(at))
+        self.answer({"id": at})
+
+    do_GET = do_POST = do_PATCH = do_DELETE = handle_any
+
+http.server.HTTPServer(("", 8080), Api).serve_forever()
+"""
 LAYOUTS = ["single", "pair", "three"]
 scenarios, scenario = suite()
 
 
 def bed(layout):
-    return {"env": {"INNOS_ACME_DIRECTORY": "https://pebble:14000/dir", "SSL_CERT_FILE": "/etc/innos/test-ca.pem"},
+    return {"env": {"INNOS_ACME_DIRECTORY": "https://pebble:14000/dir", "SSL_CERT_FILE": "/etc/innos/test-ca.pem",
+                    "INNOS_CLOUDFLARE_API": "http://cloudflare:8080", "INNOS_PUBLIC_ADDRESS": "203.0.113.7,2001:db8::7"},
             "files": {"etc/innos/test-ca.pem": authority()}}
 
 
@@ -123,14 +169,14 @@ def redirects(b):
     check("hello" not in out, f"an unknown domain answered {out}")
 
 
-def echo():
+def echo(domain="echo.example.test"):
     return f"""
 [services.echo]
 image = "{PYTHON}"
 command = ["python3", "-Iuc", {json.dumps(ECHO)}]
 port = 8080
 init = true
-domains = ["echo.example.test"]
+domains = ["{domain}"]
 """
 
 
@@ -195,6 +241,64 @@ domains = ["grpc.example.test"]
         return docker("run", "--rm", "--network", b.network, GRPCURL, "-insecure", "-max-time", "5", "-authority", "grpc.example.test",
                       "-d", '{"greeting": "you"}', f"{address(entry)}:443", "hello.HelloService/SayHello", check=False).stdout
     until("the gRPC service to answer", lambda: "hello you" in called(), 180)
+
+
+@scenario("two services share a domain by path, with a tunnel and without")
+def paths(b):
+    entry = b.workers[0]
+    b.deploy(web(extra='domains = ["shop.example.test"]') + echo("shop.example.test/api"))
+    until("the path to answer", lambda: "asked for /api " in curl(entry, "shop.example.test", "/api").replace("\n", " "), 180)
+    through = {"an open port": lambda path: curl(entry, "shop.example.test", path, "https", "--path-as-is")}
+    b.main.api("PUT", "/deploy/tunnel", {"token": "e2e"})
+    try:
+        def tunnel(path):
+            return docker("run", "--rm", "--network", f"container:{entry.container}", CURL, "-s", "--max-time", "5", "--path-as-is",
+                          "-w", "\n%{http_code}", "-H", "Host: shop.example.test", f"http://127.0.0.1:7180{path}", check=False).stdout
+        until("the tunnel's side to answer", lambda: "200" in tunnel("/"), 60)
+        through["a tunnel"] = tunnel
+        for name, ask in through.items():
+            for path in ("/api", "/api/users?id=1", "/api%2Fusers", "//api/users"):
+                out = ask(path)
+                check(f"asked for {path}\n" in out and "200" in out, f"through {name}, {path} answered {out}")
+            check("hello" in ask("/"), f"through {name}, the rest of the domain answered {ask('/')}")
+            check("asked for" not in ask("/apis"), f"through {name}, /apis answered {ask('/apis')}")
+            for path in ("/api/../admin", "/api/%2e%2e/admin", "/x%2F..%2Fapi"):
+                out = ask(path)
+                check("400" in out and "asked for" not in out, f"through {name}, {path} answered {out}")
+    finally:
+        b.main.api("DELETE", "/deploy/tunnel")
+
+
+def kept(b):
+    out = docker("run", "--rm", "--network", b.network, CURL, "-s", "http://cloudflare:8080/all").stdout
+    return {(r["name"], r["type"], r["content"]) for r in json.loads(out)["result"]}
+
+
+TAKEN = ("taken.example.test", "A", "198.51.100.1")
+
+
+@scenario("a wildcard domain gets its DNS records and its certificate")
+def wildcard(b):
+    entry = b.workers[0]
+    b.helper("cloudflare", PYTHON, "python3", "-Iuc", CLOUDFLARE)
+    b.main.api("PUT", "/deploy/services/web/secrets/DNS_TOKEN", {"value": "e2e-token"}, b.token)
+    b.deploy(web(text="tenant", extra='domains = ["*.example.test", "taken.example.test"]\ndns = "${DNS_TOKEN}"')
+             + web("api", text="exact", extra='domains = ["exact.example.test"]'))
+    ours = {("*.example.test", "A", "203.0.113.7"), ("*.example.test", "AAAA", "2001:db8::7")}
+    until("the records", lambda: ours <= kept(b), 120)
+    until("the wildcard to answer", lambda: curl(entry, "acme.example.test").split() == ["tenant", "200"], 240)
+    until("the exact domain to answer", lambda: curl(entry, "exact.example.test").split() == ["exact", "200"], 120)
+    check("tenant" not in curl(entry, "a.b.example.test"), "the wildcard answered for two levels")
+    until("the certificate check to be cleaned up", lambda: kept(b) == ours | {TAKEN}, 60)
+    shown = {d["domain"]: d for d in b.view()["traffic"]["domains"]}
+    check(shown["*.example.test"]["certificate"], f"there's no wildcard certificate: {shown}")
+    check("taken.example.test already has" in (shown["taken.example.test"]["problem"] or ""), f"it didn't say a record was taken: {shown}")
+
+
+@scenario("removing dns takes away only the records innaticalOS made")
+def records_removed(b):
+    b.deploy(web(extra='domains = ["shop.example.test"]'))
+    until("the records to go", lambda: kept(b) == {TAKEN}, 120)
 
 
 @scenario("the entry reaches copies on other servers", lambda layout: layout.workers > 1)

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -10,22 +11,23 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    deploy::{Reading, Spec},
+    deploy::{Reading, Spec, address},
     entry::{INTERNAL, PROJECT_TUNNEL_LABEL, keep_connector},
-    node::Node,
+    node::{Hosted, Node},
     vaults::{Lookup, ServiceVaults},
 };
 use innos::cloud::Http;
 
 const API: &str = "https://api.cloudflare.com/client/v4";
+const LASTS: u32 = 60;
 const EVERY: Duration = Duration::from_secs(30);
 const RECHECK: Duration = Duration::from_secs(10 * 60);
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY: usize = 4 * 1024 * 1024;
-const CLUSTER_FILE: &str = "_cluster";
+pub(crate) const CLUSTER_FILE: &str = "_cluster";
 const PUBLISHED: &str = "INNOS_PUBLISHED_TUNNELS";
 
-type Result<T> = std::result::Result<T, String>;
+pub(crate) type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Wanted {
@@ -97,7 +99,7 @@ fn wanted(spec: &Spec) -> BTreeMap<String, Wanted> {
                 domains: BTreeSet::new(),
             })
             .domains
-            .extend(service.domains.iter().cloned());
+            .extend(service.domains.iter().map(|d| address::host(d).to_owned()));
     }
     found
 }
@@ -125,7 +127,11 @@ fn comment(name: &str) -> String {
     format!("Published by innos through the {name} tunnel")
 }
 
-fn fingerprint(parts: &[&str]) -> String {
+fn api() -> String {
+    std::env::var("INNOS_CLOUDFLARE_API").unwrap_or_else(|_| API.to_owned())
+}
+
+pub(crate) fn fingerprint(parts: &[&str]) -> String {
     crate::visits::sha256(&parts.join("\n"))
         .iter()
         .take(8)
@@ -133,7 +139,11 @@ fn fingerprint(parts: &[&str]) -> String {
         .collect()
 }
 
-async fn token_for(server: &Node, lookup: &Lookup<'_>, secret: &str) -> Option<String> {
+pub(crate) async fn token_for(
+    server: &Hosted,
+    lookup: &Lookup<'_>,
+    secret: &str,
+) -> Option<String> {
     server
         .vaults
         .resolve_in(lookup, &[secret.to_owned()])
@@ -143,7 +153,7 @@ async fn token_for(server: &Node, lookup: &Lookup<'_>, secret: &str) -> Option<S
         .map(|(value, _)| value)
 }
 
-fn missing_token(secret: &str) -> String {
+pub(crate) fn missing_token(secret: &str) -> String {
     format!("Set the secret {secret} to a Cloudflare API token.")
 }
 
@@ -151,7 +161,7 @@ pub fn key_for(spec: &Spec, service: &str) -> String {
     spec.project_of(service).unwrap_or(CLUSTER_FILE).to_owned()
 }
 
-pub async fn problems(server: &crate::node::Hosted) -> BTreeMap<String, String> {
+pub async fn problems(server: &Hosted) -> BTreeMap<String, String> {
     server
         .vaults
         .server_secrets(PUBLISHED)
@@ -350,12 +360,21 @@ async fn publish(
         None => cf.create_tunnel(&account, name).await?,
     };
     cf.configure(&account, &tunnel, domains).await?;
-    let target = format!("{tunnel}.cfargotunnel.com");
+    let target = Record {
+        kind: "CNAME",
+        content: format!("{tunnel}.cfargotunnel.com"),
+        proxied: Some(true),
+    };
     let mut problems = Vec::new();
     let zones: BTreeSet<&String> = before.iter().chain(by_zone.keys()).collect();
     for zone in zones {
-        let want = by_zone.get(zone).cloned().unwrap_or_default();
-        cf.sync_dns(zone, name, &target, &want, &mut problems)
+        let want = by_zone
+            .get(zone)
+            .into_iter()
+            .flatten()
+            .map(|domain| (domain.clone(), BTreeSet::from([target.clone()])))
+            .collect();
+        cf.sync_dns(zone, &comment(name), &want, &mut problems)
             .await?;
     }
     Ok((account, tunnel, by_zone.into_keys().collect(), problems))
@@ -363,7 +382,8 @@ async fn publish(
 
 async fn unpublish(cf: &Cloudflare<'_>, published: &Published) -> Result<()> {
     for zone in &published.zones {
-        cf.sync_dns(zone, &published.name, "", &BTreeSet::new(), &mut Vec::new())
+        let comment = comment(&published.name);
+        cf.sync_dns(zone, &comment, &BTreeMap::new(), &mut Vec::new())
             .await?;
     }
     if cf
@@ -500,20 +520,76 @@ async fn connector_token(
     Ok(token.as_str().map(str::to_owned))
 }
 
-struct Cloudflare<'a> {
+/// `proxied` is only corrected when it's set, so people can change it in Cloudflare otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Record {
+    pub kind: &'static str,
+    pub content: String,
+    pub proxied: Option<bool>,
+}
+
+impl Record {
+    fn is(&self, found: &Value) -> bool {
+        let content = found["content"].as_str().unwrap_or_default();
+        let ip = |text: &str| text.parse::<IpAddr>().ok();
+        let same = self.content == content
+            || (ip(content).is_some() && ip(content) == ip(&self.content));
+        same && found["type"] == self.kind
+            && self.proxied.is_none_or(|proxied| found["proxied"] == proxied)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Add(String, Record),
+    Change(String, Record),
+    Remove(String),
+}
+
+fn steps(ours: &[Value], want: &BTreeMap<String, BTreeSet<Record>>) -> Vec<Step> {
+    let mut missing = want.clone();
+    let mut spare: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for found in ours {
+        let name = found["name"].as_str().unwrap_or_default();
+        let id = found["id"].as_str().unwrap_or_default();
+        let right = missing.get_mut(name).is_some_and(|records| {
+            let before = records.len();
+            records.retain(|record| !record.is(found));
+            records.len() < before
+        });
+        if !right {
+            spare.entry(name).or_default().push(id);
+        }
+    }
+    let mut steps = Vec::new();
+    for (name, records) in missing {
+        for record in records {
+            let reused = spare.get_mut(name.as_str()).and_then(Vec::pop);
+            steps.push(match reused {
+                Some(id) => Step::Change(id.to_owned(), record),
+                None => Step::Add(name.clone(), record),
+            });
+        }
+    }
+    let unused = spare.into_values().flatten();
+    steps.extend(unused.map(|id| Step::Remove(id.to_owned())));
+    steps
+}
+
+pub(crate) struct Cloudflare<'a> {
     http: &'a Http,
     token: &'a str,
 }
 
 impl<'a> Cloudflare<'a> {
-    fn new(http: &'a Http, token: &'a str) -> Self {
+    pub(crate) fn new(http: &'a Http, token: &'a str) -> Self {
         Self { http, token }
     }
 
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+    pub(crate) async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let mut request = Request::builder()
             .method(method)
-            .uri(format!("{API}{path}"))
+            .uri(format!("{}{path}", api()))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header(header::USER_AGENT, "innos");
         let body = match body {
@@ -557,8 +633,8 @@ impl<'a> Cloudflare<'a> {
             .unwrap_or_default())
     }
 
-    async fn zone(&self, domain: &str) -> Result<(String, String)> {
-        let labels: Vec<&str> = domain.split('.').collect();
+    pub(crate) async fn zone(&self, domain: &str) -> Result<(String, String)> {
+        let labels: Vec<&str> = domain.trim_start_matches("*.").split('.').collect();
         for start in 0..labels.len().saturating_sub(1) {
             let candidate = labels[start..].join(".");
             if let Some(zone) = self
@@ -625,69 +701,82 @@ impl<'a> Cloudflare<'a> {
         .map(|_| ())
     }
 
-    async fn sync_dns(
-        &self,
-        zone: &str,
-        name: &str,
-        target: &str,
-        want: &BTreeSet<String>,
-        problems: &mut Vec<String>,
-    ) -> Result<()> {
-        let comment = comment(name);
-        let ours = self
+    pub(crate) async fn records_with(&self, zone: &str, comment: &str) -> Result<Vec<Value>> {
+        let mut found = self
             .list(&format!(
                 "/zones/{zone}/dns_records?per_page=500&comment.exact={}",
                 comment.replace(' ', "%20")
             ))
             .await?;
-        let mut have = BTreeSet::new();
-        for record in &ours {
-            let id = record["id"].as_str().unwrap_or_default();
-            let domain = record["name"].as_str().unwrap_or_default();
-            if !want.contains(domain) {
-                self.call(
-                    Method::DELETE,
-                    &format!("/zones/{zone}/dns_records/{id}"),
-                    None,
-                )
-                .await?;
-                continue;
-            }
-            have.insert(domain.to_owned());
-            if record["type"] != "CNAME" || record["content"] != target || record["proxied"] != true
-            {
-                self.call(
-                    Method::PATCH,
-                    &format!("/zones/{zone}/dns_records/{id}"),
-                    Some(json!({ "type": "CNAME", "content": target, "proxied": true })),
-                )
-                .await?;
-            }
-        }
-        for domain in want.difference(&have) {
-            if !self
-                .list(&format!("/zones/{zone}/dns_records?name={domain}"))
-                .await?
-                .is_empty()
+        found.retain(|record| record["comment"] == comment);
+        Ok(found)
+    }
+
+    pub(crate) async fn add_record(&self, zone: &str, record: Value) -> Result<()> {
+        let path = format!("/zones/{zone}/dns_records");
+        self.call(Method::POST, &path, Some(record)).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_record(&self, zone: &str, id: &str) -> Result<()> {
+        let path = format!("/zones/{zone}/dns_records/{id}");
+        self.call(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    async fn is_taken(&self, zone: &str, name: &str) -> Result<bool> {
+        let found = self
+            .list(&format!("/zones/{zone}/dns_records?name={name}"))
+            .await?;
+        Ok(found
+            .iter()
+            .any(|r| matches!(r["type"].as_str(), Some("A" | "AAAA" | "CNAME"))))
+    }
+
+    /// Only touches records with this comment.
+    pub(crate) async fn sync_dns(
+        &self,
+        zone: &str,
+        comment: &str,
+        want: &BTreeMap<String, BTreeSet<Record>>,
+        problems: &mut Vec<String>,
+    ) -> Result<()> {
+        let ours = self.records_with(zone, comment).await?;
+        let mut taken = BTreeSet::new();
+        for name in want.keys() {
+            if !ours.iter().any(|r| r["name"] == name.as_str()) && self.is_taken(zone, name).await?
             {
                 problems.push(format!(
-                    "{domain} already has a DNS record that innos didn't make. Delete it in Cloudflare and innos will point {domain} at the tunnel."
+                    "{name} already has a DNS record that innos didn't make. Delete it in Cloudflare and innos will make its own."
                 ));
-                continue;
+                taken.insert(name.clone());
             }
-            self.call(
-                Method::POST,
-                &format!("/zones/{zone}/dns_records"),
-                Some(json!({
-                    "type": "CNAME",
-                    "name": domain,
-                    "content": target,
-                    "proxied": true,
-                    "ttl": 1,
-                    "comment": comment,
-                })),
-            )
-            .await?;
+        }
+        for step in steps(&ours, want) {
+            match step {
+                Step::Add(name, _) if taken.contains(&name) => {}
+                Step::Add(name, record) => {
+                    let proxied = record.proxied.unwrap_or(false);
+                    let made = json!({
+                        "type": record.kind,
+                        "name": name,
+                        "content": record.content,
+                        "proxied": proxied,
+                        "ttl": if proxied { 1 } else { LASTS },
+                        "comment": comment,
+                    });
+                    self.add_record(zone, made).await?;
+                }
+                Step::Change(id, record) => {
+                    let mut change = json!({ "type": record.kind, "content": record.content });
+                    if let Some(proxied) = record.proxied {
+                        change["proxied"] = proxied.into();
+                    }
+                    let path = format!("/zones/{zone}/dns_records/{id}");
+                    self.call(Method::PATCH, &path, Some(change)).await?;
+                }
+                Step::Remove(id) => self.remove_record(zone, &id).await?,
+            }
         }
         Ok(())
     }
@@ -721,6 +810,65 @@ mod tests {
         assert_eq!(tunnel_name("Pacific", "shop"), "innos-pacific-shop");
         assert_eq!(tunnel_name("Pacific", CLUSTER_FILE), "innos-pacific");
         assert_eq!(container("shop"), "innos-tunnel-shop");
+    }
+
+    #[test]
+    fn paths_on_a_domain_share_its_tunnel_and_record() {
+        let spec = crate::deploy::parse_toml(
+            "[services.web]\nimage = 'web'\nport = 80\ndomains = ['example.com']\ntunnel = '${CF}'\n\
+             [services.api]\nimage = 'api'\nport = 80\ndomains = ['example.com/api']\ntunnel = '${CF}'\n",
+        )
+        .unwrap();
+        let groups = wanted(&spec);
+        assert_eq!(groups[CLUSTER_FILE].domains, BTreeSet::from(["example.com".into()]));
+    }
+
+    fn address(content: &str) -> Record {
+        Record {
+            kind: if content.contains(':') { "AAAA" } else { "A" },
+            content: content.into(),
+            proxied: None,
+        }
+    }
+
+    #[test]
+    fn records_change_before_any_are_removed() {
+        let found = |id: &str, kind: &str, content: &str| {
+            json!({ "id": id, "name": "example.com", "type": kind, "content": content, "proxied": true })
+        };
+        let want = |contents: &[&str]| {
+            let records = contents.iter().map(|c| address(c)).collect();
+            BTreeMap::from([("example.com".to_owned(), records)])
+        };
+        let ours = [
+            found("one", "A", "203.0.113.1"),
+            found("two", "A", "203.0.113.2"),
+            found("six", "AAAA", "2001:db8:0::1"),
+        ];
+        let all = want(&["203.0.113.1", "203.0.113.2", "2001:db8::1"]);
+        assert_eq!(steps(&ours, &all), []);
+        assert_eq!(
+            steps(&ours, &want(&["203.0.113.1", "203.0.113.3", "2001:db8::1"])),
+            [Step::Change("two".into(), address("203.0.113.3"))]
+        );
+        assert_eq!(
+            steps(&ours[..1], &want(&["203.0.113.1", "203.0.113.2"])),
+            [Step::Add("example.com".into(), address("203.0.113.2"))]
+        );
+        assert_eq!(
+            steps(&ours, &want(&["203.0.113.1", "2001:db8::1"])),
+            [Step::Remove("two".into())]
+        );
+        assert_eq!(steps(&ours, &BTreeMap::new()).len(), 3);
+        let tunnel = Record {
+            kind: "CNAME",
+            content: "a.cfargotunnel.com".into(),
+            proxied: Some(true),
+        };
+        let mut plain = found("one", "CNAME", "a.cfargotunnel.com");
+        assert!(tunnel.is(&plain));
+        plain["proxied"] = false.into();
+        assert!(!tunnel.is(&plain));
     }
 
     #[test]

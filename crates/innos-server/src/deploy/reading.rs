@@ -40,6 +40,22 @@ pub const FEATURES: &[Feature] = &[
         name: "h2c",
         used: |spec| spec.services.values().any(|s| s.h2c),
     },
+    Feature {
+        name: "paths",
+        used: |spec| spec.routes().keys().any(|address| address.contains('/')),
+    },
+    Feature {
+        name: "wildcards",
+        used: |spec| spec.routes().keys().any(|address| address.starts_with('*')),
+    },
+    Feature {
+        name: "shared-domains",
+        used: |spec| !spec.shares.is_empty(),
+    },
+    Feature {
+        name: "dns",
+        used: |spec| spec.services.values().any(|s| s.dns.is_some()),
+    },
 ];
 
 pub const STACKED_COPIES: &str = "stacked-copies";

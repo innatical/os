@@ -1,3 +1,4 @@
+pub mod address;
 mod backups;
 pub mod container;
 pub mod disks;
@@ -41,6 +42,8 @@ pub struct Spec {
     pub jobs: BTreeMap<String, JobSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shares: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +81,8 @@ pub struct ServiceSpec {
     pub logins: BTreeMap<String, Grant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<room::Needs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -252,6 +257,87 @@ impl Spec {
             .collect()
     }
 
+    pub fn uses_host(&self, host: &str) -> bool {
+        self.on_host(host).next().is_some()
+    }
+
+    fn on_host<'a>(&'a self, host: &'a str) -> impl Iterator<Item = (&'a String, &'a ServiceSpec)> {
+        self.services
+            .iter()
+            .filter(move |(_, s)| s.domains.iter().any(|d| address::host(d) == host))
+    }
+
+    pub fn dns_for<'a>(&'a self, host: &'a str) -> Option<(&'a str, &'a str)> {
+        self.on_host(host)
+            .find_map(|(name, service)| Some((name.as_str(), service.dns.as_deref()?)))
+    }
+
+    pub fn tunnel_for<'a>(&'a self, host: &'a str) -> Option<&'a str> {
+        self.on_host(host)
+            .find(|(_, service)| service.tunnel.is_some())
+            .map(|(name, _)| name.as_str())
+    }
+
+    fn may_share(&self, project: &str, host: &str) -> bool {
+        self.shares
+            .get(project)
+            .is_some_and(|hosts| hosts.iter().any(|shared| address::covers(shared, host)))
+    }
+
+    fn domain_problems(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        let used: Vec<(&str, Option<&str>, &str)> = self
+            .services
+            .iter()
+            .flat_map(|(name, service)| {
+                let project = self.project_of(name);
+                service
+                    .domains
+                    .iter()
+                    .map(move |domain| (address::host(domain), project, name.as_str()))
+            })
+            .collect();
+        for (host, project, name) in &used {
+            let Some(project) = project else {
+                continue;
+            };
+            let clash = used.iter().find(|(other, owner, _)| {
+                *owner != Some(*project)
+                    && (address::covers(other, host) || address::covers(host, other))
+            });
+            if let Some((other, owner, _)) = clash
+                && !self.may_share(project, host)
+            {
+                let owner = owner.map_or("the cluster file".to_owned(), |o| format!("the {o} project"));
+                problems.push(Problem::service(
+                    name,
+                    format!(
+                        "{host} overlaps with {other} in {owner}. To let them share it, add shares = [\"{host}\"] to [projects.{project}] in the cluster file."
+                    ),
+                ));
+            }
+        }
+        let mut published: BTreeMap<&str, (Option<&str>, bool, &str)> = BTreeMap::new();
+        for (host, project, name) in &used {
+            let service = &self.services[*name];
+            for (tunnel, secret) in [(true, &service.tunnel), (false, &service.dns)] {
+                let Some(secret) = secret else {
+                    continue;
+                };
+                let way = (*project, tunnel, secret.as_str());
+                if *published.entry(*host).or_insert(way) != way {
+                    problems.push(Problem::service(
+                        name,
+                        format!(
+                            "{host} can only be published in one way. Set either tunnel or dns for it, in one project."
+                        ),
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
     pub fn from_repo(&self) -> Vec<&str> {
         self.services
             .iter()
@@ -355,6 +441,8 @@ pub fn github_trust(root: &str) -> Option<GithubTrust> {
 struct RawProject {
     #[serde(default)]
     members: BTreeSet<String>,
+    #[serde(default)]
+    shares: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -400,6 +488,7 @@ struct RawService {
     #[serde(default)]
     domains: Vec<String>,
     tunnel: Option<String>,
+    dns: Option<String>,
     #[serde(default)]
     databases: RawUses,
     image: Option<String>,
@@ -506,6 +595,7 @@ impl RawService {
             secrets: self.secrets,
             domains: self.domains,
             tunnel: self.tunnel,
+            dns: self.dns,
             databases: self.databases,
             reached_by: self.reached_by,
             numbered: self.numbered,
@@ -990,9 +1080,20 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
         ));
     }
     let mut projects = BTreeMap::new();
-    for (name, RawProject { members }) in file.projects {
+    let mut shares: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, project) in file.projects {
+        for host in project.shares {
+            let host = host.trim().to_lowercase();
+            if address::valid_host(&host) {
+                shares.entry(name.clone()).or_default().insert(host);
+            } else {
+                problems.push(Problem::file(format!(
+                    "{host} in the shares of {name} isn't a domain. List domains without a path, like example.com or *.example.com."
+                )));
+            }
+        }
         if crate::services::valid_name(&name) {
-            projects.insert(name, members);
+            projects.insert(name, project.members);
         } else {
             problems.push(Problem::file(format!(
                 "{name} isn't a valid project name. Use lowercase letters, numbers and dashes."
@@ -1004,20 +1105,33 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
         servers,
         jobs,
         projects,
+        shares,
     };
-    let mut tokens: BTreeMap<Option<&str>, &str> = BTreeMap::new();
+    let mut tokens: BTreeMap<(Option<&str>, &str), &str> = BTreeMap::new();
     for (name, service) in &spec.services {
-        if let Some(secret) = &service.tunnel
-            && tokens
-                .insert(spec.project_of(name), secret)
+        let mut differs = |kind, secret| {
+            tokens
+                .insert((spec.project_of(name), kind), secret)
                 .is_some_and(|other| other != secret)
+        };
+        if let Some(secret) = &service.tunnel
+            && differs("tunnel", secret.as_str())
         {
             problems.push(Problem::service(
                 name,
                 "Each project has one tunnel, so its services must use the same secret for it.",
             ));
         }
+        if let Some(secret) = &service.dns
+            && differs("dns", secret.as_str())
+        {
+            problems.push(Problem::service(
+                name,
+                "Each project has one DNS token, so its services must use the same secret for dns.",
+            ));
+        }
     }
+    problems.extend(spec.domain_problems());
     if problems.is_empty() {
         Ok(spec)
     } else {
@@ -1188,37 +1302,33 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     for message in secret_problems(&raw.secrets) {
         problem(&message);
     }
-    let mut domains: Vec<String> = raw
-        .domains
-        .iter()
-        .map(|d| d.trim().to_lowercase())
-        .collect();
-    for domain in &domains {
-        if !valid_domain(domain) {
-            problem(&format!(
-                "{domain} isn't a domain name, like app.example.com."
-            ));
+    let mut domains = Vec::new();
+    for domain in &raw.domains {
+        match address::read(domain) {
+            Ok(address) => domains.push(address),
+            Err(message) => problem(&message),
         }
     }
     domains.sort();
     domains.dedup();
-    let tunnel = match raw.tunnel.as_deref() {
-        None => None,
-        Some(value) => match value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
-            Some(secret) if valid_secret(secret) => {
-                if domains.is_empty() {
-                    problem("A tunnel publishes the service's domains, so list them in domains.");
-                }
-                Some(secret.to_owned())
-            }
-            _ => {
-                problem(
-                    "Set tunnel to the secret holding a Cloudflare API token, like \"${CLOUDFLARE_TOKEN}\".",
-                );
-                None
-            }
-        },
+    let mut token = |key: &str, value: Option<String>| {
+        let value = value?;
+        let secret = value.strip_prefix("${").and_then(|v| v.strip_suffix('}'));
+        let Some(secret) = secret.filter(|secret| valid_secret(secret)) else {
+            problem(&format!(
+                "Set {key} to the secret holding a Cloudflare API token, like \"${{CLOUDFLARE_TOKEN}}\"."
+            ));
+            return None;
+        };
+        if raw.domains.is_empty() {
+            problem(&format!(
+                "{key} publishes the service's domains, so list them in domains."
+            ));
+        }
+        Some(secret.to_owned())
     };
+    let tunnel = token("tunnel", raw.tunnel);
+    let dns = token("dns", raw.dns);
     let h2c = match raw.protocol.as_deref() {
         None | Some("http") => false,
         Some("h2c") => {
@@ -1268,6 +1378,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             surge: stateless && !raw.numbered && raw.surge != Some(false),
             logins: BTreeMap::new(),
             tunnel,
+            dns,
             needs,
             disks,
             h2c,
@@ -2593,6 +2704,85 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn on(name: &str, domain: &str, more: &str) -> String {
+        format!("[services.{name}]\nimage = 'a'\nport = 80\ndomains = ['{domain}']\n{more}\n")
+    }
+
+    #[test]
+    fn services_split_a_domain_by_path() {
+        let spec = parse_toml(&(on("web", "Example.com", "") + &on("api", "example.com/api/", "")))
+            .unwrap();
+        assert_eq!(spec.routes()["example.com"], "web");
+        assert_eq!(spec.routes()["example.com/api"], "api");
+        assert!(spec.uses_host("example.com") && !spec.uses_host("example.com/api"));
+        let same = on("web", "example.com/api", "") + &on("api", "example.com/api/", "");
+        let problems = parse_toml(&same).unwrap_err();
+        assert_eq!(problems[0].message, "example.com/api is already used by api.");
+        assert!(reading::needs(&spec).contains("paths"));
+        assert!(!reading::needs(&parse_toml(&on("web", "example.com", "")).unwrap()).contains("paths"));
+    }
+
+    #[test]
+    fn projects_share_a_domain_only_when_the_cluster_file_says_so() {
+        let file = |root: &str, shop: &str, blog: &str| {
+            let projects = BTreeMap::from([
+                ("shop".to_owned(), on("web", shop, "")),
+                ("blog".to_owned(), on("posts", blog, "")),
+            ]);
+            parse_toml(&merge(root, &projects).unwrap())
+        };
+        for (shop, blog) in [
+            ("example.com", "example.com/blog"),
+            ("app.example.com", "*.example.com"),
+            ("*.example.com/a", "*.example.com/b"),
+        ] {
+            assert_eq!(file("", shop, blog).unwrap_err().len(), 2, "{shop} {blog}");
+        }
+        assert!(file("", "example.com", "*.example.com").is_ok());
+        assert!(file("", "example.com", "blog.example.com").is_ok());
+
+        let one = "[projects.blog]\nshares = ['example.com']\n";
+        let problems = file(one, "example.com", "example.com/blog").unwrap_err();
+        assert_eq!(
+            problems[0].message,
+            "example.com overlaps with example.com in the blog project. To let them share it, add shares = [\"example.com\"] to [projects.shop] in the cluster file."
+        );
+        let both = format!("{one}[projects.shop]\nshares = ['Example.com']\n");
+        let spec = file(&both, "example.com", "example.com/blog").unwrap();
+        assert!(reading::needs(&spec).contains("shared-domains"));
+
+        let cluster = on("main", "example.com", "");
+        assert!(file(&cluster, "shop.com", "example.com/blog").is_err());
+        assert!(file(&format!("{one}{cluster}"), "shop.com", "example.com/blog").is_ok());
+        assert!(parse_toml("[projects.blog]\nshares = ['example.com/blog']\n").is_err());
+        let own = BTreeMap::from([("shop".to_owned(), "[projects.shop]\nshares = ['a.com']\n".to_owned())]);
+        assert!(merge("", &own).is_err());
+    }
+
+    #[test]
+    fn a_domain_is_published_in_one_way() {
+        let spec = parse_toml(&on("web", "*.example.com", "dns = '${CF}'")).unwrap();
+        assert_eq!(spec.services["web"].dns.as_deref(), Some("CF"));
+        let needs = reading::needs(&spec);
+        assert!(needs.contains("dns") && needs.contains("wildcards"));
+        for bad in [
+            on("web", "example.com", "dns = 'plain'"),
+            on("web", "example.com", "dns = '${CF}'\ntunnel = '${CF}'"),
+            on("web", "example.com", "dns = '${CF}'") + &on("api", "example.com/api", "tunnel = '${CF}'"),
+            on("web", "example.com", "dns = '${ONE}'") + &on("api", "other.com", "dns = '${TWO}'"),
+            "[services.web]\nimage = 'a'\ndns = '${CF}'\n".to_owned(),
+        ] {
+            assert!(parse_toml(&bad).is_err(), "{bad}");
+        }
+        for good in [
+            on("web", "example.com", "dns = '${CF}'") + &on("api", "example.com/api", "dns = '${CF}'"),
+            on("web", "example.com", "dns = '${CF}'") + &on("api", "example.com/api", ""),
+            on("web", "example.com", "dns = '${CF}'") + &on("api", "other.com", "tunnel = '${CF}'"),
+        ] {
+            assert!(parse_toml(&good).is_ok(), "{good}");
+        }
     }
 
     #[test]

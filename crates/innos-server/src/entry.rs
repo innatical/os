@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::Infallible,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -39,7 +39,8 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::{
     cluster::{Certificate, Keys, TRAFFIC_KEY, TrafficChange, TrafficState, certificate_context},
-    mesh,
+    deploy::{Spec, address},
+    dns, mesh,
 };
 use innos::error::{AppError, Result};
 
@@ -54,6 +55,7 @@ const EVERY: Duration = Duration::from_secs(5);
 const CHALLENGE: &str = "/.well-known/acme-challenge/";
 const RENEW_WITHIN: u64 = 30 * 24 * 60 * 60;
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const RECORDS_SETTLE: Duration = Duration::from_secs(60);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const FIRST_REQUEST: Duration = Duration::from_secs(30);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -78,15 +80,18 @@ struct Route {
     h2c: bool,
 }
 
+type Paths = BTreeMap<String, Route>;
+
 #[derive(Default)]
 pub struct Front {
-    routes: RwLock<BTreeMap<String, Route>>,
+    routes: RwLock<BTreeMap<String, Paths>>,
     certs: RwLock<HashMap<String, (u64, Arc<CertifiedKey>)>>,
     turns: Mutex<HashMap<String, Arc<AtomicUsize>>>,
     problem: RwLock<Option<String>>,
     listening: AtomicBool,
     issuing: Mutex<BTreeMap<String, Issuing>>,
     failed: Mutex<HashMap<String, Instant>>,
+    pointed: Mutex<HashMap<String, Instant>>,
     busy: AtomicBool,
     cloudflare: Arc<crate::cloudflare::Ranges>,
 }
@@ -145,9 +150,47 @@ impl Front {
             .clone()
     }
 
-    fn has_cert(&self, host: &str) -> bool {
-        self.certs.read().unwrap().contains_key(host)
+    fn cert(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        let certs = self.certs.read().unwrap();
+        by_host(host, |name| certs.get(name)).map(|(_, key)| key.clone())
     }
+
+    fn has_cert(&self, host: &str) -> bool {
+        self.cert(host).is_some()
+    }
+
+    fn route(&self, host: &str, path: &str) -> std::result::Result<Route, StatusCode> {
+        let routes = self.routes.read().unwrap();
+        let paths = by_host(host, |name| routes.get(name)).ok_or(StatusCode::NOT_FOUND)?;
+        if paths.len() == 1
+            && let Some(only) = paths.get("")
+        {
+            return Ok(only.clone());
+        }
+        let clean = address::clean(path).ok_or(StatusCode::BAD_REQUEST)?;
+        address::longest(paths, &clean)
+            .cloned()
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+
+    pub(crate) fn point(&self, hosts: &BTreeSet<String>) {
+        let mut pointed = self.pointed.lock().unwrap();
+        pointed.retain(|host, _| hosts.contains(host));
+        for host in hosts {
+            pointed.entry(host.clone()).or_insert_with(Instant::now);
+        }
+    }
+
+    fn has_settled(&self, host: &str) -> bool {
+        let pointed = self.pointed.lock().unwrap();
+        pointed
+            .get(host)
+            .is_some_and(|since| since.elapsed() >= RECORDS_SETTLE)
+    }
+}
+
+fn by_host<'a, T>(host: &str, get: impl Fn(&str) -> Option<&'a T>) -> Option<&'a T> {
+    get(host).or_else(|| get(&address::wildcard_for(host)?))
 }
 
 pub async fn status(server: &Hosted) -> Status {
@@ -175,13 +218,7 @@ impl std::fmt::Debug for Resolver {
 
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let name = hello.server_name()?.to_ascii_lowercase();
-        self.0
-            .certs
-            .read()
-            .unwrap()
-            .get(&name)
-            .map(|(_, key)| key.clone())
+        self.0.cert(&hello.server_name()?.to_ascii_lowercase())
     }
 }
 
@@ -252,6 +289,7 @@ pub async fn keep_entry(server: Node) {
         move || watched.listening.load(Ordering::Relaxed),
     ));
     tokio::spawn(crate::project_tunnels::keep(server.clone()));
+    tokio::spawn(dns::keep(server.clone()));
     let mut listeners = Listeners::default();
     loop {
         if let Err(error) = tick(&server, &front, &mut listeners).await {
@@ -268,20 +306,18 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     let keys = traffic_keys(server).await.unwrap_or_default();
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let spec = server.cluster.read_deploy(&state).or_default();
-    let mut routes: BTreeMap<String, Route> = traffic
-        .sites
-        .iter()
-        .map(|(domain, site)| {
-            let route = Route {
-                service: site.service.clone(),
-                port: Some(site.port),
-                server: Some(site.server),
-                h2c: false,
-            };
-            (domain.clone(), route)
-        })
-        .collect();
-    routes.extend(spec.routes().into_iter().map(|(domain, service)| {
+    let mut routes: BTreeMap<String, Paths> = BTreeMap::new();
+    for (domain, site) in &traffic.sites {
+        let route = Route {
+            service: site.service.clone(),
+            port: Some(site.port),
+            server: Some(site.server),
+            h2c: false,
+        };
+        let paths = routes.entry(domain.clone()).or_default();
+        paths.insert(String::new(), route);
+    }
+    for (domain, service) in spec.routes() {
         let declared = spec.services.get(&service).and_then(|a| a.port());
         let h2c = spec.services.get(&service).is_some_and(|a| a.h2c);
         let port = declared.or_else(|| port_for(state.ports.get(&service)));
@@ -291,9 +327,16 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
             server: None,
             h2c,
         };
-        (domain, route)
-    }));
-    *front.routes.write().unwrap() = routes.clone();
+        let (host, path) = address::split(&domain);
+        let paths = routes.entry(host.to_owned()).or_default();
+        paths.insert(path.to_owned(), route);
+    }
+    let domains: Vec<String> = routes
+        .keys()
+        .filter(|host| spec.tunnel_for(host).is_none())
+        .cloned()
+        .collect();
+    *front.routes.write().unwrap() = routes;
     refresh_certs(front, &traffic, &keys);
 
     let me = server.cluster.me().await;
@@ -366,14 +409,13 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
         let server = server.clone();
         let front = front.clone();
         let certifying = traffic.entries.values().any(|e| e.ports);
-        let domains: Vec<String> = routes.keys().cloned().collect();
         tokio::spawn(async move {
             let _busy = Busy(front.clone());
             if let Err(error) = reseal(&server).await {
                 tracing::warn!(%error, "sealing the cluster's traffic secrets");
             }
             if certifying {
-                certify(&server, &front, &domains).await;
+                certify(&server, &front, &spec, &domains).await;
             }
         });
     }
@@ -502,7 +544,7 @@ async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Ki
     }
 }
 
-/// One visitor's open connections to services, by domain.
+/// One visitor's open connections to services.
 #[derive(Default)]
 struct Upstreams {
     http1: Mutex<HashMap<String, Vec<client::conn::http1::SendRequest<Body>>>>,
@@ -510,29 +552,29 @@ struct Upstreams {
 }
 
 impl Upstreams {
-    fn idle(&self, host: &str) -> Option<client::conn::http1::SendRequest<Body>> {
+    fn idle(&self, service: &str) -> Option<client::conn::http1::SendRequest<Body>> {
         let mut held = self.http1.lock().unwrap();
-        let open = held.get_mut(host)?;
+        let open = held.get_mut(service)?;
         open.retain(|sender| !sender.is_closed());
         let at = open.iter().position(|sender| sender.is_ready())?;
         Some(open.swap_remove(at))
     }
 
-    fn keep(&self, host: &str, sender: client::conn::http1::SendRequest<Body>) {
+    fn keep(&self, service: &str, sender: client::conn::http1::SendRequest<Body>) {
         let mut held = self.http1.lock().unwrap();
-        let open = held.entry(host.to_owned()).or_default();
+        let open = held.entry(service.to_owned()).or_default();
         if open.len() < KEPT_OPEN {
             open.push(sender);
         }
     }
 
-    fn shared(&self, host: &str) -> Option<client::conn::http2::SendRequest<Body>> {
+    fn shared(&self, service: &str) -> Option<client::conn::http2::SendRequest<Body>> {
         let held = self.http2.lock().unwrap();
-        held.get(host).filter(|sender| !sender.is_closed()).cloned()
+        held.get(service).filter(|sender| !sender.is_closed()).cloned()
     }
 
-    fn share(&self, host: &str, sender: client::conn::http2::SendRequest<Body>) {
-        self.http2.lock().unwrap().insert(host.to_owned(), sender);
+    fn share(&self, service: &str, sender: client::conn::http2::SendRequest<Body>) {
+        self.http2.lock().unwrap().insert(service.to_owned(), sender);
     }
 }
 
@@ -670,12 +712,12 @@ async fn handle(
     let Some(host) = host_of(&request) else {
         return page(StatusCode::BAD_REQUEST, "No host");
     };
-    let route = front.routes.read().unwrap().get(&host).cloned();
-    let Some(route) = route else {
-        return page(
-            StatusCode::NOT_FOUND,
-            &format!("There's no service at {host}."),
-        );
+    let route = match front.route(&host, &path) {
+        Ok(route) => route,
+        Err(StatusCode::BAD_REQUEST) => {
+            return page(StatusCode::BAD_REQUEST, "That address can't have . or .. in its path.");
+        }
+        Err(status) => return page(status, &format!("There's no service at {host}.")),
     };
     if kind == Kind::Plain && front.has_cert(&host) {
         let target = request
@@ -705,6 +747,7 @@ async fn handle(
         route: &route,
         port,
         host: &host,
+        pool: format!("{service}:{port}:{:?}", route.server),
         upstreams,
     };
     match to.forward(request, visitor, secure, cloudflare).await {
@@ -751,6 +794,7 @@ struct To<'a> {
     route: &'a Route,
     port: u16,
     host: &'a str,
+    pool: String,
     upstreams: &'a Upstreams,
 }
 
@@ -857,11 +901,11 @@ impl To<'_> {
     }
 
     async fn send(&self, mut request: Request<Body>, upgrade: bool) -> Result<Response<Incoming>> {
-        while !upgrade && let Some(mut sender) = self.upstreams.idle(self.host) {
+        while !upgrade && let Some(mut sender) = self.upstreams.idle(&self.pool) {
             let sent = sender.try_send_request(request).await;
             match sent {
                 Ok(response) => {
-                    self.upstreams.keep(self.host, sender);
+                    self.upstreams.keep(&self.pool, sender);
                     return Ok(response);
                 }
                 Err(mut error) => match error.take_message() {
@@ -881,13 +925,13 @@ impl To<'_> {
             .await
             .map_err(AppError::internal)?;
         if !upgrade {
-            self.upstreams.keep(self.host, sender);
+            self.upstreams.keep(&self.pool, sender);
         }
         Ok(response)
     }
 
     async fn send_http2(&self, mut request: Request<Body>) -> Result<Response<Incoming>> {
-        if let Some(mut sender) = self.upstreams.shared(self.host) {
+        if let Some(mut sender) = self.upstreams.shared(&self.pool) {
             let sent = sender.try_send_request(request).await;
             match sent {
                 Ok(response) => return Ok(response),
@@ -906,7 +950,7 @@ impl To<'_> {
             .await
             .map_err(AppError::internal)?;
         tokio::spawn(connection);
-        self.upstreams.share(self.host, sender.clone());
+        self.upstreams.share(&self.pool, sender.clone());
         sender.ready().await.map_err(AppError::internal)?;
         sender
             .send_request(request)
@@ -1047,7 +1091,7 @@ fn directory() -> String {
         .unwrap_or_else(|_| LetsEncrypt::Production.url().to_owned())
 }
 
-async fn certify(server: &Hosted, front: &Front, domains: &[String]) {
+async fn certify(server: &Hosted, front: &Front, spec: &Spec, domains: &[String]) {
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
     let keys = traffic_keys(server).await;
     let seal = server.cluster.seal_traffic().await;
@@ -1072,8 +1116,14 @@ async fn certify(server: &Hosted, front: &Front, domains: &[String]) {
         if waiting {
             continue;
         }
+        let first = !traffic.certificates.contains_key(domain);
+        let by_http = !domain.starts_with("*.");
+        if first && by_http && spec.dns_for(domain).is_some() && !front.has_settled(domain) {
+            front.note(domain, "waiting", None);
+            continue;
+        }
         front.note(domain, "issuing", None);
-        let issued = tokio::time::timeout(ISSUE_TIMEOUT, issue(server, domain))
+        let issued = tokio::time::timeout(ISSUE_TIMEOUT, issue(server, spec, domain))
             .await
             .unwrap_or_else(|_| Err(AppError::internal("Let's Encrypt took too long to answer.")));
         match issued {
@@ -1161,7 +1211,11 @@ async fn account(server: &Hosted) -> Result<Account> {
     Ok(account)
 }
 
-async fn issue(server: &Hosted, domain: &str) -> Result<Certificate> {
+async fn issue(server: &Hosted, spec: &Spec, domain: &str) -> Result<Certificate> {
+    let by_dns = match domain.starts_with("*.") {
+        true => Some(dns::Check::new(server, spec, domain).await.map_err(AppError::internal)?),
+        false => None,
+    };
     let account = account(server).await?;
     let identifiers = [Identifier::Dns(domain.to_owned())];
     let mut order = account
@@ -1182,6 +1236,15 @@ async fn issue(server: &Hosted, domain: &str) -> Result<Certificate> {
                             "Let's Encrypt won't check {domain} ({other:?})"
                         )));
                     }
+                }
+                if let Some(check) = &by_dns {
+                    let mut challenge = authorization
+                        .challenge(ChallengeType::Dns01)
+                        .ok_or_else(|| AppError::internal("Let's Encrypt didn't offer a DNS check"))?;
+                    let value = challenge.key_authorization().dns_value();
+                    check.answer(&value).await.map_err(AppError::internal)?;
+                    challenge.set_ready().await.map_err(acme)?;
+                    continue;
                 }
                 let mut challenge = authorization
                     .challenge(ChallengeType::Http01)
@@ -1204,9 +1267,11 @@ async fn issue(server: &Hosted, domain: &str) -> Result<Certificate> {
             .await
             .map_err(acme)?;
         if status != OrderStatus::Ready {
-            return Err(AppError::internal(format!(
-                "Let's Encrypt couldn't reach {domain} on port 80. Point it at an entry server with ports 80 and 443 open."
-            )));
+            return Err(AppError::internal(if by_dns.is_some() {
+                format!("Let's Encrypt couldn't find the DNS record that innaticalOS made to prove {domain} is yours.")
+            } else {
+                format!("Let's Encrypt couldn't reach {domain} on port 80. Point it at an entry server with ports 80 and 443 open.")
+            }));
         }
         let key = order.finalize().await.map_err(acme)?;
         let chain = order
@@ -1221,6 +1286,11 @@ async fn issue(server: &Hosted, domain: &str) -> Result<Certificate> {
             .cluster
             .traffic_change(TrafficChange::Challenge { token, value: None })
             .await;
+    }
+    if let Some(check) = &by_dns
+        && let Err(error) = check.clean_up().await
+    {
+        tracing::warn!(%error, domain, "removing a certificate check from DNS");
     }
     let (chain, key) = result?;
     let expires_at = CertificateDer::pem_slice_iter(chain.as_bytes())
@@ -1337,6 +1407,49 @@ mod tests {
             expires_at: 0,
             issued_at: 1,
         }
+    }
+
+    #[test]
+    fn exact_domains_and_long_paths_win() {
+        let front = Front::default();
+        let route = |service: &str| Route {
+            service: service.into(),
+            port: Some(80),
+            server: None,
+            h2c: false,
+        };
+        let paths = |services: &[(&str, &str)]| -> Paths {
+            services
+                .iter()
+                .map(|(path, service)| ((*path).to_owned(), route(service)))
+                .collect()
+        };
+        *front.routes.write().unwrap() = BTreeMap::from([
+            ("example.com".to_owned(), paths(&[("", "web"), ("/api", "api")])),
+            ("*.example.com".to_owned(), paths(&[("", "tenants")])),
+            ("app.example.com".to_owned(), paths(&[("/api", "api")])),
+        ]);
+        let at = |host, path| front.route(host, path).map(|r| r.service);
+        assert_eq!(at("example.com", "/apis").as_deref(), Ok("web"));
+        assert_eq!(at("example.com", "/api/users").as_deref(), Ok("api"));
+        assert_eq!(at("example.com", "/api/../admin"), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(at("acme.example.com", "/a/../b").as_deref(), Ok("tenants"));
+        assert_eq!(at("app.example.com", "/api").as_deref(), Ok("api"));
+        assert_eq!(at("app.example.com", "/"), Err(StatusCode::NOT_FOUND));
+        assert_eq!(at("a.b.example.com", "/"), Err(StatusCode::NOT_FOUND));
+    }
+
+    #[test]
+    fn a_wildcard_certificate_covers_one_level() {
+        let front = Front::default();
+        let mut traffic = TrafficState::default();
+        traffic
+            .certificates
+            .insert("*.example.com".into(), self_signed("*.example.com"));
+        refresh_certs(&front, &traffic, &Keys::default());
+        assert!(front.has_cert("app.example.com"));
+        assert!(!front.has_cert("example.com"));
+        assert!(!front.has_cert("a.b.example.com"));
     }
 
     #[test]

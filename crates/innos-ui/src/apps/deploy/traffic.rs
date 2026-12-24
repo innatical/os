@@ -290,8 +290,11 @@ impl TrafficPage {
         let issuing = view
             .activity
             .as_ref()
-            .and_then(|a| a.issuing.get(&domain.domain));
-        if !needed {
+            .and_then(|a| a.issuing.get(domain.host()));
+        if let Some(problem) = &domain.problem {
+            return (problem.clone(), false);
+        }
+        if !needed || domain.through.as_deref() == Some("tunnel") {
             return ("Secured by Cloudflare".into(), true);
         }
         match issuing.map(|i| i.state.as_str()) {
@@ -323,7 +326,7 @@ impl TrafficPage {
         let failed = view.traffic.domains.iter().any(|d| {
             view.activity
                 .as_ref()
-                .and_then(|a| a.issuing.get(&d.domain))
+                .and_then(|a| a.issuing.get(d.host()))
                 .is_some_and(|i| i.state == "failed")
         });
         let retry = failed.then(|| {
@@ -415,7 +418,8 @@ impl TrafficPage {
                 );
             }
             section = section.child(rows);
-            if !public.is_empty() {
+            let by_hand = view.traffic.domains.iter().any(|d| d.through.is_none());
+            if !public.is_empty() && by_hand {
                 let targets = public
                     .iter()
                     .map(|e| format!("{} ({})", host(&e.address), e.name))

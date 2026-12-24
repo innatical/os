@@ -1443,6 +1443,16 @@ pub struct TrafficDomain {
     #[serde(default)]
     pub ports: Vec<u32>,
     pub certificate: Option<Certificate>,
+    #[serde(default)]
+    pub through: Option<String>,
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+impl TrafficDomain {
+    pub fn host(&self) -> &str {
+        self.domain.split('/').next().unwrap_or_default()
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]

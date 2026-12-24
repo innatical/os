@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    net::IpAddr,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -49,6 +50,8 @@ pub struct Hello {
     pub room: Option<Room>,
     #[serde(default)]
     pub machine: Option<Machine>,
+    #[serde(default)]
+    pub public: BTreeSet<IpAddr>,
 }
 
 #[derive(Default)]
@@ -89,7 +92,26 @@ impl Cluster {
             reads: Some(reads),
             room: Some(Room::here()),
             machine: disks::machine(),
+            public: crate::dns::here(),
         })
+    }
+
+    pub async fn public_addresses(&self) -> BTreeMap<u64, BTreeSet<IpAddr>> {
+        let mut found: BTreeMap<u64, BTreeSet<IpAddr>> = self
+            .heard
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, peer)| {
+                let (hello, at) = peer.hello.as_ref()?;
+                (at.elapsed() < ALIVE).then(|| (*id, hello.public.clone()))
+            })
+            .collect();
+        if let Some(me) = self.me().await {
+            found.insert(me, crate::dns::here());
+        }
+        found
     }
 
     pub async fn hardware(&self) -> BTreeMap<u64, (Option<Room>, Option<Machine>)> {

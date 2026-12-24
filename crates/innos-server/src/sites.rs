@@ -94,7 +94,7 @@ pub async fn claim(server: &Hosted, service: &str, domain: &str) -> Result<()> {
         return Err(crate::failed::unreadable());
     }
     let deployed = reading.or_default();
-    if taken_by_site || deployed.routes().contains_key(domain) {
+    if taken_by_site || deployed.uses_host(domain) {
         return Err(AppError::Api(StatusCode::CONFLICT, "domain_taken"));
     }
     Ok(())

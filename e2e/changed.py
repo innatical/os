@@ -23,7 +23,7 @@ RULES = [
     (SERVER + r"tests/|.*/live_tests\.rs", ""),
     (SERVER + r"src/(databases|services/(backups|chunks|policy|policies)|offsite/|provision|deploy/backups|api/backups|copies)", STORED),
     (SERVER + r"src/(lease|fence|cluster/lease)\.rs", "loss databases engines"),
-    (SERVER + r"src/(entry|sites|tls|cluster/traffic)\.rs", "domains"),
+    (SERVER + r"src/(dns|entry|project_tunnels|sites|tls|cluster/traffic|deploy/address)\.rs", "domains"),
     (SERVER + r"src/cluster/deploy\.rs", "deploys updates loss databases engines"),
     (SERVER + r"src/cluster/", "basics growth loss databases power"),
     (SERVER + r"src/(deploy/|api/)?jobs\.rs", "jobs"),

@@ -2098,15 +2098,28 @@ async fn traffic_json(
             .get(domain)
             .map(|c| json!({ "expires_at": c.expires_at, "issued_at": c.issued_at }))
     };
+    let tunnels = crate::project_tunnels::problems(state).await;
+    let records = crate::dns::problems(state).await;
     let mut domains: Vec<Value> = spec
         .routes()
         .into_iter()
         .map(|(domain, service)| {
+            let host = crate::deploy::address::host(&domain);
+            let key = |publisher| crate::project_tunnels::key_for(spec, publisher);
+            let (through, problem) = if let Some(publisher) = spec.tunnel_for(host) {
+                (Some("tunnel"), tunnels.get(&key(publisher)))
+            } else if let Some((publisher, _)) = spec.dns_for(host) {
+                (Some("dns"), records.get(&key(publisher)))
+            } else {
+                (None, None)
+            };
             json!({
                 "domain": domain,
                 "service": service,
                 "ports": deploy.ports.get(&service).cloned().unwrap_or_default(),
-                "certificate": certificate(&domain),
+                "certificate": certificate(host),
+                "through": through,
+                "problem": problem,
             })
         })
         .collect();

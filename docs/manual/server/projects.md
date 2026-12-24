@@ -74,6 +74,18 @@ It owns the names it uses inside them. Once `shop` uses the `shop` database in `
 
 Names of services, databases and jobs are shared too. A project can't replace something that belongs to the main file or to another project.
 
+A domain belongs to one project too, so a project can't take over part of another's site. If two of them should [split one by path](domains.md#splitting-a-domain-by-path), or one uses a wildcard that covers the other's domain, allow it for both in the main file:
+
+```toml
+[projects.shop]
+shares = ["example.com"]
+
+[projects.blog]
+shares = ["example.com"]
+```
+
+Only one of them can publish the domain with `dns` or `tunnel`.
+
 Each project has [a vault of its own](secrets.md) for secrets that several of its services need.
 
 ## Removing one

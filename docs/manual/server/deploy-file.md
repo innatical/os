@@ -54,7 +54,8 @@ env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 | --- | --- |
 | `port` | The port its page or API answers on |
 | `ports` | Any others |
-| `domains` | [Addresses on the internet](domains.md) |
+| `domains` | [Addresses on the internet](domains.md), like `example.com`, `example.com/api` or `*.example.com` |
+| `dns` | [Keeps those domains' DNS records](domains.md#letting-innaticalos-look-after-dns) in Cloudflare |
 | `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc) |
 | `tunnel` | Publishes those domains through Cloudflare |
 | `databases` | The [databases](databases.md) it can use |

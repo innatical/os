@@ -4825,7 +4825,26 @@ async fn marks_entry_servers_and_connects_a_tunnel() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["traffic"]["domains"][0]["domain"], "app.example.com");
     assert_eq!(reply["traffic"]["domains"][0]["service"], "web");
+    assert!(reply["traffic"]["domains"][0]["through"].is_null());
     assert_eq!(reply["traffic"]["entries"][0]["entry"], false);
+
+    let split = "[services.web]\nimage = \"y\"\nport = 8080\ndomains = [\"example.com\"]\ndns = \"${CF}\"\n\
+                 [services.api]\nimage = \"y\"\nport = 8080\ndomains = [\"Example.com/api/\"]\n";
+    let (status, reply) = a
+        .call("PUT", "/api/deploy", &token, json!({ "source": split }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let domains = reply["traffic"]["domains"].as_array().unwrap();
+    let shown: Vec<_> = domains
+        .iter()
+        .map(|d| (d["domain"].as_str().unwrap(), d["service"].as_str().unwrap()))
+        .collect();
+    assert_eq!(shown, [("example.com", "web"), ("example.com/api", "api")]);
+    assert!(domains.iter().all(|d| d["through"] == "dns"), "{reply}");
+    let (status, reply) = a
+        .call("PUT", "/api/deploy", &token, json!({ "source": source }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
 
     let (status, reply) = a
         .call(

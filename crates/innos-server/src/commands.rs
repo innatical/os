@@ -13,7 +13,7 @@ use innos::{
 
 use crate::port as front;
 
-pub const USAGE: &str = "usage: innos [--config <file>] [setup-code | fingerprint | use-local | use-cloud | connect-info | join <token> | version]
+pub const USAGE: &str = "usage: innos [--config <file>] [setup | fingerprint | use-local | use-cloud | connect-info | join <token> | version]
 
 Without a command, innos runs the server. Use inn for everything else.";
 
@@ -30,7 +30,7 @@ pub fn parse(args: Vec<String>) -> Result<(Command, Config), Failure> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = args.next().ok_or(USAGE)?.into(),
-            "setup-code" | "fingerprint" | "use-local" | "use-cloud" | "connect-info" => {
+            "setup" | "setup-code" | "fingerprint" | "use-local" | "use-cloud" | "connect-info" => {
                 command = Command::Run(arg)
             }
             "join" => command = Command::Join(args.next().ok_or(USAGE)?),

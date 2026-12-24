@@ -82,6 +82,14 @@ jobs:
       channel: ${{ needs.prepare.outputs.prerelease == 'true' && 'beta' || 'stable' }}
     secrets: inherit
 
+  e2e:
+    needs: prepare
+    if: needs.prepare.outputs.prerelease == 'false' && needs.prepare.outputs.server == 'true'
+    uses: ./.github/workflows/e2e.yml
+    permissions:
+      contents: read
+      id-token: write
+
   build:
     needs: [prepare, ui]
     if: ${{ !cancelled() && needs.prepare.outputs.archives == 'true' && (needs.ui.result == 'success' || needs.prepare.outputs.ui != 'true') }}
@@ -119,6 +127,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.client == 'true'
     runs-on: macos-15
+    environment: publish
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,12 +136,20 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default 1.100.0
       - run: version=${TAG#v} && packaging/set-version.sh "${version%%+*}"
       - run: packaging/release.sh
+      - uses: innatical/ship/setup@12c76d140583698f2b292d02e8da1e26173d83d9 # v0.2.0
+        with:
+          version: 0.3.0
+      - name: Load the Developer ID certificate
+        env:
+          INNSHIP_APPLE_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          INNSHIP_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: innship macos keychain
+      - name: Sign the client
+        run: packaging/sign-cli.sh target/dist/innos-cli-macos-*
       - name: Check the client runs
         run: |
-          mkdir "$RUNNER_TEMP/innos"
-          tar -xzf target/dist/innos-macos-aarch64.tar.gz -C "$RUNNER_TEMP/innos"
           version=${TAG#v}
-          test "$("$RUNNER_TEMP/innos/inn" version)" = "${version%%+*}"
+          test "$(target/dist/innos-cli-macos-aarch64 version)" = "${version%%+*}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
@@ -140,8 +157,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [prepare, build, macos]
-    if: ${{ !cancelled() && needs.prepare.outputs.server == 'true' && needs.build.result == 'success' && (needs.macos.result == 'success' || needs.prepare.outputs.client != 'true') }}
+    needs: [prepare, build, macos, e2e]
+    if: ${{ !cancelled() && needs.prepare.outputs.server == 'true' && needs.build.result == 'success' && (needs.e2e.result == 'success' || needs.prepare.outputs.prerelease == 'true') && (needs.macos.result == 'success' || needs.prepare.outputs.client != 'true') }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -161,7 +178,7 @@ jobs:
           merge-multiple: true
       - name: Reuse the unchanged macOS client
         if: needs.prepare.outputs.client_from
-        run: gh release download "$CLIENT_FROM" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'innos-macos-*'
+        run: gh release download "$CLIENT_FROM" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'innos-cli-macos-*'
         env:
           GH_TOKEN: ${{ github.token }}
           CLIENT_FROM: ${{ needs.prepare.outputs.client_from }}

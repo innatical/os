@@ -2027,7 +2027,7 @@ async fn deploy_view(state: &Hosted) -> Result<Value> {
         .deploy_state()
         .await
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
-    let (mut plan, items) = match crate::deploy::run::current(state).await? {
+    let (mut plan, items) = match crate::deploy::run::current_view(state).await? {
         Some(now) => {
             let tunnels = crate::project_tunnels::problems(state).await;
             (plan_json(&now.world, &now.plan), items_json(&now, &tunnels))
@@ -2628,6 +2628,7 @@ async fn service_rewind(
     Path(name): Path<String>,
     Json(body): Json<RewindTo>,
 ) -> Result<StatusCode> {
+    takes_writes(&state, &name).await?;
     let job = state.services.begin(&name, "restore")?;
     let remote = crate::offsite::remote(&state).await.ok().flatten();
     let work = async move { state.services.rewind(job, &name, body.at, remote).await };
@@ -2669,6 +2670,8 @@ struct RoleChange {
     server_id: u64,
     #[serde(default)]
     standbys: Vec<u64>,
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 async fn service_database_role(
@@ -2686,7 +2689,14 @@ async fn service_database_role(
     to_completion(async move {
         state
             .services
-            .database_role(&name, &action, &body.host, body.server_id, &body.standbys)
+            .database_role(
+                &name,
+                &action,
+                &body.host,
+                body.server_id,
+                &body.standbys,
+                body.generation,
+            )
             .await
     })
     .await?;
@@ -3486,14 +3496,40 @@ async fn back_up_service(
     respond(&headers, StatusCode::CREATED, work).await
 }
 
+pub(super) async fn takes_writes(state: &Hosted, name: &str) -> Result<()> {
+    let writer = state.cluster.deploy_state().await.and_then(|s| s.writers.get(name).map(|w| w.server));
+    let (Some(writer), Some(me)) = (writer, state.cluster.me().await) else {
+        return Ok(());
+    };
+    if writer == me || state.services.database(name).await.is_none() {
+        return Ok(());
+    }
+    let Some(view) = state.cluster.view().await? else {
+        return Ok(());
+    };
+    let up = view
+        .servers
+        .iter()
+        .find(|s| s.id == writer.to_string() && s.health == crate::cluster::Health::Up);
+    match up {
+        Some(server) => Err(crate::failed::not_the_writer(format!(
+            "This copy follows the one on {0}, so restoring it here would be undone. Restore it on {0} instead.",
+            server.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn restore_backup(
     State(state): State<AppState>,
     _: Admin,
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Result<StatusCode> {
+    takes_writes(&state, &name).await?;
     let job = state.services.begin(&name, "restore")?;
-    let work = async move { state.services.restore_backup(job, &name, &id).await };
+    let remote = crate::offsite::remote(&state).await.ok().flatten();
+    let work = async move { state.services.restore_backup(job, &name, &id, remote).await };
     respond(&headers, StatusCode::NO_CONTENT, work).await
 }
 

@@ -36,3 +36,12 @@ pub fn database_change(detail: String) -> AppError {
         shown: true,
     }
 }
+
+pub fn not_the_writer(detail: String) -> AppError {
+    AppError::Failed {
+        status: StatusCode::CONFLICT,
+        code: "not_the_writer",
+        detail,
+        shown: true,
+    }
+}

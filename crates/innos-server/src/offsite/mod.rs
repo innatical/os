@@ -102,8 +102,8 @@ impl Remote {
         self.path(&format!("logs/{}/", self.service(service)))
     }
 
-    pub fn log(&self, service: &str, file: &str) -> String {
-        format!("{}{}/{file}", self.logs(service), self.server)
+    pub fn log(&self, service: &str, identity: &str, file: &str, written: u64) -> String {
+        format!("{}{}.{identity}/{written}-{file}", self.logs(service), self.server)
     }
 
     pub async fn put_sealed(&self, key: &str, data: &[u8]) -> Result<(), String> {
@@ -119,10 +119,12 @@ impl Remote {
 
     pub async fn check(&self) -> Result<(), String> {
         let marker = self.path("key");
-        match self.get_opened(&marker).await {
-            Ok(Some(found)) if found == MARKER => Ok(()),
-            Ok(Some(_)) => Err("The bucket holds something innaticalOS doesn't recognise.".into()),
-            Ok(None) => self.put_sealed(&marker, MARKER).await,
+        let Some(sealed) = self.bucket.get(&marker).await? else {
+            return self.put_sealed(&marker, MARKER).await;
+        };
+        match self.key.open(&marker, &sealed) {
+            Ok(found) if found == MARKER => Ok(()),
+            Ok(_) => Err("The bucket holds something innaticalOS doesn't recognise.".into()),
             Err(_) => Err(
                 "This bucket already holds backups made with a different key. Enter that key's recovery key to use it."
                     .into(),
@@ -374,8 +376,9 @@ pub async fn keep_offsite(server: Node) {
     let mut checked = None;
     let mut uploaded_at = 0;
     let mut pruned_at = 0;
+    let mut behind = false;
     loop {
-        let nudged = tokio::select! {
+        behind |= tokio::select! {
             _ = tokio::time::sleep(TICK) => false,
             changed = backed_up.changed() => changed.is_ok(),
         };
@@ -384,10 +387,16 @@ pub async fn keep_offsite(server: Node) {
         };
         let mut problem = None;
         let now = innos::now();
-        if nudged || now.saturating_sub(uploaded_at) >= UPLOAD_EVERY {
+        if behind || now.saturating_sub(uploaded_at) >= UPLOAD_EVERY {
             match server.services.upload_offsite(&remote).await {
-                Ok(()) => uploaded_at = now,
-                Err(error) => problem = Some(error),
+                Ok(()) => {
+                    uploaded_at = now;
+                    behind = server.services.offsite.status().waiting > 0;
+                }
+                Err(error) => {
+                    behind = true;
+                    problem = Some(error);
+                }
             }
         }
         let leads = !server.cluster.in_cluster() || server.cluster.leading().await;
@@ -521,7 +530,7 @@ mod tests {
         assert!(backup.ends_with("/1700000000000"));
         assert!(
             remote
-                .log("billing", "000000010000000000000003")
+                .log("billing", "7", "000000010000000000000003", 1_700_000_000)
                 .starts_with(&remote.logs("billing"))
         );
         assert_ne!(remote.chunk("aa"), remote.chunk("bb"));
@@ -605,7 +614,8 @@ mod tests {
         let remote = remote_at(&endpoint, 1);
         remote.check().await.unwrap();
         remote.check().await.unwrap();
-        assert!(remote_at(&endpoint, 2).check().await.is_err());
+        assert!(remote_at(&endpoint, 2).check().await.unwrap_err().contains("different key"));
+        assert!(!remote_at("http://127.0.0.1:1", 1).check().await.unwrap_err().contains("different key"));
         let key = remote.chunk("abc");
         remote.put_sealed(&key, b"data").await.unwrap();
         assert_ne!(objects.lock().unwrap()[&key], b"data");

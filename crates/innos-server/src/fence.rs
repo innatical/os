@@ -75,7 +75,7 @@ pub async fn keep_fenced(server: Node) {
                 .is_some_and(|servers| servers.iter().any(|id| *id != me))
         };
         if frozen {
-            for name in local_databases(&server).await {
+            for name in local_databases(&server, &writers).await {
                 if elsewhere(&name) {
                     fence(&server, &name, true, Why::Frozen).await;
                 }
@@ -105,7 +105,7 @@ pub async fn keep_fenced(server: Node) {
         if since.elapsed() < FENCE_AFTER {
             continue;
         }
-        for name in local_databases(&server).await {
+        for name in local_databases(&server, &writers).await {
             let first = match fenced.get(&name) {
                 None => true,
                 Some(None) => continue,
@@ -131,15 +131,18 @@ pub async fn keep_fenced(server: Node) {
     }
 }
 
-async fn local_databases(server: &Node) -> Vec<String> {
+async fn local_databases(server: &Node, writers: &BTreeMap<String, u64>) -> Vec<String> {
     let Ok(services) = server.services.list().await else {
         return Vec::new();
     };
-    services
-        .into_iter()
-        .filter(|service| service.is_up())
-        .map(|service| service.name().to_owned())
-        .collect()
+    let mut found = Vec::new();
+    for service in services.into_iter().filter(|service| service.is_up()) {
+        let name = service.name();
+        if writers.contains_key(name) || server.services.database(name).await.is_some() {
+            found.push(name.to_owned());
+        }
+    }
+    found
 }
 
 async fn fence(server: &Node, name: &str, first: bool, why: Why) -> Option<bool> {

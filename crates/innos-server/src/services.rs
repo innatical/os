@@ -49,6 +49,8 @@ const CLOSED_FILE: &str = "innos.closed.yaml";
 const MESH_FILE: &str = "innos.mesh.yaml";
 pub const MESH_NETWORK: &str = "innos-mesh";
 pub const SERVICE_NETWORK: &str = "innos-svc-";
+const FOLDER_FILE: &str = "innos.folder";
+const GENERATION_FILE: &str = "innos.generation";
 const PREVIOUS_FILE: &str = "innos.previous.yaml";
 const REGISTRY_DIR: &str = "innos.docker";
 const MIN_FREE: u64 = 2_000_000_000;
@@ -56,6 +58,7 @@ const SETTLE_POLL: Duration = Duration::from_secs(2);
 const PORTS: [std::ops::RangeInclusive<u16>; 2] = [8080..=8099, 20000..=29999];
 const PROJECT_LABEL: &str = "com.docker.compose.project";
 const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const COPY_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Serialize)]
@@ -585,9 +588,10 @@ impl Services {
                 &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
             )
             .await?;
-        let stats = database
+        let mut stats = database
             .parse_stats(&String::from_utf8_lossy(&output))
             .ok_or_else(|| crate::failed::compose("the database didn't answer".into()))?;
+        stats.generation = self.generation(name).await;
         Ok(Some((database, stats)))
     }
 
@@ -597,6 +601,49 @@ impl Services {
             &["exec", "-T", crate::databases::SERVICE, "sh", "-c", script],
         )
         .await
+    }
+
+    async fn generation(&self, name: &str) -> Option<u64> {
+        let path = self.service_dir(name).ok()?.join(GENERATION_FILE);
+        fs::read_to_string(path).await.ok()?.trim().parse().ok()
+    }
+
+    async fn set_generation(&self, name: &str, generation: Option<u64>) -> Result<()> {
+        let path = self.service_dir(name)?.join(GENERATION_FILE);
+        if fs::try_exists(&path).await? {
+            fs::remove_file(&path).await?;
+        }
+        match generation {
+            Some(generation) => Ok(write_private(&path, &generation.to_string()).await?),
+            None => Ok(()),
+        }
+    }
+
+    async fn change_admin(
+        &self,
+        name: &str,
+        from: &crate::databases::Admin,
+        to: &crate::databases::Admin,
+    ) -> Result<()> {
+        let (script, input) = from.change(to);
+        let (ok, text) = self
+            .database_feed_within(name, &["sh", "-c", &script], &input, Duration::from_secs(120))
+            .await?;
+        if !ok {
+            return Err(crate::failed::compose(format!(
+                "changing the database's password: {}",
+                text.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn forget_old_admin(&self, name: &str, admin: &crate::databases::Admin) {
+        if let Some(script) = admin.forget_old()
+            && let Err(error) = self.database_exec(name, &script).await
+        {
+            tracing::warn!(%error, service = name, "dropping the database's old password");
+        }
     }
 
     pub async fn database_accounts(
@@ -639,6 +686,7 @@ impl Services {
         host: &str,
         server_id: u64,
         standbys: &[u64],
+        generation: Option<u64>,
     ) -> Result<()> {
         self.service_dir(name)?;
         let database = self
@@ -678,6 +726,7 @@ impl Services {
                     saved?;
                 }
                 self.follow_now(name, &database, host, server_id).await?;
+                self.set_generation(name, generation).await?;
             }
             _ => return Err(AppError::Api(StatusCode::NOT_FOUND, "unknown_action")),
         }
@@ -1019,7 +1068,15 @@ impl Services {
                 self.database_exec(name, &script).await?;
             }
             crate::databases::Seed::Restarting { first, then } => {
-                let _ = self.database_exec(name, &first).await;
+                let part = crate::databases::SERVICE;
+                let copied = self
+                    .compose_copy(name, &["exec", "-T", part, "sh", "-c", &first])
+                    .await;
+                if let Err(AppError::Failed { detail, .. }) = &copied
+                    && detail.contains("copying refused")
+                {
+                    copied?;
+                }
                 let ready = database.ready_script();
                 let started = Instant::now();
                 loop {
@@ -1039,7 +1096,7 @@ impl Services {
                 self.compose(name, &["stop", crate::databases::SERVICE])
                     .await?;
                 let seeded = self
-                    .compose_output(
+                    .compose_copy(
                         name,
                         &[
                             "run",
@@ -1489,6 +1546,14 @@ impl Services {
         if let Some(refused) = crate::databases::Database::change_refused(&previous, compose) {
             return Err(crate::failed::database_change(refused));
         }
+        let admin = crate::databases::Admin::of(&previous)
+            .zip(crate::databases::Admin::of(compose))
+            .filter(|(from, to)| from != to);
+        if let Some((from, to)) = &admin
+            && from.engine == crate::databases::Engine::Mysql
+        {
+            self.change_admin(name, from, to).await?;
+        }
         fs::remove_file(&path).await?;
         write_private(&path, compose).await?;
         let applied = async {
@@ -1505,7 +1570,17 @@ impl Services {
             }
             self.compose(name, &["up", "--detach", "--build", "--remove-orphans"])
                 .await?;
-            self.settle(job, name).await
+            self.settle(job, name).await?;
+            match &admin {
+                Some((from, to)) if from.engine == crate::databases::Engine::Postgres => {
+                    self.change_admin(name, from, to).await
+                }
+                Some((_, to)) => {
+                    self.forget_old_admin(name, to).await;
+                    Ok(())
+                }
+                None => Ok(()),
+            }
         }
         .await;
         if applied.is_err() {
@@ -1664,7 +1739,16 @@ impl Services {
             if delete_volumes {
                 args.push("--volumes");
             }
+            let volumes = match delete_volumes {
+                true => self.volumes_to_delete(name).await,
+                false => Vec::new(),
+            };
             self.compose(name, &args).await?;
+            for volume in volumes {
+                if let Err(error) = self.docker(&["volume", "rm", "--force", &volume]).await {
+                    tracing::warn!(%error, service = name, volume, "deleting a volume");
+                }
+            }
             self.forget_network(name).await;
             fs::remove_dir_all(&dir).await?;
             if delete_volumes {
@@ -1940,6 +2024,10 @@ impl Services {
             .map_err(|_| crate::failed::compose("docker compose timed out".into()))?
     }
 
+    async fn compose_copy(&self, name: &str, args: &[&str]) -> Result<Vec<u8>> {
+        output_within(self.compose_command(name, args).await?, COPY_TIMEOUT).await
+    }
+
     async fn compose_output(&self, name: &str, args: &[&str]) -> Result<Vec<u8>> {
         output(self.compose_command(name, args).await?).await
     }
@@ -1976,8 +2064,12 @@ impl Services {
     }
 }
 
-async fn output(mut command: Command) -> Result<Vec<u8>> {
-    let output = timeout(TIMEOUT, command.output())
+async fn output(command: Command) -> Result<Vec<u8>> {
+    output_within(command, TIMEOUT).await
+}
+
+async fn output_within(mut command: Command, wait: Duration) -> Result<Vec<u8>> {
+    let output = timeout(wait, command.output())
         .await
         .map_err(|_| crate::failed::compose("docker compose timed out".into()))??;
     if output.status.success() {

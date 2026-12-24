@@ -238,7 +238,7 @@ impl Api {
 
     pub async fn rewind(&self, name: &str, server: &str, at: i64) -> Result<Value> {
         self.call(
-            http_client::Method::POST,
+            http::Method::POST,
             &self.on(
                 Some(server),
                 &format!("/services/{}/database/rewind", encode(name)),
@@ -264,7 +264,7 @@ impl Api {
 
     pub async fn back_up_on(&self, name: &str, server: &str) -> Result<Value> {
         self.call(
-            http_client::Method::POST,
+            http::Method::POST,
             &self.on(Some(server), &format!("/services/{name}/backups")),
             Some(json!({})),
             true,
@@ -274,7 +274,7 @@ impl Api {
 
     pub async fn restore_on(&self, backup: &Backup, server: &str) -> Result<Value> {
         self.call(
-            http_client::Method::POST,
+            http::Method::POST,
             &self.on(
                 Some(server),
                 &format!("/services/{}/backups/{}/restore", backup.service, backup.id),

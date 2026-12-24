@@ -3098,6 +3098,7 @@ dependencies = [
  "anyhow",
  "futures",
  "gpui_http_client",
+ "http",
  "innos-seal",
  "serde",
  "serde_json",

@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct User {
     pub id: String,
     pub username: String,
     pub role: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Status {
     pub mode: String,
     #[serde(default)]
@@ -27,7 +27,7 @@ pub struct Status {
     pub cluster: Option<ClusterSummary>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct ClusterSummary {
     #[serde(default)]
     pub name: String,
@@ -39,13 +39,13 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub used: u64,
     pub total: u64,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct System {
     pub version: String,
     pub hostname: Option<String>,
@@ -74,7 +74,7 @@ impl StatsRange {
     }
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 pub struct StatsSample {
     pub t: f64,
     pub cpu: f32,
@@ -89,7 +89,7 @@ pub struct StatsSample {
     pub write: f64,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Cpu {
     pub brand: String,
     pub cores: Vec<f32>,
@@ -98,7 +98,7 @@ pub struct Cpu {
     pub load: [f32; 3],
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 pub struct Memory {
     pub used: u64,
     pub available: u64,
@@ -107,7 +107,7 @@ pub struct Memory {
     pub swap_total: u64,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Disk {
     pub name: String,
     pub mount: String,
@@ -121,7 +121,7 @@ pub struct Disk {
     pub data: bool,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Network {
     pub name: String,
     pub rx: f64,
@@ -130,7 +130,7 @@ pub struct Network {
     pub total_tx: u64,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Stats {
     pub hostname: Option<String>,
     pub os: Option<String>,
@@ -145,7 +145,7 @@ pub struct Stats {
     pub history: Vec<StatsSample>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub parent: Option<u32>,
@@ -158,7 +158,7 @@ pub struct ProcessInfo {
     pub app: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Processes {
     pub processes: Vec<ProcessInfo>,
     pub total: u64,
@@ -216,7 +216,7 @@ pub struct WallpaperImage {
     pub path: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Update {
     pub version: String,
     pub supported: bool,
@@ -238,12 +238,12 @@ pub struct Update {
     pub progress: Option<f32>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct EditionState {
     pub edition: String,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 pub struct DiskEncryption {
     pub encrypted: bool,
     pub replaceable: bool,
@@ -251,7 +251,7 @@ pub struct DiskEncryption {
     pub password: bool,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Cluster {
     pub id: String,
     pub name: String,
@@ -259,7 +259,7 @@ pub struct Cluster {
     pub servers: Vec<ClusterServer>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct ClusterServer {
     pub id: String,
     pub name: String,
@@ -276,17 +276,17 @@ pub struct ClusterServer {
     pub witness: bool,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ClusterToken {
     pub token: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ClusterState {
     pub cluster: Option<Cluster>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Link {
     pub account_email: String,
     pub address: String,
@@ -296,13 +296,13 @@ pub struct Link {
     pub access: bool,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct InnaticalIdLink {
     pub linked: bool,
     pub cloud: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Tailscale {
     #[serde(default)]
     pub on: bool,
@@ -318,7 +318,7 @@ pub struct Tailscale {
     pub problem: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct TailnetService {
     pub service: String,
     pub port: Option<u16>,
@@ -328,7 +328,7 @@ pub struct TailnetService {
     pub problem: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Remote {
     #[serde(default)]
     pub local: bool,
@@ -343,13 +343,13 @@ pub struct Remote {
     pub fingerprint: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PairingAccount {
     pub id: String,
     pub email: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Pairing {
     pub code: String,
     pub url: String,
@@ -360,7 +360,7 @@ pub struct Pairing {
     pub address: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct InnaticalAccount {
     pub name: String,
     pub email: String,
@@ -369,7 +369,7 @@ pub struct InnaticalAccount {
     pub signed_in_at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct CloudSignIn {
     pub user_code: String,
     pub verification_uri: String,
@@ -379,7 +379,7 @@ pub struct CloudSignIn {
     pub status: String,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct CloudAccount {
     #[serde(default)]
     pub account: Option<InnaticalAccount>,
@@ -387,7 +387,7 @@ pub struct CloudAccount {
     pub sign_in: Option<CloudSignIn>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Person {
     pub id: String,
     pub name: String,
@@ -401,7 +401,7 @@ pub struct Person {
     pub me: bool,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct People {
     #[serde(default)]
     pub cloud: bool,
@@ -425,7 +425,7 @@ pub enum NewPerson {
     },
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Server {
     pub id: String,
     pub name: String,
@@ -439,13 +439,13 @@ pub struct Server {
     pub primary: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Progress {
     pub done: u64,
     pub total: Option<u64>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Job {
     pub name: String,
     pub action: String,
@@ -457,24 +457,24 @@ pub struct Job {
     pub progress: Option<Progress>,
     #[serde(default)]
     pub started_at: i64,
-    #[serde(skip)]
+    #[serde(skip_deserializing)]
     pub server: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Port {
     pub public: Option<u32>,
     pub private: u32,
     pub protocol: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Container {
     #[serde(default)]
     pub ports: Vec<Port>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Service {
     pub name: String,
     pub status: String,
@@ -498,9 +498,9 @@ pub struct Service {
     pub revision: Option<String>,
     #[serde(default)]
     pub domain: Option<String>,
-    #[serde(skip)]
+    #[serde(skip_deserializing)]
     pub server: Option<String>,
-    #[serde(skip)]
+    #[serde(skip_deserializing)]
     pub server_name: Option<String>,
 }
 
@@ -510,7 +510,7 @@ pub struct Named {
     pub name: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Backup {
     pub id: String,
     pub service: String,
@@ -518,7 +518,7 @@ pub struct Backup {
     pub created_at: i64,
     pub version: Option<String>,
     pub size: u64,
-    #[serde(skip)]
+    #[serde(skip_deserializing)]
     pub servers: Vec<Named>,
 }
 
@@ -554,7 +554,7 @@ fn a_week() -> u8 {
     7
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SystemUpdates {
     pub schedule: UpdateSchedule,
     #[serde(default)]
@@ -569,7 +569,7 @@ pub struct SystemUpdates {
     pub in_window: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SystemServer {
     pub id: Option<String>,
     pub name: String,
@@ -582,7 +582,7 @@ pub struct SystemServer {
     pub outcome: Option<PackagesOutcome>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PackagesReport {
     pub supported: bool,
     pub distro: Option<String>,
@@ -592,7 +592,7 @@ pub struct PackagesReport {
     pub error: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PendingPackages {
     #[serde(default)]
     pub packages: Vec<PackageUpdate>,
@@ -607,7 +607,7 @@ pub struct PendingPackages {
     pub flagged: Vec<FlaggedPackage>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct FlaggedPackage {
     pub name: String,
     pub version: String,
@@ -615,7 +615,7 @@ pub struct FlaggedPackage {
     pub about: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PackageUpdate {
     pub name: String,
     pub from: Option<String>,
@@ -626,38 +626,38 @@ pub struct PackageUpdate {
     pub blocked: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PackagesOutcome {
     pub at: i64,
     pub ok: bool,
     pub text: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SystemRollout {
     pub server: String,
     pub stage: String,
     pub since: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SystemPaused {
     pub reason: String,
     pub at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Copies {
     pub copies: u32,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct NativeAction {
     pub title: String,
     pub route: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct NativeWidgetDef {
     pub name: String,
     pub title: String,
@@ -665,7 +665,7 @@ pub struct NativeWidgetDef {
     pub sizes: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct NativeApp {
     #[serde(default)]
     pub actions: Vec<NativeAction>,
@@ -682,7 +682,7 @@ pub struct NativeApp {
     pub builtin: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DevToken {
     pub id: String,
     pub name: String,
@@ -690,7 +690,7 @@ pub struct DevToken {
     pub last_used_at: Option<i64>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct NewToken {
     pub token: DevToken,
     pub secret: String,
@@ -704,7 +704,7 @@ pub struct Access {
     pub embed: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct FoundContainer {
     #[serde(default)]
     pub names: Vec<String>,
@@ -712,7 +712,7 @@ pub struct FoundContainer {
     pub state: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct FoundService {
     pub project: String,
     pub from: String,
@@ -724,13 +724,13 @@ pub struct FoundService {
     pub containers: Vec<FoundContainer>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Found {
     #[serde(default)]
     pub found: Vec<FoundService>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct VaultView {
     pub which: String,
     #[serde(default)]
@@ -746,13 +746,13 @@ pub struct VaultView {
     pub recovering: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct NamedVault {
     pub name: String,
     pub title: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct VaultPerson {
     pub id: String,
     pub name: String,
@@ -760,7 +760,7 @@ pub struct VaultPerson {
     pub me: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SecretsStatus {
     pub protection: Option<String>,
     pub holder: Option<String>,
@@ -768,7 +768,7 @@ pub struct SecretsStatus {
     pub vaults: Vec<VaultView>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SecretSummary {
     pub id: String,
     pub name: String,
@@ -785,12 +785,12 @@ pub struct Secret {
     pub note: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Url {
     pub url: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct StoreVersion {
     pub version: String,
     pub digest: String,
@@ -800,13 +800,13 @@ pub struct StoreVersion {
     pub fresh: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Choice {
     pub value: String,
     pub label: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Setting {
     pub id: String,
     pub name: String,
@@ -827,13 +827,13 @@ pub struct Setting {
     pub once: bool,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Default)]
 pub struct SiteEntries {
     pub cluster: bool,
     pub entry: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct StoreService {
     pub id: String,
     pub name: String,
@@ -867,7 +867,7 @@ pub struct StoreService {
     pub versions: Vec<StoreVersion>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Store {
     #[serde(default)]
     pub services: Vec<StoreService>,
@@ -877,7 +877,7 @@ pub struct Store {
     pub linux_discover: Option<LinuxDiscover>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxDiscover {
     pub feature: Option<LinuxFeature>,
@@ -886,7 +886,7 @@ pub struct LinuxDiscover {
     pub start: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxFeature {
     pub flatpak: String,
@@ -896,21 +896,21 @@ pub struct LinuxFeature {
     pub screenshot: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxSpotlight {
     pub flatpak: String,
     pub kicker: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxCollection {
     pub title: String,
     pub flatpaks: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxApp {
     pub id: String,
@@ -923,13 +923,13 @@ pub struct LinuxApp {
     pub arches: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxFound {
     pub apps: Vec<LinuxApp>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxInstalled {
     pub id: String,
@@ -937,7 +937,7 @@ pub struct LinuxInstalled {
     pub version: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxBusy {
     pub id: String,
@@ -949,7 +949,7 @@ pub struct LinuxBusy {
     pub icon: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxStatus {
     pub available: bool,
@@ -960,14 +960,14 @@ pub struct LinuxStatus {
     pub checking: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxUpdate {
     pub id: String,
     pub version: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct LinuxDetail {
     pub id: String,
@@ -985,7 +985,7 @@ pub struct LinuxDetail {
     pub screenshots: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct FileEntry {
     pub name: String,
     pub kind: String,
@@ -1001,13 +1001,13 @@ pub struct FileEntry {
     pub locked: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Listing {
     pub path: String,
     pub entries: Vec<FileEntry>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Trashed {
     pub id: String,
     pub name: String,
@@ -1018,14 +1018,14 @@ pub struct Trashed {
     pub deleted_at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct FilesUsage {
     pub used: u64,
     pub total: u64,
     pub free: u64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PlaceDisk {
     pub name: String,
     pub path: String,
@@ -1035,33 +1035,33 @@ pub struct PlaceDisk {
     pub total: u64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Places {
     pub home: Option<String>,
     #[serde(default)]
     pub disks: Vec<PlaceDisk>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 pub struct DeployProblem {
     pub service: Option<String>,
     pub message: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployStep {
     pub kind: String,
     pub service: String,
     pub text: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployNote {
     pub service: String,
     pub text: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 pub struct DeployPlan {
     #[serde(default)]
     pub steps: Vec<DeployStep>,
@@ -1069,12 +1069,12 @@ pub struct DeployPlan {
     pub notes: Vec<DeployNote>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct PlanReply {
     pub plan: DeployPlan,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum DeploySource {
     Git {
@@ -1092,7 +1092,7 @@ pub enum DeploySource {
     },
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployedServer {
     pub id: String,
     pub name: String,
@@ -1104,14 +1104,14 @@ pub struct DeployedServer {
     pub temporary: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Writer {
     pub server: String,
     pub since: i64,
     pub took_over_from: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployedDatabase {
     pub engine: String,
     pub version: String,
@@ -1122,14 +1122,14 @@ pub struct DeployedDatabase {
     pub writer: Option<Writer>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Inside {
     pub name: String,
     pub size: u64,
     pub owner: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DatabaseStats {
     pub size: u64,
     pub connections: u64,
@@ -1155,14 +1155,14 @@ pub struct DatabaseStats {
     pub archive_failing: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DatabaseReading {
     pub engine: String,
     pub version: String,
     pub stats: DatabaseStats,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DatabaseAnswer {
     #[serde(default)]
     pub columns: Vec<String>,
@@ -1173,7 +1173,7 @@ pub struct DatabaseAnswer {
     pub error: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DatabaseTable {
     pub name: String,
     pub rows: Option<u64>,
@@ -1182,18 +1182,18 @@ pub struct DatabaseTable {
     pub expires_in: Option<i64>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct RewindWindow {
     pub from: i64,
     pub to: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Connection {
     pub url: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployedItem {
     pub name: String,
     pub kind: String,
@@ -1225,14 +1225,14 @@ pub struct DeployedItem {
     pub tunnel: Option<DeployedTunnel>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployedTunnel {
     pub secret: String,
     #[serde(default)]
     pub problem: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
     pub min: u32,
     pub max: u32,
@@ -1240,7 +1240,7 @@ pub struct Scale {
     pub memory: Option<u32>,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 pub struct Scaled {
     pub from: u32,
     pub to: u32,
@@ -1248,13 +1248,13 @@ pub struct Scaled {
     pub usage: ScaledUsage,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 pub struct ScaledUsage {
     pub cpu: f64,
     pub memory: f64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Autoscale {
     pub cloud: Option<String>,
     #[serde(default)]
@@ -1268,7 +1268,7 @@ pub struct Autoscale {
     pub retry_at: Option<i64>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct MadeServer {
     pub name: String,
     pub cloud: String,
@@ -1277,7 +1277,7 @@ pub struct MadeServer {
     pub draining: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum DeployOrigin {
     Upload { name: String },
@@ -1285,7 +1285,7 @@ pub enum DeployOrigin {
     Editor,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployRelease {
     pub id: i64,
     pub at: i64,
@@ -1301,13 +1301,13 @@ pub struct DeployRelease {
     pub rollback_of: Option<i64>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct VaultedSecret {
     pub name: String,
     pub updated_at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Need {
     pub name: String,
     pub from: Option<String>,
@@ -1315,7 +1315,7 @@ pub struct Need {
     pub vault: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct ServiceVault {
     pub service: String,
     #[serde(default)]
@@ -1330,7 +1330,7 @@ pub struct ServiceVault {
     pub locked: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 pub struct DeployVaults {
     #[serde(default)]
     pub locked: bool,
@@ -1342,7 +1342,7 @@ pub struct DeployVaults {
     pub projects: Vec<ProjectVault>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct ProjectVault {
     pub project: String,
     #[serde(default)]
@@ -1353,7 +1353,7 @@ pub struct ProjectVault {
     pub locked: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct TrafficEntry {
     pub id: String,
     pub name: String,
@@ -1364,13 +1364,13 @@ pub struct TrafficEntry {
     pub only: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Certificate {
     pub expires_at: i64,
     pub issued_at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct TrafficDomain {
     pub domain: String,
     pub service: String,
@@ -1379,7 +1379,7 @@ pub struct TrafficDomain {
     pub certificate: Option<Certificate>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Tunnel {
     pub set_at: i64,
     pub by: String,
@@ -1389,7 +1389,7 @@ fn internal_port() -> u32 {
     7180
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Traffic {
     #[serde(default)]
     pub entries: Vec<TrafficEntry>,
@@ -1411,21 +1411,21 @@ impl Default for Traffic {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Issuing {
     pub state: String,
     pub error: Option<String>,
     pub at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct GitCheck {
     pub checked_at: i64,
     pub commit: Option<String>,
     pub error: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Activity {
     pub working_on: Option<String>,
     #[serde(default)]
@@ -1440,7 +1440,7 @@ pub struct Activity {
     pub databases: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Waiting {
     pub commit: String,
     pub title: String,
@@ -1450,7 +1450,7 @@ pub struct Waiting {
     pub plan: DeployPlan,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Deployment {
     pub source: Option<DeploySource>,
     pub file: Option<String>,
@@ -1477,7 +1477,7 @@ pub struct Deployment {
     pub autoscale: Option<Autoscale>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct EntryStatus {
     pub entry: bool,
     pub listening: bool,
@@ -1485,7 +1485,7 @@ pub struct EntryStatus {
     pub tunnel: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct LogLine {
     pub container: String,
     #[serde(default)]
@@ -1496,7 +1496,7 @@ pub struct LogLine {
     pub text: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct ContainerStats {
     pub service: String,
     pub state: String,
@@ -1507,19 +1507,19 @@ pub struct ContainerStats {
     pub restarts: Option<u64>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DeployKey {
     pub key: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
 pub enum UiIcon {
     Symbol { symbol: String },
     Image { image: String },
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct UiMenuItem {
     pub label: String,
     pub icon: Option<UiIcon>,
@@ -1528,13 +1528,13 @@ pub struct UiMenuItem {
     pub tone: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct UiChoice {
     pub value: String,
     pub label: String,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum FieldKind {
     Text,
@@ -1547,7 +1547,7 @@ pub enum FieldKind {
     Choice { choices: Vec<UiChoice> },
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum UiNode {
     Stack {
@@ -1650,13 +1650,13 @@ pub enum UiNode {
     Unknown,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct UiTree {
     pub title: Option<String>,
     pub nodes: Vec<UiNode>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct SidebarEntry {
     pub label: String,
     pub icon: Option<UiIcon>,
@@ -1665,7 +1665,7 @@ pub struct SidebarEntry {
     pub count: Option<u64>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 pub struct UiChrome {
     pub title_style: Option<String>,
     pub tint: Option<String>,
@@ -1678,20 +1678,20 @@ pub struct UiChrome {
     pub sidebar: Vec<SidebarEntry>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct NativeWidgetView {
     pub tree: UiTree,
     #[serde(default)]
     pub refresh_seconds: Option<u64>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 pub struct NativeWidgetReply {
     #[serde(default)]
     pub route: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct NativeScreen {
     pub tree: UiTree,
     #[serde(default)]
@@ -1700,13 +1700,13 @@ pub struct NativeScreen {
     pub route: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct MachineTerms {
     pub version: String,
     pub accepted_at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Machine {
     #[serde(default)]
     pub timezone: String,
@@ -1734,7 +1734,7 @@ pub struct MachineChange {
     pub terms: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct NetworkStatus {
     #[serde(default)]
     pub managed: bool,
@@ -1748,7 +1748,7 @@ pub struct NetworkStatus {
     pub networks: Vec<WifiNetwork>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Wifi {
     #[serde(default)]
     pub present: bool,
@@ -1756,7 +1756,7 @@ pub struct Wifi {
     pub enabled: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct NetworkConnection {
     #[serde(default)]
     pub kind: String,
@@ -1766,7 +1766,7 @@ pub struct NetworkConnection {
     pub address: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct WiredDevice {
     #[serde(default)]
     pub device: String,
@@ -1776,7 +1776,7 @@ pub struct WiredDevice {
     pub address: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct WifiNetwork {
     #[serde(default)]
     pub ssid: String,
@@ -1790,7 +1790,7 @@ pub struct WifiNetwork {
     pub known: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Power {
     #[serde(default)]
     pub batteries: Vec<Battery>,
@@ -1798,7 +1798,7 @@ pub struct Power {
     pub on_ac: Option<bool>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Battery {
     #[serde(default)]
     pub name: String,
@@ -1810,7 +1810,7 @@ pub struct Battery {
     pub seconds_left: Option<u64>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DesktopPerson {
     pub username: String,
     pub name: String,
@@ -1840,7 +1840,7 @@ pub struct BackupPolicy {
     pub offsite_rewind_days: u8,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct BackupPolicies {
     pub policy: BackupPolicy,
     #[serde(default)]
@@ -1858,7 +1858,7 @@ pub struct BackupTarget {
     pub path_style: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct OffsiteStatus {
     #[serde(default)]
     pub uploading: bool,
@@ -1870,7 +1870,7 @@ pub struct OffsiteStatus {
     pub waiting: usize,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Offsite {
     pub target: Option<BackupTarget>,
     #[serde(default)]
@@ -1893,12 +1893,12 @@ pub struct ConnectBucket {
     pub recovery_key: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Connected {
     pub recovery_key: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct RemoteBackup {
     pub service: String,
     pub id: String,
@@ -1906,7 +1906,7 @@ pub struct RemoteBackup {
     pub created_at: i64,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct RemoteService {
     pub service: String,
     #[serde(default)]
@@ -1916,20 +1916,20 @@ pub struct RemoteService {
     pub rewind: Option<RewindWindow>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct RemoteServices {
     #[serde(default)]
     pub services: Vec<RemoteService>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct LinuxAccount {
     pub name: String,
     #[serde(default)]
     pub full_name: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct AccountView {
     pub user: Option<String>,
     #[serde(default)]
@@ -1940,7 +1940,7 @@ pub struct AccountView {
     pub has_password: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Alert {
     pub id: String,
     pub key: String,
@@ -1970,7 +1970,7 @@ impl Alert {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Alerts {
     #[serde(default)]
     pub alerts: Vec<Alert>,
@@ -1978,20 +1978,20 @@ pub struct Alerts {
     pub unreachable: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct AlertWebhook {
     pub url: Option<String>,
     #[serde(default)]
     pub signed: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct WebhookSecret {
     #[serde(default)]
     pub secret: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Bluetooth {
     #[serde(default)]
     pub available: bool,
@@ -2001,7 +2001,7 @@ pub struct Bluetooth {
     pub devices: Vec<BluetoothDevice>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct BluetoothDevice {
     pub address: String,
     pub name: String,
@@ -2013,7 +2013,7 @@ pub struct BluetoothDevice {
     pub connected: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct TerminalSession {
     pub id: String,
     pub account: String,
@@ -2022,7 +2022,7 @@ pub struct TerminalSession {
     pub attached: bool,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Changes {
     pub epoch: String,
     pub seq: u64,

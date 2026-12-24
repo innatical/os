@@ -66,7 +66,7 @@ fn stub_docker(dir: &Path) -> PathBuf {
 printf '%s|%s|%s\n' "$*" "$DOCKER_HOST" "$CARGO" >> {}
 if grep -q broken "$7" 2>/dev/null; then echo 'bad compose file' >&2; exit 1; fi
 case "$*" in
-  "volume ls "*) printf 'innos-web_data\tdata\n'; exit 0;;
+  "volume ls "*) printf 'innos-web_data\tinnos-web\tdata\n'; exit 0;;
   *"du -sk /data"*) echo '8 /data'; exit 0;;
   *"tar -czf"*|*"tar -cf"*) printf 'snapshot'; exit 0;;
   *"tar -xzf"*|*"tar -xf"*) cat > {restored}; exit 0;;

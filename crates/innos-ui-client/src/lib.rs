@@ -1,7 +1,9 @@
 mod deploy;
+mod errors;
 mod files;
 mod ops;
 pub mod passwords;
+mod transport;
 mod types;
 
 use std::{
@@ -9,12 +11,13 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use futures::AsyncReadExt;
-use http_client::{AsyncBody, HttpClient, Method, Request};
+use http::{Method, Request};
 use serde::{Serialize, de::DeserializeOwned};
 
+pub use errors::message;
 pub use files::FilesAt;
 pub use innos_seal as seal;
+pub use transport::{Reply, Transport};
 pub use types::*;
 
 #[derive(Debug, Clone, Default)]
@@ -54,13 +57,18 @@ pub type Result<T> = std::result::Result<T, ApiError>;
 pub struct Api {
     base: Arc<str>,
     token: Arc<RwLock<Option<String>>>,
-    http: Arc<dyn HttpClient>,
+    http: Arc<dyn Transport>,
     me: Arc<RwLock<Option<String>>>,
     placement: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Api {
-    pub fn new(base: &str, http: Arc<dyn HttpClient>) -> Self {
+    #[cfg(feature = "gpui")]
+    pub fn new(base: &str, http: Arc<dyn http_client::HttpClient>) -> Self {
+        Self::over(base, Arc::new(http))
+    }
+
+    pub fn over(base: &str, http: Arc<dyn Transport>) -> Self {
         Self {
             base: base.trim_end_matches('/').into(),
             token: Arc::default(),
@@ -157,25 +165,20 @@ impl Api {
         let body = match body {
             Some((bytes, kind)) => {
                 request = request.header("content-type", kind);
-                AsyncBody::from(bytes)
+                bytes
             }
-            None => AsyncBody::empty(),
+            None => Vec::new(),
         };
         let request = request
             .body(body)
             .map_err(|e| ApiError::new(e.to_string()))?;
         let response = self.http.send(request).await.map_err(|e| ApiError {
             code: "network".into(),
-            detail: Some(e.to_string()),
+            detail: Some(format!("{e:#}")),
             ..Default::default()
         })?;
         let status = response.status();
-        let mut text = Vec::new();
-        response
-            .into_body()
-            .read_to_end(&mut text)
-            .await
-            .map_err(|e| ApiError::new(e.to_string()))?;
+        let text = response.into_body();
         let value: serde_json::Value =
             serde_json::from_slice(&text).unwrap_or(serde_json::Value::Null);
         if status.as_u16() == 401 {
@@ -223,20 +226,15 @@ impl Api {
             request = request.header("range", format!("bytes=0-{}", limit.saturating_sub(1)));
         }
         let request = request
-            .body(AsyncBody::empty())
+            .body(Vec::new())
             .map_err(|e| ApiError::new(e.to_string()))?;
         let response = self.http.send(request).await.map_err(|e| ApiError {
             code: "network".into(),
-            detail: Some(e.to_string()),
+            detail: Some(format!("{e:#}")),
             ..Default::default()
         })?;
         let status = response.status();
-        let mut bytes = Vec::new();
-        response
-            .into_body()
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| ApiError::new(e.to_string()))?;
+        let bytes = response.into_body();
         match status.as_u16() {
             401 => Err(ApiError::new("unauthorized")),
             200..=299 => Ok(bytes),
@@ -705,7 +703,7 @@ impl Api {
         } else if let Ok(request) = Request::builder()
             .method(Method::POST)
             .uri(format!("{}/_innos/logout", self.base))
-            .body(AsyncBody::empty())
+            .body(Vec::new())
         {
             let _ = self.http.send(request).await;
         }

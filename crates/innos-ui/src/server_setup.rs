@@ -347,7 +347,7 @@ impl ServerSetup {
     fn code_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         card(
             "Set up this server",
-            Some("Run sudo inn os setup-code on the server to get your code.".into()),
+            Some("Run sudo inn os setup on the server to get your code.".into()),
             Vec::new(),
             div()
                 .flex()
@@ -554,7 +554,7 @@ impl ServerSetup {
             return card(
                 "Continue over HTTPS",
                 Some(
-                    "inn os connect checked this server's certificate and opened the next step in a new tab. \
+                    "inn os setup checked this server's certificate and opened the next step in a new tab. \
                      Your browser will warn you there, because this server made its own certificate."
                         .into(),
                 ),
@@ -588,7 +588,7 @@ impl ServerSetup {
                             "1.",
                             "Run sudo inn os fingerprint and compare it with the SHA-256 fingerprint your browser shows.",
                         ))
-                        .child(item("2.", "Run sudo inn os setup-code for a new code.")),
+                        .child(item("2.", "Run sudo inn os setup for a new code.")),
                 )
                 .child(next)
                 .into_any_element(),
@@ -623,7 +623,7 @@ impl ServerSetup {
     fn account_card(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         card(
             "Set up this server",
-            Some("Run sudo inn os setup-code on the server to get a new code.".into()),
+            Some("Run sudo inn os setup on the server to get a new code.".into()),
             Vec::new(),
             div()
                 .flex()

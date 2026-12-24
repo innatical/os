@@ -1,0 +1,137 @@
+name: End to end
+
+on:
+  pull_request:
+    paths:
+      - crates/innos-server/**
+      - crates/innos-core/**
+      - crates/innos-cli/**
+      - actions/deploy/**
+      - e2e/**
+      - docker/**
+      - packaging/innos.service
+      - install.sh
+      - Cargo.lock
+      - .github/workflows/e2e.yml
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_call:
+    inputs:
+      suites:
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: Suites to run, separated by spaces, like "loss:five databases" (all when empty)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          SUITES: ${{ inputs.suites }}
+          QUICK: ${{ github.event_name == 'pull_request' && '--quick' || '' }}
+        run: echo "suites=$(python3 e2e/run.py --list $QUICK $SUITES)" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-wasip2 --target x86_64-unknown-linux-musl && rustup default 1.100.0
+      - name: Install Zig for cargo-zigbuild
+        run: |
+          curl -fsSL --proto '=https' https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/zig" && tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/bin/cargo-zigbuild
+            target
+            apps/*/target
+          key: drills-${{ hashFiles('Cargo.lock', 'apps/*/Cargo.lock') }}
+          restore-keys: drills-
+      - run: command -v cargo-zigbuild || cargo install --locked cargo-zigbuild --version =0.24.1
+      - run: docker/drill.sh build
+      - run: docker save innos-drill | gzip -1 > "$RUNNER_TEMP/innos-drill.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-image
+          path: ${{ runner.temp }}/innos-drill.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  suite:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.image.outputs.suites) }}
+    name: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-image
+          path: ${{ runner.temp }}
+      - if: startsWith(matrix.suite, 'terraform')
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+      - run: docker load -qi "$RUNNER_TEMP/innos-drill.tar.gz"
+      - env:
+          INNOS_E2E_LOGS: ${{ runner.temp }}/e2e-logs
+          SUITE: ${{ matrix.suite }}
+        run: python3 e2e/run.py "$SUITE"
+      - id: logs
+        if: failure()
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: echo "name=e2e-logs-${SUITE//:/-}" >> "$GITHUB_OUTPUT"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.logs.outputs.name }}
+          path: ${{ runner.temp }}/e2e-logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  install:
+    needs: image
+    if: inputs.suites == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-image
+          path: ${{ runner.temp }}
+      - run: docker load -qi "$RUNNER_TEMP/innos-drill.tar.gz"
+      - env:
+          INNOS_E2E_THROWAWAY: 1
+        run: e2e/install.sh

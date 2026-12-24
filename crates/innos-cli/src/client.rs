@@ -24,9 +24,9 @@ use innos::{
     release::{self, Flavor, Version},
 };
 
-use crate::sdk::http::fingerprint;
+use innos::fingerprint;
 
-pub const USAGE: &str = "usage: inn os connect <server>
+pub const USAGE: &str = "usage: inn os setup <server>
        inn os install [--beta | --version <version> | --archive <innos-server-linux-*.tar.gz>] <server>
        inn os update [--beta | --version <version> | --archive <innos-server-linux-*.tar.gz>] [--force] [<server>]
        inn os versions [--beta]
@@ -132,7 +132,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             if let Some((installer, archive)) = install_with {
                 install(&ssh, &sudo, &installer, archive.as_deref())?;
             }
-            connect(&mut ssh, &sudo)
+            set_up(&mut ssh, &sudo)
         }
     }
 }
@@ -531,7 +531,7 @@ fn free_port() -> Result<u16> {
     Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
 }
 
-fn connect(ssh: &mut Ssh, sudo: &Sudo) -> Result<()> {
+fn set_up(ssh: &mut Ssh, sudo: &Sudo) -> Result<()> {
     let info = read_info(ssh, sudo)?;
     if info.mode == Mode::Cloud {
         let address = info

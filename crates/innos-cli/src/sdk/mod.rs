@@ -1,14 +1,16 @@
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{self, BufRead, Write},
+    fs,
+    io::{self, BufRead},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use serde::{Deserialize, Serialize};
+use anyhow::{anyhow, bail};
+use innos_ui_client::NativeApp;
+use serde::Deserialize;
 
-pub mod http;
+use crate::server::{self, Connect, Pick, Server};
 
 const TARGET: &str = "wasm32-wasip2";
 const MANIFEST: &str = "innapp.toml";
@@ -18,41 +20,66 @@ const WIT: [(&str, &str); 3] = [
     ("ui.wit", include_str!("../../../innos-sdk/wit/ui.wit")),
 ];
 
-pub const HELP: &str = "inn os sdk: build native apps for innaticalOS
-
-Usage:
-  inn os sdk setup               Check Rust and add the WebAssembly target
-  inn os sdk new <name>          Create an app in a new folder
-  inn os sdk build               Build the app in this folder into dist/<id>.inapp
-  inn os sdk login <address>     Connect to your server with a developer token from
-                                 Settings > Developer, like https://adam.innatical.cloud
-  inn os sdk push                Build the app and install it on your server
-  inn os sdk remove <id>         Remove an app from your server, keeping its data
-";
-
 type Result<T> = std::result::Result<T, String>;
 
-pub fn run(args: &[String]) -> Result<()> {
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["setup"] => setup(),
-        ["new", name] => new(name),
-        ["build"] => build(Path::new(".")).map(|bundle| {
-            println!("Built {}", bundle.display());
-        }),
-        ["login", address] => login(address, None),
-        ["login", address, "--token", token] => login(address, Some(token)),
-        ["push"] => push(),
-        ["remove", id] => remove(id),
-        [] | ["help" | "--help" | "-h"] => {
-            print!("{HELP}");
+#[derive(clap::Subcommand)]
+pub enum Sdk {
+    /// Checks Rust and adds the WebAssembly target
+    Setup,
+    /// Creates an app in a new folder
+    New { name: String },
+    /// Builds the app in this folder into dist/<id>.inapp
+    Build,
+    /// Connects to a server with a developer token from Settings > Developer
+    Login {
+        address: String,
+        /// Reads the token from stdin
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Builds the app and installs it on your server
+    Push,
+    /// Removes an app from your server, keeping its data
+    Remove { id: String },
+}
+
+pub async fn run(command: Sdk, pick: &Pick) -> anyhow::Result<()> {
+    let text = |error: String| anyhow!("{error}");
+    match command {
+        Sdk::Setup => setup().map_err(text),
+        Sdk::New { name } => new(&name).map_err(text),
+        Sdk::Build => {
+            let bundle = build(Path::new(".")).map_err(text)?;
+            innterm::done(format!("Built {}", bundle.display()));
             Ok(())
         }
-        _ => Err(format!("unknown command\n\n{HELP}")),
+        Sdk::Login { address, stdin } => {
+            let connect = Connect { address, stdin, token: true, ..Connect::default() };
+            server::connect(connect, pick.fingerprint.as_deref()).await
+        }
+        Sdk::Push => {
+            let server = Server::open(pick).await?;
+            let bytes = fs::read(build(Path::new(".")).map_err(text)?)?;
+            let sending = innterm::Progress::start(format!("Installing it on {}", server.name));
+            let app: NativeApp = match server.developer {
+                true => server.upload("/dev/apps", bytes).await?,
+                false => server.install_native(bytes).await?,
+            };
+            sending.done(format!("Installed {} {} on {}", app.name, app.version, server.name));
+            Ok(())
+        }
+        Sdk::Remove { id } => {
+            if !valid_id(&id) {
+                bail!("that isn't an app id");
+            }
+            let server = Server::open(pick).await?;
+            match server.developer {
+                true => server.delete::<serde_json::Value>(&format!("/dev/apps/{id}")).await?,
+                false => server.remove_native(&id, false).await?,
+            };
+            innterm::done(format!("Removed {id} from {}. Its data is kept", server.name));
+            Ok(())
+        }
     }
 }
 
@@ -262,148 +289,4 @@ fn build(dir: &Path) -> Result<PathBuf> {
         .and_then(|gz| gz.finish())
         .map_err(|e| e.to_string())?;
     Ok(bundle)
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct Saved {
-    address: String,
-    token: String,
-    fingerprint: Option<String>,
-}
-
-fn config_path() -> Result<PathBuf> {
-    let base = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or("couldn't find your home folder")?;
-    Ok(base.join("innos").join("cli.json"))
-}
-
-fn save(saved: &Saved) -> Result<()> {
-    let path = config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(saved).map_err(|e| e.to_string())?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path).map_err(|e| e.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|e| e.to_string())
-}
-
-fn saved() -> Result<Saved> {
-    let text = fs::read_to_string(config_path()?).map_err(|_| {
-        "you're not connected to a server. Run `inn os sdk login <address>` first.".to_owned()
-    })?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
-}
-
-fn error_of(reply: &http::Reply) -> String {
-    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-    match (reply.status, body["error"].as_str(), body["detail"].as_str()) {
-        (401, _, _) => "the server didn't accept the token. Make a new one in Settings > Developer and run `inn os sdk login` again.".into(),
-        (307 | 308, _, _) => "the server wants a secure connection. Use its https:// address.".into(),
-        (_, Some(_), Some(detail)) => detail.to_owned(),
-        (_, Some(code), None) => code.to_owned(),
-        (status, None, _) => format!("the server answered {status}"),
-    }
-}
-
-fn ask(question: &str) -> Result<String> {
-    print!("{question}");
-    io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
-    Ok(answer.trim().to_owned())
-}
-
-fn login(address: &str, token: Option<&str>) -> Result<()> {
-    let address = address.trim_end_matches('/').to_owned();
-    let mut server = http::Server::parse(&address, None)?;
-    let token = match token {
-        Some(token) => token.to_owned(),
-        None => rpassword::prompt_password("Developer token: ").map_err(|e| e.to_string())?,
-    };
-    let token = token.trim().to_owned();
-    let reply = loop {
-        match server.send("GET", "/api/dev/check", &token, None) {
-            Ok(reply) => break reply,
-            Err(http::Failure::Untrusted(fingerprint)) => {
-                println!(
-                    "This server's certificate isn't from a public authority. Its fingerprint is:\n\n  {fingerprint}\n"
-                );
-                println!(
-                    "Check it matches the fingerprint shown by `sudo inn os fingerprint` on the server."
-                );
-                if !ask("Trust it? [y/N] ")?.eq_ignore_ascii_case("y") {
-                    return Err("not connected".into());
-                }
-                server.fingerprint = Some(fingerprint);
-            }
-            Err(http::Failure::Other(error)) => return Err(error),
-        }
-    };
-    if reply.status != 204 {
-        return Err(error_of(&reply));
-    }
-    save(&Saved {
-        address: address.clone(),
-        token,
-        fingerprint: server.fingerprint,
-    })?;
-    println!("Connected to {address}");
-    Ok(())
-}
-
-fn connect() -> Result<(Saved, http::Server)> {
-    let saved = saved()?;
-    let server = http::Server::parse(&saved.address, saved.fingerprint.clone())?;
-    Ok((saved, server))
-}
-
-fn send(method: &str, path: &str, body: Option<(&str, &[u8])>) -> Result<(String, http::Reply)> {
-    let (saved, server) = connect()?;
-    let reply = server
-        .send(method, path, &saved.token, body)
-        .map_err(|failure| match failure {
-            http::Failure::Untrusted(_) => {
-                "the server's certificate isn't trusted. Run `inn os sdk login` again.".to_owned()
-            }
-            http::Failure::Other(error) => error,
-        })?;
-    if !(200..300).contains(&reply.status) {
-        return Err(error_of(&reply));
-    }
-    Ok((saved.address, reply))
-}
-
-fn push() -> Result<()> {
-    connect()?;
-    let bundle = build(Path::new("."))?;
-    let bytes = fs::read(&bundle).map_err(|e| e.to_string())?;
-    let (address, reply) = send(
-        "POST",
-        "/api/dev/apps",
-        Some(("application/octet-stream", &bytes)),
-    )?;
-    let app: serde_json::Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-    println!(
-        "Installed {} {} on {address}",
-        app["name"].as_str().unwrap_or("the app"),
-        app["version"].as_str().unwrap_or("")
-    );
-    Ok(())
-}
-
-fn remove(id: &str) -> Result<()> {
-    if !valid_id(id) {
-        return Err("that isn't an app id".into());
-    }
-    let (address, _) = send("DELETE", &format!("/api/dev/apps/{id}"), None)?;
-    println!("Removed {id} from {address}. Its data is kept.");
-    Ok(())
 }

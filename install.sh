@@ -4,6 +4,7 @@ set -eu
 RELEASES=
 CHECKSUMS=
 CDN=https://cdn.innatical.com/releases/os
+CLI=https://github.com/innatical/cli/releases/latest/download
 DOCKER_REPO=https://download.docker.com/linux
 DOCKER_PACKAGES="docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
 DOCKER_SOCKET=/var/run/docker.sock
@@ -117,30 +118,12 @@ download() {
 }
 
 install_client() {
-    case "$(uname -s)-$(uname -m)" in
-        Darwin-arm64) archive=innos-macos-aarch64.tar.gz ;;
-        Darwin-x86_64) archive=innos-macos-x86_64.tar.gz ;;
-        Linux-x86_64 | Linux-aarch64) archive=innos-server-linux-$(uname -m).tar.gz ;;
-        *) die "innaticalOS doesn't run on $(uname -s) $(uname -m)" ;;
+    beta=
+    case "$RELEASES" in
+        *-*) beta=--beta ;;
     esac
-    [ -n "$RELEASES" ] || latest server
-    say "Downloading innaticalOS"
-    download "$archive"
-    tar -xzf "$tmp/$archive" -C "$tmp" inn || die "$archive isn't an innaticalOS archive"
-    if [ "$(id -u)" = 0 ] || [ -w /usr/local/bin ]; then
-        dir=/usr/local/bin
-    else
-        dir=$HOME/.local/bin
-    fi
-    mkdir -p "$dir"
-    rm -f "$dir/inn"
-    install -m 0755 "$tmp/inn" "$dir/inn"
-    say ""
-    say "Installed inn to $dir."
-    case ":$PATH:" in
-        *":$dir:"*) ;;
-        *) say "Add $dir to your PATH to use it." ;;
-    esac
+    fetch "$CLI/install.sh" "$tmp/install-inn.sh"
+    sh "$tmp/install-inn.sh" os $beta
     say "Run 'inn os install <server>' to install innaticalOS on a server over ssh."
 }
 
@@ -307,8 +290,8 @@ finish() {
     [ -z "$connect" ] || return 0
     say ""
     say "innaticalOS is running."
-    say "If this is a new server, run 'sudo inn os setup-code', then open http://<this server>:8090 from the same network."
-    say "Or skip the network: run 'inn os connect <this server>' on your computer to set it up over ssh."
+    say "If this is a new server, run 'sudo inn os setup', then open http://<this server>:8090 from the same network."
+    say "Or skip the network: run 'inn os setup <this server>' on your computer to set it up over ssh."
     if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
         say "firewalld is on. If the page doesn't load, run: sudo firewall-cmd --permanent --add-port=8090/tcp && sudo firewall-cmd --reload"
     elif has ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then

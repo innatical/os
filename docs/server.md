@@ -4,7 +4,7 @@
 
 ```sh
 curl -fsSL https://innatical.cloud/install | sudo sh
-sudo inn os setup-code
+sudo inn os setup
 ```
 
 To install your own build, run `sudo sh install.sh target/release/innos`. The installer adds Docker if it's missing on most common distributions.
@@ -23,7 +23,39 @@ curl -fsSL https://innatical.cloud/install | sh -s -- --client   # not needed on
 inn os install user@server
 ```
 
-This installs innos and opens setup through an ssh tunnel, so you don't need to open any ports. If the server can't download releases, `--archive <file>` uploads one, and `inn os connect user@server` reopens the tunnel later.
+This installs innos and opens setup through an ssh tunnel, so you don't need to open any ports. If the server can't download releases, `--archive <file>` uploads one, and `inn os setup user@server` reopens the tunnel later.
+
+## Manage it from your computer
+
+`inn` can manage a server from any computer. Sign in with your innaticalID to use the servers you have on innaticalCloud:
+
+```sh
+inn login
+inn cloud                    # list your servers
+inn cloud use acme           # pick the one commands are for
+```
+
+Connect to a server that isn't on innaticalCloud by its address, with your username and password there. The first time, compare the fingerprint it shows with `sudo inn os fingerprint` on the server.
+
+```sh
+inn os connect 192.168.1.20
+```
+
+Sign-ins are encrypted with a key in your device's keychain. On a Mac, only `inn` can read that key without asking you. If it doesn't have one, `inn` warns you and saves them unencrypted in `~/.config/innos/servers.json`, readable only by you.
+
+Then manage it:
+
+```sh
+inn os status
+inn os services restart web
+inn os deploy apply cluster.toml
+inn os secrets set API_KEY
+inn os db query main "select count(*) from users"
+inn os backups run web
+inn os cluster
+```
+
+`inn os help` lists everything, and `--help` explains each command. Add `--server <name>` to use a server other than the picked one, `--json` for scripts, and `--yes` to skip questions. Secrets in vaults that only their members can read are unlocked on your computer, so the server never sees them.
 
 ## Update
 
@@ -108,7 +140,7 @@ Each person can then link their innaticalID to their account in Settings, under 
 
 ## Backups
 
-innaticalOS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. In a cluster, copies also go to other servers.
+innaticalOS backs up every service, including databases, once a day in the three hours from 3am UTC. In Settings you can back up as often as every hour, pick the days and hours backups may run, and choose how many to keep. By default it keeps one backup for each of the last 24 hours, 7 days, 4 weeks and 3 months. Each backup only stores what changed since the last one. For a service you brought in from Docker Compose, backups also cover the files and folders it mounts from its own project folder. Folders it mounts from elsewhere on the server, such as a media library, aren't backed up. In a cluster, copies also go to other servers.
 
 Postgres and MySQL databases can go back to any second in the last 7 days, not just to a backup. Redis databases restore to a backup only. Before any restore, innaticalOS backs up the service as it is, so you can undo it.
 
@@ -343,7 +375,7 @@ inn os logs api --since 1h
 inn os logs api -f
 ```
 
-It uses the same `INNOS_TOKEN`, `INNOS_SERVER` and `INNOS_FINGERPRINT` as `inn os plan`.
+In CI, set `INNOS_SERVER` to the server's address and `INNOS_TOKEN` to a developer token, and commands use those instead of a sign-in. A server with its own certificate also needs `INNOS_FINGERPRINT`, which `inn os tokens create` prints with the token.
 
 ## Terraform
 

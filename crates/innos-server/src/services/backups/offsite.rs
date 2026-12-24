@@ -64,6 +64,55 @@ fn segment(file: &str) -> Option<u64> {
     Some(log * 0x100 + seg)
 }
 
+fn identity(log: &RemoteLog) -> &str {
+    log.server.split_once('.').map_or("", |(_, identity)| identity)
+}
+
+pub fn timeline_of(file: &str) -> Option<u32> {
+    match file.strip_suffix(".history") {
+        Some(id) if id.len() == 8 => u32::from_str_radix(id, 16).ok(),
+        Some(_) => None,
+        None => segment(file).and_then(|_| u32::from_str_radix(&file[..8], 16).ok()),
+    }
+}
+
+/// The timeline that was being written at a moment, and whether its log reaches that far.
+pub fn timeline_at<'a>(
+    logs: impl Iterator<Item = (&'a str, u64)>,
+    at: u64,
+) -> Option<(u32, bool)> {
+    let mut first: BTreeMap<&str, u64> = BTreeMap::new();
+    for (file, modified) in logs.filter(|(file, _)| segment(file).is_some()) {
+        let seen = first.entry(file).or_insert(modified);
+        *seen = (*seen).min(modified);
+    }
+    let dated: Vec<(u64, u32)> = first
+        .into_iter()
+        .filter_map(|(file, modified)| Some((modified, timeline_of(file)?)))
+        .collect();
+    let after = dated.iter().filter(|(modified, _)| *modified >= at).min();
+    match after {
+        Some((_, timeline)) => Some((*timeline, true)),
+        None => dated.iter().max().map(|(_, timeline)| (*timeline, false)),
+    }
+}
+
+fn written_at(name: &str) -> (Option<u64>, &str) {
+    name.split_once('-')
+        .and_then(|(at, file)| Some((Some(at.parse().ok()?), file)))
+        .unwrap_or((None, name))
+}
+
+fn holes(logs: &[RemoteLog]) -> Vec<(u64, u64)> {
+    let mut by_identity: BTreeMap<&str, Vec<RemoteLog>> = BTreeMap::new();
+    for log in logs {
+        by_identity.entry(identity(log)).or_default().push(log.clone());
+    }
+    let mut found: Vec<(u64, u64)> = by_identity.values().flat_map(|logs| gaps(logs)).collect();
+    found.sort();
+    found
+}
+
 pub fn gaps(logs: &[RemoteLog]) -> Vec<(u64, u64)> {
     let mut found: BTreeMap<u64, u64> = BTreeMap::new();
     for log in logs {
@@ -80,12 +129,29 @@ pub fn gaps(logs: &[RemoteLog]) -> Vec<(u64, u64)> {
         .collect()
 }
 
-pub fn chain(logs: &[RemoteLog], engine: Engine, base: u64, at: u64) -> Vec<RemoteLog> {
+pub fn chain(
+    logs: &[RemoteLog],
+    engine: Engine,
+    from: Option<&str>,
+    base: u64,
+    at: u64,
+) -> Vec<RemoteLog> {
     let after_base = |log: &&RemoteLog| log.modified + HOUR >= base;
     if engine == Engine::Postgres {
+        let from = from.or_else(|| {
+            logs.iter()
+                .filter(|log| segment(&log.file).is_some())
+                .min_by_key(|log| log.modified.abs_diff(base))
+                .map(identity)
+        });
         let mut seen = HashSet::new();
-        let mut picked: Vec<RemoteLog> = logs
+        let mut ours: Vec<&RemoteLog> = logs
             .iter()
+            .filter(|log| identity(log).is_empty() || Some(identity(log)) == from)
+            .collect();
+        ours.sort_by_key(|log| (identity(log).is_empty(), log.modified));
+        let mut picked: Vec<RemoteLog> = ours
+            .into_iter()
             .filter(|log| {
                 log.file.ends_with(".history") || (after_base(log) && log.modified <= at + HOUR)
             })
@@ -106,6 +172,7 @@ pub fn chain(logs: &[RemoteLog], engine: Engine, base: u64, at: u64) -> Vec<Remo
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0)
     };
+    by_server.retain(|_, files| files.iter().any(|f| f.modified <= at.max(base + HOUR)));
     let covering = by_server
         .values()
         .filter(|files| files.iter().any(|f| f.modified >= at))
@@ -360,6 +427,9 @@ impl Services {
             if database.engine == Engine::Postgres && written_elsewhere.contains(&service.name) {
                 continue;
             }
+            let Some(identity) = self.database_identity(&service.name, &database).await else {
+                continue;
+            };
             self.flush_when_written(&service.name, &database, positions)
                 .await;
             let Ok(listing) = self
@@ -368,65 +438,101 @@ impl Services {
             else {
                 continue;
             };
-            let files: Vec<String> = String::from_utf8_lossy(&listing)
-                .lines()
-                .filter_map(|line| line.split_whitespace().next())
-                .filter(|f| {
-                    !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
-                })
-                .map(str::to_owned)
-                .collect();
-            let fresh: Vec<String> = {
-                let mut state = self.offsite.state.lock().await;
-                self.offsite.fit(&mut state, remote);
-                let wanted: HashSet<String> =
-                    files.iter().map(|f| remote.log(&service.name, f)).collect();
-                let prefix = remote.logs(&service.name);
-                state
-                    .shipped
-                    .retain(|k| !k.starts_with(&prefix) || wanted.contains(k));
-                let sent_prefix = format!("{}/", service.name);
-                state.sent.retain(|k| {
-                    k.strip_prefix(&sent_prefix)
-                        .is_none_or(|file| files.iter().any(|f| f == file))
-                });
-                files
-                    .into_iter()
-                    .filter(|f| !state.shipped.contains(&remote.log(&service.name, f)))
-                    .collect()
-            };
-            for file in fresh {
-                let key = remote.log(&service.name, &file);
-                let sent = async {
-                    let raw = self
-                        .database_exec(&service.name, &database.read_log_script(&file))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if segment(&file).is_some() && raw.len() != crate::databases::WAL_SEGMENT {
-                        return Err(format!("the saved change log {file} is damaged"));
-                    }
-                    let packed = gz(&raw).map_err(|e| e.to_string())?;
-                    remote.put_sealed(&key, &packed).await
+            match self.ship_files(remote, &service.name, &database, &identity, &listing).await {
+                Ok(any) => shipped_any |= any,
+                Err(error) => {
+                    failed.get_or_insert(error);
                 }
-                .await;
-                if let Err(error) = sent {
-                    failed.get_or_insert(format!("{}: {error}", service.name));
-                    break;
-                }
-                let mut state = self.offsite.state.lock().await;
-                state.shipped.insert(key);
-                state.sent.insert(format!("{}/{file}", service.name));
-                self.offsite.save(&state).await;
-                shipped_any = true;
-                self.offsite.update(|s| {
-                    s.logs_shipped.insert(service.name.clone(), innos::now());
-                });
             }
         }
         if shipped_any {
             self.offsite.update(|s| s.last_log = Some(innos::now()));
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    async fn ship_files(
+        &self,
+        remote: &Remote,
+        service: &str,
+        database: &Database,
+        identity: &str,
+        listing: &[u8],
+    ) -> Result<bool, String> {
+        let mut any = false;
+        let files: Vec<(String, u64)> = String::from_utf8_lossy(listing)
+            .lines()
+            .filter_map(|line| {
+                let (file, written) = line.trim().split_once(' ')?;
+                let plain = file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+                (plain && !file.is_empty()).then_some((file.to_owned(), written.parse().ok()?))
+            })
+            .collect();
+        let fresh: Vec<(String, u64)> = {
+            let mut state = self.offsite.state.lock().await;
+            self.offsite.fit(&mut state, remote);
+            let wanted: HashSet<String> =
+                files.iter().map(|(f, at)| remote.log(service, identity, f, *at)).collect();
+            let prefix = remote.logs(service);
+            state
+                .shipped
+                .retain(|k| !k.starts_with(&prefix) || wanted.contains(k));
+            let sent_prefix = format!("{}/", service);
+            state.sent.retain(|k| {
+                k.strip_prefix(&sent_prefix)
+                    .is_none_or(|file| files.iter().any(|(f, _)| f == file))
+            });
+            files
+                .into_iter()
+                .filter(|(f, at)| !state.shipped.contains(&remote.log(service, identity, f, *at)))
+                .collect()
+        };
+        for (file, written) in fresh {
+            let key = remote.log(service, identity, &file, written);
+            let sent = async {
+                let raw = self
+                    .database_exec(service, &database.read_log_script(&file))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if segment(&file).is_some() && raw.len() != crate::databases::WAL_SEGMENT {
+                    return Err(format!("the saved change log {file} is damaged"));
+                }
+                let packed = gz(&raw).map_err(|e| e.to_string())?;
+                remote.put_sealed(&key, &packed).await
+            }
+            .await;
+            if let Err(error) = sent {
+                return Err(format!("{service}: {error}"));
+            }
+            let mut state = self.offsite.state.lock().await;
+            state.shipped.insert(key);
+            state.sent.insert(format!("{}/{file}", service));
+            self.offsite.save(&state).await;
+            any = true;
+            self.offsite.update(|s| {
+                s.logs_shipped.insert(service.to_owned(), innos::now());
+            });
+        }
+        Ok(any)
+    }
+
+    pub(super) async fn ship_rest(&self, remote: &Remote, service: &str, database: &Database) -> Result<(), String> {
+        let Some(identity) = self.database_identity(service, database).await else {
+            return Ok(());
+        };
+        let list = database.dated_logs_script().unwrap_or_else(|| database.closed_logs_script());
+        let ready = async {
+            self.database_exec(service, &database.flush_script()).await?;
+            self.database_exec(service, &list).await
+        };
+        let listing = ready.await.map_err(|e| e.to_string())?;
+        self.ship_files(remote, service, database, &identity, &listing).await.map(drop)
+    }
+
+    pub(super) async fn database_identity(&self, service: &str, database: &Database) -> Option<String> {
+        let out = self.database_exec(service, &database.identity_script()?).await.ok()?;
+        let identity = String::from_utf8_lossy(&out).trim().to_owned();
+        (!identity.is_empty() && identity.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(identity)
     }
 
     async fn flush_when_written(
@@ -560,7 +666,9 @@ impl Services {
                     .unwrap_or_default();
                 let policy = names.get(service_name).map_or(fallback, |service| policy(service));
                 let days = policy.log_days(policy.offsite_rewind_days);
-                if now.saturating_sub(listed.modified) > u64::from(days) * DAY {
+                if !listed.key.ends_with(".history")
+                    && now.saturating_sub(listed.modified) > u64::from(days) * DAY
+                {
                     remote.bucket.delete(&listed.key).await?;
                 }
             }
@@ -639,7 +747,7 @@ impl Services {
     ) -> Result<()> {
         let result = async {
             self.fetch_offsite(remote, service, id).await?;
-            self.restore_backup_now(&job, service, id).await
+            self.restore_backup_now(&job, service, id, Some(remote)).await
         }
         .await;
         job.finish(&result);
@@ -655,12 +763,13 @@ impl Services {
             .into_iter()
             .filter_map(|listed| {
                 let rest = listed.key.strip_prefix(&dir)?;
-                let (server, file) = rest.split_once('/')?;
+                let (server, name) = rest.split_once('/')?;
+                let (written, file) = written_at(name);
                 Some(RemoteLog {
                     key: listed.key.clone(),
                     server: server.to_owned(),
                     file: file.to_owned(),
-                    modified: listed.modified,
+                    modified: written.unwrap_or(listed.modified),
                 })
             })
             .collect())
@@ -668,7 +777,8 @@ impl Services {
 
     pub async fn offsite_window(&self, remote: &Remote, service: &str) -> Option<(u64, u64)> {
         let backups = self.offsite_backups(remote).await.ok()?;
-        let logs = self.remote_logs(remote, service).await.ok()?;
+        let mut logs = self.remote_logs(remote, service).await.ok()?;
+        logs.retain(|log| !log.file.ends_with(".history"));
         let oldest_log = logs.iter().map(|l| l.modified).min()?;
         let newest_log = logs.iter().map(|l| l.modified).max()?;
         let bases: Vec<u64> = backups
@@ -681,7 +791,7 @@ impl Services {
             .copied()
             .filter(|at| at + HOUR >= oldest_log)
             .min()?;
-        let Some((before, after)) = gaps(&logs)
+        let Some((before, after)) = holes(&logs)
             .into_iter()
             .rfind(|(_, after)| *after > oldest_base)
         else {
@@ -698,14 +808,15 @@ impl Services {
         remote: &Remote,
         service: &str,
         engine: Engine,
+        from: Option<&str>,
         base: u64,
         at: u64,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, Vec<RemoteLog>)> {
         let logs = self
             .remote_logs(remote, service)
             .await
             .map_err(crate::failed::compose)?;
-        let picked = chain(&logs, engine, base, at);
+        let picked = chain(&logs, engine, from, base, at);
         if engine == Engine::Postgres
             && let Some((before, _)) = gaps(&picked).first()
         {
@@ -720,6 +831,7 @@ impl Services {
         super::private_dir(&dir).await?;
         let written = stream::iter(
             picked
+                .clone()
                 .into_iter()
                 .map(|log| {
                     let dir = dir.clone();
@@ -732,7 +844,10 @@ impl Services {
                                 crate::failed::compose("a log went missing from the bucket".into())
                             })?;
                         let raw = gunzip(&packed)?;
-                        fs::write(dir.join(&log.file), raw).await?;
+                        let path = dir.join(&log.file);
+                        fs::write(&path, raw).await?;
+                        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(log.modified);
+                        std::fs::File::options().write(true).open(&path)?.set_modified(when)?;
                         Ok::<_, AppError>(())
                     }
                 })
@@ -745,7 +860,7 @@ impl Services {
             let _ = fs::remove_dir_all(&dir).await;
             return Err(error);
         }
-        Ok(dir)
+        Ok((dir, picked))
     }
 
     pub async fn newest_offsite_base(
@@ -767,6 +882,12 @@ impl Services {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_log_keeps_the_time_it_was_written() {
+        assert_eq!(written_at("1700000000-00000002.history"), (Some(1_700_000_000), "00000002.history"));
+        assert_eq!(written_at("binlog.000003"), (None, "binlog.000003"));
+    }
+
     fn log(server: &str, file: &str, modified: u64) -> RemoteLog {
         RemoteLog {
             key: format!("{server}/{file}"),
@@ -785,7 +906,7 @@ mod tests {
             log("a", "binlog.000004", 20_000),
             log("b", "binlog.000001", 9_500),
         ];
-        let picked = chain(&logs, Engine::Mysql, 4_000, 8_000);
+        let picked = chain(&logs, Engine::Mysql, None, 4_000, 8_000);
         let files: Vec<&str> = picked.iter().map(|l| l.file.as_str()).collect();
         assert_eq!(files, ["binlog.000002", "binlog.000003"]);
         assert!(picked.iter().all(|l| l.server == "a"));
@@ -814,8 +935,44 @@ mod tests {
             log("b", "00000002.history", 10),
             log("a", "000000010000000000000009", 50_000),
         ];
-        let picked = chain(&logs, Engine::Postgres, 4_000, 8_000);
+        let picked = chain(&logs, Engine::Postgres, None, 4_000, 8_000);
         let files: Vec<&str> = picked.iter().map(|l| l.file.as_str()).collect();
         assert_eq!(files, ["000000010000000000000002", "00000002.history"]);
+    }
+
+    #[test]
+    fn never_mixes_the_logs_of_two_databases_with_the_same_name() {
+        let logs = vec![
+            log("a.7", "000000010000000000000002", 5_000),
+            log("a.7", "000000010000000000000003", 6_000),
+            log("a.9", "000000010000000000000002", 7_000),
+            log("a.9", "000000010000000000000009", 7_100),
+        ];
+        let from = |identity| -> Vec<u64> {
+            chain(&logs, Engine::Postgres, identity, 5_000, 7_500)
+                .iter()
+                .map(|l| l.modified)
+                .collect()
+        };
+        assert_eq!(from(Some("7")), [5_000, 6_000]);
+        assert_eq!(from(Some("9")), [7_000, 7_100]);
+        assert_eq!(from(None), [5_000, 6_000], "without a name, the one closest to the backup");
+        assert_eq!(holes(&logs), [(7_000, 7_100)]);
+    }
+
+    #[test]
+    fn follows_the_timeline_that_was_live_at_the_time() {
+        let logs = [
+            ("000000010000000000000002", 100),
+            ("000000010000000000000003", 200),
+            ("00000002.history", 210),
+            ("000000020000000000000003", 300),
+        ];
+        let at = |at| timeline_at(logs.iter().copied(), at);
+        assert_eq!(at(150), Some((1, true)));
+        assert_eq!(at(250), Some((2, true)));
+        assert_eq!(at(400), Some((2, false)), "nothing was written by then");
+        assert_eq!(timeline_at([("00000002.history", 1)].into_iter(), 1), None);
+        assert_eq!(timeline_of("0000000A.history"), Some(10));
     }
 }

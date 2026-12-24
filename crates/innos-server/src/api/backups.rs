@@ -277,6 +277,7 @@ async fn restore(
     if !crate::services::valid_name(&body.service) {
         return Err(bad("invalid_name"));
     }
+    super::server::takes_writes(&state, &body.service).await?;
     let remote = connected(&state).await?;
     let service = body.service.clone();
     tokio::spawn(async move {

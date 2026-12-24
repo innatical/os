@@ -15,13 +15,20 @@ path = "src/main.rs"
 
 [dependencies]
 innos-core = { path = "../innos-core", default-features = false }
+innos-ui-client = { path = "../innos-ui-client", default-features = false }
+innterm = { git = "https://github.com/innatical/cli", tag = "v0.1.1" }
+anyhow = "=1.0.105"
+aws-lc-rs = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+http = "=1.5.0"
 http-body-util = { version = "=0.1.5", features = ["channel"] }
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
+jiff = "=1.1.1"
 libc = { version = "=0.2.191" }
-rpassword = "=7.5.5"
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "=1.16.0"
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -31,3 +38,9 @@ tokio = { version = "=1.54.1", features = ["full"] }
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "display", "serde"] }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 webpki-roots = "=1.0.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+secret-service = { version = "6", features = ["crypto-rust"] }

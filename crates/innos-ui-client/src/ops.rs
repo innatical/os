@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use futures::future::join_all;
-use http_client::Method;
+use http::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 

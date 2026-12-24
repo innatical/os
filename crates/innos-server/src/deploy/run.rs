@@ -63,6 +63,7 @@ pub struct Deployer {
     retry: Arc<Mutex<Retries>>,
     activity: Mutex<Activity>,
     accounts: Mutex<BTreeMap<String, (String, Instant)>>,
+    generations: Mutex<BTreeMap<String, u64>>,
     positions: Mutex<BTreeMap<String, u64>>,
     pub scaler: super::scale::Scaler,
     pub autoscaler: crate::autoscale::Autoscaler,
@@ -730,6 +731,10 @@ pub async fn current(server: &Hosted) -> Result<Option<Current>> {
     current_seen(server, true).await
 }
 
+pub async fn current_view(server: &Hosted) -> Result<Option<Current>> {
+    current_seen(server, false).await
+}
+
 async fn current_seen(server: &Hosted, strict: bool) -> Result<Option<Current>> {
     let Some(state) = server.cluster.deploy_state().await else {
         return Ok(None);
@@ -1243,6 +1248,29 @@ pub async fn keep_deployed(server: Node) {
     }
 }
 
+const OFFLINE_AFTER: Duration = Duration::from_secs(2 * 60);
+
+async fn note_offline(server: &Node) -> Result<()> {
+    use crate::alerts::{Raise, Severity};
+    let Some(view) = server.cluster.view().await? else {
+        return Ok(());
+    };
+    let mut still = BTreeSet::new();
+    for lost in view.servers.iter().filter(|s| s.health == Health::Down) {
+        let raise = Raise {
+            key: format!("cluster:server:{}", lost.id),
+            kind: "server",
+            severity: Severity::Bad,
+            title: format!("{} is offline", lost.name),
+            text: "The other servers can't reach it.".into(),
+            service: None,
+            server: Some(lost.name.clone()),
+        };
+        note(server, &mut still, OFFLINE_AFTER, raise).await;
+    }
+    server.services.alerts.keep_only("cluster:server:", &still).await
+}
+
 const WRITERS_EVERY: Duration = Duration::from_secs(1);
 
 pub async fn keep_databases(server: Node) {
@@ -1255,6 +1283,9 @@ pub async fn keep_databases(server: Node) {
                 tracing::warn!(%error, "handing database alerts to the new leader");
             }
             continue;
+        }
+        if let Err(error) = note_offline(&server).await {
+            tracing::warn!(%error, "noting servers that are offline");
         }
         let now = match current_seen(&server, false).await {
             Ok(Some(now)) => now,
@@ -1491,7 +1522,7 @@ fn most_caught_up(
     roles
         .iter()
         .filter(|(_, stats)| wanted(stats))
-        .max_by_key(|(id, stats)| (stats.position, stats.following, std::cmp::Reverse(**id)))
+        .max_by_key(|(id, stats)| (stats.generation, stats.position, stats.following, std::cmp::Reverse(**id)))
 }
 
 async fn keep_slots(server: &Hosted, service: &str, writer: u64, standbys: Vec<u64>) -> Result<()> {
@@ -1718,6 +1749,11 @@ async fn keep_writers_noting(
             }
             continue;
         };
+        if let Some(when) = roles.get(&at.id).and_then(|s| s.generation)
+            && server.deployer.generations.lock().unwrap().insert(service.clone(), when) != Some(when)
+        {
+            server.deployer.accounts.lock().unwrap().remove(service);
+        }
         if !at.up {
             let name = named(now, at.id);
             note(
@@ -1877,7 +1913,9 @@ async fn keep_writers_noting(
                 notes.push(format!("Server {id} can't save its database change log."));
             }
             let key = (service.clone(), *id);
-            let healthy = stats.standby && stats.following;
+            let generation = roles.get(&at.id).map(|s| s.generation);
+            let outdated = generation.is_some_and(|g| g != stats.generation);
+            let healthy = stats.standby && stats.following && !outdated;
             let drifted = {
                 let mut drifting = server.deployer.drifting.lock().unwrap();
                 if healthy {
@@ -1885,7 +1923,7 @@ async fn keep_writers_noting(
                     false
                 } else {
                     let since = *drifting.entry(key.clone()).or_insert_with(Instant::now);
-                    !stats.standby || since.elapsed() >= DRIFT
+                    !stats.standby || outdated || since.elapsed() >= DRIFT
                 }
             };
             let postgres = wanted
@@ -1945,7 +1983,10 @@ async fn keep_writers_noting(
                 server.deployer.seeding.clone(),
             );
             let follower = *id;
+            let had_writes = now.state.writers.get(&service).and_then(|w| w.took_over_from) == Some(follower);
+            let fresh = stats.untouched() && !had_writes;
             if (!stats.standby || stats.fenced)
+                && !fresh
                 && !server.deployer.retry.lock().unwrap().contains_key(&key)
             {
                 tracing::warn!(
@@ -1970,6 +2011,7 @@ async fn keep_writers_noting(
                 .await;
             }
             let standbys = standbys.clone();
+            let generation = generation.flatten();
             tokio::spawn(async move {
                 let result = async {
                     keep_slots(&server, &service, writer, standbys).await?;
@@ -1978,7 +2020,7 @@ async fn keep_writers_noting(
                         follower,
                         &service,
                         "follow",
-                        json!({ "host": crate::databases::address(&service), "server_id": follower }),
+                        json!({ "host": crate::databases::address(&service), "server_id": follower, "generation": generation }),
                     )
                     .await
                 }
@@ -2025,7 +2067,11 @@ pub async fn switch_writer(server: &Hosted, service: &str, to: u64) -> Result<()
     }
     let world = world(server).await?;
     let roles = database_roles(server, &world, service).await;
-    if !roles.get(&to).is_some_and(|s| s.standby && s.following) {
+    let generation = roles.get(&writer.server).map(|s| s.generation);
+    let ready = |s: &crate::databases::Stats| {
+        s.standby && s.following && generation.is_none_or(|g| g == s.generation)
+    };
+    if !roles.get(&to).is_some_and(ready) {
         return Err(AppError::Api(
             axum::http::StatusCode::CONFLICT,
             "standby_not_ready",

@@ -76,13 +76,13 @@ previous_ui() {
         sort -V -k 1,1 | tail -n 1 | cut -d ' ' -f 2
 }
 
-common='crates/innos-(core|sdk)/|patches/base2histogram/|scripts/(base2histogram|patched)\.sh$|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
-server_inputs="^($common|crates/innos-(server|cli)/)"
+common='crates/innos-(core|sdk|seal)/|patches/base2histogram/|scripts/(base2histogram|patched)\.sh$|apps/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|install\.sh$|docker/Dockerfile$|packaging/|\.github/workflows/release\.yml$'
+server_inputs="^($common|crates/innos-(server|cli|ui-client)/)"
 desktop_inputs="^($common|crates/innos-(compositor|desktop|desktop-protocol|keyring|portal|diskd|unlock|look)/|docker/desktop/|image/|patches/smithay/|scripts/(r2|smithay)\.sh$)"
-client_inputs='^(crates/innos-(cli|core)/|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/release\.sh$|\.github/workflows/release\.yml$)'
+client_inputs='^(crates/innos-(cli|core|seal|ui-client)/|crates/innos-sdk/wit/|install\.sh$|\.cargo/|Cargo\.toml$|rust-toolchain\.toml$|LICENSE$|packaging/(release|sign-cli)\.sh$|\.github/workflows/release\.yml$)'
 installer_inputs='^(crates/innos-(installer|ui|ui-client|desktop-protocol)/|packaging/keys/(release|backup)\.pub$|innship\.toml$|scripts/installer-|rust-toolchain\.toml$|\.github/workflows/installer\.yml$)'
 ui_inputs='^(crates/innos-(ui|ui-client|desktop-ui|server-ui|look|desktop-protocol)/|docker/native/|scripts/web|rust-toolchain\.toml$|\.github/workflows/desktop-ui\.yml$)'
-elsewhere='^(docs/|dev/|just/|justfile$|compose\.yaml$|[^/]*\.md$|docker/(build-local\.sh$|cluster\.sh$|start\.sh$)|scripts/|\.github/)'
+elsewhere='^(docs/|e2e/|dev/|just/|justfile$|compose\.yaml$|[^/]*\.md$|docker/(build-local\.sh$|cluster\.sh$|start\.sh$)|scripts/|\.github/)'
 
 unknown() {
     grep -Ev "$elsewhere" | grep -Ev "$server_inputs" | grep -Ev "$desktop_inputs" | grep -Ev "$installer_inputs" |
@@ -153,7 +153,7 @@ fi
 
 client=false
 if [ "$server" = true ]; then
-    client=$(needed "$(previous innos-macos- innos-server-manifest.json)" "$client_inputs" "innos-cli")
+    client=$(needed "$(previous innos-cli-macos- innos-cli-SHA256SUMS)" "$client_inputs" "innos-cli")
 fi
 
 echo "server=$server"
@@ -161,4 +161,4 @@ echo "desktop=$desktop"
 echo "client=$client"
 echo "installer=$installer"
 echo "ui=$ui"
-[ "$server" = false ] || [ "$client" = true ] || echo "client_from=$(previous innos-macos- innos-server-manifest.json)"
+[ "$server" = false ] || [ "$client" = true ] || echo "client_from=$(previous innos-cli-macos- innos-cli-SHA256SUMS)"

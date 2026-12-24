@@ -12,7 +12,7 @@
 curl -fsSL https://innatical.cloud/install | sudo sh
 ```
 
-Then open `http://<your server>:8090` and enter the code from `sudo inn os setup-code`. No account needed. Link innaticalCloud if you want to reach it from anywhere.
+Then open `http://<your server>:8090` and enter the code from `sudo inn os setup`. No account needed. Link innaticalCloud if you want to reach it from anywhere.
 
 ## More
 

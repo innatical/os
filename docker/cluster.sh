@@ -116,7 +116,7 @@ ready() {
     done
 }
 
-code() { compose exec -T "server-$1" innos setup-code 2>/dev/null; }
+code() { compose exec -T "server-$1" innos setup 2>/dev/null; }
 
 call() {
     local n=$1 method=$2 path=$3 body=${4:-} token=${5:-}

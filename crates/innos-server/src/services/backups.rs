@@ -17,7 +17,6 @@ const HELPER: &str =
 const VOLUME_LABEL: &str = "com.docker.compose.volume";
 const META: &str = "backup.json";
 const PARTIAL: &str = ".partial";
-const COPY_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +62,18 @@ struct SavedAccess {
 struct Volume {
     name: String,
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+}
+
+impl Volume {
+    fn is_folder(&self) -> bool {
+        self.name.starts_with('/')
+    }
+
+    fn inside(&self) -> String {
+        self.file.as_ref().map_or(".".into(), |file| format!("./{file}"))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +89,10 @@ struct Meta {
     chunks: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deployed: Option<crate::store::DeployedService>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -88,6 +103,78 @@ pub struct Backup {
     created_at: u64,
     version: Option<String>,
     size: u64,
+}
+
+fn own_folders(config: &serde_json::Value, roots: &[PathBuf]) -> Vec<Volume> {
+    let roots: Vec<PathBuf> = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect();
+    let mut sources: Vec<(PathBuf, PathBuf)> = config["services"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, part)| part["volumes"].as_array())
+        .flatten()
+        .filter(|mount| mount["type"] == "bind")
+        .filter_map(|mount| mount["source"].as_str())
+        .filter(|source| !source.contains(':'))
+        .filter_map(|source| Some((std::fs::canonicalize(source).ok()?, PathBuf::from(source))))
+        .filter(|(real, _)| roots.iter().any(|root| real.starts_with(root) && real != root))
+        .filter(|(real, _)| real.is_dir() || real.is_file())
+        .collect();
+    sources.sort();
+    let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (real, source) in sources {
+        if !kept.iter().any(|(outer, _)| real.starts_with(outer)) {
+            kept.push((real, source));
+        }
+    }
+    kept.into_iter()
+        .filter_map(|(real, source)| {
+            let key = source
+                .to_string_lossy()
+                .bytes()
+                .map(|b| if b.is_ascii_alphanumeric() || b"_-".contains(&b) { b as char } else { '.' })
+                .collect::<String>();
+            let (place, file) = match real.is_file() {
+                true => (source.parent()?, Some(source.file_name()?.to_str()?.to_owned())),
+                false => (source.as_path(), None),
+            };
+            Some(Volume {
+                name: place.to_str()?.to_owned(),
+                key: format!("folder{key}"),
+                file,
+            })
+        })
+        .collect()
+}
+
+fn own_volumes(listed: &str, project: &str, config: &serde_json::Value) -> Vec<Volume> {
+    let declared: BTreeMap<&str, &str> = config["volumes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, volume)| Some((volume["name"].as_str()?, key.as_str())))
+        .collect();
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            && !s.starts_with('.')
+    };
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim_end().split('\t');
+            let name = parts.next()?;
+            let labelled = parts.next() == Some(project);
+            let label = parts.next().filter(|_| labelled);
+            let key = declared.get(name).copied().or(label)?;
+            (plain(name) && plain(key)).then(|| Volume {
+                name: name.to_owned(),
+                key: key.to_owned(),
+                file: None,
+            })
+        })
+        .collect()
 }
 
 fn valid_id(id: &str) -> bool {
@@ -184,39 +271,47 @@ impl Services {
     }
 
     async fn volumes(&self, name: &str) -> Result<Vec<Volume>> {
+        let config = self.config(name).await?;
         let mut command = Command::new(&self.program);
         command.args([
             "volume",
             "ls",
-            "--filter",
-            &format!("label={PROJECT_LABEL}={PREFIX}{name}"),
             "--format",
-            &format!("{{{{.Name}}}}\t{{{{.Label \"{VOLUME_LABEL}\"}}}}"),
+            &format!(
+                "{{{{.Name}}}}\t{{{{.Label \"{PROJECT_LABEL}\"}}}}\t{{{{.Label \"{VOLUME_LABEL}\"}}}}"
+            ),
         ]);
         let out = Self::run_helper(self.run(command)).await?;
-        Ok(String::from_utf8_lossy(&out)
-            .lines()
-            .filter_map(|line| {
-                let (name, key) = line.trim().split_once('\t')?;
-                let plain = |s: &str| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                        && !s.starts_with('.')
-                };
-                if !plain(name) || !plain(key) {
-                    return None;
-                }
-                Some(Volume {
-                    name: name.to_owned(),
-                    key: key.to_owned(),
-                })
-            })
-            .collect())
+        let mut found = own_volumes(
+            &String::from_utf8_lossy(&out),
+            &format!("{PREFIX}{name}"),
+            &config,
+        );
+        let mut roots = vec![self.service_dir(name)?];
+        roots.extend(self.imported_from(name).await.map(PathBuf::from));
+        found.extend(own_folders(&config, &roots));
+        Ok(found)
     }
 
-    async fn volume_size(&self, volume: &str) -> Result<u64> {
-        let out = Self::run_helper(self.helper(volume, true, &["du", "-sk", "/data"])).await?;
+    async fn imported_from(&self, name: &str) -> Option<String> {
+        let path = self.service_dir(name).ok()?.join(FOLDER_FILE);
+        fs::read_to_string(path).await.ok()
+    }
+
+    pub(super) async fn volumes_to_delete(&self, name: &str) -> Vec<String> {
+        let (Ok(config), Ok(volumes)) = (self.config(name).await, self.volumes(name).await) else {
+            return Vec::new();
+        };
+        volumes
+            .into_iter()
+            .filter(|v| !v.is_folder())
+            .filter(|v| config["volumes"][&v.key]["external"] != true)
+            .map(|v| v.name)
+            .collect()
+    }
+
+    async fn volume_size(&self, volume: &Volume) -> Result<u64> {
+        let out = Self::run_helper(self.helper(&volume.name, true, &["du", "-sk", &format!("/data/{}", volume.inside())])).await?;
         Ok(String::from_utf8_lossy(&out)
             .split_whitespace()
             .next()
@@ -328,7 +423,7 @@ impl Services {
         let volumes = self.volumes(name).await?;
         let mut needed = 0;
         for volume in &volumes {
-            needed += self.volume_size(&volume.name).await?;
+            needed += self.volume_size(volume).await?;
         }
         let root = self.backups_dir();
         private_dir(&root.join(name)).await?;
@@ -389,7 +484,7 @@ impl Services {
             .ok_or_else(|| crate::failed::compose("the database has no backup volume".into()))?;
         let data: Vec<Volume> = volumes.into_iter().filter(|v| v.key == "data").collect();
         let script = database.dump_script();
-        self.compose(
+        self.compose_copy(
             name,
             &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
         )
@@ -448,7 +543,8 @@ impl Services {
                         self.helper(scratch, true, &["tar", "-cf", "-", "-C", "/data/now", "."])
                     }
                     None => {
-                        self.helper(&volume.name, true, &["tar", "-cf", "-", "-C", "/data", "."])
+                        let inside = volume.inside();
+                        self.helper(&volume.name, true, &["tar", "-cf", "-", "-C", "/data", &inside])
                     }
                 };
                 chunks.insert(volume.key.clone(), self.chunk_out(command).await?);
@@ -466,8 +562,14 @@ impl Services {
                 .await?
                 .into_iter()
                 .find(|d| d.name == name);
+            let identity = match dumped.and(self.database(name).await) {
+                Some(database) => self.database_identity(name, &database).await,
+                None => None,
+            };
             let meta = Meta {
                 deployed,
+                identity,
+                folder: self.imported_from(name).await,
                 service: name.to_owned(),
                 kind,
                 created_at,
@@ -564,18 +666,52 @@ impl Services {
         }
     }
 
-    pub async fn restore_backup(&self, job: Running, name: &str, id: &str) -> Result<()> {
-        let result = self.restore_backup_now(&job, name, id).await;
+    pub async fn restore_backup(
+        &self,
+        job: Running,
+        name: &str,
+        id: &str,
+        remote: Option<Remote>,
+    ) -> Result<()> {
+        let result = self.restore_backup_now(&job, name, id, remote.as_ref()).await;
         job.finish(&result);
         result
     }
 
-    async fn restore_backup_now(&self, job: &Running, name: &str, id: &str) -> Result<()> {
+    async fn restore_backup_now(
+        &self,
+        job: &Running,
+        name: &str,
+        id: &str,
+        remote: Option<&Remote>,
+    ) -> Result<()> {
         let _guard = self.lock(name).await;
+        self.restore_locked(job, name, id, remote, true).await
+    }
+
+    async fn restore_locked(
+        &self,
+        job: &Running,
+        name: &str,
+        id: &str,
+        remote: Option<&Remote>,
+        save_first: bool,
+    ) -> Result<()> {
         let (folder, meta) = self.read_meta(name, id).await?;
         let dir = self.service_dir(name)?;
         let installed = fs::try_exists(dir.join(COMPOSE_FILE)).await?;
-        let running = if installed {
+        if installed
+            && save_first
+            && let Some(remote) = remote
+            && let Some(database) = self.database(name).await.filter(|d| d.rewinds())
+            && let Err(error) = self.ship_rest(remote, name, &database).await
+        {
+            tracing::warn!(error, service = name, "uploading the last changes before a restore");
+        }
+        let running = if installed && !save_first {
+            self.compose(name, &["stop"]).await?;
+            true
+        } else if installed {
             let compose = fs::read_to_string(dir.join(COMPOSE_FILE)).await?;
             self.back_up_locked(job, name, &compose, Kind::BeforeRestore, true)
                 .await?
@@ -583,6 +719,13 @@ impl Services {
             true
         };
         job.step("restoring_backup");
+        let restored = crate::databases::Database::labelled(&meta.compose);
+        let newest = match &restored {
+            Some((crate::databases::Engine::Postgres, _)) => {
+                self.newest_timeline(name, installed, remote).await?
+            }
+            _ => 0,
+        };
         if installed {
             fs::remove_file(dir.join(COMPOSE_FILE)).await?;
         } else {
@@ -599,6 +742,13 @@ impl Services {
                 .await?;
         }
         write_private(&dir.join(COMPOSE_FILE), &meta.compose).await?;
+        if let Some(folder) = &meta.folder {
+            let path = dir.join(FOLDER_FILE);
+            if fs::try_exists(&path).await? {
+                fs::remove_file(&path).await?;
+            }
+            write_private(&path, folder).await?;
+        }
         self.store
             .forget_origin(name, meta.install.is_none(), meta.deployed.is_none())
             .await?;
@@ -632,16 +782,18 @@ impl Services {
                 &format!("{VOLUME_LABEL}={}", volume.key),
                 &volume.name,
             ]);
-            Self::run_helper(self.run(create)).await?;
+            if !volume.is_folder() {
+                Self::run_helper(self.run(create)).await?;
+            }
             if let Some(names) = meta.chunks.get(&volume.key) {
+                let unpack = match &volume.file {
+                    Some(_) => "tar -xf - -C /data",
+                    None => "rm -rf /data/..?* /data/.[!.]* /data/* && tar -xf - -C /data",
+                };
                 let command = self.helper(
                     &volume.name,
                     false,
-                    &[
-                        "sh",
-                        "-c",
-                        "rm -rf /data/..?* /data/.[!.]* /data/* && tar -xf - -C /data",
-                    ],
+                    &["sh", "-c", unpack],
                 );
                 self.chunk_in(command, names).await?;
                 continue;
@@ -659,7 +811,15 @@ impl Services {
             command.stdin(Stdio::from(file)).stdout(Stdio::null());
             Self::stream_helper(command).await?;
         }
+        if restored.is_some() {
+            self.set_generation(name, Some(now_ms())).await?;
+        }
         self.match_mode(name, &dir).await?;
+        if let Some(database) = self.database(name).await
+            && let Some(script) = database.new_timeline_script(newest)
+        {
+            self.one_off(name, &script).await?;
+        }
         if running {
             job.step("starting");
             self.compose(name, &["up", "--detach", "--remove-orphans"])
@@ -667,6 +827,37 @@ impl Services {
             self.settle(job, name).await?;
         }
         Ok(())
+    }
+
+    async fn one_off(&self, name: &str, script: &str) -> Result<()> {
+        let part = crate::databases::SERVICE;
+        self.compose_copy(
+            name,
+            &["run", "--rm", "--no-deps", "-T", "--entrypoint", "sh", part, "-c", script],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn newest_timeline(
+        &self,
+        name: &str,
+        installed: bool,
+        remote: Option<&Remote>,
+    ) -> Result<u32> {
+        let mut files = Vec::new();
+        if installed
+            && let Some(data) = self.volumes(name).await?.iter().find(|v| v.key == "data")
+        {
+            let list = "ls /data/archive /data/*/docker/pg_wal 2>/dev/null; true";
+            let out = Self::run_helper(self.helper(&data.name, true, &["sh", "-c", list])).await?;
+            files.extend(String::from_utf8_lossy(&out).lines().map(str::to_owned));
+        }
+        if let Some(remote) = remote {
+            let logs = self.remote_logs(remote, name).await.map_err(crate::failed::compose)?;
+            files.extend(logs.into_iter().map(|log| log.file));
+        }
+        Ok(files.iter().filter_map(|f| offsite::timeline_of(f)).max().unwrap_or(0))
     }
 
     pub async fn rewind_window(
@@ -746,9 +937,18 @@ impl Services {
             .await
             .ok()
             .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok());
-        let covered = local_base.as_ref().is_some_and(|base| {
-            oldest_change.is_some_and(|oldest| oldest <= base.created_at / 1000 + 600)
+        let restored_at = self.generation(name).await;
+        let mut covered = local_base.as_ref().is_some_and(|base| {
+            oldest_change.is_some_and(|oldest| covers(base.created_at, oldest, restored_at))
         });
+        let postgres = database.engine == crate::databases::Engine::Postgres;
+        let current = self.database_identity(name, &database).await;
+        if let Some(base) = &local_base
+            && postgres
+        {
+            let (_, meta) = self.read_meta(name, &base.id).await?;
+            covered &= meta.identity.is_none() || current.is_none() || meta.identity == current;
+        }
         job.step("backing_up");
         let (base_id, fetched) = match (covered, local_base, remote) {
             (true, Some(base), _) => (base.id, None),
@@ -758,21 +958,36 @@ impl Services {
                     .await
                     .ok_or_else(too_early)?;
                 self.fetch_offsite(remote, name, &base.id).await?;
+                let (_, meta) = self.read_meta(name, &base.id).await?;
+                let from = meta.identity.as_deref();
                 let logs = self
-                    .download_logs(remote, name, database.engine, base.created_at / 1000, at)
+                    .download_logs(remote, name, database.engine, from, base.created_at / 1000, at)
                     .await?;
                 (base.id, Some(logs))
             }
+            (_, Some(_), None) if oldest_change.is_some() => return Err(too_early()),
             (_, Some(base), None) => (base.id, None),
             (_, None, None) => return Err(too_early()),
         };
+        let started = now_ms();
         let result = self
-            .rewind_from(job, name, at, &database, &base_id, fetched.as_deref())
+            .rewind_from(job, name, at, &database, &base_id, current, fetched.as_ref())
             .await;
-        if let Some(dir) = fetched {
+        if let Some((dir, _)) = fetched {
             let _ = fs::remove_dir_all(dir).await;
         }
-        result
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let saved = self.backups().await?.into_iter().filter(|b| {
+            b.service == name && b.kind == Kind::BeforeRestore && b.created_at >= started
+        });
+        if let Some(saved) = saved.max_by_key(|b| b.created_at) {
+            tracing::warn!(%error, service = name, "going back failed, so the database is put back as it was");
+            job.step("restoring");
+            self.restore_locked(job, name, &saved.id, None, false).await?;
+        }
+        Err(error)
     }
 
     async fn rewind_from(
@@ -782,7 +997,8 @@ impl Services {
         at: u64,
         database: &crate::databases::Database,
         base_id: &str,
-        fetched: Option<&Path>,
+        current: Option<String>,
+        fetched: Option<&(PathBuf, Vec<offsite::RemoteLog>)>,
     ) -> Result<()> {
         let (_, meta) = self.read_meta(name, base_id).await?;
         let data = meta
@@ -806,27 +1022,24 @@ impl Services {
             .await?;
         job.step("restoring_backup");
         let part = crate::databases::SERVICE;
-        let one_off = |script: String| async move {
-            self.compose(
-                name,
-                &[
-                    "run",
-                    "--rm",
-                    "--no-deps",
-                    "-T",
-                    "--entrypoint",
-                    "sh",
-                    part,
-                    "-c",
-                    &script,
-                ],
-            )
-            .await
-        };
+        let foreign = meta.identity.is_some() && current.is_some() && meta.identity != current;
+        let mut dated: Vec<(String, u64)> = Vec::new();
+        if let Some(script) = database.dated_logs_script().filter(|_| !foreign)
+            && let Ok(out) = self.database_exec(name, &script).await
+        {
+            dated.extend(String::from_utf8_lossy(&out).lines().filter_map(|line| {
+                let (file, at) = line.split_once(' ')?;
+                Some((file.to_owned(), at.trim().parse().ok()?))
+            }));
+        }
+        if let Some((_, logs)) = fetched {
+            dated.extend(logs.iter().map(|log| (log.file.clone(), log.modified)));
+        }
+        let timeline = offsite::timeline_at(dated.iter().map(|(f, m)| (f.as_str(), *m)), at);
         self.compose(name, &["stop", part]).await?;
-        one_off(database.keep_archive_script()).await?;
-        if let Some(fetched) = fetched {
-            let replace = database.engine == crate::databases::Engine::Mysql;
+        self.one_off(name, &database.keep_archive_script()).await?;
+        if let Some((fetched, _)) = fetched {
+            let replace = foreign || database.engine == crate::databases::Engine::Mysql;
             self.copy_in_logs(&scratch.name, fetched, replace).await?;
         }
         let command = self.helper(
@@ -839,15 +1052,22 @@ impl Services {
             ],
         );
         self.chunk_in(command, names).await?;
-        one_off(database.rewind_script(at)).await?;
+        self.one_off(name, &database.rewind_script(at, timeline)).await?;
+        self.set_generation(name, Some(now_ms())).await?;
         job.step("starting");
         self.compose(name, &["up", "--detach"]).await?;
+        let postgres = database.engine == crate::databases::Engine::Postgres;
+        let admin = crate::databases::Admin::of(&meta.compose)
+            .zip(crate::databases::Admin::of(&compose));
         timeout(
             COPY_TIMEOUT,
-            self.database_exec(name, &database.rewound_script(at)),
+            self.database_exec(name, &database.rewound_script()),
         )
         .await
         .map_err(|_| crate::failed::compose("the database didn't finish going back".into()))??;
+        if let Some((from, to)) = admin.as_ref().filter(|_| postgres) {
+            self.change_admin(name, from, to).await?;
+        }
         Ok(())
     }
 
@@ -938,7 +1158,11 @@ impl Services {
                 .filter(|b| b.service == service.name && b.kind == Kind::Scheduled)
                 .map(|b| b.created_at / 1000)
                 .max();
-            if !policy.due(last, now) {
+            let restored = self
+                .generation(&service.name)
+                .await
+                .is_some_and(|at| last.is_none_or(|last| last * 1000 < at));
+            if !policy.due(last, now) && !(restored && policy.due(None, now)) {
                 continue;
             }
             let Ok(job) = self.jobs.start(&service.name, "backup") else {
@@ -1094,7 +1318,7 @@ impl Services {
     }
 
     pub async fn restore_moved(&self, job: &Running, name: &str, id: &str) -> Result<()> {
-        self.restore_backup_now(job, name, id).await
+        self.restore_backup_now(job, name, id, None).await
     }
 }
 
@@ -1279,6 +1503,77 @@ mod moving {
         assert_eq!(
             swap_port(compose, 8080, 8085),
             "ports:\n  - \"8085:80\"\n  - 18080:81\n  - 127.0.0.1:8080:82\nenv: X=8085:\n"
+        );
+    }
+}
+
+fn covers(base: u64, oldest: u64, restored_at: Option<u64>) -> bool {
+    let made = base / 1000;
+    oldest <= made
+        || oldest <= made + 600
+            && restored_at.is_none_or(|at| base >= at || oldest < at / 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_begun_in_the_second_of_a_restore_is_the_new_history() {
+        assert!(covers(100_000, 90, None));
+        assert!(covers(100_000, 150, None));
+        assert!(!covers(100_000, 701, None));
+        assert!(covers(100_000, 110, Some(150_000)));
+        assert!(!covers(100_000, 150, Some(150_400)));
+        assert!(!covers(100_000, 151, Some(150_400)));
+        assert!(covers(160_000, 161, Some(150_400)));
+    }
+
+    #[test]
+    fn a_service_owns_the_folders_beside_its_compose_file() {
+        let root = std::env::temp_dir().join(format!("innos-folders-{}", uuid::Uuid::new_v4().simple()));
+        let (project, media) = (root.join("notes"), root.join("media"));
+        std::fs::create_dir_all(project.join("data/deep")).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(project.join("app.conf"), "x").unwrap();
+        std::os::unix::fs::symlink(&media, project.join("link")).unwrap();
+        let mount = |path: PathBuf| serde_json::json!({ "type": "bind", "source": path, "target": "/x" });
+        let config = serde_json::json!({ "services": { "web": { "volumes": [
+            mount(project.join("data")),
+            mount(project.join("data/deep")),
+            mount(project.join("app.conf")),
+            mount(project.join("link")),
+            mount(project.join("gone")),
+            mount(project.clone()),
+            mount(media.clone()),
+            mount("/".into()),
+        ] } } });
+        let found: Vec<(String, Option<String>)> = own_folders(&config, std::slice::from_ref(&project))
+            .into_iter()
+            .map(|v| (v.name, v.file))
+            .collect();
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        assert_eq!(found, [(text(project.clone()), Some("app.conf".into())), (text(project.join("data")), None)]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_service_owns_its_labelled_and_its_declared_volumes() {
+        let config = serde_json::json!({ "volumes": {
+            "data": { "name": "notes_data" },
+            "missing": { "name": "notes_missing" },
+        } });
+        let listed = "notes_data\tnotes\tdata\ninnos-notes_old\tinnos-notes\told\nother_data\tother\tdata\nloose\t\t\n";
+        let found: Vec<_> = own_volumes(listed, "innos-notes", &config)
+            .into_iter()
+            .map(|v| (v.name, v.key))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("notes_data".into(), "data".into()),
+                ("innos-notes_old".into(), "old".into())
+            ]
         );
     }
 }

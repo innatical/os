@@ -32,7 +32,7 @@ just base2histogram
 cargo build --release --locked
 ```
 
-This makes the server at `target/release/innos`. The desktop ISO's service comes from `cargo build -p innos-desktop --bin innos`, which has no clustering, services, deploys, file sharing or Cloud link, because a desktop never joins a cluster. `inn` is its own binary, built with `cargo build -p innos-cli`. It manages servers over ssh, deploys, builds native apps and reads secrets, and passes on-machine commands like `setup-code` to the local `innos`. Every release archive includes it, and the Mac release is only `inn`.
+This makes the server at `target/release/innos`. The desktop ISO's service comes from `cargo build -p innos-desktop --bin innos`, which has no clustering, services, deploys, file sharing or Cloud link, because a desktop never joins a cluster. `inn` is its own binary, built with `cargo build -p innos-cli`. It manages servers through their API with `innos-ui-client`, the client the desktop uses, installs them over ssh, builds native apps, and passes on-machine commands like `setup` to the local `innos`. Every release archive includes it. Server releases also put it on GitHub as `innos-cli-*`, which is what `inn add os` from [innatical/cli](https://github.com/innatical/cli) installs.
 
 ## Develop
 
@@ -61,6 +61,21 @@ Open http://localhost:8090 and enter the code. Only ports 8080 to 8099 are publi
 Servers show the same GPUI interface as the desktop, built for the browser from `crates/innos-server-ui`, including the setup screens. Each server release archive ships a signed build in `server-ui/`, which `install.sh` puts in `/usr/local/share/innos/server-ui`. The server also downloads newer signed builds for its update channel from `cdn.innatical.com/releases/os/server-ui` and serves whichever is newest. A server built from source has no bundled build, so it shows a waiting page until the first download finishes.
 
 `just server up dev` builds the desktop from your checkout and serves it unsigned, without checking for updates. The local image does this by setting `INNOS_DESKTOP_LOCAL` to the folder with the build.
+
+## End-to-end tests
+
+`e2e/` runs real clusters in Docker and tests them from the outside. Each suite runs on several layouts, from a standalone server to five servers, with and without a witness.
+
+```sh
+docker/drill.sh build                       # the server image, from your code
+python3 e2e/run.py --list                   # every suite and layout
+python3 e2e/run.py loss:five databases      # one layout, or every layout of a suite
+python3 e2e/run.py deploys:pair --only=rolling
+```
+
+Set `INNOS_E2E_KEEP=1` to leave the servers up. When a scenario fails, its logs go to `target/e2e-logs`. All of them run every night and before a full release of the server, which isn't published unless they pass. Betas skip them, and a pull request runs a shorter set (`.github/workflows/e2e.yml`).
+
+`e2e/install.sh` tests `install.sh` on the machine it runs on, so only run it on a throwaway one.
 
 ## Desktop
 

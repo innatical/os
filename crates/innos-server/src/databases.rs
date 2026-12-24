@@ -310,18 +310,18 @@ volumes:
             .filter_map(|line| line.split_once(' '))
             .filter(|(_, at)| at.trim().parse::<u64>().is_ok_and(|at| now.saturating_sub(at) > keep))
             .map(|(file, _)| file)
-            .filter(|file| !file.is_empty() && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
+            .filter(|file| !file.is_empty() && !file.ends_with(".history") && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
             .filter(|file| sent.is_none_or(|sent| sent(file)))
             .collect();
         (!old.is_empty()).then(|| format!("cd {ARCHIVE} && rm -f -- {}", old.join(" ")))
     }
 
     pub fn labelled(compose: &str) -> Option<(Engine, String)> {
-        let prefix = format!("{LABEL}: \"");
+        let prefix = format!("{LABEL}: ");
         let label = compose
             .lines()
-            .find_map(|line| line.trim().strip_prefix(prefix.as_str()))?
-            .strip_suffix('"')?;
+            .map(|line| line.trim().trim_end_matches(',').replace('"', ""))
+            .find_map(|line| line.strip_prefix(prefix.as_str()).map(str::to_owned))?;
         let (engine, version) = label.split_once(':')?;
         Some((Engine::parse(engine)?, version.to_owned()))
     }
@@ -387,9 +387,22 @@ pub struct Stats {
     pub archive_failing: bool,
     pub slot: Option<String>,
     pub synchronous: bool,
+    pub generation: Option<u64>,
+}
+
+const EMPTY_SIZE: u64 = 10 << 20;
+
+impl Stats {
+    pub fn untouched(&self) -> bool {
+        self.keys.unwrap_or(0) == 0
+            && self.inside.iter().all(|i| {
+                matches!(i.name.as_str(), ADMIN | "postgres") && i.size < EMPTY_SIZE
+            })
+    }
 }
 
 const MYSQL: &str = "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -B 2>/dev/null";
+const MYSQL_ROOT: &str = r#"root=$(printf '%s' "$MYSQL_ROOT_PASSWORD" | sed 's/\\/\\\\/g; s/'"'"'/&&/g'); "#;
 const PSQL: &str = "psql -U app -d app -h /var/run/postgresql -AtX -F '|'";
 
 impl Database {
@@ -587,6 +600,82 @@ impl Database {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Admin {
+    pub engine: Engine,
+    password: String,
+    root: String,
+}
+
+impl Admin {
+    pub fn of(compose: &str) -> Option<Self> {
+        let config: serde_json::Value = serde_json::from_str(compose).ok()?;
+        let part = &config["services"][SERVICE];
+        let engine = Database::from_label(part["labels"][LABEL].as_str()?)?.engine;
+        let value = |key: &str| {
+            part["environment"][key]
+                .as_str()
+                .map(|v| v.replace("$$", "$"))
+        };
+        let (password, root) = match engine {
+            Engine::Postgres => (value("POSTGRES_PASSWORD")?, String::new()),
+            Engine::Mysql => (value("MYSQL_PASSWORD")?, value("MYSQL_ROOT_PASSWORD")?),
+            Engine::Redis => return None,
+        };
+        Some(Self { engine, password, root })
+    }
+
+    pub fn change(&self, to: &Self) -> (String, String) {
+        let quoted = |text: &str| text.replace('\'', "''");
+        match self.engine {
+            Engine::Mysql => {
+                let quoted = |text: &str| quoted(&text.replace('\\', "\\\\"));
+                let mut sql = String::new();
+                let mut set = |user: &str, host: &str, had: &str, password: &str| {
+                    if had != password {
+                        sql.push_str(&format!(
+                            "ALTER USER '{user}'@'{host}' IDENTIFIED BY '{}' RETAIN CURRENT PASSWORD;\n",
+                            quoted(password)
+                        ));
+                    }
+                };
+                set(ADMIN, "%", &self.password, &to.password);
+                set("root", "%", &self.root, &to.root);
+                set("root", "localhost", &self.root, &to.root);
+                (
+                    format!(
+                        "IFS= read -r had; IFS= read -r want; n=0; while :; do \
+                         MYSQL_ROOT_PASSWORD=\"$want\"; {MYSQL} -e 'select 1' >/dev/null && exit 0; \
+                         MYSQL_ROOT_PASSWORD=\"$had\"; {MYSQL} -e 'select 1' >/dev/null && break; \
+                         n=$((n+1)); [ $n -lt 60 ] || {{ echo \"the database refused its password\"; exit 1; }}; sleep 1; done; \
+                         standby=$({MYSQL} -e 'select @@super_read_only'); \
+                         {{ [ \"$standby\" = 1 ] && echo 'SET GLOBAL super_read_only = OFF; SET sql_log_bin = 0;'; cat; \
+                         [ \"$standby\" = 1 ] && echo 'SET GLOBAL super_read_only = ON;'; }} | {MYSQL}"
+                    ),
+                    format!("{}\n{}\n{sql}", self.root, to.root),
+                )
+            }
+            _ => (
+                format!(
+                    "[ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = f ] || exit 0; \
+                     PGOPTIONS='-c default_transaction_read_only=off -c synchronous_commit=local' {PSQL} -q -v ON_ERROR_STOP=1"
+                ),
+                format!("ALTER ROLE {ADMIN} WITH PASSWORD '{}';\n", quoted(&to.password)),
+            ),
+        }
+    }
+
+    pub fn forget_old(&self) -> Option<String> {
+        (self.engine == Engine::Mysql).then(|| {
+            format!(
+                "[ \"$({MYSQL} -e 'select @@super_read_only')\" = 1 ] && exit 0; \
+                 {MYSQL} -e \"ALTER USER '{ADMIN}'@'%' DISCARD OLD PASSWORD; ALTER USER 'root'@'%' DISCARD OLD PASSWORD; \
+                 ALTER USER 'root'@'localhost' DISCARD OLD PASSWORD;\""
+            )
+        })
+    }
+}
+
 pub enum Seed {
     Running(String),
     Stopped(String),
@@ -738,13 +827,16 @@ impl Database {
                 let id = server_id % 4_000_000_000 + 2;
                 Seed::Restarting {
                     first: format!(
-                        "{MYSQL} -e \"SET GLOBAL clone_valid_donor_list = '{host}:{port}'; \
-                         CLONE INSTANCE FROM 'root'@'{host}':{port} IDENTIFIED BY '$MYSQL_ROOT_PASSWORD';\""
+                        "{MYSQL_ROOT}out=$(MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot -N -B -e \"STOP REPLICA; \
+                         SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF; SET GLOBAL clone_valid_donor_list = '{host}:{port}'; \
+                         CLONE INSTANCE FROM 'root'@'{host}':{port} IDENTIFIED BY '$root';\" 2>&1) && exit 0; \
+                         case \"$out\" in *'ERROR 3707'*|*'Lost connection'*) exit 0;; esac; echo \"copying refused: $out\" >&2; exit 1"
                     ),
                     then: format!(
-                        "{MYSQL} -e \"SET PERSIST server_id = {id}; STOP REPLICA; \
+                        "[ \"$({MYSQL} -e 'select state from performance_schema.clone_status')\" = Completed ] || {{ echo \"the copy didn't complete\" >&2; exit 1; }}; \
+                         {MYSQL_ROOT}{MYSQL} -e \"SET PERSIST server_id = {id}; STOP REPLICA; \
                          CHANGE REPLICATION SOURCE TO SOURCE_HOST = '{host}', SOURCE_PORT = {port}, SOURCE_USER = 'root', \
-                         SOURCE_PASSWORD = '$MYSQL_ROOT_PASSWORD', SOURCE_AUTO_POSITION = 1, GET_SOURCE_PUBLIC_KEY = 1; \
+                         SOURCE_PASSWORD = '$root', SOURCE_AUTO_POSITION = 1, GET_SOURCE_PUBLIC_KEY = 1; \
                          START REPLICA; SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;\""
                     ),
                 }
@@ -1081,6 +1173,30 @@ fn csv(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
+const REPLAY: &str = include_str!("databases/replay.sh");
+const RECOVER: &str = r#"recover() {
+cat > $d/recover.conf <<END
+include '$PGDATA/postgresql.conf'
+include '$d/restore.conf'
+listen_addresses = ''
+hot_standby = off
+archive_mode = always
+archive_command = '$archive'
+$1
+recovery_target_action = 'promote'
+recovery_target_timeline = '$2'
+END
+touch "$PGDATA/recovery.signal"
+chown -R postgres:postgres $d /var/lib/postgresql
+gosu postgres pg_ctl -D "$PGDATA" -w -t 14400 -o "-c config_file=$d/recover.conf" start >$d/log 2>&1 || return 1
+# with hot standby off, pg_ctl returns when recovery starts, not when it ends
+until [ ! -e "$PGDATA/recovery.signal" ] && LC_ALL=C gosu postgres pg_controldata "$PGDATA" | grep -q 'in production'; do
+gosu postgres pg_ctl -D "$PGDATA" status >/dev/null || return 1
+sleep 0.5
+done
+gosu postgres pg_ctl -D "$PGDATA" -w -t 3600 -m fast stop >>$d/log 2>&1
+}
+"#;
 const MYSQL_DATA: &str = "/var/lib/mysql";
 
 impl Database {
@@ -1137,35 +1253,62 @@ impl Database {
         }
     }
 
-    pub fn rewind_script(&self, at: u64) -> String {
+    pub fn identity_script(&self) -> Option<String> {
         match self.engine {
-            Engine::Mysql => format!("chown -R mysql:mysql {MYSQL_DATA}"),
-            _ => {
-                let target = timestamp(at);
-                format!(
-                    "mkdir -p {ARCHIVE} && cp -a {SCRATCH}/keep/. {ARCHIVE}/ && rm -rf {SCRATCH}/keep && \
-                     touch \"$PGDATA/recovery.signal\" && \
-                     printf \"restore_command = 'test -f {ARCHIVE}/%%f && {UNPACK} {ARCHIVE}/%%f > %%p'\\nrecovery_target_time = '{target}'\\nrecovery_target_action = 'promote'\\nrecovery_target_timeline = 'latest'\\n\" >> \"$PGDATA/postgresql.auto.conf\" && \
-                     chown -R postgres:postgres /var/lib/postgresql"
-                )
+            Engine::Postgres => {
+                Some(format!("{PSQL} -c 'select system_identifier from pg_control_system()'"))
             }
+            Engine::Mysql => Some(format!("{MYSQL} -e \"select replace(@@server_uuid, '-', '')\"")),
+            Engine::Redis => None,
         }
     }
 
-    pub fn rewound_script(&self, at: u64) -> String {
+    pub fn dated_logs_script(&self) -> Option<String> {
+        (self.engine == Engine::Postgres)
+            .then(|| format!("cd {ARCHIVE} 2>/dev/null || exit 0; stat -c '%n %Y' * 2>/dev/null; true"))
+    }
+
+    pub fn new_timeline_script(&self, newest: u32) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "archive='{archive}'; {RECOVER} t=$(sed -n 's/^START TIMELINE: //p' \"$PGDATA/backup_label\" 2>/dev/null); [ -n \"$t\" ] || exit 0; \
+                 d=/tmp/timelines; rm -rf $d; mkdir -p $d; n=$((t+1)); \
+                 while [ $n -le {newest} ]; do touch $d/$(printf %08X $n).history; n=$((n+1)); done; \
+                 echo \"restore_command = 'cp $d/%f %p 2>/dev/null'\" > $d/restore.conf; \
+                 rm -f \"$PGDATA/standby.signal\"; \
+                 recover \"recovery_target = 'immediate'\" current || {{ tail -n 20 $d/log >&2; exit 1; }}",
+                archive = archive_command(),
+            )
+        })
+    }
+
+    pub fn rewind_script(&self, at: u64, timeline: Option<(u32, bool)>) -> String {
+        if self.engine == Engine::Mysql {
+            return format!("set -- {at}\n{REPLAY}");
+        }
+        let target = match timeline {
+            Some((_, false)) => String::new(),
+            _ => format!("recovery_target_time = '{}'", timestamp(at)),
+        };
+        let timeline = timeline.map_or("latest".to_owned(), |(t, _)| t.to_string());
+        format!(
+            "archive='{archive}'; {RECOVER} d=/tmp/timelines; rm -rf $d; mkdir -p $d; \
+             mkdir -p {ARCHIVE} && cp -a {SCRATCH}/keep/. {ARCHIVE}/ && rm -rf {SCRATCH}/keep || exit 1; \
+             echo \"restore_command = 'test -f {ARCHIVE}/%f && {UNPACK} {ARCHIVE}/%f > %p'\" > $d/restore.conf; \
+             line={timeline}; base=$(sed -n 's/^START TIMELINE: //p' \"$PGDATA/backup_label\"); \
+             [ $line = latest ] || [ $line -gt \"$base\" ] || line=current; \
+             recover \"{target}\" $line && exit 0; \
+             if grep -q 'recovery ended before configured recovery target was reached' $d/log; then recover '' $line && exit 0; fi; \
+             tail -n 20 $d/log >&2; exit 1",
+            archive = archive_command(),
+        )
+    }
+
+    pub fn rewound_script(&self) -> String {
         match self.engine {
-            Engine::Mysql => format!(
-                "until {MYSQL} -e 'select 1' >/dev/null 2>&1; do sleep 1; done; \
-                 cd {SCRATCH}/keep && files=$(ls | grep -E '^binlog\\.[0-9]+$' | sort -t. -k2 -n); \
-                 if [ -n \"$files\" ]; then mysqlbinlog --stop-datetime='{}' $files | mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" || exit 1; fi; \
-                 cd / && rm -rf {SCRATCH}/keep",
-                plain_time(at)
-            ),
+            Engine::Mysql => format!("until {MYSQL} -e 'select 1' >/dev/null 2>&1; do sleep 1; done"),
             _ => format!(
-                "until [ \"$({PSQL} -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do sleep 1; done; \
-                 {PSQL} -c 'alter system reset restore_command' -c 'alter system reset recovery_target_time' \
-                 -c 'alter system reset recovery_target_action' -c 'alter system reset recovery_target_timeline' \
-                 -c 'select pg_reload_conf()' >/dev/null"
+                "until [ \"$({PSQL} -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do sleep 1; done"
             ),
         }
     }
@@ -1454,11 +1597,67 @@ mod tests {
             Database::labelled(&postgres("17")),
             Some((Engine::Postgres, "17".into()))
         );
+        let saved = r#"{
+  "services": { "db": { "labels": {
+    "innos.database": "postgres:17",
+    "innos.mesh": "main"
+  } } }
+}"#;
+        assert_eq!(
+            Database::labelled(saved),
+            Some((Engine::Postgres, "17".into()))
+        );
+        assert!(Database::change_refused(saved, &postgres("17")).is_none());
+        assert!(Database::change_refused(saved, &postgres("18")).is_some());
         assert!(Database::change_refused(&postgres("17"), &postgres("17")).is_none());
         assert!(Database::change_refused(&postgres("17"), &postgres("18")).is_some());
         assert!(Database::change_refused(&postgres("17"), &redis("8")).is_some());
         assert!(Database::change_refused(&postgres("17"), "services: {}\n").is_some());
         assert!(Database::change_refused("services: {}\n", &postgres("18")).is_none());
+    }
+
+    #[test]
+    fn the_admin_password_follows_its_secret() {
+        let saved = |engine: &str, env: serde_json::Value| {
+            serde_json::json!({ "services": { SERVICE: { "labels": { LABEL: engine }, "environment": env } } }).to_string()
+        };
+        let pg = |p: &str| Admin::of(&saved("postgres:18", serde_json::json!({ "POSTGRES_PASSWORD": p }))).unwrap();
+        assert_eq!(pg("a$$b"), pg("a$$b"));
+        assert!(pg("old").change(&pg("a$$'b")).1.contains("PASSWORD 'a$''b'"));
+        assert!(pg("old").forget_old().is_none());
+
+        let my = |p: &str, root: &str| {
+            Admin::of(&saved(
+                "mysql:8.4",
+                serde_json::json!({ "MYSQL_PASSWORD": p, "MYSQL_ROOT_PASSWORD": root }),
+            ))
+            .unwrap()
+        };
+        let (_, input) = my("same", "old").change(&my("same", "n\\'ew"));
+        assert!(input.starts_with("old\nn\\'ew\nALTER USER 'root'@'%' IDENTIFIED BY 'n\\\\''ew' RETAIN"));
+        assert!(!input.contains("'app'"));
+        assert!(Admin::of(&saved("redis:8", serde_json::json!({}))).is_none());
+        assert!(Admin::of("services: {}\n").is_none());
+    }
+
+    #[test]
+    fn mysql_replays_its_log_without_tools_its_image_lacks() {
+        let mysql = Database { engine: Engine::Mysql, version: "8.4".into() };
+        let script = mysql.rewind_script(7, None);
+        assert!(script.starts_with("set -- 7\n"));
+        assert!(!script.contains("mysqlbinlog"));
+    }
+
+    #[test]
+    fn a_new_copy_is_untouched_until_it_holds_something() {
+        let holding = |name: &str, size| Stats {
+            inside: vec![Inside { name: name.into(), size, owner: None }],
+            ..Stats::default()
+        };
+        assert!(holding("app", 7 << 20).untouched());
+        assert!(!holding("app", 70 << 20).untouched());
+        assert!(!holding("shop", 0).untouched());
+        assert!(!Stats { keys: Some(1), ..Stats::default() }.untouched());
     }
 
     #[test]
@@ -1556,7 +1755,9 @@ mod tests {
         assert!(compose.contains("mv /var/lib/postgresql/archive/.%f.tmp /var/lib/postgresql/archive/%f"));
         assert!(compose.contains("zstd -q -c %p > /var/lib/postgresql/archive/.%f.tmp && sync"));
         assert!(compose.contains("zstd -dqcf /var/lib/postgresql/archive/%f | cmp -s - %p"));
-        assert!(pg.rewind_script(0).contains("zstd -dqcf /var/lib/postgresql/archive/%%f > %%p"));
+        assert!(pg.rewind_script(0, None).contains("zstd -dqcf /var/lib/postgresql/archive/%f > %p"));
+        assert!(pg.rewind_script(0, Some((3, true))).contains("recovery_target_time ="));
+        assert!(!pg.rewind_script(0, Some((3, false))).contains("recovery_target_time ="));
         assert_eq!(pg.read_log_script("a"), "zstd -dqcf '/var/lib/postgresql/archive/a'");
         let crate::databases::Seed::Stopped(seed) = pg.follow_script("main.innos", 7) else {
             panic!("postgres seeds while stopped");

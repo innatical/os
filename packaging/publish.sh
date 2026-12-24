@@ -1,6 +1,7 @@
 #!/bin/sh
 # Publishes a server or desktop release from <dist> with innship, and mirrors it to the GitHub release. A server
-# release pins install.sh to it. A desktop release is its ISOs and image layers, which innship stores in chunks.
+# release pins install.sh to it, and has the CLI that `inn add os` installs from the GitHub release.
+# A desktop release is its ISOs and image layers, which innship stores in chunks.
 #   publish.sh <server | desktop> <tag> <dist>
 set -eu
 cd "$(dirname "$0")/.."
@@ -42,7 +43,12 @@ if [ "$flavor" = desktop ]; then
     exit 0
 fi
 
-set -- "$dist"/innos-server-linux-*.tar.gz "$dist"/innos-macos-*.tar.gz
+for build in macos-aarch64 macos-x86_64 linux-aarch64 linux-x86_64; do
+    [ -f "$dist/innos-cli-$build" ] || { echo "$dist/innos-cli-$build is missing" >&2; exit 1; }
+done
+(cd "$dist" && sha256sum innos-cli-macos-* innos-cli-linux-*) > "$work/innos-cli-SHA256SUMS"
+
+set -- "$dist"/innos-server-linux-*.tar.gz
 checksums=
 for file in "$@"; do
     [ -f "$file" ] || { echo "$file is missing" >&2; exit 1; }
@@ -52,3 +58,4 @@ sed -e "s|^RELEASES=.*|RELEASES=$releases|" -e "s|^CHECKSUMS=.*|CHECKSUMS=\"${ch
 grep -qx "RELEASES=$releases" "$work/install.sh"
 grep -q '^CHECKSUMS="innos-' "$work/install.sh"
 innship --project server publish --version "$version" --github-release "$tag" "$work/install.sh" "$@"
+gh release upload "$tag" --clobber "$dist"/innos-cli-* "$work/innos-cli-SHA256SUMS"

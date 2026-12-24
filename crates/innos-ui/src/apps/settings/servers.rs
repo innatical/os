@@ -462,7 +462,7 @@ impl Servers {
                         div()
                             .font_family(MONO)
                             .text_color(theme.foreground)
-                            .child("sudo inn os setup-code"),
+                            .child("sudo inn os setup"),
                     )
                     .child(". The cluster sets it up from here."),
             ))

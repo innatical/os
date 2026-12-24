@@ -26,6 +26,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     daemon::main(run).await
 }
 
@@ -127,7 +128,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
         innos::write_private(&applied, code.trim())?;
     }
     if auth::setup_code(&data_dir)?.is_some() {
-        tracing::info!("run `sudo inn os setup-code` to get the code for setting up this server");
+        tracing::info!("run `sudo inn os setup` to get the code for setting up this server");
     }
     let ui = ServerUi::new(
         config.desktop_local.as_deref(),

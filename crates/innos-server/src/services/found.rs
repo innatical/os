@@ -146,6 +146,7 @@ impl Services {
         compose: &str,
     ) -> Result<()> {
         write_private(&dir.join(COMPOSE_FILE), compose).await?;
+        write_private(&dir.join(FOLDER_FILE), &source.working_dir.to_string_lossy()).await?;
         if let Some(port) = web_port(&self.config(name).await?) {
             let access = self.access(name).await?;
             self.store

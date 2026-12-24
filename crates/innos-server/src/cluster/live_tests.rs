@@ -149,6 +149,22 @@ async fn losing_two_of_five_voters_shrinks_to_three_live_voters() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn going_from_three_servers_to_two_leaves_one_voter() {
+    let nodes = cluster_of(3).await;
+    let view = nodes[0].view().await;
+    let gone = view.servers.iter().find(|s| !s.leader).unwrap().id.clone();
+    let leader = view.servers.iter().find(|s| s.leader).unwrap().id.clone();
+    let ids = ids(&nodes).await;
+    let at = ids.iter().position(|id| *id == leader).unwrap();
+    nodes[at].cluster.remove(gone.parse().unwrap()).await.unwrap();
+    eventually("one server votes", || async {
+        let servers = nodes[at].view().await.servers;
+        servers.len() == 2 && servers.iter().filter(|s| s.role == Role::Voter).count() == 1
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_whose_raft_stops_on_its_own_comes_back() {
     let node = Node::new();
     node.cluster.create("Docky").await.unwrap();

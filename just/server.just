@@ -26,7 +26,7 @@ up api="real":
     until docker compose -p "innos-{{api}}" exec -T innos docker info >/dev/null 2>&1; do sleep 1; done
     sleep 1
     echo "http://localhost:8090 on the {{api}} API"
-    docker compose -p "innos-{{api}}" exec -T innos innos setup-code 2>/dev/null || true
+    docker compose -p "innos-{{api}}" exec -T innos innos setup 2>/dev/null || true
 
 # Build the server's web UI
 ui profile="web":
@@ -41,7 +41,7 @@ builtin:
 
 # Print the setup code
 code api="real":
-    docker compose -p innos-{{api}} exec innos innos setup-code
+    docker compose -p innos-{{api}} exec innos innos setup
 
 # Follow logs
 logs api="real":

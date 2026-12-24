@@ -52,6 +52,7 @@ const EVERY: Duration = Duration::from_secs(5);
 const CHALLENGE: &str = "/.well-known/acme-challenge/";
 const RENEW_WITHIN: u64 = 30 * 24 * 60 * 60;
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const ISSUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const PREFERRED: [u16; 6] = [80, 8080, 3000, 8000, 5000, 443];
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -362,16 +363,24 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
         let certifying = traffic.entries.values().any(|e| e.ports);
         let domains: Vec<String> = routes.keys().cloned().collect();
         tokio::spawn(async move {
+            let _busy = Busy(front.clone());
             if let Err(error) = reseal(&server).await {
                 tracing::warn!(%error, "sealing the cluster's traffic secrets");
             }
             if certifying {
                 certify(&server, &front, &domains).await;
             }
-            front.busy.store(false, Ordering::SeqCst);
         });
     }
     Ok(())
+}
+
+struct Busy(Arc<Front>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::SeqCst);
+    }
 }
 
 pub(crate) async fn traffic_keys(server: &Hosted) -> Option<Keys> {
@@ -850,7 +859,10 @@ async fn certify(server: &Hosted, front: &Front, domains: &[String]) {
             continue;
         }
         front.note(domain, "issuing", None);
-        match issue(server, domain).await {
+        let issued = tokio::time::timeout(ISSUE_TIMEOUT, issue(server, domain))
+            .await
+            .unwrap_or_else(|_| Err(AppError::internal("Let's Encrypt took too long to answer.")));
+        match issued {
             Ok(mut certificate) => {
                 if let Some(keys) = &keys {
                     let context = certificate_context(domain);

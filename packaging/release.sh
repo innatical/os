@@ -52,13 +52,7 @@ if [ -z "$target" ] && [ "$(uname -s)" = Darwin ]; then
     ./scripts/base2histogram.sh
     for arch in aarch64 x86_64; do
         cargo build --release --locked -p innos-cli --target "$arch-apple-darwin"
-        tmp=$(mktemp -d)
-        cp "target/$arch-apple-darwin/release/inn" "$tmp/inn"
-        cp LICENSE "$tmp/"
-        archive=innos-macos-$arch.tar.gz
-        COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" inn LICENSE
-        rm -rf "$tmp"
-        checksum "$archive"
+        cp "target/$arch-apple-darwin/release/inn" "$out/innos-cli-macos-$arch"
     done
     exit 0
 fi
@@ -100,5 +94,6 @@ elif [ "${INNOS_FLAVOR:-server}" = server ]; then
     [ ! -d "$tmp/server-ui" ] || files="$files server-ui"
 fi
 mkdir -p "$out"
+[ "${INNOS_FLAVOR:-server}" != server ] || cp "$tmp/inn" "$out/innos-cli-linux-$arch"
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -czf "$out/$archive" $files
 checksum "$archive"

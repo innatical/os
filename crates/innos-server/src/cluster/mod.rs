@@ -462,12 +462,14 @@ struct Running {
     identity: Identity,
     tls: Arc<ClientConfig>,
     shared: watch::Receiver<Shared>,
+    server: tokio::task::AbortHandle,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Running {
     /// Closing the database matters: a connection still open could break one made later in its place.
     async fn halt(&self) {
+        self.server.abort();
         let _ = self.raft.shutdown().await;
         self.pool.close().await;
     }
@@ -596,6 +598,24 @@ fn reshape(
     }
     let target = voter_target(up.len());
     (voters.len() > target && alive >= target && alive % 2 == 1).then_some(next)
+}
+
+fn trimmed(
+    voters: &BTreeSet<u64>,
+    up: &BTreeSet<u64>,
+    keep: &[Option<u64>],
+    witnesses: &BTreeSet<u64>,
+    target: usize,
+) -> Option<BTreeSet<u64>> {
+    if voters.len() <= target || !voters.is_subset(up) {
+        return None;
+    }
+    let mut order: Vec<u64> = voters.iter().copied().collect();
+    order.sort_by_key(|id| {
+        let kept = keep.iter().position(|k| *k == Some(*id));
+        (kept.unwrap_or(keep.len()), !witnesses.contains(id))
+    });
+    Some(order.into_iter().take(target).collect())
 }
 
 fn voter_target(servers: usize) -> usize {
@@ -815,6 +835,7 @@ impl Cluster {
         ));
         let promoter = tokio::spawn(keep_promoting(Arc::downgrade(self)));
         let listener = tokio::spawn(peers::keep_listening(Arc::downgrade(self)));
+        let serving = server.abort_handle();
         let mut tasks = vec![server, promoter, listener];
         if let Some(store) = self.store.get() {
             tasks.push(tokio::spawn(keep_adopting(
@@ -833,6 +854,7 @@ impl Cluster {
             identity,
             tls,
             shared,
+            server: serving,
             tasks,
         });
         *self.running.write().await = Some(running.clone());
@@ -1925,6 +1947,18 @@ impl Cluster {
             return Ok(());
         }
         let wanted = voter_target(voters.len() + learners.len());
+        let keep = [metrics.current_leader, running.shared.borrow().primary];
+        if membership.get_joint_config().len() == 1
+            && let Some(next) = trimmed(&voters, &up, &keep, &witnesses, wanted)
+        {
+            tracing::info!(voters = ?next, "fewer servers are left, so fewer vote");
+            running
+                .raft
+                .change_membership(ChangeMembers::ReplaceAllVoters(next), true)
+                .await
+                .map_err(write_error)?;
+            return Ok(());
+        }
         if voters.len() >= wanted || voters.len() + ready.len() < wanted {
             return Ok(());
         }
@@ -2348,6 +2382,23 @@ mod tests {
             None,
             "five voters with one gone still survive another loss"
         );
+    }
+
+    #[test]
+    fn a_smaller_cluster_keeps_fewer_voters() {
+        let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<u64>>();
+        let keep = [Some(2), Some(3)];
+        assert_eq!(
+            trimmed(&set(&[1, 2]), &set(&[1, 2]), &keep, &set(&[1]), 1),
+            Some(set(&[2])),
+            "with two voters, losing either would stop the cluster"
+        );
+        assert_eq!(
+            trimmed(&set(&[1, 2, 3, 4]), &set(&[1, 2, 3, 4]), &keep, &set(&[4]), 3),
+            Some(set(&[2, 3, 4]))
+        );
+        assert_eq!(trimmed(&set(&[1, 2]), &set(&[2]), &keep, &set(&[]), 1), None);
+        assert_eq!(trimmed(&set(&[1, 2, 3]), &set(&[1, 2, 3]), &keep, &set(&[]), 3), None);
     }
 
     #[test]

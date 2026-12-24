@@ -14,6 +14,17 @@ use innos::{
 use innos_server::cluster::{Cluster, Health, Role, View};
 use innos_server::services::policies::Policies as _;
 
+/// Stays below the ports the system gives to outgoing connections, which could take one before it's used.
+fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(20_000);
+    loop {
+        let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 struct Node {
     dir: PathBuf,
     port: u16,
@@ -26,11 +37,7 @@ impl Node {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let dir = PathBuf::from("/tmp").join(format!("innos-cluster-{}", &id[..12]));
         fs::create_dir(&dir).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_port();
         fs::write(dir.join("edition"), "pro").unwrap();
         let store = innos_server::store::open(&dir.join("innos.db"))
             .await

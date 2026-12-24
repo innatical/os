@@ -1,209 +1,744 @@
-use std::{
-    io::{BufRead, Write},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
-use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, body::Bytes, header};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Subcommand;
+use innos_ui_client::{DeployPlan, DeployRelease, DeploySource, Deployment, NewToken, PlanReply};
+use innterm::{
+    Progress, Table, accent, bold, dim, done, green, heading, next, note, red, step, warn, yellow,
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::client::Pinned;
+use crate::{
+    saved::{Access, Saved},
+    server::Server,
+    services::status,
+    show::{self, ago, confirm, date},
+};
 
-pub const USAGE: &str = "usage: inn os plan <file> [--server <url>] [--fingerprint <fingerprint>]
-       inn os apply <file> [--server <url>] [--fingerprint <fingerprint>] [--yes]
+const EVERY: Duration = Duration::from_secs(2);
+const PROJECT_FILE: &str = "innos.toml";
 
-Shows or applies a deploy file on a cluster. Make a developer token in Settings and
-set INNOS_TOKEN to it. --server (or INNOS_SERVER) is the cluster's address, like its
-Cloud address or https://192.168.1.20:8090. For a server's own address, pass the
-fingerprint from `sudo inn os fingerprint` (or INNOS_FINGERPRINT).";
+#[derive(clap::Args)]
+pub struct File {
+    /// The deploy file, or innos.toml with --project
+    file: Option<PathBuf>,
+    /// Deploys a project of its own beside the cluster's file
+    #[arg(long)]
+    project: Option<String>,
+}
 
-type Result<T, E = String> = std::result::Result<T, E>;
-
-struct Options {
-    file: String,
-    server: String,
-    fingerprint: Option<String>,
-    token: String,
+#[derive(clap::Args)]
+pub struct Apply {
+    #[command(flatten)]
+    file: File,
+    /// Applies it without asking
+    #[arg(long, short)]
     yes: bool,
+    /// Returns right away instead of following the deploy
+    #[arg(long)]
+    detach: bool,
 }
 
-fn options(mut args: impl Iterator<Item = String>) -> Result<Options> {
-    let mut file = None;
-    let mut server = std::env::var("INNOS_SERVER").ok();
-    let mut fingerprint = std::env::var("INNOS_FINGERPRINT").ok();
-    let mut yes = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--server" => server = Some(args.next().ok_or(USAGE)?),
-            "--fingerprint" => fingerprint = Some(args.next().ok_or(USAGE)?),
-            "--yes" | "-y" => yes = true,
-            _ if file.is_none() && !arg.starts_with('-') => file = Some(arg),
-            _ => return Err(USAGE.into()),
-        }
+#[derive(Subcommand)]
+pub enum Deploy {
+    /// Shows what's deployed, what's waiting and any problems
+    Status,
+    /// Shows what a deploy file would change
+    Plan(File),
+    /// Applies a deploy file
+    Apply(Apply),
+    /// Follows the newest deploy until it's finished
+    Watch,
+    /// Lists past deploys
+    History,
+    /// Prints the deploy file that's applied
+    File,
+    /// Deploys the commit that's waiting
+    Approve {
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Leaves out the commit that's waiting
+    Skip,
+    /// Goes on with deploys that were held
+    Resume,
+    /// Goes back to an earlier deploy
+    Rollback {
+        /// Its number in `inn os deploy history`, instead of the last one that worked
+        id: Option<i64>,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Stops managing services from a deploy file, leaving them running
+    Stop {
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Removes a project and its services
+    RemoveProject {
+        project: String,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Deploys from a git repository
+    Git {
+        #[command(subcommand)]
+        command: Git,
+    },
+    /// Lists scheduled jobs and migrations
+    Jobs,
+    /// Runs a job now
+    Run { job: String },
+}
+
+#[derive(Subcommand)]
+pub enum Git {
+    /// Deploys from a repository
+    Connect {
+        /// Like https://github.com/acme/infra.git or git@github.com:acme/infra.git
+        url: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// The deploy file's path in the repository
+        #[arg(long, default_value = "deploy.toml")]
+        path: String,
+        /// Uses an access token, asked for or read from stdin
+        #[arg(long)]
+        token: bool,
+        /// Waits for you to approve each commit
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Prints the deploy key to add to the repository
+    Key,
+    /// Checks for new commits now
+    Pull,
+    /// Sets whether each commit waits for your approval
+    Approval {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
+    /// Stops deploying from the repository
+    Disconnect,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Jobs {
+    jobs: Vec<Job>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Job {
+    name: String,
+    schedule: Option<String>,
+    timezone: Option<String>,
+    next: Option<i64>,
+    #[serde(default)]
+    runs: Vec<Run>,
+}
+
+#[derive(Deserialize, serde::Serialize, Clone)]
+struct Run {
+    id: String,
+    fired_at: i64,
+    status: String,
+    error: Option<String>,
+    #[serde(default)]
+    log: String,
+}
+
+fn label(run: &Run) -> String {
+    let text = run.status.replace('_', " ");
+    match run.status.as_str() {
+        "succeeded" => green(text).to_string(),
+        "pending" | "running" => yellow(text).to_string(),
+        "skipped" => dim(text).to_string(),
+        _ => red(text).to_string(),
     }
-    let server = server
-        .ok_or("set the cluster's address with --server or INNOS_SERVER")?
-        .trim_end_matches('/')
-        .to_owned();
-    let server = if server.contains("://") {
-        server
-    } else {
-        format!("https://{server}")
-    };
-    let token = std::env::var("INNOS_TOKEN")
-        .map_err(|_| "set INNOS_TOKEN to a developer token from Settings")?;
-    Ok(Options {
-        file: file.ok_or(USAGE)?,
-        server,
-        fingerprint,
-        token,
-        yes,
+}
+
+pub async fn view(server: &Server) -> Result<Deployment> {
+    Ok(match server.developer {
+        true => server.get("/dev/deploy").await?,
+        false => server.deployment().await?,
     })
 }
 
-pub(crate) fn tls(fingerprint: Option<String>) -> Result<ClientConfig> {
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?;
-    Ok(match fingerprint {
-        Some(fingerprint) => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned {
-                fingerprint,
-                provider,
-            }))
-            .with_no_client_auth(),
-        None => builder
-            .with_root_certificates(RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-            })
-            .with_no_client_auth(),
-    })
-}
-
-async fn call(options: &Options, method: Method, path: &str, body: Value) -> Result<(u16, Value)> {
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(tls(options.fingerprint.clone())?)
-        .https_only()
-        .enable_http1()
-        .build();
-    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
-    let request = Request::builder()
-        .method(method)
-        .uri(format!("{}{path}", options.server))
-        .header(header::AUTHORIZATION, format!("Bearer {}", options.token))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .map_err(|e| e.to_string())?;
-    let response = client
-        .request(request)
-        .await
-        .map_err(|e| format!("couldn't reach {}: {e}", options.server))?;
-    let status = response.status().as_u16();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| e.to_string())?
-        .to_bytes();
-    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    if status == 401 {
-        return Err(
-            "the server didn't accept INNOS_TOKEN. Make a new developer token in Settings.".into(),
-        );
-    }
-    Ok((status, value))
-}
-
-fn show(plan: &Value) -> bool {
-    let steps = plan["steps"].as_array().cloned().unwrap_or_default();
-    let notes = plan["notes"].as_array().cloned().unwrap_or_default();
-    if steps.is_empty() {
-        println!("No changes. The cluster already matches the file.");
-    }
-    for step in &steps {
-        let mark = match step["kind"].as_str() {
-            Some("install") => "+",
-            Some("remove") => "-",
-            _ => "~",
+fn show_plan(plan: &DeployPlan) {
+    for step in &plan.steps {
+        let mark = match step.kind.as_str() {
+            "install" => green("+").to_string(),
+            "remove" => red("-").to_string(),
+            _ => yellow("~").to_string(),
         };
-        println!("  {mark} {}", step["text"].as_str().unwrap_or_default());
+        innterm::println!("  {mark} {}", step.text);
     }
-    for note in &notes {
-        println!(
-            "  ! {}: {}",
-            note["app"].as_str().unwrap_or_default(),
-            note["text"].as_str().unwrap_or_default()
+    for note in &plan.notes {
+        innterm::println!("  {} {}: {}", yellow("!"), note.service, note.text);
+    }
+}
+
+fn read(file: &File) -> Result<(String, String)> {
+    let path = match (&file.file, &file.project) {
+        (Some(path), _) => path.clone(),
+        (None, Some(_)) => PROJECT_FILE.into(),
+        (None, None) => bail!("say which file to deploy, like: inn os plan deploy.toml"),
+    };
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if name == PROJECT_FILE && file.project.is_none() {
+        warn(format!(
+            "{PROJECT_FILE} is usually one project's file. This plans it as the whole cluster's. Use {} for a project.",
+            accent("--project <name>")
+        ));
+    }
+    let source = std::fs::read_to_string(&path)
+        .with_context(|| format!("couldn't read {}", path.display()))?;
+    Ok((source, name))
+}
+
+/// Projects only take developer tokens, so someone who's signed in uses one that lasts for this command.
+async fn as_developer<T>(
+    server: &Server,
+    work: impl AsyncFnOnce(&Server) -> Result<T>,
+) -> Result<T> {
+    if server.developer {
+        return work(server).await;
+    }
+    let made: NewToken = server.create_dev_token("inn, for one command").await?;
+    let developer = server.with_access(Access::Developer { token: made.secret });
+    let result = match developer {
+        Ok(developer) => work(&developer).await,
+        Err(error) => Err(error),
+    };
+    if server.delete_dev_token(&made.token.id).await.is_err() {
+        warn(
+            "Couldn't delete the token made for this. Delete \"inn, for one command\" with: inn os tokens delete",
         );
     }
-    !steps.is_empty()
+    result
 }
 
-fn problems(reply: &Value) -> String {
-    let lines: Vec<String> = reply["problems"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| match p["app"].as_str() {
-            Some(app) => format!("  {app}: {}", p["message"].as_str().unwrap_or_default()),
-            None => format!("  {}", p["message"].as_str().unwrap_or_default()),
-        })
-        .collect();
-    format!("the deploy file has problems:\n{}", lines.join("\n"))
+async fn plan(server: &Server, source: &str, project: Option<&str>) -> Result<DeployPlan> {
+    let path = match project {
+        Some(project) => format!("/dev/projects/{}/plan", crate::logs::encode(project)),
+        None if server.developer => "/dev/deploy/plan".into(),
+        None => "/deploy/plan".into(),
+    };
+    let reply: PlanReply = server.post(&path, json!({ "source": source })).await?;
+    Ok(reply.plan)
 }
 
-fn refused(status: u16, reply: &Value) -> String {
-    match reply["error"].as_str() {
-        Some("no_cluster") => {
-            "that server isn't in a cluster. Start one in Settings › Servers.".into()
+pub async fn plan_file(server: &Server, file: File, json: bool) -> Result<()> {
+    let (source, _) = read(&file)?;
+    let plan = match &file.project {
+        Some(project) => {
+            as_developer(server, async |server| {
+                plan(server, &source, Some(project)).await
+            })
+            .await?
         }
-        Some(code) => format!("the server refused with {status} ({code})"),
-        None => format!("the server refused with {status}"),
+        None => plan(server, &source, None).await?,
+    };
+    if json {
+        return show::json(&plan);
     }
+    show_plan(&plan);
+    if plan.steps.is_empty() && plan.notes.is_empty() {
+        done(format!("{} already matches the file", server.name));
+    }
+    Ok(())
 }
 
-pub async fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
-    let options = options(args)?;
-    let source = std::fs::read_to_string(&options.file)
-        .map_err(|e| format!("couldn't read {}: {e}", options.file))?;
-    let body = json!({ "source": source });
-    let (status, reply) =
-        call(&options, Method::POST, "/api/dev/deploy/plan", body.clone()).await?;
-    match status {
-        200 => {}
-        422 => return Err(problems(&reply)),
-        _ => return Err(refused(status, &reply)),
+pub async fn apply(server: &Server, args: Apply) -> Result<()> {
+    let (source, name) = read(&args.file)?;
+    if let Some(project) = args.file.project.clone() {
+        return as_developer(server, async |server| {
+            apply_project(server, &args, &source, &project).await
+        })
+        .await;
     }
-    let changes = show(&reply["plan"]);
-    if command == "plan" {
+    let plan = plan(server, &source, None).await?;
+    show_plan(&plan);
+    if plan.steps.is_empty() && plan.notes.is_empty() {
+        note(format!("{} already matches the file", server.name));
+    }
+    let before = view(server).await?;
+    if let Some(DeploySource::Git { url, .. }) = &before.source {
+        warn(format!(
+            "This cluster deploys from {url}. Applying a file stops that."
+        ));
+    }
+    confirm(args.yes, &format!("Apply it to {}?", server.name))?;
+    let path = if server.developer {
+        "/dev/deploy"
+    } else {
+        "/deploy"
+    };
+    let now: Deployment = server
+        .put(path, json!({ "source": source, "name": name }))
+        .await?;
+    if args.detach {
+        done("Applied. Follow it with: inn os deploy watch");
         return Ok(());
     }
-    if !options.yes {
-        print!("{}Apply this file? [y/N] ", if changes { "\n" } else { "" });
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut answer = String::new();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut answer)
-            .map_err(|e| e.to_string())?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("Nothing changed.");
+    let release = now.history.first().map(|release| release.id);
+    follow(server, release).await
+}
+
+async fn apply_project(server: &Server, args: &Apply, source: &str, project: &str) -> Result<()> {
+    let plan = plan(server, source, Some(project)).await?;
+    show_plan(&plan);
+    confirm(args.yes, &format!("Deploy {project} to {}?", server.name))?;
+    let path = format!("/dev/projects/{}", crate::logs::encode(project));
+    let _: Value = server.put(&path, json!({ "source": source })).await?;
+    if args.detach {
+        done(format!(
+            "Deploying {project}. Follow it with: inn os deploy watch"
+        ));
+        return Ok(());
+    }
+    let release = view(server)
+        .await?
+        .history
+        .first()
+        .map(|release| release.id);
+    follow(server, release).await
+}
+
+/// Follows a deploy, telling about each change and failure once. Stopping it doesn't stop the deploy.
+async fn follow(server: &Server, id: Option<i64>) -> Result<()> {
+    let Some(id) = id else {
+        done("There's nothing deployed yet");
+        return Ok(());
+    };
+    let mut shown: Option<(String, Progress)> = None;
+    let mut told = BTreeSet::new();
+    let mut misses = 0;
+    loop {
+        let now = match view(server).await {
+            Ok(now) => now,
+            Err(error) if misses < 15 && error.is::<innos_ui_client::ApiError>() => {
+                misses += 1;
+                tokio::time::sleep(EVERY).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        misses = 0;
+        let release = now
+            .history
+            .iter()
+            .find(|r| r.id == id)
+            .context("that deploy isn't in the history anymore")?;
+        let problems = now
+            .activity
+            .as_ref()
+            .map(|activity| activity.failures.clone())
+            .unwrap_or_default();
+        let new: Vec<_> = problems
+            .into_iter()
+            .filter(|problem| told.insert(problem.clone()))
+            .collect();
+        if !new.is_empty() {
+            drop(shown.take());
+            for (service, problem) in new {
+                warn(format!("{service}: {problem}"));
+            }
+        }
+        match release.status.as_str() {
+            "deploying" => {}
+            "done" => {
+                drop(shown);
+                done(format!(
+                    "Deployed {}",
+                    release
+                        .title
+                        .trim_start_matches("Uploaded ")
+                        .trim_start_matches("Deployed ")
+                ));
+                return Ok(());
+            }
+            "replaced" => {
+                drop(shown);
+                note("A newer deploy took over from this one");
+                return Ok(());
+            }
+            _ => {
+                drop(shown);
+                bail!(
+                    "the deploy failed: {}",
+                    release.error.as_deref().unwrap_or("no reason was given")
+                );
+            }
+        }
+        let working = now
+            .activity
+            .as_ref()
+            .and_then(|activity| activity.working_on.clone());
+        let text = working
+            .or_else(|| now.plan.steps.first().map(|step| step.text.clone()))
+            .unwrap_or_else(|| "Checking that everything runs".into());
+        if shown.as_ref().is_none_or(|(old, _)| *old != text) {
+            drop(shown.take());
+            shown = Some((text.clone(), Progress::start(&text)));
+        }
+        tokio::time::sleep(EVERY).await;
+    }
+}
+
+fn release_status(release: &DeployRelease) -> String {
+    match release.status.as_str() {
+        "done" => green("done").to_string(),
+        "deploying" => yellow("deploying").to_string(),
+        "failed" => red("failed").to_string(),
+        other => dim(other).to_string(),
+    }
+}
+
+async fn overview(server: &Server, json: bool) -> Result<()> {
+    let now = view(server).await?;
+    if json {
+        return show::json(&now);
+    }
+    match &now.source {
+        Some(DeploySource::Git {
+            url,
+            branch,
+            commit,
+            ..
+        }) => {
+            let commit = commit
+                .as_deref()
+                .map_or("nothing yet", |commit| commit.get(..8).unwrap_or(commit));
+            step(format!(
+                "Deploys from {} on {branch}, now at {}",
+                accent(url),
+                bold(commit)
+            ));
+        }
+        Some(DeploySource::Upload {
+            name,
+            applied_at,
+            by,
+        }) => step(format!(
+            "Deployed from {}{}{}",
+            accent(name),
+            by.as_ref()
+                .map(|by| format!(" by {by}"))
+                .unwrap_or_default(),
+            applied_at
+                .map(|at| format!(", {}", ago(at)))
+                .unwrap_or_default()
+        )),
+        None => {
+            note("Nothing is deployed from a file yet");
+            next(format!(
+                "Deploy one with {}",
+                accent("inn os apply deploy.toml")
+            ));
             return Ok(());
         }
     }
-    let (status, reply) = call(&options, Method::PUT, "/api/dev/deploy", body).await?;
-    match status {
-        200 => {
-            println!(
-                "Applied. The cluster is making these changes now; follow along in the Deploy app."
-            );
-            Ok(())
+    if !now.items.is_empty() {
+        let mut table = Table::new(["Service", "From", "Servers"]);
+        for item in &now.items {
+            let servers: Vec<_> = item
+                .servers
+                .iter()
+                .map(|s| match (s.up, &s.status) {
+                    (false, _) => format!("{} {}", s.name, red("offline")),
+                    (true, Some(now)) => format!("{} {}", s.name, status(now)),
+                    (true, None) => format!("{} {}", s.name, yellow("missing")),
+                })
+                .collect();
+            table.row([&accent(&item.name), &item.from, &servers.join(", ")]);
         }
-        422 => Err(problems(&reply)),
-        _ => Err(refused(status, &reply)),
+        table.print();
+    }
+    if !now.plan.steps.is_empty() {
+        heading("Still to do");
+        show_plan(&now.plan);
+    }
+    for (service, problem) in now.activity.iter().flat_map(|activity| &activity.failures) {
+        warn(format!("{service}: {problem}"));
+    }
+    for vault in &now.vaults.services {
+        let missing: Vec<_> = vault
+            .needs
+            .iter()
+            .filter(|need| need.from.is_none())
+            .map(|need| need.name.as_str())
+            .collect();
+        if !missing.is_empty() && !vault.removed {
+            warn(format!(
+                "{} is waiting for {}",
+                vault.service,
+                show::list(missing)
+            ));
+        }
+    }
+    if let Some(waiting) = &now.waiting {
+        heading(format!("Waiting for approval: {}", waiting.title));
+        show_plan(&waiting.plan);
+        next(format!(
+            "{} or {}",
+            accent("inn os deploy approve"),
+            accent("inn os deploy skip")
+        ));
+    }
+    if now.held {
+        next(format!(
+            "Deploys are held. Go on with {}",
+            accent("inn os deploy resume")
+        ));
+    }
+    Ok(())
+}
+
+async fn git(server: &Server, command: Git) -> Result<()> {
+    match command {
+        Git::Connect {
+            url,
+            branch,
+            path,
+            token,
+            approve,
+        } => {
+            let ssh = !url.contains("://") || url.starts_with("ssh://");
+            let (access, token) = match token {
+                true => (
+                    "token",
+                    Some(crate::secrets::hidden_value("Access token:")?),
+                ),
+                false if ssh => ("key", None),
+                false => ("public", None),
+            };
+            if ssh && server.deployment().await?.key.is_none() {
+                bail!(
+                    "make a deploy key first and add it to the repository, with: inn os deploy git key"
+                );
+            }
+            server.deploy_settings(approve).await?;
+            server
+                .connect_git(&url, &branch, &path, access, token.as_deref())
+                .await?;
+            done(format!("{} deploys from {url} on {branch}", server.name));
+        }
+        Git::Key => {
+            let key = match server.deployment().await?.key {
+                Some(key) => key,
+                None => server.deploy_key().await?.key,
+            };
+            println!("{key}");
+            note("Add it to the repository as a read-only deploy key");
+        }
+        Git::Pull => {
+            let now = server.pull_deploy().await?;
+            if let Some(error) = now
+                .activity
+                .and_then(|activity| activity.git)
+                .and_then(|git| git.error)
+            {
+                bail!("{error}");
+            }
+            match now.waiting {
+                Some(waiting) => done(format!("{} is waiting for approval", waiting.title)),
+                None => return follow(server, now.history.first().map(|release| release.id)).await,
+            }
+        }
+        Git::Approval { on } => {
+            server.deploy_settings(on).await?;
+            done(match on {
+                true => "New commits wait for your approval",
+                false => "New commits deploy right away",
+            });
+        }
+        Git::Disconnect => {
+            server.disconnect_git().await?;
+            done("Stopped deploying from the repository. Services keep running.");
+        }
+    }
+    Ok(())
+}
+
+async fn run_job(server: &Server, job: &str) -> Result<()> {
+    let name = crate::logs::encode(job);
+    let started: Run = server
+        .post(&format!("/deploy/jobs/{name}/run"), json!({}))
+        .await?;
+    let working = Progress::start(format!("Running {job}"));
+    let run = loop {
+        tokio::time::sleep(EVERY).await;
+        let jobs: Jobs = server.get("/deploy/jobs").await?;
+        let run = jobs
+            .jobs
+            .into_iter()
+            .find(|j| j.name == job)
+            .and_then(|j| j.runs.into_iter().find(|r| r.id == started.id));
+        match run {
+            Some(run) if !["pending", "running"].contains(&run.status.as_str()) => break run,
+            Some(_) => {}
+            None => bail!("that run isn't in the job's history anymore"),
+        }
+    };
+    drop(working);
+    if !run.log.is_empty() {
+        println!("{}", run.log.trim_end());
+    }
+    match run.status.as_str() {
+        "succeeded" => done(format!("{job} finished")),
+        other => bail!(
+            "{job} {}: {}",
+            other.replace('_', " "),
+            run.error.as_deref().unwrap_or("see its log above")
+        ),
+    }
+    Ok(())
+}
+
+pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result<()> {
+    match command.unwrap_or(Deploy::Status) {
+        Deploy::Status => overview(server, json).await?,
+        Deploy::Plan(file) => plan_file(server, file, json).await?,
+        Deploy::Apply(args) => apply(server, args).await?,
+        Deploy::Watch => {
+            let newest = view(server)
+                .await?
+                .history
+                .first()
+                .map(|release| release.id);
+            follow(server, newest).await?;
+        }
+        Deploy::History => {
+            let now = view(server).await?;
+            if json {
+                return show::json(&now.history);
+            }
+            let mut table = Table::new(["#", "When", "Status", "What", "By"]);
+            for release in &now.history {
+                table.row([
+                    &release.id,
+                    &date(release.at),
+                    &release_status(release),
+                    &accent(&release.title),
+                    &release.by,
+                ]);
+            }
+            table.print();
+        }
+        Deploy::File => match view(server).await?.file {
+            Some(file) => print!("{file}"),
+            None => bail!("nothing is deployed from a file yet"),
+        },
+        Deploy::Approve { yes } => {
+            let waiting = server
+                .deployment()
+                .await?
+                .waiting
+                .context("no commit is waiting for approval")?;
+            show_plan(&waiting.plan);
+            confirm(yes, &format!("Deploy \"{}\"?", waiting.title))?;
+            let now = server.approve_deploy().await?;
+            follow(server, now.history.first().map(|release| release.id)).await?;
+        }
+        Deploy::Skip => {
+            server.skip_deploy().await?;
+            done("Skipped it. The next commit is offered as usual.");
+        }
+        Deploy::Resume => {
+            server.resume_deploy().await?;
+            done("Deploys go on");
+        }
+        Deploy::Rollback { id, yes } => {
+            let history = server.deployment().await?.history;
+            let to = match id {
+                Some(id) => history.iter().find(|r| r.id == id),
+                None => history
+                    .iter()
+                    .skip(1)
+                    .find(|r| ["done", "replaced"].contains(&r.status.as_str())),
+            };
+            let to = to.ok_or_else(|| {
+                anyhow!(
+                    "there's no such deploy to go back to. See them with: inn os deploy history"
+                )
+            })?;
+            confirm(
+                yes,
+                &format!("Go back to \"{}\" from {}?", to.title, date(to.at)),
+            )?;
+            let now = server.rollback_deploy(to.id).await?;
+            follow(server, now.history.first().map(|release| release.id)).await?;
+        }
+        Deploy::Stop { yes } => {
+            confirm(
+                yes,
+                &format!(
+                    "Stop managing {}'s services from a deploy file? They keep running.",
+                    server.name
+                ),
+            )?;
+            server.stop_deploy().await?;
+            done("Stopped. Services keep running.");
+        }
+        Deploy::RemoveProject { project, yes } => {
+            confirm(
+                yes,
+                &format!("Remove {project} and its services from {}?", server.name),
+            )?;
+            let path = format!("/dev/projects/{}", crate::logs::encode(&project));
+            as_developer(server, async |server| {
+                Ok(server.delete::<Value>(&path).await?)
+            })
+            .await?;
+            done(format!("Removed {project}"));
+        }
+        Deploy::Git { command } => git(server, command).await?,
+        Deploy::Jobs => {
+            let jobs: Jobs = server.get("/deploy/jobs").await?;
+            if json {
+                return show::json(&jobs);
+            }
+            let mut table = Table::new(["Job", "Schedule", "Next", "Last run"]);
+            for job in &jobs.jobs {
+                let last = job.runs.first().map_or_else(
+                    || "-".into(),
+                    |run| format!("{} {}", label(run), ago(run.fired_at)),
+                );
+                let schedule = match (&job.schedule, &job.timezone) {
+                    (Some(cron), Some(zone)) => format!("{cron} {}", dim(zone)),
+                    (Some(cron), None) => cron.clone(),
+                    _ => "before a deploy, or by hand".into(),
+                };
+                table.row([
+                    &accent(&job.name),
+                    &schedule,
+                    &job.next.map_or("-".into(), date),
+                    &last,
+                ]);
+            }
+            table.print();
+        }
+        Deploy::Run { job } => run_job(server, &job).await?,
+    }
+    Ok(())
+}
+
+impl Server {
+    fn with_access(&self, access: Access) -> Result<Self> {
+        Self::new(
+            Saved {
+                name: self.name.clone(),
+                address: self.address.clone(),
+                fingerprint: self.fingerprint.clone(),
+                access,
+            },
+            false,
+        )
     }
 }

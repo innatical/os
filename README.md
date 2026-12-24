@@ -4,7 +4,7 @@
 
 <p align="center"><img src="docs/images/apps.png" alt="The apps you already use."></p>
 
-<p align="center"><img src="docs/images/server.png" alt="Your server, made simple."></p>
+<p align="center"><img src="docs/images/server.png" alt="Your servers, made simple. Services and databases that stay up, easy deploys, and backups you can go back to."></p>
 
 ## On a server
 

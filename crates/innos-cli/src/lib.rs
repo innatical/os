@@ -11,7 +11,7 @@ mod logs;
 mod overview;
 mod saved;
 mod sdk;
-mod secret;
+pub mod secret;
 mod secrets;
 mod server;
 mod services;

@@ -98,7 +98,7 @@ cargo xwin clippy --tests --locked --manifest-path crates/innos-ui/Cargo.toml -p
 
 `just installer-dmg` builds the Mac DMG and `just installer-appimage` the Linux AppImage. `.github/workflows/installer.yml` builds all three and tests the Windows code on a real Windows machine. Each OS release that changes it publishes the builds with [innship](https://github.com/innatical/ship) to `cdn.innatical.com/releases/os/installer` and attaches them to the GitHub release. Builds from a release check for a newer one when they start, and replace themselves with it after you click Update. CI signs and notarizes the DMG with the secrets in the `publish` environment. To sign one locally, set `INNOS_SIGN_IDENTITY` (see `scripts/installer-dmg.sh`) and notarize it with `innship macos notarize`. The Windows exe isn't signed yet, so Windows warns before opening it.
 
-The icon is `crates/innos-installer/icons/AppIcon.icon`, which you can edit in Icon Composer, and Xcode compiles it so macOS 26 draws it in Liquid Glass. The DMG background is a page in `docs/marketing/dmg`. After changing either, run `just installer-icons` on a Mac to export the Windows and Linux icons and the background.
+The icon is `crates/innos-installer/icons/AppIcon.icon`, which you can edit in Icon Composer, and Xcode compiles it so macOS 26 draws it in Liquid Glass. After changing it, run `just installer-icons` on a Mac to export the Windows and Linux icons. The DMG background's source isn't in this repo. If it's in `../assets/os/dmg`, the same command exports it too.
 
 ## Release
 

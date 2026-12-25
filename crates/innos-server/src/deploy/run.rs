@@ -39,6 +39,7 @@ const ROLLOUTS_PER_SERVER: usize = 4;
 const RETRIES_PER_SERVER: usize = 2;
 const STEP_RETRY_CAP: Duration = Duration::from_secs(10 * 60);
 const DISKS_WAIT: u64 = 3 * 60;
+const SECRETS_WAIT: u64 = 10;
 const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
 const ACCOUNTS_EVERY: Duration = Duration::from_secs(10 * 60);
 
@@ -155,6 +156,7 @@ pub struct Deployer {
     pub front: Arc<crate::entry::Front>,
     offline: Mutex<(Option<u64>, BTreeMap<u64, Instant>)>,
     seeding: Arc<Mutex<BTreeSet<(String, u64)>>>,
+    switching: Mutex<BTreeSet<String>>,
     drifting: Mutex<BTreeMap<(String, u64), Instant>>,
     retry: Arc<Mutex<Retries>>,
     rollouts: Mutex<Rollouts>,
@@ -205,6 +207,15 @@ impl Deployer {
             .iter()
             .map(|(service, rollout)| (service.clone(), rollout.servers.clone()))
             .collect()
+    }
+
+    fn switching(&self, service: &str) -> bool {
+        self.switching.lock().unwrap().contains(service)
+    }
+
+    fn joining(&self, service: &str) -> BTreeSet<u64> {
+        let seeding = self.seeding.lock().unwrap();
+        seeding.iter().filter(|(name, _)| name == service).map(|(_, id)| *id).collect()
     }
 
     fn worth_saying(&self, service: &str, what: &'static str) -> bool {
@@ -2056,6 +2067,9 @@ pub async fn round(server: &Node) -> Result<()> {
         .or(without_disk)
         .or_else(|| super::rollout::stopped(&now.state));
     let settled = now.plan.steps.is_empty();
+    if !blocked.is_empty() && failures.is_empty() && innos::now() < live.at + SECRETS_WAIT {
+        return Ok(());
+    }
     match (live.status, error) {
         (ReleaseStatus::Deploying | ReleaseStatus::Failed, None) if settled => {
             server.cluster.finish_release(live.id, None).await?;
@@ -2109,7 +2123,10 @@ fn start_rollouts(
     queues.sort_by_key(|(service, _)| rollouts.failing.contains_key(*service));
     let mut started = false;
     for (service, steps) in queues {
-        if rollouts.running.contains_key(service) || now.world.rolling.contains_key(service) {
+        if rollouts.running.contains_key(service)
+            || now.world.rolling.contains_key(service)
+            || server.deployer.switching(service)
+        {
             continue;
         }
         let early = needs_database_first(now, service, &rollouts);
@@ -2205,6 +2222,9 @@ async fn roll_out(server: Node, now: Arc<Current>, service: String, steps: Vec<S
                 rollout.text.clone_from(&text);
             }
         }
+        if server.deployer.switching(&service) {
+            return;
+        }
         innos::changes::emit(&["deploy"]);
         tracing::info!(step = text, "deploying");
         let result = carry_out(&server, &now, step).await;
@@ -2246,19 +2266,23 @@ fn most_caught_up(
         .max_by_key(|(id, stats)| (stats.generation, stats.position, stats.following, std::cmp::Reverse(**id)))
 }
 
-/// Copies that may have a synchronous write. One that didn't answer counts when the writer has more standbys than did.
+/// Copies that may have a synchronous write, or could take one before the next look.
+/// One that didn't answer counts when the writer has more standbys than did.
 fn followers(
     copies: &[u64],
     writer: u64,
     connected: u64,
     roles: &BTreeMap<u64, crate::databases::Stats>,
+    joining: &BTreeSet<u64>,
 ) -> BTreeSet<u64> {
-    let mut found: BTreeSet<u64> = roles
-        .iter()
-        .filter(|(id, stats)| **id != writer && stats.standby && stats.following)
+    let generation = roles.get(&writer).map(|stats| stats.generation);
+    let standbys = || roles.iter().filter(|(id, stats)| **id != writer && stats.standby);
+    let mut found: BTreeSet<u64> = standbys()
+        .filter(|(_, stats)| stats.following || generation == Some(stats.generation))
         .map(|(id, _)| *id)
         .collect();
-    if connected > found.len() as u64 {
+    found.extend(joining.iter().filter(|id| **id != writer && copies.contains(id)));
+    if connected > standbys().filter(|(_, stats)| stats.following).count() as u64 {
         found.extend(copies.iter().filter(|id| **id != writer && !roles.contains_key(id)));
     }
     found
@@ -2467,6 +2491,12 @@ async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
     result
 }
 
+async fn writer_moved(server: &Node, now: &Current, service: &str) -> bool {
+    let on = |state: &DeployState| state.writers.get(service).map(|w| w.server);
+    let latest = server.cluster.deploy_state().await;
+    latest.is_some_and(|latest| on(&latest) != on(&now.state))
+}
+
 async fn keep_writers_noting(
     server: &Node,
     now: &Current,
@@ -2479,7 +2509,11 @@ async fn keep_writers_noting(
             continue;
         }
         let holders = super::plan::holders(&now.world, service);
+        let joining = server.deployer.joining(service);
         let roles = database_roles(server, &now.world, service).await;
+        if server.deployer.switching(service) || writer_moved(server, now, service).await {
+            continue;
+        }
         let current = now
             .state
             .writers
@@ -2551,7 +2585,8 @@ async fn keep_writers_noting(
             let hurry = now.state.hurry.contains(service);
             let known = server.deployer.following.lock().unwrap().get(service).cloned();
             let copies: Vec<u64> = holders.iter().map(|s| s.id).collect();
-            let quiet = unheard(known.as_ref(), &copies, at.id, &roles);
+            let mut quiet = unheard(known.as_ref(), &copies, at.id, &roles);
+            quiet.retain(|id| !joining.contains(id) || !holders.iter().any(|s| s.id == *id && s.up));
             if !hurry && wanted.synchronous && !quiet.is_empty() {
                 let names: Vec<String> = quiet.iter().map(|id| named(now, *id)).collect();
                 note(
@@ -2652,7 +2687,7 @@ async fn keep_writers_noting(
             server.deployer.positions.lock().unwrap().insert(service.clone(), position);
         }
         let copies: Vec<u64> = holders.iter().map(|s| s.id).collect();
-        let known = followers(&copies, at.id, writing.standbys, &roles);
+        let known = followers(&copies, at.id, writing.standbys, &roles, &joining);
         server.deployer.following.lock().unwrap().insert(service.clone(), known);
         let runs = super::plan::postgres_on(&now.world, at.id, service);
         if let Some(runs) = runs
@@ -2835,6 +2870,7 @@ async fn keep_writers_noting(
             }
             let standbys = standbys.clone();
             let generation = generation.flatten();
+            server.deployer.following.lock().unwrap().entry(service.clone()).or_default().insert(follower);
             tokio::spawn(async move {
                 let result = async {
                     keep_slots(&server, &service, writer, standbys).await?;
@@ -2856,6 +2892,11 @@ async fn keep_writers_noting(
                         }
                         Err(error) => {
                             tracing::warn!(%error, service, server = follower, "making a standby");
+                            let answered = !matches!(error, AppError::Api(_, "server_unreachable"));
+                            if answered && !server.cluster.unreachable(follower) {
+                                let mut following = server.deployer.following.lock().unwrap();
+                                following.entry(service.clone()).or_default().remove(&follower);
+                            }
                             let tries =
                                 retry.get(&(service.clone(), follower)).map_or(0, |(n, _)| *n) + 1;
                             let wait =
@@ -2879,7 +2920,29 @@ async fn keep_writers_noting(
     Ok(())
 }
 
+struct Switching<'a> {
+    deployer: &'a Deployer,
+    service: &'a str,
+}
+
+impl<'a> Switching<'a> {
+    fn start(deployer: &'a Deployer, service: &'a str) -> Result<Self> {
+        if !deployer.switching.lock().unwrap().insert(service.to_owned()) {
+            return Err(AppError::Api(axum::http::StatusCode::CONFLICT, "busy"));
+        }
+        Ok(Self { deployer, service })
+    }
+}
+
+impl Drop for Switching<'_> {
+    fn drop(&mut self) {
+        self.deployer.switching.lock().unwrap().remove(self.service);
+    }
+}
+
+/// Has to run on the leader, so that its deploys leave the database alone meanwhile.
 pub async fn switch_writer(server: &Hosted, service: &str, to: u64) -> Result<()> {
+    let _switching = Switching::start(&server.deployer, service)?;
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let writer = state.writers.get(service).ok_or(AppError::Api(
         axum::http::StatusCode::CONFLICT,
@@ -3023,20 +3086,42 @@ mod tests {
         let writer = Stats::default();
         let copies = [1, 2, 3];
         let both = BTreeMap::from([(1, writer.clone()), (2, following.clone()), (3, following.clone())]);
-        let known = followers(&copies, 1, 2, &both);
+        let nobody = BTreeSet::new();
+        let known = followers(&copies, 1, 2, &both, &nobody);
         assert_eq!(known, [2, 3].into());
         let only = |id: u64| BTreeMap::from([(id, alone.clone())]);
         assert_eq!(unheard(Some(&known), &copies, 1, &only(2)), [3]);
         assert!(unheard(Some(&known), &copies, 1, &both).is_empty());
 
         let building = BTreeMap::from([(1, writer.clone()), (2, following.clone())]);
-        let known = followers(&copies, 1, 1, &building);
+        let known = followers(&copies, 1, 1, &building, &nobody);
         assert!(unheard(Some(&known), &copies, 1, &only(2)).is_empty(), "a copy that isn't connected yet doesn't count");
-        let known = followers(&copies, 1, 2, &building);
+        let known = followers(&copies, 1, 2, &building, &nobody);
         assert_eq!(unheard(Some(&known), &copies, 1, &only(2)), [3], "the writer still has it connected");
+        let known = followers(&copies, 1, 1, &building, &[3].into());
+        assert_eq!(unheard(Some(&known), &copies, 1, &only(2)), [3], "it can start following any moment");
+
+        let back = BTreeMap::from([(1, writer.clone()), (2, following.clone()), (3, alone.clone())]);
+        let known = followers(&copies, 1, 1, &back, &nobody);
+        assert_eq!(unheard(Some(&known), &copies, 1, &only(2)), [3], "it's back, but isn't connected yet");
+        let older = Stats { generation: Some(1), ..alone.clone() };
+        let replaced = BTreeMap::from([(1, writer.clone()), (2, following.clone()), (3, older)]);
+        let known = followers(&copies, 1, 1, &replaced, &nobody);
+        assert!(unheard(Some(&known), &copies, 1, &only(2)).is_empty(), "it can't follow before it's rebuilt");
 
         assert_eq!(unheard(None, &copies, 1, &only(2)), [3], "a new leader can't know, so it waits");
         assert!(unheard(None, &[1, 2], 1, &only(2)).is_empty(), "a single standby has everything");
+    }
+
+    #[test]
+    fn a_database_is_left_alone_while_its_writer_changes() {
+        let deployer = Deployer::default();
+        let first = Switching::start(&deployer, "main").unwrap();
+        assert!(deployer.switching("main") && !deployer.switching("other"));
+        assert!(Switching::start(&deployer, "main").is_err(), "one switch at a time");
+        assert!(deployer.switching("main"), "a refused switch doesn't end the first");
+        drop(first);
+        assert!(!deployer.switching("main"));
     }
 
     #[test]

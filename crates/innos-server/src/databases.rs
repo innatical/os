@@ -119,6 +119,7 @@ const POSTGIS: &[(&str, &str)] = &[
     ),
 ];
 const UPGRADE: &str = include_str!("databases/upgrade.sh");
+const UPGRADE_STANDBY: &str = include_str!("databases/upgrade-standby.sh");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Raise {
@@ -131,6 +132,11 @@ pub struct Raise {
 impl Raise {
     pub fn script(&self) -> String {
         format!("set -- {} {}\n{UPGRADE}", self.from, self.to)
+    }
+
+    /// A standby is copied again from the upgraded writer, so its old files only have to make way.
+    pub fn standby_script(&self) -> String {
+        format!("set -- {}\n{UPGRADE_STANDBY}", self.from)
     }
 }
 
@@ -1912,6 +1918,29 @@ mod tests {
         assert!(raise(&postgres("17"), &postgres("19")).is_none());
         assert!(raise(&compose(Engine::Mysql, "8.4"), &compose(Engine::Mysql, "9.7")).is_none());
         assert!(raise("services: {}\n", &postgres("18")).is_none());
+    }
+
+    #[test]
+    fn an_upgraded_standbys_old_files_make_way_for_the_new_version() {
+        let root = std::env::temp_dir().join(format!("innos-standby-{}", uuid::Uuid::new_v4().simple()));
+        let raise = Raise { from: "17".into(), to: "18".into(), upgrader: "", image: "" };
+        let script = raise.standby_script().replace("/var/lib/postgresql", root.to_str().unwrap());
+        let run = || std::process::Command::new("sh").args(["-c", &script]).status().unwrap().success();
+        let put = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "17").unwrap();
+        };
+        for _ in 0..2 {
+            put("17/docker/PG_VERSION");
+            put("archive/000000010000000000000001");
+            assert!(run());
+            assert!(run(), "it can be tried again");
+            assert!(!root.join("17/docker").exists() && !root.join("archive").exists());
+            assert!(root.join("17/was/PG_VERSION").exists());
+            assert!(root.join("17/was/archive/000000010000000000000001").exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

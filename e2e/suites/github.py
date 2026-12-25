@@ -12,6 +12,8 @@ LAYOUTS = ["single"]
 scenarios, scenario = suite()
 
 SOURCE = client("action-app", extra='secrets = ["ACTION_SECRET"]')
+PROJECT = os.environ.get("GITHUB_REPOSITORY", "/").split("/")[1].lower()
+PRODUCTION, STAGING = f"{PROJECT}-action-app", f"{PROJECT}-staging-action-app"
 
 
 def deploy(bed, source=SOURCE, environment=""):
@@ -48,9 +50,9 @@ def identity(bed):
     bed.deploy(trust(owner, branch))
     done = deploy(bed)
     check(done.returncode == 0, f"the action failed: {done.stdout[-600:]} {done.stderr[-600:]}")
-    until("the service to have its secret", lambda: bed.where("action-app")[0].inside("action-app", "printenv ACTION_SECRET") == "from-the-workflow", 60)
-    where = bed.where("action-app")[0]
-    check("@sha256:" in where.sh("cat /var/lib/innos/services/action-app/compose.yaml"), "the image isn't pinned")
+    until("the service to have its secret", lambda: bed.where(PRODUCTION)[0].inside(PRODUCTION, "printenv ACTION_SECRET") == "from-the-workflow", 60)
+    where = bed.where(PRODUCTION)[0]
+    check("@sha256:" in where.sh(f"cat /var/lib/innos/services/{PRODUCTION}/compose.yaml"), "the image isn't pinned")
 
 
 @scenario("one file deploys production and staging, and the staging branch can't deploy production")
@@ -67,7 +69,7 @@ def environments(bed):
     bed.deploy(trust(owner, "production-only") + f'environments = {{ staging = ["{branch}"] }}\n')
     done = deploy(bed, source, "staging")
     check(done.returncode == 0, f"staging failed: {done.stdout[-600:]} {done.stderr[-600:]}")
-    until("staging to run with its own settings", lambda: bed.where("action-app-staging")[0].inside("action-app-staging", "printenv LEVEL") == "staging", 60)
-    check(bed.where("action-app")[0].inside("action-app", "printenv LEVEL || true") == "", "production took staging's settings")
+    until("staging to run with its own settings", lambda: bed.where(STAGING)[0].inside(STAGING, "printenv LEVEL") == "staging", 60)
+    check(bed.where(PRODUCTION)[0].inside(PRODUCTION,"printenv LEVEL || true") == "", "production took staging's settings")
     done = deploy(bed, source)
     check(done.returncode != 0 and "github_not_trusted" in done.stdout, f"the staging branch deployed production: {done.stdout[-600:]}")

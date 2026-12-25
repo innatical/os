@@ -270,7 +270,7 @@ def writer_killed(bed):
     until("every server to be up", lambda: all(m["health"] == "up" for m in bed.members()), 120)
     settled(bed)
     check(bed.writer("main") is standby, "the old writer took over again")
-    check(writer not in bed.where("main") or writer.sql("main", "select pg_is_in_recovery()") == "t", "the old writer still takes writes")
+    until("the old writer to follow or be gone", lambda: writer not in bed.where("main") or writer.sql("main", "select pg_is_in_recovery()") == "t", 120)
 
 
 @scenario("a writer that's cut off stops taking writes before the other starts", takes_over)

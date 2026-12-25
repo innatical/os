@@ -1913,10 +1913,7 @@ impl Services {
         // An upgraded database may have taken writes by now, so the old version's files are out of date.
         if applied.is_err() && !raised {
             write_private(&path, &previous).await?;
-            if let Err(error) = self
-                .compose(name, &["up", "--detach", "--remove-orphans"])
-                .await
-            {
+            if let Err(error) = self.restore(name, &dir, true).await {
                 tracing::warn!(%error, service = name, "putting the previous version back");
             }
         }
@@ -1943,23 +1940,25 @@ impl Services {
             }
         };
         let (_, stats) = found.ok_or_else(|| crate::failed::compose("the database didn't answer".into()))?;
-        if stats.standby {
-            return Ok(false);
-        }
         job.step("downloading");
-        for image in [raise.upgrader, raise.image] {
+        let (upgrader, script) = match stats.standby {
+            true => (raise.image, raise.standby_script()),
+            false => (raise.upgrader, raise.script()),
+        };
+        for image in BTreeSet::from([upgrader, raise.image]) {
             self.docker_copy(&["pull", "--quiet", image]).await?;
         }
-        self.back_up_locked(job, name, previous, backups::Kind::BeforeUpdate, false).await?;
+        if !stats.standby {
+            self.back_up_locked(job, name, previous, backups::Kind::BeforeUpdate, false).await?;
+        }
         let mount = format!("{}:/var/lib/postgresql", self.data_volume(name).await?);
         job.step("upgrading");
-        tracing::info!(service = name, from = raise.from, to = raise.to, "upgrading a database");
+        tracing::info!(service = name, from = raise.from, to = raise.to, standby = stats.standby, "upgrading a database");
         self.compose(name, &["stop", part]).await?;
-        let script = raise.script();
         let upgraded = self
             .docker_copy(&[
                 "run", "--rm", "--network", "none", "--shm-size", "256m", "--volume", &mount,
-                "--entrypoint", "sh", raise.upgrader, "-c", &script,
+                "--entrypoint", "sh", upgrader, "-c", &script,
             ])
             .await;
         if let Err(error) = upgraded {
@@ -1967,7 +1966,9 @@ impl Services {
             self.compose(name, &["up", "--detach"]).await?;
             return Err(error);
         }
-        self.set_generation(name, Some(backups::now_ms())).await?;
+        if !stats.standby {
+            self.set_generation(name, Some(backups::now_ms())).await?;
+        }
         Ok(true)
     }
 
@@ -2115,6 +2116,7 @@ impl Services {
             let _guard = self.lock(name).await;
             let dir = self.installed(name).await?;
             job.step("removing");
+            forget_overlays(&dir).await?;
             let mut args = vec!["down", "--remove-orphans"];
             if delete_volumes {
                 args.push("--volumes");

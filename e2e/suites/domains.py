@@ -235,6 +235,7 @@ def newer_addresses(b):
     finally:
         docker("network", "disconnect", "-f", network, entry.container, check=False)
         docker("network", "rm", network, check=False)
+        entry.find_port()
 
 
 @scenario("a gRPC service answers with its trailers")

@@ -3091,7 +3091,24 @@ async fn switch_writer(
         .server
         .parse::<u64>()
         .map_err(|_| AppError::Api(StatusCode::BAD_REQUEST, "invalid_server"))?;
-    crate::deploy::run::switch_writer(&state, &name, to).await?;
+    if state.cluster.leader_id().await == state.cluster.me().await {
+        let state = state.clone();
+        to_completion(async move { crate::deploy::run::switch_writer(&state, &name, to).await }).await?;
+    } else {
+        let robot = crate::copies::robot();
+        let leader = state.cluster.leader_id().await.filter(|_| who.user.id != robot.id);
+        let leader = leader.ok_or(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"))?;
+        relayed(
+            &state,
+            leader,
+            &robot,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            "POST",
+            format!("/api/deploy/databases/{name}/switch"),
+            Some(json!({ "server": body.server })),
+        )
+        .await?;
+    }
     Ok(Json(deploy_view(&state, &who).await?))
 }
 
@@ -4144,6 +4161,9 @@ async fn relayed_error(response: Response) -> AppError {
         "invalid_path",
         "forbidden",
         "busy",
+        "no_leader",
+        "no_standby",
+        "standby_not_ready",
     ];
     match known.into_iter().find(|k| *k == code) {
         Some(code) => AppError::Api(status, code),

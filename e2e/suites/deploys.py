@@ -235,7 +235,7 @@ def reaches(bed):
 def gpus(bed):
     total = 2 * len(bed.workers)
     held = lambda: [(s.name, gpu) for s in bed.workers for service in ("model", "other") for name in s.containers(service)
-                    for gpu in s.sh(f"docker exec {name} sh -c \"tr '\\0' '\\n' < /proc/1/environ | sed -n s/^NVIDIA_VISIBLE_DEVICES=//p\"").split(",") if gpu]
+                    for gpu in s.sh(f"docker exec {name} sh -c \"tr '\\0' '\\n' < /proc/1/environ | sed -n s/^NVIDIA_VISIBLE_DEVICES=//p\"", check=False).split(",") if gpu]
     model = lambda copies, version="1": client("model", copies=copies, extra=f'gpus = 1\nenv = {{ VERSION = "{version}" }}')
     bed.deploy(model(total - 1) + client("other", extra="gpus = 1"))
     until("every GPU to be used once", lambda: len(held()) == total and len(set(held())) == total, 120)

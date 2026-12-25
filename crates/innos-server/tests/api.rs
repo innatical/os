@@ -4235,6 +4235,10 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     );
     innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
     let (_, reply) = a.get("/api/deploy", &token).await;
+    assert_eq!(reply["history"][0]["status"], "deploying", "the secret may still be on its way: {reply}");
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
+    let (_, reply) = a.get("/api/deploy", &token).await;
     assert_eq!(reply["history"][0]["status"], "failed", "{reply}");
 
     let (status, _) = a

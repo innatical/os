@@ -1020,10 +1020,12 @@ impl Database {
                 Seed::Stopped(format!(
                     "export PGPASSWORD=\"$POSTGRES_PASSWORD\"; seed=\"$PGDATA.seed\"; \
                      rm -rf \"$seed\" && mkdir -p \"$seed\" && chown postgres:postgres \"$seed\" && chmod 700 \"$seed\" && \
-                     for i in $(seq 30); do pg_isready -q -h {host} -p {port} && break; sleep 1; done; \
-                     [ \"$(psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXqc 'show server_version_num' | cut -c1-2)\" = \"$PG_MAJOR\" ] || \
+                     end=$(($(date +%s) + 30)); \
+                     until pg_isready -q -t 2 -h {host} -p {port}; do \
+                     [ \"$(date +%s)\" -lt \"$end\" ] || {{ echo \"the copy that takes writes didn't answer\" >&2; exit 1; }}; sleep 1; done; \
+                     [ \"$(PGCONNECT_TIMEOUT=10 psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXqc 'show server_version_num' | cut -c1-2)\" = \"$PG_MAJOR\" ] || \
                      {{ echo \"the copy that takes writes runs another major version\" >&2; exit 1; }}; \
-                     psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXq -c \"select pg_create_physical_replication_slot('{slot}', true) \
+                     PGCONNECT_TIMEOUT=10 psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXq -c \"select pg_create_physical_replication_slot('{slot}', true) \
                      where not exists (select from pg_replication_slots where slot_name = '{slot}')\" >/dev/null && \
                      gosu postgres pg_basebackup -h {host} -p {port} -U {ADMIN} -D \"$seed\" -R -X stream -S {slot} -c fast && \
                      rm -rf \"$PGDATA\" {ARCHIVE} && mv \"$seed\" \"$PGDATA\" || {{ rm -rf \"$seed\"; exit 1; }}"

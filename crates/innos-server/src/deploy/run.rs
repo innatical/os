@@ -2838,7 +2838,9 @@ async fn keep_writers_noting(
                 .unwrap()
                 .get(&key)
                 .is_some_and(|(_, after)| Instant::now() < *after);
-            if !drifted || waiting || !server.deployer.seeding.lock().unwrap().insert(key.clone()) {
+            // It may have finished joining after its role was read.
+            let just_joined = joining.contains(id);
+            if !drifted || waiting || just_joined || !server.deployer.seeding.lock().unwrap().insert(key.clone()) {
                 continue;
             }
             let (server, service, writer, seeding) = (

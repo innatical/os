@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use toml::{Table, Value};
 
-use super::{PROJECT_SECTIONS, Problem};
+use super::{
+    PROJECT_SECTIONS, Problem,
+    previews::{self, Previews},
+};
 
 pub const SECTION: &str = "environments";
 
@@ -24,7 +27,13 @@ pub fn base<'a>(project: &'a str, environment: &str) -> Option<&'a str> {
         .filter(|base| !base.is_empty())
 }
 
-pub fn expand(source: &str, environment: &str) -> Result<String, Vec<Problem>> {
+pub fn expand(
+    source: &str,
+    into: &str,
+    environment: &str,
+    own_names: bool,
+    previews: Option<&Previews>,
+) -> Result<String, Vec<Problem>> {
     if !crate::services::valid_name(environment) {
         return Err(vec![Problem::file(
             "Use lowercase letters, numbers and hyphens for an environment's name.",
@@ -36,10 +45,33 @@ pub fn expand(source: &str, environment: &str) -> Result<String, Vec<Problem>> {
         Some(Value::Table(environments)) => environments,
         _ => Table::new(),
     };
-    let Some(Value::Table(changes)) = environments.get(environment) else {
-        return Err(vec![Problem::file(format!(
-            "There's no [environments.{environment}] in this file."
-        ))]);
+    let for_pull = previews::number(environment).and_then(|number| previews::changes(&environments, number));
+    let preview = match &for_pull {
+        Some(_) => {
+            let found = previews.and_then(|rules| Some((rules, rules.of(into)?)));
+            let Some(found) = found else {
+                let base = base(into, environment).unwrap_or(into);
+                return Err(vec![Problem::file(format!(
+                    "The cluster doesn't make previews of {base}. Add it to projects under [previews] in the cluster file."
+                ))]);
+            };
+            Some(found)
+        }
+        None => None,
+    };
+    let changes = match (&for_pull, environments.get(environment)) {
+        (Some(changes), _) => changes,
+        (None, Some(Value::Table(changes))) if previews::is_template(changes) => {
+            return Err(vec![Problem::file(format!(
+                "[environments.{environment}] is for each pull request, so deploy it with the number of one, like {environment}-42. Only [environments.preview] can have each = \"pull_request\"."
+            ))]);
+        }
+        (None, Some(Value::Table(changes))) => changes,
+        _ => {
+            return Err(vec![Problem::file(format!(
+                "There's no [environments.{environment}] in this file."
+            ))]);
+        }
     };
     if let Some(section) = changes
         .keys()
@@ -53,12 +85,15 @@ pub fn expand(source: &str, environment: &str) -> Result<String, Vec<Problem>> {
     for (key, change) in changes {
         overlay(&mut file, key, change);
     }
+    if let Some((rules, preview)) = preview {
+        previews::adapt(&mut file, changes, preview, rules);
+    }
     let mut problems = shared(&production, &file, environment);
     let names: BTreeSet<String> = PROJECT_SECTIONS
         .iter()
         .flat_map(|section| entries(&file, section).map(|(name, _)| name.clone()))
         .collect();
-    for name in &names {
+    for name in names.iter().filter(|_| !own_names) {
         let suffixed = project(name, environment);
         if crate::services::valid_name(name) && !crate::services::valid_name(&suffixed) {
             problems.push(Problem::service(
@@ -70,7 +105,9 @@ pub fn expand(source: &str, environment: &str) -> Result<String, Vec<Problem>> {
     if !problems.is_empty() {
         return Err(problems);
     }
-    rename(&mut file, &names, environment);
+    if !own_names {
+        super::names::in_environment(&mut file, &names, environment);
+    }
     toml::to_string(&file).map_err(|error| vec![Problem::file(error.to_string())])
 }
 
@@ -194,64 +231,6 @@ fn shared(production: &Table, file: &Table, environment: &str) -> Vec<Problem> {
     problems
 }
 
-fn rename(file: &mut Table, names: &BTreeSet<String>, environment: &str) {
-    let renamed = |name: &str| match names.contains(name) {
-        true => project(name, environment),
-        false => name.to_owned(),
-    };
-    let in_list = |value: &mut Value| match value {
-        Value::String(name) => *name = renamed(name),
-        Value::Array(list) => {
-            for value in list {
-                if let Value::String(name) = value {
-                    *name = renamed(name);
-                }
-            }
-        }
-        _ => {}
-    };
-    for section in PROJECT_SECTIONS {
-        let Some(Value::Table(entries)) = file.get_mut(section) else {
-            continue;
-        };
-        for (name, mut entry) in std::mem::take(entries) {
-            if let Value::Table(entry) = &mut entry {
-                for key in ["before", "reached_by", "reaches"] {
-                    if let Some(value) = entry.get_mut(key) {
-                        in_list(value);
-                    }
-                }
-                if section == "jobs"
-                    && let Some(from) = entry.get_mut("from")
-                {
-                    in_list(from);
-                }
-                match entry.get_mut("databases") {
-                    Some(Value::Table(used)) => {
-                        *used = std::mem::take(used)
-                            .into_iter()
-                            .map(|(server, grant)| (renamed(&server), grant))
-                            .collect();
-                    }
-                    Some(list) => in_list(list),
-                    None => {}
-                }
-            }
-            entries.insert(project(&name, environment), entry);
-        }
-    }
-    if let Some(Value::Table(logins)) = file.get_mut("logins") {
-        for (_, logins) in logins.iter_mut() {
-            if let Value::Table(logins) = logins {
-                *logins = std::mem::take(logins)
-                    .into_iter()
-                    .map(|(login, grant)| (project(&login, environment), grant))
-                    .collect();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +277,7 @@ mod tests {
     const CLUSTER: &str = "[databases.main]\nengine = \"postgres\"\n[services.gateway]\nimage = \"gateway\"\n";
 
     fn refused(source: &str, environment: &str) -> String {
-        expand(source, environment)
+        expand(source, &project("shop", environment), environment, false, None)
             .unwrap_err()
             .into_iter()
             .map(|p| p.message)
@@ -308,7 +287,7 @@ mod tests {
 
     #[test]
     fn an_environment_runs_beside_production() {
-        let staging = expand(SHOP, "staging").unwrap();
+        let staging = expand(SHOP, "shop-staging", "staging", false, None).unwrap();
         assert!(listed(&staging).is_empty());
         let projects = BTreeMap::from([
             ("shop".to_owned(), SHOP.to_owned()),
@@ -341,6 +320,25 @@ mod tests {
         let logins = &spec.services["main"].logins;
         assert_eq!(logins["reports"].database, "shop");
         assert_eq!(logins["reports-staging"].database, "shop-staging");
+    }
+
+    #[test]
+    fn an_environment_with_names_of_its_own_needs_no_ending() {
+        let projects = BTreeMap::from([
+            ("shop".to_owned(), SHOP.to_owned()),
+            ("shop-staging".to_owned(), expand(SHOP, "shop-staging", "staging", true, None).unwrap()),
+        ]);
+        let naming = BTreeMap::from([("shop".to_owned(), false), ("shop-staging".to_owned(), true)]);
+        let spec = parse_toml(&crate::deploy::merge_as(CLUSTER, &projects, &naming).unwrap()).unwrap();
+        let web = &spec.services["shop-staging-web"];
+        assert_eq!(web.domains, ["staging.shop.example.com"]);
+        assert_eq!(web.reached_by, Some(["gateway".to_owned(), "shop-staging-worker".to_owned()].into()));
+        assert!(web.databases.contains_key("shop-staging-cache"));
+        assert_eq!(spec.jobs["shop-staging-migrate"].from.as_deref(), Some("shop-staging-web"));
+        assert!(spec.services["main"].logins.contains_key("shop-staging-reports"));
+        assert!(spec.services.contains_key("web"), "production keeps its names");
+        assert!(spec.aliases("shop-staging-web", "shop-staging-web", "shop-staging-worker").contains("web.innos"));
+        assert!(spec.aliases("web", "web", "shop-staging-worker").is_empty(), "staging can't reach production by mistake");
     }
 
     #[test]

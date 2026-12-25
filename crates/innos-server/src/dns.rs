@@ -13,12 +13,13 @@ use serde_json::json;
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    deploy::{Reading, Spec, address},
+    deploy::{Reading, Spec, address, outlet::To},
     node::{Hosted, Node},
     project_tunnels::{
         CLUSTER_FILE, Cloudflare, Record, Result, fingerprint, key_for, missing_token, token_for,
     },
     vaults::Lookup,
+    zones::{At, Kind, Zones},
 };
 
 const EVERY: Duration = Duration::from_secs(30);
@@ -26,6 +27,7 @@ const RECHECK: Duration = Duration::from_secs(10 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 const AWAY: Duration = Duration::from_secs(10 * 60);
 const SPREAD: Duration = Duration::from_secs(20);
+const SPREAD_ELSEWHERE: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 16 * 1024;
 const KEPT: &str = "INNOS_KEPT_RECORDS";
@@ -42,6 +44,7 @@ type Addresses = BTreeMap<u64, BTreeSet<IpAddr>>;
 struct Group {
     service: String,
     secret: String,
+    at: Option<At>,
     hosts: BTreeSet<String>,
 }
 
@@ -51,6 +54,11 @@ struct Kept {
     project: Option<String>,
     secret: String,
     zones: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<At>,
+    /// The names it made records for, where they can't be found by a comment.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hosts: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -104,6 +112,7 @@ fn wanted(spec: &Spec) -> BTreeMap<String, Group> {
             .or_insert_with(|| Group {
                 service: name.clone(),
                 secret: secret.clone(),
+                at: service.dns_at.clone(),
                 hosts: BTreeSet::new(),
             })
             .hosts
@@ -278,9 +287,16 @@ async fn reconcile(
     for (key, group) in groups {
         let lookup = spec.lookup(&group.service);
         let Some(token) = token_for(server, &lookup, &group.secret).await else {
-            saved.problems.insert(key.clone(), missing_token(&group.secret));
+            saved.problems.insert(key.clone(), missing(&group.secret, group.at.as_ref()));
             continue;
         };
+        if let Some(moved) = saved.kept.get(key).filter(|kept| kept.at != group.at) {
+            if let Err(problem) = remove(server, spec, key, moved).await {
+                saved.problems.insert(key.clone(), problem);
+                continue;
+            }
+            saved.kept.remove(key);
+        }
         if addresses.is_empty() {
             saved.problems.insert(
                 key.clone(),
@@ -302,16 +318,34 @@ async fn reconcile(
             pointed.extend(group.hosts.iter().cloned());
             continue;
         }
-        let cf = Cloudflare::new(server.cloud.http(), &token);
-        let zones = saved.kept.get(key).map(|k| k.zones.clone()).unwrap_or_default();
-        let outcome = match publish(server, &cf, key, group, &addresses, &zones).await {
+        let (zones, made) =
+            saved.kept.get(key).map(|k| (k.zones.clone(), k.hosts.clone())).unwrap_or_default();
+        let mut kept = Kept {
+            service: group.service.clone(),
+            project: (key != CLUSTER_FILE).then(|| key.clone()),
+            secret: group.secret.clone(),
+            zones: BTreeSet::new(),
+            at: group.at.clone(),
+            hosts: BTreeSet::new(),
+        };
+        let published = match &group.at {
+            None => {
+                let cf = Cloudflare::new(server.cloud.http(), &token);
+                publish(server, &cf, key, group, &addresses, &zones).await
+            }
+            Some(at) => {
+                kept.hosts = made.union(&group.hosts).cloned().collect();
+                saved.kept.insert(key.clone(), kept.clone());
+                let place = Place { at, port: port(at, spec), token: &token };
+                publish_at(server, place, key, &group.hosts, &addresses, &made).await
+            }
+        };
+        let outcome = match published {
             Ok((zones, found)) => {
-                let kept = Kept {
-                    service: group.service.clone(),
-                    project: (key != CLUSTER_FILE).then(|| key.clone()),
-                    secret: group.secret.clone(),
-                    zones,
-                };
+                kept.zones = zones;
+                if kept.at.is_some() {
+                    kept.hosts = group.hosts.clone();
+                }
                 saved.kept.insert(key.clone(), kept);
                 pointed.extend(group.hosts.iter().cloned());
                 match found.is_empty() {
@@ -341,7 +375,7 @@ async fn reconcile(
         .collect();
     for key in gone {
         let what = format!("{key} remove");
-        let outcome = remove(server, &key, &saved.kept[&key]).await;
+        let outcome = remove(server, spec, &key, &saved.kept[&key]).await;
         if outcome.is_ok() {
             saved.kept.remove(&key);
             memory.checked.remove(&key);
@@ -400,19 +434,75 @@ async fn publish(
     Ok((zones, problems))
 }
 
-async fn remove(server: &Hosted, key: &str, kept: &Kept) -> Result<()> {
+fn missing(secret: &str, at: Option<&At>) -> String {
+    match at {
+        None => missing_token(secret),
+        Some(at) => format!("Set the secret {secret} to {}.", at.key()),
+    }
+}
+
+fn port(at: &At, spec: &Spec) -> u16 {
+    match at {
+        At::Own(to) => to.port(spec),
+        _ => 0,
+    }
+}
+
+struct Place<'a> {
+    at: &'a At,
+    port: u16,
+    token: &'a str,
+}
+
+async fn publish_at(
+    server: &Hosted,
+    place: Place<'_>,
+    key: &str,
+    hosts: &BTreeSet<String>,
+    addresses: &BTreeSet<IpAddr>,
+    before: &BTreeSet<String>,
+) -> Result<(BTreeSet<String>, Vec<String>)> {
+    let zones = Zones::open(server, place.at, place.port, place.token).await?;
+    let mark = format!("innos {}", mark(server, key).await?);
+    for host in before.difference(hosts).filter(|host| zones.zone(host).is_ok()) {
+        zones.point(host, &mark, &BTreeSet::new()).await?;
+    }
+    let mut problems = Vec::new();
+    for host in hosts {
+        if !zones.point(host, &mark, addresses).await? {
+            problems.push(format!(
+                "{host} already has a DNS record that innos didn't make. Delete it and innos will make its own."
+            ));
+        }
+    }
+    Ok((BTreeSet::new(), problems))
+}
+
+async fn remove(server: &Hosted, spec: &Spec, key: &str, kept: &Kept) -> Result<()> {
+    if let Some(At::Own(To::Service(provider))) = &kept.at
+        && !spec.services.contains_key(provider)
+    {
+        tracing::warn!(provider, "the DNS records innos made are left, because the service that keeps them is gone");
+        return Ok(());
+    }
     let lookup = Lookup {
         service: &kept.service,
         from: None,
         project: kept.project.as_deref(),
+        preview: None,
     };
     let Some(token) = token_for(server, &lookup, &kept.secret).await else {
         tracing::warn!(
             secret = kept.secret,
-            "the DNS records innos made are left in Cloudflare, because the secret for them is gone"
+            "the DNS records innos made are left, because the secret for them is gone"
         );
         return Ok(());
     };
+    if let Some(at) = &kept.at {
+        let place = Place { at, port: port(at, spec), token: &token };
+        let nothing = BTreeSet::new();
+        return publish_at(server, place, key, &nothing, &BTreeSet::new(), &kept.hosts).await.map(drop);
+    }
     let cf = Cloudflare::new(server.cloud.http(), &token);
     let comment = comment(&mark(server, key).await?);
     for zone in &kept.zones {
@@ -429,23 +519,32 @@ pub struct Check<'a> {
     zone: String,
     name: String,
     comment: String,
+    elsewhere: Option<(Zones<'a>, Mutex<Vec<String>>)>,
 }
 
 impl<'a> Check<'a> {
-    pub async fn new(server: &'a Hosted, spec: &Spec, domain: &str) -> Result<Self> {
+    pub async fn new(server: &'a Hosted, spec: &'a Spec, domain: &str) -> Result<Self> {
         let Some((service, secret)) = spec.dns_for(domain) else {
             return Err(format!(
-                "A certificate for {domain} needs access to its DNS. Set dns on its service, like dns = \"${{CLOUDFLARE_TOKEN}}\"."
+                "A certificate for {domain} needs access to its DNS. Set dns on its service, like dns = \"${{CLOUDFLARE_TOKEN}}\", or certificate if you have your own."
             ));
         };
         let token = token_for(server, &spec.lookup(service), secret)
             .await
-            .ok_or_else(|| missing_token(secret))?;
-        let (zone, _) = Cloudflare::new(server.cloud.http(), &token)
-            .zone(domain)
-            .await?;
+            .ok_or_else(|| missing(secret, spec.services[service].dns_at.as_ref()))?;
+        let (zone, elsewhere) = match &spec.services[service].dns_at {
+            None => {
+                let (zone, _) = Cloudflare::new(server.cloud.http(), &token).zone(domain).await?;
+                (zone, None)
+            }
+            Some(at) => {
+                let zones = Zones::open(server, at, port(at, spec), &token).await?;
+                (String::new(), Some((zones, Mutex::default())))
+            }
+        };
         let base = domain.trim_start_matches("*.");
         let check = Self {
+            elsewhere,
             comment: format!("Certificate check by innos {}", mark(server, domain).await?),
             name: format!("_acme-challenge.{base}"),
             server,
@@ -461,6 +560,12 @@ impl<'a> Check<'a> {
     }
 
     pub async fn answer(&self, value: &str) -> Result<()> {
+        if let Some((zones, answers)) = &self.elsewhere {
+            answers.lock().unwrap().push(value.to_owned());
+            zones.with(&self.name, Kind::Txt, value, true).await?;
+            sleep(SPREAD_ELSEWHERE).await;
+            return Ok(());
+        }
         let record = json!({
             "type": "TXT",
             "name": self.name,
@@ -474,6 +579,13 @@ impl<'a> Check<'a> {
     }
 
     pub async fn clean_up(&self) -> Result<()> {
+        if let Some((zones, answers)) = &self.elsewhere {
+            let answers = std::mem::take(&mut *answers.lock().unwrap());
+            for value in answers {
+                zones.with(&self.name, Kind::Txt, &value, false).await?;
+            }
+            return Ok(());
+        }
         let cf = self.cloudflare();
         for record in cf.records_with(&self.zone, &self.comment).await? {
             if let Some(id) = record["id"].as_str() {

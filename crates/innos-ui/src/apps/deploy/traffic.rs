@@ -306,6 +306,10 @@ impl TrafficPage {
                 false,
             ),
             _ => match &domain.certificate {
+                Some(cert) if cert.own => (
+                    format!("Secured until {} with your own certificate", day(cert.expires_at)),
+                    true,
+                ),
                 Some(cert) => (
                     format!("Secured until {}, renews itself", day(cert.expires_at)),
                     true,
@@ -394,9 +398,17 @@ impl TrafficPage {
                                         .text_size(px(14.))
                                         .text_color(if fine { theme.mist } else { red_text(theme) })
                                         .child(text),
-                                ),
+                                )
+                                .when(!domain.rules.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(theme.mist)
+                                            .child(domain.rules.join(" \u{b7} ")),
+                                    )
+                                }),
                         )
-                        .child(
+                        .children((!domain.service.is_empty()).then(|| {
                             button(
                                 SharedString::from(format!("domain-{}", domain.domain)),
                                 format!(
@@ -413,8 +425,8 @@ impl TrafficPage {
                                 theme,
                             )
                             .text_color(theme.mist)
-                            .on_click(move |_, _, cx| go(Route::Item(app.clone()), cx)),
-                        ),
+                            .on_click(move |_, _, cx| go(Route::Item(app.clone()), cx))
+                        })),
                 );
             }
             section = section.child(rows);

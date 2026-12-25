@@ -2,8 +2,9 @@
 
 import hashlib
 import hmac
+import json
 
-from bed import PASSWORD, check, until
+from bed import PASSWORD, PYTHON, check, until
 from suites._shared import client, pause, suite, web
 
 LAYOUTS = ["standalone", "single", "pair"]
@@ -78,11 +79,86 @@ def cluster_metrics(bed):
     check(len(ups) == min(2, bed.layout.workers) and all(l.endswith(" 1") for l in ups), f"web's metrics are {ups}")
 
 
+@scenario("events reach a service, a webhook and an open stream, once and in order", clustered)
+def events(bed):
+    hook = '\n[webhooks.all]\nurl = "http://hooks:8000/events"\nsecret = "${HOOK_SECRET}"\n'
+    bed.main.api("POST", "/secrets/server", {"name": "HOOK_SECRET", "value": "e2e"})
+    source = lambda text, copies: web(text=text, copies=copies) + client("app", extra='api = ["see"]') + hook
+    bed.deploy(source("one", 1))
+    app = bed.where("app")[0]
+    listen = 'wget -qO- --header "Authorization: Bearer $INNOS_TOKEN" --header "Accept: text/event-stream" $INNOS_API_URL/events'
+    app.inside("app", f"({listen} > /tmp/stream) >/dev/null 2>&1 &")
+    pause(3)
+    after = bed.main.api("GET", "/v1/events")["next"]
+    sent = lambda: [json.loads(h["body"]) for h in bed.hooks() if h["path"] == "/events"]
+    bed.deploy(source("two", min(2, bed.layout.workers)))
+    until("the webhook to hear that the deploy finished", lambda: any(e["id"] > after and e["type"] == "deploy.finished" for e in sent()), 60)
+    ids = [e["id"] for e in sent()]
+    check(ids == sorted(set(ids)), f"the webhook got {ids}")
+    kept = [e["id"] for e in bed.main.api("GET", f"/v1/events?after={after}")["events"]]
+    check([id for id in ids if id > after] == kept[: len([id for id in ids if id > after])], f"the webhook got {ids}, and the list has {kept}")
+    until("the stream to have it too", lambda: "deploy.finished" in app.inside("app", "cat /tmp/stream"), 30)
+    for server in bed.servers.values():
+        there = [e["id"] for e in server.api("GET", f"/v1/events?after={after}")["events"]]
+        check(there[: len(kept)] == kept, f"{server.name} has {there} and not {kept}")
+    got = [h for h in bed.hooks() if h["path"] == "/events"][-1]
+    head = {k.lower(): v for k, v in got["headers"].items()}
+    want = "sha256=" + hmac.new(b"e2e", f"{head['x-innos-timestamp']}.{got['body']}".encode(), hashlib.sha256).hexdigest()
+    check(want == head["x-innos-signature"], "the signature doesn't match")
+    check(app.inside("app", 'wget -qO- -S --header "Authorization: Bearer $INNOS_TOKEN" $INNOS_API_URL/services/web/logs 2>&1', check=False).count("403"),
+          "a service without logs read them")
+
+
+CHECK = """
+import http.server, json
+class Check(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        asked = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        bad = "echo " + "nope" in asked["file"]
+        reply = json.dumps({"allow": not bad, "reason": "It has a bad word."}).encode()
+        self.send_response(200)
+        self.send_header("content-length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+http.server.ThreadingHTTPServer(("", 8080), Check).serve_forever()
+"""
+
+
+@scenario("a check run as a service can refuse a deploy, and an admin can go around it", clustered)
+def checked(bed):
+    source = lambda text: f"""
+[checks.policy]
+service = "policy"
+
+[services.policy]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(CHECK)}]
+port = 8080
+background = true
+init = true
+""" + web(text=text)
+    try:
+        bed.deploy(source("fine"))
+        put = lambda text, **extra: bed.main.request("PUT", "/api/deploy", {"source": source(text), **extra}, bed.main.admin())
+        let_through = lambda reply: check(reply.status == 200, f"it answered {reply}") or True
+        until("the check to let a deploy through", lambda: let_through(put("good")), 60)
+        reply = put("nope")
+        check(reply.status == 409 and "It has a bad word." in reply.text, f"the check answered {reply}")
+        check("echo nope" not in bed.view()["file"], "a refused file was deployed")
+        for server in bed.where("policy"):
+            server.sh("docker stop " + " ".join(server.containers("policy")))
+        reply = put("good again")
+        check(reply.status == 409, f"it went ahead without an answer: {reply}")
+    finally:
+        done = bed.main.request("PUT", "/api/deploy", {"source": web(), "skip_checks": True}, bed.main.admin())
+        check(done.status == 200, f"an admin couldn't go around the check: {done}")
+
+
 @scenario("roles, tokens and the audit log work on every server", lambda layout: layout.cluster and len(layout.servers) > 1)
 def roles(bed):
     bed.deploy(web(health=False) + "\n[projects.shop]\n")
     bed.main.api("PUT", "/dev/projects/shop", {"source": client("cart")})
-    until("the project to run", lambda: bed.where("cart"), 120)
+    until("the project to run", lambda: bed.where("shop-cart"), 120)
     password = "a password for the test"
     bed.main.api("POST", "/people", {"username": "kit", "password": password, "role": "limited", "confirm": PASSWORD})
     kit = next(p["id"] for p in bed.main.api("GET", "/people")["people"] if p["name"] == "kit")
@@ -98,14 +174,14 @@ def roles(bed):
     for who in (session, made["secret"]):
         seen = until("the roles to reach the other server", lambda: other.request("GET", "/api/dev/deploy", token=who).status == 200
                      and other.api("GET", "/dev/deploy", token=who), 60)
-        check([item["name"] for item in seen["items"]] == ["cart"], f"they see {seen['items']}")
-    other.api("PUT", "/deploy/services/cart/secrets/KEY", {"value": "hush"}, token=session)
+        check([item["name"] for item in seen["items"]] == ["shop-cart"], f"they see {seen['items']}")
+    other.api("PUT", "/deploy/services/shop-cart/secrets/KEY", {"value": "hush"}, token=session)
     other.api("PUT", "/deploy/services/web/secrets/KEY", {"value": "hush"}, token=session, want=403)
     other.api("PUT", "/dev/projects/shop", {"source": client("cart")}, token=made["secret"], want=403)
     log = bed.main.api("GET", "/audit?who=kit")
     check(not log["unreachable"], f"the log is missing {log['unreachable']}")
     kept = {(e["action"], e["target"], e["result"]) for e in log["entries"]}
-    check({("Set a secret", "KEY for cart", "done"), ("Set a secret", "KEY for web", "refused")} <= kept, f"the log has {kept}")
+    check({("Set a secret", "KEY for shop-cart", "done"), ("Set a secret", "KEY for web", "refused")} <= kept, f"the log has {kept}")
     bed.main.api("DELETE", f"/people/{kit}")
     until("kit to lose access everywhere", lambda: other.request("GET", "/api/deploy", token=session).status == 401, 60)
     bed.main.api("DELETE", f"/dev/tokens/{made['token']['id']}")

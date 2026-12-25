@@ -449,6 +449,9 @@ async fn sender(parts: &mut Parts, state: &AppState) -> Result<User> {
 /// The person or token that sent a request.
 pub async fn caller(parts: &mut Parts, state: &AppState) -> Result<Caller> {
     if let Some(found) = parts.extensions.get::<Caller>() {
+        if let Some(seen) = parts.extensions.get::<Seen>() {
+            seen.person(&found.user);
+        }
         return Ok(found.clone());
     }
     let found = match sender(parts, state).await {

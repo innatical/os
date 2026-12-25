@@ -7,9 +7,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{duration, git};
-use crate::services::gpus::{LABEL, MOST};
+use super::{duration, git, identity::Identity, shared::Shared};
+use crate::services::{
+    gpus::{LABEL, MOST},
+    together,
+};
 
+const MAX_PARTS: usize = 10;
 const MAX_ENTRIES: usize = 100;
 const MAX_VALUE: usize = 8192;
 const MAX_MOUNTS: usize = 20;
@@ -18,8 +22,8 @@ const MIN_MEMORY: u64 = 6 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub enum Copies<'a> {
-    Same(u8),
-    Numbered { numbers: &'a [u8], of: u8 },
+    Same(u16),
+    Numbered { numbers: &'a [u16], of: u16 },
 }
 
 fn nothing(count: &u64) -> bool {
@@ -59,6 +63,22 @@ pub struct Container {
     pub ready: Option<Health>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scratch: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared: BTreeMap<String, Shared>,
+    /// Where its secrets that are files go. They're kept in the server's memory.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    /// Whether it's told where to send its traces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub traces: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub with: BTreeMap<String, Container>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -121,6 +141,14 @@ pub(super) struct Raw {
     pub ports: Vec<u16>,
     #[serde(default)]
     pub volumes: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub shared: BTreeMap<String, Shared>,
+    #[serde(skip)]
+    pub kept: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub identity: Option<Identity>,
+    #[serde(skip)]
+    pub traces: bool,
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     #[serde(default)]
@@ -139,6 +167,12 @@ pub(super) struct Raw {
     pub gpus: Option<u64>,
     pub registry: Option<Registry>,
     pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub first: bool,
+    #[serde(default)]
+    pub scratch: BTreeMap<String, String>,
+    #[serde(default)]
+    pub with: BTreeMap<String, Raw>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +252,9 @@ impl Raw {
             && self.port.is_none()
             && self.ports.is_empty()
             && self.volumes.is_empty()
+            && self.shared.is_empty()
+            && self.identity.is_none()
+            && !self.traces
             && self.files.is_empty()
             && self.tmpfs.is_empty()
             && !self.read_only
@@ -232,6 +269,8 @@ impl Raw {
             && self.gpus.is_none()
             && self.registry.is_none()
             && self.capabilities.is_none()
+            && self.scratch.is_empty()
+            && self.with.is_empty()
     }
 
     pub fn check(self, secrets: &[String], problem: &mut impl FnMut(&str)) -> Option<Container> {
@@ -326,6 +365,18 @@ impl Raw {
         ports.sort_unstable();
         ports.dedup();
         ports.retain(|p| Some(*p) != self.port);
+        let mut with = BTreeMap::new();
+        for (part, raw) in self.with {
+            let mut own = Vec::new();
+            let mut converted = raw.convert(&mut own);
+            for (name, shared) in &self.shared {
+                if let Some(path) = converted.volumes.remove(name) {
+                    converted.shared.insert(name.clone(), Shared { path, ..shared.clone() });
+                }
+            }
+            with.insert(part.clone(), converted);
+            own.into_iter().for_each(|text| note(format!("{part}: {text}")));
+        }
         Container {
             image: self.image,
             build,
@@ -337,6 +388,7 @@ impl Raw {
             port: self.port,
             ports,
             volumes: self.volumes,
+            shared: self.shared,
             files: self.files,
             tmpfs: self.tmpfs,
             read_only: self.read_only,
@@ -351,6 +403,12 @@ impl Raw {
             registry: self.registry,
             ready,
             cut: false,
+            first: self.first,
+            scratch: self.scratch,
+            kept: self.kept,
+            identity: self.identity,
+            traces: self.traces,
+            with,
             capabilities: self.capabilities.map(|mut caps| {
                 caps.iter_mut().for_each(|cap| {
                     *cap = cap.trim_start_matches("CAP_").to_ascii_uppercase();
@@ -365,6 +423,90 @@ impl Raw {
 
 impl Container {
     pub fn problems(&self) -> Vec<String> {
+        let mut problems = self.own_problems(false);
+        if self.first {
+            problems.push("first is for the containers in with, since they run before the service.".into());
+        }
+        if self.with.len() > MAX_PARTS {
+            problems.push(format!("Add at most {MAX_PARTS} containers in with."));
+        }
+        if self.with.is_empty() && !self.scratch.is_empty() {
+            problems.push("scratch is a folder that several containers share. Use tmpfs for a service with one container.".into());
+        }
+        for (part, container) in &self.with {
+            let found = container.part_problems(part, self);
+            problems.extend(found.into_iter().map(|text| format!("{part}: {text}")));
+        }
+        let mut logins: BTreeMap<String, &Registry> = BTreeMap::new();
+        for (registry, image) in self.all().filter_map(|c| Some((c.registry.as_ref()?, c.image.as_ref()?))) {
+            if logins.insert(registry_host(image), registry).is_some_and(|other| other != registry) {
+                problems.push(format!("Use the same login for every image from {}.", registry_host(image)));
+            }
+        }
+        problems
+    }
+
+    fn part_problems(&self, part: &str, service: &Self) -> Vec<String> {
+        let mut problems = self.own_problems(true);
+        let mut note = |message: &str| problems.push(message.to_owned());
+        if !crate::services::valid_name(part) {
+            note("Use lowercase letters, numbers and hyphens for the container's name.");
+        }
+        if !self.with.is_empty() {
+            note("Containers in with can't have a with of their own.");
+        }
+        if self.port.is_some() || !self.ports.is_empty() {
+            note("It shares the service's network, so add its ports to the service's own port or ports.");
+        }
+        if self.gpus > 0 {
+            note("Set gpus on the service itself.");
+        }
+        if self.first && (self.health.is_some() || self.ready.is_some()) {
+            note("It runs to the end before the service starts, so it can't have health or ready.");
+        }
+        for volume in self.volumes.keys().filter(|v| !service.volumes.contains_key(*v)) {
+            note(&format!("Add the volume {volume} to the service too, or use scratch for files that don't have to be kept."));
+        }
+        problems
+    }
+
+    /// The service's own container, then the ones beside it.
+    pub fn all(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.with.values())
+    }
+
+    /// The registry the image is on and the login for it, the way Docker's config file has them.
+    pub(super) fn login(&self, secrets: &BTreeMap<String, String>) -> Option<(String, String)> {
+        let (registry, image) = (self.registry.as_ref()?, self.image.as_ref()?);
+        let auth = format!("{}:{}", registry.username, fill(&registry.password, secrets));
+        Some((registry_host(image), base64(auth.as_bytes())))
+    }
+
+    fn lasting(&self) -> impl Iterator<Item = &Self> {
+        self.all().filter(|c| !c.first)
+    }
+
+    pub fn memory_for_all(&self) -> Option<u64> {
+        self.lasting().filter_map(|c| c.memory).reduce(u64::saturating_add)
+    }
+
+    pub fn cpus_for_all(&self) -> Option<f64> {
+        self.lasting().filter_map(|c| c.cpus).reduce(|a, b| a + b)
+    }
+
+    /// The memory and thousandths of cores it can use, if every container in it has a limit.
+    pub fn most(&self) -> (Option<u64>, Option<u64>) {
+        (
+            self.lasting().map(|c| c.memory).sum(),
+            self.lasting().map(|c| c.cpus.map(super::room::millis)).sum(),
+        )
+    }
+
+    pub fn uses(&self, variable: &str) -> bool {
+        self.all().flat_map(|c| c.env.values()).any(|value| references(value).contains(&variable))
+    }
+
+    fn own_problems(&self, part: bool) -> Vec<String> {
         let mut problems = Vec::new();
         let mut note = |message: String| problems.push(message);
         match (&self.image, &self.build) {
@@ -460,11 +602,13 @@ impl Container {
         if self.ports.len() > MAX_MOUNTS {
             note("List at most 20 ports.".into());
         }
-        if self.volumes.len() + self.files.len() + self.tmpfs.len() > MAX_MOUNTS {
-            note("Use at most 20 volumes, files and tmpfs folders together.".into());
+        let mounts = self.volumes.len() + self.shared.len() + self.files.len() + self.tmpfs.len() + self.scratch.len();
+        if mounts > MAX_MOUNTS {
+            note("Use at most 20 volumes, files, tmpfs and scratch folders together.".into());
         }
         let mut targets: Vec<&str> = Vec::new();
-        for (name, target) in &self.volumes {
+        let shared = self.shared.iter().map(|(name, shared)| (name, &shared.path));
+        for (name, target) in self.volumes.iter().chain(&self.scratch).chain(shared) {
             if !valid_volume(name) {
                 note(format!(
                     "{name} isn't a volume name. Use lowercase letters, numbers, hyphens and underscores."
@@ -489,6 +633,16 @@ impl Container {
                 ));
             }
             targets.push(target);
+        }
+        for (name, target) in &self.kept {
+            if !valid_mount(target) {
+                note(format!("Set file of {name} to a path inside the container, like \"/run/secrets/key\"."));
+            }
+            targets.push(target);
+        }
+        if let Some(identity) = &self.identity {
+            identity.problems().into_iter().for_each(|problem| note(problem.into()));
+            targets.push(super::identity::DIR);
         }
         for target in &self.tmpfs {
             if !valid_mount(target) {
@@ -521,6 +675,8 @@ impl Container {
                     note(format!("Set {key}.http to a path like \"/healthz\"."));
                 }
                 match health.port.or(self.port) {
+                    None if part => note(format!("Set {key}.port to the port this container listens on.")),
+                    Some(_) if part => {}
                     None => note(format!("Give the service a port, or set {key}.port.")),
                     Some(port) if Some(port) != self.port && !self.ports.contains(&port) => {
                         note(format!("Set {key}.port to one of the service's ports."))
@@ -550,6 +706,24 @@ impl Container {
     }
 
     pub fn secret_problems(&self, secrets: &[String]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (key, value) in self.all().flat_map(|c| &c.env) {
+            for used in references(value).into_iter().filter(|used| self.kept.contains_key(*used)) {
+                problems.push(format!("{key} uses ${{{used}}}, which is a file, so it can't be a variable too."));
+            }
+        }
+        if !problems.is_empty() {
+            return problems;
+        }
+        problems.extend(self.own_secret_problems(secrets));
+        for (part, container) in &self.with {
+            let found = container.own_secret_problems(secrets);
+            problems.extend(found.into_iter().map(|text| format!("{part}: {text}")));
+        }
+        problems
+    }
+
+    fn own_secret_problems(&self, secrets: &[String]) -> Vec<String> {
         let names: Vec<&str> = secrets.iter().map(|s| super::env_name(s)).collect();
         let secrets = &names;
         let mut problems = Vec::new();
@@ -587,19 +761,21 @@ impl Container {
     }
 
     pub fn from_repo(&self) -> bool {
-        self.build.is_some() || !self.files.is_empty()
+        self.all().any(|c| c.build.is_some() || !c.files.is_empty())
     }
 
     pub fn repo_paths(&self) -> Vec<String> {
         let mut paths = Vec::new();
-        if let Some(build) = &self.build {
-            let dockerfile = build.dockerfile.as_deref().unwrap_or("Dockerfile");
-            paths.push(match build.context.as_str() {
-                "." => dockerfile.to_owned(),
-                context => format!("{context}/{dockerfile}"),
-            });
+        for container in self.all() {
+            if let Some(build) = &container.build {
+                let dockerfile = build.dockerfile.as_deref().unwrap_or("Dockerfile");
+                paths.push(match build.context.as_str() {
+                    "." => dockerfile.to_owned(),
+                    context => format!("{context}/{dockerfile}"),
+                });
+            }
+            paths.extend(container.files.values().cloned());
         }
-        paths.extend(self.files.values().cloned());
         paths
     }
 
@@ -658,14 +834,14 @@ impl Container {
         finish(compose)
     }
 
-    async fn document(
+    async fn entry(
         &self,
-        name: &str,
+        part: Option<&str>,
         checkout: Option<&Path>,
         secrets: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
-        copies: Copies<'_>,
-    ) -> Result<Value, String> {
+        configs: &mut Map<String, Value>,
+    ) -> Result<Map<String, Value>, String> {
         let mut entry = Map::new();
         entry.insert("restart".into(), json!("unless-stopped"));
         if let Some(image) = &self.image {
@@ -724,10 +900,7 @@ impl Container {
         if !exposed.is_empty() {
             entry.insert("expose".into(), json!(exposed));
         }
-        let network = crate::services::network_of(name, true);
-        if self.cut {
-            entry.insert("networks".into(), json!({ &network: {} }));
-        } else if let Some(port) = self.port {
+        if let Some(port) = self.port.filter(|_| !self.cut) {
             entry.insert(
                 "ports".into(),
                 json!([{ "target": port, "host_ip": "127.0.0.1" }]),
@@ -738,6 +911,7 @@ impl Container {
             .iter()
             .map(|(name, target)| json!({ "type": "volume", "source": name, "target": target }))
             .collect();
+        mounts.extend(self.shared.iter().map(|(name, shared)| shared.mount(name)));
         mounts.extend(
             self.tmpfs
                 .iter()
@@ -746,12 +920,14 @@ impl Container {
         if !mounts.is_empty() {
             entry.insert("volumes".into(), json!(mounts));
         }
-        let mut configs = Map::new();
         let mut mounted = Vec::new();
         for (index, (target, source)) in self.files.iter().enumerate() {
             let checkout = checkout.ok_or("the service mounts files from the repository")?;
             let content = read_file(checkout, source).await?;
-            let key = format!("file{index}");
+            let key = match part {
+                Some(part) => format!("{part}.file{index}"),
+                None => format!("file{index}"),
+            };
             configs.insert(key.clone(), json!({ "content": content }));
             mounted.push(json!({ "source": key, "target": target }));
         }
@@ -841,56 +1017,165 @@ impl Container {
             "logging".into(),
             json!({ "driver": "local", "options": { "max-size": LOG_SIZE, "max-file": LOG_FILES } }),
         );
+        Ok(entry)
+    }
+
+    /// The entries of the containers that run beside one copy, and what the copy itself waits for.
+    fn beside(&self, copy: &str, entries: &[(&String, &Self, Map<String, Value>)], networks: Option<&Value>) -> (Map<String, Value>, Value) {
+        let mut services = Map::new();
+        let mut before = json!({});
+        for (part, container, entry) in entries {
+            let mut entry = entry.clone();
+            let key = format!("{copy}.{part}");
+            let labels = entry.entry("labels").or_insert_with(|| json!({}));
+            labels[together::WITH] = json!(copy);
+            if container.first {
+                labels[together::FIRST] = json!("true");
+                entry.insert("restart".into(), json!("no"));
+                entry.insert("healthcheck".into(), json!({ "disable": true }));
+                entry.insert("depends_on".into(), before);
+                networks.map(|networks| entry.insert("networks".into(), networks.clone()));
+                before = json!({ &key: { "condition": "service_completed_successfully" } });
+            } else {
+                entry.insert("network_mode".into(), json!(format!("service:{copy}")));
+            }
+            container.mount_scratch(copy, &mut entry);
+            services.insert(key, Value::Object(entry));
+        }
+        (services, before)
+    }
+
+    fn mount_scratch(&self, copy: &str, entry: &mut Map<String, Value>) {
+        if self.scratch.is_empty() {
+            return;
+        }
+        if let Some(mounts) = entry.entry("volumes").or_insert_with(|| json!([])).as_array_mut() {
+            mounts.extend(self.scratch.iter().map(|(name, target)| {
+                json!({ "type": "volume", "source": format!("{copy}.{name}"), "target": target })
+            }));
+        }
+    }
+
+    fn mount_kept(&self, service: &str, entry: &mut Map<String, Value>) {
+        if let Some(identity) = &self.identity {
+            identity.mount(service, entry);
+        }
+        if self.kept.is_empty() {
+            return;
+        }
+        if let Some(environment) = entry.get_mut("environment").and_then(Value::as_object_mut) {
+            environment.retain(|key, _| !self.kept.contains_key(key));
+        }
+        if let Some(mounts) = entry.entry("volumes").or_insert_with(|| json!([])).as_array_mut() {
+            mounts.extend(self.kept.iter().map(|(name, target)| {
+                json!({
+                    "type": "bind",
+                    "source": crate::kept::place(service, name),
+                    "target": target,
+                    "read_only": true,
+                    "bind": { "create_host_path": false },
+                })
+            }));
+        }
+    }
+
+    fn numbered(&self, mut entry: Map<String, Value>, number: u16, of: u16, secrets: &BTreeMap<String, String>) -> Map<String, Value> {
+        let mut filled = secrets.clone();
+        filled.insert(COPY.into(), number.to_string());
+        filled.insert(COPIES.into(), of.to_string());
+        let mut environment = match entry.remove("environment") {
+            Some(Value::Object(environment)) => environment,
+            _ => Map::new(),
+        };
+        for (key, value) in &self.env {
+            environment.insert(key.clone(), json!(fill(value, &filled)));
+        }
+        environment.insert(COPY.into(), json!(number.to_string()));
+        environment.insert(COPIES.into(), json!(of.to_string()));
+        entry.insert("environment".into(), Value::Object(environment));
+        entry
+    }
+
+    async fn document(
+        &self,
+        name: &str,
+        checkout: Option<&Path>,
+        secrets: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+        copies: Copies<'_>,
+    ) -> Result<Value, String> {
+        let mut configs = Map::new();
+        let mut entry = self.entry(None, checkout, secrets, env, &mut configs).await?;
+        self.mount_kept(name, &mut entry);
+        let network = crate::services::network_of(name, true);
+        let networks = self.cut.then(|| json!({ &network: {} }));
+        if let Some(networks) = &networks {
+            entry.insert("networks".into(), networks.clone());
+        }
+        let mut entries = Vec::new();
+        for (part, container) in &self.with {
+            let mut entry = container.entry(Some(part), checkout, secrets, env, &mut configs).await?;
+            self.mount_kept(name, &mut entry);
+            entries.push((part, container, entry));
+        }
+        let mut volumes: Map<String, Value> =
+            self.volumes.keys().map(|name| (name.clone(), json!({}))).collect();
+        volumes.extend(self.shared.iter().map(|(key, shared)| (key.clone(), shared.volume(name))));
         let mut compose = Map::new();
-        let services = match copies {
-            Copies::Same(copies) => {
+        let mut services = Map::new();
+        let numbers: Vec<(u16, Option<u16>)> = match copies {
+            Copies::Same(copies) if self.with.is_empty() => {
                 if copies > 1 {
                     entry.insert("scale".into(), json!(copies));
                 }
-                json!({ name: entry })
+                services.insert(name.to_owned(), Value::Object(entry.clone()));
+                Vec::new()
             }
-            Copies::Numbered { numbers, of: copies } => {
-                let mut services = Map::new();
-                for number in numbers {
-                    let mut filled = secrets.clone();
-                    filled.insert(COPY.into(), number.to_string());
-                    filled.insert(COPIES.into(), copies.to_string());
-                    let mut entry = entry.clone();
-                    let mut environment = match entry.remove("environment") {
-                        Some(Value::Object(environment)) => environment,
-                        _ => Map::new(),
-                    };
-                    for (key, value) in &self.env {
-                        environment.insert(key.clone(), json!(fill(value, &filled)));
-                    }
-                    environment.insert(COPY.into(), json!(number.to_string()));
-                    environment.insert(COPIES.into(), json!(copies.to_string()));
-                    entry.insert("environment".into(), Value::Object(environment));
-                    services.insert(format!("{name}-{number}"), Value::Object(entry));
-                }
-                Value::Object(services)
-            }
+            Copies::Same(copies) => (1..=copies).map(|number| (number, None)).collect(),
+            Copies::Numbered { numbers, of } => numbers.iter().map(|n| (*n, Some(of))).collect(),
         };
-        compose.insert("services".into(), services);
+        for (number, of) in numbers {
+            let copy = format!("{name}-{number}");
+            let fill = |container: &Self, entry: Map<String, Value>| match of {
+                Some(of) => container.numbered(entry, number, of, secrets),
+                None => entry,
+            };
+            let mut entry = fill(self, entry.clone());
+            if !self.with.is_empty() {
+                let filled: Vec<_> = entries
+                    .iter()
+                    .map(|(part, container, entry)| (*part, *container, fill(container, entry.clone())))
+                    .collect();
+                let (parts, before) = self.beside(&copy, &filled, networks.as_ref());
+                services.extend(parts);
+                entry.insert("depends_on".into(), before);
+                self.mount_scratch(&copy, &mut entry);
+                if of.is_none() {
+                    entry.entry("labels").or_insert_with(|| json!({}))[together::COPY] = json!(name);
+                }
+                let folders = self.all().flat_map(|c| c.scratch.keys());
+                volumes.extend(folders.map(|folder| (format!("{copy}.{folder}"), json!({}))));
+            }
+            services.insert(copy, Value::Object(entry));
+        }
+        compose.insert("services".into(), Value::Object(services));
         if self.cut {
             compose.insert(
                 "networks".into(),
                 json!({ &network: { "external": true, "name": network } }),
             );
         }
-        if let (Some(registry), Some(image)) = (&self.registry, &self.image) {
-            let auth = format!("{}:{}", registry.username, fill(&registry.password, secrets));
-            compose.insert(
-                REGISTRY_KEY.into(),
-                json!({ "server": registry_host(image), "auth": base64(auth.as_bytes()) }),
-            );
+        let mut logins: Vec<Value> = self
+            .all()
+            .filter_map(|c| c.login(secrets))
+            .map(|(server, auth)| json!({ "server": server, "auth": auth }))
+            .collect();
+        if logins.len() > 1 {
+            compose.insert(REGISTRY_KEY.into(), Value::Array(logins));
+        } else if let Some(login) = logins.pop() {
+            compose.insert(REGISTRY_KEY.into(), login);
         }
-        if !self.volumes.is_empty() {
-            let volumes: Map<String, Value> = self
-                .volumes
-                .keys()
-                .map(|name| (name.clone(), json!({})))
-                .collect();
+        if !volumes.is_empty() {
             compose.insert("volumes".into(), Value::Object(volumes));
         }
         if !configs.is_empty() {
@@ -1077,7 +1362,7 @@ fn valid_signal(signal: &str) -> bool {
         })
 }
 
-fn valid_env(name: &str) -> bool {
+pub(super) fn valid_env(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -1366,6 +1651,90 @@ mod tests {
         assert_eq!(three["SHARD"], "3");
         assert_eq!(three["KEY"], "t");
         assert_eq!(services["gateway-1"]["environment"]["SHARD"], "1");
+    }
+
+    #[tokio::test]
+    async fn runs_other_containers_beside_each_copy() {
+        let container = checked(
+            r#"
+            image = "api"
+            port = 80
+            memory = "100m"
+            volumes = { data = "/data" }
+            scratch = { work = "/work" }
+            env = { KEY = "${TOKEN}" }
+
+            [with.proxy]
+            image = "proxy"
+            memory = "20m"
+            volumes = { data = "/seen" }
+            health = { http = "/up", port = 9000 }
+
+            [with.migrate]
+            image = "api"
+            first = true
+            memory = "900m"
+            command = ["migrate"]
+            scratch = { work = "/out" }
+
+            [with.fetch]
+            image = "curl"
+            first = true
+            "#,
+            &["TOKEN"],
+        )
+        .unwrap();
+        assert_eq!(container.memory_for_all(), Some(120 << 20), "what runs first is gone by the time the rest runs");
+        let secrets = BTreeMap::from([("TOKEN".to_owned(), "t".to_owned())]);
+        let compose = async |copies| -> Value {
+            let text = container.compose_copies("api", None, &secrets, &BTreeMap::new(), copies).await.unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let two = compose(Copies::Same(2)).await;
+        let parts = two["services"].as_object().unwrap();
+        assert_eq!(parts.len(), 8);
+        let main = &parts["api-2"];
+        assert_eq!(main["labels"][together::COPY], "api");
+        assert_eq!(main["ports"][0]["target"], 80);
+        assert_eq!(
+            main["depends_on"],
+            json!({ "api-2.migrate": { "condition": "service_completed_successfully" } })
+        );
+        assert_eq!(main["volumes"][1]["source"], "api-2.work");
+        let proxy = &parts["api-2.proxy"];
+        assert_eq!(proxy["network_mode"], "service:api-2");
+        assert_eq!(proxy["labels"][together::WITH], "api-2");
+        assert_eq!(proxy["labels"]["innos.health.port"], "9000");
+        assert_eq!(proxy["volumes"][0]["source"], "data");
+        assert_eq!(proxy["environment"]["TOKEN"], "t");
+        assert!(proxy.get("ports").is_none());
+        let migrate = &parts["api-2.migrate"];
+        assert_eq!((migrate["restart"].as_str(), migrate["labels"][together::FIRST].as_str()), (Some("no"), Some("true")));
+        assert_eq!(migrate["volumes"][0]["source"], "api-2.work");
+        assert!(migrate["depends_on"].get("api-2.fetch").is_some());
+        assert!(migrate.get("network_mode").is_none());
+        let volumes: Vec<&String> = two["volumes"].as_object().unwrap().keys().collect();
+        assert_eq!(volumes, ["api-1.work", "api-2.work", "data"]);
+
+        let numbered = compose(Copies::Numbered { numbers: &[3], of: 4 }).await;
+        assert_eq!(numbered["services"]["api-3.proxy"]["environment"][COPY], "3");
+        assert!(numbered["services"]["api-3"]["labels"].get(together::COPY).is_none());
+
+        for (text, problem) in [
+            ("image = \"a\"\nfirst = true", "first is for the containers in with"),
+            ("image = \"a\"\nscratch = { a = \"/a\" }", "Use tmpfs"),
+            ("image = \"a\"\n[with.b]\nport = 80\nimage = \"b\"", "b: It shares the service's network"),
+            ("image = \"a\"\n[with.b]", "b: Say what to run"),
+            ("image = \"a\"\n[with.B]\nimage = \"b\"", "B: Use lowercase"),
+            ("image = \"a\"\n[with.b]\nimage = \"b\"\nvolumes = { x = \"/x\" }", "b: Add the volume x"),
+            ("image = \"a\"\n[with.b]\nimage = \"b\"\nhealth = { http = \"/\" }", "b: Set health.port"),
+            ("image = \"a\"\n[with.b]\nimage = \"b\"\nfirst = true\nhealth = \"true\"", "b: It runs to the end"),
+            ("image = \"a\"\n[with.b]\nimage = \"b\"\nenv = { K = \"${NO}\" }", "b: K uses ${NO}"),
+            ("image = \"a\"\n[with.b]\nimage = \"b\"\n[with.b.with.c]\nimage = \"c\"", "can't have a with of their own"),
+        ] {
+            let problems = checked(text, &[]).unwrap_err();
+            assert!(problems.iter().any(|p| p.contains(problem)), "{text}: {problems:?}");
+        }
     }
 
     #[tokio::test]

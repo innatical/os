@@ -30,10 +30,11 @@ use tokio::{
 
 use crate::{node::Node, terminal::Size};
 
-const FIRST_WORD: Duration = Duration::from_secs(10);
+pub(crate) const FIRST_WORD: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
-const PING: Duration = Duration::from_secs(20);
-const SILENT_FOR: Duration = Duration::from_secs(60);
+pub(crate) const PING: Duration = Duration::from_secs(20);
+pub(crate) const SILENT_FOR: Duration = Duration::from_secs(60);
+pub(crate) const EOF: &str = r#"{"eof":true}"#;
 const HANG_UP: Duration = Duration::from_secs(5);
 const CHUNK: usize = 32 * 1024;
 const STDOUT: u8 = 1;
@@ -42,7 +43,7 @@ const STDERR: u8 = 2;
 type Attached = TokioIo<hyper::upgrade::Upgraded>;
 
 /// Someone's one-time ticket. A cookie alone would let another website open a session.
-pub struct Operator(Caller);
+pub struct Operator(pub(crate) Caller);
 
 impl FromRequestParts<Node> for Operator {
     type Rejection = AppError;
@@ -235,7 +236,7 @@ impl Session {
             while let Ok(Some(Ok(message))) = timeout(SILENT_FOR, stream.next()).await {
                 match message {
                     Message::Binary(data) if open => open = input.write_all(&data).await.is_ok(),
-                    Message::Text(text) if text.as_str() == r#"{"eof":true}"# => {
+                    Message::Text(text) if text.as_str() == EOF => {
                         open = false;
                         let _ = input.shutdown().await;
                     }

@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::{
     cluster::Repository,
-    deploy::{GithubTrust, environments},
+    deploy::{GithubTrust, environments, previews},
     node::Node,
 };
 use innos::error::{AppError, Result};
@@ -117,11 +117,28 @@ fn base<'a>(project: &'a str, repository: &Repository) -> &'a str {
         .unwrap_or(project)
 }
 
+/// What a workflow runs for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum From {
+    Branch(String),
+    Pull(u64),
+}
+
+impl From {
+    fn read(git_ref: &str) -> Option<Self> {
+        if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
+            return Some(Self::Branch(branch.to_owned()));
+        }
+        let number = git_ref.strip_prefix("refs/pull/")?.strip_suffix("/merge")?;
+        number.parse().ok().map(Self::Pull)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Workflow {
     pub project: String,
     pub repository: Repository,
-    branch: String,
+    from: From,
     trust: GithubTrust,
     repositories: BTreeMap<String, Repository>,
 }
@@ -136,11 +153,12 @@ impl Workflow {
             },
             None => return Err(wrong_project()),
         };
-        if !self
-            .trust
-            .branches_for(environment.as_deref())
-            .contains(&self.branch)
-        {
+        let trusted = match &self.from {
+            From::Branch(branch) => self.trust.branches_for(environment.as_deref()).contains(branch),
+            // Anyone who can open a pull request writes what its workflow does, so it only gets its own preview.
+            From::Pull(number) => environment == Some(previews::environment(*number)),
+        };
+        if !trusted {
             return Err(untrusted());
         }
         let repository = Repository {
@@ -166,11 +184,15 @@ pub async fn workflow(server: &Node, token: &str) -> Result<Workflow> {
     let trust = crate::deploy::github_trust(deployed.cluster_file()).ok_or_else(untrusted)?;
     let kid = header(token)?.kid;
     let keys = keys(server, &kid).await?;
-    let (project, repository, branch) = verify(token, &keys, &trust, innos::now())?;
+    let (project, repository, from) = verify(token, &keys, &trust, innos::now())?;
+    let previews = previews::rules(deployed.cluster_file());
+    if matches!(from, From::Pull(_)) && previews.is_none_or(|rules| !rules.projects.contains(&project)) {
+        return Err(untrusted());
+    }
     Ok(Workflow {
         project,
         repository,
-        branch,
+        from,
         trust,
         repositories: deployed.repositories,
     })
@@ -237,7 +259,7 @@ pub fn verify(
     keys: &[Key],
     trust: &GithubTrust,
     now: u64,
-) -> Result<(String, Repository, String)> {
+) -> Result<(String, Repository, From)> {
     let header = header(token)?;
     let (signed, signature) = token.rsplit_once('.').ok_or_else(refused)?;
     let key = keys
@@ -271,15 +293,15 @@ pub fn verify(
             .owners
             .values()
             .any(|id| id.to_string() == claims.repository_owner_id);
-    let branch = claims
-        .git_ref
-        .strip_prefix("refs/heads/")
-        .filter(|branch| {
-            let mut every = trust.environments.values().chain([&trust.branches]);
-            trusted && every.any(|branches| branches.iter().any(|b| b == branch))
+    let from = From::read(&claims.git_ref)
+        .filter(|from| match from {
+            From::Branch(branch) => {
+                let mut every = trust.environments.values().chain([&trust.branches]);
+                trusted && every.any(|branches| branches.contains(branch))
+            }
+            From::Pull(_) => trusted,
         })
-        .ok_or_else(untrusted)?
-        .to_owned();
+        .ok_or_else(untrusted)?;
     let project = repo.to_ascii_lowercase();
     if !crate::services::valid_name(&project) {
         return Err(AppError::Api(StatusCode::FORBIDDEN, "invalid_project"));
@@ -290,7 +312,7 @@ pub fn verify(
         name: claims.repository,
         environment: None,
     };
-    Ok((project, repository, branch))
+    Ok((project, repository, from))
 }
 
 #[cfg(test)]
@@ -385,7 +407,7 @@ mod tests {
                 name: format!("acme/{project}"),
                 environment: None,
             },
-            branch: branch.into(),
+            from: From::read(branch).unwrap_or_else(|| From::Branch(branch.into())),
             trust: trust(),
             repositories: owned
                 .iter()
@@ -416,6 +438,12 @@ mod tests {
         assert!(untrusted(develop.may("shop")));
         assert!(untrusted(develop.may("shop-preview")));
 
+        let pull = workflow(42, "shop", "refs/pull/8/merge", &both);
+        assert_eq!(pull.may("shop-preview-8").unwrap().environment.as_deref(), Some("preview-8"));
+        for other in ["shop", "shop-staging", "shop-preview", "shop-preview-9", "shop-preview-08"] {
+            assert!(untrusted(pull.may(other)), "{other}");
+        }
+
         assert!(taken(workflow(7, "shop-staging", "main", &both).may("shop-staging")));
         let theirs = [("shop-staging", 7, None)];
         assert!(taken(workflow(42, "shop", "develop", &theirs).may("shop-staging")));
@@ -435,9 +463,14 @@ mod tests {
         };
         assert_eq!(
             ok(json!({})).unwrap(),
-            ("shop".to_owned(), shop, "main".to_owned())
+            ("shop".to_owned(), shop, From::Branch("main".to_owned()))
         );
-        assert_eq!(ok(json!({ "ref": "refs/heads/develop" })).unwrap().2, "develop");
+        assert_eq!(ok(json!({ "ref": "refs/heads/develop" })).unwrap().2, From::Branch("develop".to_owned()));
+        assert_eq!(ok(json!({ "ref": "refs/pull/8/merge" })).unwrap().2, From::Pull(8));
+        assert!(matches!(
+            ok(json!({ "ref": "refs/heads/refs/pull/8/merge" })),
+            Err(AppError::Api(_, "github_not_trusted"))
+        ));
         assert!(matches!(
             ok(json!({ "ref": "refs/tags/main" })),
             Err(AppError::Api(_, "github_not_trusted"))

@@ -5,7 +5,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use innterm::{accent, bold, dim, println};
 
 use crate::{
-    admin, backups, client, cluster, databases, deploy, disks, exec, logs, overview, roles,
+    admin, backups, client, cluster, databases, deploy, disks, exec, forward, logs, overview, roles,
     saved::Servers,
     sdk, secret, secrets,
     server::{self, Pick, Server},
@@ -54,6 +54,8 @@ enum Command {
     Logs(logs::Logs),
     /// Runs a command inside a running service
     Exec(exec::Exec),
+    /// Opens a service's port on this computer
+    Forward(forward::Forward),
     /// Deploys services from a file or a git repository
     Deploy {
         #[command(subcommand)]
@@ -157,6 +159,10 @@ const GROUPS: [(&str, Lines); 6] = [
             (
                 "exec <service>",
                 "Open a shell or run a command inside a service",
+            ),
+            (
+                "forward <service>",
+                "Open a service's port on this computer",
             ),
             (
                 "deploy",
@@ -337,6 +343,7 @@ async fn go(args: Vec<String>) -> Result<()> {
         Command::Services { command } => services::run(&open().await?, command, json).await,
         Command::Logs(args) => logs::run(&open().await?, args, json).await,
         Command::Exec(args) => exec::run(&open().await?, args).await,
+        Command::Forward(args) => forward::run(&open().await?, args).await,
         Command::Deploy { command } => deploy::run(&open().await?, command, json).await,
         Command::Plan(file) => deploy::plan_file(&open().await?, file, json).await,
         Command::Apply(args) => deploy::apply(&open().await?, args).await,

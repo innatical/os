@@ -47,6 +47,27 @@ copies = { max = 8, metric = { port = 9100, name = "queue_depth", target = 50, s
 
 Use a number that goes up and down, not one that only counts up.
 
+### Sleeping when it's quiet
+
+With `min = 0`, the last copy stops when nothing has used the service for a while:
+
+```toml
+[services.reports]
+image = "ghcr.io/acme/reports:1.2"
+background = true
+port = 3000
+domains = ["reports.acme.com"]
+copies = { min = 0, max = 5, requests = 50, idle = "15m" }
+```
+
+`idle` is how long it has to be quiet, from a minute up to 24 hours. If you leave it out, it's 15 minutes.
+
+The next request or connection wakes it up and waits for the first copy, for up to 90 seconds. That works from its domains, from your other services, through `public` ports and with `inn os forward`. If you deploy a new version while the service sleeps, it isn't tried until then, so the first request may also wait for the image to download.
+
+A connection that is open but sends nothing doesn't keep the service awake. A service that works on its own, like one that reads from a queue, shouldn't use this, because nothing would wake it up.
+
+It needs a `port` and `background = true`, and it can't have volumes, a `rollout` or UDP ports.
+
 ### When it changes
 
 If the cluster can't read a number it needs, it keeps the copies you have.
@@ -72,6 +93,8 @@ vpc = "5a4981aa-9653-4bd1-bef5-d6bff52042e4"
 ```
 
 It also makes a server when a service is waiting for one with enough room, as long as a new server would be big enough. See [choosing a server](deploy-file.md#choosing-a-server).
+
+Add `labels = { pool = "extra" }` to give the new servers [labels](clusters.md#zones-and-labels). A service that asks for a label, a zone or a processor with `on` only gets a new server when that server would have it.
 
 `min` and `max` only count servers that the cluster made. It never deletes one you added yourself. `max` is also the most it can cost you, so work out what that many servers would come to before you set it.
 

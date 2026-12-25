@@ -90,6 +90,18 @@ pub enum Offsite {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Lists the clusters that have a copy in the bucket
+    Clusters,
+    /// Brings a whole cluster back on new servers
+    RestoreCluster {
+        /// The copy to use, instead of the newest one of another cluster
+        id: Option<String>,
+        /// Starts its services even if some of their data couldn't be restored
+        #[arg(long)]
+        anyway: bool,
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 fn pick(backups: Vec<Backup>, service: &str, wanted: Option<&str>) -> Result<Backup> {
@@ -317,12 +329,92 @@ async fn offsite(server: &Server, command: Offsite, json: bool) -> Result<()> {
             follow(server, &service, before).await?;
             done(format!("{service} is back to {when}"));
         }
+        Offsite::Clusters => {
+            let found = server.saved_clusters().await?;
+            if json {
+                return show::json(&found);
+            }
+            if found.clusters.is_empty() {
+                note("The bucket has no copy of a cluster yet");
+                return Ok(());
+            }
+            let mut table = Table::new(["Cluster", "Copy", "Saved", "Services", "People", ""]);
+            for cluster in &found.clusters {
+                table.row([
+                    &accent(&cluster.name),
+                    &cluster.id,
+                    &date(cluster.at * 1000),
+                    &cluster.services.len(),
+                    &cluster.people,
+                    &dim(if cluster.mine { "this one" } else { "" }),
+                ]);
+            }
+            table.print();
+        }
+        Offsite::RestoreCluster { id, anyway, yes } => {
+            let mut found = server.saved_clusters().await?.clusters;
+            let (name, id) = match id {
+                Some(id) => {
+                    let has = |c: &innos_ui_client::SavedCluster| c.id == id || c.earlier.iter().any(|e| e.id == id);
+                    let one = found.into_iter().find(has).with_context(|| {
+                        format!("the bucket has no copy {id}. See them with: inn os backups offsite clusters")
+                    })?;
+                    (one.name, id)
+                }
+                None => {
+                    found.retain(|cluster| !cluster.mine);
+                    if found.len() > 1 {
+                        bail!("the bucket has more than one cluster. Name one from: inn os backups offsite clusters");
+                    }
+                    let one = found.pop().context("the bucket has no other cluster's copy")?;
+                    (one.name, one.id)
+                }
+            };
+            confirm(
+                yes,
+                &format!("Bring {name} back here? Its people, roles, secrets, services and data come to these servers."),
+            )?;
+            server.restore_cluster(&id, anyway).await?;
+            recover(server).await?;
+        }
     }
     Ok(())
 }
 
+async fn recover(server: &Server) -> Result<()> {
+    let mut last = String::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(now) = server.offsite().await?.status.recovery else {
+            bail!("the server restarted before it was finished. Start it again to go on");
+        };
+        if now.going() {
+            let about = now.about();
+            if about != last {
+                note(&about);
+                last = about;
+            }
+            continue;
+        }
+        for (service, problem) in &now.failed {
+            warn(format!("{service} couldn't be restored: {problem}"));
+        }
+        if now.step == "done" {
+            done(now.about());
+            next(format!("Follow its services with {}", accent("inn os deploy status")));
+            return Ok(());
+        }
+        match now.problem {
+            Some(problem) => bail!("{problem}"),
+            None => bail!("nothing was deployed. Go on without that data with --anyway"),
+        }
+    }
+}
+
 pub async fn run(server: &Server, command: Option<Backups>, json: bool) -> Result<()> {
-    match command.unwrap_or(Backups::List { service: None }) {
+    let mut command = command.unwrap_or(Backups::List { service: None });
+    crate::names::meant(server, command.named()).await?;
+    match command {
         Backups::List { service } => {
             let mut backups = server.backups().await?;
             backups.retain(|backup| {

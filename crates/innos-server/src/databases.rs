@@ -1555,6 +1555,8 @@ pub fn login_secret(login: &str) -> String {
 
 pub struct Use {
     pub server: String,
+    /// What the service that uses it calls it, for the names of its variables.
+    pub called: String,
     pub engine: Engine,
     pub user: String,
     pub database: String,
@@ -1592,7 +1594,7 @@ pub fn read_env_for(uses: &[Use], taken: impl Fn(&str) -> bool) -> BTreeMap<Stri
             continue;
         }
         let url = used.postgres_url(&address(&name));
-        env.insert(format!("{}_READ_URL", env_name(&used.server)), url.clone());
+        env.insert(format!("{}_READ_URL", env_name(&used.called)), url.clone());
         if at == 0 {
             env.insert("DATABASE_READ_URL".into(), url);
         }
@@ -1650,7 +1652,8 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
     let mut first_redis = true;
     for used in uses {
         let Use {
-            server: name,
+            server,
+            called: name,
             engine,
             user,
             database,
@@ -1658,7 +1661,7 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
             ca,
             pooled,
         } = used;
-        let host = address(name);
+        let host = address(server);
         let port = engine.client_port(ca.is_some());
         if let Some(ca) = ca {
             env.insert(tls::CA_ENV.into(), ca.clone());
@@ -2107,6 +2110,7 @@ mod tests {
     fn services_get_urls_for_each_database_and_plain_names_for_the_first() {
         let using = |server: &str, engine, database: &str, password: &str| Use {
             server: server.into(),
+            called: server.into(),
             engine,
             user: "api".into(),
             database: database.into(),
@@ -2231,6 +2235,7 @@ mod tests {
     fn redis_and_mysql_clients_check_the_certificate_when_asked() {
         let using = |engine, server: &str| Use {
             server: server.into(),
+            called: server.into(),
             engine,
             user: "api".into(),
             database: "shop".into(),

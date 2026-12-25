@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -277,6 +279,21 @@ pub struct ClusterServer {
     pub primary: bool,
     #[serde(default)]
     pub witness: bool,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(flatten)]
+    pub about: ServerLabels,
+    /// The part of `about` that people chose. The server says the rest itself.
+    #[serde(default)]
+    pub set: ServerLabels,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct ServerLabels {
+    #[serde(default)]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -486,6 +503,9 @@ pub struct Container {
     /// Whether it passes its own check for traffic, if it has one.
     #[serde(default)]
     pub ready: Option<bool>,
+    /// The part it runs next to, when it isn't a copy of the service itself.
+    #[serde(default)]
+    pub beside: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1226,6 +1246,17 @@ pub struct CloudDisk {
     pub used: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tried {
+    pub steps: Vec<TriedStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriedStep {
+    pub what: String,
+    pub problem: Option<String>,
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DeployStep {
     pub kind: String,
@@ -1296,6 +1327,14 @@ impl DeployedServer {
 }
 
 impl DeployedItem {
+    /// `shop/api` for a project with names of its own, and the plain name for everything else.
+    pub fn label(&self) -> String {
+        match (&self.project, &self.short) {
+            (Some(project), Some(short)) if *short != self.name => format!("{project}/{short}"),
+            _ => self.name.clone(),
+        }
+    }
+
     pub fn copies_running(&self) -> u32 {
         let running: u32 = self.servers.iter().map(DeployedServer::copies_running).sum();
         running.min(self.copies)
@@ -1400,6 +1439,8 @@ pub struct DeployedItem {
     pub name: String,
     #[serde(default)]
     pub project: Option<String>,
+    #[serde(default)]
+    pub short: Option<String>,
     pub kind: String,
     #[serde(default)]
     pub database: Option<DeployedDatabase>,
@@ -1417,6 +1458,8 @@ pub struct DeployedItem {
     pub every: bool,
     #[serde(default)]
     pub scale: Option<Scale>,
+    #[serde(default)]
+    pub priority: String,
     #[serde(default)]
     pub secrets: Vec<String>,
     #[serde(default)]
@@ -1466,6 +1509,8 @@ pub struct Scale {
     pub requests: Option<u32>,
     #[serde(default)]
     pub metric: Option<ScaleMetric>,
+    #[serde(default)]
+    pub idle: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1608,6 +1653,9 @@ pub struct TrafficEntry {
 pub struct Certificate {
     pub expires_at: i64,
     pub issued_at: i64,
+    /// Whether people brought it themselves, so nothing renews it.
+    #[serde(default)]
+    pub own: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1621,6 +1669,8 @@ pub struct TrafficDomain {
     pub through: Option<String>,
     #[serde(default)]
     pub problem: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<String>,
 }
 
 impl TrafficDomain {
@@ -1741,6 +1791,26 @@ pub struct Deployment {
     pub autoscale: Option<Autoscale>,
     #[serde(default)]
     pub logs: Option<KeptLogs>,
+    #[serde(default)]
+    pub projects: std::collections::BTreeMap<String, DeployedProject>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct DeployedProject {
+    #[serde(default)]
+    pub names: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub limits: Vec<String>,
+}
+
+impl Deployment {
+    /// The full name of `shop/api`, which is how people write a project's own service.
+    pub fn meant(&self, written: &str) -> Option<String> {
+        let (project, name) = written.split_once('/')?;
+        let names = &self.projects.get(project)?.names;
+        let full = format!("{project}-{name}");
+        [full.as_str(), name].into_iter().find(|name| names.contains(*name)).map(str::to_owned)
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -2141,6 +2211,8 @@ pub struct OffsiteStatus {
     pub problem: Option<String>,
     #[serde(default)]
     pub waiting: usize,
+    #[serde(default)]
+    pub recovery: Option<Recovery>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -2193,6 +2265,71 @@ pub struct RemoteService {
 pub struct RemoteServices {
     #[serde(default)]
     pub services: Vec<RemoteService>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct SavedCluster {
+    pub id: String,
+    pub at: i64,
+    pub name: String,
+    #[serde(default)]
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
+    #[serde(default)]
+    pub people: usize,
+    #[serde(default)]
+    pub mine: bool,
+    #[serde(default)]
+    pub earlier: Vec<EarlierCopy>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct EarlierCopy {
+    pub id: String,
+    pub at: i64,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct SavedClusters {
+    #[serde(default)]
+    pub clusters: Vec<SavedCluster>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Recovery {
+    pub name: String,
+    /// `people`, `data`, `deploys`, `stopped` or `done`
+    pub step: String,
+    pub service: Option<String>,
+    #[serde(default)]
+    pub done: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub failed: std::collections::BTreeMap<String, String>,
+    pub problem: Option<String>,
+}
+
+impl Recovery {
+    pub fn going(&self) -> bool {
+        !matches!(self.step.as_str(), "stopped" | "done")
+    }
+
+    pub fn about(&self) -> String {
+        match self.step.as_str() {
+            "people" => "Bringing back people, roles and secrets.".into(),
+            "data" => match &self.service {
+                Some(service) => format!("Restoring {service}, {} of {}.", self.done + 1, self.total),
+                None => "Restoring data.".into(),
+            },
+            "deploys" => "Starting its services.".into(),
+            "done" => format!("{} is back.", self.name),
+            _ => format!("Bringing {} back stopped before anything was deployed.", self.name),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]

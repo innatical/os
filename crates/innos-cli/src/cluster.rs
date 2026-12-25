@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use innos_ui_client::ClusterState;
+use innos_ui_client::{ClusterServer, ClusterState, ServerLabels};
 use innterm::{Progress, Table, accent, bold, dim, done, green, next, note, red, yellow};
 
 use crate::{
@@ -50,6 +50,16 @@ pub enum Cluster {
         #[arg(long)]
         off: bool,
     },
+    /// Describes a server, so services can choose where they run with `on`
+    Label {
+        server: String,
+        /// Labels to add or change, like `ssd=true` or `zone=garage`
+        #[arg(value_name = "NAME=VALUE", value_parser = label)]
+        labels: Vec<(String, String)>,
+        /// The names of labels to take off
+        #[arg(long, value_name = "NAME")]
+        remove: Vec<String>,
+    },
     /// Makes a server answer for your domains
     Entry { server: Option<String> },
     /// Takes this server out of its cluster
@@ -62,6 +72,41 @@ pub enum Cluster {
         #[arg(long, short)]
         yes: bool,
     },
+}
+
+fn label(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+            Ok((name.to_owned(), value.to_owned()))
+        }
+        _ => Err("write it like ssd=true".to_owned()),
+    }
+}
+
+fn relabel(set: &mut ServerLabels, add: Vec<(String, String)>, remove: &[String]) {
+    for name in remove {
+        match name.as_str() {
+            "zone" => set.zone = None,
+            name => {
+                set.labels.remove(name);
+            }
+        }
+    }
+    for (name, value) in add {
+        match name.as_str() {
+            "zone" => set.zone = Some(value),
+            _ => {
+                set.labels.insert(name, value);
+            }
+        }
+    }
+}
+
+fn described(server: &ClusterServer) -> String {
+    let zone = server.about.zone.iter().map(|zone| format!("zone={zone}"));
+    let labels = server.about.labels.iter().map(|(name, value)| format!("{name}={value}"));
+    let all: Vec<String> = server.arch.iter().cloned().chain(zone).chain(labels).collect();
+    all.join(" ")
 }
 
 pub fn health(health: &str) -> String {
@@ -85,7 +130,7 @@ fn print(state: &ClusterState, json: bool) -> Result<()> {
         return Ok(());
     };
     note(format!("Cluster {}", bold(&cluster.name)));
-    let mut table = Table::new(["Server", "Status", "Address", ""]);
+    let mut table = Table::new(["Server", "Status", "Address", "Labels", ""]);
     for server in &cluster.servers {
         let marks = [
             (server.me, "this one"),
@@ -102,6 +147,7 @@ fn print(state: &ClusterState, json: bool) -> Result<()> {
             &accent(&server.name),
             &health(&server.health),
             &server.address,
+            &described(server),
             &dim(marks.join(", ")),
         ]);
     }
@@ -213,6 +259,25 @@ pub async fn run(server: &Server, command: Option<Cluster>, json: bool) -> Resul
                 false => done(format!("{name} only votes now")),
             }
         }
+        Cluster::Label {
+            server: wanted,
+            labels,
+            remove,
+        } => {
+            let (id, name) = member(server, &wanted).await?;
+            let state = server.cluster().await?;
+            let found = |state: ClusterState| state.cluster?.servers.into_iter().find(|s| s.id == id);
+            let mut now = found(state).context("that server isn't in the cluster any more")?;
+            if !labels.is_empty() || !remove.is_empty() {
+                relabel(&mut now.set, labels, &remove);
+                let state = server.set_server_labels(&id, &now.set).await?;
+                now = found(state).context("that server isn't in the cluster any more")?;
+            }
+            match json {
+                true => show::json(&now)?,
+                false => done(format!("{name} has {}", described(&now))),
+            }
+        }
         Cluster::Entry { server: wanted } => {
             let member = match &wanted {
                 Some(wanted) => Some(member(server, wanted).await?),
@@ -245,4 +310,21 @@ pub async fn run(server: &Server, command: Option<Cluster>, json: bool) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_are_added_changed_and_taken_off() {
+        let mut set = ServerLabels::default();
+        let add = ["zone=garage", "ssd=true", "rack=1"].map(|text| label(text).unwrap());
+        relabel(&mut set, add.into(), &[]);
+        relabel(&mut set, vec![label("rack=2").unwrap()], &["ssd".into(), "zone".into()]);
+        assert_eq!(set.zone, None);
+        assert_eq!(set.labels, [("rack".to_owned(), "2".to_owned())].into());
+        assert!(label("ssd").is_err());
+        assert!(label("ssd=").is_err());
+    }
 }

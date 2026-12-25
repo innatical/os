@@ -30,6 +30,14 @@ const KEEP: usize = 40;
 const LOG_LINES: usize = 2000;
 const TINTS: [u32; 3] = [0, 0x7c3aed, 0x0d9488];
 
+fn priority(item: &DeployedItem) -> Option<String> {
+    match item.priority.as_str() {
+        "high" => Some("Others make way for it".into()),
+        "low" => Some("It makes way for others".into()),
+        _ => None,
+    }
+}
+
 pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyElement {
     let on = match item.on.as_str() {
         "any" => "Any server".to_owned(),
@@ -53,6 +61,9 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
     let copies = match &item.scale {
         None if item.every => format!("{}, one on every server", item.copies),
         None => item.copies.to_string(),
+        Some(scale) if scale.min == 0 && item.copies == 0 => {
+            format!("Asleep until something needs it, then up to {}", scale.max)
+        }
         Some(scale) => {
             let targets: Vec<String> = [("CPU", scale.cpu), ("memory", scale.memory)]
                 .into_iter()
@@ -74,6 +85,9 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .as_ref()
         .and_then(|a| a.scaled.get(&item.name))
         .map(|s| {
+            if s.to == 0 {
+                return format!("It fell asleep {}, because nothing was using it", ago(Some(s.at)));
+            }
             let mut at = format!("{}% CPU", (s.usage.cpu * 100.).round() as i64);
             if let Some(requests) = s.usage.requests {
                 at += &format!(" and {} requests a second for each copy", requests.round() as i64);
@@ -127,6 +141,7 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
                 ("Other services reach it at".into(), reach),
             ]
             .into_iter()
+            .chain(priority(item).map(|text| ("When servers are full".into(), text)))
             .chain(scaled.map(|s| ("Last scaled".into(), s)))
             .collect(),
             0,
@@ -611,7 +626,7 @@ impl ItemPage {
                                     .font_weight(FontWeight::EXTRA_BOLD)
                                     .text_size(px(30.))
                                     .line_height(px(38.))
-                                    .child(item.name.clone()),
+                                    .child(item.label()),
                             )
                             .child(kind_badge(&item.kind, theme)),
                     )

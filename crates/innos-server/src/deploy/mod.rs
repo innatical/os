@@ -1,17 +1,31 @@
 pub mod address;
+pub mod api;
 mod backups;
 pub mod container;
 pub mod disks;
+mod dns;
 pub mod environments;
 pub mod gauge;
 pub mod git;
+pub mod hooks;
+pub mod identity;
 pub mod jobs;
+mod kept;
+pub mod limits;
+pub mod names;
+pub mod outlet;
 pub mod plan;
+pub mod platforms;
+pub mod previews;
+pub mod providers;
 pub mod reading;
 pub mod rollout;
 pub mod room;
 pub mod run;
 pub mod scale;
+pub mod shared;
+pub mod traces;
+pub mod visitors;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,9 +44,15 @@ pub use container::{Container, Copies};
 pub use jobs::JobSpec;
 pub use reading::Reading;
 
-pub const MAX_COPIES: u8 = 5;
-pub const MAX_SCALE: u8 = 20;
+pub const MAX_COPIES: u16 = 50;
+pub const MAX_SCALE: u16 = 500;
+/// The limits before, which servers that haven't updated yet still go by.
+const OLD_COPIES: u16 = 5;
+const OLD_SCALE: u16 = 20;
 const DEFAULT_TARGET: u8 = 70;
+const SLEEPS_AFTER: Duration = Duration::from_secs(15 * 60);
+const SLEEPS_SOONEST: Duration = Duration::from_secs(60);
+const SLEEPS_LATEST: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_HEAL: Duration = Duration::from_secs(10 * 60);
 const STATELESS_HEAL: Duration = Duration::from_secs(60);
 const DATABASE_TAKEOVER: Duration = run::TAKEOVER_MARGIN;
@@ -45,12 +65,35 @@ pub struct Spec {
     pub jobs: BTreeMap<String, JobSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub own: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shares: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub environments: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<crate::logbook::settings::Settings>,
+    /// The domain where clouds check the tokens of services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, providers::Provider>,
+    /// What the services of each project may use the API for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api: BTreeMap<String, BTreeSet<innos::roles::Permission>>,
+    /// The folders on file servers that each project may use.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage: BTreeMap<String, BTreeSet<shared::Folder>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub most: BTreeMap<String, limits::Most>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previews: Option<previews::Previews>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traces: Option<traces::Traces>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub webhooks: BTreeMap<String, hooks::Webhook>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, hooks::Check>,
     #[serde(skip)]
     pub rollouts: rollout::Applied,
 }
@@ -61,7 +104,7 @@ pub struct ServiceSpec {
     pub source: Source,
     pub version: Option<String>,
     pub on: Placement,
-    pub copies: u8,
+    pub copies: u16,
     pub scale: Option<Scale>,
     pub local: bool,
     pub embed: bool,
@@ -92,10 +135,18 @@ pub struct ServiceSpec {
     pub tunnel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<String>,
+    /// Where its DNS records are, if that isn't Cloudflare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_at: Option<crate::zones::At>,
+    /// The secret with its own certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<room::Needs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disks: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default)]
     pub h2c: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -106,18 +157,29 @@ pub struct ServiceSpec {
     pub reaches: Option<crate::outside::Reaches>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout: Option<rollout::Rollout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<api::ApiAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitors: Option<visitors::Visitors>,
+    #[serde(default, skip_serializing_if = "room::Priority::is_normal")]
+    pub priority: room::Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scale {
-    pub min: u8,
-    pub max: u8,
+    pub min: u16,
+    pub max: u16,
     pub cpu: Option<u8>,
     pub memory: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<gauge::Gauge>,
+    /// Seconds without any use until the last copy stops, when min is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +216,7 @@ impl ServiceSpec {
     pub fn allowed_on(&self, server: &plan::Server) -> bool {
         match (&self.on, self.every) {
             (Placement::Any, true) => !server.witness,
+            (Placement::Labels(wanted), true) => !server.witness && server.about.matches(wanted),
             _ => self.on.allows(server),
         }
     }
@@ -170,15 +233,20 @@ impl ServiceSpec {
             Placement::Servers(names) => names.len() < self.running(),
             _ => false,
         };
-        let many = !self.numbered && self.scale.is_none() && self.copies > MAX_COPIES;
+        let many = !self.numbered && self.scale.is_none() && self.copies > OLD_COPIES;
         self.stacks() && !self.stacked_before() && (many || crowded)
+    }
+
+    pub fn past_old_limits(&self) -> bool {
+        let most = if self.stacks() || self.numbered { OLD_SCALE } else { OLD_COPIES };
+        self.scale.as_ref().map_or(self.copies, |scale| scale.max) > most
     }
 
     pub fn room(&self) -> room::Room {
         let container = self.container();
         let room = self.needs.unwrap_or_default().or(
-            container.and_then(|c| c.memory).or(self.limits.memory),
-            container.and_then(|c| c.cpus).or(self.limits.cpus),
+            container.and_then(Container::memory_for_all).or(self.limits.memory),
+            container.and_then(Container::cpus_for_all).or(self.limits.cpus),
         );
         room::Room { gpus: container.map_or(0, |c| c.gpus), ..room }
     }
@@ -216,13 +284,15 @@ impl Spec {
             .services
             .get(name)
             .is_some_and(|s| s.database.is_some());
+        let project = (!database).then(|| self.project_of(name)).flatten();
         crate::vaults::Lookup {
             service: name,
+            project,
+            preview: project.and_then(|project| Some(self.preview_of(project)?.vault)),
             from: match self.rollouts.from.get(name) {
                 Some(service) => Some(service),
                 None => self.jobs.get(name).and_then(|job| job.from.as_deref()),
             },
-            project: (!database).then(|| self.project_of(name)).flatten(),
         }
     }
 
@@ -269,10 +339,10 @@ impl Spec {
         services.chain(self.jobs.iter().map(|(name, job)| (name, job.container.cut)))
     }
 
-    pub fn scaled(mut self, counts: &BTreeMap<String, u8>) -> Self {
+    pub fn scaled(mut self, counts: &BTreeMap<String, u16>) -> Self {
         for (name, service) in &mut self.services {
             if let Some(scale) = &service.scale {
-                let count = counts.get(name).copied().unwrap_or(scale.min);
+                let count = counts.get(name).copied().unwrap_or(scale.min.max(1));
                 service.copies = count.clamp(scale.min, scale.max);
             }
         }
@@ -321,6 +391,10 @@ impl Spec {
     pub fn dns_for<'a>(&'a self, host: &'a str) -> Option<(&'a str, &'a str)> {
         self.on_host(host)
             .find_map(|(name, service)| Some((name.as_str(), service.dns.as_deref()?)))
+    }
+
+    pub fn brings_certificate(&self, host: &str) -> bool {
+        self.on_host(host).any(|(_, service)| service.certificate.is_some())
     }
 
     pub fn tunnel_for<'a>(&'a self, host: &'a str) -> Option<&'a str> {
@@ -423,9 +497,22 @@ pub enum Placement {
     Any,
     Primary,
     Servers(Vec<String>),
+    Labels(BTreeMap<String, Vec<String>>),
 }
 
 impl Placement {
+    pub fn describe(&self) -> String {
+        match self {
+            Placement::Any => "any".to_owned(),
+            Placement::Primary => "primary".to_owned(),
+            Placement::Servers(names) => names.join(", "),
+            Placement::Labels(wanted) => {
+                let each = wanted.iter().map(|(key, any)| format!("{key} = {}", any.join(" or ")));
+                each.collect::<Vec<_>>().join(", ")
+            }
+        }
+    }
+
     pub fn allows(&self, server: &plan::Server) -> bool {
         if server.witness {
             return false;
@@ -436,6 +523,9 @@ impl Placement {
             Placement::Servers(names) => names
                 .iter()
                 .any(|n| *n == server.name || *n == server.id.to_string()),
+            Placement::Labels(wanted) => {
+                !server.entry_only && !server.draining && server.about.matches(wanted)
+            }
         }
     }
 }
@@ -447,7 +537,7 @@ pub struct Problem {
 }
 
 impl Problem {
-    fn file(message: impl Into<String>) -> Self {
+    pub(crate) fn file(message: impl Into<String>) -> Self {
         Self {
             service: None,
             message: message.into(),
@@ -473,6 +563,15 @@ struct File {
     jobs: BTreeMap<String, jobs::RawJob>,
     servers: Option<crate::autoscale::RawServers>,
     logs: Option<crate::logbook::settings::RawSettings>,
+    identity: Option<identity::RawIssuer>,
+    previews: Option<previews::RawPreviews>,
+    traces: Option<traces::RawTraces>,
+    #[serde(default)]
+    disks: BTreeMap<String, providers::RawProvider>,
+    #[serde(default)]
+    webhooks: BTreeMap<String, hooks::RawWebhook>,
+    #[serde(default)]
+    checks: BTreeMap<String, hooks::RawCheck>,
     #[serde(default)]
     projects: BTreeMap<String, RawProject>,
     deploy: Option<RawTrust>,
@@ -524,9 +623,16 @@ struct RawProject {
     #[serde(default)]
     members: BTreeSet<String>,
     #[serde(default)]
+    own: bool,
+    #[serde(default)]
     shares: Vec<String>,
     #[serde(default)]
     environments: BTreeSet<String>,
+    #[serde(default)]
+    api: Vec<String>,
+    #[serde(default)]
+    storage: Vec<String>,
+    most: Option<limits::RawMost>,
 }
 
 #[derive(Deserialize)]
@@ -535,7 +641,7 @@ struct RawDatabase {
     engine: String,
     version: Option<toml::Value>,
     on: Option<RawPlacement>,
-    copies: Option<u8>,
+    copies: Option<u16>,
     heal_after: Option<String>,
     group: Option<String>,
     synchronous: Option<bool>,
@@ -551,6 +657,7 @@ struct RawDatabase {
     pool: Option<RawPool>,
     #[serde(default)]
     postgis: bool,
+    priority: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -578,11 +685,13 @@ struct RawService {
     heal_after: Option<String>,
     group: Option<String>,
     #[serde(default)]
-    secrets: Vec<String>,
+    secrets: Vec<kept::RawSecret>,
+    reload: Option<String>,
     #[serde(default)]
     domains: Vec<String>,
     tunnel: Option<String>,
-    dns: Option<String>,
+    dns: Option<dns::RawDns>,
+    certificate: Option<String>,
     #[serde(default)]
     databases: RawUses,
     image: Option<String>,
@@ -616,6 +725,10 @@ struct RawService {
     gpus: Option<u64>,
     registry: Option<container::Registry>,
     capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    scratch: BTreeMap<String, String>,
+    #[serde(default)]
+    with: BTreeMap<String, container::Raw>,
     reached_by: Option<Vec<String>>,
     #[serde(default)]
     numbered: bool,
@@ -627,6 +740,12 @@ struct RawService {
     public: Vec<String>,
     reaches: Option<Vec<String>>,
     rollout: Option<rollout::RawRollout>,
+    api: Option<api::RawApi>,
+    identity: Option<identity::Identity>,
+    #[serde(default)]
+    traces: bool,
+    visitors: Option<visitors::RawVisitors>,
+    priority: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -634,6 +753,7 @@ struct RawService {
 enum RawVolume {
     Path(String),
     Disk(RawDisk),
+    Shared(shared::RawShared),
 }
 
 #[derive(Deserialize)]
@@ -641,13 +761,15 @@ enum RawVolume {
 struct RawDisk {
     path: String,
     disk: toml::Value,
+    provider: Option<String>,
 }
 
 impl RawVolume {
-    fn path(&self) -> String {
+    fn own_path(&self) -> Option<String> {
         match self {
-            Self::Path(path) => path.clone(),
-            Self::Disk(disk) => disk.path.clone(),
+            Self::Path(path) => Some(path.clone()),
+            Self::Disk(disk) => Some(disk.path.clone()),
+            Self::Shared(_) => None,
         }
     }
 }
@@ -664,7 +786,11 @@ impl RawService {
             env: self.env,
             port: self.port,
             ports: self.ports,
-            volumes: self.volumes.iter().map(|(name, v)| (name.clone(), v.path())).collect(),
+            volumes: self.volumes.iter().filter_map(|(name, v)| Some((name.clone(), v.own_path()?))).collect(),
+            shared: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            identity: self.identity,
+            traces: self.traces,
             files: self.files,
             tmpfs: self.tmpfs,
             read_only: self.read_only,
@@ -679,6 +805,9 @@ impl RawService {
             gpus: self.gpus,
             registry: self.registry,
             capabilities: self.capabilities,
+            first: false,
+            scratch: self.scratch,
+            with: self.with,
         };
         let rest = Self {
             from: self.from,
@@ -693,12 +822,14 @@ impl RawService {
             backups: self.backups,
             group: self.group,
             secrets: self.secrets,
+            reload: self.reload,
             domains: self.domains,
             public: self.public,
             reaches: self.reaches,
             rollout: self.rollout,
             tunnel: self.tunnel,
             dns: self.dns,
+            certificate: self.certificate,
             databases: self.databases,
             reached_by: self.reached_by,
             numbered: self.numbered,
@@ -706,6 +837,9 @@ impl RawService {
             needs: self.needs,
             protocol: self.protocol,
             volumes: self.volumes,
+            api: self.api,
+            visitors: self.visitors,
+            priority: self.priority,
             ..Self::default()
         };
         (rest, container)
@@ -748,7 +882,7 @@ impl Default for RawUses {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawCopies {
-    Fixed(u8),
+    Fixed(u16),
     Word(String),
     Range(RawScale),
 }
@@ -756,12 +890,13 @@ enum RawCopies {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawScale {
-    min: Option<u8>,
-    max: u8,
+    min: Option<u16>,
+    max: u16,
     cpu: Option<toml::Value>,
     memory: Option<toml::Value>,
     requests: Option<u32>,
     metric: Option<gauge::RawGauge>,
+    idle: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -769,6 +904,7 @@ struct RawScale {
 pub(super) enum RawPlacement {
     One(String),
     Many(Vec<String>),
+    Labels(BTreeMap<String, toml::Value>),
 }
 
 const PROJECT_SECTIONS: [&str; 3] = ["services", "databases", "jobs"];
@@ -787,12 +923,23 @@ pub fn known_projects(root: &str, stored: impl IntoIterator<Item = String>) -> B
     known
 }
 
+#[cfg(test)]
 pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, Vec<Problem>> {
+    merge_as(root, projects, &BTreeMap::new())
+}
+
+pub fn merge_as(
+    root: &str,
+    projects: &BTreeMap<String, String>,
+    naming: &BTreeMap<String, bool>,
+) -> Result<String, Vec<Problem>> {
     if projects.is_empty() && declared_projects(root).is_empty() {
         return Ok(root.to_owned());
     }
     let mut merged: toml::Table =
         toml::from_str(root).map_err(|error| vec![Problem::file(error.message())])?;
+    let known = names::Names::of(projects, naming);
+    known.rename(None, &mut merged);
     let cluster_databases: BTreeSet<String> = merged
         .get("databases")
         .and_then(|d| d.as_table())
@@ -814,7 +961,7 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
     }
     let mut problems = Vec::new();
     for (project, source) in projects {
-        let file: toml::Table = match toml::from_str(source) {
+        let mut file: toml::Table = match toml::from_str(source) {
             Ok(file) => file,
             Err(error) => {
                 problems.push(Problem::file(format!(
@@ -824,6 +971,7 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
                 continue;
             }
         };
+        known.rename(Some(project), &mut file);
         for (section, entries) in file {
             if section == environments::SECTION {
                 let names = environments::listed(source);
@@ -902,6 +1050,10 @@ pub fn merge(root: &str, projects: &BTreeMap<String, String>) -> Result<String, 
                         None => entry.remove(key),
                     };
                 }
+                match projects.contains_key(project) && known.own(project) {
+                    true => entry.insert("own".into(), toml::Value::Boolean(true)),
+                    false => entry.remove("own"),
+                };
             }
         }
     }
@@ -1222,6 +1374,39 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
                 None
             }
         });
+    let identity = file.identity.and_then(|raw| match raw.check() {
+        Ok(domain) => Some(domain),
+        Err(message) => {
+            problems.push(Problem::file(message));
+            None
+        }
+    });
+    let traces = file.traces.and_then(|raw| match traces::check(raw, &services) {
+        Ok(traces) => Some(traces),
+        Err(found) => {
+            problems.extend(found);
+            None
+        }
+    });
+    let previews = file.previews.and_then(|raw| match raw.check() {
+        Ok(previews) => Some(previews),
+        Err(message) => {
+            problems.push(Problem::file(message));
+            None
+        }
+    });
+    let providers = providers::check(file.disks, &services).unwrap_or_else(|found| {
+        problems.extend(found);
+        BTreeMap::new()
+    });
+    let webhooks = hooks::webhooks(file.webhooks, &services).unwrap_or_else(|found| {
+        problems.extend(found);
+        BTreeMap::new()
+    });
+    let checks = hooks::checks(file.checks, &services).unwrap_or_else(|found| {
+        problems.extend(found);
+        BTreeMap::new()
+    });
     if let Some(RawTrust {
         github: Some(github),
     }) = &file.deploy
@@ -1242,8 +1427,36 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
         .collect();
     let mut projects = BTreeMap::new();
     let mut shares: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut own = BTreeSet::new();
+    let mut api = BTreeMap::new();
+    let mut storage = BTreeMap::new();
+    let mut most = BTreeMap::new();
     for (name, project) in file.projects {
         environments.extend(project.environments);
+        match project.most.map(limits::RawMost::check) {
+            None => {}
+            Some(Ok(limits)) => {
+                most.insert(name.clone(), limits);
+            }
+            Some(Err(message)) => problems.push(Problem::file(format!("In [projects.{name}], {message}"))),
+        }
+        match shared::allowed(project.storage) {
+            Ok(folders) if folders.is_empty() => {}
+            Ok(folders) => {
+                storage.insert(name.clone(), folders);
+            }
+            Err(message) => problems.push(Problem::file(format!("In [projects.{name}], {message}"))),
+        }
+        match api::permissions(project.api) {
+            Ok(allowed) if allowed.is_empty() => {}
+            Ok(allowed) => {
+                api.insert(name.clone(), allowed);
+            }
+            Err(message) => problems.push(Problem::file(format!("In [projects.{name}], {message}"))),
+        }
+        if project.own {
+            own.insert(name.clone());
+        }
         for host in project.shares {
             let host = host.trim().to_lowercase();
             if address::valid_host(&host) {
@@ -1262,16 +1475,33 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
             )));
         }
     }
-    let spec = Spec {
+    let mut spec = Spec {
         services,
         servers,
         jobs,
         projects,
+        own,
         shares,
         environments,
         logs,
+        identity,
+        providers,
+        api,
+        storage,
+        most,
+        previews,
+        traces,
+        webhooks,
+        checks,
         rollouts: Default::default(),
     };
+    problems.extend(spec.api_problems());
+    problems.extend(spec.storage_problems());
+    problems.extend(spec.limit_problems());
+    problems.extend(spec.identity_problems());
+    problems.extend(spec.preview_problems());
+    problems.extend(spec.point_at_traces());
+    problems.extend(spec.dns_problems());
     let mut tokens: BTreeMap<(Option<&str>, &str), &str> = BTreeMap::new();
     for (name, service) in &spec.services {
         let mut differs = |kind, secret| {
@@ -1315,16 +1545,17 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     if !crate::services::valid_name(name) {
         problem("Use lowercase letters, numbers and hyphens for the service's name.");
     }
-    let (mut raw, container) = raw.split();
+    let (mut raw, mut container) = raw.split();
+    container.shared = shared::check(&raw.volumes, &mut problem);
     let fixed_count = match container.gpus {
         Some(_) => "A service with GPUs needs a fixed number of copies, since each copy keeps its own GPUs.",
         None => "Numbered copies need a fixed count, since each copy keeps its number.",
     };
     raw.numbered |= container.gpus.is_some();
     let container_portless = container.port.is_none() && container.ports.is_empty();
-    let mut secrets = raw.secrets.clone();
-    secrets.sort();
-    secrets.dedup();
+    let (secrets, kept) = kept::split(raw.secrets, &mut problem);
+    let reload = kept::reload(raw.reload, !kept.is_empty(), &mut problem);
+    container.kept = kept;
     let mut source = match raw.from {
         Some(_) if !container.is_empty() => {
             problem(
@@ -1403,7 +1634,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             (1, None)
         }
         Some(RawCopies::Fixed(copies)) => {
-            let most = if stacks || raw.numbered { MAX_SCALE } else { MAX_COPIES };
+            let most = if stacks { MAX_SCALE } else { MAX_COPIES };
             if !(1..=most).contains(&copies) {
                 problem(&format!("Run between 1 and {most} copies."));
             }
@@ -1427,7 +1658,21 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
                     "requests counts what comes in through the service's domains, so list them in domains. Use metric for a service without one.",
                 );
             }
-            (scale.min, Some(scale))
+            if scale.min == 0 {
+                if port.is_none() || raw.public.iter().any(|port| port.ends_with("/udp")) {
+                    problem("A service with min = 0 wakes up when something connects to it, so give it a port, and no UDP ports in public.");
+                }
+                if !stateless {
+                    problem("A service with min = 0 can't have volumes, since its last copy is removed when it's quiet.");
+                }
+                if kind != Kind::Background {
+                    problem("The control panel can't open a service with min = 0, so set background = true. Its domains still work.");
+                }
+                if raw.rollout.is_some() {
+                    problem("A service with min = 0 can't use rollout, since there may be nobody to try a new version on.");
+                }
+            }
+            (scale.min.max(1), Some(scale))
         }
     };
     if raw.numbered && !matches!(source, Some(Source::Container(_))) {
@@ -1435,10 +1680,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     }
     if !raw.numbered
         && let Some(Source::Container(c)) = &source
-        && c.env.values().any(|v| {
-            v.contains(&format!("${{{}}}", container::COPY))
-                || v.contains(&format!("${{{}}}", container::COPIES))
-        })
+        && (c.uses(container::COPY) || c.uses(container::COPIES))
     {
         problem("Set numbered = true to use INNOS_COPY or INNOS_COPIES.");
     }
@@ -1474,11 +1716,14 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         settings.insert(key, value);
     }
     let plain = raw.volumes.values().filter(|v| matches!(v, RawVolume::Path(_))).count();
+    let on_disks = raw.volumes.values().filter(|v| matches!(v, RawVolume::Disk(_))).count();
     let mut disks = BTreeMap::new();
+    let mut from = BTreeSet::new();
     for (volume, wanted) in &raw.volumes {
         let RawVolume::Disk(wanted) = wanted else {
             continue;
         };
+        from.insert(wanted.provider.clone());
         match disks::gigabytes(&wanted.disk) {
             Some(size) => {
                 disks.insert(volume.clone(), size);
@@ -1488,10 +1733,14 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             )),
         }
     }
-    if plain > 0 && plain < raw.volumes.len() {
+    if from.len() > 1 {
+        problem("Use the same provider for all of its disks. They have to move to another server together.");
+    }
+    let provider = from.pop_first().flatten();
+    if plain > 0 && on_disks > 0 {
         problem("Put all of its volumes on cloud disks, or none of them. They have to move to another server together.");
     }
-    if plain < raw.volumes.len() && (copies > 1 || scale.is_some() || every) {
+    if on_disks > 0 && (copies > 1 || scale.is_some() || every) {
         problem("A service with a cloud disk runs one copy, since a disk is only attached to one server at a time.");
     }
     if every && raw.heal_after.is_some() {
@@ -1520,10 +1769,10 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     {
         problem("Use lowercase letters, numbers and hyphens for the group.");
     }
-    if !raw.secrets.is_empty() && matches!(source, Some(Source::Store(_))) {
+    if !secrets.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Secrets only apply to your own services. Store services take settings instead.");
     }
-    for message in secret_problems(&raw.secrets) {
+    for message in secret_problems(&secrets) {
         problem(&message);
     }
     let mut domains = Vec::new();
@@ -1535,12 +1784,16 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     }
     domains.sort();
     domains.dedup();
-    let mut token = |key: &str, value: Option<String>| {
+    let (dns, dns_at) = match raw.dns.map(|raw| raw.check(&mut problem)) {
+        Some((key, at)) => (Some(key), at),
+        None => (None, None),
+    };
+    let mut token = |key: &str, holds: &str, value: Option<String>| {
         let value = value?;
         let secret = value.strip_prefix("${").and_then(|v| v.strip_suffix('}'));
         let Some(secret) = secret.filter(|secret| valid_secret(secret)) else {
             problem(&format!(
-                "Set {key} to the secret holding a Cloudflare API token, like \"${{CLOUDFLARE_TOKEN}}\"."
+                "Set {key} to the secret holding {holds}."
             ));
             return None;
         };
@@ -1551,8 +1804,16 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
         }
         Some(secret.to_owned())
     };
-    let tunnel = token("tunnel", raw.tunnel);
-    let dns = token("dns", raw.dns);
+    let cloudflare = "a Cloudflare API token, like \"${CLOUDFLARE_TOKEN}\"";
+    let tunnel = token("tunnel", cloudflare, raw.tunnel);
+    let dns = match &dns_at {
+        None => token("dns", cloudflare, dns),
+        Some(at) => token("key in dns", &format!("{}, like \"${{DNS_KEY}}\"", at.key()), dns),
+    };
+    let certificate = token("certificate", "its certificate and private key, like \"${SHOP_CERTIFICATE}\"", raw.certificate);
+    if certificate.is_some() && tunnel.is_some() {
+        problem("Cloudflare brings the certificate for a tunnel, so leave out certificate.");
+    }
     let h2c = match raw.protocol.as_deref() {
         None | Some("http") => false,
         Some("h2c") => {
@@ -1566,16 +1827,25 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             false
         }
     };
+    let public_tcp = public.iter().any(|port| !port.udp);
+    let visitors = raw
+        .visitors
+        .map(|raw| raw.check(&domains, !public.is_empty(), public_tcp, &mut problem));
     let databases = uses(name, raw.databases, &mut problem);
     if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Only your own services can use databases.");
     }
+    let api = raw.api.and_then(|raw| raw.check(&mut problem));
+    if api.is_some() && !matches!(source, Some(Source::Container(_))) {
+        problem("Only your own services can use the API.");
+    }
     let backups = raw.backups.map(|raw| backups::policy(raw, &mut problem));
     let limits = match &source {
-        Some(Source::Container(c)) => (c.memory, c.cpus),
+        Some(Source::Container(c)) => (c.memory_for_all(), c.cpus_for_all()),
         _ => (None, None),
     };
     let needs = raw.needs.map(|raw| raw.check(limits.0, limits.1, &mut problem));
+    let priority = room::Priority::check(raw.priority.as_deref(), &mut problem);
     let rollout = raw.rollout.map(|raw| raw.check(&mut problem));
     if rollout.is_some() {
         if !stateless || raw.numbered || every {
@@ -1615,13 +1885,20 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             logins: BTreeMap::new(),
             tunnel,
             dns,
+            dns_at,
+            certificate,
             needs,
             disks,
+            provider,
             h2c,
             public,
             every,
             reaches,
             rollout,
+            api,
+            visitors,
+            priority,
+            reload,
         }),
         _ => Err(problems),
     }
@@ -1638,6 +1915,53 @@ pub(super) fn placement(raw: Option<RawPlacement>, problem: &mut impl FnMut(&str
             Placement::Any
         }
         Some(RawPlacement::Many(many)) => Placement::Servers(many),
+        Some(RawPlacement::Labels(wanted)) if wanted.is_empty() => {
+            problem("List at least one label in on.");
+            Placement::Any
+        }
+        Some(RawPlacement::Labels(wanted)) => {
+            let mut labels = BTreeMap::new();
+            for (key, any) in wanted {
+                match label_values(&key, any) {
+                    Some(any) => {
+                        labels.insert(key, any);
+                    }
+                    None if key == "arch" => problem("Set arch in on to \"amd64\" or \"arm64\"."),
+                    None => problem(&format!(
+                        "Set {key} in on to a label's value or a list of them, like {key} = \"a\" or {key} = [\"a\", \"b\"]."
+                    )),
+                }
+            }
+            Placement::Labels(labels)
+        }
+    }
+}
+
+fn label_values(key: &str, any: toml::Value) -> Option<Vec<String>> {
+    let any = match any {
+        toml::Value::Array(any) => any,
+        one => vec![one],
+    };
+    let plain = |value: toml::Value| {
+        let value = label_text(value)?;
+        match (key, value.as_str()) {
+            ("arch", "amd64" | "x86_64") => Some("amd64".to_owned()),
+            ("arch", "arm64" | "aarch64") => Some("arm64".to_owned()),
+            ("arch", _) => None,
+            _ => Some(value).filter(|value| crate::cluster::valid_label(value)),
+        }
+    };
+    let any: Vec<String> = any.into_iter().map(plain).collect::<Option<_>>()?;
+    (!any.is_empty() && crate::cluster::valid_label(key)).then_some(any)
+}
+
+/// Labels are text, so `ssd = true` is the same as `ssd = "true"`.
+pub(crate) fn label_text(value: toml::Value) -> Option<String> {
+    match value {
+        toml::Value::String(text) => Some(text),
+        toml::Value::Integer(n) => Some(n.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
     }
 }
 
@@ -1767,11 +2091,24 @@ fn grant_rules(
 
 fn scale(raw: RawScale, port: Option<u16>, problem: &mut impl FnMut(&str)) -> Scale {
     let min = raw.min.unwrap_or(1);
-    if min < 1 || raw.max > MAX_SCALE || min >= raw.max {
-        problem(
-            "Set copies to a range like { min = 1, max = 5 }, with max above min and at most 20.",
-        );
+    if raw.max > MAX_SCALE || min >= raw.max {
+        problem(&format!(
+            "Set copies to a range like {{ min = 1, max = 5 }}, with max above min and at most {MAX_SCALE}."
+        ));
     }
+    let idle = match (min, raw.idle.as_deref().map(duration)) {
+        (0, None) => Some(SLEEPS_AFTER),
+        (0, Some(Some(idle))) if (SLEEPS_SOONEST..=SLEEPS_LATEST).contains(&idle) => Some(idle),
+        (0, Some(_)) => {
+            problem("Set idle to a time between 1m and 24h, like \"15m\".");
+            None
+        }
+        (_, None) => None,
+        (_, Some(_)) => {
+            problem("idle says when the last copy stops, so it only goes with min = 0.");
+            None
+        }
+    };
     let mut target = |value: Option<toml::Value>, what: &str| {
         let value = value?;
         let percent = match &value {
@@ -1799,8 +2136,9 @@ fn scale(raw: RawScale, port: Option<u16>, problem: &mut impl FnMut(&str)) -> Sc
     }
     let plain = memory.is_none() && raw.requests.is_none() && raw.metric.is_none();
     Scale {
-        min: min.max(1),
+        min,
         max: raw.max.max(min.max(1)),
+        idle: idle.map(|idle| idle.as_secs()),
         cpu: cpu.or(plain.then_some(DEFAULT_TARGET)),
         memory,
         requests: raw.requests,
@@ -2011,9 +2349,10 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
         copies: Some(RawCopies::Fixed(copies.clamp(1, MAX_COPIES))),
         heal_after: Some("never".into()),
         group: raw.group,
-        secrets,
+        secrets: secrets.into_iter().map(kept::RawSecret::Name).collect(),
         background: true,
         backups: raw.backups,
+        priority: raw.priority,
         ..RawService::default()
     };
     match check(name, service) {
@@ -2719,14 +3058,19 @@ mod tests {
         let web = read("copies = 5").unwrap();
         assert!(web.stacks() && !web.needs_stacking());
         assert!(read("copies = 20").unwrap().needs_stacking());
-        assert!(read("copies = 21").is_err());
+        assert!(!read("copies = 20").unwrap().past_old_limits());
+        assert!(read("copies = 500").unwrap().past_old_limits());
+        assert!(read("copies = { max = 21 }").unwrap().past_old_limits());
+        assert!(read("copies = 501").is_err());
+        assert!(read("copies = 50\nvolumes = { data = \"/data\" }").unwrap().past_old_limits());
+        assert!(!read("copies = 5\nvolumes = { data = \"/data\" }").unwrap().past_old_limits());
+        assert!(read("copies = 51\nvolumes = { data = \"/data\" }").is_err());
         assert!(read("copies = 3\non = [\"tower\", \"nas\"]").unwrap().needs_stacking());
         assert!(!read("copies = 2\non = [\"tower\", \"nas\"]").unwrap().needs_stacking());
         assert!(!read("copies = { max = 10 }").unwrap().needs_stacking());
 
         let volumes = "volumes = { data = \"/data\" }";
         assert!(!read(volumes).unwrap().stacks());
-        assert!(read(&format!("{volumes}\ncopies = 6")).is_err());
         assert!(read(&format!("{volumes}\ncopies = 3\non = [\"tower\", \"nas\"]")).is_err());
     }
 
@@ -2915,6 +3259,29 @@ mod tests {
             whoami.on,
             Placement::Servers(vec!["tower".into(), "nas".into()])
         );
+    }
+
+    #[test]
+    fn on_can_ask_for_labels() {
+        let read = |on: &str| {
+            parse_toml(&format!("[services.api]\nimage = \"api\"\non = {on}")).map(|spec| spec.services["api"].on.clone())
+        };
+        let on = read("{ ssd = true, rack = [1, \"2\"], arch = \"x86_64\" }").unwrap();
+        let wanted = [("arch", vec!["amd64"]), ("rack", vec!["1", "2"]), ("ssd", vec!["true"])];
+        let wanted = wanted.map(|(key, any)| (key.to_owned(), any.into_iter().map(str::to_owned).collect()));
+        assert_eq!(on, Placement::Labels(wanted.into()));
+        assert_eq!(on.describe(), "arch = amd64, rack = 1 or 2, ssd = true");
+        for wrong in ["{}", "{ arch = \"mips\" }", "{ ssd = [] }", "{ ssd = 1.5 }", "{ zone = \"a b\" }"] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
+        let labels = "[services.api]\nimage = \"api\"\non = { ssd = true }";
+        assert!(reading::needs(&parse_toml(labels).unwrap()).contains(reading::LABELS));
+        let servers = "[servers]\nmax = 2\nlabels = { pool = \"extra\" }\n[servers.digitalocean]\nregion = \"nyc3\"\nsize = \"s-2vcpu-4gb\"";
+        let spec = parse_toml(servers).unwrap();
+        assert!(reading::needs(&spec).contains(reading::LABELS));
+        let new = spec.servers.unwrap().new_about(None);
+        assert_eq!((new.arch.as_deref(), new.zone.as_deref()), (Some("amd64"), Some("nyc3")));
+        assert!(parse_toml(&servers.replace("pool", "zone")).is_err());
     }
 
     #[test]
@@ -3224,7 +3591,7 @@ mod tests {
             [services.greedy]
             background = true
             image = "nginx"
-            copies = { max = 40, cpu = "100%" }
+            copies = { max = 501, cpu = "100%" }
             "#,
         )
         .unwrap_err();
@@ -3237,6 +3604,61 @@ mod tests {
         assert_eq!(about("photos"), 1);
         assert_eq!(about("upside"), 1);
         assert_eq!(about("greedy"), 2);
+    }
+
+    #[test]
+    fn a_service_can_sleep_when_nobody_uses_it() {
+        let spec = parse_toml(
+            r#"
+            [services.web]
+            background = true
+            image = "nginx"
+            port = 80
+            copies = { min = 0, max = 5, idle = "30m" }
+
+            [services.api]
+            background = true
+            image = "nginx"
+            port = 80
+            copies = { min = 0, max = 2 }
+            "#,
+        )
+        .unwrap();
+        let idle = |name: &str| spec.services[name].scale.as_ref().unwrap().idle;
+        assert_eq!((idle("web"), idle("api")), (Some(1800), Some(900)));
+        assert_eq!(spec.services["web"].copies, 1);
+        let count = |scaled: &[(String, u16)]| spec.clone().scaled(&scaled.iter().cloned().collect()).services["web"].copies;
+        assert_eq!((count(&[]), count(&[("web".into(), 0)])), (1, 0));
+
+        let problems = parse_toml(
+            r#"
+            [services.open]
+            image = "nginx"
+            port = 80
+            copies = { min = 0, max = 5 }
+
+            [services.portless]
+            background = true
+            image = "nginx"
+            copies = { min = 0, max = 5 }
+
+            [services.hasty]
+            background = true
+            image = "nginx"
+            port = 80
+            copies = { min = 0, max = 5, idle = "5s" }
+
+            [services.awake]
+            background = true
+            image = "nginx"
+            port = 80
+            copies = { min = 1, max = 5, idle = "15m" }
+            "#,
+        )
+        .unwrap_err();
+        let mut services: Vec<_> = problems.iter().filter_map(|p| p.service.as_deref()).collect();
+        services.sort();
+        assert_eq!(services, ["awake", "hasty", "open", "portless"], "{problems:?}");
     }
 
     #[test]

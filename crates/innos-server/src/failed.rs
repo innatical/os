@@ -1,6 +1,13 @@
 use axum::http::StatusCode;
 use innos::error::AppError;
 
+pub fn told(error: &AppError) -> String {
+    match error {
+        AppError::Failed { detail, shown: true, .. } => detail.clone(),
+        error => error.to_string(),
+    }
+}
+
 pub fn compose(detail: String) -> AppError {
     AppError::Failed {
         status: StatusCode::BAD_GATEWAY,

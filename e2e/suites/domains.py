@@ -1,12 +1,18 @@
 """Public domains: certificates from a test authority, routing and entry servers."""
 
+import base64
+import hashlib
 import io
 import json
+import re
 import subprocess
 import tarfile
+import tempfile
+import time
+from pathlib import Path
 
-from bed import PYTHON, check, docker, until
-from suites._shared import suite, web
+from bed import PASSWORD, PYTHON, check, docker, until
+from suites._shared import client, suite, web
 
 CURL = "curlimages/curl:8.16.0"
 PEBBLE = "ghcr.io/letsencrypt/pebble:2.8.0"
@@ -117,8 +123,12 @@ def authority():
         return tar.extractfile(tar.getmembers()[0]).read().decode()
 
 
+def address_of(container):
+    return docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container).stdout.strip()
+
+
 def address(server):
-    return docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", server.container).stdout.strip()
+    return address_of(server.container)
 
 
 def curl(server, domain, path="/", scheme="https", *more):
@@ -356,12 +366,14 @@ rollout = {{ steps = [30], wait = "30s" }}
     def got(text, code="200"):
         return {who for who, answer in visitors().items() if answer == (text, code)}
     state = lambda: next((s["rollout"] for s in b.view()["items"] if s["name"] == "web"), None)
+    b.main.api("PUT", f"/cluster/servers/{b.id(entry.name)}/entry", {"entry": True})
     b.main.api("PUT", "/deploy/tunnel", {"token": "e2e"})
     try:
         b.deploy(version("one"))
         until("the first version for everyone", lambda: len(got("one")) == 80, 120)
         b.deploy(version("two"), wait=False)
-        first = until("some visitors to get the new version", lambda: got("two"), 120)
+        until("some visitors to get the new version", lambda: got("two"), 120)
+        first = got("two")
         check(8 <= len(first) <= 45, f"{len(first)} of 80 visitors got the new version")
         answers = visitors()
         check(all(answer[1:] == ("200",) for answer in answers.values()), f"some requests failed: {answers}")
@@ -417,12 +429,12 @@ def kept(b):
 def moving(b):
     entry, host = b.workers[0], "moving.example.test"
     def points_at(ip):
-        code = "import sys, urllib.request; print(urllib.request.urlopen('http://dns:8055/add-a', sys.argv[1].encode(), timeout=5).status)"
+        code = "import sys, urllib.request; [urllib.request.urlopen('http://dns:8055/' + at, sys.argv[1].encode(), timeout=5) for at in ('clear-a', 'add-a')]"
         docker("run", "--rm", "--network", b.network, PYTHON, "python3", "-Iuc", code, json.dumps({"host": host + ".", "addresses": [ip]}))
         for server in b.servers.values():
             server.sh(f"grep -v {host} /etc/hosts > /tmp/hosts; echo '{ip} {host}' >> /tmp/hosts; cat /tmp/hosts > /etc/hosts")
-    state = lambda: b.view(b.leader())["activity"]["issuing"].get(host, {}).get("state")
-    points_at("127.0.0.2")
+    state = lambda: b.view(b.servers[b.leader()])["activity"]["issuing"].get(host, {}).get("state")
+    points_at(address_of(f"{b.name}-dns"))
     b.deploy(web(extra=f'domains = ["{host}"]'))
     until("the first try to fail", lambda: state() == "failed", 180)
     points_at(address(entry))
@@ -455,6 +467,322 @@ def wildcard(b):
 def records_removed(b):
     b.deploy(web(extra='domains = ["shop.example.test"]'))
     until("the records to go", lambda: kept(b) == {TAKEN}, 120)
+
+
+PROVIDER = """
+import http.server, json, os, urllib.parse, urllib.request
+records = {("taken.own.test", "A"): ["198.51.100.1"]}
+
+def tell_dns(what, name, value):
+    body = json.dumps({"host": name + ".", "value": value}).encode()
+    urllib.request.urlopen(urllib.request.Request(f"http://{os.environ['DNS']}:8055/{what}", body), timeout=5).read()
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def answer(self, result, status=200):
+        body = json.dumps(result).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_any(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+        if url.path == "/all":
+            return self.answer([[name, kind, values] for (name, kind), values in records.items()])
+        if self.headers.get("Authorization") != "Bearer own-key":
+            return self.answer({"error": "that key is wrong"}, 403)
+        if self.command == "GET" and url.path == "/zones":
+            return self.answer({"zones": ["own.test"]})
+        if self.command == "GET" and url.path == "/records":
+            return self.answer({"values": records.get((query["name"], query["type"]), [])})
+        if self.command == "PUT" and url.path == "/records":
+            sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            at = sent["name"], sent["type"]
+            records.pop(at, None)
+            if sent["values"]:
+                records[at] = sent["values"]
+            if sent["type"] == "TXT":
+                tell_dns("clear-txt", sent["name"], "")
+                for value in sent["values"]:
+                    tell_dns("set-txt", sent["name"], value)
+            return self.answer({})
+        self.answer({"error": "there's no such request"}, 404)
+
+    do_GET = do_PUT = do_POST = do_DELETE = handle_any
+
+http.server.ThreadingHTTPServer(("", 8080), Provider).serve_forever()
+"""
+
+
+@scenario("someone's own DNS provider keeps the records and proves the domain")
+def own_provider(b):
+    entry = b.workers[0]
+    provider = f"""
+[services.acme-dns]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(PROVIDER)}]
+port = 8080
+background = true
+init = true
+reached_by = []
+env = {{ DNS = "{address_of(f"{b.name}-dns")}" }}
+"""
+    dns = 'dns = { service = "acme-dns", key = "${OWN_DNS}" }'
+    held = lambda: {(name, kind, *values) for name, kind, values in json.loads(b.where("acme-dns")[0].inside(
+        "acme-dns", "python3 -Ic \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/all').read().decode())\""))}
+    shown = lambda: {d["domain"]: d for d in b.view()["traffic"]["domains"]}
+    theirs = ("taken.own.test", "A", "198.51.100.1")
+
+    b.main.api("PUT", "/deploy/services/web/secrets/OWN_DNS", {"value": "wrong"}, b.token)
+    b.deploy(web(text="own", extra=f'domains = ["*.own.test", "taken.own.test"]\n{dns}') + provider)
+    until("the provider's words to be shown", lambda: "that key is wrong" in (shown()["*.own.test"]["problem"] or ""), 120)
+    b.main.api("PUT", "/deploy/services/web/secrets/OWN_DNS", {"value": "own-key"}, b.token)
+    until("the records", lambda: {("*.own.test", "A", "203.0.113.7"), ("*.own.test", "AAAA", "2001:db8::7"), theirs} <= held(), 180)
+    until("the wildcard to answer", lambda: curl(entry, "acme.own.test").split() == ["own", "200"], 300)
+    until("the certificate check to be cleaned up", lambda: not any(row[0].startswith("_acme-challenge") for row in held()), 60)
+    check("taken.own.test already has" in (shown()["taken.own.test"]["problem"] or ""), f"it didn't say a record was taken: {shown()}")
+    b.deploy(web(text="own") + provider)
+    until("only the records it made to go", lambda: held() == {theirs}, 120)
+
+
+def codes(server, domain, times):
+    """The statuses of several requests that one visitor makes in a row."""
+    urls = [part for n in range(times) for part in ("-o", "/dev/null", f"https://{domain}/{n}")]
+    return docker("run", "--rm", "--network", server.bed.network, CURL, "-sk", "--max-time", "5", "-w", "%{http_code}\n",
+                  "--resolve", f"{domain}:443:{address(server)}", *urls, check=False).stdout.split()
+
+
+@scenario("the entry turns visitors away, slows them down and redirects them")
+def visitors(b):
+    entry, host = b.workers[0], "echo.example.test"
+    copies = lambda: [sorted(s.containers("echo")) for s in b.workers]
+    b.deploy(echo())
+    until("the echo to answer", lambda: "200" in curl(entry, host), 180)
+    before = copies()
+
+    b.deploy(echo() + """
+[services.echo.visitors]
+headers = { X-Frame-Options = "DENY", Server = "" }
+redirects = { "/old" = "/new", "/docs/*" = "https://docs.example.test/*" }
+""")
+    seen = until("the headers", lambda: (out := curl(entry, host, "/", "https", "-i").lower()) and "x-frame-options: deny" in out and out, 60)
+    check("\nserver:" not in seen, f"a header wasn't taken off: {seen}")
+    for path, to in [("/old?a=1", f"https://{host}/new?a=1"), ("/docs/a/b?c=d", "https://docs.example.test/a/b?c=d")]:
+        out = curl(entry, host, path)
+        check(out.split()[-1] == to, f"{path} answered {out}")
+    check("asked for /older" in curl(entry, host, "/older"), "a longer path was redirected too")
+
+    b.deploy(echo() + '[services.echo.visitors]\nallow = ["203.0.113.0/24"]\n')
+    until("everyone else to be turned away", lambda: "403" in curl(entry, host), 60)
+    b.deploy(echo() + '[services.echo.visitors]\nallow = ["0.0.0.0/0", "::/0"]\n')
+    until("everyone to get in", lambda: "200" in curl(entry, host), 60)
+    b.deploy(echo() + '[services.echo.visitors]\nallow = ["0.0.0.0/0"]\nblock = ["0.0.0.0/0"]\n')
+    until("a block to win", lambda: "403" in curl(entry, host), 60)
+
+    b.deploy(echo() + '[services.echo.visitors]\nlimit = "5/m"\n')
+    until("the limit", lambda: codes(entry, host, 9)[-4:] == ["429"] * 4, 60)
+    out = curl(entry, host, "/", "https", "-i").lower()
+    check("retry-after: " in out and "asked for" not in out, f"over the limit, it answered {out}")
+    shown = next(d for d in b.view()["traffic"]["domains"] if d["domain"] == host)
+    check(shown["rules"] == ["5 requests a minute for each visitor"], f"it shows {shown}")
+    b.deploy(echo())
+    until("the limit to go", lambda: codes(entry, host, 9) == ["200"] * 9, 60)
+    check(copies() == before, "changing the rules restarted the service")
+
+
+KIT = "a password for the test"
+
+
+@scenario("people sign in at the entry, and only the right ones get through")
+def signing_in(b):
+    entry, host = b.workers[0], "echo.example.test"
+    b.deploy(echo() + '[services.echo.visitors]\nsign_in = { roles = ["developer"] }\n')
+    until("visitors to be asked", lambda: curl(entry, host).split()[-1] == "401", 180)
+    page = curl(entry, host, "/a?b=c", "https", "-H", "Accept: text/html")
+    check("name=password" in page and "asked for" not in page, f"a browser got {page}")
+    for name in ("kit", "mel"):
+        b.main.api("POST", "/people", {"username": name, "password": KIT, "role": "limited", "confirm": PASSWORD})
+    ids = {p["name"]: p["id"] for p in b.main.api("GET", "/people")["people"]}
+    b.main.api("PUT", f"/people/{ids['kit']}/roles", {"roles": [{"role": "developer"}]})
+
+    def send(name, password, origin=f"https://{host}"):
+        return curl(entry, host, "/_innos/sign-in", "https", "-i", "-H", f"Origin: {origin}", "--data-urlencode", f"username={name}",
+                    "--data-urlencode", f"password={password}", "--data-urlencode", "to=/a?b=c")
+
+    def cookie(out):
+        found = [line.split(": ", 1)[1].split(";")[0] for line in out.splitlines() if line.lower().startswith("set-cookie: ")]
+        return found[0] if found else None
+
+    visit = lambda sent: curl(entry, host, "/a?b=c", "https", "-H", f"Cookie: {sent}; theirs=1", "-H", "X-Innos-User: ada")
+    try:
+        for who, out in {"a wrong password": send("kit", "wrong"), "someone without the role": send("mel", KIT),
+                         "another site": send("kit", KIT, "https://evil.example.test")}.items():
+            check(not cookie(out), f"{who} got in: {out}")
+        out = until("someone with the role to get in", lambda: (out := send("kit", KIT)) and cookie(out) and out, 30)
+        check(f"https://{host}/a?b=c" in out, f"signing in leads to {out}")
+        kit = cookie(out)
+        seen = visit(kit)
+        check("asked for /a?b=c" in seen and "x-innos-user: kit" in seen.lower(), f"the service saw {seen}")
+        check("innos_in" not in seen and "ada" not in seen and "theirs=1" in seen, f"the service saw too much: {seen}")
+        check(visit(kit[:-2] + "xx").split()[-1] == "401", "a changed cookie got in")
+
+        out = docker("run", "--rm", "--network", b.network, CURL, "-sk", "-o", "/dev/null", "-w", "%{redirect_url}", "-H",
+                     f"Authorization: Bearer {b.main.admin()}", f"https://{address(b.main)}:8090/api/visit?to={host}/a").stdout
+        check(out.startswith(f"https://{host}/_innos/enter?pass="), f"the control panel sends people to {out}")
+        ada = cookie(curl(entry, host, out.removeprefix(f"https://{host}"), "https", "-i"))
+        check(ada and "x-innos-user: ada" in visit(ada).lower(), "an administrator didn't get in through the control panel")
+    finally:
+        for name in ("kit", "mel"):
+            b.main.api("DELETE", f"/people/{ids[name]}")
+    until("a removed person to be signed out", lambda: visit(kit).split()[-1] == "401", 90)
+
+
+CALLER = """
+import socket, socketserver
+class Caller(socketserver.BaseRequestHandler):
+    def handle(self):
+        got = b""
+        while len(got) < 30:
+            more = self.request.recv(100)
+            if not more:
+                return
+            got += more
+        self.request.sendall(f"{got[:12].hex()} {socket.inet_ntoa(got[16:20])} {got[28:].decode()}".encode())
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("", 7000), Caller).serve_forever()
+"""
+CALL = """
+import socket, sys
+s = socket.create_connection((sys.argv[1], 2710), 5)
+s.sendall(b"hi")
+print(s.getsockname()[0], s.recv(100).decode())
+"""
+
+
+@scenario("a public port says who's connecting, and keeps out blocked addresses")
+def callers(b):
+    entry = b.workers[0]
+    source = lambda rules: f"""
+[services.game]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(CALLER)}]
+background = true
+init = true
+public = ["2710:7000"]
+[services.game.visitors]
+proxy = true
+{rules}
+"""
+    call = lambda: docker("run", "--rm", "--network", b.network, PYTHON, "python3", "-Iuc", CALL, address(entry), check=False).stdout.split()
+    b.deploy(source(""))
+    me, start, seen, said = until("the port to answer", lambda: len(out := call()) == 4 and out, 90)
+    check((start, said) == ("0d0a0d0a000d0a515549540a", "hi") and seen == me, f"the service was told {start} {seen} {said}, and it was {me}")
+    b.deploy(source('block = ["0.0.0.0/0"]'))
+    until("the port to turn it away", lambda: len(call()) < 4, 60)
+
+
+def certificate_from(name, *domains):
+    """A certificate and its key, from an authority nobody knows."""
+    with tempfile.TemporaryDirectory() as at:
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-subj", f"/CN={name}",
+                        "-addext", "subjectAltName=" + ",".join(f"DNS:{domain}" for domain in domains),
+                        "-keyout", f"{at}/key", "-out", f"{at}/cert"], check=True, capture_output=True)
+        return Path(at, "cert").read_text() + Path(at, "key").read_text()
+
+
+@scenario("a service brings its own certificate, and a new one is used right away")
+def own_certificate(b):
+    entry, host = b.workers[0], "brought.example.test"
+    put = lambda text: b.main.api("PUT", "/deploy/services/web/secrets/OWN_CERTIFICATE", {"value": text}, b.token)
+    shown = lambda: next(d for d in b.view()["traffic"]["domains"] if d["domain"] == host)
+    served = lambda: curl(entry, host, "/", "https", "-v")
+    put(certificate_from("elsewhere", "other.example.test"))
+    b.deploy(web(extra=f'domains = ["{host}"]\ncertificate = "${{OWN_CERTIFICATE}}"'))
+    until("it to say the certificate is for something else", lambda: shown()["problem"], 90)
+    put(certificate_from("first", host))
+    until("the certificate", lambda: "issuer: CN=first" in served(), 90)
+    until("it to be shown", lambda: not shown()["problem"] and shown()["certificate"]["own"], 60)
+    put(certificate_from("second", host))
+    until("the new certificate", lambda: "issuer: CN=second" in served(), 90)
+
+
+def unpacked(part):
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def verified(token, keys):
+    """The token's claims, if one of the keys signed it (RSA with SHA-256)."""
+    header, claims, signature = token.split(".")
+    key = next(k for k in keys if k["kid"] == json.loads(unpacked(header))["kid"])
+    n, e = (int.from_bytes(unpacked(key[part])) for part in ("n", "e"))
+    size = (n.bit_length() + 7) // 8
+    shown = pow(int.from_bytes(unpacked(signature)), e, n).to_bytes(size)
+    digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(f"{header}.{claims}".encode()).digest()
+    check(shown == b"\0\1" + b"\xff" * (size - len(digest) - 3) + b"\0" + digest, "the signature is wrong")
+    return json.loads(unpacked(claims))
+
+
+@scenario("a service gets a token that anyone can check at the identity domain")
+def vouched(b):
+    entry = b.workers[0]
+    kept = web(extra='domains = ["shop.example.test"]') + web("api", text="api", extra='domains = ["api.example.test"]')
+    b.deploy('[identity]\ndomain = "id.example.test"\n' + kept + client("app", extra='identity = { audience = "https://vault.example.test" }'))
+    read = lambda path: json.loads(curl(entry, "id.example.test", path).rsplit("\n", 1)[0])
+    said = until("the identity domain to answer", lambda: read("/.well-known/openid-configuration"), 180)
+    check(said["issuer"] == "https://id.example.test" and said["jwks_uri"] == "https://id.example.test/.well-known/jwks.json", f"it says {said}")
+    token = until("the token", lambda: b.where("app")[0].inside("app", 'cat "$INNOS_IDENTITY_TOKEN_FILE"'), 90)
+    claims = verified(token, read("/.well-known/jwks.json")["keys"])
+    check((claims["iss"], claims["sub"], claims["aud"]) == ("https://id.example.test", "cluster:app", "https://vault.example.test"), f"it claims {claims}")
+    check(0 < claims["exp"] - time.time() <= 3600, f"it runs out at {claims['exp']}")
+    b.deploy(kept)
+    until("the identity domain to stop answering", lambda: "issuer" not in curl(entry, "id.example.test", "/.well-known/openid-configuration"), 60)
+
+
+COLLECTOR = '''
+import http.server
+class Take(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        open("/tmp/got", "ab").write(self.path.encode() + b" " + self.rfile.read(int(self.headers["content-length"])) + b"\\n")
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+http.server.HTTPServer(("", 4318), Take).serve_forever()
+'''
+
+
+@scenario("a request can be followed from the entry to the service that answers it")
+def traced(b):
+    entry = b.workers[0]
+    collector = b.helper("traces", PYTHON, "python", "-c", COLLECTOR)
+    kept = web(extra='domains = ["shop.example.test"]') + web("api", text="api", extra='domains = ["api.example.test"]')
+    b.deploy('[traces]\nurl = "http://traces:4318"\n' + kept + echo().rstrip() + "\ntraces = true\n")
+    until("the echo to answer", lambda: "asked for" in curl(entry, "echo.example.test"), 180)
+    ours, parent = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+    body = curl(entry, "echo.example.test", "/private?secret=1", "https", "-H", f"traceparent: 00-{ours}-{parent}-01")
+    found = re.search(r"traceparent: 00-(\w{32})-(\w{16})-01", body, re.I)
+    check(found and found[1] == ours and found[2] != parent, f"the service was sent {body}")
+    fresh = re.search(r"traceparent: 00-(\w{32})-", curl(entry, "echo.example.test"), re.I)
+    check(fresh and fresh[1] != ours, "a request without a trace didn't start one")
+    got = lambda: docker("exec", collector, "cat", "/tmp/got", check=False).stdout
+    until("both requests to arrive", lambda: ours in got() and fresh[1] in got(), 60)
+    check(found[2] in got() and parent in got() and "/v1/traces" in got(), "the entry's part isn't between the two")
+    check("secret=1" not in got(), "it sent what comes after the ?")
+    where = b.where("echo")[0]
+    check(where.inside("echo", "printenv OTEL_EXPORTER_OTLP_ENDPOINT") == "http://traces:4318", "the service isn't told where to send its own")
+    b.deploy(kept)
+
+
+@scenario("a visitor wakes a service that's asleep")
+def woken(b):
+    entry = b.workers[0]
+    kept = web(extra='domains = ["shop.example.test"]') + web("api", text="api", extra='domains = ["api.example.test"]')
+    b.deploy(kept + web("quiet", text="awake", copies='{ min = 0, max = 2, idle = "1m" }', extra='background = true\ndomains = ["quiet.example.test"]'))
+    until("it to answer", lambda: curl(entry, "quiet.example.test").split() == ["awake", "200"], 180)
+    until("it to fall asleep", lambda: not b.where("quiet"), 240)
+    said = curl(entry, "quiet.example.test", "/", "https", "--max-time", "90")
+    check(said.split()[:2] == ["awake", "200"], f"the visitor got {said}")
+    b.deploy(kept)
 
 
 @scenario("the entry reaches copies on other servers", lambda layout: layout.workers > 1)

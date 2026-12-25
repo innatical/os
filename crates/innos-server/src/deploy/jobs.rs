@@ -10,12 +10,14 @@ use croner::{
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::{MissedTickBehavior, interval};
+use hyper::StatusCode;
+use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use super::{
-    Container, Grant, Placement, Problem, RawPlacement, RawUses, ServiceSpec, Spec, container,
-    duration, placement,
-    plan::{Server, Step},
+    Container, Grant, Placement, Problem, RawPlacement, RawUses, ServiceSpec, Spec,
+    api::{ApiAccess, RawApi},
+    container, duration, placement,
+    plan::{Loads, Server, Step, World},
     room::{Needs, RawNeeds, Room},
     run::{Current, Secrets, ask, hex, repo_ref, secrets, send, world_seen, Look},
     uses,
@@ -29,9 +31,24 @@ use crate::{
 use innos::error::{AppError, Result};
 
 pub const RUNS_KEPT: usize = 20;
+const SHOWN: usize = 50;
+const MOST_KEPT: usize = 500;
+const MOST_PARALLEL: u16 = 500;
+const MOST_WAITING: usize = 1000;
+const MOST_RETRIES: u8 = 20;
+const MOST_AT_ONCE: u16 = 100;
+const MOST_INPUT: usize = 16 * 1024;
+const DEFAULT_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+const LONGEST_KEEP: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+const AGAIN_FIRST: u64 = 10;
+const AGAIN_LONGEST: u64 = 5 * 60;
+const RUN_ENV: &str = "INNOS_";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const LONGEST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const EVERY: Duration = Duration::from_secs(5);
+/// How often runs are looked at while there are any.
+const SOON: Duration = Duration::from_secs(2);
+const AT_ONCE: usize = 16;
 const START_WAIT: u64 = 5 * 60;
 const LOST_AFTER: u64 = 10 * 60;
 const RETRY_FIRST: u64 = 60;
@@ -52,9 +69,42 @@ pub struct JobSpec {
     pub needs: Option<Needs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaches: Option<Reaches>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Queue>,
+}
+
+/// How runs wait for each other, for jobs that say so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queue {
+    pub parallel: u16,
+    pub retries: u8,
+    pub keep: Duration,
 }
 
 impl JobSpec {
+    pub fn queues(&self) -> bool {
+        self.queue.is_some()
+    }
+
+    /// How many runs may go at once.
+    pub fn parallel(&self) -> usize {
+        match (&self.queue, self.overlap) {
+            (Some(queue), _) => usize::from(queue.parallel),
+            (None, Overlap::Forbid) => 1,
+            (None, Overlap::Allow) => usize::from(MOST_PARALLEL),
+        }
+    }
+
+    fn retries(&self) -> u16 {
+        self.queue.as_ref().map_or(0, |queue| u16::from(queue.retries))
+    }
+
+    fn keep(&self) -> Option<u64> {
+        Some(self.queue.as_ref()?.keep.as_secs())
+    }
+
     pub fn room(&self) -> Room {
         let room = self
             .needs
@@ -89,7 +139,7 @@ pub(super) struct RawJob {
     overlap: Option<String>,
     on: Option<RawPlacement>,
     #[serde(default)]
-    secrets: Vec<String>,
+    secrets: Vec<super::kept::RawSecret>,
     #[serde(default)]
     databases: RawUses,
     image: Option<String>,
@@ -100,6 +150,8 @@ pub(super) struct RawJob {
     user: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    volumes: BTreeMap<String, super::RawVolume>,
     #[serde(default)]
     files: BTreeMap<String, String>,
     #[serde(default)]
@@ -116,6 +168,15 @@ pub(super) struct RawJob {
     capabilities: Option<Vec<String>>,
     needs: Option<RawNeeds>,
     reaches: Option<Vec<String>>,
+    api: Option<RawApi>,
+    identity: Option<super::identity::Identity>,
+    #[serde(default)]
+    traces: bool,
+    #[serde(default)]
+    on_demand: bool,
+    parallel: Option<u16>,
+    retries: Option<u8>,
+    keep: Option<String>,
 }
 
 impl Schedule {
@@ -173,9 +234,10 @@ pub(super) fn check(
         problem("Use lowercase letters, numbers and hyphens for the job's name.");
     }
     let schedule = match raw.schedule.as_deref() {
+        None if raw.on_demand => Ok(None),
         None if raw.before.is_empty() => {
             problem(
-                "Say when it runs, like schedule = \"0 3 * * *\" for 3am every day, or which services it runs before, like before = [\"api\"].",
+                "Say when it runs, like schedule = \"0 3 * * *\" for 3am every day, which services it runs before, like before = [\"api\"], or on_demand = true if code or people start it.",
             );
             Err(())
         }
@@ -216,13 +278,54 @@ pub(super) fn check(
             Overlap::Forbid
         }
     };
+    let queues = raw.on_demand || raw.parallel.is_some() || raw.retries.is_some() || raw.keep.is_some();
+    if queues && !before.is_empty() {
+        problem("A job that runs before a service can't use on_demand, parallel, retries or keep. A failed one is tried again without them.");
+    }
+    if raw.parallel.is_some() && raw.overlap.is_some() {
+        problem("Set either overlap or parallel. With parallel, runs past the limit wait for their turn.");
+    }
+    let queue = queues.then(|| Queue {
+        parallel: match raw.parallel {
+            Some(parallel) if (1..=MOST_PARALLEL).contains(&parallel) => parallel,
+            Some(_) => {
+                problem("Set parallel to a number between 1 and 500.");
+                1
+            }
+            None if overlap == Overlap::Allow => MOST_PARALLEL,
+            None => 1,
+        },
+        retries: match raw.retries {
+            Some(retries) if retries > MOST_RETRIES => {
+                problem("Set retries to 20 or less.");
+                0
+            }
+            retries => retries.unwrap_or(0),
+        },
+        keep: match raw.keep.as_deref().map(duration) {
+            None => DEFAULT_KEEP,
+            Some(Some(keep)) if (Duration::from_secs(60)..=LONGEST_KEEP).contains(&keep) => keep,
+            Some(_) => {
+                problem("Set keep to how long finished runs stay, between \"1m\" and \"90d\".");
+                DEFAULT_KEEP
+            }
+        },
+    });
     let on = placement(raw.on, &mut problem);
     let mut databases = uses(name, raw.databases, &mut problem);
-    let mut secrets = raw.secrets;
+    let (mut secrets, kept) = super::kept::split(raw.secrets, &mut problem);
     for message in super::secret_problems(&secrets) {
         problem(&message);
     }
+    if raw.volumes.values().any(|volume| !matches!(volume, super::RawVolume::Shared(_))) {
+        problem("A job can only use volumes with shared, since it may run on any server.");
+    }
+    let shared = super::shared::check(&raw.volumes, &mut problem);
     let own = container::Raw {
+        shared,
+        kept,
+        identity: raw.identity,
+        traces: raw.traces,
         image: raw.image,
         build: raw.build,
         command: raw.command,
@@ -248,6 +351,10 @@ pub(super) fn check(
             .from
             .as_ref()
             .and_then(|from| services.get(from)?.reaches.clone()),
+    };
+    let api = match raw.api {
+        Some(raw) => raw.check(&mut problem),
+        None => raw.from.as_ref().and_then(|from| services.get(from)?.api.clone()),
     };
     let container = match &raw.from {
         None => {
@@ -281,6 +388,8 @@ pub(super) fn check(
                     health: None,
                     ready: None,
                     gpus: own.gpus,
+                    scratch: BTreeMap::new(),
+                    with: BTreeMap::new(),
                     ..base.clone()
                 };
                 container.command = own.command.or(container.command);
@@ -288,6 +397,10 @@ pub(super) fn check(
                 container.workdir = own.workdir.or(container.workdir);
                 container.user = own.user.or(container.user);
                 container.env.extend(own.env);
+                container.shared.extend(own.shared);
+                container.kept.extend(own.kept);
+                container.identity = own.identity.or(container.identity);
+                container.traces |= own.traces;
                 container.tmpfs.extend(own.tmpfs);
                 container.read_only |= own.read_only;
                 container.init |= own.init;
@@ -326,6 +439,8 @@ pub(super) fn check(
             secrets,
             databases,
             needs,
+            api,
+            queue,
         }),
         _ => Err(problems),
     }
@@ -340,6 +455,50 @@ pub fn due(schedule: &Schedule, fired: Option<u64>, since: u64, now: u64) -> Opt
 pub struct JobState {
     pub fired: Option<u64>,
     pub runs: Vec<Run>,
+    /// How many seconds finished runs stay, for jobs that say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<u64>,
+}
+
+impl JobState {
+    fn unfinished(&self) -> impl Iterator<Item = &Run> {
+        self.runs.iter().filter(|r| !r.status.finished())
+    }
+
+    pub fn asked_with(&self, key: &str) -> Option<&Run> {
+        self.runs.iter().find(|r| r.asked.as_ref().is_some_and(|asked| asked.key.as_deref() == Some(key)))
+    }
+
+    fn prune(&mut self, now: u64) {
+        let mut newer = self.runs.iter().filter(|r| r.status.finished()).count();
+        let recent = |run: &Run| self.keep.is_some_and(|keep| run.finished_at.is_some_and(|at| at + keep >= now));
+        self.runs.retain_mut(|run| {
+            if !run.status.finished() {
+                return true;
+            }
+            newer -= 1;
+            if newer < RUNS_KEPT {
+                return true;
+            }
+            run.log.clear();
+            newer < MOST_KEPT && recent(run)
+        });
+    }
+}
+
+/// What someone asked for when they started a run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Asked {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Asking again with the same key gives the run that's already there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Which of how many it is, for runs that are started together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -357,11 +516,67 @@ pub struct Run {
     pub log: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
+    /// How many times it was tried before.
+    #[serde(default, skip_serializing_if = "none")]
+    pub attempt: u16,
+    /// When it got a server, for runs that waited for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
+}
+
+fn none(attempt: &u16) -> bool {
+    *attempt == 0
+}
+
+impl Run {
+    /// What its container is called. Each attempt has its own, because an earlier one may still be there.
+    fn container(&self) -> String {
+        match self.attempt {
+            0 => self.id.clone(),
+            attempt => {
+                let hash = crate::visits::sha256(&format!("{} {attempt}", self.id));
+                hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
+            }
+        }
+    }
+
+    fn env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::from([
+            ("INNOS_RUN_ID".to_owned(), self.id.clone()),
+            ("INNOS_RUN_ATTEMPT".to_owned(), (self.attempt + 1).to_string()),
+        ]);
+        if let Some(asked) = &self.asked {
+            env.extend(asked.env.clone());
+            if let Some((number, count)) = asked.number {
+                env.insert("INNOS_RUN_NUMBER".into(), number.to_string());
+                env.insert("INNOS_RUN_COUNT".into(), count.to_string());
+            }
+        }
+        env
+    }
+
+    /// Leaves out the environment it was given, which may hold something private.
+    pub fn shown(&self) -> Value {
+        let mut run = serde_json::to_value(self).unwrap_or_default();
+        if let Some(asked) = run["asked"].as_object_mut() {
+            asked.remove("env");
+        }
+        run
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    // Waiting and Stopped are only written once every server knows the job-runs feature.
+    Waiting,
+    Stopped,
     Pending,
     Running,
     Succeeded,
@@ -373,7 +588,7 @@ pub enum Status {
 
 impl Status {
     pub fn finished(self) -> bool {
-        !matches!(self, Status::Pending | Status::Running)
+        !matches!(self, Status::Waiting | Status::Pending | Status::Running)
     }
 }
 
@@ -399,6 +614,29 @@ pub enum JobChange {
         log: String,
     },
     Keep(BTreeSet<String>),
+    // The rest are only written once every server knows the job-runs feature.
+    Queued {
+        job: String,
+        runs: Vec<Run>,
+        keep: Option<u64>,
+    },
+    Given {
+        job: String,
+        id: String,
+        server: u64,
+        at: u64,
+    },
+    Again {
+        job: String,
+        id: String,
+        not_before: u64,
+        error: Option<String>,
+    },
+    Stop {
+        job: String,
+        id: String,
+        at: u64,
+    },
 }
 
 impl std::fmt::Display for JobChange {
@@ -408,6 +646,10 @@ impl std::fmt::Display for JobChange {
             JobChange::Started { job, .. } => write!(f, "note that {job} started"),
             JobChange::Finished { job, status, .. } => write!(f, "note that {job} ended: {status:?}"),
             JobChange::Keep(jobs) => write!(f, "keep the runs of {} jobs", jobs.len()),
+            JobChange::Queued { job, runs, .. } => write!(f, "queue {} runs of {job}", runs.len()),
+            JobChange::Given { job, server, .. } => write!(f, "run {job} on {server}"),
+            JobChange::Again { job, .. } => write!(f, "try {job} again"),
+            JobChange::Stop { job, .. } => write!(f, "stop a run of {job}"),
         }
     }
 }
@@ -436,13 +678,61 @@ pub fn apply(jobs: &mut BTreeMap<String, JobState>, change: &JobChange) {
                 run.finished_at = Some(run.fired_at);
                 run.error = Some("The last run was still going.".into());
             }
+            let now = run.fired_at;
             state.runs.push(run);
-            while state.runs.len() > RUNS_KEPT {
-                match state.runs.iter().position(|r| r.status.finished()) {
-                    Some(oldest) => {
-                        state.runs.remove(oldest);
+            state.prune(now);
+        }
+        JobChange::Queued { job, runs, keep } => {
+            let state = jobs.entry(job.clone()).or_default();
+            state.keep = *keep;
+            if state.unfinished().count() + runs.len() > MOST_WAITING {
+                return;
+            }
+            for run in runs {
+                let again = run.asked.as_ref().and_then(|asked| state.asked_with(asked.key.as_deref()?));
+                if again.is_some() || state.runs.iter().any(|r| r.id == run.id) {
+                    continue;
+                }
+                if let Some(due) = run.due {
+                    if state.fired.is_some_and(|fired| fired >= due) {
+                        continue;
                     }
-                    None => break,
+                    state.fired = Some(due);
+                }
+                state.runs.push(run.clone());
+            }
+            if let Some(run) = runs.last() {
+                state.prune(run.fired_at);
+            }
+        }
+        JobChange::Given { job, id, server, at } => {
+            if let Some(run) = run_mut(jobs, job, id).filter(|r| r.status == Status::Waiting) {
+                run.status = Status::Pending;
+                run.server = Some(*server);
+                run.given_at = Some(*at);
+                run.not_before = None;
+            }
+        }
+        JobChange::Again { job, id, not_before, error } => {
+            let run = run_mut(jobs, job, id);
+            if let Some(run) = run.filter(|r| matches!(r.status, Status::Pending | Status::Running) && !r.stop) {
+                run.status = Status::Waiting;
+                run.server = None;
+                run.started_at = None;
+                run.given_at = None;
+                run.not_before = Some(*not_before);
+                run.attempt += 1;
+                run.error = error.clone();
+            }
+        }
+        JobChange::Stop { job, id, at } => {
+            if let Some(run) = run_mut(jobs, job, id).filter(|r| !r.status.finished()) {
+                match run.status {
+                    Status::Waiting => {
+                        run.status = Status::Stopped;
+                        run.finished_at = Some(*at);
+                    }
+                    _ => run.stop = true,
                 }
             }
         }
@@ -472,6 +762,9 @@ pub fn apply(jobs: &mut BTreeMap<String, JobState>, change: &JobChange) {
                 run.exit = *exit;
                 run.error = error.clone();
                 run.log = log.clone();
+            }
+            if let Some(state) = jobs.get_mut(job) {
+                state.prune(*at);
             }
         }
         JobChange::Keep(kept) => jobs.retain(|job, _| kept.contains(job)),
@@ -513,6 +806,208 @@ fn run_of(state: &DeployState, job: &str, id: &str) -> Option<Run> {
     state.jobs.get(job)?.runs.iter().find(|r| r.id == id).cloned()
 }
 
+/// Where runs could go right now.
+struct Places {
+    world: World,
+    state: DeployState,
+    used: Loads,
+    busy: BTreeMap<u64, usize>,
+}
+
+impl Places {
+    async fn look(server: &Hosted) -> Result<Self> {
+        let world = world_seen(server, Look::Loose).await?;
+        let state = server.cluster.deploy_state().await.unwrap_or_default();
+        let reading = server.cluster.deploy_reading().await;
+        let mut used = super::plan::loads(&reading.or_default().scaled(&state.scaled), &world);
+        if let Some(spec) = reading.spec() {
+            for (other, jobs) in &state.jobs {
+                let Some(room) = spec.jobs.get(other).map(JobSpec::room) else {
+                    continue;
+                };
+                for on in jobs.unfinished().filter_map(|r| r.server) {
+                    let load = used.entry(on).or_default();
+                    load.used = load.used.plus(room);
+                }
+            }
+        }
+        let busy = busy(&state);
+        Ok(Self { world, state, used, busy })
+    }
+
+    fn pick(&self, server: &Hosted, job: &JobSpec) -> Option<u64> {
+        let preferred = job.from.as_ref().and_then(|from| self.state.placed.get(from));
+        let gpus = job.container.gpus;
+        let made_for = server.deployer.platforms.of(&job.container);
+        let servers: Vec<Server> = self
+            .world
+            .servers
+            .iter()
+            .filter(|s| s.suits(made_for.as_ref()))
+            .filter(|s| gpus == 0 || super::plan::free(s, &self.used).is_some_and(|free| free.gpus >= gpus))
+            .cloned()
+            .collect();
+        pick(&servers, &job.on, &self.busy, &preferred.cloned().unwrap_or_default(), |server| {
+            super::plan::free(server, &self.used).is_none_or(|free| free.holds(job.room()) > 0)
+        })
+    }
+
+    fn take(&mut self, on: u64, job: &JobSpec) {
+        let load = self.used.entry(on).or_default();
+        load.used = load.used.plus(job.room());
+        *self.busy.entry(on).or_default() += 1;
+    }
+
+    /// Why no server will ever do, as long as the cluster stays the same.
+    fn wrong(&self, server: &Hosted, job: &JobSpec) -> Option<String> {
+        let made_for = server.deployer.platforms.of(&job.container)?;
+        let none = !self.world.servers.iter().any(|s| s.suits(Some(&made_for)));
+        none.then(|| super::plan::wrong_processor(&made_for))
+    }
+}
+
+/// Puts runs in line. The leader gives each one a server when it's its turn.
+pub async fn queue(
+    server: &Hosted,
+    name: &str,
+    job: &JobSpec,
+    due: Option<u64>,
+    asked: Vec<Asked>,
+) -> Result<Vec<Run>> {
+    let behind = server.cluster.lacking(&[super::reading::JOB_RUNS].into()).await;
+    if !behind.is_empty() {
+        return Err(crate::failed::servers_behind(&behind));
+    }
+    let now = innos::now();
+    let ids: Vec<String> = asked.iter().map(|_| uuid::Uuid::new_v4().simple().to_string()).collect();
+    let runs = ids.iter().zip(&asked).map(|(id, asked)| Run {
+        id: id.clone(),
+        due,
+        server: None,
+        fired_at: now,
+        started_at: None,
+        finished_at: None,
+        status: Status::Waiting,
+        exit: None,
+        error: None,
+        log: String::new(),
+        key: None,
+        asked: (*asked != Asked::default()).then(|| asked.clone()),
+        attempt: 0,
+        given_at: None,
+        not_before: None,
+        stop: false,
+    });
+    let change = JobChange::Queued {
+        job: name.to_owned(),
+        runs: runs.collect(),
+        keep: job.keep(),
+    };
+    server.cluster.deploy_change(DeployChange::Job(change)).await?;
+    let state = server.cluster.deploy_state().await.unwrap_or_default();
+    let kept = state.jobs.get(name);
+    let found: Option<Vec<Run>> = ids
+        .iter()
+        .zip(&asked)
+        .map(|(id, asked)| match run_of(&state, name, id) {
+            Some(run) => Some(run),
+            None => kept?.asked_with(asked.key.as_deref()?).cloned(),
+        })
+        .collect();
+    found.ok_or(match due {
+        Some(_) => AppError::Api(StatusCode::CONFLICT, "already_fired"),
+        None => AppError::Api(StatusCode::TOO_MANY_REQUESTS, "queue_full"),
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub count: Option<u16>,
+}
+
+impl Start {
+    /// One for each run, or what's wrong with it.
+    pub fn check(self, job: &JobSpec) -> Result<Vec<Asked>, String> {
+        if !job.before.is_empty() {
+            return Err("It runs before a service is deployed, so it can't be started with this.".into());
+        }
+        let count = self.count.unwrap_or(1);
+        if !(1..=MOST_AT_ONCE).contains(&count) {
+            return Err("Set count to a number between 1 and 100.".into());
+        }
+        if self.key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) {
+            return Err("Set key to 200 letters or less.".into());
+        }
+        let size = self.args.iter().map(String::len).sum::<usize>()
+            + self.env.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>();
+        if size > MOST_INPUT {
+            return Err("args and env can be 16 KB together. Pass the name of a file or a row for more.".into());
+        }
+        if self.args.iter().chain(self.env.values()).any(|text| text.contains('\0')) {
+            return Err("args and env can't have null bytes in them.".into());
+        }
+        for name in self.env.keys() {
+            if !container::valid_env(name) || name.starts_with(RUN_ENV) {
+                return Err(format!("{name:?} can't be the name of an environment variable here."));
+            }
+            if job.secrets.iter().any(|secret| super::env_name(secret) == name) {
+                return Err(format!("{name} is one of the job's secrets, so it can't be set for a run."));
+            }
+        }
+        Ok((1..=count)
+            .map(|number| Asked {
+                args: self.args.clone(),
+                env: self.env.clone(),
+                key: self.key.as_ref().map(|key| match self.count {
+                    None => key.clone(),
+                    Some(_) => format!("{key} {number}"),
+                }),
+                number: self.count.map(|_| (number, count)),
+            })
+            .collect())
+    }
+}
+
+/// The job's container with what a run was asked to do.
+fn container_for(job: &JobSpec, run: &Run) -> Container {
+    let mut container = job.container.clone();
+    let Some(asked) = &run.asked else {
+        return container;
+    };
+    container.env.retain(|name, _| !asked.env.contains_key(name));
+    if !asked.args.is_empty() {
+        container.command = Some(match container.command.take() {
+            None => container::Command::Args(asked.args.clone()),
+            Some(container::Command::Args(mut all)) => {
+                all.extend(asked.args.iter().cloned());
+                container::Command::Args(all)
+            }
+            Some(container::Command::Line(line)) => {
+                let quoted: Vec<String> = asked.args.iter().map(|arg| format!("'{}'", arg.replace('\'', r#"'"'"'"#))).collect();
+                container::Command::Line(format!("{line} {}", quoted.join(" ")))
+            }
+        });
+    }
+    container
+}
+
+pub async fn stop(server: &Hosted, name: &str, id: &str) -> Result<()> {
+    let behind = server.cluster.lacking(&[super::reading::JOB_RUNS].into()).await;
+    if !behind.is_empty() {
+        return Err(crate::failed::servers_behind(&behind));
+    }
+    let change = JobChange::Stop { job: name.to_owned(), id: id.to_owned(), at: innos::now() };
+    server.cluster.deploy_change(DeployChange::Job(change)).await
+}
+
 pub async fn fire(
     server: &Hosted,
     name: &str,
@@ -520,37 +1015,14 @@ pub async fn fire(
     due: Option<u64>,
     key: Option<String>,
 ) -> Result<Run> {
-    let world = world_seen(server, Look::Loose).await?;
-    let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let preferred = job
-        .from
-        .as_ref()
-        .and_then(|from| state.placed.get(from))
-        .cloned()
-        .unwrap_or_default();
-    let reading = server.cluster.deploy_reading().await;
-    let mut used = super::plan::loads(&reading.or_default().scaled(&state.scaled), &world);
-    if let Some(spec) = reading.spec() {
-        for (other, jobs) in &state.jobs {
-            let Some(room) = spec.jobs.get(other).map(JobSpec::room) else {
-                continue;
-            };
-            for on in jobs.runs.iter().filter(|r| !r.status.finished()).filter_map(|r| r.server) {
-                let load = used.entry(on).or_default();
-                load.used = load.used.plus(room);
-            }
-        }
+    if job.queues() {
+        let runs = queue(server, name, job, due, vec![Asked::default()]).await?;
+        return runs.into_iter().next().ok_or_else(|| AppError::internal("no run was queued"));
     }
+    let places = Places::look(server).await?;
     let gpus = job.container.gpus;
-    let servers: Vec<Server> = world
-        .servers
-        .iter()
-        .filter(|s| gpus == 0 || super::plan::free(s, &used).is_some_and(|free| free.gpus >= gpus))
-        .cloned()
-        .collect();
-    let on = pick(&servers, &job.on, &busy(&state), &preferred, |server| {
-        super::plan::free(server, &used).is_none_or(|free| free.holds(job.room()) > 0)
-    });
+    let wrong = places.wrong(server, job);
+    let on = places.pick(server, job);
     let now = innos::now();
     let run = Run {
         id: uuid::Uuid::new_v4().simple().to_string(),
@@ -563,12 +1035,18 @@ pub async fn fire(
         exit: None,
         error: on
             .is_none()
-            .then(|| match gpus {
-                0 => "No server it's allowed to run on was online.".to_owned(),
-                _ => "No server it's allowed to run on had enough free GPUs.".to_owned(),
+            .then(|| match (wrong, gpus) {
+                (Some(wrong), _) => wrong,
+                (None, 0) => "No server it's allowed to run on was online.".to_owned(),
+                (None, _) => "No server it's allowed to run on had enough free GPUs.".to_owned(),
             }),
         log: String::new(),
         key,
+        asked: None,
+        attempt: 0,
+        given_at: None,
+        not_before: None,
+        stop: false,
     };
     server
         .cluster
@@ -579,10 +1057,7 @@ pub async fn fire(
         }))
         .await?;
     let state = server.cluster.deploy_state().await.unwrap_or_default();
-    run_of(&state, name, &run.id).ok_or(AppError::Api(
-        axum::http::StatusCode::CONFLICT,
-        "already_fired",
-    ))
+    run_of(&state, name, &run.id).ok_or(AppError::Api(StatusCode::CONFLICT, "already_fired"))
 }
 
 /// A service with a rollout runs the same version under two names, and it should only be migrated for once.
@@ -718,8 +1193,19 @@ pub async fn keep_jobs(server: Node) {
     let mut tick = interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut alerted = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     loop {
-        tick.tick().await;
+        let soon = match seen.is_empty() {
+            true => EVERY,
+            false => SOON,
+        };
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = sleep(soon) => {}
+            () = server.cluster.new_run(&seen) => {}
+        }
+        let before = server.cluster.deploy_state().await.unwrap_or_default();
+        seen = before.jobs.values().flat_map(JobState::unfinished).map(|run| run.id.clone()).collect();
         if !server.cluster.leading().await {
             alerted.clear();
             continue;
@@ -728,6 +1214,47 @@ pub async fn keep_jobs(server: Node) {
             tracing::warn!(%error, "running scheduled jobs");
         }
     }
+}
+
+/// Gives waiting runs a server, as far as their job lets them go at once.
+async fn give(server: &Hosted, spec: &Spec) -> Result<()> {
+    let state = server.cluster.deploy_state().await.unwrap_or_default();
+    let now = innos::now();
+    let mut places = None;
+    for (name, kept) in &state.jobs {
+        let going = kept.unfinished().filter(|r| r.status != Status::Waiting).count();
+        let ready = |r: &&Run| r.status == Status::Waiting && r.not_before.is_none_or(|at| at <= now);
+        let mut waiting = kept.runs.iter().filter(ready).peekable();
+        if waiting.peek().is_none() {
+            continue;
+        }
+        let Some(job) = spec.jobs.get(name) else {
+            for run in waiting {
+                let error = Some("It was taken out of the deploy file before it started.".to_owned());
+                finish(server, name, run, Status::Failed, None, error, String::new()).await?;
+            }
+            continue;
+        };
+        for run in waiting.take(job.parallel().saturating_sub(going)) {
+            if places.is_none() {
+                places = Some(Places::look(server).await?);
+            }
+            let Some(places) = &mut places else {
+                break;
+            };
+            if let Some(wrong) = places.wrong(server, job) {
+                finish(server, name, run, Status::Failed, None, Some(wrong), String::new()).await?;
+                continue;
+            }
+            let Some(on) = places.pick(server, job) else {
+                break;
+            };
+            places.take(on, job);
+            let given = JobChange::Given { job: name.clone(), id: run.id.clone(), server: on, at: now };
+            server.cluster.deploy_change(DeployChange::Job(given)).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn round(server: &Node, alerted: &mut BTreeMap<String, String>) -> Result<()> {
@@ -755,18 +1282,11 @@ async fn round(server: &Node, alerted: &mut BTreeMap<String, String>) -> Result<
             }
         }
     }
-    let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let mut found = None;
-    for (name, kept) in &state.jobs {
-        for run in kept.runs.iter().filter(|r| !r.status.finished()) {
-            if !server.cluster.leading().await {
-                return Ok(());
-            }
-            if let Err(error) = follow(server, &spec, &state, name, run, &mut found).await {
-                tracing::warn!(%error, job = name, run = run.id, "following a job run");
-            }
-        }
+    follow_all(server, &spec).await;
+    if let Err(error) = give(server, &spec).await {
+        tracing::warn!(%error, "giving job runs a server");
     }
+    let state = server.cluster.deploy_state().await.unwrap_or_default();
     let gone: Vec<&String> = state
         .jobs
         .keys()
@@ -785,6 +1305,68 @@ async fn round(server: &Node, alerted: &mut BTreeMap<String, String>) -> Result<
     }
     alert(server, &spec, &state, alerted).await;
     Ok(())
+}
+
+async fn follow_all(server: &Node, spec: &Spec) {
+    let state = server.cluster.deploy_state().await.unwrap_or_default();
+    let going: Vec<(&String, &Run)> = state
+        .jobs
+        .iter()
+        .flat_map(|(name, kept)| kept.unfinished().map(move |run| (name, run)))
+        .filter(|(_, run)| run.status != Status::Waiting)
+        .collect();
+    let starting = going.iter().any(|(_, run)| run.status == Status::Pending);
+    let found = match starting {
+        true => secrets(server, spec).await,
+        false => Secrets::default(),
+    };
+    for some in going.chunks(AT_ONCE) {
+        if !server.cluster.leading().await {
+            return;
+        }
+        let followed = some.iter().map(|(name, run)| {
+            let (state, found) = (&state, &found);
+            async move {
+                if let Err(error) = follow(server, spec, state, name, run, found).await {
+                    tracing::warn!(%error, job = name, run = run.id, "following a job run");
+                }
+            }
+        });
+        futures_util::future::join_all(followed).await;
+    }
+}
+
+fn again_after(attempt: u16) -> u64 {
+    (AGAIN_FIRST << attempt.min(10)).min(AGAIN_LONGEST)
+}
+
+/// Finishes a run, or puts it back in line when it may still be tried again.
+#[allow(clippy::too_many_arguments)]
+async fn end(
+    server: &Hosted,
+    name: &str,
+    job: Option<&JobSpec>,
+    run: &Run,
+    status: Status,
+    exit: Option<i64>,
+    error: Option<String>,
+    log: String,
+) -> Result<()> {
+    if run.stop {
+        return finish(server, name, run, Status::Stopped, exit, None, log).await;
+    }
+    let left = job.is_some_and(|job| run.attempt < job.retries());
+    if status == Status::Succeeded || !left {
+        return finish(server, name, run, status, exit, error, log).await;
+    }
+    let ended = Run { status, exit, error, ..run.clone() };
+    let again = JobChange::Again {
+        job: name.to_owned(),
+        id: run.id.clone(),
+        not_before: innos::now() + again_after(run.attempt),
+        error: Some(describe(&ended, job.map(|j| j.timeout))),
+    };
+    server.cluster.deploy_change(DeployChange::Job(again)).await
 }
 
 async fn finish(
@@ -816,7 +1398,7 @@ async fn follow(
     state: &DeployState,
     name: &str,
     run: &Run,
-    found: &mut Option<Secrets>,
+    found: &Secrets,
 ) -> Result<()> {
     let now = innos::now();
     let job = spec.jobs.get(name);
@@ -824,31 +1406,34 @@ async fn follow(
         let error = Some("It wasn't given a server.".to_owned());
         return finish(server, name, run, Status::Lost, None, error, String::new()).await;
     };
-    let path = format!("/api/deploy/runs/{}", run.id);
+    let path = format!("/api/deploy/runs/{}", run.container());
+    let given = run.given_at.unwrap_or(run.fired_at);
+    let again = job.is_some_and(|job| run.attempt < job.retries());
+    let gone = again && server.deployer.offline_for(on) >= super::STATELESS_HEAL;
     if run.status == Status::Pending {
         let Some(job) = job else {
             let error = Some("It was taken out of the deploy file before it started.".to_owned());
             return finish(server, name, run, Status::Failed, None, error, String::new()).await;
         };
-        if found.is_none() {
-            *found = Some(secrets(server, spec).await);
+        if run.stop {
+            return finish(server, name, run, Status::Stopped, None, None, String::new()).await;
         }
-        let known = found.as_ref().map(|f| f.for_service(name)).unwrap_or_default();
-        let env = found
-            .as_ref()
-            .map(|f| f.env_with_reads(name))
-            .unwrap_or_default();
+        let known = found.for_service(name);
+        let mut env = found.env_with_reads(name);
+        env.extend(run.env());
         let missing: Vec<&str> = job
             .secrets
             .iter()
-            .filter(|key| !known.contains_key(*key))
+            .filter(|key| !known.contains_key(super::env_name(key)))
             .map(String::as_str)
             .collect();
-        let waited = now.saturating_sub(run.fired_at) >= START_WAIT;
+        let waited = now.saturating_sub(given) >= START_WAIT;
         let unready = if !missing.is_empty() {
             Some(format!("It needs {} first.", missing.join(", ")))
-        } else if !job.databases.is_empty() && env.is_empty() {
+        } else if !job.databases.is_empty() && !found.env.contains_key(name) {
             Some("Its database logins weren't ready.".to_owned())
+        } else if job.api.is_some() && !found.api.contains_key(name) {
+            Some("Its token for the API wasn't ready.".to_owned())
         } else {
             None
         };
@@ -863,9 +1448,9 @@ async fn follow(
             false => None,
         };
         let body = json!({
-            "id": run.id,
+            "id": run.container(),
             "job": name,
-            "container": job.container,
+            "container": container_for(job, run),
             "repo": repo,
             "secrets": known,
             "env": env,
@@ -881,9 +1466,9 @@ async fn follow(
                     }))
                     .await
             }
-            Err(error) if waited => {
+            Err(error) if waited || gone => {
                 let error = Some(format!("Server {on} couldn't start it: {error}"));
-                finish(server, name, run, Status::Lost, None, error, String::new()).await
+                end(server, name, Some(job), run, Status::Lost, None, error, String::new()).await
             }
             Err(error) => {
                 tracing::debug!(%error, job = name, server = on, "starting a job run");
@@ -892,13 +1477,13 @@ async fn follow(
         };
     }
     let timeout = job.map(|j| j.timeout.as_secs());
-    let started = run.started_at.unwrap_or(run.fired_at);
+    let started = run.started_at.unwrap_or(given);
     let seen = match ask(server, on, &path).await {
         Ok(seen) => seen,
         Err(error) => {
-            if now >= started + timeout.unwrap_or(0) + LOST_AFTER {
+            if gone || now >= started + timeout.unwrap_or(0) + LOST_AFTER {
                 let error = Some(format!("Server {on} stopped answering while it ran."));
-                return finish(server, name, run, Status::Lost, None, error, String::new()).await;
+                return end(server, name, job, run, Status::Lost, None, error, String::new()).await;
             }
             tracing::debug!(%error, job = name, server = on, "checking on a job run");
             return Ok(());
@@ -916,7 +1501,7 @@ async fn follow(
             };
             let error = seen["error"].as_str().map(str::to_owned);
             let log = seen["log"].as_str().unwrap_or_default().to_owned();
-            finish(server, name, run, status, exit, error, log).await?;
+            end(server, name, job, run, status, exit, error, log).await?;
             if let Err(error) = send(server, on, "DELETE", path, json!({})).await {
                 tracing::debug!(%error, job = name, server = on, "cleaning up a job run");
             }
@@ -924,10 +1509,10 @@ async fn follow(
         }
         Some("missing") => {
             let error = Some(format!("Its container on server {on} is gone."));
-            finish(server, name, run, Status::Lost, None, error, String::new()).await
+            end(server, name, job, run, Status::Lost, None, error, String::new()).await
         }
         _ => {
-            if timeout.is_none_or(|t| now >= started + t) {
+            if run.stop || timeout.is_none_or(|t| now >= started + t) {
                 send(server, on, "POST", format!("{path}/stop"), json!({})).await?;
             }
             Ok(())
@@ -966,7 +1551,7 @@ async fn alert(
             .runs
             .iter()
             .rev()
-            .find(|r| r.status.finished() && r.status != Status::Skipped)
+            .find(|r| r.status.finished() && !matches!(r.status, Status::Skipped | Status::Stopped))
         else {
             continue;
         };
@@ -1006,11 +1591,14 @@ pub fn view(spec: &Spec, state: &DeployState, now: u64) -> Value {
         .into_iter()
         .map(|name| {
             let job = spec.jobs.get(name);
-            let runs: Vec<&Run> = state
-                .jobs
-                .get(name)
-                .map(|kept| kept.runs.iter().rev().collect())
-                .unwrap_or_default();
+            let kept = state.jobs.get(name);
+            let runs: Vec<Value> = kept
+                .into_iter()
+                .flat_map(|kept| kept.runs.iter().rev())
+                .take(SHOWN)
+                .map(Run::shown)
+                .collect();
+            let waiting = kept.map_or(0, |kept| kept.runs.iter().filter(|r| r.status == Status::Waiting).count());
             json!({
                 "name": name,
                 "deployed": job.is_some(),
@@ -1022,6 +1610,9 @@ pub fn view(spec: &Spec, state: &DeployState, now: u64) -> Value {
                 "before": job.map(|j| &j.before),
                 "timeout": job.map(|j| j.timeout.as_secs()),
                 "overlap": job.map(|j| j.overlap),
+                "parallel": job.and_then(|j| j.queue.as_ref()).map(|queue| queue.parallel),
+                "retries": job.and_then(|j| j.queue.as_ref()).map(|queue| queue.retries),
+                "waiting": waiting,
                 "from": job.and_then(|j| j.from.as_ref()),
                 "image": job.map(|j| j.container.describe()),
                 "runs": runs,
@@ -1053,7 +1644,140 @@ mod tests {
             error: None,
             log: String::new(),
             key: None,
+            asked: None,
+            attempt: 0,
+            given_at: None,
+            not_before: None,
+            stop: false,
         }
+    }
+
+    const QUEUE: &str = r#"
+        [services.api]
+        image = "acme/api"
+        background = true
+        port = 80
+        secrets = ["API_KEY"]
+
+        [jobs.send]
+        from = "api"
+        command = ["api", "send"]
+        on_demand = true
+        parallel = 3
+        retries = 2
+        keep = "2h"
+        env = { MODE = "slow" }
+    "#;
+
+    fn waiting(id: &str, key: Option<&str>, at: u64) -> Run {
+        let asked = Asked { key: key.map(str::to_owned), ..Asked::default() };
+        Run { status: Status::Waiting, server: None, fired_at: at, asked: Some(asked), ..run(id, None) }
+    }
+
+    fn queued(runs: Vec<Run>) -> JobChange {
+        JobChange::Queued { job: "send".into(), runs, keep: Some(3600) }
+    }
+
+    #[test]
+    fn a_job_can_wait_to_be_asked() {
+        let spec = parse_toml(QUEUE).unwrap();
+        assert!(super::super::reading::needs(&spec).contains("job-runs"));
+        let job = &spec.jobs["send"];
+        assert_eq!((job.parallel(), job.retries(), job.keep()), (3, 2, Some(7200)));
+        assert!(job.schedule.is_none());
+        for (extra, says) in [
+            ("overlap = 'allow'", "either overlap or parallel"),
+            ("before = ['api']", "runs before a service"),
+        ] {
+            let problems = parse_toml(&format!("{QUEUE}\n{extra}\n")).unwrap_err();
+            assert!(problems.iter().any(|p| p.message.contains(says)), "{extra}: {problems:?}");
+        }
+        for wrong in ["parallel = 0", "retries = 21", "keep = '1s'"] {
+            let file = format!("[jobs.a]\nimage = 'a'\non_demand = true\n{wrong}\n");
+            assert!(parse_toml(&file).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn what_a_run_is_asked_to_do_is_checked() {
+        let spec = parse_toml(QUEUE).unwrap();
+        let job = &spec.jobs["send"];
+        let start = |body: Value| serde_json::from_value::<Start>(body).unwrap().check(job);
+        let many = start(json!({ "args": ["it's"], "key": "a", "count": 2 })).unwrap();
+        assert_eq!(many[1].key.as_deref(), Some("a 2"));
+        assert_eq!(many[1].number, Some((2, 2)));
+        for wrong in [
+            json!({ "count": 0 }),
+            json!({ "count": 101 }),
+            json!({ "env": { "API_KEY": "x" } }),
+            json!({ "env": { "INNOS_TOKEN": "x" } }),
+            json!({ "env": { "a b": "x" } }),
+            json!({ "args": ["x".repeat(MOST_INPUT + 1)] }),
+        ] {
+            assert!(start(wrong.clone()).is_err(), "{wrong}");
+        }
+        let env = BTreeMap::from([("MODE".to_owned(), "fast".to_owned())]);
+        let asked = Asked { args: vec!["it's".into()], env, ..Asked::default() };
+        let mine = Run { asked: Some(asked), ..run("a", None) };
+        let container = container_for(job, &mine);
+        assert!(!container.env.contains_key("MODE"));
+        assert_eq!(mine.env()["MODE"], "fast");
+        assert_eq!(
+            container.command,
+            Some(container::Command::Args(vec!["api".into(), "send".into(), "it's".into()]))
+        );
+        let mut line = job.clone();
+        line.container.command = Some(container::Command::Line("api send".into()));
+        assert_eq!(
+            container_for(&line, &mine).command,
+            Some(container::Command::Line(r#"api send 'it'"'"'s'"#.into()))
+        );
+        assert!(mine.shown()["asked"].get("env").is_none());
+    }
+
+    #[test]
+    fn runs_wait_in_line_and_are_tried_again() {
+        let mut jobs = BTreeMap::new();
+        apply(&mut jobs, &queued(vec![waiting("a", Some("one"), 10), waiting("b", None, 10)]));
+        apply(&mut jobs, &queued(vec![waiting("c", Some("one"), 11)]));
+        assert_eq!(jobs["send"].runs.len(), 2);
+        assert_eq!(jobs["send"].asked_with("one").unwrap().id, "a");
+
+        let name = || "send".to_owned();
+        apply(&mut jobs, &JobChange::Given { job: name(), id: "a".into(), server: 2, at: 12 });
+        apply(&mut jobs, &JobChange::Started { job: name(), id: "a".into(), at: 13 });
+        let first = jobs["send"].runs[0].clone();
+        assert_eq!((first.status, first.server, first.container()), (Status::Running, Some(2), "a".into()));
+        apply(&mut jobs, &JobChange::Again { job: name(), id: "a".into(), not_before: 30, error: None });
+        let second = jobs["send"].runs[0].clone();
+        assert_eq!((second.status, second.server, second.attempt), (Status::Waiting, None, 1));
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        assert!(crate::services::valid_run(&Run { id, ..second }.container()));
+
+        apply(&mut jobs, &JobChange::Stop { job: name(), id: "a".into(), at: 40 });
+        assert_eq!(jobs["send"].runs[0].status, Status::Stopped);
+        apply(&mut jobs, &JobChange::Given { job: name(), id: "b".into(), server: 1, at: 41 });
+        apply(&mut jobs, &JobChange::Stop { job: name(), id: "b".into(), at: 42 });
+        assert!(jobs["send"].runs[1].stop && !jobs["send"].runs[1].status.finished());
+        assert_eq!((again_after(0), again_after(1), again_after(9)), (10, 20, 300));
+    }
+
+    #[test]
+    fn finished_runs_stay_as_long_as_the_job_says() {
+        let mut jobs = BTreeMap::new();
+        for at in 0..60_u64 {
+            let id = at.to_string();
+            let over = Run { status: Status::Succeeded, finished_at: Some(at * 100), log: "x".into(), ..waiting(&id, None, at) };
+            apply(&mut jobs, &queued(vec![over]));
+        }
+        assert_eq!(jobs["send"].runs.len(), 60);
+        assert_eq!(jobs["send"].runs.iter().filter(|r| !r.log.is_empty()).count(), RUNS_KEPT);
+        apply(&mut jobs, &queued(vec![waiting("last", None, 5900 + 3600 - 2900)]));
+        assert_eq!(jobs["send"].runs.len(), 31);
+        apply(&mut jobs, &queued(vec![waiting("much-later", None, 1_000_000)]));
+        assert_eq!(jobs["send"].runs.len(), RUNS_KEPT + 2);
+        apply(&mut jobs, &queued((0..MOST_WAITING).map(|n| waiting(&format!("n{n}"), None, 1_000_000)).collect()));
+        assert_eq!(jobs["send"].runs.len(), RUNS_KEPT + 2);
     }
 
     fn fired(job: &str, run: Run) -> JobChange {
@@ -1393,7 +2117,8 @@ mod tests {
             apply(&mut jobs, &fired("cleanup", run(&format!("n{n}"), Some(ten + 10_000 + n))));
         }
         let runs = &jobs["cleanup"].runs;
-        assert_eq!(runs.len(), RUNS_KEPT);
+        assert_eq!(runs.iter().filter(|r| r.status.finished()).count(), RUNS_KEPT);
+        assert_eq!(runs.len(), RUNS_KEPT + 2);
         assert!(runs.iter().any(|r| r.id == "manual"));
         assert!(runs.iter().any(|r| r.id == "overlap"));
         assert_eq!(runs.last().unwrap().id, "n29");
@@ -1415,6 +2140,8 @@ mod tests {
             witness: false,
             room: None,
             machine: None,
+            machines: BTreeMap::new(),
+            about: Default::default(),
         };
         let servers = vec![
             server(1, "tower"),

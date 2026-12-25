@@ -21,7 +21,7 @@ pub mod settings;
 mod ship;
 
 pub use collect::{flush, keep_collecting};
-pub use send::keep_sending;
+pub use send::{deliver, keep_sending};
 pub use settings::Keep;
 pub use ship::keep_shipping;
 

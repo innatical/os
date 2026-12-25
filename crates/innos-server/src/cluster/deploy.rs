@@ -41,15 +41,21 @@ pub struct DeployState {
     #[serde(default)]
     pub writers: BTreeMap<String, Writer>,
     #[serde(default)]
-    pub scaled: BTreeMap<String, u8>,
+    pub scaled: BTreeMap<String, u16>,
     #[serde(default)]
-    pub numbers: BTreeMap<String, BTreeMap<u8, u64>>,
+    pub numbers: BTreeMap<String, BTreeMap<u16, u64>>,
     #[serde(default)]
     pub jobs: BTreeMap<String, crate::deploy::jobs::JobState>,
     #[serde(default)]
     pub disks: BTreeMap<String, Disk>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rollouts: BTreeMap<String, Kept>,
+    /// Whether each project has names of its own, also for projects that were removed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub naming: BTreeMap<String, bool>,
+    /// The last event each webhook was sent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sent: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +71,7 @@ pub struct Urgent {
     hurry: BTreeSet<String>,
     writers: BTreeMap<String, Writer>,
     rollouts: BTreeMap<String, Kept>,
+    asleep: BTreeSet<String>,
 }
 
 pub const HISTORY: usize = 30;
@@ -151,6 +158,8 @@ pub struct Deployed {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub claims: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub naming: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repositories: BTreeMap<String, Repository>,
 }
 
@@ -217,11 +226,11 @@ pub enum DeployChange {
     },
     Scale {
         service: String,
-        copies: Option<u8>,
+        copies: Option<u16>,
     },
     Numbers {
         service: String,
-        numbers: BTreeMap<u8, u64>,
+        numbers: BTreeMap<u16, u64>,
     },
     Job(crate::deploy::jobs::JobChange),
     // Only written for deploy files that need the cloud-disks feature, so every server knows it.
@@ -234,6 +243,11 @@ pub enum DeployChange {
         service: String,
         was: Option<Kept>,
         now: Option<Kept>,
+    },
+    // Only written for deploy files that need the hooks feature.
+    Sent {
+        webhook: String,
+        id: Option<u64>,
     },
 }
 
@@ -268,6 +282,7 @@ impl std::fmt::Display for DeployChange {
             DeployChange::Rollout { service, .. } => write!(f, "move {service}'s rollout along"),
             DeployChange::Disk { name, disk: Some(_) } => write!(f, "note the disk {name}"),
             DeployChange::Disk { name, disk: None } => write!(f, "forget the disk {name}"),
+            DeployChange::Sent { webhook, .. } => write!(f, "note what {webhook} was sent"),
         }
     }
 }
@@ -292,6 +307,7 @@ impl DeployState {
             hurry: self.hurry.clone(),
             writers: self.writers.clone(),
             rollouts: self.rollouts.clone(),
+            asleep: self.scaled.iter().filter(|(_, copies)| **copies == 0).map(|(service, _)| service.clone()).collect(),
         }
     }
 
@@ -320,6 +336,7 @@ impl DeployState {
         self.writers.retain(|service, _| services.contains(service));
         self.scaled.retain(|service, _| services.contains(service));
         self.numbers.retain(|service, _| services.contains(service));
+        self.naming.extend(deployed.naming.clone());
         self.deployed = Some(deployed.clone());
     }
 
@@ -451,6 +468,7 @@ impl DeployState {
                     history: std::mem::take(&mut self.history),
                     jobs: std::mem::take(&mut self.jobs),
                     disks: std::mem::take(&mut self.disks),
+                    naming: std::mem::take(&mut self.naming),
                     approve: self.approve,
                     ..Self::default()
                 };
@@ -480,6 +498,14 @@ impl DeployState {
                 }
                 None => {
                     self.disks.remove(name);
+                }
+            },
+            DeployChange::Sent { webhook, id } => match id {
+                Some(id) => {
+                    self.sent.insert(webhook.clone(), *id);
+                }
+                None => {
+                    self.sent.remove(webhook);
                 }
             },
         }
@@ -637,6 +663,7 @@ mod tests {
             root: None,
             projects: BTreeMap::new(),
             claims: BTreeMap::new(),
+            naming: BTreeMap::new(),
             repositories: BTreeMap::new(),
         }
     }

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Keys, Reply, call, form, plain};
 
-const API: &str = "https://compute.googleapis.com/compute/v1";
+pub(super) const API: &str = "https://compute.googleapis.com/compute/v1";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const SCOPE: &str = "https://www.googleapis.com/auth/compute";
 const DISK: u32 = 30;
@@ -29,7 +29,7 @@ pub struct Google {
     pub disk: Option<u32>,
 }
 
-fn problem(reply: &Reply) -> String {
+pub(crate) fn problem(reply: &Reply) -> String {
     let json = reply.json();
     json["error"]["message"]
         .as_str()
@@ -37,12 +37,23 @@ fn problem(reply: &Reply) -> String {
         .map_or_else(|| reply.text(), str::to_owned)
 }
 
-fn arm(size: &str) -> bool {
+pub(super) fn arm(size: &str) -> bool {
     let family = size.split('-').next().unwrap_or_default();
     family.len() >= 3 && family.ends_with('a') && family.chars().any(|c| c.is_ascii_digit())
 }
 
-pub(crate) fn assertion(credentials: &Value, now: u64) -> Result<String, String> {
+pub(crate) async fn token(credentials: &Value, scope: &str) -> Result<String, String> {
+    let body = form(&[
+        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+        ("assertion", &assertion(credentials, scope, innos::now())?),
+    ]);
+    let kind = [("content-type", "application/x-www-form-urlencoded".to_owned())];
+    let reply = call(Method::POST, TOKEN, &kind, body.into_bytes()).await?;
+    let token = reply.json()["access_token"].as_str().map(str::to_owned);
+    token.ok_or_else(|| problem(&reply))
+}
+
+fn assertion(credentials: &Value, scope: &str, now: u64) -> Result<String, String> {
     let email = credentials["client_email"]
         .as_str()
         .ok_or("GOOGLE_CREDENTIALS isn't a service account key.")?;
@@ -53,7 +64,7 @@ pub(crate) fn assertion(credentials: &Value, now: u64) -> Result<String, String>
     let claims = URL_SAFE_NO_PAD.encode(
         json!({
             "iss": email,
-            "scope": SCOPE,
+            "scope": scope,
             "aud": TOKEN,
             "iat": now,
             "exp": now + 3600,
@@ -133,7 +144,20 @@ impl Google {
         })
     }
 
-    async fn sign_in(&self, keys: &Keys) -> Result<(String, String), String> {
+    pub(super) fn in_zone(zone: &str) -> Self {
+        Self {
+            project: None,
+            zone: zone.to_owned(),
+            size: String::new(),
+            image: None,
+            network: None,
+            subnet: None,
+            tags: Vec::new(),
+            disk: None,
+        }
+    }
+
+    pub(super) async fn sign_in(&self, keys: &Keys) -> Result<(String, String), String> {
         let credentials: Value = serde_json::from_str(keys.get("GOOGLE_CREDENTIALS")?)
             .map_err(|_| "GOOGLE_CREDENTIALS isn't a service account key.")?;
         let project = self
@@ -142,25 +166,7 @@ impl Google {
             .or_else(|| credentials["project_id"].as_str().map(str::to_owned))
             .filter(|p| plain(p))
             .ok_or("Set the Google Cloud project.")?;
-        let body = form(&[
-            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-            ("assertion", &assertion(&credentials, innos::now())?),
-        ]);
-        let reply = call(
-            Method::POST,
-            TOKEN,
-            &[(
-                "content-type",
-                "application/x-www-form-urlencoded".to_owned(),
-            )],
-            body.into_bytes(),
-        )
-        .await?;
-        let token = reply.json()["access_token"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| problem(&reply))?;
-        Ok((token, project))
+        Ok((token(&credentials, SCOPE).await?, project))
     }
 
     fn instances(&self, project: &str) -> String {
@@ -276,7 +282,7 @@ mod tests {
         );
         let credentials =
             json!({ "client_email": "a@b.iam.gserviceaccount.com", "private_key": pem });
-        let jwt = assertion(&credentials, 1000).unwrap();
+        let jwt = assertion(&credentials, SCOPE, 1000).unwrap();
         let (signed, signature) = jwt.rsplit_once('.').unwrap();
         let public = key.public_key().as_der().unwrap();
         UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, public.as_ref())

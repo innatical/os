@@ -190,6 +190,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
     if config.witness {
         cluster.be_witness();
     }
+    if let Err(problem) = innos_server::cluster::declare(config.zone.clone(), config.labels.clone()) {
+        tracing::warn!(problem, "using the zone and labels from the config");
+    }
     cluster.serve_services(services.clone());
     cluster.watch_cloud(remote.clone());
     let embeds = Arc::new(innos_server::embeds::Embeds::new(
@@ -321,6 +324,8 @@ fn hosting(
         async move { cluster.keep_telling_health().await }
     });
     tokio::spawn(innos_server::alerts::keep_sending(node.clone()));
+    tokio::spawn(innos_server::events::keep_noting(node.clone()));
+    tokio::spawn(innos_server::events::keep_sending(node.clone()));
     tokio::spawn(innos_server::offsite::keep_offsite(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_deployed(node.clone()));
     tokio::spawn(innos_server::deploy::run::keep_databases(node.clone()));
@@ -328,12 +333,14 @@ fn hosting(
     tokio::spawn(innos_server::logbook::keep_collecting(node.clone()));
     tokio::spawn(innos_server::logbook::keep_shipping(node.clone()));
     tokio::spawn(innos_server::logbook::keep_sending(node.clone()));
+    tokio::spawn(innos_server::traces::keep_sending(node.clone()));
     if config.desktop_user.is_none() {
         tokio::spawn(innos_server::packages::keep_checked(node.clone()));
         tokio::spawn(innos_server::packages::keep_updated(node.clone()));
     }
     tokio::spawn(innos_server::mesh::keep_meshed(node.clone()));
     tokio::spawn(innos_server::outside::keep_outside(node.clone()));
+    tokio::spawn(innos_server::kept::keep_kept(node.clone()));
     tokio::spawn(innos_server::entry::keep_entry(node.clone()));
     tokio::spawn(innos_server::provision::keep_provisioned(
         node.clone(),

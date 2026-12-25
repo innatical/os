@@ -811,11 +811,13 @@ impl Services {
         from: Option<&str>,
         base: u64,
         at: u64,
+        began: Option<u64>,
     ) -> Result<(PathBuf, Vec<RemoteLog>)> {
-        let logs = self
+        let mut logs = self
             .remote_logs(remote, service)
             .await
             .map_err(crate::failed::compose)?;
+        logs.retain(|log| began.is_none_or(|began| log.modified <= began));
         let picked = chain(&logs, engine, from, base, at);
         if engine == Engine::Postgres
             && let Some((before, _)) = gaps(&picked).first()

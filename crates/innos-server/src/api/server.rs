@@ -64,12 +64,14 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/services/{name}/settings", put(change_settings))
         .route("/services/{name}/domain", put(change_domain))
         .route("/sites/entry", get(site_entries).post(set_up_site_entry))
+        .route("/visit", get(visit))
         .route("/services/{name}/deploy", put(redeploy_service))
         .route("/deploy/checkout", post(deploy_checkout))
         .route("/deploy/disks", get(list_disks))
         .route("/deploy/disks/{name}", delete(delete_disk))
         .route("/deploy/disks/ready", post(ready_disk))
         .route("/deploy/disks/release", post(release_disk))
+        .route("/deploy/disks/providers/{name}/try", post(try_provider))
         .route("/edition", get(edition).put(set_edition))
         .route("/servers", get(list_servers))
         .route("/folders", get(list_folders).post(replicate_folder))
@@ -82,6 +84,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         )
         .route("/terminals/ticket", post(crate::terminal::ticket))
         .route("/terminals/exec", get(crate::exec::socket))
+        .route("/terminals/forward", get(crate::forward::socket))
         .route("/terminals/{id}", delete(crate::terminal::close))
         .route("/terminals/{id}/socket", get(crate::terminal::socket))
         .route(
@@ -99,6 +102,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/cluster/servers", post(add_cluster_server))
         .route("/cluster/servers/{id}", delete(remove_cluster_server))
         .route("/cluster/servers/{id}/witness", put(set_witness))
+        .route("/cluster/servers/{id}/labels", put(set_labels))
         .route("/dev/deploy", get(dev_deployment).put(dev_apply_deploy))
         .route("/dev/deploy/plan", post(dev_plan_deploy))
         .route(
@@ -603,6 +607,17 @@ async fn change_version(
     respond(&headers, StatusCode::NO_CONTENT, work).await
 }
 
+#[derive(Deserialize)]
+struct VisitTo {
+    to: String,
+}
+
+async fn visit(State(state): State<AppState>, Anyone(user): Anyone, Query(asked): Query<VisitTo>) -> Result<Response> {
+    let to = crate::visitors::send_on(&state, &user, &asked.to).await?;
+    let to = to.ok_or(AppError::Api(StatusCode::NOT_FOUND, "not_found"))?;
+    Ok(crate::gate::redirect(&to, &[]))
+}
+
 async fn site_entries(State(state): State<AppState>, _: Admin) -> Json<crate::sites::Entries> {
     Json(crate::sites::entries(&state).await)
 }
@@ -694,11 +709,11 @@ struct Deployed {
     secrets: BTreeMap<String, String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    numbers: Option<Vec<u8>>,
+    numbers: Option<Vec<u16>>,
     #[serde(default)]
-    instances: u8,
+    instances: u16,
     #[serde(default)]
-    copies: u8,
+    copies: u16,
     #[serde(default)]
     surge: bool,
     disks: Option<BTreeMap<String, crate::deploy::disks::Mounted>>,
@@ -786,6 +801,7 @@ async fn deployed_compose(
     {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_service"));
     }
+    crate::kept::hold(state, name, container, &deployed.secrets).await?;
     let checkout = match (container.from_repo(), &deployed.repo) {
         (false, _) => None,
         (true, Some(repo)) => {
@@ -982,6 +998,32 @@ fn disk_used(spec: &crate::deploy::Spec, disk: &crate::deploy::disks::Disk) -> b
         .is_some_and(|container| container.volumes.contains_key(&disk.volume))
 }
 
+#[derive(Deserialize)]
+struct TryProvider {
+    server: String,
+}
+
+async fn try_provider(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Path(name): Path<String>,
+    Json(body): Json<TryProvider>,
+) -> Result<Json<Value>> {
+    let now = crate::deploy::run::current(&state)
+        .await?
+        .ok_or(AppError::Api(StatusCode::NOT_FOUND, "no_cluster"))?;
+    if !now.spec.providers.contains_key(&name) {
+        return Err(AppError::Api(StatusCode::NOT_FOUND, "provider_not_found"));
+    }
+    let steps = to_completion(async move {
+        crate::deploy::providers::try_on(&state, &now.spec, &name, &body.server)
+            .await
+            .map_err(crate::failed::disk)
+    })
+    .await?;
+    Ok(Json(json!({ "steps": steps })))
+}
+
 async fn delete_disk(
     State(state): State<AppState>,
     _: May<needs::Servers>,
@@ -1008,7 +1050,7 @@ async fn delete_disk(
         if let Some(server) = disk.server.filter(|_| up) {
             crate::deploy::disks::let_go(&state, &disk.service, server).await?;
         }
-        let cloud = crate::deploy::disks::cloud_of(&state, &disk.cloud)
+        let cloud = crate::deploy::disks::cloud_of(&state, &disk.cloud, None)
             .await
             .map_err(crate::failed::disk)?;
         let hosted: &Hosted = &state;
@@ -1784,7 +1826,32 @@ async fn set_witness(
     Ok(Json(json!({ "cluster": state.cluster.view().await? })))
 }
 
-async fn leave_cluster(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+struct Labels {
+    zone: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+async fn set_labels(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Path(id): Path<String>,
+    Json(body): Json<Labels>,
+) -> Result<Json<Value>> {
+    let id = id
+        .parse()
+        .map_err(|_| AppError::Api(StatusCode::NOT_FOUND, "server_not_found"))?;
+    let set = crate::cluster::Traits {
+        arch: None,
+        zone: body.zone.filter(|zone| !zone.is_empty()),
+        labels: body.labels,
+    };
+    state.cluster.describe(id, set).await?;
+    Ok(Json(json!({ "cluster": state.cluster.view().await? })))
+}
+
+async fn leave_cluster(State(state): State<AppState>, _: Admin)-> Result<Json<Value>> {
     let cluster = state.cluster.clone();
     to_completion(async move { cluster.leave().await }).await?;
     Ok(Json(json!({ "cluster": state.cluster.view().await? })))
@@ -1818,6 +1885,16 @@ struct DeploySource {
     source: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    skip_checks: bool,
+}
+
+/// Only someone who may do everything can deploy without asking the deploy file's checks.
+fn skips_checks(who: &Caller, wanted: bool) -> Result<bool> {
+    match wanted && !who.reach.covers(&innos::roles::Reach::full()) {
+        true => Err(AppError::Api(StatusCode::FORBIDDEN, "checks_need_admin")),
+        false => Ok(wanted),
+    }
 }
 
 fn invalid_deploy(problems: Vec<crate::deploy::Problem>) -> Response {
@@ -1845,7 +1922,7 @@ fn items_json(
     now: &crate::deploy::run::Current,
     tunnels: &std::collections::BTreeMap<String, String>,
 ) -> Vec<Value> {
-    use crate::deploy::{Kind, Placement, Source};
+    use crate::deploy::{Kind, Source};
     now.spec
         .services
         .iter()
@@ -1859,11 +1936,7 @@ fn items_json(
                     .map(|db| format!("{} {}", db.engine.name(), db.version))
                     .unwrap_or_default(),
             };
-            let on = match &service.on {
-                Placement::Any => "any".to_owned(),
-                Placement::Primary => "primary".to_owned(),
-                Placement::Servers(names) => names.join(", "),
-            };
+            let on = service.on.describe();
             let servers: Vec<Value> = crate::deploy::plan::holders(&now.world, name)
                 .into_iter()
                 .map(|server| {
@@ -1926,6 +1999,7 @@ fn items_json(
             json!({
                 "name": name,
                 "project": now.spec.project_of(name),
+                "short": now.spec.short(name),
                 "kind": kind,
                 "database": database,
                 "databases": service.databases.keys().collect::<Vec<_>>(),
@@ -1937,6 +2011,7 @@ fn items_json(
                 "rollout": crate::deploy::rollout::view(&now.spec, &now.state, name),
                 "next_of": now.spec.rollouts.from.get(name),
                 "scale": service.scale,
+                "priority": service.priority,
                 "secrets": service.secrets,
                 "heal_after": service.heal_after.map(|d| d.as_secs()),
                 "moving_now": now.state.hurry.contains(name),
@@ -2123,11 +2198,13 @@ async fn traffic_json(
             })
         })
         .collect();
-    let certificate = |domain: &str| {
-        traffic
+    let own = state.deployer.front.own.read().unwrap().clone();
+    let certificate = |domain: &str| match own.get(domain).filter(|own| own.key.is_some()) {
+        Some(own) => Some(json!({ "expires_at": own.expires_at.unwrap_or_default(), "issued_at": 0, "own": true })),
+        None => traffic
             .certificates
             .get(domain)
-            .map(|c| json!({ "expires_at": c.expires_at, "issued_at": c.issued_at }))
+            .map(|c| json!({ "expires_at": c.expires_at, "issued_at": c.issued_at })),
     };
     let tunnels = crate::project_tunnels::problems(state).await;
     let records = crate::dns::problems(state).await;
@@ -2144,7 +2221,10 @@ async fn traffic_json(
             } else {
                 (None, None)
             };
+            let problem = own.get(host).and_then(|own| own.problem.as_ref()).or(problem);
+            let visitors = spec.services.get(&service).and_then(|service| service.visitors.as_ref());
             json!({
+                "rules": visitors.map(crate::deploy::visitors::Visitors::told).unwrap_or_default(),
                 "domain": domain,
                 "service": service,
                 "ports": deploy.ports.get(&service).cloned().unwrap_or_default(),
@@ -2154,6 +2234,15 @@ async fn traffic_json(
             })
         })
         .collect();
+    domains.extend(spec.identity.iter().map(|domain| {
+        json!({
+            "rules": ["Clouds check here who a service is"],
+            "domain": domain,
+            "service": "",
+            "ports": [],
+            "certificate": certificate(domain),
+        })
+    }));
     domains.extend(traffic.sites.iter().map(|(domain, site)| {
         json!({
             "domain": domain,
@@ -2310,7 +2399,7 @@ async fn deploy_view(state: &Hosted, who: &Caller) -> Result<Value> {
     Ok(Sees::of(state, who).await.deployment(json!({
         "source": source,
         "file": deployed.map(|d| d.cluster_file().to_owned()),
-        "projects": projects_json(deployed),
+        "projects": projects_json(deployed, &spec),
         "items": items,
         "plan": plan,
         "activity": activity,
@@ -2326,7 +2415,7 @@ async fn deploy_view(state: &Hosted, who: &Caller) -> Result<Value> {
     })))
 }
 
-fn projects_json(deployed: Option<&crate::cluster::Deployed>) -> Value {
+fn projects_json(deployed: Option<&crate::cluster::Deployed>, spec: &crate::deploy::Spec) -> Value {
     let Some(deployed) = deployed else {
         return json!({});
     };
@@ -2335,14 +2424,19 @@ fn projects_json(deployed: Option<&crate::cluster::Deployed>) -> Value {
             .into_iter()
             .map(|name| {
                 let file = deployed.projects.get(&name);
-                let names = file
+                let own = deployed.naming.get(&name).copied().unwrap_or(false);
+                let names: std::collections::BTreeSet<String> = file
                     .map(|file| crate::deploy::project_names(&file.source))
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|service| if own { crate::deploy::names::full(&name, &service) } else { service })
+                    .collect();
                 let value = json!({
                     "file": file.map(|f| f.source.clone()),
                     "applied_at": file.map(|f| f.applied_at),
                     "by": file.map(|f| f.by.clone()),
                     "names": names,
+                    "limits": spec.limits_of(&name),
                 });
                 (name, value)
             })
@@ -2389,10 +2483,10 @@ async fn plan_deploy_for(state: &Hosted, source: &str) -> Result<Response> {
 
 async fn apply_deploy_for(
     state: &Hosted,
-    source: String,
-    name: Option<String>,
+    DeploySource { source, name, skip_checks }: DeploySource,
     who: &Caller,
 ) -> Result<Response> {
+    let unchecked = skips_checks(who, skip_checks)?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     let spec = match crate::deploy::run::effective(&current, &source, None) {
         Ok((_, spec)) => spec,
@@ -2408,7 +2502,7 @@ async fn apply_deploy_for(
         .take(100)
         .collect();
     state.cluster.set_deploy_git(None).await?;
-    crate::deploy::run::release(
+    let released = crate::deploy::run::release(
         state,
         source,
         &spec,
@@ -2422,8 +2516,15 @@ async fn apply_deploy_for(
             hold: false,
             project: None,
         },
+        unchecked,
     )
-    .await?;
+    .await;
+    if let Err(error) = released {
+        if current.git.is_some() {
+            state.cluster.set_deploy_git(current.git).await?;
+        }
+        return Err(error);
+    }
     Ok(Json(deploy_view(state, who).await?).into_response())
 }
 
@@ -2451,7 +2552,7 @@ async fn apply_deploy(
     May(who, _): May<needs::Deploy>,
     Json(body): Json<DeploySource>,
 ) -> Result<Response> {
-    apply_deploy_for(&state, body.source, body.name, &who).await
+    apply_deploy_for(&state, body, &who).await
 }
 
 async fn stop_deploy(State(state): State<AppState>, _: May<needs::Deploy>) -> Result<StatusCode> {
@@ -2605,10 +2706,21 @@ async fn service_stats(
     Ok(Json(state.services.stats(&name).await?))
 }
 
+#[derive(Deserialize)]
+struct LoadQuery {
+    #[serde(default = "a_minute")]
+    within: u64,
+}
+
+fn a_minute() -> u64 {
+    60
+}
+
 async fn service_load(
     State(state): State<AppState>,
     _: Admin,
     Path(name): Path<String>,
+    Query(query): Query<LoadQuery>,
 ) -> Result<Json<crate::deploy::scale::Load>> {
     let reading = state.cluster.deploy_reading().await;
     let gauge = reading
@@ -2618,11 +2730,10 @@ async fn service_load(
         Some(gauge) => state.services.gauge(&name, gauge).await?,
         None => Vec::new(),
     };
-    Ok(Json(crate::deploy::scale::Load {
-        requests: state.deployer.front.rate(&name),
-        failed: state.deployer.front.failing(&name),
-        metric,
-    }))
+    let within = std::time::Duration::from_secs(query.within);
+    let (requests, failed) = state.deployer.front.answers(&name, within);
+    let quiet = Some(state.services.uses.quiet(&name));
+    Ok(Json(crate::deploy::scale::Load { requests, failed, metric, quiet }))
 }
 
 async fn service_mesh_ports(
@@ -2664,12 +2775,12 @@ async fn service_logs(
 }
 
 #[derive(Deserialize)]
-struct HistoryQuery {
+pub(super) struct HistoryQuery {
     tail: Option<usize>,
     since: Option<String>,
 }
 
-async fn service_history(
+pub(super) async fn service_history(
     State(state): State<AppState>,
     _: On<needs::Logs>,
     Path(name): Path<String>,
@@ -2843,7 +2954,7 @@ async fn service_rewind(
     takes_writes(&state, &name).await?;
     let job = state.services.begin(&name, "restore")?;
     let remote = crate::offsite::remote(&state).await.ok().flatten();
-    let work = async move { state.services.rewind(job, &name, body.at, remote).await };
+    let work = async move { state.services.rewind(job, &name, body.at, remote, None).await };
     respond(&headers, StatusCode::NO_CONTENT, work).await
 }
 
@@ -2975,6 +3086,7 @@ async fn database_connection(
         .ok_or(AppError::Api(StatusCode::CONFLICT, "database_not_ready"))?;
     let env = crate::databases::env_for(&[crate::databases::Use {
         server: name.clone(),
+        called: name.clone(),
         engine,
         user: crate::databases::ADMIN.into(),
         database: crate::databases::ADMIN.into(),
@@ -3057,6 +3169,8 @@ async fn database_login(
 #[derive(Deserialize)]
 struct RollbackTo {
     id: u64,
+    #[serde(default)]
+    skip_checks: bool,
 }
 
 async fn rollback_deploy(
@@ -3064,7 +3178,8 @@ async fn rollback_deploy(
     May(who, _): May<needs::Deploy>,
     Json(body): Json<RollbackTo>,
 ) -> Result<Json<Value>> {
-    crate::deploy::run::rollback(&state, body.id, who.by.clone()).await?;
+    let unchecked = skips_checks(&who, body.skip_checks)?;
+    crate::deploy::run::rollback(&state, body.id, who.by.clone(), unchecked).await?;
     Ok(Json(deploy_view(&state, &who).await?))
 }
 
@@ -3619,7 +3734,7 @@ async fn dev_apply_deploy(
     Developer(who): Developer,
     Json(body): Json<DeploySource>,
 ) -> Result<Response> {
-    apply_deploy_for(&state, body.source, body.name, &who).await
+    apply_deploy_for(&state, body, &who).await
 }
 
 async fn project_spec(
@@ -3690,21 +3805,44 @@ async fn dev_project(
 }
 
 #[derive(Deserialize)]
-struct ProjectSource {
+pub(super) struct ProjectSource {
     source: String,
     #[serde(default)]
     environment: Option<String>,
+    #[serde(default)]
+    skip_checks: bool,
 }
 
 impl ProjectSource {
-    fn expanded(self, project: &str) -> Result<std::result::Result<String, Response>> {
+    async fn expanded(self, server: &Hosted, project: &str) -> Result<std::result::Result<String, Response>> {
+        use crate::deploy::{Problem, environments, names, previews};
+        let state = server.cluster.deploy_state().await.unwrap_or_default();
+        let deployed = state.deployed.as_ref();
+        let rules = deployed.and_then(|deployed| previews::rules(deployed.cluster_file()));
+        let preview = rules.as_ref().and_then(|rules| Some((rules, rules.of(project)?)));
+        if let Some((_, preview)) = &preview
+            && self.environment != Some(previews::environment(preview.number))
+        {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_project"));
+        }
         let Some(environment) = self.environment else {
             return Ok(Ok(self.source));
         };
-        if crate::deploy::environments::base(project, &environment).is_none() {
+        if environments::base(project, &environment).is_none() {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_project"));
         }
-        Ok(crate::deploy::environments::expand(&self.source, &environment).map_err(invalid_deploy))
+        if let (Some((rules, _)), Some(deployed)) = (&preview, deployed)
+            && !deployed.projects.contains_key(project)
+            && deployed.projects.keys().filter(|name| rules.of(name).is_some()).count() >= rules.count
+        {
+            return Ok(Err(invalid_deploy(vec![Problem::file(format!(
+                "There are {} previews already. Close a pull request, or raise count under [previews] in the cluster file.",
+                rules.count
+            ))])));
+        }
+        let own_names = names::naming(&state, Some(project))[project];
+        let expanded = environments::expand(&self.source, project, &environment, own_names, rules.as_ref());
+        Ok(expanded.map_err(invalid_deploy))
     }
 }
 
@@ -3715,7 +3853,7 @@ async fn dev_plan_project(
     Json(body): Json<ProjectSource>,
 ) -> Result<Response> {
     who.may(&name, Permission::See)?;
-    let source = match body.expanded(&name)? {
+    let source = match body.expanded(&state, &name).await? {
         Ok(source) => source,
         Err(refused) => return Ok(refused),
     };
@@ -3739,14 +3877,21 @@ async fn dev_plan_project(
     Ok(Json(json!({ "plan": plan })).into_response())
 }
 
-async fn dev_apply_project(
+pub(super) async fn dev_apply_project(
     State(state): State<AppState>,
     who: ProjectDeveloper,
     Path(name): Path<String>,
     Json(body): Json<ProjectSource>,
 ) -> Result<Response> {
     let repository = who.may(&name, Permission::Deploy)?;
-    let source = match body.expanded(&name)? {
+    let unchecked = match &who {
+        ProjectDeveloper::Caller(who) => skips_checks(who, body.skip_checks)?,
+        ProjectDeveloper::Workflow(_) if body.skip_checks => {
+            return Err(AppError::Api(StatusCode::FORBIDDEN, "checks_need_admin"));
+        }
+        ProjectDeveloper::Workflow(_) => false,
+    };
+    let source = match body.expanded(&state, &name).await? {
         Ok(source) => source,
         Err(refused) => return Ok(refused),
     };
@@ -3760,6 +3905,7 @@ async fn dev_apply_project(
         who.describe(),
         None,
         repository.as_ref(),
+        unchecked,
     )
     .await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
@@ -3777,7 +3923,7 @@ async fn dev_remove_project(
         return Err(refused(who, Permission::Deploy));
     }
     let repository = who.may(&name, Permission::Deploy)?;
-    crate::deploy::run::release_project(&state, &name, None, who.describe(), None, repository.as_ref())
+    crate::deploy::run::release_project(&state, &name, None, who.describe(), None, repository.as_ref(), false)
         .await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     Ok(Json(project_json(&current, &name)).into_response())

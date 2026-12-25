@@ -170,6 +170,16 @@ impl Sender {
     }
 }
 
+/// Sends one thing to an OpenTelemetry address, with the secrets that its headers name.
+pub async fn deliver(node: &Node, to: &Send, body: &Value) -> Result<(), String> {
+    let headers = headers(node, to).await?;
+    let http = innos::cloud::http_client(None)?;
+    match (Sender { http, accepted: true }).post(to, &headers, body).await {
+        Answer::Taken => Ok(()),
+        Answer::Refused(why) | Answer::Failed(why) => Err(why),
+    }
+}
+
 async fn headers(node: &Node, to: &Send) -> Result<Vec<(String, String)>, String> {
     let mut secrets = BTreeMap::new();
     for name in to.secrets() {

@@ -32,6 +32,8 @@ mod logs;
 pub mod policies;
 pub mod policy;
 mod runs;
+pub(crate) mod subnets;
+pub(crate) mod together;
 
 pub use backups::{Backup, Kind as BackupKind, RemoteBackup};
 pub use found::Others;
@@ -52,6 +54,7 @@ pub const PREFIX: &str = "innos-";
 const COMPOSE_FILE: &str = "compose.yaml";
 const CLOSED_FILE: &str = "innos.closed.yaml";
 const MESH_FILE: &str = "innos.mesh.yaml";
+const SUBNETS_FILE: &str = "innos.subnets.yaml";
 pub const MESH_NETWORK: &str = "innos-mesh";
 pub const SERVICE_NETWORK: &str = "innos-svc-";
 pub const CUT_NETWORK: &str = "innos-cut-";
@@ -62,11 +65,13 @@ const REGISTRY_DIR: &str = "innos.docker";
 const MIN_FREE: u64 = 2_000_000_000;
 const PORT_HELD_FOR: Duration = Duration::from_secs(10 * 60);
 const SETTLE_POLL: Duration = Duration::from_secs(2);
+const NAMES_WITHIN: Duration = Duration::from_secs(30);
 const PORTS: [std::ops::RangeInclusive<u16>; 2] = [8080..=8099, 20000..=29999];
 const PROJECT_LABEL: &str = "com.docker.compose.project";
 const TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const COPY_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
+const PROCESSORS_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize)]
 pub struct Service {
@@ -132,12 +137,16 @@ pub struct Services {
     follows: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Followed>>>>>,
     reserved: Mutex<HashMap<u16, (String, Instant)>>,
     making_mesh: tokio::sync::Mutex<()>,
+    /// Chosen for networks that Docker hasn't made yet.
+    subnets: tokio::sync::Mutex<BTreeMap<String, subnets::Subnet>>,
+    pub meshed: tokio::sync::watch::Sender<u64>,
     given_up: Mutex<HashSet<String>>,
     turns: AtomicUsize,
     seen: Mutex<HashMap<String, (Instant, Vec<(std::net::IpAddr, bool)>)>>,
     pub leases: crate::lease::Leases,
     runs: runs::Runs,
     pub logbook: Arc<crate::logbook::Logbook>,
+    pub uses: crate::wake::Uses,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -188,10 +197,11 @@ fn health_of(status: &str) -> &'static str {
 
 fn status(containers: &[Container]) -> &'static str {
     let running = containers.iter().filter(|c| c.state == "running").count();
+    let done = containers.iter().filter(|c| together::finished(c)).count();
     match running {
         _ if containers.is_empty() => "not_created",
         0 => "stopped",
-        n if n == containers.len() => "running",
+        n if n + done == containers.len() => "running",
         _ => "partial",
     }
 }
@@ -221,6 +231,26 @@ fn closed_ports(config: &Value) -> Result<String> {
         parts = "services: {}\n".into();
     }
     Ok(parts)
+}
+
+enum New {
+    Scaled(String, usize),
+    Groups(Vec<Vec<String>>),
+}
+
+pub struct Joined {
+    pub ip: Option<IpAddr>,
+    pub aliases: BTreeSet<String>,
+}
+
+async fn forget_overlays(dir: &Path) -> Result<()> {
+    for file in [CLOSED_FILE, MESH_FILE, SUBNETS_FILE] {
+        let file = dir.join(file);
+        if fs::try_exists(&file).await? {
+            fs::remove_file(&file).await?;
+        }
+    }
+    Ok(())
 }
 
 pub fn service_network(name: &str) -> String {
@@ -304,7 +334,7 @@ fn ready(containers: &[Container]) -> bool {
 }
 
 fn same_ports(containers: &[Container], port: u16) -> Vec<u16> {
-    let part = |c: &Container| c.labels.get("com.docker.compose.service").cloned();
+    let part = |c: &Container| c.labels.get(together::COPY).or(c.labels.get(together::PART)).cloned();
     let offered = containers.iter().find_map(|c| {
         let open = c.ports.iter().find(|p| p.public == Some(port))?;
         Some((part(c), open.private))
@@ -378,8 +408,11 @@ impl Services {
             follows: Mutex::default(),
             reserved: Mutex::default(),
             making_mesh: tokio::sync::Mutex::default(),
+            subnets: tokio::sync::Mutex::default(),
+            meshed: tokio::sync::watch::Sender::new(0),
             given_up: Mutex::default(),
             turns: AtomicUsize::default(),
+            uses: crate::wake::Uses::default(),
             seen: Mutex::default(),
             leases: crate::lease::Leases::default(),
             dir,
@@ -456,6 +489,7 @@ impl Services {
                 seen = states;
                 innos::changes::emit(&["services", "deploy"]);
             }
+            self.rejoin(&containers).await;
             well.retain(|id| containers.iter().any(|c| &c.id == id && c.state == "running"));
             well.extend(containers.iter().filter(|c| c.status.contains("(healthy)")).map(|c| c.id.clone()));
             let unhealthy: Vec<(String, String)> = containers
@@ -707,6 +741,20 @@ impl Services {
             &["exec", "-T", crate::databases::SERVICE, "sh", "-c", script],
         )
         .await
+    }
+
+    pub async fn wait_for_database(&self, name: &str, database: &crate::databases::Database) -> bool {
+        let ready = database.ready_script();
+        let started = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.database_exec(name, &ready).await.is_ok() {
+                return true;
+            }
+            if started.elapsed() > Duration::from_secs(300) {
+                return false;
+            }
+        }
     }
 
     async fn generation(&self, name: &str) -> Option<u64> {
@@ -1216,18 +1264,10 @@ impl Services {
                 {
                     copied?;
                 }
-                let ready = database.ready_script();
-                let started = Instant::now();
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if self.database_exec(name, &ready).await.is_ok() {
-                        break;
-                    }
-                    if started.elapsed() > Duration::from_secs(300) {
-                        return Err(crate::failed::compose(
-                            "the database didn't come back after copying".into(),
-                        ));
-                    }
+                if !self.wait_for_database(name, database).await {
+                    return Err(crate::failed::compose(
+                        "the database didn't come back after copying".into(),
+                    ));
                 }
                 self.database_exec(name, &then).await?;
             }
@@ -1489,6 +1529,32 @@ impl Services {
         Ok(())
     }
 
+    /// The processors an image was made for, or nothing when its registry doesn't say.
+    pub(crate) async fn processors(
+        &self,
+        image: &str,
+        login: Option<(String, String)>,
+    ) -> Option<BTreeSet<String>> {
+        let lookup = Lookup {
+            program: self.program.clone(),
+            socket: self.docker.socket.clone(),
+        };
+        let Some((server, auth)) = login else {
+            return lookup.processors(image, None).await;
+        };
+        let config = std::env::temp_dir().join(format!("innos-docker-{}", uuid::Uuid::new_v4().simple()));
+        let auths = json!({ "auths": { server: { "auth": auth } } }).to_string();
+        let found = match write_login(&config, &auths).await {
+            Ok(()) => lookup.processors(image, Some(&config)).await,
+            Err(error) => {
+                tracing::debug!(%error, "signing in to a registry");
+                None
+            }
+        };
+        let _ = fs::remove_dir_all(&config).await;
+        found
+    }
+
     async fn layer_sizes(&self, name: &str) -> HashMap<String, u64> {
         let Ok(arch) = self.docker.arch().await else {
             return HashMap::new();
@@ -1618,6 +1684,7 @@ impl Services {
                 .unwrap_or_else(|| container.names.first().cloned().unwrap_or_default());
             serde_json::json!({
                 "container": part,
+                "beside": container.beside,
                 "state": container.state,
                 "status": container.status,
                 "cpu_percent": stats.as_ref().and_then(cpu_percent),
@@ -1636,7 +1703,7 @@ impl Services {
         gauge: &crate::deploy::gauge::Gauge,
     ) -> Result<Vec<Option<f64>>> {
         let mut copies = self.containers_of(name).await?;
-        copies.retain(|c| c.state == "running");
+        copies.retain(|c| c.state == "running" && c.beside.is_none());
         let asked = copies.iter().map(|copy| async {
             let address = std::net::SocketAddr::new(crate::probe::address(copy)?, gauge.port);
             crate::deploy::gauge::ask(address, gauge).await
@@ -1668,21 +1735,48 @@ impl Services {
         result
     }
 
-    async fn serving(&self, name: &str, compose: &str) -> Result<Option<(String, Vec<String>)>> {
+    async fn serving(&self, name: &str, compose: &str) -> Result<Option<(New, Vec<together::Copied>)>> {
         let config: Value = serde_json::from_str(compose).unwrap_or_default();
-        let parts = config["services"].as_object();
-        let Some((part, _)) = parts.filter(|p| p.len() == 1).and_then(|p| p.iter().next()) else {
-            return Ok(None);
+        let groups = together::groups(name, &config);
+        let only = config["services"].as_object().filter(|p| p.len() == 1).and_then(|p| p.keys().next());
+        let new = match only {
+            _ if !groups.is_empty() => New::Groups(groups),
+            Some(part) => New::Scaled(part.clone(), scale_of(compose).map_or(1, |(_, copies)| copies)),
+            None => return Ok(None),
         };
-        if config.get("volumes").is_some_and(|v| !v.is_null()) {
+        if together::keeps_data(name, &config) {
             return Ok(None);
         }
+        let part = match &new {
+            New::Scaled(part, _) => part.as_str(),
+            New::Groups(_) => name,
+        };
         let old = self.containers_of(name).await?;
-        let serves = old.iter().any(|c| c.state == "running")
-            && old
-                .iter()
-                .all(|c| c.labels.get("com.docker.compose.service") == Some(part));
-        Ok(serves.then(|| (part.clone(), old.into_iter().map(|c| c.id).collect())))
+        let copied = together::copied(name, part, &old).filter(|_| old.iter().any(|c| c.state == "running"));
+        Ok(copied.map(|old| (new, old)))
+    }
+
+    async fn retire(&self, name: &str, copies: Vec<together::Copied>) -> Result<()> {
+        self.keeping_logs(name, async {
+            let ids: Vec<&str> = copies.iter().flat_map(|c| &c.ids).map(String::as_str).collect();
+            self.docker(&[&["stop"], &ids[..]].concat()).await?;
+            self.docker(&[&["rm"], &ids[..]].concat()).await.map(drop)
+        })
+        .await
+    }
+
+    async fn scale_groups(&self, name: &str, groups: &[Vec<String>], old: Vec<together::Copied>) -> Result<()> {
+        let (stay, go): (Vec<_>, Vec<_>) =
+            old.into_iter().partition(|copy| groups.iter().any(|group| group[0] == copy.part));
+        if !go.is_empty() {
+            self.retire(name, go).await?;
+        }
+        let new = groups.iter().filter(|group| !stay.iter().any(|copy| copy.part == group[0]));
+        let parts: Vec<&str> = new.flatten().map(String::as_str).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        self.compose(name, &[&["up", "--detach", "--no-recreate"], &parts[..]].concat()).await
     }
 
     async fn containers_of(&self, name: &str) -> Result<Vec<Container>> {
@@ -1696,10 +1790,13 @@ impl Services {
         &self,
         job: &Running,
         name: &str,
-        part: &str,
-        mut old: Vec<String>,
-        copies: usize,
+        new: &New,
+        mut old: Vec<together::Copied>,
     ) -> Result<()> {
+        let copies = match new {
+            New::Scaled(_, copies) => *copies,
+            New::Groups(groups) => groups.len(),
+        };
         let mut fresh = 0;
         while fresh < copies {
             let more = match old.is_empty() {
@@ -1708,12 +1805,21 @@ impl Services {
             };
             let before: Vec<String> =
                 self.containers_of(name).await?.into_iter().map(|c| c.id).collect();
-            let scale = format!("{part}={}", old.len() + fresh + more);
-            let started = self
-                .compose(name, &["up", "--detach", "--no-recreate", "--scale", &scale, part])
-                .await;
+            let up = ["up", "--detach", "--no-recreate"];
+            let started = match new {
+                New::Scaled(part, _) => {
+                    let staying = old.iter().filter(|copy| copy.part == *part).count();
+                    let scale = format!("{part}={}", staying + fresh + more);
+                    self.compose(name, &[&up[..], &["--scale", &scale, part]].concat()).await
+                }
+                New::Groups(groups) => {
+                    let parts = groups[fresh..fresh + more].iter().flatten().map(String::as_str);
+                    self.compose(name, &up.into_iter().chain(parts).collect::<Vec<_>>()).await
+                }
+            };
+            let staying: Vec<String> = old.iter().flat_map(|copy| copy.ids.clone()).collect();
             let settled = match started {
-                Ok(()) => self.settle_without(job, name, &old).await,
+                Ok(()) => self.settle_without(job, name, &staying).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = settled {
@@ -1737,12 +1843,7 @@ impl Services {
                 continue;
             }
             job.step("stopping the old copy");
-            self.keeping_logs(name, async {
-                let ids = done.iter().map(String::as_str);
-                self.docker(&["stop"].into_iter().chain(ids.clone()).collect::<Vec<_>>()).await?;
-                self.docker(&["rm"].into_iter().chain(ids).collect::<Vec<_>>()).await.map(drop)
-            })
-            .await?;
+            self.retire(name, done).await?;
         }
         Ok(())
     }
@@ -1779,13 +1880,19 @@ impl Services {
             Some(raise) => self.upgrade_postgres(job, name, &previous, &raise).await?,
             None => false,
         };
+        let fitted = together::fit(name, &previous, compose);
+        let scales = fitted.as_ref().map_or_else(|| only_scales(&previous, compose), |fitted| fitted.scales);
+        let compose = fitted.as_ref().map_or(compose, |fitted| &fitted.compose);
         write_private(&path, compose).await?;
         let applied = async {
-            self.compose(name, &["config", "--quiet"]).await?;
+            self.check_compose(name, &dir).await?;
             self.match_mode(name, &dir).await?;
-            if only_scales(&previous, compose) && self.serving(name, compose).await?.is_some() {
+            if scales && let Some((new, old)) = self.serving(name, compose).await? {
                 job.step("starting");
-                self.compose(name, &["up", "--detach", "--no-recreate"]).await?;
+                match new {
+                    New::Groups(groups) => self.scale_groups(name, &groups, old).await?,
+                    New::Scaled(..) => self.compose(name, &["up", "--detach", "--no-recreate"]).await?,
+                }
                 return self.settle(job, name).await;
             }
             self.download(job, name).await?;
@@ -1794,9 +1901,8 @@ impl Services {
                 true => self.serving(name, compose).await?,
                 false => None,
             };
-            if let Some((part, old)) = old {
-                let copies = scale_of(compose).map_or(1, |(_, copies)| copies);
-                return self.surge(job, name, &part, old, copies).await;
+            if let Some((new, old)) = old {
+                return self.surge(job, name, &new, old).await;
             }
             self.compose(name, &["up", "--detach", "--build", "--remove-orphans"])
                 .await?;
@@ -1823,6 +1929,9 @@ impl Services {
                 tracing::warn!(%error, service = name, "putting the previous version back");
             }
         }
+        let kept = if applied.is_ok() || raised { compose } else { &previous };
+        let kept: Value = serde_json::from_str(kept).unwrap_or_default();
+        self.forget_scratch(name, &kept).await;
         applied
     }
 
@@ -1935,7 +2044,7 @@ impl Services {
         fs::rename(&current, &previous).await?;
         let switched = async {
             write_private(&current, &compose).await?;
-            self.compose(name, &["config", "--quiet"]).await?;
+            self.check_compose(name, &dir).await?;
             self.contained(name).await?;
             self.match_mode(name, &dir).await?;
             self.download(job, name).await?;
@@ -2029,6 +2138,7 @@ impl Services {
                     tracing::warn!(%error, service = name, volume, "deleting a volume");
                 }
             }
+            self.forget_scratch(name, &Value::Null).await;
             self.forget_network(name).await;
             fs::remove_dir_all(&dir).await?;
             if delete_volumes {
@@ -2059,11 +2169,37 @@ impl Services {
             } else {
                 "starting"
             });
+            let config = self.config(name).await?;
+            if action == "restart" && together::any_first(&config) {
+                let parts = together::lasting_parts(&config);
+                let parts = parts.iter().map(String::as_str);
+                return self.compose(name, &["restart"].into_iter().chain(parts).collect::<Vec<_>>()).await;
+            }
             self.compose(name, args).await
         }
         .await;
         job.finish(&result);
         result
+    }
+
+    /// Starts a service whose containers couldn't start with the server.
+    pub async fn start_stopped(&self, name: &str) -> Result<()> {
+        let found = self.containers_of(name).await?;
+        if found.is_empty() || found.iter().any(|c| c.state == "running") {
+            return Ok(());
+        }
+        let job = self.begin(name, "start")?;
+        self.action(job, name, "start").await
+    }
+
+    /// Sends a signal to every running copy, but not to the containers beside them.
+    pub async fn signal(&self, name: &str, signal: &str) -> Result<()> {
+        for copy in self.containers_of(name).await? {
+            if copy.state == "running" && !copy.labels.contains_key(together::WITH) {
+                self.docker(&["kill", "--signal", signal, &copy.id]).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn contained(&self, name: &str) -> Result<()> {
@@ -2081,52 +2217,81 @@ impl Services {
         })
     }
 
+    /// The other files can name parts that a new compose file doesn't have any more.
+    async fn check_compose(&self, name: &str, dir: &Path) -> Result<()> {
+        forget_overlays(dir).await?;
+        self.compose(name, &["config", "--quiet"]).await
+    }
+
     async fn match_mode(&self, name: &str, dir: &Path) -> Result<()> {
         self.give_gpus(dir).await?;
         let path = dir.join(CLOSED_FILE);
         let mesh = dir.join(MESH_FILE);
-        for file in [&path, &mesh] {
-            if fs::try_exists(file).await? {
-                fs::remove_file(file).await?;
-            }
-        }
+        forget_overlays(dir).await?;
         let meshed = self.store.deployed().await?.iter().any(|d| d.name == name);
         let closed = self.closed(name).await?;
-        if !closed && !meshed {
-            return Ok(());
-        }
         let config = self
             .compose_output(name, &["config", "--format", "json"])
-            .await?;
-        let config: Value = serde_json::from_slice(&config).map_err(AppError::internal)?;
+            .await
+            .and_then(|config| serde_json::from_slice::<Value>(&config).map_err(AppError::internal));
+        let config = match config {
+            Err(_) if !closed && !meshed => return Ok(()),
+            config => config?,
+        };
+        if let Some(subnets) = self.subnet_overlay(&config).await {
+            write_private(&dir.join(SUBNETS_FILE), &subnets).await?;
+        }
         if closed {
             write_private(&path, &closed_ports(&config)?).await?;
         }
         let cut = network_of(name, true);
+        let mut made = false;
         if meshed && !config["networks"][&cut].is_null() {
             self.mesh_network().await?;
-            return self.make_network(&cut).await;
-        }
-        let network = service_network(name);
-        if meshed && let Some(overlay) = mesh_overlay(&config, &network) {
+            made = self.make_network(&cut).await?;
+        } else if meshed && let Some(overlay) = mesh_overlay(&config, &service_network(name)) {
             self.mesh_network().await?;
-            self.make_network(&network).await?;
+            made = self.make_network(&service_network(name)).await?;
             write_private(&mesh, &overlay).await?;
+        }
+        if made && together::any_first(&config) {
+            self.wait_for_names().await;
         }
         Ok(())
     }
 
-    /// Docker lets nothing out of an internal network, and keeps it that way while innos is stopped.
-    pub(crate) async fn make_network(&self, network: &str) -> Result<()> {
+    /// A container that runs first often needs a database right away, and a new network has no names in it yet.
+    async fn wait_for_names(&self) {
+        let mut rounds = self.meshed.subscribe();
+        let _ = timeout(NAMES_WITHIN, async {
+            for _ in 0..2 {
+                if rounds.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Whether it had to be made. Docker lets nothing out of an internal network, and keeps it that way while innos is stopped.
+    pub(crate) async fn make_network(&self, network: &str) -> Result<bool> {
         if self.docker(&["network", "inspect", network]).await.is_ok() {
-            return Ok(());
+            return Ok(false);
         }
         let mut args = vec!["network", "create", "--driver", "bridge"];
         if network.starts_with(CUT_NETWORK) {
             args.push("--internal");
         }
+        let subnet = self.subnets_for(&[network]).await.remove(network).map(|subnet| subnet.to_string());
+        if let Some(subnet) = &subnet {
+            let chosen = [&args[..], &["--subnet", subnet, network]].concat();
+            match self.docker(&chosen).await {
+                Ok(_) => return Ok(true),
+                Err(error) => tracing::warn!(%error, network, subnet, "letting Docker choose a network's addresses"),
+            }
+        }
         args.push(network);
-        self.docker(&args).await.map(drop)
+        self.docker(&args).await.map(|_| true)
     }
 
     pub async fn mesh_network(&self) -> Result<String> {
@@ -2150,15 +2315,19 @@ impl Services {
         Ok(gateway(found))
     }
 
-    pub async fn networks_of(&self, container: &str) -> Result<BTreeMap<String, Option<IpAddr>>> {
+    pub async fn networks_of(&self, container: &str) -> Result<BTreeMap<String, Joined>> {
         let inspected = self.docker.inspect(container).await?;
         Ok(inspected["NetworkSettings"]["Networks"]
             .as_object()
             .into_iter()
             .flatten()
             .map(|(name, network)| {
-                let ip = network["IPAddress"].as_str().and_then(|ip| ip.parse().ok());
-                (name.clone(), ip)
+                let aliases = network["Aliases"].as_array().into_iter().flatten();
+                let joined = Joined {
+                    ip: network["IPAddress"].as_str().and_then(|ip| ip.parse().ok()),
+                    aliases: aliases.filter_map(|alias| alias.as_str().map(str::to_owned)).collect(),
+                };
+                (name.clone(), joined)
             })
             .collect())
     }
@@ -2340,7 +2509,18 @@ impl Services {
     }
 
     async fn compose(&self, name: &str, args: &[&str]) -> Result<()> {
-        let run = async { self.compose_output(name, args).await.map(drop) };
+        let run = async {
+            match self.compose_output(name, args).await {
+                Err(error) if error.to_string().contains("didn't complete successfully") => {
+                    let logs = self.compose_output(name, &["logs", "--no-color", "--tail", "30"]).await;
+                    let logs = logs.map(|out| String::from_utf8_lossy(&out).trim().to_owned()).unwrap_or_default();
+                    Err(crate::failed::compose(format!(
+                        "A container that runs before {name} failed, so {name} didn't start.\n\n{logs}"
+                    )))
+                }
+                done => done.map(drop),
+            }
+        };
         match args.first() {
             Some(&("up" | "down")) => self.keeping_logs(name, run).await,
             _ => run.await,
@@ -2394,11 +2574,16 @@ impl Services {
         if fs::try_exists(&closed).await? {
             command.arg("--file").arg(&closed);
         }
-        for file in [MESH_FILE, gpus::FILE] {
-            let file = dir.join(file);
-            if fs::try_exists(&file).await? {
-                command.arg("--file").arg(&file);
-            }
+        let mesh = dir.join(MESH_FILE);
+        if fs::try_exists(&mesh).await? {
+            command.arg("--file").arg(&mesh);
+        }
+        let subnets = dir.join(SUBNETS_FILE);
+        if fs::try_exists(&subnets).await? {
+            command.arg("--file").arg(&subnets);
+        }
+        if gpus::matches(&dir).await {
+            command.arg("--file").arg(dir.join(gpus::FILE));
         }
         command.args(args);
         let login = registry_login(&dir).await?;
@@ -2488,7 +2673,21 @@ impl Lookup {
     async fn manifest(&self, reference: &str) -> Option<Value> {
         let mut command = Command::new(&self.program);
         command.args(["manifest", "inspect", reference]);
-        let output = timeout(MANIFEST_TIMEOUT, docker_env(command, &self.socket).output())
+        self.answer(command, MANIFEST_TIMEOUT).await
+    }
+
+    async fn processors(&self, image: &str, config: Option<&Path>) -> Option<BTreeSet<String>> {
+        let mut command = Command::new(&self.program);
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
+        }
+        command.args(["manifest", "inspect", "--verbose", image]);
+        let found = processors_in(&self.answer(command, PROCESSORS_TIMEOUT).await?);
+        (!found.is_empty()).then_some(found)
+    }
+
+    async fn answer(&self, command: Command, within: Duration) -> Option<Value> {
+        let output = timeout(within, docker_env(command, &self.socket).output())
             .await
             .ok()?
             .ok()?;
@@ -2500,37 +2699,65 @@ impl Lookup {
     }
 }
 
+fn processors_in(found: &Value) -> BTreeSet<String> {
+    let each = found.as_array().map_or(std::slice::from_ref(found), Vec::as_slice);
+    each.iter()
+        .map(|one| &one["Descriptor"]["platform"])
+        .filter(|platform| platform["os"] == "linux")
+        .filter_map(|platform| platform["architecture"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn reads_the_processors_an_image_is_made_for() {
+    let made = |os: &str, arch: &str| json!({ "Descriptor": { "platform": { "os": os, "architecture": arch } } });
+    let several = json!([made("linux", "arm64"), made("windows", "amd64"), made("unknown", "unknown")]);
+    assert_eq!(processors_in(&several), BTreeSet::from(["arm64".to_owned()]));
+    assert_eq!(processors_in(&made("linux", "amd64")), BTreeSet::from(["amd64".to_owned()]));
+    assert!(processors_in(&json!({})).is_empty());
+}
+
 async fn registry_login(dir: &Path) -> Result<Option<PathBuf>> {
     let config = dir.join(REGISTRY_DIR);
     let compose = fs::read_to_string(dir.join(COMPOSE_FILE))
         .await
         .unwrap_or_default();
-    let login = compose
+    let logins = compose
         .contains(crate::deploy::container::REGISTRY_KEY)
         .then(|| serde_json::from_str::<Value>(&compose).ok())
         .flatten()
-        .and_then(|compose| {
-            let login = &compose[crate::deploy::container::REGISTRY_KEY];
-            Some((
-                login["server"].as_str()?.to_owned(),
-                login["auth"].as_str()?.to_owned(),
-            ))
-        });
-    let Some((server, auth)) = login else {
+        .map(|mut compose| match compose[crate::deploy::container::REGISTRY_KEY].take() {
+            Value::Array(logins) => logins,
+            login => vec![login],
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|login| {
+            let auth = json!({ "auth": login["auth"].as_str()? });
+            Some((login["server"].as_str()?.to_owned(), auth))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    if logins.is_empty() {
         if fs::try_exists(&config).await? {
             fs::remove_dir_all(&config).await?;
         }
         return Ok(None);
-    };
-    let wanted = json!({ "auths": { server: { "auth": auth } } }).to_string();
+    }
+    let wanted = json!({ "auths": logins }).to_string();
     let file = config.join("config.json");
     if fs::read_to_string(&file).await.ok().as_deref() != Some(wanted.as_str()) {
-        fs::create_dir_all(&config).await?;
-        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700)).await?;
-        let _ = fs::remove_file(&file).await;
-        write_private(&file, &wanted).await?;
+        write_login(&config, &wanted).await?;
     }
     Ok(Some(config))
+}
+
+async fn write_login(config: &Path, auths: &str) -> io::Result<()> {
+    let file = config.join("config.json");
+    fs::create_dir_all(config).await?;
+    fs::set_permissions(config, std::os::unix::fs::PermissionsExt::from_mode(0o700)).await?;
+    let _ = fs::remove_file(&file).await;
+    write_private(&file, auths).await
 }
 
 async fn write_private(path: &Path, content: &str) -> io::Result<()> {

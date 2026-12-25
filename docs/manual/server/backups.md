@@ -38,7 +38,22 @@ Everything is encrypted before it leaves the server. When you connect the bucket
 
 ## If you lose everything
 
-Install innaticalOS on a new server and open **Settings > Backups**. Connect the same bucket with its access keys and your recovery key. Your services are listed, and you can restore them one at a time or choose **Restore everything missing**.
+Install innaticalOS on a new server and open **Settings > Backups**. Connect the same bucket with its access keys and your recovery key. Then choose how much you want back.
+
+**Bring back a cluster** brings back all of it. The bucket has a copy of your people, roles, secrets, developer tokens, certificates and deploy file, saved within about a minute of a change. They come back first, then the data of every service, and then everything is started. Databases come back with the last changes that reached the bucket. The new cluster can have more or fewer servers than the old one, but add them before you start, and don't deploy anything yourself first.
+
+You keep the password you just set. Everyone else signs in with the one they had. If a service's data can't be restored, nothing is started, and you can try again or go on without that data.
+
+From the [command line](command-line.md) it looks like this:
+
+```sh
+inn os backups offsite clusters
+inn os backups offsite restore-cluster
+```
+
+Some things belong to the old servers, so you set them up again: the link to innaticalCloud, Tailscale, which servers are entries, server labels, synced folders and people's home folders. The audit log isn't in the copy. Data on [cloud disks](deploy-file.md#cloud-disks) isn't restored from the bucket, because those disks outlive your servers and are attached again.
+
+**Restore from the bucket** only brings back services. You can restore them one at a time or choose **Restore everything missing**.
 
 Try this once before you need it, on any spare machine. Restore a single service, look at it, and delete it again. It takes a few minutes, and afterwards you'll know that your recovery key is the right one.
 

@@ -17,11 +17,40 @@ pub enum Disks {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Checks a disk provider by making a 1 GB disk, attaching it to a server and deleting it again
+    Try {
+        provider: String,
+        /// The server to attach it to
+        #[arg(long)]
+        on: String,
+    },
 }
 
 pub async fn run(server: &Server, command: Option<Disks>, json: bool) -> Result<()> {
+    let command = command.unwrap_or(Disks::List);
+    if let Disks::Try { provider, on } = command {
+        let tried = server.try_disk_provider(&provider, &on).await?;
+        if json {
+            return show::json(&tried);
+        }
+        let mut wrong = 0;
+        for step in &tried.steps {
+            match &step.problem {
+                None => done(&step.what),
+                Some(problem) => {
+                    wrong += 1;
+                    println!("{} {}\n  {problem}", accent("✗"), step.what);
+                }
+            }
+        }
+        match wrong {
+            0 => return Ok(()),
+            _ => bail!("{provider} got {wrong} of {} steps wrong", tried.steps.len()),
+        }
+    }
     let disks = server.disks().await?;
-    match command.unwrap_or(Disks::List) {
+    match command {
+        Disks::Try { .. } => {}
         Disks::List => {
             if json {
                 return show::json(&disks);

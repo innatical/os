@@ -261,7 +261,7 @@ impl Render for GroupPage {
                                     div()
                                         .truncate()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(item.name.clone()),
+                                        .child(item.label()),
                                 )
                                 .when(many, |el| el.child(kind_badge(&item.kind, &theme))),
                         )

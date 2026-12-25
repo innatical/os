@@ -403,6 +403,19 @@ impl Api {
             .await
     }
 
+    pub async fn saved_clusters(&self) -> Result<SavedClusters> {
+        self.get("/backups/offsite/clusters").await
+    }
+
+    /// `anyway` starts it even when a service's data couldn't be restored.
+    pub async fn restore_cluster(&self, id: &str, anyway: bool) -> Result<serde_json::Value> {
+        self.post(
+            "/backups/offsite/restore-cluster",
+            serde_json::json!({ "id": id, "anyway": anyway }),
+        )
+        .await
+    }
+
     pub async fn edition(&self) -> Result<EditionState> {
         self.get("/edition").await
     }

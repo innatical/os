@@ -40,8 +40,13 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::{
     cluster::{Certificate, Keys, TRAFFIC_KEY, TrafficChange, TrafficState, certificate_context},
+    certificates,
     deploy::{Spec, address, rollout::Split},
-    dns, mesh,
+    dns,
+    identity::Published,
+    mesh,
+    traces::{Asked, Tracer},
+    visitors::{self, Door, Visit},
 };
 use innos::error::{AppError, Result};
 
@@ -124,6 +129,10 @@ pub struct Front {
     pointed: Mutex<HashMap<String, Instant>>,
     busy: AtomicBool,
     cloudflare: Arc<crate::cloudflare::Ranges>,
+    pub door: Door,
+    pub own: RwLock<BTreeMap<String, certificates::Own>>,
+    identity: RwLock<Option<Published>>,
+    pub traces: Tracer,
 }
 
 impl std::fmt::Debug for Front {
@@ -217,16 +226,18 @@ impl Front {
         count(&self.failures, service, now);
     }
 
-    pub fn rate(&self, service: &str) -> f64 {
-        rate_at(&self.hits, service, Instant::now())
+    /// Requests and failures from the last `within`, still as a rate over the usual time.
+    pub fn answers(&self, service: &str, within: Duration) -> (f64, f64) {
+        let now = Instant::now();
+        let over = within.min(RATE_OVER);
+        (rate_at(&self.hits, service, over, now), rate_at(&self.failures, service, over, now))
     }
-
-    pub fn failing(&self, service: &str) -> f64 {
-        rate_at(&self.failures, service, Instant::now())
-    }
-
 
     fn cert(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        let own = self.own.read().unwrap();
+        if let Some(key) = by_host(host, |name| own.get(name)).and_then(|own| own.key.clone()) {
+            return Some(key);
+        }
         let certs = self.certs.read().unwrap();
         by_host(host, |name| certs.get(name)).map(|(_, key)| key.clone())
     }
@@ -282,14 +293,14 @@ fn count(hits: &Hits, service: &str, now: Instant) {
     }
 }
 
-fn rate_at(hits: &Hits, service: &str, now: Instant) -> f64 {
+fn rate_at(hits: &Hits, service: &str, within: Duration, now: Instant) -> f64 {
     let hits = hits.lock().unwrap();
     let recent = hits.get(service).into_iter().flatten();
-    let count: f64 = recent
-        .filter(|(at, _)| now.duration_since(*at) <= RATE_OVER)
-        .map(|(_, count)| f64::from(*count))
-        .sum();
-    count / RATE_OVER.as_secs_f64()
+    let count: u32 = recent
+        .filter(|(at, _)| now.duration_since(*at) <= within)
+        .map(|(_, count)| *count)
+        .fold(0, u32::saturating_add);
+    f64::from(count) / RATE_OVER.as_secs_f64()
 }
 
 fn by_host<'a, T>(host: &str, get: impl Fn(&str) -> Option<&'a T>) -> Option<&'a T> {
@@ -336,7 +347,7 @@ pub fn tls_config(front: Arc<Front>) -> Arc<ServerConfig> {
     Arc::new(config)
 }
 
-fn certified(chain: &str, key: &str) -> Option<Arc<CertifiedKey>> {
+pub(crate) fn certified(chain: &str, key: &str) -> Option<Arc<CertifiedKey>> {
     let chain = CertificateDer::pem_slice_iter(chain.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()?;
@@ -443,9 +454,29 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     }
     let domains: Vec<String> = routes
         .keys()
-        .filter(|host| spec.tunnel_for(host).is_none())
+        .filter(|host| spec.tunnel_for(host).is_none() && !spec.brings_certificate(host))
+        .chain(&spec.identity)
         .cloned()
         .collect();
+    let readable = !matches!(reading, crate::deploy::Reading::Unreadable);
+    if readable {
+        let key = match spec.signs_in() {
+            true => server.vaults.server_secret(visitors::KEY).await.ok().flatten(),
+            false => None,
+        };
+        front.door.set(&spec, key);
+        front.traces.set(spec.traces.as_ref());
+        let had = front.identity.read().unwrap().clone();
+        let identity = crate::identity::published(server, &spec, had.as_ref()).await;
+        *front.identity.write().unwrap() = identity;
+        let before = front.own.read().unwrap().clone();
+        let own = certificates::load(server, &spec, &before).await;
+        *front.own.write().unwrap() = own.clone();
+        let warned = !own.is_empty() || !before.is_empty();
+        if warned && server.cluster.leading().await {
+            certificates::warn(server, &own).await;
+        }
+    }
     *front.routes.write().unwrap() = routes;
     refresh_certs(front, &traffic, &keys);
 
@@ -492,8 +523,9 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     if !public {
         front.set_problem(None);
     }
-    if !matches!(reading, crate::deploy::Reading::Unreadable) {
+    if readable {
         listeners.ports.tick(server, &spec, public).await;
+        front.door.forget(&spec);
     }
 
     let tunnel = role.and(traffic.tunnel.clone());
@@ -831,6 +863,18 @@ async fn handle(
     let Some(host) = host_of(&request) else {
         return page(StatusCode::BAD_REQUEST, "No host");
     };
+    if kind != Kind::Plain
+        && let Some(identity) = front.identity.read().unwrap().as_ref().filter(|identity| identity.domain == host)
+    {
+        return match identity.answer(&path) {
+            Some(text) => Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .body(Body::from(text.to_owned()))
+                .unwrap_or_default(),
+            None => page(StatusCode::NOT_FOUND, "There's nothing here."),
+        };
+    }
     let route = match front.route(&host, &path) {
         Ok(route) => route,
         Err(StatusCode::BAD_REQUEST) => {
@@ -852,6 +896,16 @@ async fn handle(
     }
     let peer = client.ip().to_canonical();
     let (visitor, cloudflare) = visitor(kind, &front.cloudflare, peer, request.headers());
+    let secure = kind != Kind::Plain;
+    let rules = front.door.rules(&route.service);
+    request.headers_mut().remove(visitors::USER);
+    if let Some(rules) = &rules {
+        let visit = Visit { service: &route.service, host: &host, ip: visitor, secure };
+        if let Some(answer) = front.door.meet(server, rules, &visit, &mut request).await {
+            return answer;
+        }
+    }
+    visitors::drop_ours(request.headers_mut());
     let route = route.for_visitor(visitor);
     let service = &route.service;
     front.hit(service, Instant::now());
@@ -861,7 +915,6 @@ async fn handle(
             &format!("{service} isn't running yet."),
         );
     };
-    let secure = kind != Kind::Plain;
     let to = To {
         server,
         front,
@@ -871,10 +924,19 @@ async fn handle(
         pool: format!("{service}:{port}:{:?}", route.server),
         upstreams,
     };
-    match to.forward(request, visitor, secure, cloudflare).await {
-        Ok(response) => {
+    let method = request.method().clone();
+    let asked = Asked { method: &method, path: &path, host: &host, service, secure };
+    let span = front.traces.start(request.headers_mut(), asked);
+    let forwarded = to.forward(request, visitor, secure, cloudflare).await;
+    let status = forwarded.as_ref().map_or(StatusCode::BAD_GATEWAY, Response::status);
+    front.traces.finish(span, status.as_u16());
+    match forwarded {
+        Ok(mut response) => {
             if response.status().is_server_error() {
                 front.fail(service, Instant::now());
+            }
+            if let Some(rules) = &rules {
+                rules.finish(response.headers_mut());
             }
             response
         }
@@ -1536,11 +1598,14 @@ mod tests {
                 front.hit("web", at(second));
             }
         }
-        assert_eq!(rate_at(&front.hits, "web", at(59)), 5.0);
-        assert_eq!(rate_at(&front.hits, "web", at(89)), 31.0 * 5.0 / 60.0);
-        assert_eq!(rate_at(&front.hits, "web", at(200)), 0.0);
-        assert_eq!(rate_at(&front.hits, "other", at(59)), 0.0);
-        assert_eq!(rate_at(&front.failures, "web", at(59)), 0.0);
+        let rate = |hits, service, second| rate_at(hits, service, RATE_OVER, at(second));
+        assert_eq!(rate(&front.hits, "web", 59), 5.0);
+        assert_eq!(rate(&front.hits, "web", 89), 31.0 * 5.0 / 60.0);
+        assert_eq!(rate(&front.hits, "web", 200), 0.0);
+        assert_eq!(rate(&front.hits, "other", 59), 0.0);
+        assert!(rate(&front.failures, "web", 59).is_sign_positive());
+        let just_now = rate_at(&front.hits, "web", Duration::from_secs(9), at(59));
+        assert_eq!(just_now, 10.0 * 5.0 / 60.0, "a new version isn't judged on what came before it");
     }
 
     #[test]

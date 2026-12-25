@@ -1,0 +1,344 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "innos cluster API",
+    "version": "1",
+    "description": "The part of the API that only changes by adding to it. New fields, events and routes can appear at any time, so ignore the ones you don't know. Times are seconds since 1970 unless they say otherwise."
+  },
+  "servers": [
+    { "url": "http://innos/api/v1", "description": "From a service with api in the deploy file" },
+    { "url": "https://{server}/api/v1", "description": "From outside, with a developer token", "variables": { "server": { "default": "cluster.example.com" } } }
+  ],
+  "security": [{ "token": [] }],
+  "paths": {
+    "/": {
+      "get": {
+        "summary": "Who the token belongs to and what it may do",
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Me" } } } } }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "This description",
+        "security": [],
+        "responses": { "200": { "description": "OK" } }
+      }
+    },
+    "/services": {
+      "get": {
+        "summary": "Services and databases, with where they run",
+        "description": "Needs see.",
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Service" } } } } } }
+      }
+    },
+    "/services/{service}": {
+      "parameters": [{ "$ref": "#/components/parameters/service" }],
+      "get": {
+        "summary": "One service or database",
+        "description": "Needs see.",
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Service" } } } },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/services/{service}/restart": {
+      "parameters": [{ "$ref": "#/components/parameters/service" }],
+      "post": {
+        "summary": "Restarts a service on every server it's on, one server after another",
+        "description": "Needs operate.",
+        "responses": { "204": { "description": "Restarted" }, "404": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/services/{service}/logs": {
+      "parameters": [{ "$ref": "#/components/parameters/service" }],
+      "get": {
+        "summary": "What a service logged, oldest first",
+        "description": "Needs logs.",
+        "parameters": [
+          { "name": "tail", "in": "query", "description": "How many of the newest lines", "schema": { "type": "integer", "default": 200 } },
+          { "name": "since", "in": "query", "description": "How far back, like 15m or 2026-12-24T10:00:00Z", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Line" } } } } } }
+      }
+    },
+    "/servers": {
+      "get": {
+        "summary": "The cluster's servers",
+        "description": "Needs see for the whole cluster.",
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Server" } } } } } }
+      }
+    },
+    "/jobs": {
+      "get": {
+        "summary": "The jobs in the deploy file",
+        "description": "Needs see.",
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Job" } } } } } }
+      }
+    },
+    "/jobs/{job}/runs": {
+      "parameters": [{ "$ref": "#/components/parameters/job" }],
+      "get": {
+        "summary": "The newest 100 runs of a job, newest first",
+        "description": "Needs see.",
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Run" } } } } } }
+      },
+      "post": {
+        "summary": "Starts a job",
+        "description": "Needs operate. The run waits in line if the job already has as many runs as it may have at once.",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Start" } } } },
+        "responses": {
+          "201": { "description": "Started", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Runs" } } } },
+          "200": { "description": "There was a run with this key already", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Runs" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/jobs/{job}/runs/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/job" },
+        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "summary": "One run of a job",
+        "description": "Needs see.",
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } } },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "summary": "Stops a run, or takes it out of the line",
+        "description": "Needs operate. A run that's going still says running until its container has stopped.",
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } } },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/deploys": {
+      "get": {
+        "summary": "The newest 30 deploys, newest first",
+        "description": "Needs see.",
+        "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Deploy" } } } } } }
+      }
+    },
+    "/projects/{project}": {
+      "parameters": [{ "name": "project", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "put": {
+        "summary": "Deploys a project",
+        "description": "Needs deploy. It answers once the deploy has started. Follow it with /deploys or /events.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Project" } } } },
+        "responses": {
+          "200": { "description": "Started", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Deploy" } } } },
+          "409": { "$ref": "#/components/responses/Error" },
+          "422": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "summary": "What happens in the cluster",
+        "description": "Needs see. With Accept: text/event-stream it's a stream of server-sent events that ends after 10 minutes. Connect again with Last-Event-ID to go on where it stopped, which browsers do by themselves. The cluster keeps the newest 10,000 events.",
+        "parameters": [
+          { "name": "after", "in": "query", "description": "The last event you've seen, or 0 for everything that's kept. Without it you only get what's new.", "schema": { "type": "integer" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 200, "maximum": 200 } },
+          { "name": "wait", "in": "query", "description": "How many seconds to wait for an event when there isn't one", "schema": { "type": "integer", "default": 0, "maximum": 30 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Events" } },
+              "text/event-stream": { "schema": { "$ref": "#/components/schemas/Event" } }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "token": { "type": "http", "scheme": "bearer" } },
+    "parameters": {
+      "service": { "name": "service", "in": "path", "required": true, "description": "The name /services gives it", "schema": { "type": "string" } },
+      "job": { "name": "job", "in": "path", "required": true, "description": "The name /jobs gives it", "schema": { "type": "string" } }
+    },
+    "responses": {
+      "Error": { "description": "It didn't work", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string", "description": "A code that stays the same" },
+          "detail": { "type": "string", "description": "What went wrong, for a person to read" },
+          "problems": { "type": "array", "description": "Mistakes in a deploy file", "items": { "type": "object" } }
+        }
+      },
+      "Me": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "everywhere": { "type": "array", "items": { "type": "string" }, "description": "What it may do in the whole cluster" },
+          "projects": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "What it may do in single projects" }
+        }
+      },
+      "Service": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "project": { "type": ["string", "null"] },
+          "kind": { "enum": ["service", "background", "database"] },
+          "image": { "type": ["string", "null"] },
+          "copies": { "type": "integer", "description": "How many copies should run" },
+          "domains": { "type": "array", "items": { "type": "string" } },
+          "servers": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceOn" } }
+        }
+      },
+      "ServiceOn": {
+        "type": "object",
+        "properties": {
+          "server": { "type": "string" },
+          "up": { "type": "boolean", "description": "Whether the server can be reached" },
+          "status": { "type": ["string", "null"] },
+          "running": { "type": "integer", "description": "How many copies run there" }
+        }
+      },
+      "Server": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "up": { "type": "boolean" },
+          "leader": { "type": "boolean" },
+          "zone": { "type": ["string", "null"] },
+          "arch": { "type": ["string", "null"] },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "Line": {
+        "type": "object",
+        "properties": {
+          "at": { "type": "string", "description": "An RFC 3339 time" },
+          "server": { "type": "string" },
+          "container": { "type": "string" },
+          "text": { "type": "string" }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "project": { "type": ["string", "null"] },
+          "schedule": { "type": ["string", "null"] },
+          "timezone": { "type": ["string", "null"] },
+          "next": { "type": ["integer", "null"], "description": "When it runs next" },
+          "parallel": { "type": "integer", "description": "How many runs may go at once" },
+          "waiting": { "type": "integer" },
+          "running": { "type": "integer" }
+        }
+      },
+      "Start": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "args": { "type": "array", "items": { "type": "string" }, "description": "Added to the end of the job's command" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "key": { "type": "string", "description": "Asking again with the same key gives the run that's already there" },
+          "count": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Starts this many runs, each with INNOS_RUN_NUMBER and INNOS_RUN_COUNT" }
+        }
+      },
+      "Runs": {
+        "type": "object",
+        "properties": { "runs": { "type": "array", "items": { "$ref": "#/components/schemas/Run" } } }
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "job": { "type": "string" },
+          "status": { "enum": ["waiting", "pending", "running", "succeeded", "failed", "timed_out", "skipped", "stopped", "lost"] },
+          "attempt": { "type": "integer", "description": "1 for the first try" },
+          "key": { "type": ["string", "null"] },
+          "args": { "type": "array", "items": { "type": "string" } },
+          "number": { "type": ["integer", "null"] },
+          "count": { "type": ["integer", "null"] },
+          "server": { "type": ["string", "null"] },
+          "queued_at": { "type": "integer" },
+          "started_at": { "type": ["integer", "null"] },
+          "finished_at": { "type": ["integer", "null"] },
+          "exit": { "type": ["integer", "null"], "description": "The exit code" },
+          "error": { "type": ["string", "null"] },
+          "log": { "type": "string", "description": "The last 4 KB it printed, for the newest 20 runs" }
+        }
+      },
+      "Deploy": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "at": { "type": "integer" },
+          "by": { "type": "string" },
+          "title": { "type": "string" },
+          "project": { "type": ["string", "null"] },
+          "changes": { "type": "array", "items": { "type": "string" } },
+          "status": { "enum": ["deploying", "done", "failed", "replaced"] },
+          "finished_at": { "type": ["integer", "null"] },
+          "error": { "type": ["string", "null"] },
+          "rollback_of": { "type": ["integer", "null"] }
+        }
+      },
+      "Project": {
+        "type": "object",
+        "required": ["source"],
+        "properties": {
+          "source": { "type": "string", "description": "The project's innos.toml" },
+          "environment": { "type": "string", "description": "Uses the file's settings for this environment. The project is then called <project>-<environment>." },
+          "skip_checks": { "type": "boolean", "description": "Deploys without asking the cluster's checks, which only someone who may do everything can" }
+        }
+      },
+      "Events": {
+        "type": "object",
+        "properties": {
+          "events": { "type": "array", "items": { "$ref": "#/components/schemas/Event" } },
+          "next": { "type": "integer", "description": "What to send as after next time" },
+          "missed": { "type": "boolean", "description": "Whether there were events in between that aren't kept any more" }
+        }
+      },
+      "Event": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "description": "The same on every server, and always going up" },
+          "at": { "type": "integer" },
+          "type": {
+            "enum": [
+              "deploy.started",
+              "deploy.finished",
+              "deploy.failed",
+              "deploy.stopped",
+              "service.placed",
+              "service.removed",
+              "service.scaled",
+              "service.rollout",
+              "database.writer",
+              "job.started",
+              "job.finished",
+              "job.failed",
+              "server.joined",
+              "server.left",
+              "alert.raised",
+              "alert.resolved"
+            ]
+          },
+          "project": { "type": ["string", "null"] },
+          "service": { "type": ["string", "null"], "description": "The service, database or job it's about" },
+          "server": { "type": ["string", "null"] },
+          "text": { "type": "string", "description": "A sentence for a person to read" },
+          "data": { "type": "object", "description": "More about it, which depends on the type" }
+        }
+      }
+    }
+  }
+}

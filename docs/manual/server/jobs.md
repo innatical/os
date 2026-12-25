@@ -1,6 +1,6 @@
 # Jobs and migrations
 
-A job runs a container that's supposed to finish, either on a schedule or before a deploy.
+A job runs a container that's supposed to finish, on a schedule, before a deploy, or whenever your code asks for it.
 
 ## On a schedule
 
@@ -47,11 +47,55 @@ When a deploy changes any of those services, the job runs once first. The copies
 
 If it fails, the deploy stops there and the services stay on the version they had. It's tried again after a minute, then less and less often. If you've fixed the problem, run the job yourself and the deploy carries on.
 
+## When something asks for it
+
+A job with `on_demand` waits until one of your services asks for it, or you do. Use it for work that takes a while and shouldn't happen inside a web request, like making a video smaller:
+
+```toml
+[services.web]
+image = "ghcr.io/acme/web:1"
+port = 3000
+api = ["operate"]
+
+[jobs.resize]
+from = "web"
+command = ["bin/resize"]
+on_demand = true
+parallel = 4
+retries = 3
+timeout = "20m"
+```
+
+The service starts it through [the API](api.md):
+
+```sh
+curl -H "Authorization: Bearer $INNOS_TOKEN" --json '{"args": ["video-812"], "key": "video-812"}' \
+  "$INNOS_API_URL/jobs/resize/runs"
+```
+
+Everything in the request is optional:
+
+- `args` go after the job's command.
+- `env` sets variables for this run. They're stored with the run, so don't put secrets in them.
+- `key` makes it safe to ask twice. While the job still has a run with that key, you get that one back instead of a new one.
+- `count` starts up to 100 runs together. Each has its own `INNOS_RUN_NUMBER`, and `INNOS_RUN_COUNT` says how many there are, so they can divide the work.
+
+`args` and `env` can be 16 KB together, so pass the id of a row or the name of a file for anything bigger.
+
+`parallel` is how many runs the cluster has going at once, and it's 1 if you don't say. Others wait in line, up to 1000 of them. With `retries`, a run that fails is tried again after 10 seconds, then less and less often. `INNOS_RUN_ATTEMPT` says which try it is.
+
+**With `retries`, a run can happen twice.** If its server is lost, the cluster can't know how far it got, so it starts the run again somewhere else once the server has been offline for a minute. Make sure that a second try does no harm.
+
+`parallel` and `retries` work for jobs with a `schedule` too.
+
 ## Seeing what happened
 
-A failed run raises [an alert](alerts.md). The last 20 runs of each job are kept, with how they ended and the end of their log.
+A failed run raises [an alert](alerts.md). The last 20 runs of each job are kept, with how they ended and the end of their log. For a job with a line, up to 500 are kept for a day, or as long as you set in `keep`, like `keep = "7d"`. Only the last 20 keep their log.
 
 ```sh
 inn os deploy jobs
 inn os deploy run migrate
+inn os deploy run resize --key video-812 -- video-812
+inn os deploy runs resize
+inn os deploy stop-run resize <id>
 ```

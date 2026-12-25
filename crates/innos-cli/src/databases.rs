@@ -200,7 +200,9 @@ fn answer(answer: &DatabaseAnswer) -> Result<()> {
 }
 
 pub async fn run(server: &Server, command: Option<Databases>, json: bool) -> Result<()> {
-    match command.unwrap_or(Databases::List) {
+    let mut command = command.unwrap_or(Databases::List);
+    crate::names::meant(server, command.named()).await?;
+    match command {
         Databases::List => {
             let items = all(server).await?;
             if json {

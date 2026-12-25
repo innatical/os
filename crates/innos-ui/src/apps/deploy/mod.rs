@@ -575,7 +575,7 @@ impl Deploy {
         let level = health(item, view).0;
         let current = self.route == Route::Item(item.name.clone());
         let name = item.name.clone();
-        let mut el = nav_item(cx.entity_id(), item.name.clone(), glyph, current, theme, cx);
+        let mut el = nav_item(cx.entity_id(), item.label(), glyph, current, theme, cx);
         if level != Level::Ok {
             el = el.child(div().ml_auto().child(shared::dot(level_dot(level, theme))));
         }

@@ -441,7 +441,7 @@ impl Pages {
                                     .flex()
                                     .gap_1()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(item.name.clone())
+                                    .child(item.label())
                                     .child(
                                         div()
                                             .font_weight(FontWeight::NORMAL)

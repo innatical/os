@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use super::{Keys, Reply, call, form, plain};
 
-const API: &str = "https://management.azure.com";
-const VERSION: &str = "2024-07-01";
+pub(super) const API: &str = "https://management.azure.com";
+pub(super) const VERSION: &str = "2024-07-01";
 const USER: &str = "innos";
 const DISK: u32 = 30;
 
@@ -25,7 +25,7 @@ pub struct Azure {
     pub disk: Option<u32>,
 }
 
-fn problem(reply: &Reply) -> String {
+pub(super) fn problem(reply: &Reply) -> String {
     let json = reply.json();
     json["error"]["message"]
         .as_str()
@@ -55,6 +55,20 @@ fn throwaway_key() -> Result<String, String> {
         blob.extend_from_slice(part);
     }
     Ok(format!("ssh-ed25519 {}", STANDARD.encode(blob)))
+}
+
+pub(crate) async fn token(tenant: &str, id: &str, secret: &str) -> Result<String, String> {
+    let body = form(&[
+        ("grant_type", "client_credentials"),
+        ("client_id", id),
+        ("client_secret", secret),
+        ("scope", "https://management.azure.com/.default"),
+    ]);
+    let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+    let kind = [("content-type", "application/x-www-form-urlencoded".to_owned())];
+    let reply = call(Method::POST, &url, &kind, body.into_bytes()).await?;
+    let token = reply.json()["access_token"].as_str().map(str::to_owned);
+    token.ok_or_else(|| problem(&reply))
 }
 
 impl Azure {
@@ -140,26 +154,7 @@ impl Azure {
         if !plain(tenant) {
             return Err("AZURE_TENANT_ID isn't valid.".into());
         }
-        let body = form(&[
-            ("grant_type", "client_credentials"),
-            ("client_id", keys.get("AZURE_CLIENT_ID")?),
-            ("client_secret", keys.get("AZURE_CLIENT_SECRET")?),
-            ("scope", "https://management.azure.com/.default"),
-        ]);
-        let reply = call(
-            Method::POST,
-            &format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
-            &[(
-                "content-type",
-                "application/x-www-form-urlencoded".to_owned(),
-            )],
-            body.into_bytes(),
-        )
-        .await?;
-        reply.json()["access_token"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| problem(&reply))
+        token(tenant, keys.get("AZURE_CLIENT_ID")?, keys.get("AZURE_CLIENT_SECRET")?).await
     }
 
     fn machine(&self, name: &str) -> String {

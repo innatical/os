@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
@@ -48,6 +52,13 @@ impl File {
     }
 }
 
+fn unchecked(mut body: Value, skip: bool) -> Value {
+    if skip {
+        body["skip_checks"] = true.into();
+    }
+    body
+}
+
 #[derive(clap::Args)]
 pub struct Apply {
     #[command(flatten)]
@@ -58,6 +69,46 @@ pub struct Apply {
     /// Returns right away instead of following the deploy
     #[arg(long)]
     detach: bool,
+    /// Deploys without asking the file's checks, which only an admin can do
+    #[arg(long)]
+    skip_checks: bool,
+}
+
+#[derive(clap::Args)]
+pub struct RunJob {
+    pub job: String,
+    /// Runs it several times, each with its own number in INNOS_RUN_NUMBER
+    #[arg(long)]
+    count: Option<u16>,
+    /// Gives the run that's already there if it was started with the same key
+    #[arg(long)]
+    key: Option<String>,
+    /// A variable for this run, like SIZE=large
+    #[arg(long = "env", short, value_name = "NAME=VALUE")]
+    env: Vec<String>,
+    /// Returns right away instead of waiting for it
+    #[arg(long)]
+    detach: bool,
+    /// What to add to the job's command, after --
+    #[arg(last = true)]
+    args: Vec<String>,
+}
+
+impl RunJob {
+    fn plain(&self) -> bool {
+        self.count.is_none() && self.key.is_none() && self.env.is_empty() && self.args.is_empty()
+    }
+
+    fn body(&self) -> Result<Value> {
+        let mut env = BTreeMap::new();
+        for pair in &self.env {
+            let (name, value) = pair
+                .split_once('=')
+                .with_context(|| format!("write a variable like NAME=value, not {pair}"))?;
+            env.insert(name, value);
+        }
+        Ok(json!({ "args": self.args, "env": env, "key": self.key, "count": self.count }))
+    }
 }
 
 #[derive(Subcommand)]
@@ -89,6 +140,9 @@ pub enum Deploy {
         id: Option<i64>,
         #[arg(long, short)]
         yes: bool,
+        /// Goes back without asking the file's checks, which only an admin can do
+        #[arg(long)]
+        skip_checks: bool,
     },
     /// Stops managing services from a deploy file, leaving them running
     Stop {
@@ -112,10 +166,18 @@ pub enum Deploy {
         #[command(subcommand)]
         command: Git,
     },
-    /// Lists scheduled jobs and migrations
+    /// Lists jobs and migrations
     Jobs,
     /// Runs a job now
-    Run { job: String },
+    Run(RunJob),
+    /// Lists a job's runs
+    Runs { job: String },
+    /// Stops a run of a job, or takes it out of the line
+    StopRun {
+        job: String,
+        /// Its id in `inn os deploy runs`
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -161,7 +223,35 @@ struct Job {
     timezone: Option<String>,
     next: Option<i64>,
     #[serde(default)]
+    waiting: usize,
+    #[serde(default)]
     runs: Vec<Run>,
+}
+
+#[derive(Deserialize)]
+struct Asked {
+    runs: Vec<QueuedRun>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct QueuedRun {
+    id: String,
+    status: String,
+    attempt: u16,
+    key: Option<String>,
+    args: Vec<String>,
+    number: Option<u16>,
+    count: Option<u16>,
+    server: Option<String>,
+    queued_at: i64,
+    finished_at: Option<i64>,
+    exit: Option<i64>,
+    error: Option<String>,
+    log: String,
+}
+
+fn over(status: &str) -> bool {
+    !["waiting", "pending", "running"].contains(&status)
 }
 
 #[derive(Deserialize, serde::Serialize, Clone)]
@@ -174,12 +264,12 @@ struct Run {
     log: String,
 }
 
-fn label(run: &Run) -> String {
-    let text = run.status.replace('_', " ");
-    match run.status.as_str() {
+fn label(status: &str) -> String {
+    let text = status.replace('_', " ");
+    match status {
         "succeeded" => green(text).to_string(),
-        "pending" | "running" => yellow(text).to_string(),
-        "skipped" => dim(text).to_string(),
+        "waiting" | "pending" | "running" => yellow(text).to_string(),
+        "skipped" | "stopped" => dim(text).to_string(),
         _ => red(text).to_string(),
     }
 }
@@ -301,7 +391,10 @@ pub async fn apply(server: &Server, args: Apply) -> Result<()> {
         "/deploy"
     };
     let now: Deployment = server
-        .put(path, json!({ "source": source, "name": name }))
+        .put(
+            path,
+            unchecked(json!({ "source": source, "name": name }), args.skip_checks),
+        )
         .await?;
     if args.detach {
         done("Applied. Follow it with: inn os deploy watch");
@@ -316,7 +409,8 @@ async fn apply_project(server: &Server, args: &Apply, source: &str, project: &st
     show_plan(&plan);
     confirm(args.yes, &format!("Deploy {project} to {}?", server.name))?;
     let path = format!("/dev/projects/{}", crate::logs::encode(project));
-    let _: Value = server.put(&path, args.file.body(source)).await?;
+    let body = unchecked(args.file.body(source), args.skip_checks);
+    let _: Value = server.put(&path, body).await?;
     if args.detach {
         done(format!(
             "Deploying {project}. Follow it with: inn os deploy watch"
@@ -484,6 +578,15 @@ async fn overview(server: &Server, json: bool) -> Result<()> {
         }
         table.print();
     }
+    let limited: Vec<_> = now.projects.iter().filter(|(_, project)| !project.limits.is_empty()).collect();
+    if !limited.is_empty() {
+        heading("Limits");
+        let mut table = Table::new(["Project", "What it may use"]);
+        for (name, project) in limited {
+            table.row([&accent(name), &project.limits.join("; ")]);
+        }
+        table.print();
+    }
     if !now.plan.steps.is_empty() {
         heading("Still to do");
         show_plan(&now.plan);
@@ -605,7 +708,7 @@ async fn run_job(server: &Server, job: &str) -> Result<()> {
             .find(|j| j.name == job)
             .and_then(|j| j.runs.into_iter().find(|r| r.id == started.id));
         match run {
-            Some(run) if !["pending", "running"].contains(&run.status.as_str()) => break run,
+            Some(run) if over(&run.status) => break run,
             Some(_) => {}
             None => bail!("that run isn't in the job's history anymore"),
         }
@@ -622,6 +725,92 @@ async fn run_job(server: &Server, job: &str) -> Result<()> {
             run.error.as_deref().unwrap_or("see its log above")
         ),
     }
+    Ok(())
+}
+
+fn runs_path(job: &str) -> String {
+    format!("/v1/jobs/{}/runs", crate::logs::encode(job))
+}
+
+/// Starts runs with something of their own and follows them all.
+async fn queue_runs(server: &Server, asked: &RunJob) -> Result<()> {
+    let path = runs_path(&asked.job);
+    let Asked { runs } = server.post(&path, asked.body()?).await?;
+    let all = runs.len();
+    if asked.detach {
+        let ids: Vec<_> = runs.iter().map(|run| run.id.as_str()).collect();
+        done(format!("Started {}", ids.join(", ")));
+        return Ok(());
+    }
+    let mut left: Vec<String> = runs.into_iter().map(|run| run.id).collect();
+    let mut failed = Vec::new();
+    let mut working = None;
+    while !left.is_empty() {
+        if working.is_none() {
+            working = Some(Progress::start(match all {
+                1 => format!("Running {}", asked.job),
+                _ => format!("Running {}, {} of {all} left", asked.job, left.len()),
+            }));
+        }
+        tokio::time::sleep(EVERY).await;
+        let mut waiting = Vec::new();
+        for id in left {
+            let run: QueuedRun = server.get(&format!("{path}/{id}")).await?;
+            if !over(&run.status) {
+                waiting.push(id);
+                continue;
+            }
+            drop(working.take());
+            if all > 1 {
+                heading(format!(
+                    "Run {} {}",
+                    run.number.unwrap_or_default(),
+                    label(&run.status)
+                ));
+            }
+            if !run.log.is_empty() {
+                println!("{}", run.log.trim_end());
+            }
+            if run.status != "succeeded" {
+                let why = run.error.unwrap_or_else(|| "see its log above".into());
+                failed.push(format!("{}: {why}", run.status.replace('_', " ")));
+            }
+        }
+        left = waiting;
+    }
+    drop(working);
+    match failed.as_slice() {
+        [] => done(format!("{} finished", asked.job)),
+        [why] if all == 1 => bail!("{} {why}", asked.job),
+        _ => bail!("{} of {all} runs didn't succeed", failed.len()),
+    }
+    Ok(())
+}
+
+async fn list_runs(server: &Server, job: &str, json: bool) -> Result<()> {
+    let runs: Vec<QueuedRun> = server.get(&runs_path(job)).await?;
+    if json {
+        return show::json(&runs);
+    }
+    let mut table = Table::new(["Run", "Status", "Started", "Server", "What"]);
+    for run in &runs {
+        let attempt = match run.attempt {
+            0 | 1 => String::new(),
+            tries => format!(" (attempt {tries})"),
+        };
+        let number = match (run.number, run.count) {
+            (Some(number), Some(count)) => format!("{number} of {count} "),
+            _ => String::new(),
+        };
+        table.row([
+            &accent(&run.id),
+            &format!("{}{attempt}", label(&run.status)),
+            &ago(run.queued_at),
+            &run.server.as_deref().unwrap_or("-"),
+            &format!("{number}{}", run.args.join(" ")),
+        ]);
+    }
+    table.print();
     Ok(())
 }
 
@@ -678,7 +867,11 @@ pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result
             server.resume_deploy().await?;
             done("Deploys go on");
         }
-        Deploy::Rollback { id, yes } => {
+        Deploy::Rollback {
+            id,
+            yes,
+            skip_checks,
+        } => {
             let history = server.deployment().await?.history;
             let to = match id {
                 Some(id) => history.iter().find(|r| r.id == id),
@@ -696,7 +889,8 @@ pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result
                 yes,
                 &format!("Go back to \"{}\" from {}?", to.title, date(to.at)),
             )?;
-            let now = server.rollback_deploy(to.id).await?;
+            let body = unchecked(json!({ "id": to.id }), skip_checks);
+            let now: Deployment = server.post("/deploy/rollback", body).await?;
             follow(server, now.history.first().map(|release| release.id)).await?;
         }
         Deploy::Stop { yes } => {
@@ -744,10 +938,13 @@ pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result
             }
             let mut table = Table::new(["Job", "Schedule", "Next", "Last run"]);
             for job in &jobs.jobs {
-                let last = job.runs.first().map_or_else(
+                let mut last = job.runs.first().map_or_else(
                     || "-".into(),
-                    |run| format!("{} {}", label(run), ago(run.fired_at)),
+                    |run| format!("{} {}", label(&run.status), ago(run.fired_at)),
                 );
+                if job.waiting > 0 {
+                    last.push_str(&format!(", {} waiting", job.waiting));
+                }
                 let schedule = match (&job.schedule, &job.timezone) {
                     (Some(cron), Some(zone)) => format!("{cron} {}", dim(zone)),
                     (Some(cron), None) => cron.clone(),
@@ -762,7 +959,23 @@ pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result
             }
             table.print();
         }
-        Deploy::Run { job } => run_job(server, &job).await?,
+        Deploy::Run(mut asked) => {
+            crate::names::meant(server, [&mut asked.job]).await?;
+            match asked.plain() && !asked.detach {
+                true => run_job(server, &asked.job).await?,
+                false => queue_runs(server, &asked).await?,
+            }
+        }
+        Deploy::Runs { mut job } => {
+            crate::names::meant(server, [&mut job]).await?;
+            list_runs(server, &job, json).await?;
+        }
+        Deploy::StopRun { mut job, id } => {
+            crate::names::meant(server, [&mut job]).await?;
+            let path = format!("{}/{}", runs_path(&job), crate::logs::encode(&id));
+            let _: QueuedRun = server.delete(&path).await?;
+            done(format!("Stopped {id}"));
+        }
     }
     Ok(())
 }

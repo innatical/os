@@ -194,10 +194,8 @@ fn swatches(
 }
 
 fn color_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Div {
-    let preset = ACCENTS
-        .iter()
-        .find(|(id, ..)| look.accent == *id || (look.accent.is_empty() && *id == "inndigo"))
-        .map(|(id, ..)| *id);
+    let accent = cx.global::<Prefs>().accent_name(look);
+    let preset = ACCENTS.iter().find(|(id, ..)| accent == *id).map(|(id, ..)| *id);
     let custom = Color::parse(&look.accent).filter(|_| preset.is_none());
     let walled = Wallpaper::named(&look.wallpaper) == Wallpaper::Custom && look.image.is_some();
     let found: Vec<Color> = if walled { palette::wallpaper_colors(cx).to_vec() } else { Vec::new() };

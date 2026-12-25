@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use api::{ApiError, BackupKeep, BackupPolicy, ConnectBucket, RemoteService, RemoteServices};
+use api::{
+    ApiError, BackupKeep, BackupPolicy, ConnectBucket, Recovery, RemoteService, RemoteServices, SavedCluster,
+};
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
@@ -272,6 +274,7 @@ pub struct Bucket {
     loading: bool,
     restoring: HashSet<String>,
     everything: bool,
+    clusters: Vec<SavedCluster>,
 }
 
 impl Bucket {
@@ -322,6 +325,7 @@ impl Bucket {
             loading: false,
             restoring: HashSet::new(),
             everything: false,
+            clusters: Vec::new(),
         };
         if this.connected(cx) {
             this.load(cx);
@@ -343,8 +347,12 @@ impl Bucket {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = api.remote_backups().await;
+            let clusters = api.saved_clusters().await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
+                if let Ok(found) = clusters {
+                    this.clusters = found.clusters;
+                }
                 this.remote = Some(result.map_err(|e| error_text(&e).into()));
                 cx.notify();
             });
@@ -849,6 +857,106 @@ impl Bucket {
             .into_any_element()
     }
 
+    fn ask_bring(&mut self, cluster: &SavedCluster, anyway: bool, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let id = cluster.id.clone();
+        dialog::confirm(
+            format!("Bring {} back here?", cluster.name),
+            "Its people, roles, secrets, services and data come to these servers. You keep the password you have now.",
+            "Bring back",
+            move |_, cx| {
+                let id = id.clone();
+                let _ = this.update(cx, |this, cx| this.bring(id, anyway, cx));
+            },
+            cx,
+        );
+    }
+
+    fn bring(&mut self, id: String, anyway: bool, cx: &mut Context<Self>) {
+        let api = cx.global::<Session>().api.clone();
+        self.problem = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = api.restore_cluster(&id, anyway).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.problem = Some(error_text(&error).into());
+                }
+                data::refresh::<data::Offsite>(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clusters_view(&self, recovery: Option<&Recovery>, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let others: Vec<&SavedCluster> = self.clusters.iter().filter(|cluster| !cluster.mine).collect();
+        if others.is_empty() && recovery.is_none() {
+            return None;
+        }
+        let going = recovery.is_some_and(Recovery::going);
+        let stopped = recovery.is_some_and(|now| now.step == "stopped");
+        let anyway = stopped && recovery.is_some_and(|now| !now.failed.is_empty());
+        let mut body = div().flex().flex_col().gap_4().child(hint(
+            "The bucket also has copies of whole clusters, with their people, roles, secrets and deploy file.",
+            theme,
+        ));
+        if let Some(now) = recovery {
+            body = body.child(div().text_color(theme.mist).child(now.about()));
+            for (service, error) in &now.failed {
+                body = body.child(problem(format!("{service} couldn't be restored: {error}"), theme));
+            }
+            body = body.children(now.problem.clone().map(|text| problem(text, theme)));
+        }
+        for cluster in others {
+            let count = |number: usize, one: &str, more: &str| format!("{number} {}", if number == 1 { one } else { more });
+            let about = format!(
+                "{} and {} on {}. Saved {}.",
+                count(cluster.services.len(), "service", "services"),
+                count(cluster.people, "person", "people"),
+                count(cluster.servers.len(), "server", "servers"),
+                when(cluster.at * 1000).to_lowercase()
+            );
+            let label = match (going, anyway) {
+                (true, _) => "Bringing back…",
+                (_, true) => "Go on without that data",
+                _ => "Bring back",
+            };
+            let bring = {
+                let cluster = cluster.clone();
+                button(
+                    SharedString::from(format!("bring-back-{}", cluster.id)),
+                    label,
+                    Variant::Secondary,
+                    Size::Small,
+                    theme,
+                )
+                .disabled(going)
+                .when(!going, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| this.ask_bring(&cluster, anyway, cx)))
+                })
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(cluster.name.clone()))
+                            .child(hint(about, theme)),
+                    )
+                    .child(bring),
+            );
+        }
+        Some(section("Bring back a cluster", None, body.into_any_element()).into_any_element())
+    }
+
     fn remote_view(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let refresh = button(
             "refresh-remote",
@@ -998,6 +1106,7 @@ impl Render for Bucket {
             .flex_col()
             .gap_8()
             .child(section("Offsite backups", None, body))
+            .children(connected.then(|| self.clusters_view(offsite.status.recovery.as_ref(), &theme, cx)).flatten())
             .when(connected, |el| el.child(self.remote_view(&theme, cx)))
             .children(error.map(|e| problem(e, &theme)))
     }

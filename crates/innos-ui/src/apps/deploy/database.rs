@@ -2023,7 +2023,7 @@ impl Render for DatabasePage {
                                     .font_weight(FontWeight::EXTRA_BOLD)
                                     .text_size(px(30.))
                                     .line_height(px(38.))
-                                    .child(item.name.clone()),
+                                    .child(item.label()),
                             )
                             .child(super::shared::tag(
                                 format!("{} {}", engine_name(&db.engine), db.version),

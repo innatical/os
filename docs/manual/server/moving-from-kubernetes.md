@@ -97,26 +97,41 @@ The migration runs once for each new version, not once for each copy.
 | --- | --- |
 | Deployment | A [service](deploy-file.md) with `copies` |
 | StatefulSet | A service with [`numbered = true`](deploy-file.md#numbered-copies) or `volumes`, or a [database](databases.md) |
+| Sidecars and init containers | [`with`](deploy-file.md#several-containers-in-one-service), and `first = true` |
 | DaemonSet | [`copies = "every"`](deploy-file.md#where-it-runs) |
 | Job, CronJob | A [job](jobs.md) with `schedule` or `before` |
+| Jobs that your code creates | A job with [`on_demand`](jobs.md#when-something-asks-for-it) |
 | Service | Nothing to write. Others reach it at `api.innos:3000` |
 | LoadBalancer or NodePort | [`public`](domains.md#other-ports) |
-| Ingress and certificates | [`domains`](domains.md) |
+| Ingress and certificates | [`domains`](domains.md), and [`certificate`](domains.md#using-your-own-certificate) for your own |
+| Ingress annotations for limits, addresses, sign-in and redirects | [`visitors`](visitors.md) |
 | DNS records | [`dns`](domains.md#letting-innaticalos-look-after-dns) |
 | ConfigMap | `env`, or `files` for whole files |
 | Secret | [`secrets`](secrets.md), kept in a vault and not in the file |
+| Secrets mounted as files | [`file`](secrets.md#as-a-file) on a secret |
 | PersistentVolumeClaim | [`volumes`](deploy-file.md#keeping-data), with a `disk` if it should outlive its server |
+| `ReadWriteMany` volumes | [Shared storage](deploy-file.md#shared-storage) |
 | Requests and limits | [`needs`](deploy-file.md#choosing-a-server), and `memory` and `cpus` |
+| ResourceQuota | [`most`](projects.md#limiting-a-project) for a project |
+| PriorityClass | [`priority`](deploy-file.md#choosing-a-server) |
 | Liveness and startup probes | [`health`](deploy-file.md#health-checks), with `start` for slow starters |
 | Readiness probe | [`ready`](deploy-file.md#pausing-traffic) |
-| Node selectors and affinity | [`on`](deploy-file.md#where-it-runs) |
+| Node labels, selectors and affinity | [Labels and `on`](deploy-file.md#zones-labels-and-processors) |
+| Topology spread constraints | Nothing to write. Copies are [spread over zones](deploy-file.md#zones-labels-and-processors) |
 | HorizontalPodAutoscaler | [A range for `copies`](autoscaling.md#copies) |
+| Scaling to zero with an add-on | [`min = 0`](autoscaling.md#sleeping-when-its-quiet) in that range |
 | Cluster autoscaler | [`[servers]`](autoscaling.md#servers) |
 | NetworkPolicy | [`reached_by`](deploy-file.md#reaching-it) and [`reaches`](deploy-file.md#limiting-what-it-reaches) |
 | Canary releases | [`rollout`](deploys.md#trying-a-version-on-some-visitors-first) |
 | Namespace | A [project](projects.md) |
 | Overlays for staging | [Environments](projects.md#staging-and-other-environments) |
+| Preview namespaces for pull requests | [`[previews]`](projects.md#a-preview-for-each-pull-request) |
 | RBAC | [Roles](people.md#roles) |
+| ServiceAccount | [`api`](api.md) on a service |
+| IRSA and Workload Identity | [`identity`](cloud-access.md) on a service |
+| Tracing from an ingress controller | [`[traces]`](monitoring.md#tracing) |
+| Watching for changes | [Events](events.md) |
+| Admission webhooks | [Checks](events.md#checking-a-deploy-first) |
 
 And the commands you use most:
 
@@ -126,18 +141,19 @@ And the commands you use most:
 | `kubectl apply -f` | `inn os deploy apply deploy.toml` |
 | `kubectl logs -f` | `inn os logs api -f` |
 | `kubectl exec -it` | `inn os exec api` |
+| `kubectl port-forward` | `inn os forward api 8080:3000` |
 | `kubectl rollout restart` | `inn os services restart api` |
 | `kubectl rollout undo` | [Roll back](deploys.md#going-back) in Deploy |
 | `kubectl get nodes` | `inn os cluster` |
 
 ## What works differently
 
-- **There are no pods.** Each service is one container. A sidecar becomes a service of its own, reached by name, and it can't share files with the other one. You may not need it anymore, because logs, certificates and database connections are looked after for you.
+- **A service is usually one container.** You may not need your sidecars anymore, because logs, certificates and database connections are looked after for you. For the ones you do, add them [next to each copy](deploy-file.md#several-containers-in-one-service).
 - **Databases are built in.** With `copies = 2`, a [standby](databases.md#a-standby) on another server has a live copy of everything. If the main server is lost, the standby takes over in about eight seconds, without going back to a backup.
 - **Ordinary volumes live on one server.** This is about files that your own services save. If that server is lost, the service comes back from its latest backup. For anything that can't lose its last few hours, use a [cloud disk](deploy-file.md#cloud-disks), or keep it in a database with a standby.
 - **Services can be updated without a policy.** New copies start before old ones stop, so there's no disruption budget to write.
-- **Names are shared by the whole cluster.** Two projects can't both have a service called `api`.
-- **There are no custom resources.** The deploy file is all there is to learn.
+- **Names work like in a namespace.** Two [projects](projects.md#names) can both have a service called `api`, and each reaches its own.
+- **There are no custom resources.** The deploy file is all there is to learn. If you wrote a controller of your own, it can be an ordinary service that uses [the API](api.md).
 
 ## Moving over
 

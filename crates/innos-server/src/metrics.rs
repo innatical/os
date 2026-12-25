@@ -245,6 +245,9 @@ async fn services(node: &Node, copies: &[(String, Container)], out: &mut Samples
     .await;
     let mut by_service: BTreeMap<&str, (usize, usize, usize, u64)> = BTreeMap::new();
     for ((service, container), restarts) in copies.iter().zip(restarts) {
+        if crate::services::together::finished(container) {
+            continue;
+        }
         let entry = by_service.entry(service).or_default();
         let running = container.state == "running";
         let sick = container.status.contains("(unhealthy)") || container.status.contains("(health: starting)");

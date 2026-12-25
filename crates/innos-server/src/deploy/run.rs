@@ -38,6 +38,7 @@ const RECENT: Duration = Duration::from_secs(30);
 const ROLLOUTS_PER_SERVER: usize = 4;
 const RETRIES_PER_SERVER: usize = 2;
 const STEP_RETRY_CAP: Duration = Duration::from_secs(10 * 60);
+const DISKS_WAIT: u64 = 3 * 60;
 const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
 const ACCOUNTS_EVERY: Duration = Duration::from_secs(10 * 60);
 
@@ -157,7 +158,7 @@ pub struct Deployer {
     drifting: Mutex<BTreeMap<(String, u64), Instant>>,
     retry: Arc<Mutex<Retries>>,
     rollouts: Mutex<Rollouts>,
-    finished: tokio::sync::Notify,
+    pub(super) finished: tokio::sync::Notify,
     said: Mutex<BTreeMap<String, (&'static str, Instant)>>,
     activity: Mutex<Activity>,
     accounts: Mutex<BTreeMap<String, (String, Instant)>>,
@@ -168,6 +169,8 @@ pub struct Deployer {
     pub scaler: super::scale::Scaler,
     pub(super) watch: super::rollout::Watch,
     pub autoscaler: crate::autoscale::Autoscaler,
+    pub(super) machines: super::providers::Machines,
+    pub(super) platforms: super::platforms::Platforms,
 }
 
 impl Deployer {
@@ -187,6 +190,11 @@ impl Deployer {
             more => format!("{first} (and {more} more)"),
         });
         activity
+    }
+
+    pub(super) fn offline_for(&self, server: u64) -> Duration {
+        let offline = self.offline.lock().unwrap();
+        offline.1.get(&server).map_or(Duration::ZERO, Instant::elapsed)
     }
 
     fn rolling(&self) -> BTreeMap<String, BTreeSet<u64>> {
@@ -253,7 +261,7 @@ pub(super) async fn ask(server: &Hosted, on: u64, path: &str) -> Result<Value> {
     }
 }
 
-pub(super) async fn send(
+pub(crate) async fn send(
     server: &Hosted,
     on: u64,
     method: &str,
@@ -262,6 +270,14 @@ pub(super) async fn send(
 ) -> Result<()> {
     relayed(server, on, &robot(), client(), method, path, Some(body)).await?;
     Ok(())
+}
+
+/// What's installed anywhere in the cluster, or nothing if a server couldn't say.
+pub async fn installed(server: &Hosted) -> Result<Option<BTreeSet<String>>> {
+    let world = world_seen(server, Look::Services).await?;
+    let all = world.servers.iter().filter(|s| !s.witness).all(|s| world.listed.contains(&s.id));
+    let names = world.services.into_values().flatten().map(|service| service.name);
+    Ok(all.then(|| names.collect()))
 }
 
 pub async fn world(server: &Hosted) -> Result<World> {
@@ -283,6 +299,12 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
         "no_cluster",
     ))?;
     let state = server.cluster.deploy_state().await.unwrap_or_default();
+    let making = server
+        .cluster
+        .read_deploy(&state)
+        .spec()
+        .and_then(|spec| spec.servers.clone());
+    let mut about = server.cluster.about().await;
     let now = Instant::now();
     let mut world = World {
         placed: state.placed,
@@ -342,6 +364,12 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
             }
         };
         let (room, machine) = hardware.remove(&id).unwrap_or_default();
+        let mut about = about.remove(&id).unwrap_or_default().all();
+        if let Some(making) = making.as_ref().filter(|_| temporary.contains(&id)) {
+            for (key, value) in &making.labels {
+                about.labels.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
         world.servers.push(Member {
             id,
             name: listed.name.clone(),
@@ -354,8 +382,12 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
             witness: listed.witness,
             room,
             machine,
+            machines: BTreeMap::new(),
+            about,
         });
     }
+    let before = world.servers.iter().find(|s| s.temporary).map(|s| &s.about);
+    world.new_about = making.map(|making| making.new_about(before));
     if look == Look::Servers {
         return Ok(world);
     }
@@ -406,7 +438,7 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter(|c| c["state"] == "running")
+                        .filter(|c| c["state"] == "running" && c["beside"].is_null())
                         .count(),
                 })
             })
@@ -455,6 +487,7 @@ pub struct Secrets {
     pub accounts: BTreeMap<String, BTreeMap<String, String>>,
     // Kept apart from env so adding them didn't restart every service that uses a database.
     pub reads: BTreeMap<String, BTreeMap<String, String>>,
+    pub api: BTreeMap<String, BTreeMap<String, String>>,
     pub locked: bool,
 }
 
@@ -462,6 +495,7 @@ impl Secrets {
     pub fn env_with_reads(&self, service: &str) -> BTreeMap<String, String> {
         let mut env = self.reads.get(service).cloned().unwrap_or_default();
         env.extend(self.env.get(service).cloned().unwrap_or_default());
+        env.extend(self.api.get(service).cloned().unwrap_or_default());
         env
     }
 
@@ -476,6 +510,7 @@ impl Secrets {
 
     fn fill(&self, world: &mut World) {
         world.locked = self.locked;
+        world.api = self.api.keys().cloned().collect();
         world.secrets = self
             .values
             .iter()
@@ -506,6 +541,19 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
     } else {
         None
     };
+    let api = spec.api_users();
+    if !api.is_empty() {
+        match server.vaults.server_secret(crate::service_api::KEY).await {
+            Ok(Some(key)) => {
+                for name in api {
+                    let service = spec.rollouts.from.get(&name).unwrap_or(&name);
+                    let env = crate::service_api::env(&key, service);
+                    found.api.insert(name, env);
+                }
+            }
+            Ok(None) | Err(_) => found.locked = true,
+        }
+    }
     for (service, wanted, _) in spec.users() {
         if wanted.is_empty() {
             continue;
@@ -560,6 +608,7 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
                 let tls = spec.services.get(db).is_some_and(|d| d.tls);
                 Some(crate::databases::Use {
                     server: db.clone(),
+                    called: spec.short_for(service, db).to_owned(),
                     engine,
                     user: service.clone(),
                     database: grant.database.clone(),
@@ -594,7 +643,7 @@ pub async fn set_up_databases(server: &Hosted, spec: &Spec) -> Result<()> {
         if wanted.tls
             && let Some((ca, ca_key)) = &ca
         {
-            certify(server, service, ca, ca_key).await?;
+            certify(server, service, &spec.other_names(service), ca, ca_key).await?;
         }
         let mut names = wanted.secrets.clone();
         names.extend(
@@ -634,7 +683,7 @@ async fn services_ca(server: &Hosted) -> Result<(String, String)> {
     Ok((cert, key))
 }
 
-async fn certify(server: &Hosted, service: &str, ca: &str, ca_key: &str) -> Result<()> {
+async fn certify(server: &Hosted, service: &str, others: &[String], ca: &str, ca_key: &str) -> Result<()> {
     use crate::databases::tls;
     let names = [tls::CERT, tls::KEY, tls::ISSUER].map(str::to_owned);
     let have = server.vaults.resolve_for(service, &names).await?;
@@ -653,7 +702,7 @@ async fn certify(server: &Hosted, service: &str, ca: &str, ca_key: &str) -> Resu
     if current {
         return Ok(());
     }
-    let (cert, key) = tls::issue(service, ca_key)?;
+    let (cert, key) = tls::issue(service, others, ca_key)?;
     let vaults = &server.vaults;
     vaults.set_service_secret(service, tls::KEY, &key).await?;
     vaults.set_service_secret(service, tls::CERT, &cert).await?;
@@ -699,19 +748,26 @@ pub fn revisions_at(
                 }
             };
             let env = secrets.env.get(name);
-            if service.secrets.is_empty() && env.is_none() {
+            let api = secrets.api.get(name);
+            if service.secrets.is_empty() && env.is_none() && api.is_none() {
                 return Some((name.clone(), base));
             }
             let have = secrets.for_service(name);
+            let reloads = |key: &&String| {
+                service.reload.is_some()
+                    && service.container().is_some_and(|c| c.kept.contains_key(super::env_name(key)))
+            };
             let values: Vec<String> = service
                 .secrets
                 .iter()
+                .filter(|key| !reloads(key))
                 .map(|key| {
                     let value = have.get(super::env_name(key)).map_or("", String::as_str);
                     format!("{key}={value}")
                 })
                 .chain(
                     env.into_iter()
+                        .chain(api)
                         .flatten()
                         .map(|(k, v)| format!("env {k}={v}")),
                 )
@@ -742,6 +798,8 @@ pub async fn preview(
     deployable(server, spec, state).await?;
     let spec = &spec.clone().rolled(state, commit);
     let mut world = world(server).await?;
+    super::providers::learn(server, spec).await;
+    server.deployer.machines.fill(&mut world);
     world.default_backups = Some(server.services.store().backup_policy().await?);
     let found = secrets(server, spec).await;
     found.fill(&mut world);
@@ -776,6 +834,7 @@ pub async fn release(
     by: String,
     origin: Origin,
     about: About,
+    unchecked: bool,
 ) -> Result<()> {
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let files = state
@@ -786,7 +845,7 @@ pub async fn release(
             repositories: deployed.repositories.clone(),
         })
         .unwrap_or_default();
-    publish(server, &state, source, files, by, origin, about).await
+    publish(server, &state, source, files, by, origin, about, unchecked).await
 }
 
 pub fn effective(
@@ -808,7 +867,8 @@ pub fn effective(
         }
         None => {}
     }
-    let merged = super::merge(root, &projects)?;
+    let naming = super::names::naming(state, project.map(|(name, _)| name));
+    let merged = super::merge_as(root, &projects, &naming)?;
     let spec = parse_toml(&merged)?;
     let held = state
         .deployed
@@ -843,6 +903,7 @@ pub async fn release_project(
     by: String,
     rollback_of: Option<u64>,
     repository: Option<&Repository>,
+    unchecked: bool,
 ) -> Result<()> {
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let (root, mut files, origin) = match &state.deployed {
@@ -874,6 +935,9 @@ pub async fn release_project(
             .repositories
             .insert(project.to_owned(), repository.clone());
     }
+    let rules = super::previews::rules(&root);
+    let preview = rules.as_ref().is_some_and(|rules| rules.of(project).is_some());
+    let removed = files.projects.get(project).filter(|_| source.is_none() && preview).cloned();
     let title = match &source {
         Some(source) => {
             files.projects.insert(
@@ -888,6 +952,9 @@ pub async fn release_project(
         }
         None => {
             files.projects.remove(project);
+            if preview {
+                files.repositories.remove(project);
+            }
             format!("Removed {project}")
         }
     };
@@ -899,9 +966,40 @@ pub async fn release_project(
         hold: false,
         project: Some(project.to_owned()),
     };
-    publish(server, &state, root, files, by, origin, about).await
+    publish(server, &state, root, files, by, origin, about, unchecked).await?;
+    if let Some(removed) = removed {
+        forget_preview(server, project, &removed.source).await?;
+    }
+    Ok(())
 }
 
+async fn forget_preview(server: &Hosted, project: &str, source: &str) -> Result<()> {
+    server.vaults.forget_project(project).await?;
+    for name in super::project_names(source) {
+        server.vaults.forget_service(&super::names::full(project, &name)).await?;
+    }
+    Ok(())
+}
+
+/// Removes a preview when nothing new came for a while. Usually its pull request was closed long before.
+async fn remove_quiet_preview(server: &Hosted, spec: &Spec) -> Result<()> {
+    let Some(previews) = &spec.previews else {
+        return Ok(());
+    };
+    let deployed = server.cluster.deploy_state().await.and_then(|state| state.deployed);
+    let quiet = deployed.iter().flat_map(|deployed| &deployed.projects).find(|(name, file)| {
+        previews.of(name).is_some() && file.applied_at.saturating_add(previews.idle) < innos::now()
+    });
+    match quiet {
+        Some((name, _)) => {
+            tracing::info!(project = name, "removing a preview that's been quiet");
+            release_project(server, name, None, "innaticalOS".into(), None, None, true).await
+        }
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn publish(
     server: &Hosted,
     state: &DeployState,
@@ -910,6 +1008,7 @@ async fn publish(
     by: String,
     origin: Origin,
     about: About,
+    unchecked: bool,
 ) -> Result<()> {
     let Files {
         projects,
@@ -919,7 +1018,8 @@ async fn publish(
         .iter()
         .map(|(name, file)| (name.clone(), file.source.clone()))
         .collect();
-    let merged = super::merge(&root, &sources).map_err(refused)?;
+    let naming = super::names::naming(state, about.project.as_deref());
+    let merged = super::merge_as(&root, &sources, &naming).map_err(refused)?;
     let spec = parse_toml(&merged).map_err(refused)?;
     deployable(server, &spec, state).await?;
     let held = state
@@ -936,16 +1036,20 @@ async fn publish(
         changes: changes(server, &spec, commit, state).await,
         ..about
     };
+    if !unchecked {
+        super::hooks::ask(server, &by, commit, &about, &merged, &spec).await?;
+    }
     let deployed = crate::cluster::Deployed {
+        root: (merged != root).then_some(root),
         source: merged,
         format: "toml".into(),
         services: spec.services.keys().cloned().collect(),
         applied_at: innos::now(),
         by,
         origin,
-        root: (!projects.is_empty()).then_some(root),
         projects,
         claims,
+        naming,
         repositories,
     };
     server.cluster.apply_deploy(deployed, about).await
@@ -984,6 +1088,8 @@ async fn current_seen(server: &Hosted, look: Look) -> Result<Option<Current>> {
         look => look,
     };
     let mut world = world_seen(server, look).await?;
+    server.deployer.machines.fill(&mut world);
+    server.deployer.platforms.fill(&spec, &mut world);
     let found = secrets(server, &spec).await;
     found.fill(&mut world);
     world.revisions = revisions(&spec, &state, &found);
@@ -1148,7 +1254,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             .services
             .get(&on)
             .is_some_and(|services| services.iter().any(|a| a.name == service));
-        super::disks::bring_all(server, service, &wanted.disks, member, installed)
+        super::disks::bring_all(server, service, wanted, member, installed)
             .await
             .map_err(crate::failed::disk)
     };
@@ -1320,7 +1426,8 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             placed(server, world, service, &[*on], &[*lost]).await
         }
         Step::Remove { on, .. } => {
-            let body = json!({ "delete_volumes": false });
+            let preview = wanted.is_none() && spec.previews.as_ref().is_some_and(|previews| previews.owns(service));
+            let body = json!({ "delete_volumes": preview });
             send(server, *on, "DELETE", format!("/api/services/{service}"), body).await?;
             placed(server, world, service, &[], &[*on]).await?;
             let elsewhere = world
@@ -1458,6 +1565,7 @@ pub async fn pull(server: &Hosted, force: bool) -> Result<Option<String>> {
                 hold: false,
                 project: None,
             },
+            false,
         )
         .await?;
         Ok(head)
@@ -1496,11 +1604,12 @@ pub async fn approve(server: &Hosted, by: String) -> Result<()> {
             hold: false,
             project: None,
         },
+        false,
     )
     .await
 }
 
-pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
+pub async fn rollback(server: &Hosted, id: u64, by: String, unchecked: bool) -> Result<()> {
     let state = server.cluster.deploy_state().await.unwrap_or_default();
     let target = state
         .history
@@ -1512,7 +1621,7 @@ pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
             "release_not_found",
         ))?;
     if let Some(project) = &target.project {
-        return release_project(server, project, Some(target.source), by, Some(id), None).await;
+        return release_project(server, project, Some(target.source), by, Some(id), None, unchecked).await;
     }
     let from_git = matches!(target.origin, Origin::Git { .. });
     if from_git != state.git.is_some() {
@@ -1537,6 +1646,7 @@ pub async fn rollback(server: &Hosted, id: u64, by: String) -> Result<()> {
             hold: from_git,
             project: None,
         },
+        unchecked,
     )
     .await
 }
@@ -1703,8 +1813,7 @@ async fn note_services(server: &Node, now: Option<&Current>, quiet: &BTreeSet<St
 pub(super) fn explained(error: &AppError) -> String {
     match error {
         AppError::Api(_, "busy") => "the server is still working on this service, so this waits".into(),
-        AppError::Failed { detail, shown: true, .. } => detail.clone(),
-        error => error.to_string(),
+        error => crate::failed::told(error),
     }
 }
 
@@ -1719,7 +1828,27 @@ pub async fn round(server: &Node) -> Result<()> {
         if let Err(error) = set_up_databases(server, spec).await {
             tracing::debug!(%error, "setting up database passwords");
         }
+        if !spec.api_users().is_empty()
+            && let Err(error) = crate::service_api::set_up(server).await
+        {
+            tracing::debug!(%error, "setting up the key for services' tokens");
+        }
+        if spec.identity.is_some()
+            && let Err(error) = crate::identity::set_up(server).await
+        {
+            tracing::debug!(%error, "setting up the keys for services to prove who they are");
+        }
+        if spec.signs_in()
+            && let Err(error) = crate::visitors::set_up(server).await
+        {
+            tracing::debug!(%error, "setting up the key for signing visitors in");
+        }
+        if let Err(error) = remove_quiet_preview(server, spec).await {
+            tracing::warn!(%error, "removing a quiet preview");
+        }
         keep_backup_policies(server.services.store(), spec).await?;
+        super::providers::keep_learning(server, spec);
+        super::platforms::learn(server, spec).await;
     }
     let Some(mut now) = current(server).await? else {
         server.deployer.activity.lock().unwrap().failures.clear();
@@ -1912,6 +2041,10 @@ pub async fn round(server: &Node) -> Result<()> {
     if started || !now.world.rolling.is_empty() {
         return Ok(());
     }
+    let without_disk = without_a_disk(&now);
+    if without_disk.is_some() && innos::now() < live.at + DISKS_WAIT {
+        return Ok(());
+    }
     let failures = server.deployer.activity.lock().unwrap().failures.clone();
     let failed = failures.keys().any(|service| tried_and_failed.contains(service));
     let error = failures
@@ -1919,6 +2052,7 @@ pub async fn round(server: &Node) -> Result<()> {
         .next()
         .cloned()
         .or_else(|| blocked.first().cloned())
+        .or(without_disk)
         .or_else(|| super::rollout::stopped(&now.state));
     let settled = now.plan.steps.is_empty();
     match (live.status, error) {
@@ -1931,6 +2065,18 @@ pub async fn round(server: &Node) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+fn without_a_disk(now: &Current) -> Option<String> {
+    let nowhere = |service: &String, wanted: &super::ServiceSpec| {
+        wanted.provider.is_some()
+            && wanted.running() > 0
+            && super::plan::holders(&now.world, service).is_empty()
+            && !now.plan.steps.iter().any(|step| step.service() == service)
+    };
+    let (service, _) = now.spec.services.iter().find(|(service, wanted)| nowhere(service, wanted))?;
+    let note = now.plan.notes.iter().find(|note| note.service == *service)?;
+    Some(format!("{service}: {}", note.text))
 }
 
 pub async fn round_to_the_end(server: &Node) -> Result<()> {

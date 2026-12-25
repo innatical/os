@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     ServiceSpec, Scale,
-    plan::{Server as Member, holders},
+    plan::{World, holders},
     run::{Current, ask},
 };
 use crate::{cluster::DeployChange};
@@ -37,6 +37,15 @@ pub struct Load {
     pub metric: Vec<Option<f64>>,
     #[serde(default)]
     pub failed: f64,
+    /// Seconds since anything went through that server to the service.
+    #[serde(default)]
+    pub quiet: Option<u64>,
+}
+
+/// Seconds since anything used a service, or nothing if one of the servers doesn't say.
+fn quiet(loads: &[Load]) -> Option<u64> {
+    let quiet: Option<Vec<u64>> = loads.iter().map(|load| load.quiet).collect();
+    quiet?.into_iter().min()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,21 +67,23 @@ fn totals(scale: &Scale, loads: &[Load]) -> Option<Totals> {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Scaled {
-    pub from: u8,
-    pub to: u8,
+    pub from: u16,
+    pub to: u16,
     pub at: u64,
     pub usage: Usage,
 }
 
 struct Track {
     since: Instant,
-    seen: VecDeque<(Instant, u8)>,
+    seen: VecDeque<(Instant, u16)>,
 }
 
 #[derive(Default)]
 pub struct Scaler {
     tracks: Mutex<BTreeMap<String, Track>>,
     last: Mutex<BTreeMap<String, Scaled>>,
+    /// Since when this server has seen a service that sleeps running.
+    awake: Mutex<BTreeMap<String, Instant>>,
 }
 
 impl Scaler {
@@ -80,7 +91,7 @@ impl Scaler {
         self.last.lock().unwrap().clone()
     }
 
-    fn note(&self, service: &str, at: Instant, wanted: u8, current: u8) -> Option<u8> {
+    fn note(&self, service: &str, at: Instant, wanted: u16, current: u16) -> Option<u16> {
         let mut tracks = self.tracks.lock().unwrap();
         let track = tracks.entry(service.to_owned()).or_insert_with(|| Track {
             since: at,
@@ -103,10 +114,17 @@ impl Scaler {
 
     fn forget(&self, service: &str) {
         self.tracks.lock().unwrap().remove(service);
+        self.awake.lock().unwrap().remove(service);
+    }
+
+    /// A copy that just started gets the whole time to be used.
+    fn may_sleep(&self, service: &str, now: Instant, idle: Duration, quiet: Option<u64>) -> bool {
+        let since = *self.awake.lock().unwrap().entry(service.to_owned()).or_insert(now);
+        now.duration_since(since) >= idle && quiet.is_some_and(|quiet| quiet >= idle.as_secs())
     }
 }
 
-fn settle(track: &Track, at: Instant, current: u8) -> Option<u8> {
+fn settle(track: &Track, at: Instant, current: u16) -> Option<u16> {
     let lasted = at.duration_since(track.since);
     let within = |window: Duration| {
         track
@@ -130,7 +148,7 @@ fn settle(track: &Track, at: Instant, current: u8) -> Option<u8> {
     None
 }
 
-fn wanted(scale: &Scale, current: u8, usage: &[Usage], totals: Totals) -> u8 {
+fn wanted(scale: &Scale, current: u16, usage: &[Usage], totals: Totals) -> u16 {
     if usage.is_empty() {
         return current;
     }
@@ -153,18 +171,18 @@ fn wanted(scale: &Scale, current: u8, usage: &[Usage], totals: Totals) -> u8 {
         } else {
             (total / target - 1e-9)
                 .ceil()
-                .clamp(0.0, f64::from(u8::MAX)) as u8
+                .clamp(0.0, f64::from(u16::MAX)) as u16
         };
-        wanted = Some(wanted.map_or(copies, |w: u8| w.max(copies)));
+        wanted = Some(wanted.map_or(copies, |w: u16| w.max(copies)));
     }
-    wanted.unwrap_or(current).clamp(scale.min, scale.max)
+    wanted.unwrap_or(current).clamp(scale.min.max(1), scale.max)
 }
 
 fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Vec<Usage>> {
     let containers: Vec<&Value> = measured
         .as_array()?
         .iter()
-        .filter(|c| c["state"] == "running")
+        .filter(|c| c["state"] == "running" && c["beside"].is_null())
         .collect();
     if containers.is_empty() {
         return None;
@@ -192,15 +210,15 @@ fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Vec<Usage>> {
         .collect()
 }
 
-fn room(service: &ServiceSpec, servers: &[Member]) -> u8 {
-    let fits = servers.iter().filter(|s| {
-        s.up && !s.draining && service.on.allows(s)
+fn room(name: &str, service: &ServiceSpec, world: &World) -> u16 {
+    let fits = world.servers.iter().filter(|s| {
+        s.up && !s.draining && service.on.allows(s) && world.suits(name, s)
     });
-    u8::try_from(fits.count()).unwrap_or(u8::MAX)
+    u16::try_from(fits.count()).unwrap_or(u16::MAX)
 }
 
-pub(super) async fn loads(server: &Hosted, now: &Current, service: &str) -> Option<Vec<Load>> {
-    let path = format!("/api/services/{service}/load");
+pub(super) async fn loads(server: &Hosted, now: &Current, service: &str, within: u64) -> Option<Vec<Load>> {
+    let path = format!("/api/services/{service}/load?within={within}");
     let up = now.world.servers.iter().filter(|s| s.up);
     let asked = up.map(|s| ask(server, s.id, &path));
     futures_util::future::join_all(asked)
@@ -232,6 +250,10 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
         if now.world.rolling.contains_key(service) || now.plan.steps.iter().any(|s| s.service() == service) {
             continue;
         }
+        if spec.copies == 0 {
+            scaler.forget(service);
+            continue;
+        }
         let running: Vec<u64> = holders(&now.world, service)
             .into_iter()
             .filter(|s| s.up && now.world.listed.contains(&s.id))
@@ -239,6 +261,22 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
             .collect();
         if running.is_empty() {
             continue;
+        }
+        let loads = match scale.idle.is_some() || scale.requests.is_some() || scale.metric.is_some() {
+            true => loads(server, now, service, 60).await,
+            false => None,
+        };
+        if let Some(idle) = scale.idle {
+            let quiet = loads.as_deref().and_then(quiet);
+            if scaler.may_sleep(service, Instant::now(), Duration::from_secs(idle), quiet) {
+                tracing::info!(service, "nothing uses this service, so it stops until something does");
+                let sleep = DeployChange::Scale { service: service.clone(), copies: Some(0) };
+                server.cluster.deploy_change(sleep).await?;
+                let slept = Scaled { from: spec.copies, to: 0, at: innos::now(), usage: Usage::default() };
+                scaler.last.lock().unwrap().insert(service.clone(), slept);
+                scaler.forget(service);
+                continue;
+            }
         }
         let path = format!("/api/services/{service}/stats");
         let measured =
@@ -251,7 +289,6 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
             continue;
         };
         let totals = if scale.requests.is_some() || scale.metric.is_some() {
-            let loads = loads(server, now, service).await;
             let Some(totals) = loads.and_then(|loads| totals(scale, &loads)) else {
                 continue;
             };
@@ -262,7 +299,7 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
         let current = spec.copies;
         let mut target = wanted(scale, current, &usage, totals);
         if !growing && !(now.world.stacks && spec.stacks()) {
-            target = target.min(room(spec, &now.world.servers).max(scale.min));
+            target = target.min(room(service, spec, &now.world).max(scale.min.max(1)));
         }
         let Some(to) = scaler.note(service, Instant::now(), target, current) else {
             continue;
@@ -299,7 +336,7 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn scale(min: u8, max: u8) -> Scale {
+    fn scale(min: u16, max: u16) -> Scale {
         Scale {
             min,
             max,
@@ -312,8 +349,24 @@ mod tests {
         vec![Usage { cpu, memory: 0.1, ..Default::default() }; copies]
     }
 
-    fn want(scale: &Scale, current: u8, usage: &[Usage]) -> u8 {
+    fn want(scale: &Scale, current: u16, usage: &[Usage]) -> u16 {
         wanted(scale, current, usage, Totals::default())
+    }
+
+    #[test]
+    fn sleeps_once_nobody_used_it_for_long_enough() {
+        let on = |quiet| Load { quiet, ..Default::default() };
+        assert_eq!(quiet(&[on(Some(90)), on(Some(20))]), Some(20));
+        assert_eq!(quiet(&[on(Some(90)), on(None)]), None);
+        let scaler = Scaler::default();
+        let (start, idle) = (Instant::now(), Duration::from_secs(60));
+        assert!(!scaler.may_sleep("web", start, idle, Some(5000)), "it only just started");
+        assert!(!scaler.may_sleep("web", start + idle, idle, Some(59)));
+        assert!(!scaler.may_sleep("web", start + idle, idle, None));
+        assert!(scaler.may_sleep("web", start + idle, idle, Some(60)));
+        scaler.forget("web");
+        assert!(!scaler.may_sleep("web", start + idle * 2, idle, Some(60)), "it was woken");
+        assert_eq!(want(&scale(0, 5), 1, &busy(0.0, 1)), 1, "quiet copies alone never stop the last one");
     }
 
     #[test]
@@ -325,7 +378,7 @@ mod tests {
             target: 50,
             shared,
         };
-        let on = |requests, metric: &[Option<f64>]| Load { requests, metric: metric.to_vec(), failed: 0.0 };
+        let on = |requests, metric: &[Option<f64>]| Load { requests, metric: metric.to_vec(), ..Default::default() };
         let count = |scale: &Scale, loads: &[Load]| {
             Some(wanted(scale, 2, &busy(0.0, 2), totals(scale, loads)?))
         };

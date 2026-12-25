@@ -115,7 +115,8 @@ async fn find(server: &Server, place: Place) -> Result<Found> {
     if place.mine {
         return Ok(Found::Open("mine".into()));
     }
-    if let Some(service) = place.service {
+    if let Some(mut service) = place.service {
+        crate::names::meant(server, [&mut service]).await?;
         return Ok(Found::Service(service));
     }
     if let Some(project) = place.project {

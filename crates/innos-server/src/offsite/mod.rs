@@ -1,5 +1,6 @@
 pub mod s3;
 pub mod seal;
+pub mod whole;
 
 use crate::node::{Hosted, Node};
 use crate::store::{BackupTarget, Hosting as _};
@@ -20,6 +21,7 @@ pub const BACKUP_KEY: &str = "INNOS_BACKUP_KEY";
 const MARKER: &[u8] = b"innos backups v1";
 const STALE: u64 = 30 * 60;
 
+#[derive(Clone)]
 pub struct Remote {
     pub bucket: s3::Bucket,
     pub prefix: String,
@@ -228,6 +230,7 @@ pub struct Status {
     pub last_prune: Option<u64>,
     pub problem: Option<String>,
     pub waiting: usize,
+    pub recovery: Option<whole::Recovery>,
 }
 
 pub struct Tracker {
@@ -377,6 +380,7 @@ pub async fn keep_offsite(server: Node) {
     let mut uploaded_at = 0;
     let mut pruned_at = 0;
     let mut behind = false;
+    let mut whole = whole::Last::default();
     loop {
         behind |= tokio::select! {
             _ = tokio::time::sleep(TICK) => false,
@@ -405,6 +409,12 @@ pub async fn keep_offsite(server: Node) {
                 Ok(()) => pruned_at = now,
                 Err(error) => problem = Some(error),
             }
+        }
+        if leads
+            && !whole::recovering(&server)
+            && let Err(error) = whole::save(&server, &remote, &mut whole).await
+        {
+            problem = Some(error);
         }
         report(&server, &problems, 1, problem).await;
     }

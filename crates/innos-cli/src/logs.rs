@@ -64,7 +64,8 @@ fn key(line: &LogLine) -> Seen {
     )
 }
 
-pub async fn run(server: &Server, args: Logs, json: bool) -> Result<()> {
+pub async fn run(server: &Server, mut args: Logs, json: bool) -> Result<()> {
+    crate::names::meant(server, [&mut args.service]).await?;
     let mut lines = match server
         .service_history(&args.service, args.tail, args.since.as_deref())
         .await

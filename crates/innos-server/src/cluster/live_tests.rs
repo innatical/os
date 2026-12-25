@@ -211,6 +211,7 @@ async fn a_leader_that_cant_read_the_deploy_file_hands_over() {
         root: None,
         projects: Default::default(),
         claims: Default::default(),
+        naming: Default::default(),
         repositories: Default::default(),
     };
     nodes[at]

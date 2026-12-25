@@ -262,7 +262,9 @@ async fn act(server: &Server, service: &str, action: &str, past: &str) -> Result
 }
 
 pub async fn run(server: &Server, command: Option<Services>, json: bool) -> Result<()> {
-    match command.unwrap_or(Services::List) {
+    let mut command = command.unwrap_or(Services::List);
+    crate::names::meant(server, command.named()).await?;
+    match command {
         Services::List => list(server, json).await?,
         Services::Show { service } => {
             let copies: Vec<_> = server

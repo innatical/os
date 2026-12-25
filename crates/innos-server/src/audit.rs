@@ -51,6 +51,9 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
     if parts.first() == Some(&"api") {
         parts.remove(0);
     }
+    if parts.first() == Some(&"v1") {
+        parts.remove(0);
+    }
     if let ["servers", _, rest @ ..] = parts.as_slice()
         && !rest.is_empty()
     {
@@ -66,6 +69,7 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
         ("GET", ["cluster", "token"]) => found("Read the cluster token", ""),
         ("GET", ["metrics", "token"]) => found("Read the metrics token", ""),
         ("GET", ["backups", "offsite", "recovery-key"]) => found("Read the recovery key", ""),
+        ("POST", ["backups", "offsite", "restore-cluster"]) => found("Brought a cluster back", ""),
         ("GET", ["services", name, "backups", _, "files", ..]) => found("Read files in a backup", name),
         ("GET", ["services", name, "database", "tables"]) => found("Listed a database's tables", name),
         ("GET", ["secrets", vault, _]) => found("Read a secret", vault),
@@ -83,7 +87,9 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
         ) => None,
         ("PUT", ["deploy"] | ["dev", "deploy"]) => found("Deployed the cluster file", ""),
         ("DELETE", ["deploy"]) => found("Stopped deploying", ""),
-        ("PUT", ["dev", "projects", name]) => found("Deployed", name),
+        ("PUT", ["dev", "projects", name] | ["projects", name]) => found("Deployed", name),
+        ("POST", ["jobs", job, "runs"]) => found("Ran a job", job),
+        ("DELETE", ["jobs", job, "runs", _]) => found("Stopped a job's run", job),
         ("DELETE", ["dev", "projects", name]) => found("Removed a project", name),
         ("POST", ["deploy", "rollback"]) => found("Rolled back", ""),
         ("POST", ["deploy", "approve"]) => found("Approved a deploy", ""),

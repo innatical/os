@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Keys, call, form};
 
-const VERSION: &str = "2016-11-15";
+pub(super) const VERSION: &str = "2016-11-15";
 const DISK: u32 = 30;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,7 +116,7 @@ impl Signing<'_> {
     }
 }
 
-fn arm(size: &str) -> bool {
+pub(super) fn arm(size: &str) -> bool {
     let family = size.split('.').next().unwrap_or_default();
     let Some(at) = family.find(|c: char| c.is_ascii_digit()) else {
         return false;
@@ -126,7 +126,7 @@ fn arm(size: &str) -> bool {
         .contains('g')
 }
 
-fn between<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
+pub(crate) fn between<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     text.split(&open)
@@ -208,7 +208,19 @@ impl Aws {
         params
     }
 
-    async fn ec2(&self, keys: &Keys, params: &[(String, String)]) -> Result<String, String> {
+    pub(super) fn in_region(region: &str) -> Self {
+        Self {
+            region: region.to_owned(),
+            size: String::new(),
+            image: None,
+            subnet: None,
+            security_groups: Vec::new(),
+            key_name: None,
+            disk: None,
+        }
+    }
+
+    pub(super) async fn ec2(&self, keys: &Keys, params: &[(String, String)]) -> Result<String, String> {
         let host = format!("ec2.{}.amazonaws.com", self.region);
         let pairs: Vec<(&str, &str)> = params
             .iter()

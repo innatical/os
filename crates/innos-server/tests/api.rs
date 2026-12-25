@@ -3909,7 +3909,8 @@ async fn projects_deploy_their_own_files() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["plan"]["steps"][0]["service"], "api", "{reply}");
+    let steps = reply["plan"]["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|step| step["service"] == "shop-api"), "{reply}");
     let (status, reply) = a
         .call(
             "PUT",
@@ -3924,23 +3925,23 @@ async fn projects_deploy_their_own_files() {
 
     let (_, view) = a.get("/api/deploy", &token).await;
     assert_eq!(view["file"], root, "the cluster file stays as written");
-    assert_eq!(view["projects"]["shop"]["names"], json!(["api", "report"]));
+    assert_eq!(view["projects"]["shop"]["names"], json!(["shop-api", "shop-report"]));
     assert_eq!(view["history"][0]["title"], "Deployed shop");
     let vaults = view["vaults"]["services"].as_array().unwrap();
     let vault = |name: &str| vaults.iter().find(|v| v["service"] == name).unwrap().clone();
-    assert_eq!(vault("api")["project"], "shop");
+    assert_eq!(vault("shop-api")["project"], "shop");
     assert_eq!(
-        vault("api")["needs"],
+        vault("shop-api")["needs"],
         json!([{ "name": "KEY", "from": "project", "vault": "shop" }])
     );
-    assert_eq!(vault("report")["needs"][0]["from"], "project");
+    assert_eq!(vault("shop-report")["needs"][0]["from"], "project");
     assert_eq!(vault("cache")["project"], Value::Null);
     assert_eq!(view["vaults"]["projects"][0]["project"], "shop");
     assert_eq!(view["vaults"]["projects"][0]["own"][0]["name"], "KEY");
 
     a.call(
         "PUT",
-        "/api/deploy/services/api/secrets/KEY",
+        "/api/deploy/services/shop-api/secrets/KEY",
         &token,
         json!({ "value": "own" }),
     )
@@ -3948,10 +3949,10 @@ async fn projects_deploy_their_own_files() {
     let (_, view) = a.get("/api/deploy", &token).await;
     let vaults = view["vaults"]["services"].as_array().unwrap();
     let vault = |name: &str| vaults.iter().find(|v| v["service"] == name).unwrap().clone();
-    assert_eq!(vault("api")["needs"][0]["from"], "service");
+    assert_eq!(vault("shop-api")["needs"][0]["from"], "service");
     assert_eq!(
-        vault("report")["needs"][0],
-        json!({ "name": "KEY", "from": "inherited", "vault": "api" }),
+        vault("shop-report")["needs"][0],
+        json!({ "name": "KEY", "from": "inherited", "vault": "shop-api" }),
         "a job uses its service's secrets before the project's"
     );
     innos_server::deploy::run::round_to_the_end(&a.server).await.unwrap();
@@ -3962,7 +3963,9 @@ async fn projects_deploy_their_own_files() {
         .iter()
         .filter_map(|item| item["name"].as_str())
         .collect();
-    assert!(names.contains(&"api") && names.contains(&"cache"), "{view}");
+    assert!(names.contains(&"shop-api") && names.contains(&"cache"), "{view}");
+    let api = view["items"].as_array().unwrap().iter().find(|item| item["name"] == "shop-api").unwrap();
+    assert_eq!((&api["short"], &api["project"]), (&json!("api"), &json!("shop")));
 
     let (status, reply) = a
         .call(
@@ -3992,19 +3995,24 @@ async fn projects_deploy_their_own_files() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let clash = format!("[services.cache]\nimage = \"x\"\non = \"{me}\"\n");
+    let same = format!("[services.cache]\nimage = \"x\"\non = \"{me}\"\n");
     let (status, reply) = a
         .call(
-            "PUT",
-            "/api/dev/projects/shop",
+            "POST",
+            "/api/dev/projects/shop/plan",
             &ci,
-            json!({ "source": clash }),
+            json!({ "source": same }),
         )
+        .await;
+    assert_eq!(status, StatusCode::OK, "it's the project's own cache: {reply}");
+    let clash = format!("{root}\n[services.shop-api]\nimage = \"x\"\non = \"{me}\"\n");
+    let (status, reply) = a
+        .call("PUT", "/api/deploy", &token, json!({ "source": clash }))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(
         reply["problems"][0]["message"],
-        "cache is already in the cluster file."
+        "shop-api is already in the cluster file."
     );
     let (status, _) = a
         .call("DELETE", "/api/dev/projects/shop", &ci, json!({}))
@@ -5572,11 +5580,18 @@ async fn only_admins_run_commands_in_services() {
         username: "grace".into(),
         role: "member".into(),
     };
-    let ticket = server.server.terminals.ticket(member);
-    let path = format!("/api/terminals/exec?ticket={ticket}");
-    let (status, _, _) = server.raw("GET", &path, &[], b"").await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    for path in ["/api/terminals/exec", "/api/terminals/exec?ticket=forged"] {
+    for path in ["exec", "forward"] {
+        let ticket = server.server.terminals.ticket(member.clone());
+        let path = format!("/api/terminals/{path}?ticket={ticket}");
+        let (status, _, _) = server.raw("GET", &path, &[], b"").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    for path in [
+        "/api/terminals/exec",
+        "/api/terminals/exec?ticket=forged",
+        "/api/terminals/forward",
+        "/api/terminals/forward?ticket=forged",
+    ] {
         let (status, _) = server.get(path, &token).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -6110,7 +6125,7 @@ async fn someone_in_one_project_stays_in_it() {
     let (status, view) = a.get("/api/deploy", &kit).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     let names: Vec<_> = view["items"].as_array().unwrap().iter().map(|i| &i["name"]).collect();
-    assert_eq!(names, ["web"]);
+    assert_eq!(names, ["shop-web"]);
     assert_eq!(view["items"][0]["project"], "shop");
     for other in ["blog", "posts", "proxy"] {
         assert!(!view.to_string().contains(other), "it shows {other}: {view}");
@@ -6124,7 +6139,7 @@ async fn someone_in_one_project_stays_in_it() {
         ("GET", "/api/dev/projects/shop", Value::Null),
         ("POST", "/api/dev/projects/shop/plan", file.clone()),
         ("PUT", "/api/deploy/projects/shop/secrets/KEY", json!({ "value": "hush" })),
-        ("PUT", "/api/deploy/services/web/secrets/KEY", json!({ "value": "hush" })),
+        ("PUT", "/api/deploy/services/shop-web/secrets/KEY", json!({ "value": "hush" })),
     ] {
         let (status, reply) = a.call(method, path, &kit, body).await;
         assert_eq!(status, StatusCode::OK, "{method} {path}: {reply}");
@@ -6135,12 +6150,12 @@ async fn someone_in_one_project_stays_in_it() {
         ("PUT", "/api/dev/projects/blog", file.clone()),
         ("DELETE", "/api/dev/projects/blog", Value::Null),
         ("PUT", "/api/deploy/projects/blog/secrets/KEY", json!({ "value": "hush" })),
-        ("PUT", "/api/deploy/services/posts/secrets/KEY", json!({ "value": "hush" })),
+        ("PUT", "/api/deploy/services/blog-posts/secrets/KEY", json!({ "value": "hush" })),
         ("PUT", "/api/deploy/services/proxy/secrets/KEY", json!({ "value": "hush" })),
-        ("POST", "/api/services/posts/restart", Value::Null),
-        ("GET", "/api/services/posts/logs", Value::Null),
+        ("POST", "/api/services/blog-posts/restart", Value::Null),
+        ("GET", "/api/services/blog-posts/logs", Value::Null),
         ("GET", "/api/deploy/services/proxy/logs", Value::Null),
-        ("POST", "/api/deploy/move-now", json!({ "service": "posts" })),
+        ("POST", "/api/deploy/move-now", json!({ "service": "blog-posts" })),
         ("PUT", "/api/deploy", file.clone()),
         ("POST", "/api/deploy/rollback", json!({ "id": 1 })),
         ("POST", "/api/dev/tokens", json!({ "name": "more", "project": "shop" })),
@@ -6312,14 +6327,284 @@ async fn tokens_only_do_what_their_roles_allow() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_public_api_stays_in_a_tokens_project() {
+    let (a, ada) = two_projects().await;
+    let me = a.cluster.me().await.unwrap().to_string();
+    let source = format!(
+        "[services.web]\nbackground = true\nimage = \"web\"\non = \"{me}\"\n\n[jobs.send]\nfrom = \"web\"\ncommand = [\"send\"]\non_demand = true\nparallel = 2\n"
+    );
+    let (status, _) = a.call("PUT", "/api/v1/projects/shop", "", json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, made) = a.call("PUT", "/api/v1/projects/shop", &ada, json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!((&made["project"], &made["status"]), (&json!("shop"), &json!("deploying")));
+
+    let body = json!({ "name": "ci", "roles": [{ "role": "operator", "project": "shop" }] });
+    let (_, token) = a.call("POST", "/api/dev/tokens", &ada, body).await;
+    let token = token["secret"].as_str().unwrap();
+    let (_, me) = a.get("/api/v1", token).await;
+    assert_eq!(me["everywhere"], json!([]));
+    assert!(me["projects"]["shop"].as_array().unwrap().contains(&json!("operate")), "{me}");
+    for (path, key, mine) in [
+        ("/api/v1/services", "name", json!(["shop-web"])),
+        ("/api/v1/jobs", "name", json!(["shop-send"])),
+    ] {
+        let (status, found) = a.get(path, token).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let found: Vec<_> = found.as_array().unwrap().iter().map(|one| &one[key]).collect();
+        assert_eq!(json!(found), mine, "{path}");
+    }
+    let (_, deploys) = a.get("/api/v1/deploys", token).await;
+    assert!(deploys.as_array().unwrap().iter().all(|one| one["project"] == "shop"), "{deploys}");
+    let (_, page) = a.get("/api/v1/events?after=0", token).await;
+    let events = page["events"].as_array().unwrap();
+    assert!(events.iter().any(|event| event["type"] == "deploy.started"), "{page}");
+    assert!(events.iter().all(|event| event["project"] == "shop"), "{page}");
+    for (method, path) in [
+        ("GET", "/api/v1/servers"),
+        ("GET", "/api/v1/services/blog-posts"),
+        ("GET", "/api/v1/services/proxy/logs"),
+        ("POST", "/api/v1/services/blog-posts/restart"),
+        ("GET", "/api/v1/jobs/blog-send/runs"),
+        ("PUT", "/api/v1/projects/blog"),
+    ] {
+        let (status, reply) = a.call(method, path, token, json!({ "source": "" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {reply}");
+    }
+    let (_, all) = a.get("/api/v1/services", &ada).await;
+    assert_eq!(all.as_array().unwrap().len(), 3, "{all}");
+    let (status, reply) = a.get("/api/v1/jobs/ghost/runs", &ada).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::NOT_FOUND, &json!("job_not_found")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_puts_runs_of_a_job_in_line() {
+    let a = harness().await;
+    let ada = a.set_up().await;
+    a.call("PUT", "/api/edition", &ada, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &ada, json!({ "name": "Lab" })).await;
+    let source = "[jobs.send]\nimage = \"acme/send\"\non_demand = true\n";
+    let (status, reply) = a.call("PUT", "/api/deploy", &ada, json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let path = "/api/v1/jobs/send/runs";
+    let body = json!({ "args": ["42"], "env": { "MODE": "quiet" }, "key": "order-42" });
+    let (status, first) = a.call("POST", path, &ada, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let run = &first["runs"][0];
+    assert_eq!((&run["status"], &run["args"]), (&json!("waiting"), &json!(["42"])));
+    assert!(!first.to_string().contains("quiet"), "it shows the run's env: {first}");
+    let (status, again) = a.call("POST", path, &ada, body).await;
+    assert_eq!((status, &again["runs"][0]["id"]), (StatusCode::OK, &run["id"]));
+
+    let (status, many) = a.call("POST", path, &ada, json!({ "count": 3 })).await;
+    assert_eq!(status, StatusCode::CREATED, "{many}");
+    let numbers: Vec<_> = many["runs"].as_array().unwrap().iter().map(|r| (&r["number"], &r["count"])).collect();
+    assert_eq!(numbers, [(&json!(1), &json!(3)), (&json!(2), &json!(3)), (&json!(3), &json!(3))]);
+    let (status, reply) = a.call("POST", path, &ada, json!({ "count": 101 })).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::BAD_REQUEST, &json!("invalid_run")));
+    let (_, jobs) = a.get("/api/v1/jobs", &ada).await;
+    assert_eq!((&jobs[0]["waiting"], &jobs[0]["running"]), (&json!(4), &json!(0)));
+
+    let one = format!("{path}/{}", run["id"].as_str().unwrap());
+    let (status, stopped) = a.call("DELETE", &one, &ada, Value::Null).await;
+    assert_eq!((status, &stopped["status"]), (StatusCode::OK, &json!("stopped")), "{stopped}");
+    let (_, runs) = a.get(path, &ada).await;
+    assert_eq!(runs.as_array().unwrap().len(), 4);
+    let (_, log) = a.get("/api/audit", &ada).await;
+    let has = |action: &str| {
+        let mut entries = log["entries"].as_array().unwrap().iter();
+        entries.any(|entry| entry["action"] == action && entry["target"] == "send")
+    };
+    assert!(has("Ran a job") && has("Stopped a job's run"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_can_refuse_a_deploy() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let guard = Router::new().route(
+        "/check",
+        post(async move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+            assert_eq!(headers["authorization"], "Bearer hush");
+            let bad = body["file"].as_str().unwrap().contains("worse");
+            seen.lock().unwrap().push(body);
+            Json(match bad {
+                true => json!({ "allow": false, "reason": "worse hasn't been scanned." }),
+                false => json!({ "allow": true }),
+            })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/check", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, guard).await });
+
+    let a = harness().await;
+    let ada = a.set_up().await;
+    a.call("PUT", "/api/edition", &ada, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &ada, json!({ "name": "Lab" })).await;
+    let me = a.cluster.me().await.unwrap().to_string();
+    let secret = json!({ "name": "GUARD", "value": "hush" });
+    let (status, reply) = a.call("POST", "/api/secrets/server", &ada, secret).await;
+    assert!(status.is_success(), "{reply}");
+    let guard = format!("[checks.scan]\nurl = \"{url}\"\ntoken = \"${{GUARD}}\"\ntimeout = \"2s\"\n");
+    let web = |image: &str| format!("[services.web]\nbackground = true\nimage = \"{image}\"\non = \"{me}\"\n");
+    let deploy = async |source: String, skip: bool| {
+        a.call("PUT", "/api/deploy", &ada, json!({ "source": source, "skip_checks": skip })).await
+    };
+
+    let (status, reply) = deploy(format!("{guard}{}", web("good")), false).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(asked.lock().unwrap().is_empty(), "a new check was asked about its own deploy");
+    let (status, reply) = deploy(web("worse"), false).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::CONFLICT, &json!("check_refused")), "{reply}");
+    assert_eq!(reply["detail"], "scan refused this deploy. worse hasn't been scanned.");
+    let sent = asked.lock().unwrap()[0].clone();
+    assert_eq!((&sent["deploy"]["by"], &sent["services"]), (&json!("ada"), &json!(["web"])), "{sent}");
+    let (_, now) = a.get("/api/deploy", &ada).await;
+    assert!(!now["file"].as_str().unwrap().contains("worse"), "a refused file was kept");
+
+    let (status, _) = deploy(format!("{guard}{}", web("better")), false).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reply) = deploy(format!("{guard}{}", web("worse")), true).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    serving.abort();
+    let _ = serving.await;
+    let (status, reply) = deploy(format!("{guard}{}", web("fine")), false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "nobody approved it: {reply}");
+
+    let body = json!({ "name": "ci", "roles": [{ "role": "developer", "project": "shop" }] });
+    let (_, token) = a.call("POST", "/api/dev/tokens", &ada, body).await;
+    let body = json!({ "source": "", "skip_checks": true });
+    let (status, reply) = a
+        .call("PUT", "/api/v1/projects/shop", token["secret"].as_str().unwrap(), body)
+        .await;
+    assert_eq!((status, &reply["error"]), (StatusCode::FORBIDDEN, &json!("checks_need_admin")));
+}
+
+async fn fake_bucket() -> String {
+    use axum::{body::Bytes, extract::Query, http::{Method, Uri}, response::IntoResponse};
+    type Objects = std::sync::Mutex<std::collections::BTreeMap<String, Bytes>>;
+    let objects = Arc::new(Objects::default());
+    let serve = async move |method: Method, uri: Uri, Query(query): Query<std::collections::HashMap<String, String>>, body: Bytes| {
+        let path = uri.path().trim_start_matches("/bucket/").to_owned();
+        let mut objects = objects.lock().unwrap();
+        match method {
+            Method::GET if query.contains_key("list-type") => {
+                let prefix = query.get("prefix").cloned().unwrap_or_default();
+                let found = objects.iter().filter(|(key, _)| key.starts_with(&prefix));
+                let items: String = found
+                    .map(|(key, data)| {
+                        let size = data.len();
+                        format!("<Contents><Key>{key}</Key><LastModified>2026-12-12T10:00:00Z</LastModified><Size>{size}</Size></Contents>")
+                    })
+                    .collect();
+                format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>").into_response()
+            }
+            Method::PUT => {
+                objects.insert(path, body);
+                StatusCode::OK.into_response()
+            }
+            Method::DELETE => {
+                objects.remove(&path);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => match objects.get(&path) {
+                Some(found) => found.clone().into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, Router::new().fallback(serve)).await });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_cluster_comes_back_from_its_bucket() {
+    use innos_server::offsite::{self, whole};
+    let bucket = fake_bucket().await;
+    let connect = |key: Value| {
+        json!({
+            "endpoint": bucket, "region": "auto", "bucket": "bucket", "path_style": true,
+            "access_key": "access", "secret_key": "secret", "recovery_key": key,
+        })
+    };
+    let a = harness().await;
+    let ada = a.set_up().await;
+    a.call("PUT", "/api/edition", &ada, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &ada, json!({ "name": "Lab" })).await;
+    let source = "[jobs.send]\nimage = \"acme/send\"\non_demand = true\n\n[projects.shop]\n";
+    let (status, reply) = a.call("PUT", "/api/deploy", &ada, json!({ "source": source })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (id, _) = limited(&a, &ada, "kit").await;
+    give(&a, &ada, &id, json!([{ "role": "developer", "project": "shop" }])).await;
+    let secret = json!({ "name": "GUARD", "value": "hush" });
+    a.call("POST", "/api/secrets/server", &ada, secret).await;
+    let (status, made) = a.call("PUT", "/api/backups/offsite", &ada, connect(Value::Null)).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let remote = offsite::remote(&a.server).await.unwrap().unwrap();
+    let mut last = whole::Last::default();
+    whole::save(&a.server, &remote, &mut last).await.unwrap();
+    let kept = remote.bucket.list("cluster/").await.unwrap();
+    whole::save(&a.server, &remote, &mut last).await.unwrap();
+    let now = remote.bucket.list("cluster/").await.unwrap();
+    assert_eq!((kept.len(), now.len()), (1, 1), "nothing changed, so there's one copy");
+
+    let b = harness().await;
+    let ada = b.set_up().await;
+    let (status, reply) = b.call("PUT", "/api/backups/offsite", &ada, connect(made["recovery_key"].clone())).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, found) = b.get("/api/backups/offsite/clusters", &ada).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let copy = &found["clusters"][0];
+    assert_eq!((&copy["name"], &copy["people"], &copy["mine"]), (&json!("Lab"), &json!(2), &json!(false)), "{copy}");
+    let path = "/api/backups/offsite/restore-cluster";
+    let (status, reply) = b.call("POST", path, &ada, json!({ "id": "abc/1" })).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::NOT_FOUND, &json!("no_copy")));
+    let (status, reply) = b.call("POST", path, &ada, json!({ "id": copy["id"] })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let mut recovery = Value::Null;
+    for _ in 0..300 {
+        let (status, view) = b.get("/api/backups/offsite", &ada).await;
+        if status == StatusCode::OK {
+            recovery = view["status"]["recovery"].clone();
+        }
+        if matches!(recovery["step"].as_str(), Some("done" | "stopped")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(recovery["step"], "done", "{recovery}");
+
+    let (_, cluster) = b.get("/api/cluster", &ada).await;
+    assert_eq!(cluster["cluster"]["name"], "Lab", "{cluster}");
+    let (_, deploy) = b.get("/api/deploy", &ada).await;
+    assert_eq!(deploy["file"], source, "{deploy}");
+    assert_eq!(b.server.vaults.server_secret("GUARD").await.unwrap().as_deref(), Some("hush"));
+    let (_, people) = b.get("/api/people", &ada).await;
+    assert_eq!(people["people"].as_array().unwrap().len(), 2, "{people}");
+    let kit = json!({ "username": "kit", "password": PASSWORD });
+    let (status, kit) = b.call("POST", "/api/login", "", kit).await;
+    assert_eq!(status, StatusCode::OK, "{kit}");
+    let (status, seen) = b.get("/api/deploy", kit["token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    let (_, found) = b.get("/api/backups/offsite/clusters", &ada).await;
+    assert_eq!(found["clusters"][0]["mine"], true, "it isn't the same cluster: {found}");
+    let (status, reply) = b.call("POST", path, &ada, json!({ "id": copy["id"] })).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::CONFLICT, &json!("already_deployed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_audit_log_says_who_did_what() {
     let (a, ada) = two_projects().await;
     let (id, kit) = limited(&a, &ada, "kit").await;
     give(&a, &ada, &id, json!([{ "role": "developer", "project": "shop" }])).await;
     let secret = "a value nobody should keep";
     let body = json!({ "value": secret });
-    a.call("PUT", "/api/deploy/services/web/secrets/KEY", &kit, body.clone()).await;
-    a.call("PUT", "/api/deploy/services/posts/secrets/KEY", &kit, body).await;
+    a.call("PUT", "/api/deploy/services/shop-web/secrets/KEY", &kit, body.clone()).await;
+    a.call("PUT", "/api/deploy/services/blog-posts/secrets/KEY", &kit, body).await;
     a.call("POST", "/api/login", "", json!({ "username": "kit", "password": "not this one" }))
         .await;
 
@@ -6334,8 +6619,8 @@ async fn the_audit_log_says_who_did_what() {
                 && entry["result"] == result
         })
     };
-    assert!(has("Set a secret", "KEY for web", "done"), "{log}");
-    assert!(has("Set a secret", "KEY for posts", "refused"), "{log}");
+    assert!(has("Set a secret", "KEY for shop-web", "done"), "{log}");
+    assert!(has("Set a secret", "KEY for blog-posts", "refused"), "{log}");
     assert!(has("Signed in", "", "done"), "{log}");
     assert!(has("Signed in", "", "refused"), "{log}");
     assert!(entries.iter().all(|entry| entry["address"] == "192.168.1.20"), "{log}");

@@ -299,6 +299,7 @@ async fn reconcile(
             service: &published.service,
             from: None,
             project: published.project.as_deref(),
+            preview: None,
         };
         let what = format!("{key} remove");
         let Some(token) = token_for(server, &lookup, &published.secret).await else {

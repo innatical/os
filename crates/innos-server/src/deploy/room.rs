@@ -23,6 +23,34 @@ pub struct Needs {
     pub millis: Option<u64>,
 }
 
+/// Who gets the room when there isn't enough for everyone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub fn check(raw: Option<&str>, problem: &mut impl FnMut(&str)) -> Self {
+        match raw {
+            None => Self::Normal,
+            Some("low") => Self::Low,
+            Some("high") => Self::High,
+            Some(_) => {
+                problem("Set priority to \"high\" or \"low\", or leave it out.");
+                Self::Normal
+            }
+        }
+    }
+
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawNeeds {

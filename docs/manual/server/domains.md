@@ -27,6 +27,8 @@ domains = ["example.com", "www.example.com"]
 
 For a service from the store, add the domain on its page in **Apps**, or run `inn os services domain wiki wiki.example.com`.
 
+To limit, block or redirect visitors, or have them sign in first, see [Controlling who gets in](visitors.md).
+
 ## Splitting a domain by path
 
 Add a path to send part of a domain to another service:
@@ -61,7 +63,7 @@ domains = ["*.example.com"]
 dns = "${CLOUDFLARE_TOKEN}"
 ```
 
-A certificate for a wildcard has to be proven through DNS, so the service needs `dns`, which is explained next. It also works through a tunnel, where Cloudflare brings the certificate.
+A certificate for a wildcard has to be proven through DNS, so the service needs `dns`, which is explained next. It also works with [a certificate of your own](#using-your-own-certificate), or through a tunnel, where Cloudflare brings the certificate.
 
 ## Letting innaticalOS look after DNS
 
@@ -81,14 +83,49 @@ Every domain then points at all of your entries with open ports, over IPv4 and I
 
 To find an entry's public address, innaticalOS asks Cloudflare which address the entry connects from. If your provider sends outgoing traffic from a different address than visitors use, make the records yourself instead.
 
-innaticalOS never touches a record it didn't make. If a domain already has one, **Traffic** says so. Delete it in Cloudflare, and innaticalOS makes its own within a minute.
+innaticalOS never touches a record it didn't make. If a domain already has one, **Traffic** says so. Delete it, and innaticalOS makes its own within a minute.
+
+### Other DNS providers
+
+If your domain isn't on Cloudflare, say where it is:
+
+```toml
+dns = { provider = "route53", key = "${DNS_KEY}" }
+```
+
+| `provider` | What the secret holds |
+| --- | --- |
+| `digitalocean` | An API token that can read and change domains |
+| `route53` | An AWS access key, as its ID and its secret with a colon between them. It needs `route53:ListHostedZones`, `route53:ListResourceRecordSets` and `route53:ChangeResourceRecordSets` |
+| `google` | The key file of a Google Cloud service account with the DNS Administrator role |
+| `azure` | What `az ad sp create-for-rbac --json-auth` prints, for a service principal with the DNS Zone Contributor role |
+
+These have no place for notes on a record, so innaticalOS adds a `TXT` record like `_innos.example.com` next to its own ones to tell them apart.
+
+For any other place, you can [write a provider](dns-providers.md).
+
+## Using your own certificate
+
+Entries get certificates by themselves. If you have to use one from your company or another authority, put it in a [secret](secrets.md) and name the secret:
+
+```toml
+[services.web]
+image = "ghcr.io/acme/web:1.4"
+port = 3000
+domains = ["example.com"]
+certificate = "${WEB_CERTIFICATE}"
+```
+
+The secret holds the certificate, any certificates between it and its authority, and the private key, one after the other as PEM. It has to cover all of the service's domains. When you change the secret, entries use the new certificate within seconds.
+
+innaticalOS can't renew it for you. You get an [alert](alerts.md) two weeks before it expires.
 
 ## Moving a domain here
 
 A day before you move a site that people already use, lower the time to live on its DNS records, so that the change reaches everyone quickly. Add the domain to the deploy file, then point the records at your entries.
 
-- **On Cloudflare, with `dns`,** innaticalOS gets the certificate before you switch. Wait until **Traffic** shows it, then delete the old record. The new one is there within a minute.
-- **Anywhere else,** the certificate can only be made once the domain points here. That usually takes a minute or two, and until then the site can't be opened over HTTPS. Pick a quiet moment.
+- **With `dns`,** innaticalOS gets the certificate before you switch. Wait until **Traffic** shows it, then delete the old record. The new one is there within a minute.
+- **Without it,** the certificate can only be made once the domain points here. That usually takes a minute or two, and until then the site can't be opened over HTTPS. Pick a quiet moment.
 
 ## HTTP/2 and gRPC
 
@@ -123,7 +160,7 @@ Each port belongs to one service in the whole cluster, and the ports the server 
 
 - If your provider or router has a firewall, open the port there too.
 - The entry passes on what it gets without adding encryption, so the service has to bring its own.
-- The service sees connections coming from the cluster, not from the visitor's own address.
+- The service sees connections coming from the cluster, not from the visitor's own address, unless it [asks to be told](visitors.md#other-ports).
 - A UDP visitor stays with one copy until it's been quiet for two minutes.
 
 These need an entry with open ports. They don't work through a tunnel.

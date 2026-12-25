@@ -6,6 +6,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{net::UnixStream, time::timeout};
 
+use crate::services::subnets::Subnet;
 use innos::error::Result;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,6 +60,9 @@ pub struct Container {
     /// Whether it passes its own check for traffic, if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<bool>,
+    /// The part this container runs next to, when it isn't a copy itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -182,11 +186,25 @@ impl Docker {
     pub async fn containers(&self) -> Result<Vec<Container>> {
         let mut containers = self.listed().await?;
         self.probes.overlay(&mut containers);
+        crate::services::together::fold(&mut containers);
         Ok(containers)
     }
 
     pub(crate) async fn listed(&self) -> Result<Vec<Container>> {
         self.get("/containers/json?all=1").await
+    }
+
+    /// Every network's address ranges.
+    pub(crate) async fn networks(&self) -> Result<HashMap<String, Vec<Subnet>>> {
+        let networks: Vec<serde_json::Value> = self.get("/networks").await?;
+        let ranges = |network: &serde_json::Value| {
+            let each = network["IPAM"]["Config"].as_array().into_iter().flatten();
+            each.filter_map(|range| Subnet::parse(range["Subnet"].as_str()?)).collect()
+        };
+        Ok(networks
+            .iter()
+            .filter_map(|network| Some((network["Name"].as_str()?.to_owned(), ranges(network))))
+            .collect())
     }
 
     pub async fn stats(&self, id: &str) -> Result<serde_json::Value> {

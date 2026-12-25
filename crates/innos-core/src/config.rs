@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -28,6 +29,8 @@ pub struct Config {
     pub admin_socket: PathBuf,
     pub seat_dir: PathBuf,
     pub witness: bool,
+    pub zone: Option<String>,
+    pub labels: BTreeMap<String, String>,
     pub cluster: Option<ClusterSetup>,
     pub cloud: Option<CloudSetup>,
     pub developer_token: Option<String>,
@@ -96,6 +99,8 @@ impl Default for Config {
             admin_socket: crate::front::ADMIN_SOCKET.into(),
             seat_dir: crate::seats::DIR.into(),
             witness: false,
+            zone: None,
+            labels: BTreeMap::new(),
             cluster: None,
             cloud: None,
             developer_token: None,

@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
-use api::{ApiError, Cluster, ClusterServer, ClusterState};
+use api::{ApiError, Cluster, ClusterServer, ClusterState, ServerLabels};
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
@@ -73,10 +73,28 @@ pub struct Servers {
     address: Entity<TextInput>,
     code: Entity<TextInput>,
     added: Option<String>,
+    zone: Entity<TextInput>,
+    labels: Entity<TextInput>,
+    labelling: Option<String>,
     copied: bool,
     pending: bool,
     problem: Option<SharedString>,
     _poll: Task<()>,
+}
+
+fn written(labels: &BTreeMap<String, String>) -> String {
+    let each = labels.iter().map(|(name, value)| format!("{name}={value}"));
+    each.collect::<Vec<_>>().join(", ")
+}
+
+/// Anything that isn't `name=value` is kept as a name without a value, so the server can refuse it.
+fn read_labels(text: &str) -> BTreeMap<String, String> {
+    text.split([',', ' '])
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(|label| label.split_once('=').unwrap_or((label, "")))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
 }
 
 impl Servers {
@@ -106,6 +124,9 @@ impl Servers {
             address: input(cx, "192.168.1.20", true),
             code: input(cx, "XXXX-XXXX-XXXX-XXXX", true),
             added: None,
+            zone: input(cx, "Zone, like garage", false),
+            labels: input(cx, "Labels, like ssd=true, rack=2", false),
+            labelling: None,
             copied: false,
             pending: false,
             problem: None,
@@ -254,6 +275,12 @@ impl Servers {
                 name = name.child(tag(text, theme));
             }
         }
+        let details = [
+            server.about.zone.clone().map(|zone| format!("Zone {zone}")),
+            server.arch.clone(),
+            Some(written(&server.about.labels)).filter(|labels| !labels.is_empty()),
+        ];
+        let labelling = self.labelling.as_ref() == Some(&server.id);
         let mut row = div()
             .flex()
             .items_center()
@@ -270,11 +297,28 @@ impl Servers {
                         .text_size(px(14.))
                         .text_color(theme.mist)
                         .child(health)
-                        .child(div().font_family(MONO).child(server.address.clone())),
+                        .child(div().font_family(MONO).child(server.address.clone()))
+                        .children(details.into_iter().flatten().map(|text| div().child(text))),
                 ),
             );
         let this = cx.entity().downgrade();
         let id = server.id.clone();
+        row = row.child(
+            button(SharedString::from(format!("labels-{id}")), "Labels", Variant::Ghost, Size::Small, theme)
+                .text_color(theme.mist)
+                .on_click(cx.listener({
+                    let (id, set) = (id.clone(), server.set.clone());
+                    move |this, _, _, cx| {
+                        if this.labelling.take().as_ref() != Some(&id) {
+                            this.labelling = Some(id.clone());
+                            this.problem = None;
+                            this.zone.update(cx, |f, cx| f.set_value(set.zone.clone().unwrap_or_default(), cx));
+                            this.labels.update(cx, |f, cx| f.set_value(written(&set.labels), cx));
+                        }
+                        cx.notify();
+                    }
+                })),
+        );
         if !alone {
             row = row.child(if server.primary {
                 let this = this.clone();
@@ -369,7 +413,49 @@ impl Servers {
                 })
             });
         }
-        row.into_any_element()
+        div()
+            .child(row)
+            .when(labelling, |el| el.child(self.label_editor(server, theme, cx)))
+            .into_any_element()
+    }
+
+    fn label_editor(
+        &self,
+        server: &ClusterServer,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = server.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .pb_4()
+            .child(hint("Services can ask for a zone or a label to choose where they run, and copies are spread over the zones. A zone is whatever tends to fail together, like a building or a room.", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(div().w(px(200.)).child(self.zone.clone()))
+                    .child(div().flex_1().min_w(px(200.)).max_w(px(448.)).child(self.labels.clone()))
+                    .child(
+                        button("save-labels", "Save", Variant::Primary, Size::Large, theme)
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let zone = Some(this.text(&this.zone, cx)).filter(|zone| !zone.is_empty());
+                                let labels = read_labels(&this.text(&this.labels, cx));
+                                let (id, set) = (id.clone(), ServerLabels { zone, labels });
+                                this.run(
+                                    cx,
+                                    async move |api| api.set_server_labels(&id, &set).await.map(Some),
+                                    |this, _| this.labelling = None,
+                                );
+                            })),
+                    ),
+            )
+            .children(self.problem.clone().map(|p| problem(p, theme)))
     }
 
     fn add_server(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -507,7 +593,7 @@ impl Servers {
                         }),
                     ),
             )
-            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .children(self.problem.clone().filter(|_| self.labelling.is_none()).map(|p| problem(p, theme)))
             .children(self.added.clone().map(|address| {
                 div().text_size(px(14.)).child(format!(
                     "Added {address}. It shows up in the list as it connects."

@@ -108,6 +108,67 @@ def side_by_side(bed):
         until("the stuck service to be gone", lambda: not bed.where("aaa-stuck"), 60)
 
 
+def together(text, copies=1, setup="true", proxy=""):
+    """A service whose page is written by a container that runs first, and served by one beside it."""
+    return f"""
+[services.duo]
+image = "{BUSYBOX}"
+command = ["sleep", "infinity"]
+port = 8080
+copies = {copies}
+init = true
+scratch = {{ page = "/page" }}
+
+[services.duo.with.setup]
+image = "{BUSYBOX}"
+command = ["sh", "-c", "echo {text} > /out/index.html && {setup}"]
+first = true
+scratch = {{ page = "/out" }}
+
+[services.duo.with.proxy]
+image = "{BUSYBOX}"
+command = ["httpd", "-f", "-p", "8080", "-h", "/www"]
+init = true
+health = {{ http = "/", port = 8080, interval = "2s", retries = 2 }}
+scratch = {{ page = "/www" }}
+{proxy}
+"""
+
+
+@scenario("containers beside a service start, scale, fail and update with it")
+def beside(bed):
+    parts = lambda server: sorted(server.sh("docker ps --format '{{.Names}}' | grep ^innos-duo-", check=False).split())
+    running = lambda: [name for server in bed.workers for name in parts(server)]
+    bed.deploy(together("one") + client())
+    ask(bed, "client", "http://duo.innos:8080/", want="one")
+    main = next(name for name in running() if ".proxy" not in name)
+    where = next(server for server in bed.workers if main in parts(server))
+    check(where.sh(f"docker exec {main} wget -qO- http://localhost:8080/").strip() == "one", "they don't share a network")
+
+    where.sh(f"docker restart -t 1 {main}")
+    until("the proxy to join the restarted copy", lambda: where.sh(f"docker exec {main} wget -qO- -T 2 http://localhost:8080/", check=False).strip() == "one", 60)
+
+    kept = running()
+    bed.deploy(together("one", copies=3) + client())
+    until("three copies with their proxies", lambda: len(running()) == 6, 60)
+    check(set(kept) <= set(running()), f"scaling replaced a copy: {kept} became {running()}")
+
+    seen = watch(bed, "client", "wget -qO- -T 2 http://duo.innos:8080/", 60)
+    bed.deploy(together("two", copies=3) + client())
+    ask(bed, "client", "http://duo.innos:8080/", want="two")
+    until("the old copies to go", lambda: len(running()) == 6, 60)
+    release = bed.deploy(together("three", copies=3, setup="exit 1") + client(), wait=False)
+    until("the deploy to fail", lambda: bed.release(release["id"])["status"] == "failed", 180)
+    ask(bed, "client", "http://duo.innos:8080/", want="two")
+    answers = {line.split(" ", 1)[1] for line in seen()}
+    check(answers <= {"one", "two"}, f"some requests failed: {answers}")
+
+    bed.deploy(together("two", copies=1) + client())
+    until("one copy to stay", lambda: len(running()) == 2, 60)
+    folders = [line for server in bed.workers for line in server.sh("docker volume ls -q | grep ^innos-duo_", check=False).split()]
+    check(len(folders) == 1, f"scratch folders were left behind: {folders}")
+
+
 @scenario("many services roll out at once")
 def many_at_once(bed):
     names = [f"batch-{n}" for n in range(8)]

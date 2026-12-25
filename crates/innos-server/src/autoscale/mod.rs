@@ -1,8 +1,11 @@
 pub(crate) mod aws;
-mod azure;
+pub(crate) mod aws_disks;
+pub(crate) mod azure;
+pub(crate) mod azure_disks;
 mod digitalocean;
 pub(crate) mod disks;
-mod google;
+pub(crate) mod google;
+pub(crate) mod google_disks;
 
 use crate::node::Hosted;
 use std::{
@@ -21,7 +24,7 @@ pub use digitalocean::DigitalOcean;
 pub use google::Google;
 
 use crate::{
-    cluster::{AutoscaleChange, AutoscaleState, Made},
+    cluster::{AutoscaleChange, AutoscaleState, Made, Traits},
     deploy::{plan::holders, room::Room, run::Current},
 };
 
@@ -40,6 +43,8 @@ pub struct Servers {
     pub min: u8,
     pub max: u8,
     pub idle_after: Duration,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,10 +62,24 @@ pub struct RawServers {
     min: Option<u8>,
     max: u8,
     idle_after: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, toml::Value>,
     digitalocean: Option<DigitalOcean>,
     aws: Option<Aws>,
     google: Option<Google>,
     azure: Option<Azure>,
+}
+
+impl Servers {
+    /// What a new server will be like, going by one that was made before where the settings don't say.
+    pub fn new_about(&self, before: Option<&Traits>) -> Traits {
+        let (arch, zone) = self.cloud.traits();
+        Traits {
+            arch: arch.map(str::to_owned).or_else(|| before?.arch.clone()),
+            zone: zone.map(str::to_owned).or_else(|| before?.zone.clone()),
+            labels: self.labels.clone(),
+        }
+    }
 }
 
 pub fn check(raw: RawServers) -> Result<Servers, Vec<String>> {
@@ -106,12 +125,24 @@ pub fn check(raw: RawServers) -> Result<Servers, Vec<String>> {
     if let Some(cloud) = &cloud {
         problems.extend(cloud.problems());
     }
+    let labels: Option<BTreeMap<String, String>> = raw
+        .labels
+        .into_iter()
+        .map(|(key, value)| Some((key, crate::deploy::label_text(value)?)))
+        .collect();
+    let labels = labels.filter(crate::cluster::valid_labels).unwrap_or_else(|| {
+        problems.push(
+            "Set servers labels to short names and values, like { pool = \"extra\" }. zone and arch are set by the server itself.".into(),
+        );
+        BTreeMap::new()
+    });
     match cloud {
         Some(cloud) if problems.is_empty() => Ok(Servers {
             cloud,
             min,
             max: raw.max,
             idle_after,
+            labels,
         }),
         _ => Err(problems),
     }
@@ -149,6 +180,17 @@ impl Cloud {
             Cloud::Aws(_) => "AWS",
             Cloud::Google(_) => "Google Cloud",
             Cloud::Azure(_) => "Azure",
+        }
+    }
+
+    /// What's known about a new server's processor and zone before there is one.
+    fn traits(&self) -> (Option<&'static str>, Option<&str>) {
+        let named = |arm: bool| Some(if arm { "arm64" } else { "amd64" });
+        match self {
+            Cloud::DigitalOcean(c) => (named(false), Some(&c.region)),
+            Cloud::Aws(c) => (named(aws::arm(&c.size)), None),
+            Cloud::Google(c) => (named(google::arm(&c.size)), Some(&c.zone)),
+            Cloud::Azure(_) => (None, None),
         }
     }
 
@@ -288,6 +330,7 @@ pub fn script(name: &str, token: &str) -> Option<String> {
 pub(crate) struct Reply {
     pub status: hyper::StatusCode,
     pub body: Vec<u8>,
+    pub location: Option<String>,
 }
 
 impl Reply {
@@ -323,13 +366,15 @@ pub(crate) async fn call(
         .map_err(|_| format!("{host} didn't answer in time."))?
         .map_err(|e| format!("couldn't reach {host}: {e}"))?;
     let status = response.status();
+    let location = response.headers().get(hyper::header::LOCATION);
+    let location = location.and_then(|url| url.to_str().ok()).map(str::to_owned);
     let body = Limited::new(response.into_body(), 4 * 1024 * 1024)
         .collect()
         .await
         .map_err(|e| e.to_string())?
         .to_bytes()
         .to_vec();
-    Ok(Reply { status, body })
+    Ok(Reply { status, body, location })
 }
 
 pub(crate) fn form(pairs: &[(&str, &str)]) -> String {
@@ -400,8 +445,16 @@ impl Autoscaler {
 }
 
 async fn keys(server: &Hosted, cloud: &Cloud) -> Result<Keys, String> {
+    named_keys(server, cloud.secrets()).await
+}
+
+async fn disk_keys(server: &Hosted, names: &[&'static str]) -> Result<Keys, String> {
+    named_keys(server, names).await.map_err(|problem| format!("Cloud disks can't be used yet. {problem}"))
+}
+
+async fn named_keys(server: &Hosted, names: &[&'static str]) -> Result<Keys, String> {
     let mut found = BTreeMap::new();
-    for name in cloud.secrets() {
+    for name in names {
         match server.vaults.server_secret(name).await {
             Ok(Some(value)) => {
                 found.insert(*name, value.trim().to_owned());

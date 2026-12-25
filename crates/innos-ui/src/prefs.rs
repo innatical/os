@@ -46,6 +46,7 @@ pub struct Prefs {
     pub system_dark: bool,
     pub on_desktop: bool,
     pub sidebars: HashMap<String, f32>,
+    default_accent: &'static str,
     onboarding: Option<Theme>,
     store: Store,
 }
@@ -60,9 +61,15 @@ impl Prefs {
             system_dark,
             on_desktop,
             sidebars: HashMap::new(),
+            default_accent: "inndigo",
             onboarding: None,
             store,
         }
+    }
+
+    pub fn with_default_accent(mut self, name: &'static str) -> Self {
+        self.default_accent = name;
+        self
     }
 
     pub fn with_sidebar(mut self, saved: Option<&str>) -> Self {
@@ -82,7 +89,7 @@ impl Prefs {
         if let Some(theme) = self.onboarding {
             return theme;
         }
-        look_theme(&self.look, self.dark())
+        self.look_theme(&self.look, self.dark())
     }
 
     pub fn person_theme(&self, look: &LookPrefs) -> Theme {
@@ -91,14 +98,22 @@ impl Prefs {
             Some(Mode::System) => self.system_dark,
             Some(Mode::Dark) | None => true,
         };
-        look_theme(look, dark)
+        self.look_theme(look, dark)
     }
-}
 
-fn look_theme(look: &LookPrefs, dark: bool) -> Theme {
-    Theme::new(Accent::named(&look.accent), dark)
-        .with_wallpaper(Wallpaper::named(&look.wallpaper))
-        .with_icons(IconPack::named(&look.icons))
+    pub fn accent_name<'a>(&self, look: &'a LookPrefs) -> &'a str {
+        if look.accent.is_empty() { self.default_accent } else { &look.accent }
+    }
+
+    fn look_theme(&self, look: &LookPrefs, dark: bool) -> Theme {
+        Theme::new(Accent::named(self.accent_name(look)), dark)
+            .with_wallpaper(Wallpaper::named(&look.wallpaper))
+            .with_icons(IconPack::named(&look.icons))
+    }
+
+    fn first_theme(&self) -> Theme {
+        Theme::new(Accent::named(self.default_accent), true)
+    }
 }
 
 pub fn install(prefs: Prefs, cx: &mut App) {
@@ -160,7 +175,8 @@ pub fn set_sidebar(app: &str, width: f32, save: bool, cx: &mut App) {
 }
 
 pub fn set_onboarding(on: bool, cx: &mut App) {
-    cx.global_mut::<Prefs>().onboarding = on.then(|| Theme::new(Accent::INNDIGO, true));
+    let prefs = cx.global_mut::<Prefs>();
+    prefs.onboarding = on.then(|| prefs.first_theme());
     apply(cx);
 }
 
@@ -177,9 +193,24 @@ pub fn set_mode(mode: Mode, cx: &mut App) {
 }
 
 pub fn preview_person(look: Option<&LookPrefs>, cx: &mut App) {
-    let theme = match look {
-        Some(look) => cx.global::<Prefs>().person_theme(look),
-        None => Theme::new(Accent::INNDIGO, true),
-    };
+    let prefs = cx.global::<Prefs>();
+    let theme = look.map_or_else(|| prefs.first_theme(), |look| prefs.person_theme(look));
     preview_onboarding(theme, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picked_accent_beats_the_default() {
+        let accent = |picked: &str, default| {
+            let look = LookPrefs { accent: picked.into(), ..Default::default() };
+            let prefs = Prefs::new(look, Mode::Dark, true, false, Rc::new(|_, _| {}));
+            prefs.with_default_accent(default).theme().accent
+        };
+        assert_eq!(accent("", "inndigo"), Accent::INNDIGO);
+        assert_eq!(accent("", "graphite"), Accent::GRAPHITE);
+        assert_eq!(accent("inndigo", "graphite"), Accent::INNDIGO);
+    }
 }

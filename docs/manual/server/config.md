@@ -11,6 +11,8 @@ Almost everything is in Settings. The few things a server has to know before it 
 | `files_root` | `"/"` | The folder that Files calls Machine |
 | `docker_socket` | `"/var/run/docker.sock"` | How to reach Docker |
 | `witness` | `false` | Makes this server [only vote](clusters.md) |
+| `zone` | `null` | The [zone](clusters.md#zones-and-labels) this server is in |
+| `labels` | `{}` | Its [labels](clusters.md#zones-and-labels), like `{ "ssd": "true" }` |
 
 There are also settings for [building a cluster without clicking](terraform.md).
 

@@ -221,9 +221,17 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
         let Ok(space) = room.clone().acquire_owned().await else {
             return;
         };
-        let Ok((mut socket, _)) = listener.accept().await else {
+        let Ok((mut socket, visitor)) = listener.accept().await else {
             sleep(Duration::from_millis(50)).await;
             continue;
+        };
+        let door = &server.deployer.front.door;
+        if !door.lets_in(&service, visitor.ip()) {
+            continue;
+        }
+        let first = match (door.sends_proxy(&service), socket.local_addr()) {
+            (true, Ok(here)) => crate::visitors::proxy_header(visitor, here),
+            _ => Vec::new(),
         };
         let _ = socket.set_nodelay(true);
         let alive = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE / 4);
@@ -231,7 +239,7 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
         let (server, service, turn) = (server.clone(), service.clone(), turn.clone());
         tokio::spawn(async move {
             let _space = space;
-            if let Err(error) = mesh::pass(&server, &service, port, &mut socket, &turn).await {
+            if let Err(error) = mesh::pass(&server, &service, port, &mut socket, &turn, &first).await {
                 tracing::debug!(%error, service, port, "a public connection");
             }
         });
@@ -248,6 +256,9 @@ async fn datagrams(server: Node, service: String, port: u16, socket: UdpSocket) 
             sleep(Duration::from_millis(50)).await;
             continue;
         };
+        if !server.deployer.front.door.lets_in(&service, visitor.ip()) {
+            continue;
+        }
         let packet = Bytes::copy_from_slice(&buffer[..length]);
         if let Some(known) = visitors.get(&visitor)
             && !known.is_closed()

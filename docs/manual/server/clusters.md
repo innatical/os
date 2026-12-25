@@ -12,6 +12,8 @@ If you only want two servers doing real work, make the third a small one and tur
 
 ![Two servers run services and a witness votes. When one server goes offline, the other takes over because the witness agrees.](../images/cluster.webp)
 
+You can add more when you need the room. We test that the cluster can place 1,000 copies on 50 servers. One server can run hundreds of services, as long as it has the memory for them.
+
 ## Starting one
 
 1. On your first server, open **Settings > Servers** and choose **Start a cluster**.
@@ -29,6 +31,21 @@ Servers talk to each other on port 8091, so keep them on the same network or joi
 You can make one server the **primary**, which the cluster prefers as its leader and for database writes. That's useful when one machine is much better than the others. If they're all alike, you don't need one.
 
 It isn't preferred for anything else. Services go wherever there's [the most room](deploy-file.md#choosing-a-server), unless you set `on = "primary"`.
+
+## Zones and labels
+
+A **zone** is a group of servers that tend to fail together, like the ones in one building or one part of a cloud. The cluster [spreads copies over zones](deploy-file.md#zones-labels-and-processors), so losing one doesn't take every copy with it. Servers on DigitalOcean, AWS and Google Cloud know their own zone.
+
+**Labels** are notes of your own, like `ssd=true`, that services can ask for when they choose where to run.
+
+Choose **Labels** next to a server in **Settings > Servers** to set both, or use the command line:
+
+```sh
+inn os cluster label tower zone=garage ssd=true
+inn os cluster label tower --remove ssd
+```
+
+You can also put `zone` and `labels` in a server's [config file](config.md) before you install. What you set in Settings counts over that.
 
 ## When a server goes offline
 

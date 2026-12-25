@@ -9,14 +9,27 @@ use hyper::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::container;
+use super::{
+    container,
+    providers::{Provided, safe_device},
+};
 use crate::{
-    autoscale::{call, disks::DigitalOceanDisks, plain},
+    autoscale::{
+        aws_disks::{self, AwsDisks},
+        azure_disks::{self, AzureDisks},
+        call,
+        disks::DigitalOceanDisks,
+        google_disks::{self, GoogleDisks},
+        plain,
+    },
     cluster::DeployChange,
     node::Hosted,
 };
 
 pub const DIGITALOCEAN: &str = "digitalocean";
+pub const AWS: &str = "aws";
+pub const GOOGLE: &str = "google";
+pub const AZURE: &str = "azure";
 pub const HEAL: Duration = Duration::from_secs(2 * 60);
 const MOST: u64 = 16 * 1024;
 const GB: u64 = 1 << 30;
@@ -27,6 +40,8 @@ pub struct Machine {
     pub cloud: String,
     pub id: String,
     pub zone: String,
+    #[serde(default)]
+    pub slots: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +65,11 @@ pub struct Disk {
     pub filled: bool,
     #[serde(default)]
     pub fitted: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Where the disk is on its server now, for clouds that don't give it a path of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
 }
 
 pub fn gigabytes(size: &toml::Value) -> Option<u64> {
@@ -58,31 +78,50 @@ pub fn gigabytes(size: &toml::Value) -> Option<u64> {
 }
 
 pub fn supported(cloud: &str) -> bool {
-    cloud == DIGITALOCEAN
+    matches!(cloud, DIGITALOCEAN | AWS | GOOGLE | AZURE)
 }
 
 pub fn slots(cloud: &str) -> usize {
     match cloud {
-        DIGITALOCEAN => 15,
+        DIGITALOCEAN | GOOGLE => 15,
+        AWS => 11,
+        AZURE => 2,
         _ => 0,
     }
 }
 
-pub fn device(cloud: &str, name: &str) -> Option<String> {
-    (supported(cloud) && plain(name)).then(|| format!("/dev/disk/by-id/scsi-0DO_Volume_{name}"))
+pub fn device(disk: &Mounted) -> Option<String> {
+    let name = Some(&disk.name).filter(|name| plain(name))?;
+    match &disk.device {
+        Some(device) => Some(device.clone()).filter(|device| safe_device(device)),
+        None if disk.cloud == AZURE => Some(format!("/dev/disk/by-uuid/{}", file_system(name)?)),
+        None => (disk.cloud == DIGITALOCEAN).then(|| format!("/dev/disk/by-id/scsi-0DO_Volume_{name}")),
+    }
+}
+
+/// The id a disk's file system gets, so the disk can be found by it in any slot.
+pub fn file_system(name: &str) -> Option<String> {
+    let id = uuid::Uuid::from_slice(crate::visits::sha256(name).get(..16)?).ok()?;
+    Some(id.hyphenated().to_string())
 }
 
 pub fn machine() -> Option<Machine> {
     static MACHINE: OnceLock<Machine> = OnceLock::new();
     static ASKING: OnceLock<()> = OnceLock::new();
     ASKING.get_or_init(|| {
-        let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
-        if vendor.trim() != "DigitalOcean" {
+        let vendor = super::providers::hardware().vendor;
+        if !matches!(vendor.as_str(), "DigitalOcean" | "Amazon EC2" | "Google" | "Microsoft Corporation") {
             return;
         }
-        tokio::spawn(async {
+        tokio::spawn(async move {
             loop {
-                if let Some(found) = droplet().await {
+                let found = match vendor.as_str() {
+                    "DigitalOcean" => droplet().await,
+                    "Google" => google_disks::machine().await,
+                    "Microsoft Corporation" => azure_disks::machine().await,
+                    _ => aws_disks::machine().await,
+                };
+                if let Some(found) = found {
                     let _ = MACHINE.set(found);
                     return;
                 }
@@ -101,6 +140,7 @@ async fn droplet() -> Option<Machine> {
         cloud: DIGITALOCEAN.into(),
         id: found["droplet_id"].as_u64()?.to_string(),
         zone: found["region"].as_str()?.to_owned(),
+        slots: None,
     })
 }
 
@@ -109,6 +149,8 @@ pub struct Found {
     pub id: String,
     pub size: u64,
     pub on: BTreeSet<String>,
+    pub device: Option<String>,
+    pub slot: Option<u32>,
 }
 
 pub trait DiskCloud: Sync {
@@ -183,7 +225,7 @@ pub async fn bring(cloud: &impl DiskCloud, book: &impl Book, want: &Want<'_>) ->
     if disk.cloud != want.machine.cloud || disk.zone != want.machine.zone {
         return Err(format!("The disk {name} is in {}, and this server isn't.", disk.zone));
     }
-    let found = match &disk.id {
+    let mut found = match &disk.id {
         Some(id) => cloud.get(id).await?.ok_or_else(|| {
             format!("The disk {name} is gone from the cloud account, so nothing was started without its data.")
         })?,
@@ -215,10 +257,21 @@ pub async fn bring(cloud: &impl DiskCloud, book: &impl Book, want: &Want<'_>) ->
         }
         still_leading(book).await?;
         cloud.attach(&id, &disk.zone, target).await?;
-        if !cloud.get(&id).await?.is_some_and(|now| only_here(&now)) {
-            return Err(format!("The cloud hasn't confirmed that the disk {name} is attached yet."));
-        }
+        found = cloud
+            .get(&id)
+            .await?
+            .filter(only_here)
+            .ok_or_else(|| format!("The cloud hasn't confirmed that the disk {name} is attached yet."))?;
     }
+    if let Some(device) = found.device {
+        if disk.device.as_ref().is_some_and(|had| *had != device) {
+            return Err(format!(
+                "The disk {name} is at {device} now, and it was somewhere else before. A provider has to give a disk the same path every time."
+            ));
+        }
+        disk.device = Some(device);
+    }
+    disk.slot = found.slot;
     if want.size > disk.size {
         cloud.resize(&id, &disk.zone, want.size).await?;
         disk.size = want.size;
@@ -263,28 +316,85 @@ impl Book for Hosted {
     }
 }
 
-pub async fn cloud_of(server: &Hosted, cloud: &str) -> Result<DigitalOceanDisks, String> {
-    match cloud {
-        DIGITALOCEAN => DigitalOceanDisks::open(server).await,
-        other => Err(format!("This version can't use disks on {other}.")),
+pub enum Opened<'a> {
+    DigitalOcean(DigitalOceanDisks),
+    Aws(AwsDisks),
+    Google(GoogleDisks),
+    Azure(AzureDisks),
+    Provided(Provided<'a>),
+}
+
+macro_rules! either {
+    ($opened:expr, $cloud:ident => $does:expr) => {
+        match $opened {
+            Opened::DigitalOcean($cloud) => $does.await,
+            Opened::Aws($cloud) => $does.await,
+            Opened::Google($cloud) => $does.await,
+            Opened::Azure($cloud) => $does.await,
+            Opened::Provided($cloud) => $does.await,
+        }
+    };
+}
+
+impl DiskCloud for Opened<'_> {
+    async fn named(&self, name: &str, zone: &str) -> Result<Option<Found>, String> {
+        either!(self, cloud => cloud.named(name, zone))
     }
+
+    async fn get(&self, id: &str) -> Result<Option<Found>, String> {
+        either!(self, cloud => cloud.get(id))
+    }
+
+    async fn create(&self, name: &str, zone: &str, size: u64) -> Result<Found, String> {
+        either!(self, cloud => cloud.create(name, zone, size))
+    }
+
+    async fn attach(&self, id: &str, zone: &str, machine: &str) -> Result<(), String> {
+        either!(self, cloud => cloud.attach(id, zone, machine))
+    }
+
+    async fn detach(&self, id: &str, zone: &str, machine: &str) -> Result<(), String> {
+        either!(self, cloud => cloud.detach(id, zone, machine))
+    }
+
+    async fn resize(&self, id: &str, zone: &str, size: u64) -> Result<(), String> {
+        either!(self, cloud => cloud.resize(id, zone, size))
+    }
+
+    async fn delete(&self, id: &str) -> Result<(), String> {
+        either!(self, cloud => cloud.delete(id))
+    }
+}
+
+pub async fn cloud_of<'a>(server: &'a Hosted, cloud: &str, near: Option<&str>) -> Result<Opened<'a>, String> {
+    match cloud {
+        DIGITALOCEAN => return DigitalOceanDisks::open(server).await.map(Opened::DigitalOcean),
+        AWS => return AwsDisks::open(server).await.map(Opened::Aws),
+        GOOGLE => return GoogleDisks::open(server).await.map(Opened::Google),
+        AZURE => return AzureDisks::open(server, near).await.map(Opened::Azure),
+        _ => {}
+    }
+    let reading = server.cluster.deploy_reading().await;
+    let spec = reading.spec().ok_or("This server can't read the deploy file yet.")?;
+    Provided::open(server, spec, cloud).await.map(Opened::Provided)
 }
 
 pub async fn bring_all(
     server: &Hosted,
     service: &str,
-    volumes: &BTreeMap<String, u64>,
+    wanted: &super::ServiceSpec,
     on: &super::plan::Server,
     installed: bool,
 ) -> Result<Value, String> {
     let machine = on
-        .machine
-        .as_ref()
-        .filter(|m| supported(&m.cloud))
-        .ok_or_else(|| format!("{} isn't on a cloud that can attach disks.", on.name))?;
-    let cloud = cloud_of(server, &machine.cloud).await?;
+        .machine_for(wanted.provider.as_deref())
+        .ok_or_else(|| match &wanted.provider {
+            Some(provider) => format!("The disk provider {provider} can't attach disks to {}.", on.name),
+            None => format!("{} isn't on a cloud that can attach disks.", on.name),
+        })?;
+    let cloud = cloud_of(server, &machine.cloud, Some(&machine.id)).await?;
     let mut mounted = BTreeMap::new();
-    for (volume, size) in volumes {
+    for (volume, size) in &wanted.disks {
         let want = Want {
             service,
             volume,
@@ -298,6 +408,9 @@ pub async fn bring_all(
             "volume": volume,
             "cloud": disk.cloud,
             "name": name,
+            "device": disk.device,
+            "slot": disk.slot,
+            "size": disk.size,
             "format": !disk.ready,
             "grow": disk.ready && disk.fitted < disk.size,
             "copy": installed && !disk.filled,
@@ -310,7 +423,7 @@ pub async fn bring_all(
             disk.fitted = disk.size;
             note(server, &name, &disk).await?;
         }
-        mounted.insert(volume.clone(), json!({ "cloud": disk.cloud, "name": name }));
+        mounted.insert(volume.clone(), json!({ "cloud": disk.cloud, "name": name, "device": disk.device }));
     }
     Ok(json!(mounted))
 }
@@ -328,7 +441,7 @@ pub async fn filled(server: &Hosted, service: &str) -> Result<(), String> {
 pub async fn let_go(server: &Hosted, service: &str, from: u64) -> innos::error::Result<()> {
     for (name, disk) in server.disks().await {
         if disk.service == service && disk.server == Some(from) {
-            let body = json!({ "cloud": disk.cloud, "name": name });
+            let body = json!({ "cloud": disk.cloud, "name": name, "device": disk.device });
             super::run::send(server, from, "POST", "/api/deploy/disks/release".into(), body).await?;
         }
     }
@@ -339,6 +452,8 @@ pub async fn let_go(server: &Hosted, service: &str, from: u64) -> innos::error::
 pub struct Mounted {
     pub cloud: String,
     pub name: String,
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 pub fn volume_name(disk: &str) -> String {
@@ -349,7 +464,7 @@ pub fn on_disks(compose: &str, disks: &BTreeMap<String, Mounted>) -> Option<Stri
     let mut config: Value = serde_json::from_str(compose).ok()?;
     let volumes = config.get_mut("volumes")?.as_object_mut()?;
     for (volume, disk) in disks {
-        let device = device(&disk.cloud, &disk.name)?;
+        let device = device(disk)?;
         *volumes.get_mut(volume)? = json!({
             "name": volume_name(&disk.name),
             "driver": "local",
@@ -372,6 +487,7 @@ mod tests {
         slow: bool,
         made: usize,
         twice: bool,
+        device: Option<String>,
     }
 
     #[derive(Default)]
@@ -424,6 +540,8 @@ mod tests {
                 id: format!("id-{}", account.made),
                 size,
                 on: BTreeSet::new(),
+                device: account.device.clone(),
+                slot: None,
             };
             account.disks.insert(found.id.clone(), (name.to_owned(), found.clone()));
             match account.refuse.contains("answer") {
@@ -499,6 +617,7 @@ mod tests {
             cloud: DIGITALOCEAN.into(),
             id: format!("m{id}"),
             zone: "nyc3".into(),
+            slots: None,
         }
     }
 
@@ -621,6 +740,41 @@ mod tests {
         assert!(cloud.on().is_empty() && book.disks().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn trying_a_provider_finds_what_it_gets_wrong() {
+        let cloud = Pretend::default();
+        let tried = super::super::providers::try_out(&cloud, &at(1), "innos-try").await;
+        let wrong: Vec<&str> = tried.iter().filter(|t| t.problem.is_some()).map(|t| t.what).collect();
+        assert_eq!(wrong, ["Doesn't make it twice"]);
+
+        cloud.change(|account| account.slow = true);
+        let tried = super::super::providers::try_out(&cloud, &at(1), "innos-slow").await;
+        assert_eq!(tried.last().unwrap().what, "Says that it's free");
+        assert_eq!(cloud.on(), ["m1"], "a disk that may still be in use was deleted");
+    }
+
+    #[tokio::test]
+    async fn remembers_where_a_provider_puts_the_disk() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        cloud.change(|account| account.device = Some("/dev/disk/by-id/acme-1".into()));
+        let (_, disk) = go(&cloud, &book, 1).await.unwrap();
+        assert_eq!(disk.device.as_deref(), Some("/dev/disk/by-id/acme-1"));
+        go(&cloud, &book, 2).await.unwrap();
+        cloud.change(|account| {
+            for (_, disk) in account.disks.values_mut() {
+                disk.device = Some("/dev/sdb".into());
+            }
+        });
+        assert!(go(&cloud, &book, 2).await.unwrap_err().contains("same path"));
+
+        let at = |device: &str| {
+            let disk = Mounted { cloud: "acme".into(), name: "innos-a".into(), device: Some(device.into()) };
+            super::device(&disk)
+        };
+        assert_eq!(at("/dev/sdb").as_deref(), Some("/dev/sdb"));
+        assert!(at("/dev/x' /etc").is_none() && at("/tmp/x").is_none());
+    }
+
     #[test]
     fn mounts_the_disk_as_the_volume() {
         let compose = json!({ "services": {}, "volumes": { "data": {} } }).to_string();
@@ -628,6 +782,7 @@ mod tests {
             let disk = Mounted {
                 cloud: DIGITALOCEAN.into(),
                 name: name.into(),
+                device: None,
             };
             BTreeMap::from([("data".to_owned(), disk)])
         };

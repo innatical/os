@@ -2,6 +2,8 @@
 
 You run this server from the desktop you're looking at now, in a browser. It works like the desktop on any computer, with a home screen, a dock along the bottom and windows you can move around. The difference is that everything in it happens on the server.
 
+Servers start out in graphite so you can tell them apart from a computer running innaticalOS, which starts out blue. You can pick another color in **Settings > Appearance**.
+
 ![The server's desktop in a browser, with its apps and services on the home screen](../images/server-home.webp)
 
 ## What's here

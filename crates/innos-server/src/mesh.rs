@@ -16,6 +16,7 @@ use crate::{
 };
 use hyper_util::rt::TokioIo;
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -34,6 +35,8 @@ const READS_OPEN: Duration = Duration::from_secs(8);
 const UNREADABLE: &str = "deploy-file";
 const UNREADABLE_FOR: Duration = Duration::from_secs(30);
 const STUB: &str = "innos-mesh-";
+const API: &str = crate::deploy::api::HOST;
+const API_PORT: u16 = 80;
 pub(crate) const LOCKED: [&str; 4] = [
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges=true",
@@ -51,6 +54,7 @@ pub(crate) fn is_stub(container: &str) -> bool {
 struct Route {
     name: String,
     service: String,
+    api: bool,
 }
 
 impl Route {
@@ -132,12 +136,21 @@ fn reachers(reading: &Reading, service: &str) -> Reachers {
     }
 }
 
+/// Some versions of Docker add names of their own, so only the full ones are compared.
+fn same_names(have: &BTreeSet<String>, wanted: &BTreeSet<String>) -> bool {
+    let full = |names: &BTreeSet<String>| -> BTreeSet<String> {
+        names.iter().filter(|name| name.ends_with(".innos")).cloned().collect()
+    };
+    full(have) == full(wanted)
+}
+
 pub async fn keep_meshed(server: Node) {
     let mut mesh = Mesh::default();
     loop {
         if let Err(error) = mesh.tick(&server).await {
             tracing::warn!(%error, "keeping the service network");
         }
+        server.services.meshed.send_modify(|rounds| *rounds += 1);
         sleep(EVERY).await;
     }
 }
@@ -188,7 +201,16 @@ impl Mesh {
         for name in readers.keys() {
             wanted.insert(name.clone(), vec![Engine::Postgres.port()]);
         }
+        let api_users = reading.spec().map(crate::deploy::Spec::api_users).unwrap_or_default();
+        if !api_users.is_empty() {
+            wanted.insert(API.into(), vec![API_PORT]);
+        }
         let service_of = |name: &String| readers.get(name).unwrap_or(name).clone();
+        let route_of = |name: &String| Route {
+            name: name.clone(),
+            service: service_of(name),
+            api: name == API && !api_users.is_empty(),
+        };
         if wanted.is_empty() && stubs.is_empty() && self.listening.is_empty() {
             return Ok(());
         }
@@ -219,10 +241,7 @@ impl Mesh {
                 let task = tokio::spawn(accept(
                     server.clone(),
                     listener,
-                    Route {
-                        name: service.clone(),
-                        service: service_of(service),
-                    },
+                    route_of(service),
                     *port,
                     Arc::new(AtomicUsize::new(0)),
                     self.stub_ips.clone(),
@@ -296,7 +315,7 @@ impl Mesh {
                 continue;
             }
             match server.services.make_network(&network).await {
-                Ok(()) => {
+                Ok(_) => {
                     networks.insert(network);
                 }
                 Err(error) => tracing::warn!(%error, job, "making a job's network"),
@@ -310,11 +329,11 @@ impl Mesh {
         }
         let mut ips = HashMap::new();
         for service in wanted.keys() {
-            let route = Route {
-                name: service.clone(),
-                service: service_of(service),
+            let route = route_of(service);
+            let reachers = match route.api {
+                true => Reachers::Only(api_users.clone()),
+                false => reachers(&reading, &route.service),
             };
-            let reachers = reachers(&reading, &route.service);
             match self.join(server, &route, &networks, reachers, reading.spec()).await {
                 Ok(Some(ip)) => {
                     ips.insert(service.clone(), ip);
@@ -344,7 +363,7 @@ impl Mesh {
         let service = route.name.as_str();
         let stub = format!("{STUB}{service}");
         let have = server.services.networks_of(&stub).await?;
-        let ip = have.get(MESH_NETWORK).copied().flatten();
+        let ip = have.get(MESH_NETWORK).and_then(|joined| joined.ip);
         let only = match reachers {
             Reachers::Anyone => None,
             Reachers::Only(only) => Some(only),
@@ -358,33 +377,38 @@ impl Mesh {
                 };
                 name == route.service
                     || (only.as_ref().is_none_or(|o| o.contains(name))
-                        && spec.is_none_or(|spec| spec.may_reach(name, &route.service)))
+                        && (route.api || spec.is_none_or(|spec| spec.may_reach(name, &route.service))))
             })
             .cloned()
             .collect();
-        for network in allowed.iter().filter(|n| !have.contains_key(*n)) {
-            server
-                .services
-                .docker(&[
-                    "network",
-                    "connect",
-                    "--alias",
-                    service,
-                    "--alias",
-                    &format!("{service}.innos"),
-                    network,
-                    &stub,
-                ])
-                .await?;
+        let leave = |network: String| {
+            let stub = stub.clone();
+            async move {
+                let args = ["network", "disconnect", "--force", &network, &stub];
+                server.services.docker(&args).await
+            }
+        };
+        for network in have.keys().filter(|n| network_owner(n).is_some() && !allowed.contains(*n)) {
+            leave(network.clone()).await?;
         }
-        for network in have
-            .keys()
-            .filter(|n| network_owner(n).is_some() && !allowed.contains(*n))
-        {
-            server
-                .services
-                .docker(&["network", "disconnect", "--force", network, &stub])
-                .await?;
+        for network in &allowed {
+            let caller = network_owner(network).unwrap_or_default();
+            let aliases = match spec {
+                Some(spec) => spec.aliases(service, &route.service, caller),
+                None => [service.to_owned(), format!("{service}.innos")].into(),
+            };
+            if let Some(joined) = have.get(network) {
+                if spec.is_none() || same_names(&joined.aliases, &aliases) {
+                    continue;
+                }
+                leave(network.clone()).await?;
+            }
+            let mut args = vec!["network", "connect"];
+            for alias in &aliases {
+                args.extend(["--alias", alias]);
+            }
+            args.extend([network.as_str(), stub.as_str()]);
+            server.services.docker(&args).await?;
         }
         Ok(ip)
     }
@@ -439,7 +463,11 @@ async fn accept(
         let route = route.clone();
         let turn = turn.clone();
         tokio::spawn(async move {
-            if let Err(error) = carry(&server, &route, port, socket, &turn).await {
+            let carried = match route.api {
+                true => crate::service_api::serve(&server, peer, socket).await,
+                false => carry(&server, &route, port, socket, &turn).await,
+            };
+            if let Err(error) = carried {
                 tracing::debug!(%error, service = route.name, port, "a service connection");
             }
         });
@@ -468,11 +496,32 @@ pub async fn open_with(
     prefer_local: bool,
 ) -> Result<Box<dyn Io>> {
     let me = cluster.me().await;
+    if me.is_none() {
+        return local(services, service, port).await;
+    }
     let state = cluster.deploy_state().await.unwrap_or_default();
     if let Some(writer) = state.writers.get(service) {
         return open_on(cluster, services, service, port, writer.server, me).await;
     }
-    for server_id in in_turn(cluster, &state, me, service, turn, prefer_local) {
+    if crate::wake::sleeps(cluster, &state, service) {
+        let connect = |state| async move { open_any(cluster, services, &state, me, service, port, turn, prefer_local).await };
+        return crate::wake::open(cluster, &services.uses, service, connect).await;
+    }
+    open_any(cluster, services, &state, me, service, port, turn, prefer_local).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_any(
+    cluster: &crate::cluster::Cluster,
+    services: &crate::services::Services,
+    state: &crate::cluster::DeployState,
+    me: Option<u64>,
+    service: &str,
+    port: u16,
+    turn: &AtomicUsize,
+    prefer_local: bool,
+) -> Result<Box<dyn Io>> {
+    for server_id in in_turn(cluster, state, me, service, turn, prefer_local) {
         if Some(server_id) == me {
             if let Ok(local) = local(services, service, port).await {
                 return Ok(local);
@@ -517,9 +566,11 @@ pub async fn pass(
     port: u16,
     socket: &mut TcpStream,
     turn: &AtomicUsize,
+    first: &[u8],
 ) -> Result<()> {
     let round = server.services.round(service);
     let mut upstream = open(server, service, port, turn, false).await?;
+    upstream.write_all(first).await?;
     server.services.carry(service, round, socket, &mut upstream).await
 }
 

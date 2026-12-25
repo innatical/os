@@ -299,6 +299,7 @@ impl Services {
             &format!("{PREFIX}{name}"),
             &config,
         );
+        found.retain(|volume| !together::is_scratch(name, &volume.key) && !crate::deploy::shared::is_shared(&volume.name));
         let mut roots = vec![self.service_dir(name)?];
         roots.extend(self.imported_from(name).await.map(PathBuf::from));
         found.extend(own_folders(&config, &roots));
@@ -906,14 +907,16 @@ impl Services {
             .map(|start| (start.min(now), now)))
     }
 
+    /// `began` is when a restore that just made this database started. What it wrote since then is ignored.
     pub async fn rewind(
         &self,
         job: Running,
         name: &str,
         at: u64,
         remote: Option<Remote>,
+        began: Option<u64>,
     ) -> Result<()> {
-        let result = self.rewind_now(&job, name, at, remote.as_ref()).await;
+        let result = self.rewind_now(&job, name, at, remote.as_ref(), began).await;
         job.finish(&result);
         result
     }
@@ -924,6 +927,7 @@ impl Services {
         name: &str,
         at: u64,
         remote: Option<&Remote>,
+        began: Option<u64>,
     ) -> Result<()> {
         let _guard = self.lock(name).await;
         let database = self
@@ -944,7 +948,7 @@ impl Services {
             .ok()
             .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok());
         let restored_at = self.generation(name).await;
-        let mut covered = local_base.as_ref().is_some_and(|base| {
+        let mut covered = began.is_none() && local_base.as_ref().is_some_and(|base| {
             oldest_change.is_some_and(|oldest| covers(base.created_at, oldest, restored_at))
         });
         let postgres = database.engine == crate::databases::Engine::Postgres;
@@ -967,7 +971,7 @@ impl Services {
                 let (_, meta) = self.read_meta(name, &base.id).await?;
                 let from = meta.identity.as_deref();
                 let logs = self
-                    .download_logs(remote, name, database.engine, from, base.created_at / 1000, at)
+                    .download_logs(remote, name, database.engine, from, base.created_at / 1000, at, began)
                     .await?;
                 (base.id, Some(logs))
             }
@@ -977,7 +981,7 @@ impl Services {
         };
         let started = now_ms();
         let result = self
-            .rewind_from(job, name, at, &database, &base_id, current, fetched.as_ref())
+            .rewind_from(job, name, at, &database, &base_id, current, fetched.as_ref(), began)
             .await;
         if let Some((dir, _)) = fetched {
             let _ = fs::remove_dir_all(dir).await;
@@ -1005,6 +1009,7 @@ impl Services {
         base_id: &str,
         current: Option<String>,
         fetched: Option<&(PathBuf, Vec<offsite::RemoteLog>)>,
+        began: Option<u64>,
     ) -> Result<()> {
         let (_, meta) = self.read_meta(name, base_id).await?;
         let data = meta
@@ -1030,7 +1035,7 @@ impl Services {
         let part = crate::databases::SERVICE;
         let foreign = meta.identity.is_some() && current.is_some() && meta.identity != current;
         let mut dated: Vec<(String, u64)> = Vec::new();
-        if let Some(script) = database.dated_logs_script().filter(|_| !foreign)
+        if let Some(script) = database.dated_logs_script().filter(|_| !foreign && began.is_none())
             && let Ok(out) = self.database_exec(name, &script).await
         {
             dated.extend(String::from_utf8_lossy(&out).lines().filter_map(|line| {

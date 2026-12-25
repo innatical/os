@@ -473,6 +473,15 @@ impl Api {
         .await
     }
 
+    pub async fn set_server_labels(
+        &self,
+        server: &str,
+        set: &crate::ServerLabels,
+    ) -> Result<crate::ClusterState> {
+        self.put(&format!("/cluster/servers/{server}/labels"), json!(set))
+            .await
+    }
+
     pub async fn add_cluster_server(
         &self,
         address: &str,
@@ -641,6 +650,12 @@ impl Api {
         let ticket = self.terminal_ticket().await?;
         let path = self.on(server, "/terminals/exec");
         Ok(self.url(&format!("/api{path}?ticket={ticket}")))
+    }
+
+    /// Where to open one connection to a service's port. It works once.
+    pub async fn forward_socket(&self) -> Result<String> {
+        let ticket = self.terminal_ticket().await?;
+        Ok(self.url(&format!("/api/terminals/forward?ticket={ticket}")))
     }
 
     pub async fn terminal_socket(&self, server: Option<&str>, id: &str, cols: u16, rows: u16) -> Result<String> {

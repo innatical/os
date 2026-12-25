@@ -64,7 +64,7 @@ async fn run_now(
         .jobs
         .get(&job)
         .is_some_and(|kept| kept.runs.iter().any(|r| !r.status.finished()));
-    if running && wanted.overlap == Overlap::Forbid {
+    if running && wanted.overlap == Overlap::Forbid && !wanted.queues() {
         return Err(AppError::Api(StatusCode::CONFLICT, "job_running"));
     }
     let key = match wanted.before.is_empty() {
@@ -108,6 +108,7 @@ async fn start(
             "this job is built from the repository, but no repository was sent".into(),
         ));
     }
+    crate::kept::hold(&state, &body.job, &body.container, &body.secrets).await?;
     let (build, cut) = (body.container.build.is_some(), body.container.cut);
     let (id, job) = (body.id.clone(), body.job.clone());
     let node = state.clone();

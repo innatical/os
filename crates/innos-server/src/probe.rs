@@ -209,7 +209,8 @@ impl Probes {
                 if check.busy || check.next > now {
                     return None;
                 }
-                let address = address(c);
+                let shared = || address(crate::services::together::main_of(c, containers)?);
+                let address = address(c).or_else(shared);
                 if address.is_none() && matches!(rules.ask, Ask::Http { .. }) {
                     check.record(false, now, &rules);
                     return None;

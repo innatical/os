@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::{ServiceSpec, Spec, parse_toml};
+use super::{Placement, ServiceSpec, Spec, parse_toml};
 use crate::cluster::Deployed;
 
 pub struct Feature {
@@ -20,6 +20,10 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         name: "cloud-disks",
         used: |spec| spec.services.values().any(|s| !s.disks.is_empty()),
+    },
+    Feature {
+        name: "disk-providers",
+        used: |spec| !spec.providers.is_empty(),
     },
     Feature {
         name: "needs",
@@ -55,6 +59,10 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         name: "dns",
         used: |spec| spec.services.values().any(|s| s.dns.is_some()),
+    },
+    Feature {
+        name: "own-names",
+        used: |spec| !spec.own.is_empty(),
     },
     Feature {
         name: "environments",
@@ -105,6 +113,25 @@ pub const FEATURES: &[Feature] = &[
         used: Spec::has_rollouts,
     },
     Feature {
+        name: "more-copies",
+        used: |spec| spec.services.values().any(ServiceSpec::past_old_limits),
+    },
+    Feature {
+        name: LABELS,
+        used: |spec| {
+            let mut on = spec.services.values().map(|s| &s.on).chain(spec.jobs.values().map(|j| &j.on));
+            on.any(|on| matches!(on, Placement::Labels(_)))
+                || spec.servers.as_ref().is_some_and(|servers| !servers.labels.is_empty())
+        },
+    },
+    Feature {
+        name: "several-containers",
+        used: |spec| {
+            let mut all = spec.services.values().filter_map(|s| s.container());
+            all.any(|c| !c.with.is_empty())
+        },
+    },
+    Feature {
         name: "gpus",
         used: |spec| {
             let jobs = spec.jobs.values().map(|j| &j.container);
@@ -120,6 +147,74 @@ pub const FEATURES: &[Feature] = &[
         },
     },
     Feature {
+        name: "api",
+        used: Spec::uses_api,
+    },
+    Feature {
+        name: "shared-storage",
+        used: Spec::shares_storage,
+    },
+    Feature {
+        name: "dns-providers",
+        used: |spec| spec.services.values().any(|s| s.dns_at.is_some()),
+    },
+    Feature {
+        name: "own-certificates",
+        used: |spec| spec.services.values().any(|s| s.certificate.is_some()),
+    },
+    Feature {
+        name: "visitors",
+        used: |spec| spec.services.values().any(|s| s.visitors.is_some()),
+    },
+    Feature {
+        name: "project-limits",
+        used: |spec| !spec.most.is_empty(),
+    },
+    Feature {
+        name: "scale-to-zero",
+        used: |spec| spec.services.values().filter_map(|s| s.scale.as_ref()).any(|scale| scale.min == 0),
+    },
+    Feature {
+        name: "traces",
+        used: |spec| spec.traces.is_some(),
+    },
+    Feature {
+        name: "previews",
+        used: |spec| spec.previews.is_some(),
+    },
+    Feature {
+        name: "identity",
+        used: |spec| spec.identity.is_some(),
+    },
+    Feature {
+        name: "secret-files",
+        used: |spec| {
+            let jobs = spec.jobs.values().map(|j| &j.container);
+            let mut all = spec.services.values().filter_map(|s| s.container()).chain(jobs);
+            all.any(|c| !c.kept.is_empty())
+        },
+    },
+    Feature {
+        name: "priority",
+        used: |spec| spec.services.values().any(|s| !s.priority.is_normal()),
+    },
+    Feature {
+        name: "hooks",
+        used: |spec| !spec.webhooks.is_empty() || !spec.checks.is_empty(),
+    },
+    Feature {
+        name: JOB_RUNS,
+        used: |spec| spec.jobs.values().any(super::JobSpec::queues),
+    },
+    Feature {
+        name: crate::events::FEATURE,
+        used: |_| false,
+    },
+    Feature {
+        name: RECOVERY,
+        used: |_| false,
+    },
+    Feature {
         name: READ_ADDRESSES,
         used: |_| false,
     },
@@ -133,6 +228,9 @@ pub const FEATURES: &[Feature] = &[
     },
 ];
 
+pub const JOB_RUNS: &str = "job-runs";
+pub const RECOVERY: &str = "recovery";
+pub const LABELS: &str = "labels";
 pub const STACKED_COPIES: &str = "stacked-copies";
 pub const READ_ADDRESSES: &str = "read-addresses";
 pub const ROLES: &str = "roles";
@@ -242,6 +340,7 @@ mod tests {
             root: None,
             projects: Default::default(),
             claims: Default::default(),
+            naming: Default::default(),
             repositories: Default::default(),
         }
     }

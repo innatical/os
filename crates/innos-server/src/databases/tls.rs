@@ -30,20 +30,16 @@ pub fn new_ca() -> Result<(String, String)> {
     Ok((cert.pem(), key.serialize_pem()))
 }
 
-pub fn issue(service: &str, ca_key: &str) -> Result<(String, String)> {
+pub fn issue(service: &str, others: &[String], ca_key: &str) -> Result<(String, String)> {
     let issuer = Issuer::new(
         ca_params(),
         KeyPair::from_pem(ca_key).map_err(AppError::internal)?,
     );
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(AppError::internal)?;
     let reads = super::read_name(service);
-    let mut params = CertificateParams::new(vec![
-        service.to_owned(),
-        super::address(service),
-        super::address(&reads),
-        reads,
-    ])
-    .map_err(AppError::internal)?;
+    let names = [service.to_owned(), super::address(service), super::address(&reads), reads];
+    let names: Vec<String> = names.into_iter().chain(others.iter().cloned()).collect();
+    let mut params = CertificateParams::new(names).map_err(AppError::internal)?;
     let mut name = DistinguishedName::new();
     name.push(DnType::CommonName, super::address(service));
     params.distinguished_name = name;
@@ -73,7 +69,7 @@ mod tests {
     #[test]
     fn issues_certificates_clients_can_verify_by_service_name() {
         let (ca, ca_key) = new_ca().unwrap();
-        let (cert, key) = issue("main", &ca_key).unwrap();
+        let (cert, key) = issue("main", &["db.shop.innos".into()], &ca_key).unwrap();
         assert!(key.contains("PRIVATE KEY"));
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -86,7 +82,7 @@ mod tests {
         .build()
         .unwrap();
         let leaf = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
-        for name in ["main", "main.innos", "main-read", "main-read.innos"] {
+        for name in ["main", "main.innos", "main-read", "main-read.innos", "db.shop.innos"] {
             verifier
                 .verify_server_cert(
                     &leaf,

@@ -41,6 +41,7 @@ mod web {
                 }
             }),
         )
+        .with_default_accent("graphite")
         .with_sidebar(read(ui::prefs::SIDEBAR_KEY).as_deref())
     }
 

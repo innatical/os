@@ -13,12 +13,13 @@ use tokio::time::{interval, timeout};
 use axum::http::StatusCode;
 
 use super::{
-    Cluster, identity,
+    Cluster, about::Traits, identity,
     leave::{REMOVED_AFTER, Refusal},
     net::{CallError, Link},
 };
 use crate::deploy::{
     disks::{self, Machine},
+    providers::{self, Hardware},
     room::Room,
 };
 use innos::error::Result;
@@ -52,6 +53,10 @@ pub struct Hello {
     pub machine: Option<Machine>,
     #[serde(default)]
     pub public: BTreeSet<IpAddr>,
+    #[serde(default)]
+    pub hardware: Hardware,
+    #[serde(default)]
+    pub about: Option<Traits>,
 }
 
 #[derive(Default)]
@@ -93,7 +98,21 @@ impl Cluster {
             room: Some(Room::here()),
             machine: disks::machine(),
             public: crate::dns::here(),
+            hardware: providers::hardware(),
+            about: Some(super::about::here()),
         })
+    }
+
+    pub async fn identities(&self) -> BTreeMap<u64, Hardware> {
+        let mut found: BTreeMap<u64, Hardware> = {
+            let heard = self.heard.0.lock().unwrap();
+            let known = heard.iter().filter_map(|(id, peer)| Some((*id, peer.hello.as_ref()?.0.hardware.clone())));
+            known.collect()
+        };
+        if let Some(me) = self.me().await {
+            found.insert(me, providers::hardware());
+        }
+        found
     }
 
     pub async fn public_addresses(&self) -> BTreeMap<u64, BTreeSet<IpAddr>> {

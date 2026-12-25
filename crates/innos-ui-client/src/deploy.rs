@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Api, Backup, CloudDisk, Connection, ContainerStats, DatabaseAnswer, DatabaseReading, DatabaseTable,
-    DeployKey, Deployment, EntryStatus, LogLine, PlanReply, Result, RewindWindow, ops::encode,
+    DeployKey, Deployment, EntryStatus, LogLine, PlanReply, Result, RewindWindow, Tried, ops::encode,
 };
 
 impl Api {
@@ -52,6 +52,11 @@ impl Api {
 
     pub async fn delete_disk(&self, name: &str) -> Result<Value> {
         self.delete(&format!("/deploy/disks/{}", encode(name))).await
+    }
+
+    pub async fn try_disk_provider(&self, name: &str, server: &str) -> Result<Tried> {
+        let path = format!("/deploy/disks/providers/{}/try", encode(name));
+        self.post(&path, json!({ "server": server })).await
     }
 
     pub async fn stop_deploy(&self) -> Result<Value> {

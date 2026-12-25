@@ -70,10 +70,12 @@ def entries(spec):
 def secrets(spec):
     names = set()
     for entry in entries(spec):
-        names.update(entry.get("secrets") or [])
-        registry = entry.get("registry")
+        for secret in entry.get("secrets") or []:
+            names.add(secret["name"] if isinstance(secret, dict) else secret)
+        registry, dns = entry.get("registry"), entry.get("dns")
         password = registry.get("password") if isinstance(registry, dict) else None
-        for reference in (password, entry.get("tunnel"), entry.get("dns")):
+        key = dns.get("key") if isinstance(dns, dict) else dns
+        for reference in (password, entry.get("tunnel"), key, entry.get("certificate")):
             if isinstance(reference, str) and (found := re.fullmatch(r"\$\{(\w+)\}", reference)):
                 names.add(found.group(1))
     return sorted(names)
@@ -96,6 +98,37 @@ def pin(source, spec):
     return source
 
 
+def pull_request():
+    """The number of the pull request this runs for, and whether it was just closed."""
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"]) as file:
+            event = json.load(file)
+    except (KeyError, OSError, ValueError):
+        return None, False
+    if "pull_request" not in event:
+        return None, False
+    return event.get("number"), event.get("action") == "closed"
+
+
+def filled(value, number):
+    if isinstance(value, str):
+        return value.replace("{number}", str(number))
+    if isinstance(value, list):
+        return [filled(item, number) for item in value]
+    if isinstance(value, dict):
+        return {key: filled(item, number) for key, item in value.items()}
+    return value
+
+
+def address(reply):
+    try:
+        services = tomllib.loads(reply.get("file") or "").get("services") or {}
+    except ValueError:
+        return ""
+    found = [domain for service in services.values() for domain in service.get("domains") or [] if "*" not in domain]
+    return f"https://{min(found, key=len)}" if found else ""
+
+
 def main():
     server = os.environ["INNOS_SERVER"]
     if not server:
@@ -110,13 +143,28 @@ def main():
         fail(f"Couldn't read {path}: {error.strerror}")
     spec = tomllib.loads(source)
     environment = os.environ.get("INNOS_ENVIRONMENT")
+    closed = False
     if environment:
         changes = (spec.get("environments") or {}).get(environment)
         if not isinstance(changes, dict):
             fail(f"There's no [environments.{environment}] in {path}.")
+        if "each" in changes:
+            number, closed = pull_request()
+            if not number:
+                fail(f"[environments.{environment}] is for pull requests, so run this on the pull_request event.")
+            environment = f"{environment}-{number}"
+            changes = filled({key: value for key, value in changes.items() if key != "each"}, number)
         spec = merged(spec, changes)
         project = f"{project}-{environment}"
     cluster = Cluster(server, identity(os.environ["INNOS_AUDIENCE"]))
+
+    if closed:
+        status, reply = cluster.call("DELETE", f"/dev/projects/{project}")
+        if status == 200:
+            print(f"Removed {project}")
+        else:
+            print(f"::warning::{project} is still there ({status}): {reply.get('detail') or reply.get('error')}. The cluster removes it after a few quiet days.")
+        return
 
     for name in secrets(spec):
         value = os.environ.get(name)
@@ -137,7 +185,7 @@ def main():
     release = (reply.get("release") or {}).get("id")
     print(f"Release {release}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"release={release or ''}\n")
+        output.write(f"release={release or ''}\nurl={address(reply)}\n")
     if os.environ["INNOS_WAIT"] != "true" or release is None:
         return
 

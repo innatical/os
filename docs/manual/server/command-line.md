@@ -59,6 +59,20 @@ It picks a healthy copy. Use `--on <server>` or `--copy <number>` to choose one 
 
 Only admins and people whose [role](people.md#roles) lets them run commands can do this, because a session can read the service's secrets. The [audit log](people.md#the-audit-log) records who opened one, where and when, but not what they typed.
 
+## Opening a service on your computer
+
+`inn os forward` puts a service's port on your own computer, whichever server the service is on. Use it to look at something that has no domain, or to open a database in the tools you already have:
+
+```sh
+inn os forward api 3000
+inn os forward api 8080:3000
+inn os forward main 5432
+```
+
+The second one uses port 8080 on your computer for the service's port 3000. Only programs on your computer can use it, and it stops when you press Ctrl+C. Name more than one port to open them together.
+
+It needs the same permission as `inn os exec`, and the audit log records who used which port. A database still asks for its own user and password.
+
 ## In scripts and CI
 
 Make a developer token and give it to the script in place of your own sign-in:
@@ -82,7 +96,9 @@ No token can manage people, whatever its role allows. If the server is on innati
 
 ## Calling the API
 
-A few things don't have a command yet, and other pages give you an address like `GET /api/metrics/token` for those. They need an admin, so sign in with a server account and send the token along:
+To build something of your own, use [the cluster API](api.md), which works with these tokens and stays the same between versions.
+
+A few other things don't have a command yet, and other pages give you an address like `GET /api/metrics/token` for those. They need an admin, so sign in with a server account and send the token along:
 
 ```sh
 TOKEN=$(curl -s https://<server>/api/login --json '{"username": "ada", "password": "<password>"}' | jq -r .token)

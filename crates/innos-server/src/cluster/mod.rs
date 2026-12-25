@@ -1,8 +1,10 @@
 use crate::store::Hosting as _;
+mod about;
 mod autoscale;
 mod bootstrap;
 mod cloud;
 mod deploy;
+mod happened;
 pub mod identity;
 mod lease;
 mod leave;
@@ -14,6 +16,9 @@ mod net;
 mod peers;
 mod primary;
 mod reach;
+pub use about::{
+    AboutChange, Facts, TAKEN, Traits, arch, declare, valid as valid_label, valid_labels,
+};
 pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use deploy::{
     ProjectFile,
@@ -31,6 +36,9 @@ pub use traffic::{
     certificate_context,
 };
 pub mod rows;
+#[cfg(test)]
+pub(crate) use storage::open as open_state;
+pub mod saved;
 mod storage;
 mod traffic;
 
@@ -145,6 +153,14 @@ pub enum Command {
         service: String,
         server: u64,
     },
+    About {
+        node: u64,
+        change: AboutChange,
+    },
+    // Only written once every server knows the events feature.
+    Noted(crate::events::Note),
+    // Only written once every server knows the recovery feature.
+    Brought(Box<saved::State>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +224,9 @@ impl std::fmt::Display for Command {
             Command::Maintenance(change) => write!(f, "{change}"),
             Command::SetTailscale(_) => write!(f, "change the Tailscale settings"),
             Command::Lease { service, server } => write!(f, "renew {server}'s lease on {service}"),
+            Command::About { node, .. } => write!(f, "describe {node}"),
+            Command::Noted(note) => write!(f, "note a {} event", note.kind),
+            Command::Brought(_) => write!(f, "go on with a saved cluster's deploys"),
         }
     }
 }
@@ -249,6 +268,8 @@ pub struct Shared {
     pub maintenance: maintenance::MaintenanceState,
     #[serde(default)]
     pub tailscale: Option<crate::tailscale::Settings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub about: BTreeMap<u64, Facts>,
 }
 
 impl Shared {
@@ -321,7 +342,15 @@ impl Shared {
             Command::Autoscale(change) => self.autoscale.apply(change),
             Command::Maintenance(change) => self.maintenance.apply(change),
             Command::SetTailscale(settings) => self.tailscale = Some(settings.clone()),
-            Command::Lease { .. } => {}
+            Command::Lease { .. } | Command::Noted(_) => {}
+            Command::Brought(state) => {
+                if self.deploy.deployed.is_none() {
+                    self.deploy = state.deploy.clone();
+                    self.traffic.certificates.extend(state.certificates.clone());
+                    self.traffic.acme = self.traffic.acme.take().or(state.acme.clone());
+                }
+            }
+            Command::About { node, change } => about::apply(&mut self.about, *node, change),
         }
         Some(Vec::new())
     }
@@ -331,9 +360,11 @@ impl Command {
     /// The API areas a client should refetch once this is applied.
     pub fn areas(&self) -> Vec<&'static str> {
         match self {
-            Command::SetSecret(_) | Command::AddTicket { .. } | Command::UseTicket(_) | Command::Lease { .. } => {
-                Vec::new()
-            }
+            Command::SetSecret(_)
+            | Command::AddTicket { .. }
+            | Command::UseTicket(_)
+            | Command::Lease { .. }
+            | Command::Noted(_) => Vec::new(),
             Command::SetName(_) | Command::SetPrimary(_) | Command::SetWitness { .. } => vec!["cluster", "servers"],
             Command::SetHome(_) | Command::SetMode(_) | Command::SetCloud(_) => {
                 vec!["cloud", "remote", "account", "people"]
@@ -351,8 +382,8 @@ impl Command {
             }
             Command::Seed(_) | Command::SeedFrom { .. } | Command::Restore(_) => vec![innos::changes::EVERYTHING],
             Command::SetSyncDevice { .. } | Command::SetFolder { .. } => vec!["folders", "files"],
-            Command::Deploy(_) | Command::Traffic(_) => vec!["deploy", "services"],
-            Command::Autoscale(_) => vec!["cluster", "servers", "deploy"],
+            Command::Deploy(_) | Command::Traffic(_) | Command::Brought(_) => vec!["deploy", "services"],
+            Command::Autoscale(_) | Command::About { .. } => vec!["cluster", "servers", "deploy"],
             Command::Maintenance(_) => vec!["cluster", "servers", "system"],
             Command::SetTailscale(_) => vec!["tailscale", "services"],
         }
@@ -441,6 +472,10 @@ pub struct ServerView {
     pub me: bool,
     pub primary: bool,
     pub witness: bool,
+    #[serde(flatten)]
+    pub about: Traits,
+    /// The part of `about` that people chose, which is what they can change.
+    pub set: Traits,
 }
 
 #[derive(Debug, Serialize)]
@@ -1373,11 +1408,6 @@ impl Cluster {
         client: SocketAddr,
         mut request: axum::extract::Request,
     ) -> axum::response::Response {
-        use axum::response::IntoResponse;
-        use tower::ServiceExt;
-        let Some(router) = self.api.get().cloned() else {
-            return AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "not_ready").into_response();
-        };
         request
             .headers_mut()
             .remove(axum::http::header::AUTHORIZATION);
@@ -1388,6 +1418,16 @@ impl Cluster {
         request
             .extensions_mut()
             .insert(axum::extract::ConnectInfo(client));
+        self.answer(request).await
+    }
+
+    /// Answers a request on this server. Whoever sent it has to be known already.
+    pub async fn answer(&self, request: axum::extract::Request) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        use tower::ServiceExt;
+        let Some(router) = self.api.get().cloned() else {
+            return AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "not_ready").into_response();
+        };
         match router.oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
@@ -1573,9 +1613,13 @@ impl Cluster {
             let shared = running.shared.borrow();
             (shared.primary, shared.witnesses.clone())
         };
+        let mut about = self.about().await;
         let mut servers: Vec<ServerView> = membership
             .nodes()
-            .map(|(id, member)| ServerView {
+            .map(|(id, member)| (id, member, about.remove(id).unwrap_or_default()))
+            .map(|(id, member, facts)| ServerView {
+                about: facts.all(),
+                set: facts.set,
                 id: id.to_string(),
                 name: member.name.clone(),
                 address: member.address.clone(),
@@ -1913,6 +1957,7 @@ impl Cluster {
             self.lost.lock().unwrap().clear();
             return Ok(());
         }
+        self.keep_about(&running).await?;
         if self.steer_toward_primary(&running).await? {
             return Ok(());
         }

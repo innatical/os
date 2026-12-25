@@ -77,11 +77,13 @@ pub fn message(code: &str) -> Option<&'static str> {
         "is_a_folder" => "That's a folder.",
         "into_itself" => "A folder can't go inside itself.",
         "copy_not_found" => "That copy isn't running anymore. Try again.",
+        "port_unanswered" => "Nothing answered on that port. Check the number, and that the service is running.",
         "invalid_command" => "That command can't be run.",
         "disk_in_use" => {
             "A service still uses this disk. Take the service out of the deploy file first."
         }
         "disk_not_found" => "That disk is already gone.",
+        "provider_not_found" => "There's no disk provider with that name in the deploy file.",
         "invalid_disk" => "That disk can't be used on this server.",
         "disk_full" => "There isn't enough space on this server.",
         "upload_interrupted" => "The upload stopped before it finished. Try again.",
@@ -179,6 +181,10 @@ pub fn message(code: &str) -> Option<&'static str> {
         "missing_access_keys" => "Enter the bucket's access key and secret.",
         "no_backup_key" => "There's no backup key yet. Connect a bucket to make one.",
         "no_bucket" => "Connect a bucket first.",
+        "no_copy" => "That copy isn't in the bucket anymore.",
+        "already_deployed" => {
+            "Something is already deployed here. Bring a cluster back on servers that don't have a deploy file yet."
+        }
         "cant_rewind" => {
             "Only Postgres and MySQL databases can go back to a moment. Restore a full copy instead."
         }
@@ -193,6 +199,13 @@ pub fn message(code: &str) -> Option<&'static str> {
             "Secret names use capital letters, numbers and underscores, and values can't be empty."
         }
         "invalid_deploy" => "The deploy file has problems. Fix them and review again.",
+        "check_refused" => "One of the deploy file's checks refused this deploy.",
+        "checks_need_admin" => "Only an admin of the whole cluster can deploy without its checks.",
+        "service_not_found" => "There's no service with that name in the deploy file.",
+        "job_not_found" => "There's no job with that name in the deploy file.",
+        "job_running" => "That job is already running. Wait for it to finish.",
+        "run_not_found" => "That run isn't in the job's history anymore.",
+        "queue_full" => "1000 runs of that job are already waiting. Try again once some have finished.",
         "primary_online" => {
             "That's the primary server. Make another server primary first, or unset it."
         }
@@ -202,7 +215,13 @@ pub fn message(code: &str) -> Option<&'static str> {
         "server_witness" => {
             "That server is a witness, so it can't be the primary or take public traffic. Let it run services first."
         }
-        "server_primary" => "That's the primary server. Make another server primary first, or unset it.",
+        "invalid_zone" => {
+            "A zone is a short name with letters, numbers, dots, dashes and underscores, like home or eu-west-1a."
+        }
+        "invalid_labels" => {
+            "Labels are short names and values with letters, numbers, dots, dashes and underscores, like ssd=true. The zone is set on its own, and the processor can't be changed."
+        }
+        "server_primary" =>"That's the primary server. Make another server primary first, or unset it.",
         "server_entry" => {
             "That server takes the cluster's public traffic. Move that to another server first."
         }

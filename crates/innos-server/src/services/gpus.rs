@@ -92,6 +92,17 @@ async fn read(path: &Path) -> Value {
     serde_json::from_slice(&text).unwrap_or_default()
 }
 
+fn fits(overlay: &Value, compose: &Value) -> bool {
+    let held = held(overlay);
+    !held.is_empty() && held.keys().all(|part| !compose["services"][part].is_null())
+}
+
+/// An update replaces the compose file first, and its parts can have new names until GPUs are given out again.
+pub(super) async fn matches(dir: &Path) -> bool {
+    let overlay = read(&dir.join(FILE)).await;
+    !overlay.is_null() && fits(&overlay, &read(&dir.join(COMPOSE_FILE)).await)
+}
+
 impl Services {
     pub(super) async fn give_gpus(&self, dir: &Path) -> Result<()> {
         let path = dir.join(FILE);
@@ -140,6 +151,9 @@ mod tests {
         let first = assign(&wanted, &Held::new(), &taken, 4).unwrap();
         assert_eq!(first, Held::from([("ai-1".into(), vec![0]), ("ai-2".into(), vec![2, 3])]));
         assert_eq!(held(&overlay(&first)), first, "what's written can be read back");
+        assert!(fits(&overlay(&first), &compose));
+        assert!(!fits(&overlay(&first), &json!({ "services": { "ai-1": {} } })));
+        assert!(!fits(&Value::Null, &compose));
         assert_eq!(assign(&wanted, &first, &BTreeSet::new(), 5).unwrap(), first);
         let had = Held::from([("ai-2".into(), vec![0, 1])]);
         let kept = assign(&wanted, &had, &BTreeSet::new(), 4).unwrap();

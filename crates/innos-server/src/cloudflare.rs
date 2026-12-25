@@ -1,5 +1,5 @@
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -12,7 +12,7 @@ use hyper::{
     header::{self, HeaderName},
 };
 use innos::cloud::Http;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
 
 const LIST_URL: &str = "https://api.cloudflare.com/client/v4/ips";
@@ -60,33 +60,55 @@ pub fn strip(headers: &mut HeaderMap) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Net {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Net {
     v6: bool,
     base: u128,
     bits: u32,
 }
 
+impl From<Net> for String {
+    fn from(net: Net) -> Self {
+        let address: IpAddr = match net.v6 {
+            true => Ipv6Addr::from(net.base).into(),
+            false => Ipv4Addr::from(net.base as u32).into(),
+        };
+        format!("{address}/{}", net.bits)
+    }
+}
+
+impl TryFrom<String> for Net {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::read(&text).ok_or("not an address or a range")
+    }
+}
+
 impl Net {
     fn parse(text: &str) -> Option<Self> {
-        let (address, bits) = text.trim().split_once('/')?;
-        let bits: u32 = bits.parse().ok()?;
-        let (v6, value, width, widest) = match address.parse::<IpAddr>().ok()? {
-            IpAddr::V4(ip) => (false, u128::from(u32::from(ip)), 32, WIDEST_V4),
-            IpAddr::V6(ip) => (true, u128::from(ip), 128, WIDEST_V6),
-        };
-        if !(widest..=width).contains(&bits) {
-            return None;
-        }
-        let mask = mask(bits, width);
-        (value & !mask == 0).then_some(Self {
-            v6,
-            base: value,
-            bits,
-        })
+        let net = Self::read(text).filter(|_| text.contains('/'))?;
+        let widest = if net.v6 { WIDEST_V6 } else { WIDEST_V4 };
+        (net.bits >= widest).then_some(net)
     }
 
-    fn contains(&self, ip: IpAddr) -> bool {
+    /// Reads one address, or a range of any size.
+    pub fn read(text: &str) -> Option<Self> {
+        let (address, bits) = match text.trim().split_once('/') {
+            Some((address, bits)) => (address, Some(bits.parse::<u32>().ok()?)),
+            None => (text.trim(), None),
+        };
+        let (v6, value, width) = match address.parse::<IpAddr>().ok()? {
+            IpAddr::V4(ip) => (false, u128::from(u32::from(ip)), 32),
+            IpAddr::V6(ip) => (true, u128::from(ip), 128),
+        };
+        let bits = bits.unwrap_or(width);
+        let fits = bits <= width && value & !mask(bits, width) == 0;
+        fits.then_some(Self { v6, base: value, bits })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
         let (v6, value, width) = match ip.to_canonical() {
             IpAddr::V4(ip) => (false, u128::from(u32::from(ip)), 32),
             IpAddr::V6(ip) => (true, u128::from(ip), 128),

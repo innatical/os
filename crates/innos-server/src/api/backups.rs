@@ -15,7 +15,7 @@ use crate::store::Hosting as _;
 use crate::services::policies::Policies as _;
 use crate::{
     services::{BackupKind, RemoteBackup, policy::Policy},
-    offsite::{self, ACCESS_KEY, BACKUP_KEY, Remote, SECRET_KEY, seal},
+    offsite::{self, ACCESS_KEY, BACKUP_KEY, Remote, SECRET_KEY, seal, whole},
 };
 use innos::{
     error::{AppError, Result},
@@ -32,6 +32,8 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/backups/offsite/backups", get(remote_backups))
         .route("/backups/offsite/restore", post(restore))
         .route("/backups/offsite/restore-all", post(restore_all))
+        .route("/backups/offsite/clusters", get(saved_clusters))
+        .route("/backups/offsite/restore-cluster", post(restore_cluster))
 }
 
 fn bad(code: &'static str) -> AppError {
@@ -236,37 +238,27 @@ struct Restore {
     at: Option<u64>,
 }
 
-async fn restore_one(state: &AppState, remote: Remote, service: String, body: Restore) -> Result<()> {
-    let installed = state.services.exists(&service).await;
-    let base = match (&body.id, body.at) {
-        (Some(id), _) => Some(id.clone()),
-        (None, Some(at)) if !installed => state
-            .services
-            .newest_offsite_base(&remote, &service, at)
-            .await
-            .map(|b| b.id),
-        (None, Some(_)) => None,
-        (None, None) => state
-            .services
-            .offsite_backups(&remote)
-            .await
-            .map_err(failed)?
-            .into_iter()
-            .filter(|b| b.service == service)
-            .max_by_key(|b| b.created_at)
-            .map(|b| b.id),
-    };
-    if let Some(id) = base {
-        let job = state.services.begin(&service, "restore")?;
-        state.services.restore_offsite(job, &remote, &service, &id).await?;
-    }
-    if let (None, Some(at)) = (&body.id, body.at)
-        && state.services.database(&service).await.is_some_and(|d| d.rewinds())
-    {
-        let job = state.services.begin(&service, "restore")?;
-        state.services.rewind(job, &service, at, Some(remote)).await?;
-    }
-    Ok(())
+async fn saved_clusters(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
+    let remote = connected(&state).await?;
+    let clusters = whole::list(&state, &remote).await.map_err(failed)?;
+    Ok(Json(json!({ "clusters": clusters })))
+}
+
+#[derive(Deserialize)]
+struct RestoreCluster {
+    id: String,
+    #[serde(default)]
+    anyway: bool,
+}
+
+async fn restore_cluster(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<RestoreCluster>,
+) -> Result<StatusCode> {
+    let remote = connected(&state).await?;
+    whole::start(&state, remote, &body.id, body.anyway).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn restore(
@@ -279,9 +271,8 @@ async fn restore(
     }
     super::server::takes_writes(&state, &body.service).await?;
     let remote = connected(&state).await?;
-    let service = body.service.clone();
     tokio::spawn(async move {
-        if let Err(error) = restore_one(&state, remote, service, body).await {
+        if let Err(error) = whole::restore(&state, &remote, &body.service, body.id, body.at).await {
             tracing::warn!(%error, "restoring from the bucket");
         }
     });
@@ -315,12 +306,8 @@ async fn restore_all(State(state): State<AppState>, _: Admin) -> Result<Json<Val
             let Ok(remote) = connected(&state).await else {
                 return;
             };
-            let body = Restore {
-                service: service.clone(),
-                id: newest.get(&service).map(|b| b.id.clone()),
-                at: None,
-            };
-            if let Err(error) = restore_one(&state, remote, service.clone(), body).await {
+            let id = newest.get(&service).map(|b| b.id.clone());
+            if let Err(error) = whole::restore(&state, &remote, &service, id, None).await {
                 tracing::warn!(%error, service, "restoring from the bucket");
             }
         }

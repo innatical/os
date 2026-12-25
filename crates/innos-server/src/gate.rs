@@ -171,7 +171,7 @@ pub(crate) fn redirect(url: &str, cookies: &[String]) -> Response {
     response
 }
 
-fn safe_path(path: &str) -> bool {
+pub(crate) fn safe_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.starts_with("//")
         && path.len() <= 1024

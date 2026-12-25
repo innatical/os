@@ -136,8 +136,8 @@ impl Kept {
     }
 }
 
-fn copies(all: u8, share: u8) -> u8 {
-    (u32::from(all) * u32::from(share)).div_ceil(100).max(1) as u8
+fn copies(all: u16, share: u8) -> u16 {
+    (u32::from(all) * u32::from(share)).div_ceil(100).max(1) as u16
 }
 
 impl Spec {
@@ -201,8 +201,11 @@ impl Spec {
                 domains: Vec::new(),
                 public: Vec::new(),
                 dns: None,
+                dns_at: None,
+                certificate: None,
                 tunnel: None,
                 rollout: None,
+                visitors: None,
                 ..file
             },
         );
@@ -299,8 +302,8 @@ fn quiet(now: &Current, service: &str) -> bool {
 }
 
 /// The share of answers that were errors, once there are enough of them to say.
-async fn failing(server: &Hosted, now: &Current, service: &str) -> Option<f64> {
-    let loads = loads(server, now, service).await?;
+async fn failing(server: &Hosted, now: &Current, service: &str, within: u64) -> Option<f64> {
+    let loads = loads(server, now, service, within).await?;
     let requests: f64 = loads.iter().map(|l| l.requests).sum();
     let failed: f64 = loads.iter().map(|l| l.failed).sum();
     (requests * 60.0 >= ENOUGH).then(|| failed / requests)
@@ -322,10 +325,12 @@ async fn look(server: &Hosted, now: &Current, service: &str, failure: Option<Str
         }
     };
     let mut broken = failure.or_else(|| unhealthy.then(|| "Its copies stopped passing their checks.".into()));
+    let live = now.state.rollouts.get(service).and_then(|kept| kept.next.as_ref()?.since);
     if broken.is_none()
-        && let Some(new) = failing(server, now, &next).await
+        && let Some(within) = live.map(|since| innos::now().saturating_sub(since))
+        && let Some(new) = failing(server, now, &next, within).await
     {
-        let old = failing(server, now, service).await.unwrap_or(0.0);
+        let old = failing(server, now, service, within).await.unwrap_or(0.0);
         if new > old + WORSE {
             broken = Some(format!(
                 "{:.0}% of its answers were errors, against {:.0}% from the version before it.",

@@ -28,6 +28,8 @@ fn found(volume: &Value) -> Option<Found> {
         id: volume["id"].as_str()?.to_owned(),
         size: volume["size_gigabytes"].as_u64()?,
         on: on.iter().filter_map(Value::as_u64).map(|id| id.to_string()).collect(),
+        device: None,
+        slot: None,
     })
 }
 

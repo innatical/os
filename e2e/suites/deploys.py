@@ -1,10 +1,11 @@
 """Everything the deploy file promises for a cluster's own services."""
 
+import json
 import re
 import time
 
-from bed import PASSWORD, USER, Refused, check, docker, until
-from suites._shared import ask, client, suite, watch, web
+from bed import PASSWORD, PYTHON, RCLONE, USER, Refused, check, docker, until
+from suites._shared import BUSYBOX, ask, client, suite, watch, web
 
 LAYOUTS = ["single", "pair", "three"]
 scenarios, scenario = suite()
@@ -245,6 +246,109 @@ def gpus(bed):
     bed.deploy(model(1))
 
 
+PROVIDER = r"""
+import http.server, json, re
+disks = {}
+class Disks(http.server.BaseHTTPRequestHandler):
+    def answer(self, body, status=200):
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+    def show(self, disk):
+        self.answer({**disk, "device": "/dev/loop57"} if disk else {}, 200 if disk else 404)
+    def handle_one(self):
+        if self.headers["Authorization"] != "Bearer e2e":
+            return self.answer({"error": "the token is wrong"}, 401)
+        sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if self.path == "/machines/find":
+            return self.answer({"id": sent["name"], "zone": "here", "slots": 1})
+        if self.path == "/disks" and self.command == "POST":
+            return self.show(disks.setdefault(sent["name"], {"id": sent["name"], "size": sent["size"], "attached_to": []}))
+        if found := re.fullmatch(r"/disks\?name=([^&]+)&zone=here", self.path):
+            return self.show(disks.get(found[1]))
+        _, _, id, *what = self.path.split("/")
+        disk = disks.get(id)
+        if self.command == "DELETE":
+            return self.answer({"ok": disks.pop(id, None) is not None})
+        if disk and what == ["attach"]:
+            if disk["attached_to"] not in ([], [sent["machine"]]):
+                return self.answer({"error": f"it's still on {disk['attached_to']}"}, 409)
+            disk["attached_to"] = [sent["machine"]]
+        if disk and what == ["detach"]:
+            disk["attached_to"] = [m for m in disk["attached_to"] if m != sent["machine"]]
+        if disk and what == ["resize"]:
+            disk["size"] = sent["size"]
+        self.show(disk)
+    do_GET = do_POST = do_DELETE = handle_one
+http.server.ThreadingHTTPServer(("", 8080), Disks).serve_forever()
+"""
+
+
+@scenario("a disk from someone's own provider follows its service", many)
+def provider(bed):
+    first, second = bed.workers[:2]
+    device = "/dev/loop57"
+    first.sh(f"truncate -s 1100M /var/lib/e2e-disk; [ -b {device} ] || mknod {device} b 7 57; losetup {device} /var/lib/e2e-disk")
+    second.sh(f"[ -b {device} ] || mknod {device} b 7 57")
+    volumes = 'volumes = { data = { path = "/data", disk = "1g", provider = "acme" } }'
+    source = lambda on: f"""
+[disks.acme]
+service = "disks"
+token = "${{DISKS_TOKEN}}"
+
+[services.disks]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(PROVIDER)}]
+port = 8080
+background = true
+init = true
+{client("files", extra=f'on = "{on.hostname}"' + chr(10) + volumes)}
+"""
+    try:
+        bed.main.api("POST", "/secrets/server", {"name": "DISKS_TOKEN", "value": "e2e"})
+        bed.deploy(source(first), seconds=300)
+        tried = bed.main.api("POST", "/deploy/disks/providers/acme/try", {"server": second.hostname})
+        check(all(step["problem"] is None for step in tried["steps"]), f"trying the provider said {tried}")
+        first.inside("files", "echo kept > /data/note")
+        check(device in first.sh("cat /proc/mounts"), "the volume isn't on the disk")
+        bed.deploy(source(second), seconds=300)
+        until("the service to move with its disk", lambda: bed.where("files") == [second], 180)
+        check(second.inside("files", "cat /data/note") == "kept", "the disk came without its data")
+        check(device not in first.sh("cat /proc/mounts"), "the disk is still mounted on the old server")
+    finally:
+        bed.deploy(client("app"), seconds=300)
+        for server in (first, second):
+            server.sh(f"umount {device}", check=False)
+        first.sh(f"losetup -d {device}", check=False)
+
+
+@scenario("copies on different servers and a job share a folder on a file server", many)
+def shared(bed):
+    bed.helper("nas", RCLONE, "serve", "nfs", "--addr", ":2049", "--vfs-cache-mode", "writes", "/srv")
+    volumes = lambda extra="": f'volumes = {{ media = {{ path = "/media", shared = "nfs://nas:2049/", version = 3{extra} }} }}'
+    source = client("app", copies=2, extra=volumes()) + f"""
+[jobs.count]
+image = "{BUSYBOX}"
+command = ["sh", "-c", "ls /media; touch /media/no || echo refused"]
+on_demand = true
+{volumes(", read_only = true")}
+"""
+    try:
+        bed.deploy(source)
+        on = until("both copies to run", lambda: len(bed.where("app")) == 2 and bed.where("app"), 120)
+        on[0].inside("app", "echo hello > /media/note")
+        until("the other copy to see the file", lambda: on[1].inside("app", "cat /media/note", check=False) == "hello", 90)
+        bed.main.api("POST", "/v1/jobs/count/runs", {})
+        run = until("the job to finish", lambda: next((r for r in bed.main.api("GET", "/v1/jobs/count/runs") if r["finished_at"]), None), 120)
+        check("note" in run["log"] and "refused" in run["log"], f"the job saw {run}")
+        backups = lambda: [b for b in bed.main.api("GET", "/backups") if b["service"] == "app"]
+        check(not backups(), "shared storage was backed up")
+    finally:
+        bed.deploy(client("app"))
+    until("the service to go", lambda: len(bed.where("app")) == 1, 60)
+    check(docker("exec", f"{bed.name}-nas", "cat", "/srv/note").stdout.strip() == "hello","removing the service took its files along")
+
+
 @scenario("a service stays on the server it's pinned to", many)
 def pinned(bed):
     last = bed.workers[-1]
@@ -255,23 +359,64 @@ def pinned(bed):
     until("it to move", lambda: bed.where("app") == [first], 120)
 
 
+@scenario("a service follows a zone and a label, and copies spread over zones", many)
+def labels(bed):
+    first, second = bed.workers[0], bed.workers[-1]
+    def label(server, **labels):
+        bed.main.api("PUT", f"/cluster/servers/{bed.id(server.name)}/labels", {"zone": labels.pop("zone", None), "labels": labels})
+    shown = lambda server: next(s for s in bed.main.api("GET", "/cluster")["cluster"]["servers"] if s["id"] == bed.id(server.name))
+    try:
+        label(first, zone="a", ssd="true")
+        label(second, zone="b")
+        check(shown(first)["zone"] == "a" and shown(first)["labels"] == {"ssd": "true"}, f"the cluster shows {shown(first)}")
+        check(shown(first)["arch"] in ("amd64", "arm64"), f"it doesn't know its processor: {shown(first)}")
+        bed.deploy(client("app", extra="on = { ssd = true }"))
+        check(bed.where("app") == [first], f"it runs on {[s.name for s in bed.where('app')]}")
+        label(first, zone="a")
+        label(second, zone="b", ssd="true")
+        until("it to follow the label", lambda: bed.where("app") == [second], 120)
+        bed.deploy(client("app", extra='on = { zone = ["a", "c"] }'))
+        until("it to follow the zone", lambda: bed.where("app") == [first], 120)
+        refused = bed.main.api("PUT", f"/cluster/servers/{bed.id(first.name)}/labels", {"labels": {"ssd": "a b"}}, want=400)
+        check(refused["error"] == "invalid_labels", f"a label with a space was refused with {refused}")
+    finally:
+        for server in (first, second):
+            label(server)
+
+
+@scenario("one server runs more services than Docker has networks for")
+def crowd_of_services(bed):
+    server = bed.workers[0]
+    names = [f"small{n}" for n in range(24)]
+    small = "\n".join(client(name, extra=f'on = "{server.hostname}"') for name in names)
+    bed.deploy(small + web("small", text="found", extra=f'on = "{server.hostname}"'), seconds=400)
+    names.append("small")
+    until("all of them to run", lambda: all(server.containers(name) for name in names), 60)
+    ranges = server.sh("docker network ls -q | xargs docker network inspect -f '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}'").split("\n")
+    own = [line for line in ranges if line.startswith(("innos-svc-small", "innos-small"))]
+    check(len(own) == 2 * len(names), f"there are {len(own)} networks for {len(names)} services: {own}")
+    check(all(line.endswith("/23") for line in own), f"Docker chose some of the addresses: {own}")
+    ask(bed, "small0", "http://small.innos:8080", want="found")
+    bed.deploy(client("app"), seconds=300)
+    until("their networks to go", lambda: "small" not in server.sh("docker network ls --format '{{.Name}}'"), 120)
+
+
 @scenario("projects deploy on their own and can't touch each other")
 def projects(bed):
     main = bed.main
     bed.deploy(web("base"))
     made = main.api("POST", "/dev/tokens", {"name": "shop", "project": "shop"}, bed.token)
     token = made["secret"]
-    main.api("PUT", "/dev/projects/shop", {"source": web("shop-web", text="shop")}, token)
+    main.api("PUT", "/dev/projects/shop", {"source": web("web", text="shop")}, token)
     until("the project to run", lambda: bed.where("shop-web"), 120)
     check(bed.where("base"), "deploying a project removed the cluster's service")
     main.api("PUT", "/dev/projects/other", {"source": web("x")}, token, want=403)
     main.api("PUT", "/dev/deploy", {"source": ""}, token, want=(401, 403))
     main.api("GET", "/people", token=token, want=(401, 403))
-    clash = main.request("PUT", "/api/dev/projects/shop", {"source": web("base")}, token)
-    check(400 <= clash.status < 500, f"a project took the cluster's service name: {clash}")
+    bed.refused(web("base") + web("shop-web"))
     main.api("PUT", "/deploy/projects/shop/secrets/KEY", {"value": "s3cret"}, token)
     main.api("PUT", "/deploy/projects/other/secrets/KEY", {"value": "x"}, token, want=403)
-    main.api("PUT", "/dev/projects/shop", {"source": client("shop-web", extra='secrets = ["KEY"]')}, token)
+    main.api("PUT", "/dev/projects/shop", {"source": client("web", extra='secrets = ["KEY"]')}, token)
     until("the project's secret to arrive", lambda: bed.where("shop-web")[0].inside("shop-web", "printenv KEY") == "s3cret", 120)
     bed.deploy(web("base", text="changed"))
     check(bed.where("shop-web"), "changing the cluster file removed a project")
@@ -280,6 +425,34 @@ def projects(bed):
     check(bed.where("base"), "removing a project removed the cluster's service")
     main.api("DELETE", f"/dev/tokens/{made['token']['id']}", token=bed.token)
     main.api("GET", "/dev/projects/shop", token=token, want=401)
+
+
+@scenario("two projects can both have an api, and each reaches its own")
+def own_names(bed):
+    main = bed.main
+    put = lambda project, source, **more: main.api("PUT", f"/dev/projects/{project}", {"source": source, **more}, bed.token)
+    allowed = 'reached_by = ["user", "shop/user"]'
+    bed.deploy(web("api", text="cluster") + client("user"))
+    shop = web("api", text="shop") + client("user") + '\n[environments.staging.services.api]\nenv = { STAGE = "staging" }\n'
+    put("shop", shop)
+    put("blog", web("api", text="blog", extra=allowed) + client("user"))
+    put("shop-staging", shop.replace("echo shop", "echo staging"), environment="staging")
+    put("other", client("user"))
+    try:
+        for user, want in (("user", "cluster"), ("shop-user", "shop"), ("blog-user", "blog"), ("shop-staging-user", "staging"), ("other-user", "cluster")):
+            until(f"{user} to run", lambda: bed.where(user), 180)
+            for host in ("api.innos", "api"):
+                ask(bed, user, f"http://{host}:8080/", want=want)
+        ask(bed, "shop-user", "http://api.blog.innos:8080/", want="blog")
+        ask(bed, "user", "http://api.shop.innos:8080/", want="shop")
+        said = bed.where("other-user")[0].inside("other-user", "wget -qO- -T 5 http://api.blog.innos:8080/ || echo refused", check=False)
+        check(said.endswith("refused"), f"a service that isn't listed got {said}")
+        put("other", web("api", text="later") + client("user"))
+        ask(bed, "other-user", "http://api.innos:8080/", want="later", seconds=120)
+        ask(bed, "user", "http://api.innos:8080/", want="cluster")
+    finally:
+        for project in ("blog", "shop", "shop-staging", "other"):
+            main.api("DELETE", f"/dev/projects/{project}", token=bed.token)
 
 
 @scenario("logs from every copy are kept, even after it's removed")

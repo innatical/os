@@ -50,11 +50,14 @@ impl Copy<'_> {
 
     /// The number of a copy that has one of its own.
     fn number(&self, service: &str) -> Option<usize> {
-        self.part
-            .strip_prefix(service)?
-            .strip_prefix('-')?
-            .parse()
-            .ok()
+        let rest = self.part.strip_prefix(service)?.strip_prefix('-')?;
+        rest.split('.').next()?.parse().ok()
+    }
+
+    fn is_part(&self, wanted: &str) -> bool {
+        let beside = self.container.beside.as_ref();
+        self.part == wanted
+            || beside.is_some_and(|main| self.part.strip_prefix(main.as_str()) == Some(&format!(".{wanted}")))
     }
 }
 
@@ -118,6 +121,9 @@ fn choose<'a>(services: &'a [Service], args: &Exec, here: &'a str) -> Result<Cop
     if copies.is_empty() {
         bail!("{service} isn't running");
     }
+    if args.part.is_none() {
+        copies.retain(|copy| copy.container.beside.is_none());
+    }
     let numbered = copies.iter().all(|copy| copy.number(service).is_some());
     if numbered && args.part.is_none() {
         if let Some(wanted) = args.copy {
@@ -128,7 +134,7 @@ fn choose<'a>(services: &'a [Service], args: &Exec, here: &'a str) -> Result<Cop
             Some(part) => part.clone(),
             None => main_part(services, service, &copies)?,
         };
-        copies.retain(|copy| copy.part == wanted);
+        copies.retain(|copy| copy.is_part(&wanted));
         if copies.is_empty() {
             bail!("{service} has no running container called {wanted:?}");
         }
@@ -185,10 +191,11 @@ fn size() -> Option<Value> {
     (read == 0 && size.ws_col > 0).then(|| json!({ "cols": size.ws_col, "rows": size.ws_row }))
 }
 
-pub async fn run(server: &Server, args: Exec) -> Result<()> {
+pub async fn run(server: &Server, mut args: Exec) -> Result<()> {
     if server.developer {
         bail!("developer tokens can't run commands in services. Sign in as an admin instead");
     }
+    crate::names::meant(server, [&mut args.service]).await?;
     let services = server.services().await?;
     let copy = choose(&services, &args, &server.name)?;
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -352,6 +359,27 @@ mod tests {
         assert_eq!(picked(&services, None, None, None).unwrap(), "a");
         assert_eq!(picked(&services, None, Some(3), None).unwrap(), "b");
         assert!(picked(&services, None, Some(2), None).is_err());
+    }
+
+    #[test]
+    fn a_container_beside_a_copy_is_only_picked_by_name() {
+        let beside = |id: &str, name: &str, main: &str| {
+            let mut container = container(id, name, "Up 1 minute");
+            container["beside"] = json!(main);
+            container["ports"] = json!([]);
+            container
+        };
+        let services = [service("1", 9000, json!([
+            beside("p3", "web-3.proxy-1", "web-3"),
+            container("w3", "web-3-1", "Up 1 minute"),
+            container("w4", "web-4-1", "Up 1 minute"),
+            beside("p4", "web-4.proxy-1", "web-4"),
+        ]))];
+        assert_eq!(picked(&services, None, None, None).unwrap(), "w3");
+        assert_eq!(picked(&services, None, Some(4), None).unwrap(), "w4");
+        assert_eq!(picked(&services, None, None, Some("proxy")).unwrap(), "p3");
+        assert_eq!(picked(&services, None, Some(2), Some("proxy")).unwrap(), "p4");
+        assert_eq!(picked(&services, None, None, Some("web-4.proxy")).unwrap(), "p4");
     }
 
     #[test]

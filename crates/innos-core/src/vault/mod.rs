@@ -1,3 +1,4 @@
+pub mod copy;
 pub mod hybrid;
 pub mod locked;
 pub mod protect;
@@ -1169,7 +1170,7 @@ impl Vaults {
         let me = self.keys()?;
         let holder = me.public.id();
         let wraps: Vec<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT vault_id, sealed FROM vault_keys WHERE holder_id = $1")
+            sqlx::query_as("SELECT vault_id, sealed FROM vault_keys WHERE holder_id = $1 AND vault_id IN (SELECT id FROM vaults)")
                 .bind(&holder)
                 .fetch_all(&self.pool)
                 .await?;

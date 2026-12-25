@@ -221,6 +221,15 @@ pub async fn check(store: &Store, grants: &[Grant]) -> Result<Reach> {
     Ok(total(&roles, grants))
 }
 
+/// The roles a person has, on their own and through their organization.
+pub async fn held(store: &Store, user: &User) -> Result<Vec<Grant>> {
+    let mut grants = grants_of(store, &subject(user)).await?;
+    for role in orgs::held(store, user).await? {
+        grants.extend(grants_of(store, &orgs::subject(&role)).await?);
+    }
+    Ok(grants)
+}
+
 pub async fn reach(store: &Store, user: &User) -> Result<Reach> {
     if user.role == ADMIN {
         return Ok(Reach::full());
@@ -231,10 +240,7 @@ pub async fn reach(store: &Store, user: &User) -> Result<Reach> {
             None => Ok(Reach::default()),
         };
     }
-    let mut grants = grants_of(store, &subject(user)).await?;
-    for role in orgs::held(store, user).await? {
-        grants.extend(grants_of(store, &orgs::subject(&role)).await?);
-    }
+    let grants = held(store, user).await?;
     if grants.is_empty() {
         return Ok(Reach::default());
     }

@@ -46,6 +46,26 @@ A service that's missing a secret waits, and Deploy shows you which one it's wai
 
 To take a secret from a vault you made in the Secrets app, put the vault's name in front of it, like `billing/STRIPE_KEY`. The service gets it as `STRIPE_KEY`. Only admins can make deploy vaults, and a service can never read a locked one, so a vault you share with a few people can't end up in a service by accident.
 
+### As a file
+
+Some programs want a file and not a variable, such as a certificate's key. Say where the service should find it:
+
+```toml
+[services.proxy]
+image = "ghcr.io/acme/proxy:2"
+port = 8443
+secrets = ["API_KEY", { name = "TLS_KEY", file = "/run/secrets/tls.key" }]
+reload = "HUP"
+```
+
+The file is only ever kept in the server's memory, and the service can read it but not change it.
+
+When a secret changes, the service's copies are replaced, just like with variables. If your program can read its files again while it runs, set `reload` to the signal that tells it to, `"HUP"`, `"USR1"`, `"USR2"` or `"WINCH"`. The file then changes in place within a few seconds, and the program gets the signal.
+
+After a server restarts, services with secrets in files start as soon as it can open its vault.
+
+If the secret is a key for AWS, Google Cloud or Azure, you may not need one at all. A service can [prove who it is](cloud-access.md) to them instead.
+
 ## If the server can't open its vault
 
 The key is locked to the server's security chip when it has one, and a firmware update can break that. In a cluster, another server passes the key along by itself. On its own, a server linked to innaticalCloud can get it back when you approve it with your innaticalID.

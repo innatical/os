@@ -220,7 +220,7 @@ impl Outside {
                 .docker(&["network", "connect", "--alias", &key.1, &network, &name])
                 .await?;
         }
-        Ok(joined.get(MESH_NETWORK).copied().flatten())
+        Ok(joined.get(MESH_NETWORK).and_then(|joined| joined.ip))
     }
 
     async fn stubs(&self, server: &Hosted) -> Result<HashMap<String, (String, bool)>> {

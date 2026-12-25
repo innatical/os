@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt::Debug,
     io::{self, Cursor},
     ops::{Bound, RangeBounds},
@@ -22,6 +23,12 @@ use sqlx::{
 use tokio::sync::{Mutex, watch};
 
 use super::{Command, Entry, Reply, Shared, Types, rows::Mirror};
+use crate::events::{self, Owners};
+
+fn names(membership: &StoredMembershipOf<Types>) -> BTreeMap<u64, String> {
+    let nodes = membership.membership().nodes();
+    nodes.map(|(id, member)| (*id, member.name.clone())).collect()
+}
 
 fn io_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
@@ -42,6 +49,8 @@ pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry TEXT NOT NULL) STRICT",
         "CREATE TABLE IF NOT EXISTS raft_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
         "CREATE TABLE IF NOT EXISTS raft_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), meta TEXT NOT NULL, data BLOB NOT NULL) STRICT",
+        events::TABLES[0],
+        events::TABLES[1],
     ] {
         sqlx::query(sql).execute(&pool).await?;
     }
@@ -256,6 +265,7 @@ struct Inner {
     applied: Option<LogIdOf<Types>>,
     membership: StoredMembershipOf<Types>,
     shared: Shared,
+    owners: Owners,
 }
 
 #[derive(Clone)]
@@ -287,6 +297,7 @@ impl StateMachine {
             applied: None,
             membership: StoredMembershipOf::<Types>::default(),
             shared: Shared::default(),
+            owners: Owners::default(),
         };
         if let Some(saved) = saved {
             inner.applied = saved.meta.last_log_id;
@@ -343,6 +354,7 @@ impl RaftStateMachine<Types> for StateMachine {
         let mut inner = self.inner.lock().await;
         let mut answered = Vec::new();
         let mut touched = false;
+        let mut happened = Vec::new();
         while let Some((entry, responder)) = entries.try_next().await? {
             inner.applied = Some(entry.log_id);
             match &entry.payload {
@@ -374,6 +386,15 @@ impl RaftStateMachine<Types> for StateMachine {
                             .collect(),
                         _ => Vec::new(),
                     };
+                    if matches!(command, Command::Deploy(_) | Command::Noted(_)) {
+                        let Inner { shared, membership, owners, .. } = &mut *inner;
+                        let name = |id: u64| {
+                            let member = membership.membership().get_node(&id);
+                            member.map_or_else(|| format!("server {id}"), |member| member.name.clone())
+                        };
+                        let notes = events::of(&shared.deploy, command, owners, &name);
+                        happened.extend(events::numbered(entry.log_id.index, notes));
+                    }
                     let replaced = inner.shared.apply(command);
                     innos::changes::emit(&command.areas());
                     let own_seed =
@@ -430,11 +451,17 @@ impl RaftStateMachine<Types> for StateMachine {
                 }
                 EntryPayload::Membership(membership) => {
                     touched = true;
+                    let before = names(&inner.membership);
                     inner.membership =
                         StoredMembershipOf::<Types>::new(Some(entry.log_id), membership.clone());
+                    let notes = events::members_changed(&before, &names(&inner.membership));
+                    happened.extend(events::numbered(entry.log_id.index, notes));
                 }
             }
             answered.extend(responder);
+        }
+        if let Err(error) = events::keep(&self.pool, &happened).await {
+            tracing::warn!(%error, "keeping what happened in the cluster");
         }
         if touched {
             self.changed.send_replace(inner.shared.clone());
@@ -458,6 +485,11 @@ impl RaftStateMachine<Types> for StateMachine {
             data,
         };
         saved.write(&self.pool).await?;
+        if let Some(last) = &meta.last_log_id
+            && let Err(error) = events::skip_to(&self.pool, last.index).await
+        {
+            tracing::warn!(%error, "starting the cluster's events over");
+        }
         let mut inner = self.inner.lock().await;
         inner.applied = meta.last_log_id;
         inner.membership = meta.last_membership.clone();

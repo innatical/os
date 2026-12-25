@@ -24,6 +24,8 @@ pub struct Lookup<'a> {
     pub service: &'a str,
     pub from: Option<&'a str>,
     pub project: Option<&'a str>,
+    /// The vault for all previews of a project, which they get instead of the one everybody shares.
+    pub preview: Option<&'a str>,
 }
 
 impl Lookup<'_> {
@@ -57,6 +59,7 @@ pub trait ServiceVaults {
     fn project_vaults(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
     fn set_project_secret(&self, project: &str, name: &str, value: &str) -> impl Future<Output = Result<()>> + Send;
     fn delete_project_secret(&self, project: &str, name: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn forget_project(&self, project: &str) -> impl Future<Output = Result<()>> + Send;
     fn mark_node(&self, node: &str) -> impl Future<Output = Result<()>> + Send;
     fn forget_departed(&self, members: &BTreeSet<String>) -> impl Future<Output = Result<()>> + Send;
 }
@@ -98,7 +101,10 @@ impl ServiceVaults for Vaults {
             Some((SERVICE, lookup.service, Place::Service)),
             lookup.from.map(|from| (SERVICE, from, Place::Inherited)),
             lookup.project.map(|project| (PROJECT, project, Place::Project)),
-            Some((SERVER, "", Place::Server)),
+            Some(match lookup.preview {
+                Some(vault) => (PROJECT, vault, Place::Project),
+                None => (SERVER, "", Place::Server),
+            }),
         ]
         .into_iter()
         .flatten()
@@ -136,6 +142,10 @@ impl ServiceVaults for Vaults {
 
     async fn delete_project_secret(&self, project: &str, name: &str) -> Result<bool> {
         self.delete_secret_in(PROJECT, project, name).await
+    }
+
+    async fn forget_project(&self, project: &str) -> Result<()> {
+        self.forget_owner(PROJECT, project).await
     }
 
     async fn mark_node(&self, node: &str) -> Result<()> {

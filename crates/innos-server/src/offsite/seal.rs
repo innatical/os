@@ -8,8 +8,9 @@ const VERSION: u8 = 1;
 const PREFIX: &str = "innos-backup-";
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+#[derive(Clone)]
 pub struct Key {
-    seal: LessSafeKey,
+    seal: std::sync::Arc<LessSafeKey>,
     names: hmac::Key,
 }
 
@@ -44,7 +45,7 @@ impl Key {
         let seal = UnboundKey::new(&AES_256_GCM, &derive(master, b"seal"))
             .expect("AES-256 takes 32 bytes");
         Self {
-            seal: LessSafeKey::new(seal),
+            seal: LessSafeKey::new(seal).into(),
             names: hmac::Key::new(hmac::HMAC_SHA256, &derive(master, b"names")),
         }
     }

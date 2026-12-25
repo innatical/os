@@ -1,0 +1,23 @@
+{
+  "name": "Square",
+  "author": "innatical",
+  "license": "MIT",
+  "viewBox": "0 0 24 24",
+  "thickness": 2,
+  "line": {
+    "house": "<path stroke-linejoin=\"miter\" d=\"M4 11l8-7 8 7v9H4z\"/>",
+    "folder": "<path stroke-linejoin=\"miter\" d=\"M3 5h7l2 3h9v11H3z\"/>",
+    "magnifying-glass": "<path stroke-linejoin=\"miter\" d=\"M4 4h12v12H4zM16 16l5 5\"/>",
+    "check": "<path stroke-width=\"3\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\" d=\"M4 12l5 5L20 6\"/>"
+  },
+  "solid": {
+    "house": "<path d=\"M4 11l8-7 8 7v9H4z\"/> | <path d=\"M12 15v9\"/>",
+    "folder": "<path d=\"M3 5h7l2 3h9v11H3z\"/>"
+  },
+  "apps": {
+    "files": {
+      "image": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill=\"#fff\" d=\"M3 5h7l2 3h9v11H3z\"/></svg>",
+      "background": ["#ffb84d", "#e8590c"]
+    }
+  }
+}

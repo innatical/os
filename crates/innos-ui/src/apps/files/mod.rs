@@ -1,6 +1,6 @@
-mod favorites;
+pub mod favorites;
 pub mod looks;
-mod preview;
+pub mod preview;
 
 use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc, time::Duration};
 
@@ -14,14 +14,16 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Task, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
+use innos_desktop_protocol::Dropped;
 
 use crate::{
-    apps::sidebar::{self, sidebar_heading, sidebar_item},
+    apps::sidebar::{self, nav_item, sidebar_heading, sidebar_item},
     color::Color,
     motion::{self, Change},
     data, dialog,
     errors::error_text,
     format::{bytes, percent, when},
+    home::{self, files::Kept},
     measure::Width,
     context_menu::{self, ContextMenuExt},
     menu::{Item, item},
@@ -51,6 +53,9 @@ const USAGE_HEIGHT: f32 = 62.;
 
 const COLUMN: f32 = 240.;
 
+/// The narrowest a stacked window's content can be with the view buttons still in its toolbar.
+const VIEWS: f32 = 440.;
+
 fn on_disk(path: &str) -> std::path::PathBuf {
     std::path::Path::new("/").join(path.trim_start_matches('/'))
 }
@@ -60,27 +65,57 @@ fn on_disk(path: &str) -> std::path::PathBuf {
 /// writes them.
 pub fn open(view: Option<u32>, route: Option<&str>, cx: &mut App) -> (AnyView, Chrome) {
     let goto = route.and_then(|r| r.split_once(':')).map(|(how, path)| (how.to_owned(), path.to_owned()));
-    chrome_for(
-        cx.new(|cx| {
-            let mut files = Files::new(cx);
-            files.window = view;
-            files.goto = goto;
-            files
-        }),
-        cx,
-    )
+    let there = goto.is_some();
+    let files = cx.new(|cx| {
+        let mut files = Files::new(cx);
+        files.window = view;
+        files.goto = goto;
+        files
+    });
+    if there {
+        sidebar::show(files.entity_id(), files.read(cx).title(), cx);
+    }
+    chrome_for(files, cx)
 }
 
-/// The files dragged out of a Files window, as the compositor writes their paths, until the
-/// pointer lets go.
+/// Takes a Files window that's already open to a route, as [`open`] would start it there.
+pub fn show(view: &AnyView, route: &str, cx: &mut App) {
+    let (Ok(files), Some((how, path))) = (view.clone().downcast::<Files>(), route.split_once(':')) else {
+        return;
+    };
+    files.update(cx, |files, cx| {
+        files.switch_server(None, cx);
+        files.goto = Some((how.to_owned(), path.to_owned()));
+        if files.places.is_none() {
+            return;
+        }
+        let from = Place { path: Some(files.path()), ..files.place.clone() };
+        files.place.trash = false;
+        files.take_goto();
+        let (selected, anchor) = (std::mem::take(&mut files.selected), files.anchor.take());
+        if from.trash || from.path != Some(files.path()) {
+            files.back.push(from);
+            files.ahead.clear();
+        }
+        files.reset_view(cx);
+        (files.selected, files.anchor) = (selected, anchor);
+        sidebar::show(cx.entity_id(), files.title(), cx);
+        files.load(true, cx);
+        cx.notify();
+    });
+}
+
+/// The files dragged out of a Files window until the pointer lets go.
 #[derive(Default)]
-struct DraggedOut(Option<Vec<String>>);
+struct DraggedOut(Option<Vec<Kept>>);
 
 impl gpui::Global for DraggedOut {}
 
 /// Files as the file picker, answering the compositor's request `pick`.
 pub fn open_picker(pick: Pick, cx: &mut App) -> (AnyView, Chrome) {
-    chrome_for(cx.new(|cx| Files::picker(pick, cx)), cx)
+    let files = cx.new(|cx| Files::picker(pick, cx));
+    sidebar::show(files.entity_id(), files.read(cx).title(), cx);
+    chrome_for(files, cx)
 }
 
 fn chrome_for(files: Entity<Files>, cx: &mut App) -> (AnyView, Chrome) {
@@ -90,6 +125,7 @@ fn chrome_for(files: Entity<Files>, cx: &mut App) -> (AnyView, Chrome) {
         Chrome {
             toolbar: toolbar.into(),
             scrolls: Vec::new(),
+            stacks: true,
         },
     )
 }
@@ -208,7 +244,7 @@ fn entry_icon(entry: &FileEntry, size: f32, theme: &Theme) -> AnyElement {
     let folder = entry.kind == "folder";
     if !entry.locked {
         let look = looks::look(&entry.name, &entry.kind, &entry.mime);
-        return icon(look.glyph)
+        return icon(&look.icon())
             .size(px(size))
             .text_color(look.color(theme))
             .into_any_element();
@@ -216,7 +252,7 @@ fn entry_icon(entry: &FileEntry, size: f32, theme: &Theme) -> AnyElement {
     div()
         .relative()
         .size(px(size))
-        .child(icon(if folder { "folder" } else { "file" }).size(px(size)).text_color(theme.mist))
+        .child(icon(if folder { "solid-folder" } else { "solid-file" }).size(px(size)).text_color(theme.mist))
         .child(
             div()
                 .absolute()
@@ -225,12 +261,12 @@ fn entry_icon(entry: &FileEntry, size: f32, theme: &Theme) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("lock").size(px(size * 0.3)).text_color(theme.sheet)),
+                .child(icon("solid-lock").size(px(size * 0.4)).text_color(theme.sheet)),
         )
         .into_any_element()
 }
 
-fn picture_shadow(size: f32, theme: &Theme) -> Vec<BoxShadow> {
+pub fn picture_shadow(size: f32, theme: &Theme) -> Vec<BoxShadow> {
     let shade = Color::BLACK.alpha(if theme.dark { 0.6 } else { 0.3 });
     vec![BoxShadow::new(px(0.), px(size * 0.06), shade.into()).blur_radius(px(size * 0.2))]
 }
@@ -710,7 +746,7 @@ impl Files {
             TextInput::new(cx)
                 .ringless()
                 .placeholder("Search")
-                .leading("line-search")
+                .leading("magnifying-glass")
                 .height(36.)
         });
         let this = cx.entity().downgrade();
@@ -818,9 +854,48 @@ impl Files {
             .unwrap_or_default()
     }
 
-    /// Whether its files are this computer's, which the dock can keep.
+    /// What a narrow window is called while it shows this folder.
+    fn title(&self) -> SharedString {
+        if self.place.trash {
+            return "Trash".into();
+        }
+        let home = self.home();
+        if self.place.path.is_none() && home.is_none() {
+            return "Files".into();
+        }
+        match self.path() {
+            path if home.as_ref() == Some(&path) => "Home".into(),
+            path if path.is_empty() => "Machine".into(),
+            path => base_name(&path).into(),
+        }
+    }
+
+    /// Whether its files are this computer's, which the dock and home screen can keep.
+    fn local(&self) -> bool {
+        self.server.is_none() && self.picking.is_none() && !self.place.trash
+    }
+
     fn dockable(&self, cx: &gpui::App) -> bool {
-        self.server.is_none() && self.picking.is_none() && !self.place.trash && compositor::present(cx)
+        self.local() && compositor::present(cx)
+    }
+
+    fn keeps(&self, entry: &FileEntry) -> Kept {
+        Kept::new(self.wire(&entry.path), entry.kind == "folder", &entry.mime)
+    }
+
+    fn home_item(&self, picked: &[FileEntry], cx: &App) -> Option<Item> {
+        if !self.local() || !home::files::present(cx) {
+            return None;
+        }
+        let files: Vec<Kept> = picked.iter().map(|e| self.keeps(e)).collect();
+        let kept = files.iter().all(|f| home::files::has(&f.path, cx));
+        Some(item(if kept { "Remove from home screen" } else { "Add to home screen" }, move |_: &mut Window, cx: &mut App| {
+            if kept {
+                home::files::remove(&files, cx);
+            } else {
+                home::files::keep(files.clone(), None, cx);
+            }
+        }))
     }
 
     fn wire(&self, path: &str) -> String {
@@ -1196,6 +1271,7 @@ impl Files {
     fn go(&mut self, to: Place, cx: &mut Context<Self>) {
         if to.trash == self.place.trash && to.path.as_deref().unwrap_or(&self.path()) == self.path()
         {
+            sidebar::show(cx.entity_id(), self.title(), cx);
             return;
         }
         let from = self.place.clone();
@@ -1208,6 +1284,7 @@ impl Files {
         }
         self.ahead.clear();
         self.place = to;
+        sidebar::show(cx.entity_id(), self.title(), cx);
         self.reset_view(cx);
         self.load(true, cx);
         cx.notify();
@@ -1333,8 +1410,17 @@ impl Files {
             return;
         }
         self.selected.clear();
-        self.act(cx, async move |api, at, _| {
-            api.trash_files(&at, &paths).await.map(drop)
+        let home = self.home();
+        self.act(cx, async move |api, at, cx| {
+            api.trash_files(&at, &paths).await?;
+            if at.server.is_none() {
+                cx.update(|cx| {
+                    for path in &paths {
+                        home::files::follow(&to_wire(path, home.as_deref()), None, cx);
+                    }
+                });
+            }
+            Ok(())
         });
     }
 
@@ -1427,7 +1513,13 @@ impl Files {
         let home = self.home();
         self.act(cx, async move |api, at, cx| {
             api.move_file(&at, &path, &to, false).await?;
-            cx.update(|cx| favorites::renamed(&path, &to, home.as_deref(), cx));
+            cx.update(|cx| {
+                favorites::renamed(&path, &to, home.as_deref(), cx);
+                if at.server.is_none() {
+                    let (from, to) = (to_wire(&path, home.as_deref()), to_wire(&to, home.as_deref()));
+                    home::files::follow(&from, Some(&to), cx);
+                }
+            });
             Ok(())
         });
     }
@@ -1905,6 +1997,7 @@ impl Files {
         if self.dockable(cx) {
             items.push(item("Pin to dock", call(|this, cx| this.pin(cx))));
         }
+        items.extend(self.home_item(&picked, cx));
         if picked.iter().all(|e| e.kind == "folder") {
             items.extend(self.favorite_item(picked.iter().map(|e| e.path.clone()).collect(), cx));
         }
@@ -1974,7 +2067,7 @@ impl Files {
     fn crumbs(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut trail: Vec<(String, Option<String>, Option<&'static str>)> = Vec::new();
         if self.place.trash {
-            trail.push(("Trash".into(), None, Some("line-trash")));
+            trail.push(("Trash".into(), None, Some("trash")));
         } else {
             let path = self.path();
             let home = self.home();
@@ -1982,7 +2075,7 @@ impl Files {
                 .as_ref()
                 .is_some_and(|h| h.is_empty() || path == *h || path.starts_with(&format!("{h}/")));
             if self.admin(cx) {
-                trail.push(("Machine".into(), Some(String::new()), Some("line-server")));
+                trail.push(("Machine".into(), Some(String::new()), Some("server")));
             }
             let base = if in_home {
                 home.clone().unwrap_or_default()
@@ -1990,7 +2083,7 @@ impl Files {
                 String::new()
             };
             if in_home {
-                trail.push(("Home".into(), home.clone(), Some("line-house")));
+                trail.push(("Home".into(), home.clone(), Some("house")));
             }
             let rest = if in_home && !base.is_empty() {
                 path.get(base.len() + 1..).unwrap_or("").to_owned()
@@ -2009,6 +2102,15 @@ impl Files {
         let mist = theme.mist;
         let foreground = theme.foreground;
         let hover = theme.raised;
+        // The folders furthest up make way first, so the one that's open always shows.
+        let searching = if self.search_open || !self.query.is_empty() { 188. } else { 0. };
+        let space = self.width.get() - 430. - searching;
+        let wanted = |trail: &[(String, _, Option<_>)]| -> f32 {
+            trail.iter().map(|(name, _, glyph)| name.chars().count() as f32 * 9. + if glyph.is_some() { 54. } else { 32. }).sum()
+        };
+        while trail.len() > 1 && wanted(&trail) > space {
+            trail.remove(0);
+        }
         let last = trail.len().saturating_sub(1);
         let mut nav = div()
             .flex()
@@ -2039,7 +2141,7 @@ impl Files {
             nav = nav.child(if i == last {
                 div()
                     .flex()
-                    .flex_none()
+                    .min_w_0()
                     .px(px(10.))
                     .h(px(36.))
                     .items_center()
@@ -2089,26 +2191,31 @@ impl Files {
         let mut bright = *theme;
         bright.kit.raised = lit(theme);
         let theme = &bright;
+        let stacked = sidebar::stacked(cx.entity_id(), cx);
         let mut bar = div()
             .flex()
             .min_w_0()
             .items_center()
             .gap_2()
             .child(
-                tool("back", "line-arrow-left", theme)
+                tool("back", "arrow-left", theme)
                     .disabled(self.back.is_empty())
                     .when(!self.back.is_empty(), |el| {
                         el.on_click(cx.listener(|this, _, _, cx| this.step(false, cx)))
                     }),
-            )
-            .child(
-                tool("forward", "line-arrow-right", theme)
-                    .disabled(self.ahead.is_empty())
-                    .when(!self.ahead.is_empty(), |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.step(true, cx)))
-                    }),
             );
-        bar = bar.child(self.crumbs(theme, cx));
+        // A narrow window's title already says which folder this is.
+        if !stacked {
+            bar = bar
+                .child(
+                    tool("forward", "arrow-right", theme)
+                        .disabled(self.ahead.is_empty())
+                        .when(!self.ahead.is_empty(), |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| this.step(true, cx)))
+                        }),
+                )
+                .child(self.crumbs(theme, cx));
+        }
         if self.place.trash {
             let empty = self
                 .trash
@@ -2157,7 +2264,7 @@ impl Files {
                     Size::Default,
                     theme,
                 )
-                .child(icon("line-lock").size(px(14.)).text_color(theme.destructive))
+                .child(icon("lock").size(px(14.)).text_color(theme.destructive))
                 .child("Lock system files")
                 .on_click(cx.listener(|this, _, _, cx| this.lock_system(cx))),
             );
@@ -2177,9 +2284,8 @@ impl Files {
                 .hover(move |s| s.bg(lit))
                 .when(on, |el| el.bg(lit))
                 .child(
-                    gpui::svg()
-                        .path(glyph)
-                        .size(px(20.))
+                    icon(glyph)
+                        .size(px(13.5))
                         .text_color(if on { ink } else { ink.alpha(0.75) })
                         .group_hover(id, move |s| s.text_color(ink)),
                 )
@@ -2203,7 +2309,7 @@ impl Files {
                 .when(t > 0.0, |el| el.child(div().w(px(224.)).opacity(t).child(input.clone())))
                 .when(t < 1.0, |el| {
                     el.child(
-                        tool("open-search", "line-search", &look)
+                        tool("open-search", "magnifying-glass", &look)
                             .absolute()
                             .top_0()
                             .left_0()
@@ -2223,24 +2329,25 @@ impl Files {
         } else {
             field(container, if shown { 1. } else { 0. }).into_any_element()
         };
+        let views = !stacked || (!shown && self.width.get() >= VIEWS);
         bar.child(search)
-            .child(
+            .children(views.then(|| {
                 div()
                     .flex()
                     .p(px(2.))
                     .rounded_full()
                     .border_1()
                     .border_color(theme.foreground.alpha(0.1))
-                    .child(view("list-view", "icons/view-list.svg", View::List, theme))
-                    .child(view("grid-view", "icons/view-grid.svg", View::Grid, theme))
-                    .child(view("column-view", "icons/view-columns.svg", View::Columns, theme)),
-            )
+                    .child(view("list-view", "list", View::List, theme))
+                    .child(view("grid-view", "grid-2", View::Grid, theme))
+                    .child(view("column-view", "table-columns", View::Columns, theme))
+            }))
             .when(cx.global::<Session>().pick_file.is_some() && !compositor::present(cx), |el| {
                 el.child(
                     button("upload", "", Variant::Primary, Size::Small, theme)
                         .disabled(uploading)
-                        .child(icon("line-upload").size(px(14.)).text_color(Color::WHITE))
-                        .child("Upload")
+                        .child(icon("upload").size(px(14.)).text_color(Color::WHITE))
+                        .when(!stacked, |el| el.child("Upload"))
                         .when(!uploading, |el| {
                             el.on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
                         }),
@@ -2325,7 +2432,7 @@ impl Files {
                 .child(entry.name.clone())
                 .into_any_element(),
         };
-        let glyph = looks::look(&entry.name, &entry.kind, &entry.mime).glyph;
+        let glyph = looks::look(&entry.name, &entry.kind, &entry.mime).icon().into();
         let base = div()
             .id(SharedString::from(format!("entry-{}", entry.path)))
             .debug_selector(|| format!("entry-{}", entry.path))
@@ -2351,13 +2458,17 @@ impl Files {
             1 => entry.name.clone().into(),
             n => format!("{n} items").into(),
         };
-        let home = self.dockable(cx).then(|| self.home());
+        let keep = match self.local() {
+            true if selected => self.picked().iter().map(|e| self.keeps(e)).collect(),
+            true => vec![self.keeps(entry)],
+            false => Vec::new(),
+        };
+        let out = self.dockable(cx);
         let base = base.on_drag(
-            Dragged { paths, label, glyph, server: self.server.clone(), grab: Point::default() },
+            Dragged { paths, keep, label, glyph, server: self.server.clone(), grab: Point::default() },
             move |dragged, grab, _, cx| {
-                if let Some(home) = &home {
-                    let paths = dragged.paths.iter().map(|p| to_wire(p, home.as_deref())).collect();
-                    cx.set_global(DraggedOut(Some(paths)));
+                if out {
+                    cx.set_global(DraggedOut(Some(dragged.keep.clone())));
                 }
                 cx.new(|_| Dragged { grab, ..dragged.clone() })
             },
@@ -2642,7 +2753,7 @@ impl Files {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .child(icon(look.glyph).size(px(20.)).text_color(look.color(theme))),
+                            .child(icon(&look.icon()).size(px(20.)).text_color(look.color(theme))),
                     )
                     .child(
                         div()
@@ -2733,8 +2844,10 @@ impl Files {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let current = self.place.trash == trash && (trash || self.path() == path);
-        sidebar_item(name, glyph, current, theme)
-            .on_click(cx.listener(move |this, _, _, cx| this.go(Place { trash, path: Some(path.clone()) }, cx)))
+        nav_item(cx.entity_id(), name, glyph, current, theme, cx).on_click(cx.listener(move |this, _, _, cx| {
+            this.go(Place { trash, path: Some(path.clone()) }, cx);
+            cx.notify();
+        }))
     }
 
     fn favorites_section(&self, favorites: Vec<String>, first: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2933,7 +3046,25 @@ impl Files {
 impl Render for Files {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let wide = self.width.get() > 760.;
+        let owner = cx.entity_id();
+        sidebar::retitle(owner, Some(self.title()), cx);
+        let probe = self.width.probe(owner).into_any_element();
+        let undock = canvas(|_, _, _| {}, |_, _, window, _| window.on_mouse_event(drop_outside)).absolute().size_0();
+        if sidebar::listing(owner, cx) {
+            let (nav, usage) = self.sidebar(&theme, cx);
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_grow(1.)
+                .child(probe)
+                .child(undock)
+                .child(sidebar::list(nav).children(usage));
+        }
+        let beside = !sidebar::stacked(owner, cx);
+        let width = sidebar::width(owner, "files", cx);
+        let sheet = self.width.get() + if beside { 4. - width } else { 16. };
+        let wide = sheet > 700.;
         let items = self.items();
         if !self.place.trash {
             let at = self.at();
@@ -3048,7 +3179,7 @@ impl Render for Files {
             area = area.child(if columns {
                 gpui::Empty.into_any_element()
             } else if self.view == View::Grid {
-                let columns = ((self.width.get() - 230.) / 136.).floor().clamp(2., 10.) as u16;
+                let columns = ((sheet - 10.) / 136.).floor().clamp(2., 10.) as u16;
                 div()
                     .grid()
                     .grid_cols(columns)
@@ -3170,7 +3301,6 @@ impl Render for Files {
         }
         let (nav, usage) = self.sidebar(&theme, cx);
         let footer = self.footer(&theme, cx);
-        let width = sidebar::width("files", cx);
         let top = if head.is_empty() { sidebar::GAP } else { self.bars[0].get() };
         let bottom = if foot.is_empty() { sidebar::GAP } else { self.bars[1].get() };
         let bar = |children: Vec<AnyElement>, height: &Rc<Cell<f32>>| {
@@ -3191,9 +3321,9 @@ impl Render for Files {
             .size_full()
             .flex()
             .gap_x(px(sidebar::GAP))
-            .child(self.width.probe(cx.entity_id()))
-            .child(canvas(|_, _, _| {}, |_, _, window, _| window.on_mouse_event(drop_on_dock)).absolute().size_0())
-            .child(
+            .child(probe)
+            .child(undock)
+            .children(beside.then(|| {
                 div()
                     .relative()
                     .w(px(width))
@@ -3223,8 +3353,8 @@ impl Render for Files {
                     }))
                     .children(usage.map(|usage| {
                         div().absolute().left_0().right_0().bottom_0().block_mouse_except_scroll().child(usage)
-                    })),
-            )
+                    }))
+            }))
             .child(
                 div()
                     .flex()
@@ -3240,6 +3370,7 @@ impl Render for Files {
                             .min_h_0()
                             .mt(px(BAR))
                             .mr(px(-8.))
+                            .when(!beside, |el| el.ml(px(-8.)))
                             .when(footer.is_none(), |el| el.mb_3())
                             .rounded(px(14.))
                             .overflow_hidden()
@@ -3277,7 +3408,7 @@ impl Render for Files {
                     )
                     .children(footer.map(|footer| div().pb_3().child(footer))),
             )
-            .child(sidebar::grip("files", width - sidebar::OUTSET, cx))
+            .children(beside.then(|| sidebar::grip(owner, "files", width - sidebar::OUTSET, cx)))
     }
 }
 
@@ -3378,22 +3509,32 @@ fn scroll_edge(scroll: &ScrollHandle, bottom: bool, height: f32, corner: f32, sh
     if bottom { edge.bottom_0() } else { edge.top_0() }
 }
 
-/// Asks the compositor to keep files dragged out of Files in the dock, if they were let go of over it.
-fn drop_on_dock(_: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _: &mut Window, cx: &mut App) {
+/// Keeps files dragged out of Files in the dock or on the home screen, if they were let go of over it.
+fn drop_outside(_: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _: &mut Window, cx: &mut App) {
     if phase != gpui::DispatchPhase::Bubble {
         return;
     }
-    if let Some(paths) = cx.try_global::<DraggedOut>().and_then(|d| d.0.clone()) {
+    if let Some(files) = cx.try_global::<DraggedOut>().and_then(|d| d.0.clone()) {
         cx.set_global(DraggedOut(None));
-        compositor::send(serde_json::json!({ "type": "drop_on_dock", "paths": paths }), cx);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let dropped = compositor::request(serde_json::json!({ "type": "drop_on_dock", "paths": paths }), cx);
+        cx.spawn(async move |cx| {
+            let dropped = dropped.await.ok().and_then(|on| serde_json::from_value(on).ok());
+            if let Some(Dropped::Home { x, y }) = dropped {
+                cx.update(|cx| home::files::keep(files, Some(gpui::point(px(x), px(y))), cx));
+            }
+        })
+        .detach();
     }
 }
 
 #[derive(Clone)]
-struct Dragged {
+pub(crate) struct Dragged {
     paths: Vec<String>,
+    /// The same files as the home screen keeps them, or none if it can't.
+    pub keep: Vec<Kept>,
     label: SharedString,
-    glyph: &'static str,
+    glyph: SharedString,
     server: Option<String>,
     grab: Point<Pixels>,
 }
@@ -3413,7 +3554,7 @@ impl Render for Favorite {
 
 impl Render for Dragged {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        drag_pill(self.glyph, self.label.clone(), self.grab, cx)
+        drag_pill(&self.glyph, self.label.clone(), self.grab, cx)
     }
 }
 
@@ -3424,7 +3565,7 @@ fn height_within<T>(event: &DragMoveEvent<T>) -> Option<f32> {
 }
 
 /// The label beside the pointer. gpui draws it from the corner of what was grabbed, so `grab` moves it back.
-fn drag_pill(glyph: &'static str, label: SharedString, grab: Point<Pixels>, cx: &App) -> impl IntoElement {
+fn drag_pill(glyph: &str, label: SharedString, grab: Point<Pixels>, cx: &App) -> impl IntoElement + use<> {
     let theme = *cx.global::<Theme>();
     let pill = div()
         .font_family(crate::FONT)
@@ -3539,6 +3680,45 @@ mod tests {
 
         click(&files, "home/Music", cx);
         assert_eq!(files.read_with(cx, |f, _| f.column_folders()), ["home", "home/Music"]);
+    }
+
+    #[gpui::test]
+    fn the_sidebar_shrinks_before_a_narrow_window_stacks(cx: &mut TestAppContext) {
+        let (files, cx) = open_columns(cx);
+        let view = files.clone();
+        cx.update(|window, cx| {
+            window.replace_root(cx, |window, cx| {
+                let mut wm = crate::wm::WindowManager::new(Rc::new(move |_: &str, _: &mut Window, cx: &mut App| {
+                    let (view, chrome) = chrome_for(view.clone(), cx);
+                    Some(crate::wm::Opened {
+                        title: "Files".into(),
+                        icon: crate::dock::DockIcon::Builtin(crate::icon::Builtin::Files),
+                        view,
+                        chrome: Some(chrome),
+                        tools: None,
+                    })
+                }));
+                wm.open("files", window, cx);
+                wm
+            });
+        });
+        let owner = files.entity_id();
+        let mut at = |width: f32| {
+            cx.simulate_resize(gpui::size(px(width), px(800.)));
+            cx.run_until_parked();
+            cx.update(|_, cx| (sidebar::stacked(owner, cx), sidebar::listing(owner, cx), sidebar::width(owner, "files", cx)))
+        };
+        assert_eq!(at(1400.), (false, false, 224.));
+        assert_eq!(at(620.), (false, false, 204.));
+        assert_eq!(at(592.), (false, false, 176.));
+        assert_eq!(at(591.), (true, true, 176.));
+
+        files.update(cx, |f, cx| f.go(Place { trash: false, path: Some("home/Music".into()) }, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| sidebar::listing(owner, cx)));
+        cx.update(|_, cx| sidebar::back(owner, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| sidebar::listing(owner, cx)));
     }
 
     #[gpui::test]

@@ -316,7 +316,51 @@ impl Color {
     }
 }
 
+/// How everything on a screen is converted for it.
+pub struct Conversions {
+    screen: Screen,
+    /// Set when a game's PQ signal goes straight through, so everything else is encoded to match it.
+    encode: Option<Params>,
+    descriptions: HashMap<Id, ImageDescription>,
+    program: Option<GlesTexProgram>,
+}
+
+impl Conversions {
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self { screen: Screen::Sdr, encode: None, descriptions: HashMap::new(), program: None }
+    }
+
+    pub fn of(&self, id: &Id) -> Option<Params> {
+        let description = self.descriptions.get(id);
+        match self.encode {
+            Some(_) if description.is_some_and(|d| self.screen.matches(d)) => None,
+            Some(encode) => Some(encode),
+            None => description.and_then(|d| self.screen.decode(d)),
+        }
+    }
+
+    pub fn program(&self) -> Option<&GlesTexProgram> {
+        self.program.as_ref()
+    }
+
+    /// Whether colors can go past what 8 bits hold.
+    pub fn wide(&self) -> bool {
+        matches!(self.screen, Screen::Hdr { .. })
+    }
+}
+
 impl State {
+    pub fn conversions(&self, output: &Output, through: bool) -> Conversions {
+        let screen = self.color.screen(output);
+        Conversions {
+            screen,
+            encode: screen.encode().filter(|_| through),
+            descriptions: self.descriptions(),
+            program: self.shaders.as_ref().map(|s| s.color.clone()),
+        }
+    }
+
     /// The color space of every app surface that set one, by render element id.
     pub fn descriptions(&self) -> HashMap<Id, ImageDescription> {
         let mut found = HashMap::new();

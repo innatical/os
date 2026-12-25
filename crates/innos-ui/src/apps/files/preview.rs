@@ -387,6 +387,8 @@ pub struct Thumbs {
     pixels: u32,
     queue: VecDeque<Wanted>,
     running: usize,
+    /// Keeps a picture's proportions instead of cropping it to a square.
+    whole: bool,
 }
 
 struct Wanted {
@@ -400,7 +402,7 @@ fn thumb_key(at: &FilesAt, entry: &FileEntry, pixels: u32) -> String {
     format!("{:?}:{}:{}:{pixels}", at.server, entry.path, entry.modified)
 }
 
-fn shrink(format: ImageFormat, data: &[u8], pixels: u32) -> Option<RenderImage> {
+fn shrink(format: ImageFormat, data: &[u8], pixels: u32, whole: bool) -> Option<RenderImage> {
     use image::{ImageDecoder, ImageReader, imageops::FilterType};
     let format = match format {
         ImageFormat::Png => image::ImageFormat::Png,
@@ -417,9 +419,11 @@ fn shrink(format: ImageFormat, data: &[u8], pixels: u32) -> Option<RenderImage> 
     let orientation = decoder.orientation().ok()?;
     let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
     picture.apply_orientation(orientation);
-    let mut pixels = picture
-        .resize_to_fill(pixels, pixels, FilterType::Triangle)
-        .into_rgba8();
+    let picture = match whole {
+        true => picture.resize(pixels, pixels, FilterType::Triangle),
+        false => picture.resize_to_fill(pixels, pixels, FilterType::Triangle),
+    };
+    let mut pixels = picture.into_rgba8();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -427,6 +431,10 @@ fn shrink(format: ImageFormat, data: &[u8], pixels: u32) -> Option<RenderImage> 
 }
 
 impl Thumbs {
+    pub fn whole() -> Self {
+        Self { whole: true, ..Self::default() }
+    }
+
     pub fn get(&self, at: &FilesAt, entry: &FileEntry) -> Option<ImageSource> {
         match self.images.get(&thumb_key(at, entry, self.pixels))? {
             Some(Thumb::Pixels(image)) => Some(ImageSource::Render(image.clone())),
@@ -482,14 +490,14 @@ impl Thumbs {
             && let Some(Wanted { key, at, path, format }) = self.queue.pop_front()
         {
             self.running += 1;
-            let (api, pixels) = (cx.global::<Session>().api.clone(), self.pixels);
+            let (api, pixels, whole) = (cx.global::<Session>().api.clone(), self.pixels, self.whole);
             cx.spawn(async move |this, cx| {
                 let thumb = match api.file_bytes(&at, &path, None).await {
                     Ok(data) if format == ImageFormat::Svg => {
                         Some(Thumb::Svg(Arc::new(Image::from_bytes(format, data))))
                     }
                     Ok(data) => cx
-                        .background_spawn(async move { shrink(format, &data, pixels) })
+                        .background_spawn(async move { shrink(format, &data, pixels, whole) })
                         .await
                         .map(|image| Thumb::Pixels(Arc::new(image))),
                     Err(_) => None,

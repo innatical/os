@@ -2167,7 +2167,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2237,7 +2237,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -2248,7 +2248,7 @@ dependencies = [
 [[package]]
 name = "gpui_bench_metrics"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2259,7 +2259,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2269,7 +2269,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2287,7 +2287,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -2297,12 +2297,13 @@ dependencies = [
  "gpui_platform_macos",
  "gpui_platform_web",
  "gpui_platform_windows",
+ "gpui_renderer_wgpu",
 ]
 
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "async-task",
@@ -2341,7 +2342,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2362,7 +2363,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2401,7 +2402,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2440,7 +2441,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2470,7 +2471,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -2498,7 +2499,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -2506,13 +2507,14 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "etagere",
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2522,7 +2524,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2530,6 +2532,7 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",
@@ -2549,7 +2552,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "async-task",
  "backtrace",
@@ -2564,7 +2567,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "schemars",
  "serde",
@@ -2574,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "heapless",
  "rayon",
@@ -2583,7 +2586,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-8cc8d8cc#84a0fff450fa56a17ad5c4268fb52f6958839d19"
+source = "git+https://github.com/innatical/ui?tag=gpui-v0.3.0-ca29e55e#cffda4a5e9385d8e314fe0ac13db056185d707e9"
 dependencies = [
  "anyhow",
  "log",
@@ -2969,6 +2972,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "innos-demo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "gpui",
+ "gpui_http_client",
+ "gpui_platform",
+ "image",
+ "innos-desktop-protocol",
+ "innos-desktop-ui",
+ "innos-ui",
+ "innos-ui-client",
+ "jiff 0.2.15",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "innos-desktop-protocol"
 version = "0.1.0"
 dependencies = [
@@ -3079,7 +3103,6 @@ dependencies = [
  "innos-look",
  "innos-ui-client",
  "innui",
- "innui-icons",
  "jiff 0.2.15",
  "libc",
  "libghostty-vt",
@@ -3142,16 +3165,6 @@ dependencies = [
  "qrcode",
  "unicode-segmentation",
  "web-time",
-]
-
-[[package]]
-name = "innui-icons"
-version = "0.3.0"
-source = "git+https://github.com/innatical/ui?branch=main#def72d0152fbc521d73663c8443ce0a39f6a359e"
-dependencies = [
- "flate2",
- "tar",
- "ureq",
 ]
 
 [[package]]

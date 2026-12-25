@@ -1,0 +1,33 @@
+{
+  "/status": { "mode": "local", "cloud": false, "server": false, "user": { "id": "1", "username": "sam", "role": "admin" } },
+  "/edition": { "edition": "home" },
+  "/machine": { "managed": true, "timezone": "Europe/London", "hostname": "studio", "keyboard": "us", "timezones": ["America/New_York", "Asia/Tokyo", "Europe/London"] },
+  "/network": {
+    "managed": true, "wifi": { "present": true, "enabled": true }, "wired": [],
+    "connection": { "kind": "wifi", "name": "Studio", "address": "192.168.1.24" },
+    "networks": [
+      { "ssid": "Studio", "signal": 86, "secure": true, "connected": true, "known": true },
+      { "ssid": "Harbour Lane", "signal": 58, "secure": true },
+      { "ssid": "Library Guest", "signal": 41, "secure": false }
+    ]
+  },
+  "/bluetooth": {
+    "available": true, "powered": true,
+    "devices": [
+      { "address": "00:00:5E:00:53:01", "name": "Headphones", "kind": "audio-headphones", "paired": true, "connected": true },
+      { "address": "00:00:5E:00:53:02", "name": "Desk keyboard", "kind": "input-keyboard", "paired": true }
+    ]
+  },
+  "/power": { "batteries": [{ "name": "BAT0", "percent": 82, "state": "discharging", "seconds_left": 19800 }], "on_ac": false },
+  "/power/windows": { "windows": false },
+  "/disk/recovery-key": { "encrypted": true, "replaceable": true },
+  "/desktop/people": [{ "username": "sam", "name": "Sam Rivera" }, { "username": "robin", "name": "Robin Hale" }],
+  "/desktop/disk-password": { "waiting": false },
+  "/windows": {},
+  "/servers": [],
+  "/services": [],
+  "/linux": {
+    "available": true, "arch": "x86_64",
+    "installed": ["org.mozilla.firefox", "org.blender.Blender"]
+  }
+}

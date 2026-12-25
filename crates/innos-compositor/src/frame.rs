@@ -330,7 +330,8 @@ impl RenderElement<GlesRenderer> for Ghost {
         cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), GlesError> {
         let uniforms = match self.clip {
-            Some((c, radius, height)) => {
+            Some((mut c, radius, height)) => {
+                c.loc -= crate::blur::origin();
                 let flip = if smithay::backend::renderer::Frame::transformation(frame) == Transform::Flipped180 { 1.0 } else { 0.0 };
                 vec![
                     Uniform::new("clip", UniformValue::_4f(c.loc.x as f32, c.loc.y as f32, c.size.w as f32, c.size.h as f32)),
@@ -421,7 +422,8 @@ impl RenderElement<GlesRenderer> for Rounded {
         cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), GlesError> {
         let flip = if smithay::backend::renderer::Frame::transformation(frame) == Transform::Flipped180 { 1.0 } else { 0.0 };
-        let c = self.clip;
+        let mut c = self.clip;
+        c.loc -= crate::blur::origin();
         let mut uniforms = vec![
             Uniform::new("clip", UniformValue::_4f(c.loc.x as f32, c.loc.y as f32, c.size.w as f32, c.size.h as f32)),
             Uniform::new("radius", UniformValue::_1f(self.radius)),

@@ -25,6 +25,11 @@ impl Look {
         Self { glyph, hue: None }
     }
 
+    /// The name of its solid icon, as files and folders aren't outlined like the rest of the interface.
+    pub fn icon(&self) -> String {
+        format!("solid-{}", self.glyph)
+    }
+
     pub fn color(&self, theme: &Theme) -> Color {
         match self.hue {
             _ if self.glyph == "folder" => theme.primary,
@@ -152,6 +157,17 @@ mod tests {
     }
 
     #[test]
+    fn every_folder_symbol_is_built_in() {
+        for folder in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Movies"] {
+            let symbol = crate::apps::files::favorites::symbol(&format!("~/{folder}")).unwrap();
+            assert!(
+                crate::icon_set::has(&format!("solid-{symbol}")),
+                "{symbol} isn't in solid.txt or icons.txt"
+            );
+        }
+    }
+
+    #[test]
     fn every_icon_is_built_in() {
         for part in include_str!("looks.rs").split("Look::").skip(1) {
             let Some(glyph) = part
@@ -162,8 +178,8 @@ mod tests {
             };
             let glyph = glyph.1.split('"').next().unwrap();
             assert!(
-                crate::fa_icons::FA.iter().any(|(name, _)| *name == glyph),
-                "{glyph} isn't in fa.txt"
+                crate::icon_set::has(&format!("solid-{glyph}")),
+                "{glyph} isn't in solid.txt or icons.txt"
             );
         }
     }

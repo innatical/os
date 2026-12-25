@@ -1,5 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
+use innos_desktop_protocol::Width;
 use web_time::Instant;
 
 use gpui::{
@@ -26,6 +27,7 @@ pub const GAP: f32 = 8.0;
 pub const DOCK: f32 = 80.0;
 pub const TOP: f32 = 36.0;
 pub const MIN: (f32, f32) = (380.0, 300.0);
+/// Screens narrower than this show one window at a time, filling the screen.
 pub const COMPACT: f32 = 640.0;
 pub const HEADER: f32 = 114.0;
 pub const BAR: f32 = 56.0;
@@ -37,7 +39,7 @@ pub fn lit(theme: &Theme) -> Color {
 /// How tall a window's buttons are, the same as the controls in its toolbar.
 const CONTROL: f32 = 36.0;
 /// How far a large title's content scrolls while the title collapses into the bar. Only
-/// windows narrower than [`COMPACT`] have a large title.
+/// windows narrower than [`sidebar::STACK`] have a large title.
 pub const TRAVEL: f32 = HEADER + 6.0 - BAR;
 pub const RADIUS: f32 = 26.0;
 const EDGE: f32 = 12.0;
@@ -129,20 +131,22 @@ fn rect_values(r: Rect) -> [f32; 4] {
     [f32::from(r.origin.x), f32::from(r.origin.y), f32::from(r.size.width), f32::from(r.size.height)]
 }
 
+/// Keeps a window within reach: below the top bar, with enough of it on screen to drag.
 pub fn clamp(r: Rect, vw: f32, vh: f32) -> Rect {
     let w = f32::from(r.size.width).max(MIN.0).min(vw);
-    let h = f32::from(r.size.height).max(MIN.1).min(vh);
+    let h = f32::from(r.size.height).max(MIN.1).min(vh - TOP);
     let x = f32::from(r.origin.x).max(96.0 - w).min(vw - 96.0);
-    let y = f32::from(r.origin.y).max(0.0).min(vh - 64.0);
+    let y = f32::from(r.origin.y).min(vh - 64.0).max(TOP);
     rect(x, y, w, h)
 }
 
-pub fn frame_for(layout: Layout, free: Option<Rect>, vw: f32, vh: f32) -> Rect {
+pub fn frame_for(layout: Layout, free: Option<Rect>, width: Width, vw: f32, vh: f32) -> Rect {
     if vw < COMPACT {
         return rect(0.0, TOP, vw, vh - TOP);
     }
     if layout == Layout::Max {
-        return rect(GAP, TOP, vw - GAP * 2.0, vh - TOP - GAP);
+        let w = (vw - GAP * 2.0).min(width.most(vw, GAP));
+        return rect(((vw - w) / 2.0).round(), TOP, w, vh - TOP - GAP);
     }
     let half = (vw - GAP * 3.0) / 2.0;
     let tall = vh - TOP - DOCK;
@@ -156,9 +160,12 @@ pub fn frame_for(layout: Layout, free: Option<Rect>, vw: f32, vh: f32) -> Rect {
         (Layout::TopRight, _) => rect(right, TOP, half, short),
         (Layout::BottomLeft, _) => rect(GAP, lower, half, short),
         (Layout::BottomRight, _) => rect(right, lower, half, short),
-        (Layout::Free, Some(free)) => clamp(free, vw, vh),
+        (Layout::Free, Some(free)) => {
+            let [x, y, w, h] = rect_values(free);
+            clamp(rect(x, y, w.min(width.most(vw, GAP)), h), vw, vh)
+        }
         _ => {
-            let w = (vw - 64.0).min(1152.0);
+            let w = (vw - 64.0).min(width.usual);
             let margin = (vh * 0.07).round();
             let y = margin.max(TOP);
             rect(((vw - w) / 2.0).round(), y, w, vh - y - margin.max(DOCK))
@@ -214,8 +221,12 @@ pub struct Win {
 }
 
 impl Win {
+    fn width(&self) -> Width {
+        Width::of(&self.key)
+    }
+
     fn frame(&self, vw: f32, vh: f32) -> Rect {
-        if self.fullscreen { rect(0.0, 0.0, vw, vh) } else { frame_for(self.layout, self.free, vw, vh) }
+        if self.fullscreen { rect(0.0, 0.0, vw, vh) } else { frame_for(self.layout, self.free, self.width(), vw, vh) }
     }
 }
 
@@ -223,6 +234,8 @@ impl Win {
 pub struct Chrome {
     pub toolbar: AnyView,
     pub scrolls: Vec<ScrollHandle>,
+    /// Whether the window has a sidebar, which a narrow window shows under a large title.
+    pub stacks: bool,
 }
 
 pub struct Opened {
@@ -253,7 +266,7 @@ const EDGES: [(&str, CursorStyle); 8] = [
     ("sw", CursorStyle::ResizeUpRightDownLeft),
 ];
 
-fn resized(edge: &str, from: Rect, dx: f32, dy: f32, vw: f32, vh: f32) -> Rect {
+fn resized(edge: &str, from: Rect, dx: f32, dy: f32, most: f32, vw: f32, vh: f32) -> Rect {
     let (sx, sy, sw, sh) = (
         f32::from(from.origin.x),
         f32::from(from.origin.y),
@@ -262,13 +275,13 @@ fn resized(edge: &str, from: Rect, dx: f32, dy: f32, vw: f32, vh: f32) -> Rect {
     );
     let (mut x, mut y, mut w, mut h) = (sx, sy, sw, sh);
     if edge.contains('e') {
-        w = (sw + dx).max(MIN.0).min(vw - sx);
+        w = (sw + dx).min(most).max(MIN.0).min(vw - sx);
     }
     if edge.contains('s') {
         h = (sh + dy).max(MIN.1).min(vh - sy);
     }
     if edge.contains('w') {
-        w = (sw - dx).max(MIN.0).min(sx + sw);
+        w = (sw - dx).min(most).max(MIN.0).min(sx + sw);
         x = sx + sw - w;
     }
     if edge.contains('n') {
@@ -335,6 +348,11 @@ impl Layout {
         }
     }
 
+    pub fn named(name: &str) -> Option<Self> {
+        use Layout::*;
+        [Default, Max, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight].into_iter().find(|l| l.name() == name)
+    }
+
     fn zone(self) -> [f32; 4] {
         match self {
             Layout::Left => [0., 0., 0.5, 1.],
@@ -378,8 +396,46 @@ impl WindowManager {
         cx.notify();
     }
 
+    pub fn arrange_all(&mut self, apps: &[(String, String)], window: &mut Window, cx: &mut Context<Self>) {
+        let extra: Vec<_> = self.windows.iter().map(|w| w.key.clone()).filter(|k| !apps.iter().any(|(a, _)| *k == *a)).collect();
+        for key in extra {
+            self.close(&key, cx);
+        }
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        for (key, place) in apps {
+            let key = key.as_str();
+            if self.windows.iter().any(|w| w.key == key) {
+                self.focus(key, cx);
+            } else {
+                self.open(key, window, cx);
+            }
+            let Some(win) = self.windows.iter_mut().find(|w| w.key == key) else { continue };
+            win.fullscreen = false;
+            if let Some(layout) = Layout::named(place) {
+                win.layout = layout;
+            } else if let Some((w, h)) = place.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))) {
+                win.layout = Layout::Free;
+                win.free = Some(rect(((vw - w) / 2.0).max(0.0), ((vh - DOCK - h) / 2.0).max(TOP), w, h));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn arranged(&self) -> Vec<(String, String)> {
+        let place = |win: &Win| match (win.layout, win.free) {
+            (Layout::Free, Some(free)) => format!("{}x{}", f32::from(free.size.width).round(), f32::from(free.size.height).round()),
+            (layout, _) => layout.name().to_owned(),
+        };
+        self.windows.iter().filter(|w| !w.minimized).map(|w| (w.key.to_string(), place(w))).collect()
+    }
+
     pub fn toggle_fullscreen(&mut self, key: &str, cx: &mut Context<Self>) {
         self.arrange = None;
+        if Width::of(key).capped {
+            self.toggle_max(key, cx);
+            return;
+        }
         if self.act(serde_json::json!({ "type": "fullscreen" }), cx) {
             cx.notify();
             return;
@@ -424,6 +480,7 @@ impl WindowManager {
             None => Some(win.layout),
         };
         let normal = matches!(current, Some(Layout::Default | Layout::Free));
+        let capped = win.width().capped;
         let mut grid = div().grid().grid_cols(3).gap_1();
         for (layout, id) in ARRANGE {
             let key = win.key.clone();
@@ -487,17 +544,19 @@ impl WindowManager {
                     .grid_cols(2)
                     .gap_1()
                     .child(
-                        wide("fill", Layout::Max.zone(), "Fill screen", current == Some(Layout::Max))
+                        wide("fill", if capped { [0.25, 0., 0.5, 1.] } else { Layout::Max.zone() }, if capped { "Full height" } else { "Fill screen" }, current == Some(Layout::Max))
                             .on_click(cx.listener(move |wm, _, _, cx| wm.snap(&fill_key, Layout::Max, cx))),
                     )
                     .child(
                         wide("normal", [0.2, 0.2, 0.6, 0.6], "Normal size", normal)
                             .on_click(cx.listener(move |wm, _, _, cx| wm.restore(&normal_key, cx))),
                     )
-                    .child(
-                        wide("fullscreen", [0.0, 0.0, 1.0, 1.0], if fullscreen { "Exit full screen" } else { "Full screen" }, fullscreen)
-                            .on_click(cx.listener(move |wm, _, _, cx| wm.toggle_fullscreen(&full_key, cx))),
-                    ),
+                    .when(!capped, |el| {
+                        el.child(
+                            wide("fullscreen", [0.0, 0.0, 1.0, 1.0], if fullscreen { "Exit full screen" } else { "Full screen" }, fullscreen)
+                                .on_click(cx.listener(move |wm, _, _, cx| wm.toggle_fullscreen(&full_key, cx))),
+                        )
+                    }),
             )
     }
 
@@ -530,7 +589,7 @@ impl WindowManager {
         };
         let layout = self.free_snap();
         let viewport = window.viewport_size();
-        let frame = frame_for(layout, None, f32::from(viewport.width), f32::from(viewport.height));
+        let frame = frame_for(layout, None, Width::of(key), f32::from(viewport.width), f32::from(viewport.height));
         let [x, y, w, h] = rect_values(frame);
         self.closing.retain(|w| w.key != key);
         let motion = match origin {
@@ -650,15 +709,6 @@ impl WindowManager {
         })
     }
 
-    /// Whether a visible window reaches up into the top `height` of the screen, where it was drawn last.
-    pub fn reaches_top(&self, height: f32) -> bool {
-        let now = Instant::now();
-        self.windows.iter().any(|w| {
-            let [_, y, _, _, opacity, lift] = w.motion.value(now);
-            !w.minimized && opacity > 0.0 && y + lift < height
-        })
-    }
-
     pub fn front(&self) -> Option<&Win> {
         self.focused
             .as_ref()
@@ -764,6 +814,7 @@ impl WindowManager {
                 drag.from,
                 f32::from(delta.x),
                 f32::from(delta.y),
+                Width::of(&drag.key).most(vw, GAP),
                 vw,
                 vh,
             );
@@ -783,10 +834,8 @@ impl WindowManager {
         };
         let mut free = from;
         if win.fullscreen || (win.layout != Layout::Free && win.layout != Layout::Default) {
-            let restored = win
-                .free
-                .map(|f| f.size)
-                .unwrap_or(frame_for(Layout::Default, None, vw, vh).size);
+            let floating = if win.free.is_some() { Layout::Free } else { Layout::Default };
+            let restored = frame_for(floating, win.free, win.width(), vw, vh).size;
             let ratio = f32::from(drag.grab.x - from.origin.x) / f32::from(from.size.width);
             free = Bounds::new(
                 point(drag.grab.x - restored.width * ratio, drag.grab.y - px(20.)),
@@ -869,10 +918,10 @@ impl WindowManager {
             moving |= win.launch.is_some();
         }
 
-        let shown = self.preview.filter(|_| self.drag.as_ref().is_some_and(|d| d.moved));
+        let shown = self.preview.zip(self.drag.as_ref().filter(|d| d.moved).map(|d| Width::of(&d.key)));
         match shown {
-            Some(zone) => {
-                let [x, y, w, h] = rect_values(frame_for(zone, None, viewport.0, viewport.1));
+            Some((zone, width)) => {
+                let [x, y, w, h] = rect_values(frame_for(zone, None, width, viewport.0, viewport.1));
                 if self.preview_motion.target()[4] == 0.0 && !self.preview_motion.moving(now) {
                     self.preview_motion = Tween::from([x, y, w, h, 0.0], [x, y, w, h, 1.0], now, Duration::from_millis(200));
                 } else {
@@ -961,9 +1010,8 @@ impl WindowManager {
                 .hover(move |s| s.bg(lit))
                 .when(open, |el| el.bg(lit))
                 .child(
-                    gpui::svg()
-                        .path(glyph)
-                        .size(px(20.))
+                    crate::widgets::icon(glyph)
+                        .size(px(13.5))
                         .text_color(if open { fg } else { fg.alpha(0.75) })
                         .group_hover(id, move |s| s.text_color(ink)),
                 )
@@ -971,8 +1019,9 @@ impl WindowManager {
         let pill = if theme.dark { fg.alpha(0.12) } else { Color::WHITE.alpha(0.72) };
         let edge = fg.alpha(0.1);
         let quiet = theme.panel.alpha(0.5);
-        let collapsed = win.chrome.is_some();
-        let large = !collapsed && win.motion.target()[2] < COMPACT;
+        let chrome = win.chrome.as_ref().filter(|c| !(c.stacks && sidebar::listing(owner, cx)));
+        let collapsed = chrome.is_some();
+        let large = !collapsed && sidebar::stacked(owner, cx);
         let top = if large { HEADER + 6.0 } else { BAR };
         let offset = if collapsed {
             0.0
@@ -994,7 +1043,7 @@ impl WindowManager {
             .child(div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(CONTROL / 2.0)))))
             .child(div().absolute().inset_0().rounded_full().bg(quiet).border_1().border_color(edge))
             .when(!child && !asks, |el| {
-                el.child(control("minimize", "icons/window-minimize.svg", false).on_click({
+                el.child(control("minimize", "minimize", false).on_click({
                     let (this, key) = (this.clone(), key.clone());
                     move |_, _, cx| {
                         let _ = this.update(cx, |wm, cx| wm.minimize(&key, cx));
@@ -1002,7 +1051,7 @@ impl WindowManager {
                 }))
                 .when(!(self.standalone.is_none() && viewport.0 < COMPACT), |el| {
                     let open = self.arrange.as_ref() == Some(&win.key);
-                    el.child(control("layout", "icons/window-layout.svg", open).on_click({
+                    el.child(control("layout", "expand", open).on_click({
                         let (this, key) = (this.clone(), key.clone());
                         move |event, _, cx| {
                             let _ = this.update(cx, |wm, cx| {
@@ -1017,7 +1066,7 @@ impl WindowManager {
                     }))
                 })
             })
-            .child(control("close", "icons/window-close.svg", false).on_click({
+            .child(control("close", "xmark", false).on_click({
                 let (this, key) = (this.clone(), key.clone());
                 move |_, _, cx| {
                     let _ = this.update(cx, |wm, cx| wm.close(&key, cx));
@@ -1063,7 +1112,9 @@ impl WindowManager {
                         item("Minimize", act(|wm, key, cx| wm.minimize(key, cx))),
                         item(if max { "Restore" } else { "Maximize" }, act(|wm, key, cx| wm.toggle_max(key, cx))),
                     ];
-                    items.push(item(if fullscreen { "Exit Full Screen" } else { "Full Screen" }, act(|wm, key, cx| wm.toggle_fullscreen(key, cx))));
+                    if !Width::of(&key).capped {
+                        items.push(item(if fullscreen { "Exit Full Screen" } else { "Full Screen" }, act(|wm, key, cx| wm.toggle_fullscreen(key, cx))));
+                    }
                     items.push(item("Close", act(|wm, key, cx| wm.close(key, cx))));
                     items
                 }
@@ -1097,10 +1148,11 @@ impl WindowManager {
                     let _ = this.update(cx, |_, cx| cx.notify());
                 })
         });
-        let bar = match &win.chrome {
+        let bar = match chrome {
             Some(chrome) => Some(&chrome.toolbar),
             None => win.tools.as_ref().filter(|_| p >= 1.0),
         };
+        let paged = collapsed && page.is_some();
         let header = match bar {
             Some(bar) => header
                 .h(px(BAR))
@@ -1109,12 +1161,17 @@ impl WindowManager {
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(title.flex_initial().min_w_0().text_size(px(24.)).line_height(px(28.)))
+                .child(
+                    title
+                        .map(|el| if paged { el.flex_1() } else { el.flex_initial() })
+                        .min_w_0()
+                        .text_size(px(24.))
+                        .line_height(px(28.)),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_1()
-                        .min_w_0()
+                        .map(|el| if paged { el.flex_none() } else { el.flex_1().min_w_0() })
                         .items_center()
                         .child(bar.clone()),
                 ),
@@ -1134,9 +1191,7 @@ impl WindowManager {
         };
         // A sidebar scrolls on its own, so windows without a toolbar always blur what passes under the bar.
         let scrolled = !collapsed
-            || win
-                .chrome
-                .as_ref()
+            || chrome
                 .is_some_and(|c| {
                     c.scrolls
                         .iter()

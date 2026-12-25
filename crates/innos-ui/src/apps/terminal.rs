@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::{
-    apps::sidebar::{self, heading_button, section_heading, sidebar_item},
+    apps::sidebar::{self, heading_button, nav_item, section_heading, sidebar_item},
     data,
     errors::error_text,
     parts::problem,
@@ -39,7 +39,7 @@ pub struct Terminal {
 pub fn open(cx: &mut App) -> (AnyView, Chrome) {
     let terminal = cx.new(Terminal::new);
     let scrolls = vec![terminal.read(cx).sidebar.clone()];
-    (terminal.into(), Chrome { toolbar: cx.new(|_| EmptyView).into(), scrolls })
+    (terminal.into(), Chrome { toolbar: cx.new(|_| EmptyView).into(), scrolls, stacks: true })
 }
 
 fn nodes(cx: &App) -> Vec<Server> {
@@ -99,7 +99,7 @@ impl Terminal {
                         let first = nodes(cx).into_iter().next().map(|s| s.id);
                         this.create(first, cx);
                     }
-                    false => this.select(0, cx),
+                    false => this.show(0, cx),
                 }
                 cx.notify();
             });
@@ -132,6 +132,14 @@ impl Terminal {
             self.connect(at, cx);
         }
         cx.notify();
+    }
+
+    /// Selects a terminal and, in a narrow window, opens it over the list.
+    fn show(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.select(at, cx);
+        if let Some(tab) = self.tabs.get(at) {
+            sidebar::show(cx.entity_id(), self.name(tab, cx), cx);
+        }
     }
 
     fn connect(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -173,7 +181,7 @@ impl Terminal {
         self.problem = None;
         if !Self::remote(cx) {
             let at = self.add(None, None, cx);
-            self.select(at, cx);
+            self.show(at, cx);
             return;
         }
         let api = cx.global::<Session>().api.clone();
@@ -191,7 +199,7 @@ impl Terminal {
                             Some(at) => at,
                             None => this.add(node, Some(session.id), cx),
                         };
-                        this.select(at, cx);
+                        this.show(at, cx);
                     }
                     Err(error) => {
                         this.problem = Some(match error.code.as_str() {
@@ -293,6 +301,8 @@ impl Terminal {
     }
 
     fn section(&self, node: Option<&str>, every: bool, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let owner = cx.entity_id();
+        let listing = sidebar::listing(owner, cx);
         let mut items = Vec::new();
         for (at, tab) in self.tabs.iter().enumerate() {
             if !every && tab.node.as_deref() != node {
@@ -304,17 +314,17 @@ impl Terminal {
             let glyph = if ended { "circle-exclamation" } else { "terminal" };
             let mist = theme.mist;
             let foreground = theme.foreground;
-            let item = sidebar_item(self.name(tab, cx), glyph, self.current == Some(at), theme)
+            let item = nav_item(owner, self.name(tab, cx), glyph, self.current == Some(at), theme, cx)
                 .id(("terminal-tab", at))
                 .group(group.clone())
                 .relative()
-                .pr(px(36.))
-                .on_click(cx.listener(move |this, _, _, cx| this.select(at, cx)))
+                .pr(px(if listing { 64. } else { 36. }))
+                .on_click(cx.listener(move |this, _, _, cx| this.show(at, cx)))
                 .child(
                     div()
                         .id(("terminal-close", at))
                         .absolute()
-                        .right(px(12.))
+                        .right(px(if listing { 38. } else { 12. }))
                         .top_0()
                         .bottom_0()
                         .flex()
@@ -452,15 +462,28 @@ impl Render for Terminal {
             let focus = tab.view.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
+        let owner = cx.entity_id();
+        let title = self.current.and_then(|at| self.tabs.get(at)).map(|tab| self.name(tab, cx));
+        sidebar::retitle(owner, title, cx);
         let nav = self.sidebar(&theme, cx);
+        if sidebar::listing(owner, cx) {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_grow(1.)
+                .gap_3()
+                .children(self.problem.clone().map(|p| problem(p, &theme)))
+                .child(sidebar::list(nav));
+        }
         let body = self.body(&theme, cx);
-        let width = sidebar::width("terminal", cx);
+        let beside = !sidebar::stacked(owner, cx);
+        let width = sidebar::width(owner, "terminal", cx);
         div()
             .relative()
             .size_full()
             .flex()
             .gap_x(px(sidebar::GAP))
-            .child(
+            .children(beside.then(|| {
                 div().relative().w(px(width)).flex_none().ml(px(-sidebar::OUTSET)).child(
                     div()
                         .id("terminal-sidebar")
@@ -471,8 +494,8 @@ impl Render for Terminal {
                         .pt(px(BAR))
                         .child(div().flex().flex_col().gap_1().children(nav))
                         .child(div().h_3()),
-                ),
-            )
+                )
+            }))
             .child(
                 div()
                     .flex()
@@ -480,6 +503,7 @@ impl Render for Terminal {
                     .flex_1()
                     .min_w_0()
                     .mr(px(-8.))
+                    .when(!beside, |el| el.ml(px(-8.)))
                     .pt(px(BAR))
                     .pb_3()
                     .gap_3()
@@ -494,6 +518,6 @@ impl Render for Terminal {
                             .child(body),
                     ),
             )
-            .child(sidebar::grip("terminal", width - sidebar::OUTSET, cx))
+            .children(beside.then(|| sidebar::grip(owner, "terminal", width - sidebar::OUTSET, cx)))
     }
 }

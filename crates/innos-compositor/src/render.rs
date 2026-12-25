@@ -200,16 +200,23 @@ impl State {
         for &index in &shown {
             elements.extend(self.popup_elements(renderer, index, scale));
         }
-        let mut backdrop = None;
+        let mut blurred = Vec::new();
         if primary && !locked {
+            for layer in &mut self.layers {
+                layer.catch_up();
+            }
             for layer in self.layers_front_first() {
                 elements.extend(
                     fullscreen_elements(&layer.window, renderer, origin, scale)
                         .into_iter()
                         .map(Element::Surface),
                 );
-                if let Some(wanted) = layer.backdrop {
-                    backdrop.get_or_insert((elements.len(), wanted));
+                if !layer.backdrops.is_empty() {
+                    blurred.push(crate::blur::Wanted {
+                        at: elements.len(),
+                        layer: layer.id,
+                        backdrops: layer.backdrops.clone(),
+                    });
                 }
             }
         }
@@ -257,15 +264,16 @@ impl State {
             .into_iter()
             .map(|element| RelocateRenderElement::from_element(element, shift, Relocate::Relative))
             .collect();
-        if let (Some((at, wanted)), Some(mode)) = (backdrop, output.current_mode()) {
+        if let (true, Some(mode)) = (primary, output.current_mode()) {
+            let colors = self.conversions(output, self.passes_through(output));
             self.blur.insert(
                 renderer,
                 &output.name(),
-                mode.size,
+                output.current_transform().transform_size(mode.size),
                 scale,
                 &mut elements,
-                at,
-                &wanted,
+                &blurred,
+                &colors,
             );
         }
         elements
@@ -856,22 +864,14 @@ impl State {
         elements: Vec<OutputElement>,
         through: bool,
     ) -> Vec<Final> {
-        let Some(program) = self.shaders.as_ref().map(|s| s.color.clone()) else {
+        let colors = self.conversions(output, through);
+        let Some(program) = colors.program() else {
             return elements.into_iter().map(Final::Plain).collect();
         };
-        let screen = self.color.screen(output);
-        let descriptions = self.descriptions();
-        let encode = screen.encode().filter(|_| through);
         elements
             .into_iter()
             .map(|element| {
-                let description = descriptions.get(element.id());
-                let params = match encode {
-                    Some(_) if description.is_some_and(|d| screen.matches(d)) => None,
-                    Some(encode) => Some(encode),
-                    None => description.and_then(|d| screen.decode(d)),
-                };
-                match params {
+                match colors.of(element.id()) {
                     Some(params) => {
                         Final::Colored(crate::hdr::Colored::new(element, params, program.clone()))
                     }

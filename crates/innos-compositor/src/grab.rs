@@ -66,7 +66,7 @@ impl State {
         let size = match (loose, native.natural || native.fixed()) {
             (true, _) => from.size,
             (false, true) => native.natural_size().unwrap_or(from.size),
-            (false, false) => wm::frame_for(native.float, native.free, area.size, bars).size,
+            (false, false) => wm::frame_for(native.float, native.free, native.width(), area.size, bars).size,
         };
         let grip = ((start.x - from.loc.x as f64) / from.size.w as f64, (start.y - from.loc.y as f64).min(GRIP));
         self.grab = Some(Grab::Move { id, from, start, size, grip, loose, moved: false });
@@ -101,9 +101,10 @@ impl State {
         }
         let Some(grab) = &self.grab else { return };
         let own = self.native(grab.id()).is_some_and(|n| n.natural || n.fixed());
+        let width = self.native(grab.id()).map_or(wm::Width::DEFAULT, |n| n.width());
         let on_screen = |rect: Rect| {
             let local = Rectangle::new(rect.loc - area.loc, rect.size);
-            let local = if own { wm::reach(local, area.size) } else { wm::clamp(local, area.size) };
+            let local = if own { wm::reach(local, area.size, bars) } else { wm::clamp(local, area.size, bars) };
             Rectangle::new(local.loc + area.loc, local.size)
         };
         let (id, rect, resized) = match *grab {
@@ -116,12 +117,17 @@ impl State {
                 };
                 (id, on_screen(rect), !loose)
             }
-            Grab::Resize { id, edges, from, start } => (id, resized(from, edges, (location - start).to_i32_round()), true),
+            Grab::Resize { id, edges, from, start } => {
+                let screen = self.native(id).and_then(|n| self.screen(n.screen));
+                let ceiling = screen.map_or(i32::MIN / 2, |(area, bars, _)| area.loc.y + bars.top);
+                let most = screen.map_or(i32::MAX, |(area, ..)| wm::most(width, area.size));
+                (id, resized(from, edges, (location - start).to_i32_round(), ceiling, most), true)
+            }
         };
         if matches!(grab, Grab::Move { .. }) {
             let local = location - area.loc.to_f64();
             self.preview = wm::zone_at(local.x, local.y, area.size).map(|zone| {
-                let frame = wm::frame_for(zone, None, area.size, bars);
+                let frame = wm::frame_for(zone, None, width, area.size, bars);
                 Rectangle::new(frame.loc + area.loc, frame.size)
             });
         }
@@ -176,7 +182,7 @@ impl State {
     }
 }
 
-fn resized(from: Rect, edges: ResizeEdge, delta: Point<i32, Logical>) -> Rect {
+fn resized(from: Rect, edges: ResizeEdge, delta: Point<i32, Logical>, ceiling: i32, most: i32) -> Rect {
     let (left, right, top, bottom) = match edges {
         ResizeEdge::Left => (true, false, false, false),
         ResizeEdge::Right => (false, true, false, false),
@@ -190,18 +196,39 @@ fn resized(from: Rect, edges: ResizeEdge, delta: Point<i32, Logical>) -> Rect {
     };
     let (mut x, mut y, mut w, mut h) = (from.loc.x, from.loc.y, from.size.w, from.size.h);
     if left {
-        w = (from.size.w - delta.x).max(MIN.0);
+        w = (from.size.w - delta.x).min(most).max(MIN.0);
         x = from.loc.x + from.size.w - w;
     }
     if right {
-        w = (from.size.w + delta.x).max(MIN.0);
+        w = (from.size.w + delta.x).min(most).max(MIN.0);
     }
     if top {
-        h = (from.size.h - delta.y).max(MIN.1);
+        h = (from.size.h - delta.y).min(from.loc.y + from.size.h - ceiling).max(MIN.1);
         y = from.loc.y + from.size.h - h;
     }
     if bottom {
         h = (from.size.h + delta.y).max(MIN.1);
     }
     Rectangle::new((x, y).into(), (w, h).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizing_stops_at_the_top_bar() {
+        let from = Rectangle::new((100, 100).into(), (500, 400).into());
+        let up = |by: i32| resized(from, ResizeEdge::Top, (0, -by).into(), wm::TOP, i32::MAX);
+        assert_eq!(up(20), Rectangle::new((100, 80).into(), (500, 420).into()));
+        assert_eq!(up(300), Rectangle::new((100, wm::TOP).into(), (500, 500 - wm::TOP).into()));
+    }
+
+    #[test]
+    fn resizing_stops_at_the_widest() {
+        let from = Rectangle::new((400, 100).into(), (500, 400).into());
+        let to = |edges, by: i32| resized(from, edges, (by, 0).into(), wm::TOP, 600);
+        assert_eq!(to(ResizeEdge::Right, 300), Rectangle::new((400, 100).into(), (600, 400).into()));
+        assert_eq!(to(ResizeEdge::Left, -300), Rectangle::new((300, 100).into(), (600, 400).into()));
+    }
 }

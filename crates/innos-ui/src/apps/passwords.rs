@@ -858,7 +858,7 @@ impl LockedPane {
                                     .items_center()
                                     .gap_2()
                                     .child(div().truncate().font_weight(FontWeight::MEDIUM).child(entry.title.clone()))
-                                    .when(entry.favorite, |el| el.child(icon("star").size(px(11.)).text_color(theme.mist))),
+                                    .when(entry.favorite, |el| el.child(icon("solid-star").size(px(11.)).text_color(theme.mist))),
                             )
                             .child(div().truncate().text_size(px(14.)).text_color(theme.mist).child(entry.subtitle())),
                     )
@@ -1341,7 +1341,7 @@ impl Render for EntryEditor {
                     this.favorite = !this.favorite;
                     cx.notify();
                 }))
-                .child(icon("star").size(px(12.)).text_color(if favorite { theme.primary } else { theme.mist }))
+                .child(icon(if favorite { "solid-star" } else { "star" }).size(px(12.)).text_color(if favorite { theme.primary } else { theme.mist }))
                 .child(if favorite { "Pinned to the top" } else { "Pin to the top" }),
         );
         dialog::card(576., &theme)

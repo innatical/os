@@ -99,6 +99,35 @@ impl Layout {
     }
 }
 
+/// How wide an app's window is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Width {
+    pub usual: f32,
+    /// Whether it never gets wider than `usual`, or half the screen if that's more.
+    pub capped: bool,
+}
+
+impl Width {
+    pub const DEFAULT: Width = Width { usual: 1152.0, capped: false };
+
+    /// By the key the app opens with.
+    pub fn of(key: &str) -> Width {
+        let usual = match key.split('#').next().unwrap_or(key) {
+            "settings" => return Width { usual: 860.0, capped: true },
+            "terminal" => 900.0,
+            "secrets" => 960.0,
+            "files" | "manual" => 1000.0,
+            _ => return Width::DEFAULT,
+        };
+        Width { usual, capped: false }
+    }
+
+    /// The widest it can be on a screen this wide, with windows `gap` apart.
+    pub fn most(self, screen: f32, gap: f32) -> f32 {
+        if self.capped { self.usual.max((screen - gap * 3.0) / 2.0) } else { f32::INFINITY }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
@@ -144,8 +173,8 @@ pub enum Request {
     Wallpaper { image: String },
     /// From the dock or top bar: switch between light and dark, which the home view saves.
     Appearance { dark: bool },
-    /// From a layer: blur what's under part of it, or stop.
-    Backdrop { backdrop: Option<Backdrop> },
+    /// From a layer: blur what's under these parts of it from the next frame it draws.
+    Backdrops { backdrops: Vec<Backdrop> },
     /// Hides every window and gives the home view all input until the person's password is given.
     Lock,
     /// From the home view: answers once innos has checked the password, unlocking if it was right.
@@ -262,10 +291,20 @@ pub enum Request {
     },
     RemovePin { pin: Pin },
     /// From a window whose files were dragged and let go of: keeps them in the dock if the pointer
-    /// is over it. Answers whether it was.
+    /// is over it. Answers with a [`Dropped`], leaving the home screen to keep what's let go of there.
     DropOnDock { paths: Vec<String> },
     /// Opens a file or folder with its default app. Answers false when there isn't one.
     OpenFile { path: String },
+}
+
+/// Where dragged files were let go of.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(tag = "on", rename_all = "snake_case")]
+pub enum Dropped {
+    Dock,
+    /// At this point of the home screen.
+    Home { x: f32, y: f32 },
+    Elsewhere,
 }
 
 /// Something kept in the dock. Paths are absolute, or start with `~/` for the person's home.
@@ -683,13 +722,18 @@ pub struct DockSpot {
     pub area: Area,
 }
 
-/// Blurs what's behind `area`, fading in over `feather` pixels from its right edge.
+/// Blurs what's behind part of a layer, looking the same as GPUI's own blur with these numbers. It
+/// weakens to nothing over the last `fade_right` pixels before its right edge.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub struct Backdrop {
-    pub area: Area,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
     pub blur: f32,
     pub saturate: f32,
-    pub feather: i32,
+    pub fade_right: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -797,6 +841,26 @@ pub struct Look {
     /// The accent as sRGB, from 0 to 1.
     #[serde(default)]
     pub color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub icons: IconLook,
+}
+
+/// How the person has icons drawn.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct IconLook {
+    /// The app icons' style, by name.
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub pack: Option<IconPackFile>,
+}
+
+/// An icon pack in the person's files, on another server of their cluster if there's a `server`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct IconPackFile {
+    #[serde(default)]
+    pub server: Option<String>,
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

@@ -12,6 +12,8 @@ All of this is in **Settings > Appearance**, and it follows your account, so eve
 
 **App icons** can match your accent color or keep colors of their own. Matching looks calmer. Colorful icons are easier to tell apart at a glance.
 
+**Icon pack** changes the icons all over the desktop to ones somebody else has made. A pack is a single file, so save it somewhere it can stay and then pick it with Choose. Remove goes back to the usual icons.
+
 ## The home screen
 
 Right-click the home screen and choose **Edit home screen** to move things and add widgets. Some widgets come in more than one size, which you can change by right-clicking them.

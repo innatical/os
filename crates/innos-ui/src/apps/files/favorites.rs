@@ -36,8 +36,12 @@ pub fn list(home: Option<&str>, cx: &App) -> Vec<String> {
 }
 
 pub fn glyph(path: &str, home: Option<&str>) -> &'static str {
-    let wire = to_wire(path, home);
-    DEFAULTS.iter().find(|(at, _)| *at == wire).map_or("folder", |(_, glyph)| glyph)
+    symbol(&to_wire(path, home)).unwrap_or("solid-folder")
+}
+
+/// What's on the front of a folder that's for something, like Music.
+pub fn symbol(wire: &str) -> Option<&'static str> {
+    DEFAULTS.iter().find(|(at, _)| *at == wire).map(|(_, glyph)| *glyph)
 }
 
 pub fn add(paths: &[String], home: Option<&str>, cx: &mut App) {

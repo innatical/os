@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, StyledImage, Window,
-    div, px,
+    div, prelude::FluentBuilder, px,
 };
 use serde_json::{Value, json};
 
@@ -60,6 +60,8 @@ impl StandaloneWindow {
                     return;
                 }
                 this.route = route;
+                crate::dialog::register(&this.dialogs, cx);
+                crate::context_menu::register(&this.menus, cx);
                 this.wm.update(cx, |wm, cx| {
                     wm.windows.clear();
                     cx.notify();
@@ -123,6 +125,7 @@ impl Render for StandaloneWindow {
             .size_full()
             .relative()
             .font_family(FONT)
+            .map(|el| crate::desktop::claim_dialogs(el, &self.dialogs, &self.menus))
             .child(div().absolute().inset_0().child(self.wm.clone()))
             .child(div().absolute().inset_0().child(self.menus.clone()))
             .child(div().absolute().inset_0().child(self.dialogs.clone()))
@@ -152,7 +155,7 @@ impl FrameView {
                     title: "App".into(),
                     icon: DockIcon::App { name: "App".into(), image: None, glyph: false, hue: None },
                     view: blank.clone().into(),
-                    chrome: Some(Chrome { toolbar: blank.clone().into(), scrolls: Vec::new() }),
+                    chrome: Some(Chrome { toolbar: blank.clone().into(), scrolls: Vec::new(), stacks: false }),
                     tools: None,
                 })
             });

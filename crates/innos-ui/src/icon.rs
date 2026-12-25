@@ -1,19 +1,15 @@
 use std::{collections::HashMap, sync::Arc};
 
-use gpui::{BoxShadow, Image, ImageFormat, IntoElement, Styled, div, px};
+use gpui::{BoxShadow, DevicePixels, Image, ImageFormat, IntoElement, Styled, SvgRenderer, SvgSize, div, px, size};
 
 use crate::{
+    app_icon::{Drawing, Shipped, Showing, Shown, two_tones},
+    apps::files::looks::Look,
     color::Color,
-    glyphs,
+    icon_set,
+    picture::{Picture, STANDING},
     theme::{IconPack, Theme},
 };
-
-pub struct Glyph {
-    pub width: f32,
-    pub height: f32,
-    pub secondary: &'static str,
-    pub primary: &'static str,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Builtin {
@@ -64,43 +60,11 @@ impl Builtin {
             Self::Manual => "manual",
         }
     }
-
-    fn glyph(self) -> &'static Glyph {
-        match self {
-            Self::Files => &glyphs::FOLDER_OPEN,
-            Self::Store => &glyphs::BAG_SHOPPING,
-            Self::System => &glyphs::GAUGE_HIGH,
-            Self::Settings => &glyphs::GEAR,
-            Self::Deploy => &glyphs::ROCKET_LAUNCH,
-            Self::Secrets => &glyphs::KEY,
-            Self::Terminal => &glyphs::TERMINAL,
-            Self::Manual => &glyphs::BOOK_OPEN,
-        }
-    }
-
-    fn swapped(self) -> bool {
-        self == Self::Store
-    }
 }
 
 const SQUIRCLE: &str = include_str!("squircle.txt");
-const GLYPH: f32 = 38.0;
+const GLYPH: f32 = 64.0 * STANDING;
 pub const BLEED: f32 = 8.0;
-
-fn duotone(glyph: &Glyph, primary: &str, secondary: &str, fade: f32, swap: bool) -> String {
-    let k = GLYPH / glyph.width.max(glyph.height);
-    let (x, y) = (32.0 - glyph.width * k / 2.0, 32.0 - glyph.height * k / 2.0);
-    let (back, front) = if swap {
-        (primary, secondary)
-    } else {
-        (secondary, primary)
-    };
-    let (back_fade, front_fade) = if swap { (1.0, fade) } else { (fade, 1.0) };
-    format!(
-        r#"<g transform="translate({x} {y}) scale({k})"><path d="{}" fill="{back}" opacity="{back_fade}"/><path d="{}" fill="{front}" opacity="{front_fade}"/></g>"#,
-        glyph.secondary, glyph.primary
-    )
-}
 
 fn tile(fill: &str, shade: Color, extra: &str) -> String {
     let shade = shade.alpha(1.0).css();
@@ -129,9 +93,9 @@ fn svg_at(tile: f32, body: String) -> Arc<Image> {
 }
 
 #[derive(Clone, Copy)]
-struct Hue {
-    soft: Color,
-    color: Color,
+pub(crate) struct Hue {
+    pub soft: Color,
+    pub color: Color,
 }
 
 impl Hue {
@@ -141,7 +105,7 @@ impl Hue {
             .filter(|h| h.len() == 6)
             .and_then(|h| u32::from_str_radix(h, 16).ok());
         let Some(value) = parsed else {
-            return Builtin::Files.hue(false);
+            return Hue { soft: Color::hex(0x6cb4ff), color: Color::hex(0x1f6bea) };
         };
         let channel = |shift: u32| ((value >> shift) & 0xff) as f32;
         let soft = |shift: u32| (channel(shift) * 0.55 + 255.0 * 0.45).round() as u32;
@@ -152,36 +116,48 @@ impl Hue {
     }
 }
 
+impl Hue {
+    /// The accent as it's drawn on a light tile. The grayer it is, the darker it has to be to stand out.
+    pub(crate) fn ink(theme: &Theme) -> Hue {
+        let accent = theme.accent;
+        let gray = ((0.1 - accent.color.oklch().1) / 0.06).clamp(0.0, 1.0);
+        let deepen = |color: Color, most: f32| {
+            let (l, c, h) = color.oklch();
+            Color::from_oklch(l + (l.min(most) - l) * gray, c, h)
+        };
+        Hue { soft: deepen(accent.soft, 0.64), color: deepen(accent.color, 0.38) }
+    }
+}
+
+/// What goes on an icon's tile: a drawing of our own, or an app's icon in two tones, from [`Picture::glyph`].
 enum Art<'a> {
-    Builtin(Builtin),
+    Ours(Drawing, Option<Showing>),
     Glyph { image: &'a str, hue: Hue },
 }
 
 impl Art<'_> {
     fn hue(&self, dark: bool) -> Hue {
         match self {
-            Art::Builtin(app) => app.hue(dark),
+            Art::Ours(drawing, _) => drawing.hue(dark).0,
             Art::Glyph { hue, .. } => *hue,
         }
     }
 
-    fn swapped(&self) -> bool {
-        matches!(self, Art::Builtin(app) if app.swapped())
-    }
-
-    fn can_tint(&self) -> bool {
-        !matches!(self, Art::Builtin(Builtin::Files))
-    }
-
-    fn draw(&self, primary: &str, secondary: &str, fade: f32, swap: bool) -> String {
+    fn draw(&self, theme: &Theme, pack: IconPack) -> String {
         match self {
-            Art::Builtin(app) => duotone(app.glyph(), primary, secondary, fade, swap),
-            Art::Glyph { image, .. } => {
+            Art::Ours(drawing, showing) => {
+                let (art, defs) = drawing.draw(*showing, theme, pack);
+                format!(r##"<defs>{defs}<clipPath id="edge"><path d="{SQUIRCLE}"/></clipPath></defs><g clip-path="url(#edge)">{art}</g>"##)
+            }
+            Art::Glyph { image, hue } => {
                 let at = 32.0 - GLYPH / 2.0;
-                format!(
-                    r#"<mask id="gm" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64" mask-type="alpha"><image href="{}" x="{at}" y="{at}" width="{GLYPH}" height="{GLYPH}"/></mask><rect x="{at}" y="{at}" width="{GLYPH}" height="{GLYPH}" fill="{primary}" mask="url(#gm)"/>"#,
-                    attr(image)
-                )
+                let (image, defs) = (attr(image), two_tones(*hue, theme, pack));
+                let layer = |tone: &str, by: &str| {
+                    format!(
+                        r#"<mask id="in-{tone}" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64" mask-type="{by}"><image href="{image}" x="{at}" y="{at}" width="{GLYPH}" height="{GLYPH}"/></mask><rect x="{at}" y="{at}" width="{GLYPH}" height="{GLYPH}" fill="url(#tone-{tone})" mask="url(#in-{tone})"/>"#
+                    )
+                };
+                format!("<defs>{defs}</defs>{}{}", layer("mid", "alpha"), layer("main", "luminance"))
             }
         }
     }
@@ -194,7 +170,7 @@ fn attr(text: &str) -> String {
 const BASE_TOP: Color = Color::hex(0x1a1d24);
 const BASE_BOTTOM: Color = Color::hex(0x111419);
 
-fn dark_base(tint: Color, fade_to: Color, strength: f32, extra_defs: &str) -> String {
+fn dark_base(tint: Color, fade_to: Color, strength: f32) -> String {
     let over = |base: Color, tint: Color| Color {
         r: base.r + (tint.r - base.r) * strength,
         g: base.g + (tint.g - base.g) * strength,
@@ -204,7 +180,7 @@ fn dark_base(tint: Color, fade_to: Color, strength: f32, extra_defs: &str) -> St
     let top = over(BASE_TOP, tint);
     let bottom = over(BASE_BOTTOM, tint.mix_oklch(55.0, fade_to));
     format!(
-        r##"<defs>{}<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath>{extra_defs}</defs><image href="{}" x=".5" y=".5" width="63" height="63" preserveAspectRatio="none" image-rendering="optimizeSpeed" clip-path="url(#q)"/><path d="{SQUIRCLE}" fill="none" stroke="url(#r)" stroke-width="1.2" transform="translate(.6 .6) scale(.981)"/>"##,
+        r##"<defs>{}<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath></defs><image href="{}" x=".5" y=".5" width="63" height="63" preserveAspectRatio="none" image-rendering="optimizeSpeed" clip-path="url(#q)"/><path d="{SQUIRCLE}" fill="none" stroke="url(#r)" stroke-width="1.2" transform="translate(.6 .6) scale(.981)"/>"##,
         gradient("b", BASE_TOP, BASE_BOTTOM),
         dithered_gradient(top, bottom),
     )
@@ -257,6 +233,22 @@ fn squircle(power: f32) -> String {
     format!("M{}Z", points.join("L"))
 }
 
+/// A light tile's edge as if lit from above: bright along the top and shaded along the bottom.
+fn sunlit_rim(shade: Color, glow: f32) -> String {
+    let shade = shade.css();
+    format!(
+        r##"<defs><linearGradient id="sr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="{glow}"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset=".55" stop-color="{shade}" stop-opacity="0"/><stop offset="1" stop-color="{shade}" stop-opacity=".2"/></linearGradient></defs><path d="{SQUIRCLE}" fill="none" stroke="url(#sr)" stroke-width="1.2" transform="translate(.6 .6) scale(.981)"/>"##
+    )
+}
+
+/// The fill of a light tile, white fading into a little of the accent, and what goes over it.
+fn sunlit(theme: &Theme, size: f32) -> (String, String) {
+    let tint = |white: f32| Color::WHITE.mix_oklab(white, theme.accent.color);
+    let defs = format!("<defs>{}</defs>", gradient("sun", tint(97.0), tint(84.0)));
+    let fill = format!(r#"fill="url(#sun)" stroke="{}" stroke-width="{}""#, theme.outline.css(), 64.0 / size);
+    (fill, defs + &sunlit_rim(theme.accent.color, 1.0))
+}
+
 fn plain_tile(theme: &Theme, image: Option<&str>, shape: &str, size: f32) -> Arc<Image> {
     let picture = image
         .map(|image| {
@@ -268,15 +260,51 @@ fn plain_tile(theme: &Theme, image: Option<&str>, shape: &str, size: f32) -> Arc
         .unwrap_or_default();
     if theme.dark {
         let accent = theme.accent;
-        let body = dark_base(accent.color, accent.dark, 0.3, "") + &picture;
+        let body = dark_base(accent.color, accent.dark, 0.3) + &picture;
         let fill = r#"fill="url(#b)""#;
         return svg_at(size, tile(fill, shade_of(theme), &body).replace(SQUIRCLE, shape));
     }
-    let fill = format!(r##"fill="#fff" stroke="{}" stroke-width="{}""##, theme.outline.css(), 64.0 / size);
-    svg_at(size, tile(&fill, shade_of(theme), &picture).replace(SQUIRCLE, shape))
+    let (fill, over) = sunlit(theme, size);
+    svg_at(size, tile(&fill,shade_of(theme), &(over + &picture)).replace(SQUIRCLE, shape))
 }
 
-/// A tile covered edge to edge by `art`, a square picture with a background of its own.
+fn read_picture(url: &str, svgs: &SvgRenderer) -> Option<Picture> {
+    let image = crate::dock::image_from_data_url(url)?;
+    if image.format != ImageFormat::Svg {
+        return Picture::read(&image.bytes);
+    }
+    let side = DevicePixels(256);
+    let drawn = svgs.render_parsed(&svgs.parse_svg(&image.bytes).ok()?, SvgSize::Size(size(side, side))).ok()?;
+    let mut pixels = drawn.as_bytes(0)?.to_vec();
+    pixels.chunks_exact_mut(4).for_each(|bgra| bgra.swap(0, 2));
+    let shown = drawn.size(0);
+    Picture::new(image::RgbaImage::from_raw(shown.width.0 as u32, shown.height.0 as u32, pixels)?)
+}
+
+/// A tile for an app's own icon: a glyph in the accent color, or with the vivid pack, the icon on its
+/// `background`, top and bottom, or on one that suits it.
+fn picture_tile(theme: &Theme, url: &str, background: Option<[Color; 2]>, shape: &str, size: f32, svgs: &SvgRenderer) -> Arc<Image> {
+    let picture = read_picture(url, svgs);
+    if theme.icons == IconPack::Paper {
+        return match picture.and_then(|picture| picture.glyph(theme.dark)) {
+            Some(glyph) => themed(&Art::Glyph { image: &glyph, hue: Hue::of(None) }, theme, theme.icons),
+            None => plain_tile(theme, Some(url), shape, size),
+        };
+    }
+    let Some(picture) = picture else { return plain_tile(theme, Some(url), shape, size) };
+    let Some((image, share)) = picture.standing(background.is_some()) else {
+        return plain_tile(theme, Some(url), shape, size);
+    };
+    let [top, bottom] = background.unwrap_or_else(|| picture.background());
+    let (side, at) = (64.0 * share, 32.0 - 32.0 * share);
+    let art = format!(
+        r#"<defs>{}</defs><rect width="64" height="64" fill="url(#bg)"/><image href="{image}" x="{at}" y="{at}" width="{side}" height="{side}"/>"#,
+        gradient("bg", top, bottom)
+    );
+    full_tile(theme, &art, shape, size)
+}
+
+/// A tile covered edge to edge by `art`, drawn on its 64-unit grid with a background of its own.
 /// The filter is sRGB because linear RGB, the default, bands dark art at 8 bits.
 fn full_tile(theme: &Theme, art: &str, shape: &str, size: f32) -> Arc<Image> {
     let shade = shade_of(theme).alpha(1.0).css();
@@ -291,33 +319,71 @@ fn full_tile(theme: &Theme, art: &str, shape: &str, size: f32) -> Arc<Image> {
             r#"<path d="{SQUIRCLE}" fill="none" stroke="{}" stroke-width="{line}"/>"#,
             theme.outline.css()
         );
-        (edge, String::new())
+        (edge, sunlit_rim(theme.accent.dark, 0.5))
     };
     let body = format!(
-        r##"<defs><filter id="t" color-interpolation-filters="sRGB" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity=".07"/><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="{shade}" flood-opacity=".14"/></filter><linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath></defs>{under}<g filter="url(#t)"><image href="{}" width="64" height="64" clip-path="url(#q)"/></g>{over}"##,
-        attr(art)
+        r##"<defs><filter id="t" color-interpolation-filters="sRGB" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity=".07"/><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="{shade}" flood-opacity=".14"/></filter><linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath></defs>{under}<g filter="url(#t)"><g clip-path="url(#q)">{art}</g></g>{over}"##
     );
     svg_at(size, body.replace(SQUIRCLE, shape))
 }
 
-impl Builtin {
-    fn hue(self, dark: bool) -> Hue {
-        let (soft, color) = match (self, dark) {
-            (Self::Files, _) => (0x6cb4ff, 0x1f6bea),
-            (Self::Store, _) => (0xff8fb6, 0xe2367c),
-            (Self::System, _) => (0x4fe0b6, 0x0f9e7a),
-            (Self::Settings, false) => (0x4a505c, 0x22262e),
-            (Self::Settings, true) => (0x9aa3b2, 0x5b6372),
-            (Self::Deploy, _) => (0xffb766, 0xef6a1d),
-            (Self::Secrets, _) => (0xb9a2ff, 0x6a3fe0),
-            (Self::Terminal, _) => (0xffd866, 0xc98a00),
-            (Self::Manual, _) => (0xff9f94, 0xd63d34),
-        };
-        Hue {
-            soft: Color::hex(soft),
-            color: Color::hex(color),
-        }
-    }
+/// The shadow under a file or folder, which has no tile. It's sRGB like [`full_tile`]'s.
+fn loose_shadow(theme: &Theme) -> String {
+    let shade = shade_of(theme).alpha(1.0).css();
+    let (near, far) = if theme.dark { (0.3, 0.35) } else { (0.12, 0.2) };
+    format!(
+        r##"<filter id="t" color-interpolation-filters="sRGB" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity="{near}"/><feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="{shade}" flood-opacity="{far}"/></filter>"##
+    )
+}
+
+/// A solid icon in the square of `side` around `x` and `y`.
+fn solid_at(name: &str, at: [f32; 3], fill: &str) -> String {
+    icon_set::nested(&format!("solid-{name}"), at, fill)
+}
+
+fn folder(symbol: Option<&str>, size: f32, theme: &Theme) -> Arc<Image> {
+    const BACK: &str = "M2 18.7C2 9.23 3.73 7.5 13.2 7.5H20.98C24.17 7.5 24.76 7.7 27.3 9.64L30.2 11.86C32.74 13.8 33.33 14 36.52 14H50.8C60.27 14 62 15.73 62 25.2V44.8C62 54.27 60.27 56 50.8 56H13.2C3.73 56 2 54.27 2 44.8Z";
+    const FRONT: &str = "M2 31.2C2 21.73 3.73 20 13.2 20H50.8C60.27 20 62 21.73 62 31.2V44.8C62 54.27 60.27 56 50.8 56H13.2C3.73 56 2 54.27 2 44.8Z";
+    const RIM: &str = "M2.5 30.9C2.5 22.11 4.11 20.5 12.9 20.5H51.1C59.89 20.5 61.5 22.11 61.5 30.9V45.1C61.5 53.89 59.89 55.5 51.1 55.5H12.9C4.11 55.5 2.5 53.89 2.5 45.1Z";
+    let color = theme.primary;
+    let front = [color.mix_oklab(82.0, Color::WHITE), color];
+    let symbol = symbol.map(|name| solid_at(name, [32.0, 38.5, 27.0], &color.mix_oklab(62.0, Color::BLACK).css())).unwrap_or_default();
+    let body = format!(
+        r##"<defs>{}{}<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".45"/><stop offset=".4" stop-color="#fff" stop-opacity="0"/></linearGradient></defs><g filter="url(#t)"><path d="{BACK}" fill="{}"/><path d="{FRONT}" fill="url(#f)"/></g><path d="{RIM}" fill="none" stroke="url(#r)"/>{symbol}"##,
+        loose_shadow(theme),
+        gradient("f", front[0], front[1]),
+        color.mix_oklab(if theme.dark { 76.0 } else { 86.0 }, Color::BLACK).css(),
+    );
+    svg_at(size, body)
+}
+
+/// A sheet of paper with a file's symbol on it, drawn on a page of 384 by 512.
+fn page(look: Look, size: f32, theme: &Theme) -> Arc<Image> {
+    const SHEET: &str = "M0 83.2C0 12.88 12.88 0 83.2 0H262L384 122V428.8C384 499.12 371.12 512 300.8 512H83.2C12.88 512 0 499.12 0 428.8Z";
+    const FOLD: &str = "M262 0V64.4C262 113.08 270.92 122 319.6 122H384Z";
+    const PLACE: &str = "translate(9.5 2) scale(.1172)";
+    let accent = theme.accent.color;
+    let [top, bottom, fold] = match theme.dark {
+        true => [22.0, 14.0, 42.0].map(|tint| accent.mix_oklab(tint, Color::hex(0x23262d))),
+        false => [2.0, 9.0, 24.0].map(|tint| accent.mix_oklab(tint, Color::WHITE)),
+    };
+    let ink = look.color(theme).css();
+    let symbol = match look.glyph {
+        "file" => String::new(),
+        glyph if glyph.starts_with("file-") => icon_set::file_symbol(glyph, &ink)
+            .map(|art| format!(r#"<g transform="translate(192 325) scale(35) translate(-12 -14.1)">{art}</g>"#))
+            .unwrap_or_default(),
+        glyph => solid_at(glyph, [192.0, 325.0, 200.0], &ink),
+    };
+    let body = format!(
+        r#"<defs>{}{}</defs><g filter="url(#t)"><path d="{SHEET}" fill="url(#p)" transform="{PLACE}"/></g><g transform="{PLACE}"><path d="{SHEET}" fill="none" stroke="{}" stroke-width="{}"/><path d="{FOLD}" fill="{}"/>{symbol}</g>"#,
+        loose_shadow(theme),
+        gradient("p", top, bottom),
+        theme.outline.css(),
+        512.0 / size,
+        fold.css(),
+    );
+    svg_at(size, body)
 }
 
 fn gradient(id: &str, top: Color, bottom: Color) -> String {
@@ -328,10 +394,18 @@ fn gradient(id: &str, top: Color, bottom: Color) -> String {
     )
 }
 
-fn themed(art: &Art, theme: &Theme, bright: bool, pack: IconPack) -> Arc<Image> {
+/// A gradient that runs from `from` to `to` on the tile, however tall what it fills is.
+pub(crate) fn gradient_across(id: &str, top: Color, bottom: Color, from: f32, to: f32) -> String {
+    format!(
+        r#"<linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="0" y1="{from}" x2="0" y2="{to}"><stop offset="0" stop-color="{}"/><stop offset="1" stop-color="{}"/></linearGradient>"#,
+        top.css(),
+        bottom.css()
+    )
+}
+
+fn themed(art: &Art, theme: &Theme, pack: IconPack) -> Arc<Image> {
     let accent = theme.accent;
     let vivid = pack == IconPack::Duo;
-    let swap = art.swapped();
     if theme.dark {
         let hue = if vivid {
             art.hue(true)
@@ -343,104 +417,74 @@ fn themed(art: &Art, theme: &Theme, bright: bool, pack: IconPack) -> Arc<Image> 
         };
         let fade_to = if vivid { Color::BLACK } else { accent.dark };
         let strength = if vivid { 0.45 } else { 0.3 };
-        let top = if bright {
-            hue.soft.mix_oklch(45.0, Color::WHITE)
-        } else {
-            hue.soft
-        };
-        let bottom = if bright { hue.soft } else { hue.color };
-        let base = dark_base(hue.color, fade_to, strength, &gradient("m", top, bottom));
-        let body = format!(
-            "{base}{}",
-            art.draw(
-                "url(#m)",
-                &hue.soft.css(),
-                if bright { 0.85 } else { 0.5 },
-                false
-            )
-        );
+        let body = dark_base(hue.color, fade_to, strength) + &art.draw(theme, pack);
         return svg(tile(r#"fill="url(#b)""#, shade_of(theme), &body));
     }
-    let tinted = vivid && art.can_tint();
-    let hue = if vivid {
-        art.hue(false)
-    } else {
-        Hue {
-            soft: accent.soft,
-            color: accent.color,
-        }
-    };
+    let hue = if vivid { art.hue(false) } else { Hue::ink(theme) };
     let defs = format!(
-        r##"<defs>{}<linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="1.2" stdDeviation="1.2" flood-color="#000" flood-opacity=".22"/></filter></defs>"##,
+        r##"<defs>{}<linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>"##,
         gradient("m", hue.soft, hue.color)
     );
-    let primary = if tinted {
-        "#fff".to_owned()
+    let (fill, sheen, rim) = if vivid {
+        let sheen = format!(r#"<path d="{SQUIRCLE}" fill="url(#g)"/>"#);
+        (r#"fill="url(#m)""#.to_owned(), sheen, sunlit_rim(theme.accent.dark, 0.5))
     } else {
-        "url(#m)".to_owned()
+        let (fill, rim) = sunlit(theme, 64.0);
+        (fill, String::new(), rim)
     };
-    let secondary = match (swap, tinted) {
-        (_, true) => "#fff".to_owned(),
-        (true, false) => hue.color.css(),
-        (false, false) => hue.soft.css(),
-    };
-    let fade = match (swap, tinted) {
-        (true, true) => 0.6,
-        (true, false) => 1.0,
-        (false, true) => 0.5,
-        (false, false) => 0.55,
-    };
-    let sheen = if tinted {
-        format!(r#"<path d="{SQUIRCLE}" fill="url(#g)"/>"#)
-    } else {
-        String::new()
-    };
-    let filter = if tinted { r#" filter="url(#s)""# } else { "" };
-    let body = format!(
-        "{defs}{sheen}<g{filter}>{}</g>",
-        art.draw(&primary, &secondary, fade, swap)
-    );
-    let fill = if tinted {
-        r#"fill="url(#m)""#.to_owned()
-    } else {
-        format!(r##"fill="#fff" stroke="{}""##, theme.outline.css())
-    };
-    svg(tile(&fill, shade_of(theme), &body))
+    let art = art.draw(theme, pack);
+    svg(tile(&fill, shade_of(theme), &format!("{defs}{sheen}{art}{rim}")))
+}
+
+type Colors = (bool, IconPack, [u32; 3]);
+
+fn colors(theme: &Theme, pack: IconPack) -> Colors {
+    let c = theme.accent.color;
+    (theme.dark, pack, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()])
 }
 
 #[derive(Default)]
 pub struct Icons {
-    cache: HashMap<(Builtin, bool, bool, IconPack, [u32; 3]), Arc<Image>>,
+    drawn: HashMap<(Drawing, Colors), Arc<Image>>,
+    live: HashMap<(Shipped, Colors), Shown>,
+    pub(crate) ticking: bool,
     apps: HashMap<u64, Arc<Image>>,
 }
 
 impl Icons {
-    pub fn builtin(&mut self, app: Builtin, theme: &Theme, bright: bool) -> Arc<Image> {
-        self.packed(app, theme, bright, theme.icons)
+    pub fn builtin(&mut self, app: Builtin, theme: &Theme) -> Arc<Image> {
+        self.packed(app, theme, theme.icons)
     }
 
-    pub fn packed(
-        &mut self,
-        app: Builtin,
-        theme: &Theme,
-        bright: bool,
-        pack: IconPack,
-    ) -> Arc<Image> {
-        let c = theme.accent.color;
-        let key = (
-            app,
-            theme.dark,
-            bright,
-            pack,
-            [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()],
-        );
-        self.cache
-            .entry(key)
-            .or_insert_with(|| themed(&Art::Builtin(app), theme, bright, pack))
+    pub fn packed(&mut self, app: Builtin, theme: &Theme, pack: IconPack) -> Arc<Image> {
+        self.drawn(Drawing::App(app), theme, pack)
+    }
+
+    pub(crate) fn drawn(&mut self, drawing: Drawing, theme: &Theme, pack: IconPack) -> Arc<Image> {
+        self.drawn
+            .entry((drawing, colors(theme, pack)))
+            .or_insert_with(|| themed(&Art::Ours(drawing, None), theme, pack))
             .clone()
     }
 
-    pub fn app(&mut self, image: Option<&str>, glyph: bool, hue: Option<&str>, theme: &Theme) -> Arc<Image> {
+    pub(crate) fn shown(&mut self, app: Shipped, theme: &Theme) -> &mut Shown {
+        self.live.entry((app, colors(theme, theme.icons))).or_default()
+    }
+
+    pub(crate) fn live(&mut self, app: Shipped, showing: Showing, theme: &Theme) -> Arc<Image> {
+        let icon = self.shown(app, theme);
+        if let Some((shown, image)) = &icon.wanted
+            && *shown == showing
+        {
+            return image.clone();
+        }
+        let image = themed(&Art::Ours(Drawing::Shipped(app), Some(showing)), theme, theme.icons);
+        let old = icon.wanted.replace((showing, image.clone()));
+        icon.stale.extend(old.map(|(_, image)| image));
+        image
+    }
+
+    pub fn app(&mut self, image: Option<&str>, glyph: bool, hue: Option<&str>, theme: &Theme, svgs: &SvgRenderer) -> Arc<Image> {
         use std::hash::{Hash, Hasher};
         let c = theme.accent.color;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -448,19 +492,43 @@ impl Icons {
         self.apps
             .entry(hasher.finish())
             .or_insert_with(|| match image {
-                Some(image) if glyph => themed(&Art::Glyph { image, hue: Hue::of(hue) }, theme, true, theme.icons),
-                other => plain_tile(theme, other, SQUIRCLE, 64.0),
+                Some(image) if glyph => {
+                    let layered = read_picture(image, svgs).and_then(|picture| picture.layered());
+                    let Some(image) = layered.as_deref() else { return plain_tile(theme, None, SQUIRCLE, 64.0) };
+                    themed(&Art::Glyph { image, hue: Hue::of(hue) }, theme, theme.icons)
+                }
+                Some(image) => picture_tile(theme, image, None, SQUIRCLE, 64.0, svgs),
+                None => plain_tile(theme, None, SQUIRCLE, 64.0),
             })
             .clone()
     }
 
-    /// An app's tile with its own [`squircle`] power, drawn for the size it's shown at.
-    pub fn shaped(&mut self, image: Option<&str>, size: f32, power: f32, theme: &Theme) -> Arc<Image> {
+    /// An app's own icon as a [`picture_tile`], with the usual shape unless it has a [`squircle`] power.
+    pub fn pictured(
+        &mut self,
+        image: Option<&str>,
+        background: Option<[&str; 2]>,
+        size: f32,
+        power: Option<f32>,
+        theme: &Theme,
+        svgs: &SvgRenderer,
+    ) -> Arc<Image> {
         use std::hash::{Hash, Hasher};
         let c = theme.accent.color;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ("shaped", image, size.to_bits(), power.to_bits(), theme.dark, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
-        self.apps.entry(hasher.finish()).or_insert_with(|| plain_tile(theme, image, &squircle(power), size)).clone()
+        ("pictured", image, background, size.to_bits(), power.map(f32::to_bits), theme.dark, theme.icons, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()])
+            .hash(&mut hasher);
+        self.apps
+            .entry(hasher.finish())
+            .or_insert_with(|| {
+                let shape = power.map_or_else(|| SQUIRCLE.to_owned(), squircle);
+                let background = background.and_then(|[top, bottom]| Some([Color::parse(top)?, Color::parse(bottom)?]));
+                match image {
+                    Some(image) => picture_tile(theme, image, background, &shape, size, svgs),
+                    None => plain_tile(theme, None, &shape, size),
+                }
+            })
+            .clone()
     }
 
     /// An app's own [`full_tile`], with the usual shape unless it has a [`squircle`] power.
@@ -471,8 +539,35 @@ impl Icons {
         ("full", art, size.to_bits(), power.map(f32::to_bits), theme.dark, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
         self.apps
             .entry(hasher.finish())
-            .or_insert_with(|| full_tile(theme, art, &power.map_or_else(|| SQUIRCLE.to_owned(), squircle), size))
+            .or_insert_with(|| {
+                let art = format!(r#"<image href="{}" width="64" height="64"/>"#, attr(art));
+                full_tile(theme, &art, &power.map_or_else(|| SQUIRCLE.to_owned(), squircle), size)
+            })
             .clone()
+    }
+
+    /// A folder, with what it's for on its front if there's a `symbol`.
+    pub fn folder(&mut self, symbol: Option<&'static str>, size: f32, theme: &Theme) -> Arc<Image> {
+        self.loose(("folder", symbol, None), size, theme, || folder(symbol, size, theme))
+    }
+
+    /// A file that has no picture to show.
+    pub fn page(&mut self, look: Look, size: f32, theme: &Theme) -> Arc<Image> {
+        self.loose(("page", Some(look.glyph), look.hue), size, theme, || page(look, size, theme))
+    }
+
+    fn loose(
+        &mut self,
+        what: (&str, Option<&str>, Option<u32>),
+        size: f32,
+        theme: &Theme,
+        draw: impl FnOnce() -> Arc<Image>,
+    ) -> Arc<Image> {
+        use std::hash::{Hash, Hasher};
+        let c = theme.accent.color;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (what, icon_set::version(), size.to_bits(), theme.dark,[c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
+        self.apps.entry(hasher.finish()).or_insert_with(draw).clone()
     }
 }
 

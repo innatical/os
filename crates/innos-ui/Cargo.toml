@@ -33,9 +33,6 @@ libc = "0.2"
 [target.'cfg(target_family = "wasm")'.dependencies]
 jiff = { version = "0.2", features = ["js"] }
 
-[build-dependencies]
-innui-icons = { git = "https://github.com/innatical/ui", branch = "main" }
-
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
@@ -44,7 +41,7 @@ http_client = { workspace = true, features = ["test-support"] }
 # Bump the tag to the one the ui repo publishes when its gpui patches change.
 [workspace]
 resolver = "3"
-members = [".", "../innos-ui-client", "../innos-desktop-ui", "../innos-server-ui", "../innos-installer"]
+members = [".", "../innos-ui-client", "../innos-demo", "../innos-desktop-ui", "../innos-server-ui", "../innos-installer"]
 
 [workspace.package]
 edition = "2024"
@@ -63,25 +60,25 @@ ui = { package = "innos-ui", path = "." }
 api = { package = "innos-ui-client", path = "../innos-ui-client" }
 
 [patch.crates-io]
-gpui = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui-macros = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_bench_metrics = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_derive_refineable = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_http_client = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform_apple = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform_ios = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform_linux = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform_macos = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform_web = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_platform_windows = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_refineable = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_renderer_d3d11 = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_renderer_wgpu = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_scheduler = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_shared_string = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_sum_tree = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
-gpui_util = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-8cc8d8cc" }
+gpui = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui-macros = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_bench_metrics = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_derive_refineable = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_http_client = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform_apple = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform_ios = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform_linux = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform_macos = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform_web = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_platform_windows = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_refineable = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_renderer_d3d11 = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_renderer_wgpu = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_scheduler = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_shared_string = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_sum_tree = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
+gpui_util = { git = "https://github.com/innatical/ui", tag = "gpui-v0.3.0-ca29e55e" }
 wasm_thread = { path = "vendor/wasm_thread" }
 
 [profile.release]
@@ -108,3 +105,15 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.gpui_platform_apple]
+debug = false
+opt-level = 3
+
+# The demo copies the whole desktop's pixels for every frame.
+[profile.dev.package.innos-demo]
+opt-level = 2
+
+[profile.dev.package.png]
+debug = false
+opt-level = 3

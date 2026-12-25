@@ -327,6 +327,23 @@ impl Desktop {
         crate::backdrop::release(cx);
         cx.notify();
     }
+
+    /// Shows only these apps, each at a layout's name or a size like `560x700`, with the last in
+    /// front. False until the home screen is up.
+    pub fn arrange(&mut self, apps: &[(String, String)], window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Phase::Home(home) = &self.phase else { return false };
+        let wm = home.read(cx).wm.clone();
+        wm.update(cx, |wm, cx| wm.arrange_all(apps, window, cx));
+        true
+    }
+
+    /// The open apps and where they are, as [`Self::arrange`] takes them.
+    pub fn arranged(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        match &self.phase {
+            Phase::Home(home) => home.read(cx).wm.read(cx).arranged(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl Render for Desktop {
@@ -374,6 +391,22 @@ pub struct Home {
     reveal: bool,
 }
 
+/// Has dialogs and menus open in the window that was last clicked or typed in. Every window in the process
+/// asks for them in one place, which otherwise belongs to whichever window opened last.
+pub(crate) fn claim_dialogs(
+    el: gpui::Div,
+    dialogs: &Entity<crate::dialog::Dialogs>,
+    menus: &Entity<crate::context_menu::ContextMenus>,
+) -> gpui::Div {
+    let (dialogs, menus) = (dialogs.clone(), menus.clone());
+    let claim = move |cx: &mut gpui::App| {
+        crate::dialog::register(&dialogs, cx);
+        crate::context_menu::register(&menus, cx);
+    };
+    let on_key = claim.clone();
+    el.capture_any_mouse_down(move |_, _, cx| claim(cx)).capture_key_down(move |_, _, cx| on_key(cx))
+}
+
 /// Tells the compositor the colors to frame windows in, and the look the dock should take.
 fn follow_look(cx: &mut gpui::App) {
     let api = cx.global::<Session>().api.clone();
@@ -382,6 +415,8 @@ fn follow_look(cx: &mut gpui::App) {
             cx.update(|cx| {
                 if cx.global::<crate::prefs::Prefs>().look != look {
                     crate::prefs::adopt_look(look, cx);
+                } else {
+                    crate::icon_pack::show(look.icon_pack, cx);
                 }
             });
         }
@@ -393,15 +428,42 @@ fn send_chrome(cx: &gpui::App) {
     let theme = *cx.global::<crate::theme::Theme>();
     let rgba = |c: crate::color::Color| [c.r, c.g, c.b, c.a];
     let accent = theme.accent.color;
+    let look = &cx.global::<crate::prefs::Prefs>().look;
     compositor::send(
         serde_json::json!({
             "type": "chrome",
             "panel": rgba(theme.panel),
             "border": rgba(theme.foreground.alpha(0.1)),
-            "look": { "accent": cx.global::<crate::prefs::Prefs>().look.accent, "dark": theme.dark, "color": [accent.r, accent.g, accent.b] },
+            "look": {
+                "accent": look.accent,
+                "dark": theme.dark,
+                "color": [accent.r, accent.g, accent.b],
+                "icons": { "style": look.icons, "pack": look.icon_pack },
+            },
         }),
         cx,
     );
+}
+
+/// Where the icon something is being opened from is, as the compositor takes it.
+fn launch_area(cx: &mut gpui::App) -> Option<serde_json::Value> {
+    crate::wm::take_launch_origin(cx).map(|r| {
+        serde_json::json!({
+            "x": f32::from(r.origin.x).round() as i32,
+            "y": f32::from(r.origin.y).round() as i32,
+            "w": f32::from(r.size.width).round() as i32,
+            "h": f32::from(r.size.height).round() as i32,
+        })
+    })
+}
+
+fn open_window(key: &str, route: &str, from: Option<serde_json::Value>, cx: &gpui::App) {
+    let url = compositor::view_url(key, route, cx);
+    compositor::send(serde_json::json!({ "type": "open", "key": key, "url": url, "route": route, "from": from }), cx);
+}
+
+fn files_route(file: &crate::home::files::Kept) -> String {
+    format!("{}:{}", if file.folder() { "folder" } else { "open" }, file.path)
 }
 
 fn openable(key: &str, cx: &gpui::App) -> bool {
@@ -537,6 +599,19 @@ impl Home {
         }
         send_chrome(cx);
         cx.observe_global::<crate::theme::Theme>(|_, cx| send_chrome(cx)).detach();
+        let icons = |cx: &gpui::App| {
+            let look = &cx.global::<crate::prefs::Prefs>().look;
+            (look.icons.clone(), look.icon_pack.clone())
+        };
+        let mut sent = icons(cx);
+        cx.observe_global::<crate::prefs::Prefs>(move |_, cx| {
+            let now = icons(cx);
+            if now != sent {
+                sent = now;
+                send_chrome(cx);
+            }
+        })
+        .detach();
         let system = compositor::request(serde_json::json!({ "type": "system" }), cx);
         let windows = compositor::request(serde_json::json!({ "type": "windows" }), cx);
         let api = cx.global::<Session>().api.clone();
@@ -651,23 +726,37 @@ impl Home {
     fn go(&mut self, go: Go, window: &mut Window, cx: &mut Context<Self>) {
         match go {
             Go::Window(key) if self.on_desktop => {
-                let url = compositor::view_url(&key, "/", cx);
-                let from = crate::wm::take_launch_origin(cx).map(|r| {
-                    serde_json::json!({
-                        "x": f32::from(r.origin.x).round() as i32,
-                        "y": f32::from(r.origin.y).round() as i32,
-                        "w": f32::from(r.size.width).round() as i32,
-                        "h": f32::from(r.size.height).round() as i32,
-                    })
-                });
-                compositor::send(serde_json::json!({ "type": "open", "key": key, "url": url, "route": "/", "from": from }), cx);
+                let from = launch_area(cx);
+                open_window(&key, "/", from, cx);
             }
             Go::Window(key) => self.wm.update(cx, |wm, cx| wm.open(&key, window, cx)),
+            Go::File(file) if self.on_desktop => {
+                let from = launch_area(cx);
+                let opened = compositor::request(serde_json::json!({ "type": "open_file", "path": file.path }), cx);
+                cx.spawn(async move |_, cx| {
+                    if opened.await.ok().and_then(|opened| opened.as_bool()) != Some(true) {
+                        cx.update(|cx| open_window(crate::icon::Builtin::Files.key(), &files_route(&file), from, cx));
+                    }
+                })
+                .detach();
+            }
+            Go::File(file) => self.show_in_files(&files_route(&file), window, cx),
+            Go::Files(route) if self.on_desktop => open_window(crate::icon::Builtin::Files.key(), &route, None, cx),
+            Go::Files(route) => self.show_in_files(&route, window, cx),
             Go::Url(url) => cx.open_url(&url),
             Go::Launch(id) => crate::linux::launch(&id, cx),
             Go::Nothing => {}
         }
         self.sync(cx);
+    }
+
+    fn show_in_files(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let key = crate::icon::Builtin::Files.key();
+        self.wm.update(cx, |wm, cx| wm.open(key, window, cx));
+        let view = self.wm.read(cx).windows.iter().find(|w| w.key == key).map(|w| w.view.clone());
+        if let Some(view) = view {
+            apps::files::show(&view, route, cx);
+        }
     }
 
     fn on_dock(&mut self, event: DockEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -850,20 +939,11 @@ impl Home {
             searching: self.searching,
             ..Default::default()
         };
-        let under_bar = covered
-            || wm.reaches_top(40.)
-            || wm.windows.iter().any(|w| {
-                !w.minimized
-                    && matches!(
-                        w.layout,
-                        Layout::Max | Layout::Left | Layout::Right | Layout::TopLeft | Layout::TopRight
-                    )
-            });
         let mut bar_state = self.bar.read(cx).state().clone();
-        bar_state.under_bar = under_bar;
+        bar_state.under_bar = covered;
         if let Some(status) = crate::data::query::<crate::data::Status>(cx).read(cx).data.as_ref() {
             let (host, at_home) = bar_host(&cx.global::<Session>().host, status);
-            bar_state.host = Some(host);
+            bar_state.host = (status.server || host != "localhost").then_some(host);
             bar_state.at_home = at_home;
         }
         self.dock.update(cx, |dock, cx| dock.set_state(state, cx));
@@ -936,6 +1016,7 @@ impl Render for Home {
         div()
             .size_full()
             .relative()
+            .map(|el| claim_dialogs(el, &self.dialogs, &self.menus))
             .child(watch)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))

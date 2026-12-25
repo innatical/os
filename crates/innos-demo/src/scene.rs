@@ -1,0 +1,277 @@
+use std::{path::PathBuf, rc::Rc, sync::Arc};
+
+use anyhow::{Context as _, Result, bail};
+use gpui::App;
+use ui::{
+    prefs::{Mode, Prefs},
+    term::{Events, Host, Link, PtyEvent, PtyLink},
+};
+
+use crate::fake::Fake;
+
+pub const ACCENTS: [&str; 5] = ["inndigo", "ember", "moss", "plum", "graphite"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Screen {
+    Home,
+    SignIn,
+    Setup,
+    Lock,
+}
+
+/// The app in `manual#backups`.
+pub fn app_of(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Step {
+    Click(f32, f32),
+    RightClick(f32, f32),
+    Drag((f32, f32), (f32, f32)),
+    Press(String),
+    Type(String),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Scene {
+    pub sizes: Vec<(f32, f32)>,
+    pub scale: f32,
+    pub dark: bool,
+    pub accent: String,
+    pub vivid: bool,
+    /// The path of an icon pack.
+    pub icon_pack: Option<String>,
+    pub server: bool,
+    pub screen: Screen,
+    pub online: bool,
+    /// The store's apps that are installed, by name or ID, or the usual ones.
+    pub installed: Option<Vec<String>>,
+    pub apps: Vec<(String, String)>,
+    pub steps: Vec<Step>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            sizes: vec![(1280., 800.)],
+            scale: 2.,
+            dark: true,
+            accent: String::new(),
+            vivid: false,
+            icon_pack: None,
+            server: false,
+            screen: Screen::Home,
+            online: false,
+            installed: None,
+            apps: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+}
+
+fn pair(text: &str, by: char) -> Option<(f32, f32)> {
+    let (a, b) = text.split_once(by)?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn is_place(place: &str) -> bool {
+    matches!(place, "default" | "max" | "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right")
+        || pair(place, 'x').is_some()
+}
+
+impl Scene {
+    pub fn parse(args: &[String]) -> Result<(Self, Option<PathBuf>)> {
+        let mut scene = Self { online: true, ..Self::default() };
+        let mut out = None;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
+            match arg.as_str() {
+                "--size" | "--sizes" => {
+                    let sizes = value()?;
+                    scene.sizes = sizes
+                        .split(',')
+                        .map(|s| pair(s, 'x').filter(|(w, h)| *w >= 1. && *h >= 1.).with_context(|| format!("{s} isn't a size like 1280x800")))
+                        .collect::<Result<_>>()?;
+                }
+                "--scale" => scene.scale = value()?.parse().ok().filter(|s| (0.5..=4.).contains(s)).context("--scale is from 0.5 to 4")?,
+                "--light" => scene.dark = false,
+                "--dark" => scene.dark = true,
+                "--accent" => {
+                    let name = value()?;
+                    if !ACCENTS.contains(&name.as_str()) {
+                        bail!("{name} isn't one of {}", ACCENTS.join(", "));
+                    }
+                    scene.accent = name.clone();
+                }
+                "--vivid" => scene.vivid = true,
+                "--icon-pack" => scene.icon_pack = Some(value()?.clone()),
+                "--server" => scene.server = true,
+                "--offline" => scene.online = false,
+                "--installed" => {
+                    let apps = value()?.split(',').map(|app| app.trim().to_owned()).filter(|app| !app.is_empty() && app != "none");
+                    scene.installed = Some(apps.collect());
+                }
+                "--screen" => {
+                    scene.screen = match value()?.as_str() {
+                        "home" => Screen::Home,
+                        "sign-in" => Screen::SignIn,
+                        "setup" => Screen::Setup,
+                        "lock" => Screen::Lock,
+                        other => bail!("{other} isn't home, sign-in, setup or lock"),
+                    }
+                }
+                "--click" | "--right-click" => {
+                    let at = value()?;
+                    let (x, y) = pair(at, ',').with_context(|| format!("{at} isn't a point like 200,120"))?;
+                    scene.steps.push(if arg == "--click" { Step::Click(x, y) } else { Step::RightClick(x, y) });
+                }
+                "--drag" => {
+                    let path = value()?;
+                    let ends = path.split_once(':').and_then(|(from, to)| pair(from, ',').zip(pair(to, ',')));
+                    let (from, to) = ends.with_context(|| format!("{path} isn't two points like 200,120:640,400"))?;
+                    scene.steps.push(Step::Drag(from, to));
+                }
+                "--press" => scene.steps.push(Step::Press(value()?.clone())),
+                "--type" => scene.steps.push(Step::Type(value()?.clone())),
+                flag if flag.starts_with("--") => bail!("there's no {flag}"),
+                path if path.ends_with(".png") => out = Some(path.into()),
+                app => scene.apps.push(app_at(app)?),
+            }
+        }
+        if scene.server && scene.screen == Screen::Lock {
+            bail!("only a desktop has a lock screen");
+        }
+        if scene.server && scene.installed.is_some() {
+            bail!("only a desktop has the store's apps installed");
+        }
+        Ok((scene, out))
+    }
+
+    /// The `just desktop shot` command that makes this picture.
+    pub fn command(&self) -> String {
+        let mut words = vec!["just desktop shot".to_owned()];
+        let sizes: Vec<_> = self.sizes.iter().map(|(w, h)| format!("{w}x{h}")).collect();
+        words.push(format!("--size {}", sizes.join(",")));
+        if !self.dark {
+            words.push("--light".into());
+        }
+        if !self.accent.is_empty() {
+            words.push(format!("--accent {}", self.accent));
+        }
+        if self.vivid {
+            words.push("--vivid".into());
+        }
+        if let Some(pack) = &self.icon_pack {
+            words.push(format!("--icon-pack {pack}"));
+        }
+        if self.server {
+            words.push("--server".into());
+        }
+        match self.screen {
+            Screen::Home => {}
+            Screen::SignIn => words.push("--screen sign-in".into()),
+            Screen::Setup => words.push("--screen setup".into()),
+            Screen::Lock => words.push("--screen lock".into()),
+        }
+        if !self.online {
+            words.push("--offline".into());
+        }
+        if let Some(apps) = self.installed.as_ref().filter(|_| !self.server) {
+            let apps = if apps.is_empty() { "none".to_owned() } else { apps.join(",") };
+            words.push(if apps.contains(' ') { format!("--installed '{apps}'") } else { format!("--installed {apps}") });
+        }
+        words.extend(self.apps.iter().map(|(key, place)| {
+            let app = if place == "default" { key.clone() } else { format!("{key}@{place}") };
+            if key.contains('#') { format!("'{app}'") } else { app }
+        }));
+        words.push("desktop.png".into());
+        words.join(" ")
+    }
+}
+
+fn app_at(text: &str) -> Result<(String, String)> {
+    let (app, place) = match text.rsplit_once('@') {
+        Some((app, place)) if is_place(place) => (app, place),
+        Some((_, place)) if !text.contains('#') => bail!("{place} isn't a place like left, or a size like 560x700"),
+        _ => (text, "default"),
+    };
+    let key = app_of(app);
+    if !ui::Builtin::ALL.iter().any(|b| b.key() == key) {
+        bail!("there's no app called {key}");
+    }
+    Ok((app.to_owned(), place.to_owned()))
+}
+
+pub fn setup(scene: &Scene, fake: &Arc<Fake>, cx: &mut App) -> Result<()> {
+    ui::hide_gallery();
+    let look = fake.look();
+    let mode = if scene.dark { Mode::Dark } else { Mode::Light };
+    ui::init(cx, Prefs::new(look, mode, scene.dark, !scene.server, Rc::new(|_, _| {})))?;
+    cx.set_http_client(fake.clone());
+    cx.set_global(Host::Local(Rc::new(shell)));
+    Ok(())
+}
+
+const PROMPT: &str = "\x1b[34msam@studio\x1b[0m:\x1b[36m~\x1b[0m$ ";
+
+struct Shell(Events);
+
+impl PtyLink for Shell {
+    fn write(&self, data: &[u8]) {
+        let mut out = Vec::new();
+        for byte in data {
+            match byte {
+                b'\r' => out.extend(format!("\r\n{PROMPT}").bytes()),
+                0x7f => out.extend(b"\x08 \x08"),
+                byte => out.push(*byte),
+            }
+        }
+        let _ = self.0.unbounded_send(PtyEvent::Output(out));
+    }
+
+    fn resize(&self, _: u16, _: u16) {}
+
+    fn close(&self) {}
+}
+
+/// A shell that only repeats what's typed, so nothing runs on this computer.
+fn shell(_: u16, _: u16, events: Events) -> Result<Link, String> {
+    let text = format!(
+        "{PROMPT}ls\r\n\x1b[34mDocuments  Downloads  Music  Pictures  Projects  Videos\x1b[0m  Packing list.txt\r\n\
+         {PROMPT}uname -sm\r\nLinux x86_64\r\n{PROMPT}"
+    );
+    let _ = events.unbounded_send(PtyEvent::Process("bash".into()));
+    let _ = events.unbounded_send(PtyEvent::Output(text.into_bytes()));
+    Ok(Rc::new(Shell(events)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<(Scene, Option<PathBuf>)> {
+        Scene::parse(&text.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_command_makes_the_same_scene() {
+        let text = "--size 1160x760,620x900 --light --accent moss --vivid --icon-pack pack.json --offline --installed firefox,org.blender.Blender files@left secrets@560x700 terminal shot.png";
+        let (scene, out) = parse(text).unwrap();
+        assert_eq!(out, Some("shot.png".into()));
+        assert_eq!(scene.apps[1], ("secrets".into(), "560x700".into()));
+        for scene in [scene, parse("--server").unwrap().0, parse("--installed none").unwrap().0] {
+            let again = scene.command();
+            assert_eq!(parse(again.strip_prefix("just desktop shot ").unwrap()).unwrap().0, scene);
+        }
+    }
+
+    #[test]
+    fn mistakes_are_caught() {
+        for wrong in ["--size big", "--accent pink", "files@middle", "notepad", "--nope", "--click", "--drag 200,120","--server --screen lock", "--server --installed firefox"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(parse("files#folder:~/a@b").unwrap().0.apps[0].1, "default");
+    }
+}

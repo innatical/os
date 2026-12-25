@@ -37,13 +37,13 @@ struct Entries {
 
 impl Global for Entries {}
 
-/// The icons the store has drawn, by app.
+/// The icons the store has drawn or picked a background for, by app.
 #[derive(Default, PartialEq)]
 struct Drawn(HashMap<String, DockIcon>);
 
 impl Global for Drawn {}
 
-/// The icon we've drawn for an app, if there is one.
+/// The store's icon for an app, if it has drawn one or picked a background for it.
 pub fn drawn(id: &str, cx: &App) -> Option<DockIcon> {
     cx.try_global::<Drawn>()?.0.get(id).cloned()
 }
@@ -73,7 +73,7 @@ pub fn apps(cx: &mut App) -> Vec<LinuxApp> {
     let entries = cx.try_global::<Entries>();
     let drawn = cx.try_global::<Drawn>();
     let icon = |id: &str, name: &str, url: Option<&str>| {
-        drawn.and_then(|d| d.0.get(id)).cloned().unwrap_or_else(|| DockIcon::App {
+        crate::icon_set::app(id).or_else(|| drawn.and_then(|d| d.0.get(id)).cloned()).unwrap_or_else(|| DockIcon::App {
             name: name.to_owned().into(),
             image: entries
                 .and_then(|e| e.by_id.get(id))
@@ -166,6 +166,11 @@ pub fn act(app: &LinuxApp, act: Act, cx: &mut App) {
     .detach();
 }
 
+/// Asks again what's installed, for something that changed it without this interface.
+pub fn refresh(cx: &mut App) {
+    data::refresh::<data::Linux>(cx);
+}
+
 pub fn launch(id: &str, cx: &App) {
     compositor::send(json!({ "type": "launch", "id": id }), cx);
 }
@@ -250,8 +255,14 @@ pub fn keep(cx: &mut App, changed: impl Fn(&mut App) + 'static) {
             .linux
             .iter()
             .filter_map(|app| {
-                let art = app.art.as_ref()?;
-                let icon = DockIcon::Drawn { tile: art.tile.clone().into(), glyph: art.glyph.clone().into() };
+                let icon = match (&app.art, &app.background) {
+                    (Some(art), _) => DockIcon::Drawn { tile: art.tile.clone().into(), glyph: art.glyph.clone().into() },
+                    (None, Some(background)) => DockIcon::Backed {
+                        image: app.icon.clone()?.into(),
+                        background: background.clone().map(Into::into),
+                    },
+                    (None, None) => return None,
+                };
                 Some((app.id.clone(), icon))
             })
             .collect();

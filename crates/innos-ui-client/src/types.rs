@@ -180,6 +180,8 @@ pub struct LookPrefs {
     #[serde(default)]
     pub icons: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_pack: Option<WallpaperImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<WallpaperImage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock24: bool,
@@ -1117,6 +1119,8 @@ pub struct LinuxApp {
     pub developer: Option<String>,
     pub icon: Option<String>,
     pub art: Option<LinuxArt>,
+    /// The colors behind its icon, top and bottom.
+    pub background: Option<[String; 2]>,
     pub verified: bool,
     pub arches: Vec<String>,
     pub download: Option<LinuxDownload>,

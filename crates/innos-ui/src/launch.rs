@@ -1,7 +1,7 @@
 use api::{Job, NativeApp, Service as Installed, StoreService};
 use gpui::{App, SharedString};
 
-use crate::{apps::store::update_for, data, dock::DockIcon, icon::Builtin, linux::{self, LinuxApp}, session::Session};
+use crate::{apps::store::update_for, data, dock::DockIcon, home::files::Kept, icon::Builtin, linux::{self, LinuxApp}, session::Session};
 
 #[derive(Clone)]
 pub enum Kind {
@@ -10,6 +10,7 @@ pub enum Kind {
     Installed(Installed),
     Native(NativeApp),
     Linux(LinuxApp),
+    File(Kept),
 }
 
 #[derive(Clone)]
@@ -27,6 +28,10 @@ pub enum Go {
     Window(SharedString),
     Url(String),
     Launch(String),
+    /// Opens with its default app, or in Files without one.
+    File(Kept),
+    /// Opens Files at a route like `reveal:~/notes.txt`.
+    Files(String),
     Nothing,
 }
 
@@ -148,12 +153,7 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
         out.push(Launcher {
             key: format!("app/{}", app.id).into(),
             name: app.name.clone().into(),
-            icon: DockIcon::App {
-                name: app.name.clone().into(),
-                image: app.icon.clone().map(Into::into),
-                glyph: app.icon_style == "glyph",
-                hue: app.hue.clone().map(Into::into),
-            },
+            icon: crate::dock::native_icon(&app),
             dim: false,
             badge: 0,
             job: None,
@@ -220,6 +220,7 @@ pub fn target(launcher: &Launcher, cx: &App) -> Go {
         Kind::Native(app) => Go::Window(format!("app/{}", app.id).into()),
         Kind::Linux(app) if app.busy.is_some() => Go::Nothing,
         Kind::Linux(app) => Go::Launch(app.id.clone()),
+        Kind::File(file) => Go::File(file.clone()),
         Kind::Installed(app) => {
             let admin = admin(cx);
             if launcher.job.is_some() {

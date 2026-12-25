@@ -60,7 +60,7 @@ pub fn open(asked: Permission, cx: &mut gpui::App) -> (gpui::AnyView, Chrome) {
         Ask { asked, approval, ready: false }
     });
     let toolbar = cx.new(|_| gpui::Empty).into();
-    (view.into(), Chrome { toolbar, scrolls: Vec::new() })
+    (view.into(), Chrome { toolbar, scrolls: Vec::new(), stacks: false })
 }
 
 impl Ask {

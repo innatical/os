@@ -97,8 +97,7 @@ impl Render for Bar {
                 .text_color(theme.chip_muted)
                 .when(self.state.at_home, |el| {
                     el.child(
-                        svg()
-                            .path("icons/house.svg")
+                        crate::widgets::icon("house")
                             .size_3()
                             .text_color(theme.chip_muted),
                     )
@@ -142,21 +141,10 @@ impl Render for Bar {
             None => mark.into_any_element(),
         };
 
-        // Blurs whatever slides under the bar, strongest at the top edge like the window headers.
-        let blur = under.then(|| {
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h_10()
-                .child(crate::widgets::backdrop_blur(12., 40., gpui::Corners::default()))
-        });
         div()
             .size_full()
             .relative()
             .font_family(crate::FONT)
-            .children(blur)
             .child(band)
             .child(
                 div()

@@ -1665,8 +1665,8 @@ impl Render for Store {
             self.linux.read(cx).title(cx)
         };
         sidebar::retitle(owner, Some(title), cx);
-        let narrow = width < sidebar::STACK;
-        let content = if narrow { width } else { width - sidebar::width("store", cx) - sidebar::GAP };
+        let narrow = sidebar::stacked(owner, cx);
+        let content = if narrow { width } else { width - sidebar::width(owner, "store", cx) - sidebar::GAP };
         let bare = !self.servers_tab && matches!(page, linux::Page::Discover | linux::Page::Category(_) | linux::Page::Collection(_));
         let body = if self.servers_tab {
             match open {

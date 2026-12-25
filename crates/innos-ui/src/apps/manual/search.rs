@@ -11,7 +11,6 @@ use crate::{
     input::{Down, Up},
     theme::Theme,
     widgets::{TextInput, icon},
-    wm::COMPACT,
 };
 
 pub struct Found {
@@ -202,7 +201,7 @@ impl Manual {
     fn search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         let width = self.width.get() + 40.;
-        let narrow = width < COMPACT;
+        let narrow = sidebar::stacked(cx.entity_id(), cx);
         let back = div().absolute().inset_0().rounded_full();
         let back = if sidebar::scrolled(cx.entity_id(), cx) {
             let (fill, edge, shade) = if theme.dark {

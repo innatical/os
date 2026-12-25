@@ -29,7 +29,7 @@ base2histogram-save:
 # Use the latest innatical/ui, ship and cli libraries
 shared-update:
     cargo update -p innship-update -p innship-core -p innterm
-    cargo update --manifest-path crates/innos-ui/Cargo.toml -p innui -p innui-icons -p innship-update -p innship-core
+    cargo update --manifest-path crates/innos-ui/Cargo.toml -p innui -p innship-update -p innship-core
 
 # Run the installer app
 installer:

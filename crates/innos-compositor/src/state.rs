@@ -137,6 +137,10 @@ impl Native {
         }
     }
 
+    pub fn width(&self) -> wm::Width {
+        wm::Width::of(&self.key)
+    }
+
     pub fn sized_by_app(&self) -> bool {
         (self.natural || self.fixed()) && self.layout.loose() && !self.max && !self.fullscreen
     }
@@ -280,10 +284,29 @@ pub struct Layer {
     pub name: String,
     pub window: Window,
     pub input: Vec<Rect>,
-    pub backdrop: Option<innos_desktop_protocol::Backdrop>,
+    pub backdrops: Vec<innos_desktop_protocol::Backdrop>,
+    /// What it wants blurred from its next frame, and since when.
+    next_backdrops: Option<(Vec<innos_desktop_protocol::Backdrop>, std::time::Instant)>,
 }
 
+/// How long a layer's blur waits for the frame it was sent ahead of.
+const FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl Layer {
+    /// Its new frame is here, so the blur that goes with it is shown too.
+    pub fn drew(&mut self) {
+        if let Some((backdrops, _)) = self.next_backdrops.take() {
+            self.backdrops = backdrops;
+        }
+    }
+
+    /// Shows a blur whose frame never came.
+    pub fn catch_up(&mut self) {
+        if self.next_backdrops.as_ref().is_some_and(|(_, at)| at.elapsed() >= FRAME_WAIT) {
+            self.drew();
+        }
+    }
+
     fn rank(&self) -> u8 {
         match self.name.as_str() {
             "bar" => 0,
@@ -987,8 +1010,9 @@ impl State {
                 }
             }
             Request::DropOnDock { paths } => {
+                use innos_desktop_protocol::Dropped;
                 let Some(at) = self.seat.get_pointer().map(|p| p.current_location()) else {
-                    return Ok(json!(false));
+                    return Ok(json!(Dropped::Elsewhere));
                 };
                 let origin = self
                     .screen(0)
@@ -1003,7 +1027,13 @@ impl State {
                             .any(|r| Rectangle::new(r.loc + origin, r.size).to_f64().contains(at))
                     });
                 if !over {
-                    return Ok(json!(false));
+                    let home = !self.locked && matches!(self.under(at), Some((Target::Home, _)));
+                    let at = at - origin.to_f64();
+                    return Ok(json!(if home {
+                        Dropped::Home { x: at.x as f32, y: at.y as f32 }
+                    } else {
+                        Dropped::Elsewhere
+                    }));
                 }
                 let mut changed = false;
                 for path in paths {
@@ -1019,7 +1049,7 @@ impl State {
                 if changed {
                     self.pins_changed()?;
                 }
-                return Ok(json!(true));
+                return Ok(json!(Dropped::Dock));
             }
             Request::OpenFile { path } => {
                 let local =
@@ -1104,13 +1134,13 @@ impl State {
             }
             Request::Wallpaper { image } => self.wallpaper = Some(decode_wallpaper(&image)?),
             Request::Appearance { dark } => self.bridge.event(&Event::Appearance { dark }),
-            Request::Backdrop { backdrop } => {
+            Request::Backdrops { backdrops } => {
                 let layer = self
                     .layers
                     .iter_mut()
                     .find(|l| Some(l.id) == from)
-                    .ok_or("only a layer has a backdrop")?;
-                layer.backdrop = backdrop;
+                    .ok_or("only a layer has backdrops")?;
+                layer.next_backdrops = Some((backdrops, std::time::Instant::now()));
             }
             Request::Chrome {
                 panel,
@@ -1388,7 +1418,8 @@ impl State {
                 name: String::new(),
                 window,
                 input: Vec::new(),
-                backdrop: None,
+                backdrops: Vec::new(),
+                next_backdrops: None,
             });
             return;
         }
@@ -1526,7 +1557,7 @@ impl State {
                 .natural_size()
                 .map(|size| wm::natural(size, at, parent, area.size, bars))
         } else {
-            Some(wm::frame_for(native.layout, native.free, area.size, bars))
+            Some(wm::frame_for(native.layout, native.free, native.width(), area.size, bars))
         };
         native.rect = local.map(|local| Rectangle::new(local.loc + area.loc, local.size));
         let moved = !(was_own && native.sized_by_app());
@@ -1765,7 +1796,7 @@ impl State {
     /// Fills the whole screen with the window, with no title bar, top bar or dock, until its app
     /// or the person asks for it back.
     pub fn set_fullscreen(&mut self, id: u32, on: bool) {
-        if self.native(id).is_none_or(|n| n.fullscreen == on) {
+        if self.native(id).is_none_or(|n| n.fullscreen == on || (on && n.width().capped)) {
             return;
         }
         self.change(id, |n| n.fullscreen = on);
@@ -2015,6 +2046,10 @@ impl State {
     pub fn drew(&mut self, root: &WlSurface) {
         if let Some(native) = self.natives.iter_mut().find(|n| n.surface() == root) {
             native.tint.drew();
+        }
+        let drawn = |l: &&mut Layer| l.window.toplevel().is_some_and(|t| t.wl_surface() == root);
+        if let Some(layer) = self.layers.iter_mut().find(drawn) {
+            layer.drew();
         }
     }
 

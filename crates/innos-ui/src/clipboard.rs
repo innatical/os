@@ -218,8 +218,13 @@ fn row(n: usize, clip: &ClipItem, active: bool, body: &Body, theme: &Theme, cx: 
         .items_center()
         .when(!active && !pinned, |el| el.opacity(0.))
         .child(
-            small_button(ElementId::NamedInteger("clip-pin".into(), id), "thumbtack", pinned, theme)
-                .on_click(move |_, window, cx| {
+            small_button(
+                ElementId::NamedInteger("clip-pin".into(), id),
+                if pinned { "solid-thumbtack" } else { "thumbtack" },
+                pinned,
+                theme,
+            )
+            .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     pin(DockEvent::PinClip { id, pinned: !pinned }, window, cx)
                 }),

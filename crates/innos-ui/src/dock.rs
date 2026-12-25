@@ -8,17 +8,21 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    canvas, div, img, prelude::FluentBuilder, px, relative, svg, AnimationExt, AnyElement, App, AppContext,
-    Bounds, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
+    canvas, div, img, prelude::FluentBuilder, px, relative, AnimationExt, AnyElement, App, AppContext,
+    Bounds, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
-use innos_desktop_protocol::Pin;
+use innos_desktop_protocol::{Backdrop, Pin};
 
 use crate::{
+    app_icon::{self, Shipped},
+    apps::files::{favorites, looks::{self, Look}},
     color::Color,
+    glass::{Glass, Pane},
     icon::{Builtin, Icons, BLEED},
+    icon_set,
     menu::{item, Item},
     motion::{self, Change},
     theme::{IconPack, Theme},
@@ -27,6 +31,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum DockIcon {
     Builtin(Builtin),
+    Shipped(Shipped),
     Letter(SharedString),
     Image(Arc<Image>),
     App {
@@ -40,12 +45,21 @@ pub enum DockIcon {
         tile: SharedString,
         glyph: SharedString,
     },
+    /// An app's own icon, with the background the store has picked for it.
+    Backed {
+        image: SharedString,
+        background: [SharedString; 2],
+    },
+    /// A folder, with the symbol for what it's for on the larger ones.
+    Folder(Option<&'static str>),
+    File(Look),
 }
 
 impl PartialEq for DockIcon {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Builtin(a), Self::Builtin(b)) => a == b,
+            (Self::Shipped(a), Self::Shipped(b)) => a == b,
             (Self::Letter(a), Self::Letter(b)) => a == b,
             (Self::Image(a), Self::Image(b)) => Arc::ptr_eq(a, b),
             (
@@ -63,6 +77,9 @@ impl PartialEq for DockIcon {
                 },
             ) => a == b && x == y && g == k && h == j,
             (Self::Drawn { tile: a, glyph: x }, Self::Drawn { tile: b, glyph: y }) => a == b && x == y,
+            (Self::Backed { image: a, background: x }, Self::Backed { image: b, background: y }) => a == b && x == y,
+            (Self::Folder(a), Self::Folder(b)) => a == b,
+            (Self::File(a), Self::File(b)) => a == b,
             _ => false,
         }
     }
@@ -177,44 +194,61 @@ pub struct Dock {
     search_closed: Option<Instant>,
     clip: crate::clipboard::ClipPanel,
     clip_opened: Change<bool>,
+    glass: Glass,
+    /// How far the dock has slid into view, from 0 to 1.
+    shown: Rc<Cell<f32>>,
 }
 
 const ICON: f32 = 32.0;
 const ITEM_ICON: f32 = 44.0;
 const HEIGHT: f32 = 54.0;
 const LIFT: f32 = 20.0;
+const BLUR: f32 = 40.0;
 const COMPACT: f32 = 640.0;
 const COLUMNS: usize = 5;
 const PANEL_WIDTH: f32 = 544.0;
 const PANEL_HEIGHT: f32 = 480.0;
 
-/// How a file or folder kept in the dock looks: its kind's glyph on a tile like an app's.
-pub fn file_icon(path: &str, mime: &str, cx: &App) -> DockIcon {
-    use base64::Engine;
-    let folder = mime == Pin::FOLDER;
-    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
-    let look = crate::apps::files::looks::look(name, if folder { "folder" } else { "file" }, mime);
-    let image = cx
-        .asset_source()
-        .load(&format!("icons/fa/{}.svg", look.glyph))
-        .ok()
-        .flatten()
-        .map(|svg| {
-            let svg = base64::engine::general_purpose::STANDARD.encode(svg);
-            SharedString::from(format!("data:image/svg+xml;base64,{svg}"))
-        });
-    let hue = match look.hue {
-        _ if folder => None,
-        Some(hue) => Some(format!("#{hue:06x}")),
-        None if mime.starts_with("text/") => Some("#0090ff".into()),
-        None => Some("#6e7b8b".into()),
-    };
-    DockIcon::App {
-        name: name.to_owned().into(),
-        glyph: image.is_some(),
-        image,
-        hue: hue.map(Into::into),
+/// What a file or folder kept in the dock or on the home screen is called.
+pub fn file_name(path: &str) -> SharedString {
+    match path.trim_end_matches('/').rsplit('/').next() {
+        Some("~") => "Home".into(),
+        Some("") | None => "Computer".into(),
+        Some(name) => name.to_owned().into(),
     }
+}
+
+/// How a file or folder kept in the dock or on the home screen looks.
+pub fn file_icon(path: &str, mime: &str) -> DockIcon {
+    let path = path.trim_end_matches('/');
+    if mime == Pin::FOLDER {
+        return DockIcon::Folder(favorites::symbol(path));
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    DockIcon::File(looks::look(name, "file", mime))
+}
+
+/// The icon of an app made for innaticalOS.
+pub fn native_icon(app: &api::NativeApp) -> DockIcon {
+    if let Some(shipped) = Shipped::with_id(&app.id).filter(|_| app.builtin) {
+        return icon_set::app(&app.id).unwrap_or(DockIcon::Shipped(shipped));
+    }
+    DockIcon::App {
+        name: app.name.clone().into(),
+        image: app.icon.clone().map(Into::into),
+        glyph: app.icon_style == "glyph",
+        hue: app.hue.clone().map(Into::into),
+    }
+}
+
+fn our_icon(image: impl Into<ImageSource>, size: f32) -> AnyElement {
+    let bleed = BLEED * size / 64.0;
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(img(image).absolute().top(px(-bleed)).left(px(-bleed)).size(px(size + bleed * 2.0)))
+        .into_any_element()
 }
 
 pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> AnyElement {
@@ -234,21 +268,13 @@ pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> 
             cx,
         ),
         DockIcon::Builtin(app) => {
-            let image = cx.global_mut::<Icons>().builtin(*app, theme, true);
-            let bleed = BLEED * size / 64.0;
-            div()
-                .relative()
-                .size(px(size))
-                .flex_none()
-                .child(
-                    img(image)
-                        .absolute()
-                        .top(px(-bleed))
-                        .left(px(-bleed))
-                        .size(px(size + bleed * 2.0)),
-                )
-                .into_any_element()
+            if let Some(packed) = icon_set::app(app.key()) {
+                return icon_element(&packed, size, theme, cx);
+            }
+            let image = cx.global_mut::<Icons>().builtin(*app, theme);
+            our_icon(image, size)
         }
+        DockIcon::Shipped(app) => our_icon(app_icon::shipped(*app, theme, cx), size),
         DockIcon::Image(image) => div()
             .flex()
             .size(px(size))
@@ -262,6 +288,20 @@ pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> 
             IconPack::Paper => app_art("", Some(glyph), true, None, size, theme, cx),
             IconPack::Duo => full_icon(tile, size, None, theme, cx),
         },
+        DockIcon::Backed { image, background: [top, bottom] } => {
+            let svgs = cx.svg_renderer();
+            let art = cx.global_mut::<Icons>().pictured(Some(image), Some([top, bottom]), 64., None, theme, &svgs);
+            art_tile("", art, false, size, theme)
+        }
+        DockIcon::Folder(symbol) => {
+            let symbol = symbol.filter(|_| size > ITEM_ICON);
+            let art = cx.global_mut::<Icons>().folder(symbol, size, theme);
+            art_tile("", art, false, size, theme)
+        }
+        DockIcon::File(look) => {
+            let art = cx.global_mut::<Icons>().page(*look, size, theme);
+            art_tile("", art, false, size, theme)
+        }
     }
 }
 
@@ -287,7 +327,14 @@ impl Dock {
             menu: None,
             clip: Default::default(),
             clip_opened: Change::default(),
+            glass: Glass::default(),
+            shown: Rc::default(),
         }
+    }
+
+    /// Leaves blurring what's behind to whoever puts this window on screen.
+    pub fn on_blur(&mut self, report: impl Fn(Vec<Backdrop>, &mut App) + 'static) {
+        self.glass.report(report);
     }
 
     pub fn on_bounds(&mut self, report: impl Fn(Vec<Bounds<Pixels>>, &mut App) + 'static) {
@@ -469,8 +516,7 @@ impl Dock {
                     }
                 })
                 .child(
-                    svg()
-                        .path("icons/magnifying-glass.svg")
+                    icon_set::icon("magnifying-glass")
                         .size(px(14.))
                         .flex_none()
                         .text_color(theme.mist),
@@ -704,6 +750,11 @@ impl Dock {
         theme: &Theme,
     ) -> AnyElement {
         let report = self.report_bounds();
+        let shown = Rc::new(Cell::new(1.));
+        let strength = {
+            let (shown, row) = (shown.clone(), self.shown.clone());
+            move || shown.get() * row.get()
+        };
         let card = div()
             .relative()
             .w_full()
@@ -714,16 +765,7 @@ impl Dock {
             .rounded(px(28.))
             .text_color(theme.foreground)
             .occlude()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(crate::widgets::backdrop_blur(
-                        40.,
-                        0.,
-                        gpui::Corners::all(px(28.)),
-                    )),
-            )
+            .child(self.glass.pane(Pane::new(BLUR, 28.), strength))
             .child(div().absolute().inset_0().rounded(px(28.)).bg(theme.frost))
             .child(content)
             .child(
@@ -752,7 +794,10 @@ impl Dock {
                 on(close(), window, cx);
             }
         });
-        let place = |el: gpui::Div, t: f32| el.bottom(px(58.0 + 12.0 - 8.0 * (1.0 - t))).opacity(t);
+        let place = move |el: gpui::Div, t: f32| {
+            shown.set(t);
+            el.bottom(px(58.0 + 12.0 - 8.0 * (1.0 - t))).opacity(t)
+        };
         if !open {
             place(panel, 1.)
                 .with_animation(
@@ -994,6 +1039,7 @@ impl Render for Dock {
             }
         }
 
+        self.glass.begin();
         let compact = self.state.front.is_some() && window.viewport_size().width < px(COMPACT);
         let hidden = (self.state.hidden || compact) && !searching && !clipboard;
         self.hidden.track(hidden);
@@ -1094,7 +1140,12 @@ impl Render for Dock {
         }
 
         let slide = HEIGHT + 32.0;
-        let place = move |el: gpui::Div, t: f32| el.bottom(px(LIFT - slide * t)).opacity(1.0 - t);
+        let shown = self.shown.clone();
+        let place = move |el: gpui::Div, t: f32| {
+            shown.set(1.0 - t);
+            el.bottom(px(LIFT - slide * t)).opacity(1.0 - t)
+        };
+        let shown = self.shown.clone();
         let row = div()
             .absolute()
             .left_0()
@@ -1104,16 +1155,7 @@ impl Render for Dock {
             .child(
                 div()
                     .relative()
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(crate::widgets::backdrop_blur(
-                                40.,
-                                0.,
-                                gpui::Corners::all(px(HEIGHT)),
-                            )),
-                    )
+                    .child(self.glass.pane(Pane::new(BLUR, HEIGHT), move || shown.get()))
                     .child(crate::icon::tile_shadow(HEIGHT / 2., &theme))
                     .child(nav)
                     .child(crate::icon::tile_outline(HEIGHT / 2., &theme)),
@@ -1144,6 +1186,7 @@ impl Render for Dock {
                 }
             })
             .child(row)
+            .children(self.glass.end())
             .children(self.menu.clone().map(|(at, items, search)| {
                 let report = self.report_bounds();
                 let report = Rc::new(report);
@@ -1207,16 +1250,6 @@ pub fn image_from_data_url(url: &str) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-pub fn app_icon(
-    name: &str,
-    image: Option<&str>,
-    size: f32,
-    theme: &Theme,
-    cx: &mut App,
-) -> AnyElement {
-    app_art(name, image, false, None, size, theme, cx)
-}
-
 pub fn app_art(
     name: &str,
     image: Option<&str>,
@@ -1227,13 +1260,8 @@ pub fn app_art(
     cx: &mut App,
 ) -> AnyElement {
     let image = image.filter(|i| i.starts_with("data:image/"));
-    let art = cx.global_mut::<Icons>().app(image, glyph, hue, theme);
-    art_tile(name, art, image.is_none(), size, theme)
-}
-
-pub fn shaped_app_icon(name: &str, image: Option<&str>, size: f32, power: f32, theme: &Theme, cx: &mut App) -> AnyElement {
-    let image = image.filter(|i| i.starts_with("data:image/"));
-    let art = cx.global_mut::<Icons>().shaped(image, size, power, theme);
+    let svgs = cx.svg_renderer();
+    let art = cx.global_mut::<Icons>().app(image, glyph, hue, theme, &svgs);
     art_tile(name, art, image.is_none(), size, theme)
 }
 
@@ -1242,13 +1270,16 @@ pub fn full_icon(art: &str, size: f32, power: Option<f32>, theme: &Theme, cx: &m
     art_tile("", art, false, size, theme)
 }
 
-/// How an app looks in the store: always its full tile if we've drawn one, whatever the icon pack.
+/// How an app looks in the store: always in its own colors, whatever the icon pack.
 pub fn store_icon(app: &api::LinuxApp, size: f32, power: Option<f32>, theme: &Theme, cx: &mut App) -> AnyElement {
-    match (&app.art, power) {
-        (Some(art), _) => full_icon(&art.tile, size, power, theme, cx),
-        (None, Some(power)) => shaped_app_icon(&app.name, app.icon.as_deref(), size, power, theme, cx),
-        (None, None) => app_icon(&app.name, app.icon.as_deref(), size, theme, cx),
+    if let Some(art) = &app.art {
+        return full_icon(&art.tile, size, power, theme, cx);
     }
+    let image = app.icon.as_deref().filter(|i| i.starts_with("data:image/"));
+    let background = app.background.as_ref().map(|[top, bottom]| [top.as_str(), bottom.as_str()]);
+    let (svgs, vivid) = (cx.svg_renderer(), theme.with_icons(IconPack::Duo));
+    let art = cx.global_mut::<Icons>().pictured(image, background, size, power, &vivid, &svgs);
+    art_tile(&app.name, art, image.is_none(), size, theme)
 }
 
 fn art_tile(name: &str, art: Arc<Image>, lettered: bool, size: f32, theme: &Theme) -> AnyElement {

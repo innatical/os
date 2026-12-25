@@ -1,0 +1,52 @@
+{
+  "/status": {
+    "mode": "local", "cloud": false, "server": true, "edition": "pro",
+    "user": { "id": "1", "username": "sam", "role": "admin" }
+  },
+  "/edition": { "edition": "pro" },
+  "/servers": [
+    { "id": "one", "name": "north", "me": true, "health": "ok", "primary": true },
+    { "id": "two", "name": "south", "health": "ok" }
+  ],
+  "/cluster": {
+    "cluster": {
+      "id": "acme", "name": "Acme",
+      "servers": [
+        { "id": "one", "name": "north", "address": "192.0.2.10", "role": "voter", "health": "ok", "leader": true, "me": true, "primary": true, "disk": { "free": 588000000000, "total": 1000000000000 } },
+        { "id": "two", "name": "south", "address": "192.0.2.11", "role": "voter", "health": "ok", "disk": { "free": 710000000000, "total": 1000000000000 } }
+      ]
+    }
+  },
+  "/services": [
+    { "name": "home-assistant", "status": "running", "port": 8123, "version": "2026.12", "containers": [{ "id": "a1", "names": ["home-assistant"], "state": "running", "status": "Up 3 days", "ports": [] }] }
+  ],
+  "/linux": { "available": false },
+  "/backups": [
+    { "id": "b1", "service": "home-assistant", "kind": "scheduled", "created_at": "@-28800", "version": "2026.12", "size": 184000000 },
+    { "id": "b2", "service": "home-assistant", "kind": "scheduled", "created_at": "@-115200", "version": "2026.12", "size": 183000000 }
+  ],
+  "/backups/copies": { "copies": 2 },
+  "/backups/schedule": { "enabled": true, "hour": 3, "chosen": true },
+  "/deploy": {
+    "source": { "kind": "upload", "name": "innos.yaml", "applied_at": "@-7200", "by": "sam" },
+    "file": "services:\n  api:\n    image: acme/api\n    copies: 2\n",
+    "key": null,
+    "items": [
+      {
+        "name": "api", "kind": "service", "from": "acme/api:42", "copies": 2, "ports": [8080],
+        "servers": [
+          { "id": "one", "name": "north", "up": true, "status": "running", "version": "42", "revision": "42", "running": 1 },
+          { "id": "two", "name": "south", "up": true, "status": "running", "version": "42", "revision": "42", "running": 1 }
+        ]
+      },
+      {
+        "name": "worker", "kind": "service", "from": "acme/worker:42", "copies": 1,
+        "servers": [{ "id": "two", "name": "south", "up": true, "status": "running", "version": "42", "revision": "42", "running": 1 }]
+      }
+    ],
+    "history": [
+      { "id": 2, "at": "@-7200", "by": "sam", "origin": { "kind": "upload", "name": "innos.yaml" }, "title": "Run two copies of api", "author": null, "changes": ["api"], "status": "done", "finished_at": "@-7140", "error": null, "rollback_of": null },
+      { "id": 1, "at": "@-172800", "by": "sam", "origin": { "kind": "editor" }, "title": "Add worker", "author": null, "changes": ["worker"], "status": "done", "finished_at": "@-172750", "error": null, "rollback_of": null }
+    ]
+  }
+}

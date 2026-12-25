@@ -21,7 +21,6 @@ use crate::{
     compositor,
     theme::{IconPack, Theme},
     widgets::{Disable, Size, TextInput, Variant, button, icon},
-    wm::COMPACT,
 };
 
 #[derive(Clone, PartialEq)]
@@ -830,7 +829,7 @@ impl LinuxApps {
         let Some(status) = self.status.read(cx).data.clone().filter(|s| s.available) else {
             return div().into_any_element();
         };
-        let narrow = self.window < COMPACT;
+        let narrow = sidebar::stacked(self.owner, cx);
         let back = div().absolute().inset_0().rounded_full();
         let back = if sidebar::scrolled(self.owner, cx) {
             let (fill, edge, shade) = if theme.dark {
@@ -990,7 +989,8 @@ impl LinuxApps {
 
     fn installed_icon(&self, app: &installed::LinuxApp, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let shown = matches!(&app.icon, crate::dock::DockIcon::App { image: Some(_), .. });
-        match self.pick(&app.id, cx).filter(|pick| pick.art.is_some() || !shown) {
+        let ours = |pick: &LinuxApp| pick.art.is_some() || (pick.background.is_some() && pick.icon.is_some());
+        match self.pick(&app.id, cx).filter(|pick| ours(pick) || !shown) {
             Some(pick) => store_icon(&pick, 40., None, theme, cx),
             None => icon_element(&app.icon, 40., &theme.with_icons(IconPack::Duo), cx),
         }

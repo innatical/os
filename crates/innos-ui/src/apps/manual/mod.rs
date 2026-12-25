@@ -172,7 +172,7 @@ impl Render for Manual {
             })
             .children(document.blocks.iter().map(|b| pen.block(b)).collect::<Vec<_>>())
             .children(edition.after(self.page).map(|next| {
-                let hover = theme.raised;
+                let hover = theme.hover;
                 div()
                     .id("next")
                     .flex()
@@ -181,7 +181,8 @@ impl Render for Manual {
                     .mt_10()
                     .p_4()
                     .rounded_2xl()
-                    .bg(theme.foreground.alpha(0.035))
+                    .border_1()
+                    .border_color(theme.border)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .child(icon(next.glyph).size_4().flex_none().text_color(theme.primary))
@@ -403,16 +404,11 @@ impl Pen {
                     .overflow_hidden()
                     .border_1()
                     .border_color(theme.outline)
-                    .child(
-                        img(ImageSource::Image(image))
-                            .w_full()
-                            .h_auto()
-                            .rounded_2xl()
-                            .map(|mut el| {
-                                el.style().aspect_ratio = Some(width as f32 / height as f32);
-                                el
-                            }),
-                    )
+                    .map(|mut el| {
+                        el.style().aspect_ratio = Some(width as f32 / height as f32);
+                        el
+                    })
+                    .child(img(ImageSource::Image(image)).size_full().rounded_2xl())
                     .into_any_element()
             }
             Block::Code(code) => {
@@ -426,7 +422,8 @@ impl Pen {
                     .mt_4()
                     .mb_1()
                     .rounded_2xl()
-                    .bg(theme.foreground.alpha(0.035))
+                    .border_1()
+                    .border_color(theme.border)
                     .child(
                         div()
                             .id(SharedString::from(format!("{}-code-{id}", self.page)))
@@ -465,7 +462,8 @@ impl Pen {
                     .px_4()
                     .py_1()
                     .rounded_2xl()
-                    .bg(theme.foreground.alpha(0.035))
+                    .border_1()
+                    .border_color(theme.border)
                     .text_size(px(15.))
                     .line_height(px(23.));
                 let head = Some(head).filter(|cells| cells.iter().any(|c| !c.text.is_empty()));
@@ -475,7 +473,7 @@ impl Pen {
                         .flex()
                         .gap_4()
                         .py(px(10.))
-                        .when(n > 0, |el| el.border_t_1().border_color(theme.line));
+                        .when(n > 0, |el| el.border_t_1().border_color(theme.border));
                     if top {
                         row = row.text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.mist);
                     }

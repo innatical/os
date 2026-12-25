@@ -1,8 +1,8 @@
 use gpui::{
     AnyElement, CursorStyle, Decorations, InteractiveElement, IntoElement, MouseButton, ParentElement, ResizeEdge, StatefulInteractiveElement, Styled,
-    Window, WindowControlArea, div, svg, prelude::FluentBuilder, px,
+    Window, WindowControlArea, div, prelude::FluentBuilder, px,
 };
-use ui::{color::Color, theme::Theme};
+use ui::{color::Color, theme::Theme, widgets::icon};
 
 const BAR: f32 = 32.;
 const EDGE: f32 = 6.;
@@ -43,12 +43,12 @@ pub fn wrap(content: AnyElement, theme: &Theme, window: &Window) -> AnyElement {
                 }),
         )
         .when(controls.minimize, |this| {
-            this.child(button("min", Some("icons/window-minimize.svg"), WindowControlArea::Min, theme, |window| window.minimize_window()))
+            this.child(button("min", Some("minimize"), WindowControlArea::Min, theme, |window| window.minimize_window()))
         })
         .when(controls.maximize, |this| {
             this.child(button("max", None, WindowControlArea::Max, theme, |window| window.zoom_window()))
         })
-        .child(button("close", Some("icons/window-close.svg"), WindowControlArea::Close, theme, |window| window.remove_window()));
+        .child(button("close", Some("xmark"), WindowControlArea::Close, theme, |window| window.remove_window()));
     div()
         .size_full()
         .relative()
@@ -60,7 +60,7 @@ pub fn wrap(content: AnyElement, theme: &Theme, window: &Window) -> AnyElement {
 
 fn button(
     id: &'static str,
-    path: Option<&'static str>,
+    glyph: Option<&'static str>,
     area: WindowControlArea,
     theme: &Theme,
     act: fn(&mut Window),
@@ -85,10 +85,9 @@ fn button(
             })
             .on_click(move |_, window, _| act(window))
         })
-        .child(match path {
-            Some(path) => svg()
-                .path(path)
-                .size(px(16.))
+        .child(match glyph {
+            Some(glyph) => icon(glyph)
+                .size(px(11.))
                 .text_color(theme.mist)
                 .when(close, |this| this.group_hover(id, |this| this.text_color(Color::WHITE)))
                 .into_any_element(),

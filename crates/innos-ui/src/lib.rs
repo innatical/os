@@ -1,4 +1,5 @@
 mod account_prompt;
+mod app_icon;
 mod apps;
 mod backdrop;
 mod bar;
@@ -9,12 +10,11 @@ mod data;
 mod desktop;
 mod dock;
 mod errors;
-mod fa_icons {
-    include!(concat!(env!("OUT_DIR"), "/icons.rs"));
-}
-mod glyphs;
+pub mod glass;
 mod home;
 pub mod icon;
+pub mod icon_pack;
+pub mod icon_set;
 mod installer;
 mod jobs;
 mod launch;
@@ -23,6 +23,7 @@ mod lock;
 mod palette;
 mod place;
 pub mod picker;
+mod picture;
 pub mod prefs;
 mod preview;
 pub mod session;
@@ -53,23 +54,45 @@ use gpui::{App, AssetSource, SharedString};
 
 pub use innui::{
     DISPLAY, FONT, MONO, apple, chart, color, context_menu, copy_shortcut, dialog, format, input, mdstyle, measure,
-    menu, motion, parts, poll, select, set_apple, set_keys, shortcut, sticky, super_key, super_shortcut, widgets,
+    menu, motion, parts, poll, select, set_apple, set_keys, shortcut, sticky, super_key, super_shortcut,
 };
+
+/// innui's widgets, with icons that follow the person's icon pack.
+pub mod widgets {
+    use gpui::{Div, ElementId, ParentElement, Stateful, Styled, px};
+    pub use innui::widgets::*;
+
+    pub use crate::icon_set::{icon, icon_at};
+
+    pub fn icon_button(id: impl Into<ElementId>, glyph: &str, theme: &innui::Theme) -> Stateful<Div> {
+        button(id, "", Variant::Ghost, Size::Default, theme)
+            .w(px(36.))
+            .px_0()
+            .child(icon(glyph).size(px(14.)).text_color(theme.foreground))
+    }
+}
+
 pub use bar::{Bar, BarState};
 pub use clipboard::ClipItem;
 pub use desktop::Desktop;
 pub use dock::{
-    Dock, DockDrag, DockEvent, DockIcon, DockState, DockWindow, SearchItem, file_icon, icon_element,
-    image_from_data_url,
+    Dock, DockDrag, DockEvent, DockIcon, DockState, DockWindow, SearchItem, file_icon, file_name, icon_element,
+    image_from_data_url, store_icon,
 };
 pub use icon::{Builtin, Icons};
 pub use launch::{builtins, keep_builtins};
-pub use apps::gallery::GalleryPreview;
+pub use apps::gallery::{GalleryPreview, hide as hide_gallery};
+pub use data::reset as forget_data;
 pub use preview::Preview;
 pub use session::Session;
 pub use standalone::MockWindow;
 pub use theme::{Accent, Theme, Wallpaper};
 pub use wm::take_launch_origin;
+
+/// Where windows go, for something that places them itself.
+pub mod place_windows {
+    pub use crate::wm::{COMPACT, DOCK, GAP, Layout, MIN, RADIUS, TOP, clamp, frame_for, zone_at};
+}
 
 const ASSETS: &[(&str, &[u8])] = &[
     (
@@ -77,83 +100,19 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/logo.svg"),
     ),
     (
-        "icons/magnifying-glass.svg",
-        include_bytes!("../assets/icons/magnifying-glass.svg"),
-    ),
-    (
-        "icons/house.svg",
-        include_bytes!("../assets/icons/house.svg"),
-    ),
-    (
         "icons/ring.svg",
         include_bytes!("../assets/icons/ring.svg"),
-    ),
-    (
-        "icons/window-minimize.svg",
-        include_bytes!("../assets/icons/window-minimize.svg"),
-    ),
-    (
-        "icons/line-search.svg",
-        include_bytes!("../assets/icons/line-search.svg"),
-    ),
-    (
-        "icons/line-arrow-left.svg",
-        include_bytes!("../assets/icons/line-arrow-left.svg"),
-    ),
-    (
-        "icons/line-arrow-right.svg",
-        include_bytes!("../assets/icons/line-arrow-right.svg"),
-    ),
-    (
-        "icons/line-house.svg",
-        include_bytes!("../assets/icons/line-house.svg"),
-    ),
-    (
-        "icons/line-server.svg",
-        include_bytes!("../assets/icons/line-server.svg"),
-    ),
-    (
-        "icons/line-trash.svg",
-        include_bytes!("../assets/icons/line-trash.svg"),
-    ),
-    (
-        "icons/line-lock.svg",
-        include_bytes!("../assets/icons/line-lock.svg"),
-    ),
-    (
-        "icons/line-upload.svg",
-        include_bytes!("../assets/icons/line-upload.svg"),
-    ),
-    (
-        "icons/view-list.svg",
-        include_bytes!("../assets/icons/view-list.svg"),
-    ),
-    (
-        "icons/view-grid.svg",
-        include_bytes!("../assets/icons/view-grid.svg"),
-    ),
-    (
-        "icons/view-columns.svg",
-        include_bytes!("../assets/icons/view-columns.svg"),
-    ),
-    (
-        "icons/window-layout.svg",
-        include_bytes!("../assets/icons/window-layout.svg"),
-    ),
-    (
-        "icons/window-close.svg",
-        include_bytes!("../assets/icons/window-close.svg"),
     ),
 ];
 
 pub struct Assets;
 
-const SOURCE: innui::Assets = innui::Assets { icons: fa_icons::FA, files: ASSETS };
+const SOURCE: innui::Assets = innui::Assets { icons: &[], files: ASSETS };
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        match path.strip_prefix("icons/fa/line-") {
-            Some(name) => SOURCE.load(&format!("icons/line-{name}")),
+        match icon_set::load(path) {
+            Some(svg) => Ok(Some(Cow::Owned(svg))),
             None => SOURCE.load(path),
         }
     }

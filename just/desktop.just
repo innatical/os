@@ -23,6 +23,16 @@ preview server="http://localhost:8090" *args="":
     esac
     cargo run --manifest-path crates/innos-ui/Cargo.toml -p innos-desktop-ui -- "{{server}}" {{args}}
 
+# Open the whole desktop on made-up data with a control panel for apps, sizes and pictures, no server needed
+demo *args:
+    cargo build --quiet --manifest-path crates/innos-ui/Cargo.toml -p innos-demo
+    crates/innos-ui/target/debug/innos-demo live {{args}}
+
+# Save a picture of that desktop without opening a window: just desktop shot files@left secrets@right out.png
+shot *args:
+    cargo build --quiet --manifest-path crates/innos-ui/Cargo.toml -p innos-demo
+    crates/innos-ui/target/debug/innos-demo {{ if args == "" { "help" } else { "shot" } }} {{args}}
+
 # Open one app in its own window: files, store, system, secrets, settings, deploy, terminal or displays. On a Mac it shows the Mac's own files unless you give a server
 app name *args: base2histogram
     #!/usr/bin/env bash

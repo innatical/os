@@ -8,7 +8,9 @@ Your home folder is where you'll spend most of your time. It's at the top of the
 
 Drag files onto a folder to move them, or hold <kbd>Alt</kbd> while you let go to copy them instead. If something with the same name is already there, Files asks whether to replace it, keep both or skip it.
 
-<kbd>Space</kbd> or <kbd>Enter</kbd> opens the file you've selected. Right-click for everything else, like renaming, duplicating and pinning a file to the dock.
+<kbd>Space</kbd> or <kbd>Enter</kbd> opens the file you've selected. Right-click for everything else, like renaming and duplicating.
+
+To keep a file or folder within reach, drag it onto the dock or the home screen. You can also right-click it and choose **Pin to dock** or **Add to home screen**. The file itself stays in its folder.
 
 | Press | To |
 | --- | --- |

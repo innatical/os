@@ -1,0 +1,3 @@
+<clipPath id="page"><path d="M10 26.5C10 12.98 12.48 10.5 26 10.5L38 10.5C51.52 10.5 54 12.98 54 26.5L54 37.5C54 51.02 51.52 53.5 38 53.5L26 53.5C12.48 53.5 10 51.02 10 37.5Z"/></clipPath>
+<g clip-path="url(#page)"><path d="M8 22H56V56H8Z" fill="{main}"/><path d="M8 8H56V22.5H8Z" fill="{back}"/></g>
+<g fill="{ink}" transform="translate(32 28.7) scale(.95)">{day}</g>

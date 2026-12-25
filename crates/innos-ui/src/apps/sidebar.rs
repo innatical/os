@@ -53,9 +53,13 @@ pub fn sidebar_item(
         .child(div().overflow_hidden().text_ellipsis().child(name))
 }
 
-pub const STACK: f32 = 640.0;
+/// Windows narrower than this show their sidebar and page one at a time: the sidebar is at its
+/// narrowest and the page has no more than [`PAGE`] left.
+pub const STACK: f32 = MIN_WIDTH + GAP * 3.0 + PAGE;
+/// The width a page keeps while the sidebar beside it shrinks.
+const PAGE: f32 = 380.0;
 
-pub const MIN_WIDTH: f32 = 176.0;
+const MIN_WIDTH: f32 = 176.0;
 const MAX_WIDTH: f32 = 360.0;
 const WIDTH: f32 = 224.0;
 /// The space on each side of the sidebar, the same as around the sheet.
@@ -65,20 +69,49 @@ pub const OUTSET: f32 = 20.0 - GAP;
 /// Where a window's title starts beside a sidebar, in line with its icons.
 pub const TITLE: f32 = GAP + 14.0;
 
-pub fn width(app: &str, cx: &App) -> f32 {
+fn chosen(app: &str, cx: &App) -> f32 {
     cx.try_global::<Prefs>()
         .and_then(|p| p.sidebars.get(app).copied())
         .unwrap_or(WIDTH)
         .clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
+/// The widest a sidebar can be in a window `window` wide.
+fn room(window: f32) -> f32 {
+    (window - GAP * 3.0 - PAGE).clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+fn room_in(owner: EntityId, cx: &App) -> f32 {
+    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)?.window).map_or(MAX_WIDTH, room)
+}
+
+/// How wide the app's sidebar is: what was chosen, or less when the window is short on space.
+pub fn width(owner: EntityId, app: &str, cx: &App) -> f32 {
+    chosen(app, cx).min(room_in(owner, cx))
+}
+
+/// The width to remember when a sidebar is dragged to `to`. One stopped by the window's size
+/// keeps a wider width chosen earlier, for when there's space again.
+fn dragged(to: f32, room: f32, chosen: f32) -> f32 {
+    if to >= room { chosen.max(room) } else { to.max(MIN_WIDTH) }
+}
+
+#[derive(Clone)]
+struct Drag {
+    owner: EntityId,
+    app: SharedString,
+    grab: Pixels,
+    from: f32,
+    chosen: f32,
+}
+
 #[derive(Default)]
-struct Grip(Option<(SharedString, Pixels, f32)>);
+struct Grip(Option<Drag>);
 
 impl Global for Grip {}
 
 /// A handle filling the gap that starts `left` from the row's content edge, for dragging the sidebar wider.
-pub fn grip(app: impl Into<SharedString>, left: f32, cx: &App) -> AnyElement {
+pub fn grip(owner: EntityId, app: impl Into<SharedString>, left: f32, cx: &App) -> AnyElement {
     let app: SharedString = app.into();
     let dragging = cx.try_global::<Grip>().is_some_and(|g| g.0.is_some());
     div()
@@ -91,7 +124,13 @@ pub fn grip(app: impl Into<SharedString>, left: f32, cx: &App) -> AnyElement {
         .cursor(CursorStyle::ResizeLeftRight)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
-            cx.set_global(Grip(Some((app.clone(), event.position.x, width(&app, cx)))));
+            cx.set_global(Grip(Some(Drag {
+                owner,
+                app: app.clone(),
+                grab: event.position.x,
+                from: width(owner, &app, cx),
+                chosen: chosen(&app, cx),
+            })));
             window.refresh();
         })
         .when(dragging, |el| {
@@ -104,22 +143,23 @@ pub fn grip(app: impl Into<SharedString>, left: f32, cx: &App) -> AnyElement {
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            let Some((app, grab, from)) = cx.try_global::<Grip>().and_then(|g| g.0.clone()) else {
+                            let Some(drag) = cx.try_global::<Grip>().and_then(|g| g.0.clone()) else {
                                 return;
                             };
-                            let to = (from + f32::from(event.position.x - grab)).clamp(MIN_WIDTH, MAX_WIDTH);
-                            prefs::set_sidebar(&app, to, false, cx);
+                            let to = drag.from + f32::from(event.position.x - drag.grab);
+                            let to = dragged(to, room_in(drag.owner, cx), drag.chosen);
+                            prefs::set_sidebar(&drag.app, to, false, cx);
                             window.refresh();
                         });
                         window.on_mouse_event(|_: &MouseUpEvent, phase, window, cx| {
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            let Some((app, ..)) = cx.try_global::<Grip>().and_then(|g| g.0.clone()) else {
+                            let Some(Drag { app, .. }) = cx.try_global::<Grip>().and_then(|g| g.0.clone()) else {
                                 return;
                             };
                             cx.set_global(Grip(None));
-                            prefs::set_sidebar(&app, width(&app, cx), true, cx);
+                            prefs::set_sidebar(&app, chosen(&app, cx), true, cx);
                             window.refresh();
                         });
                     },
@@ -138,6 +178,7 @@ impl Global for Stacks {}
 
 #[derive(Default)]
 struct Stack {
+    window: Option<f32>,
     narrow: bool,
     beside: bool,
     page: Option<SharedString>,
@@ -170,6 +211,7 @@ pub fn retitle(owner: EntityId, title: Option<SharedString>, cx: &mut App) {
 
 pub(crate) fn layout(owner: EntityId, width: f32, scroll: &gpui::ScrollHandle, cx: &mut App) -> Option<SharedString> {
     let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
+    stack.window = Some(width);
     stack.narrow = width < STACK;
     stack.scroll = scroll.clone();
     let page = stack.page.clone().filter(|_| stack.narrow);
@@ -232,6 +274,11 @@ fn mark(owner: EntityId) -> impl IntoElement {
     .size_0()
 }
 
+/// Whether the window is too narrow for its sidebar and page to be side by side.
+pub(crate) fn stacked(owner: EntityId, cx: &App) -> bool {
+    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).is_some_and(|s| s.narrow)
+}
+
 /// Whether a narrow window is showing its sidebar instead of a page.
 pub(crate) fn listing(owner: EntityId, cx: &App) -> bool {
     cx.try_global::<Stacks>()
@@ -262,6 +309,11 @@ pub fn nav_item(
     })
 }
 
+/// The sidebar as a narrow window shows it, in place of the page.
+pub fn list(sidebar: Vec<AnyElement>) -> gpui::Div {
+    div().flex().flex_col().flex_grow(1.).gap_1().ml(px(-14.)).children(sidebar)
+}
+
 pub fn split(
     owner: EntityId,
     app: &str,
@@ -288,14 +340,7 @@ pub fn split_with(
         .and_then(|s| s.0.get(&owner))
         .map_or((false, false), |s| (s.narrow, s.page.is_some()));
     if narrow && !open {
-        return div()
-            .flex()
-            .flex_col()
-            .flex_grow(1.)
-            .gap_1()
-            .ml(px(-14.))
-            .children(sidebar)
-            .into_any_element();
+        return list(sidebar).into_any_element();
     }
     let panel = div()
         .flex()
@@ -308,7 +353,7 @@ pub fn split_with(
     if narrow {
         return div().flex().flex_grow(1.).when(sheet, |el| el.ml(px(-8.))).child(panel).into_any_element();
     }
-    let width = width(app, cx);
+    let width = width(owner, app, cx);
     div()
         .relative()
         .flex()
@@ -324,7 +369,7 @@ pub fn split_with(
             )),
         )
         .child(panel)
-        .child(grip(app.to_owned(), width - OUTSET, cx))
+        .child(grip(owner, app.to_owned(), width - OUTSET, cx))
         .into_any_element()
 }
 
@@ -371,4 +416,24 @@ pub fn heading_button(id: impl Into<SharedString>, glyph: &str, theme: &Theme) -
         .cursor_pointer()
         .hover(move |s| s.bg(lit))
         .child(icon(glyph).size_3().text_color(theme.mist).group_hover(id, move |s| s.text_color(ink)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sidebar_reaches_its_narrowest_before_the_window_stacks() {
+        assert_eq!(room(STACK), MIN_WIDTH);
+        assert_eq!(room(STACK + 20.), MIN_WIDTH + 20.);
+        assert_eq!(room(2000.), MAX_WIDTH);
+    }
+
+    #[test]
+    fn dragging_against_the_windows_limit_keeps_the_chosen_width() {
+        assert_eq!(dragged(210., 200., 300.), 300.);
+        assert_eq!(dragged(210., 200., 180.), 200.);
+        assert_eq!(dragged(190., 200., 300.), 190.);
+        assert_eq!(dragged(50., 200., 300.), MIN_WIDTH);
+    }
 }

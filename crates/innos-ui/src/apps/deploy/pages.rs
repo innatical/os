@@ -617,13 +617,15 @@ impl Pages {
                     .unwrap_or_else(|| "Nothing yet".into()),
             ),
         ];
-        let mut tiles = div().grid().grid_cols(3).gap_x_10().gap_y_6();
+        let mut tiles = div().flex().flex_wrap().gap_x_10().gap_y_6();
         for (label, big, detail) in stats {
             tiles = tiles.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .flex_grow(1.)
+                    .flex_basis(px(150.))
                     .min_w_0()
                     .child(
                         div()

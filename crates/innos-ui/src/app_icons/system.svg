@@ -1,0 +1,4 @@
+<path d="M13.42 44.66A20.5 20.5 0 1 1 50.58 44.66" fill="none" stroke="{far}" stroke-width="7.5" stroke-linecap="round"/>
+<path d="M13.42 44.66A20.5 20.5 0 0 1 44.62 19.85" fill="none" stroke="{main}" stroke-width="7.5" stroke-linecap="round"/>
+<path d="M34.05 37.6L41.54 23.79L29.95 34.4Z" fill="{pale}" stroke="{pale}" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="32" cy="36" r="6" fill="{pale}"/>

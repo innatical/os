@@ -302,7 +302,7 @@ impl Developer {
                     .border_1()
                     .border_color(theme.foreground.alpha(0.1));
                 for (i, app) in apps.into_iter().enumerate() {
-                    let glyph = crate::dock::app_art(&app.name, app.icon.as_deref(), app.icon_style == "glyph", app.hue.as_deref(), 36., theme, cx);
+                    let glyph = crate::dock::icon_element(&crate::dock::native_icon(&app), 36., theme, cx);
                     let gone = app.clone();
                     let this = cx.entity().downgrade();
                     list = list.child(

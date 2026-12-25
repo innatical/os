@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::{
     icon::{Builtin, Icons},
+    icon_pack, icon_set,
     color::Color,
     input::TextInput,
     palette,
@@ -15,7 +16,7 @@ use crate::{
     session::Session,
     theme::{Accent, IconPack, Theme, Wallpaper},
     wallpaper::{self, Served, Upload, wallpaper_svg},
-    widgets::icon,
+    widgets::{Size, Variant, button, icon},
 };
 
 pub(crate) const ACCENTS: [(&str, &str, Accent); 5] = [
@@ -283,6 +284,72 @@ fn color_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Di
     div().flex().flex_col().gap_4().child(chips).children(more)
 }
 
+const SAMPLES: [&str; 9] =
+    ["house", "folder", "bell", "gear", "lock", "calendar", "envelope", "wifi", "magnifying-glass"];
+
+fn interface_icons(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Div {
+    let row = |solid: bool| {
+        div().flex().justify_between().children(SAMPLES.map(|name| {
+            let name = if solid { format!("solid-{name}") } else { name.to_owned() };
+            icon(&name).size(px(22.)).text_color(theme.foreground)
+        }))
+    };
+    let samples = div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .p_5()
+        .rounded_2xl()
+        .border_1()
+        .border_color(theme.foreground.alpha(0.1))
+        .child(row(false))
+        .child(row(true));
+    let pack = icon_set::pack();
+    let detail = match &pack {
+        Some(pack) if pack.author.is_empty() => pack.name.clone(),
+        Some(pack) => format!("{} by {}", pack.name, pack.author),
+        None => "innatical's own. You can use a pack somebody else has made.".into(),
+    };
+    let can_choose = icon_pack::can_choose(cx);
+    let buttons = div()
+        .flex()
+        .flex_none()
+        .gap_2()
+        .when(look.icon_pack.is_some(), |el| {
+            el.child(
+                button("remove-pack", "Remove", Variant::Ghost, Size::Small, theme)
+                    .on_click(|_, _, cx| icon_pack::forget(cx)),
+            )
+        })
+        .when(can_choose, |el| {
+            el.child(
+                button("choose-pack", "Choose…", Variant::Secondary, Size::Small, theme)
+                    .on_click(|_, _, cx| icon_pack::choose(cx)),
+            )
+        });
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(heading("Icons"))
+        .child(samples)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child("Icon pack"))
+                        .child(div().text_size(px(14.)).text_color(theme.mist).child(detail)),
+                )
+                .child(buttons),
+        )
+        .children(icon_pack::problem(cx).map(|p| div().text_size(px(14.)).text_color(theme.destructive).child(p)))
+}
+
 pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     let prefs = cx.global::<Prefs>();
     let look = prefs.look.clone();
@@ -450,13 +517,14 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
         .child(walls)
         .children(problem.map(|p| div().text_size(px(14.)).text_color(theme.destructive).child(p)));
 
+    let icons = interface_icons(&look, theme, cx);
     let mut packs = div().flex().flex_col().gap_2();
     for (id, name, pack) in PACKS {
         let current = IconPack::named(&look.icons) == pack;
         let hover = theme.foreground.alpha(0.3);
         let mut preview = div().flex().gap_2();
         for app in Builtin::ALL {
-            let image = cx.global_mut::<Icons>().packed(app, theme, false, pack);
+            let image = cx.global_mut::<Icons>().packed(app, theme, pack);
             preview = preview.child(img(image).size(px(40. + 10.)).m(px(-5.)));
         }
         packs = packs.child(
@@ -520,5 +588,6 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                 .child(heading("App icons"))
                 .child(packs),
         )
+        .child(icons)
         .into_any_element()
 }

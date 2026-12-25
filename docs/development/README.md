@@ -93,6 +93,8 @@ You can work on most of the interface without leaving your computer, and use a V
 
 | Command | What you get |
 | --- | --- |
+| `just desktop demo` | An app that runs the whole desktop on made-up data at a fixed screen size, zoomed to fit the window. Its sidebar changes the size, look and open apps, and saves pictures. |
+| `just desktop shot files@left secrets@right out.png` | The same desktop as a picture, without opening a window. Run it with nothing after it to see its options. |
 | `just desktop preview` | The desktop UI in a window on a Mac |
 | `just desktop app files` | One app in its own window. On a Mac, it shows the Mac's own files. |
 | `just desktop app manual#backups` | The manual, open at a page |
@@ -107,7 +109,12 @@ You can work on most of the interface without leaving your computer, and use a V
 | `just desktop push [host]`, `just desktop pc-logs [host]` | Your checkout on a PC running a dev stick, and that PC's journal |
 | `just desktop vmtest [names]` | Tests of the encrypted boot chain in QEMU |
 
-Builds use Font Awesome Pro when `FONTAWESOME_PACKAGE_TOKEN` is set, and the free icons otherwise. [Building images and testing on a PC](image.md) goes through the VM and the stick step by step.
+The demo stands in for the compositor. The bar, the home screen and every app draw in windows of their own, and the demo places, frames and animates them and handles the desktop's shortcuts, so what you see is close to a real computer. It uses the compositor's sizes but not its code, so check changes to the compositor itself on a VM or a PC.
+The store in the demo is the real one, fetched once a day. You choose which of its apps are installed in the sidebar, or with `--installed`. If the [store's repo](https://github.com/innatical/apps) is checked out next to this one, its icons and downloaded apps show before they're published. `--offline` uses a few made-up apps instead.
+
+The rest of the demo's data is in `crates/innos-demo/data`. A picture ends by listing any requests it had no data for, which is where to look when a page in it says it couldn't load.
+
+[Icons and icon packs](icons.md) covers drawing icons for the interface. [Building images and testing on a PC](image.md) goes through the VM and the stick step by step.
 
 ## Writing the manual
 

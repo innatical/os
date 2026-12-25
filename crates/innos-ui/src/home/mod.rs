@@ -1,6 +1,7 @@
+pub mod files;
 mod grid;
 
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 
 use web_time::Instant;
 
@@ -11,9 +12,10 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
+use files::Kept;
 use grid::{
-    Chosen, Grid, Layout, Placed, SIZES, Size, arrange, bottom, columns, first_free, on_top, put,
-    reading_order, span, spots_for, to_spots,
+    Chosen, Grid, Layout, Placed, SIZES, Size, arrange, bottom, columns, first_free, nearest, on_top,
+    put, reading_order, span, spots_for, to_spots,
 };
 
 use crate::{
@@ -111,7 +113,7 @@ fn def_icon(def: &Def, theme: &Theme, cx: &mut App) -> AnyElement {
         Widget::Greeting => icon("sun").size(px(16.)).text_color(theme.primary).into_any_element(),
         Widget::Storage => icon("hard-drive").size(px(16.)).text_color(theme.primary).into_any_element(),
         Widget::System => icon("microchip").size(px(16.)).text_color(theme.primary).into_any_element(),
-        Widget::Native { app, .. } => crate::dock::app_art(&app.name, app.icon.as_deref(), app.icon_style == "glyph", app.hue.as_deref(), 20., theme, cx),
+        Widget::Native { app, .. } => icon_element(&crate::dock::native_icon(app), 20., theme, cx),
     }
 }
 
@@ -129,7 +131,7 @@ pub type OnGo = Rc<dyn Fn(Go, &mut Window, &mut App)>;
 
 /// Has a window opened from a launcher grow out of its icon.
 fn launching(go: &Go, key: &str, icons: &std::cell::RefCell<HashMap<String, gpui::Bounds<Pixels>>>, cx: &mut App) {
-    if let (Go::Window(_), Some(bounds)) = (go, icons.borrow().get(key)) {
+    if let (Go::Window(_) | Go::File(_), Some(bounds)) = (go, icons.borrow().get(key)) {
         crate::wm::launch_from(*bounds, cx);
     }
 }
@@ -156,6 +158,10 @@ pub struct HomeScreen {
     /// Where each launcher's icon is drawn, so the window it opens can grow out of it.
     icons: Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<Pixels>>>>,
     greeting: Entity<crate::greeting::Greeting>,
+    /// The grid as last drawn, and where, for placing files that are dropped on it.
+    grid: Grid,
+    area: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    pictures: files::Pictures,
 }
 
 impl HomeScreen {
@@ -164,6 +170,8 @@ impl HomeScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         launch::watch(cx);
+        let this = cx.entity().downgrade();
+        cx.set_global(files::Current(this));
         data::watch::<data::HomeLayout, _>(cx);
         let system = data::watch::<data::System, _>(cx);
         cx.observe(&system, |this: &mut Self, system, cx| {
@@ -200,7 +208,27 @@ impl HomeScreen {
             landing: None,
             icons: Rc::default(),
             greeting: cx.new(crate::greeting::Greeting::new),
+            grid: Grid::new(6, 6),
+            area: Rc::default(),
+            pictures: files::Pictures::new(cx),
         }
+    }
+
+    /// Everything that opens from the home screen: apps, then the files kept on it.
+    fn launchers(&mut self, cx: &mut App) -> Vec<Launcher> {
+        let mut all = launch::launchers(cx);
+        for file in self.layout(cx).files {
+            all.push(Launcher {
+                key: file.id().into(),
+                name: crate::dock::file_name(&file.path),
+                icon: crate::dock::file_icon(&file.path, &file.mime),
+                dim: false,
+                badge: 0,
+                job: None,
+                kind: launch::Kind::File(file),
+            });
+        }
+        all
     }
 
     pub fn set_nvidia(&mut self, nvidia: bool, cx: &mut Context<Self>) {
@@ -231,7 +259,7 @@ impl HomeScreen {
     fn menu_items(&mut self, target: Option<String>, window: &Window, cx: &mut Context<Self>) -> Vec<Item> {
         let this = cx.entity().downgrade();
         let grid = self.grid(window);
-        let launchers = launch::launchers(cx);
+        let launchers = self.launchers(cx);
         let settled = self.settled(&launchers, grid, cx);
         let sizes: HashMap<String, Size> = self.chosen(cx).into_iter().map(|c| (c.id, c.size)).collect();
         let by_key: HashMap<String, Launcher> =
@@ -262,12 +290,35 @@ impl HomeScreen {
                                 }));
                             }
                         }
+                        if let launch::Kind::File(file) = &launcher.kind {
+                            let (on_go, path) = (self.on_go.clone(), file.path.clone());
+                            items.push(item("Show in Files", move |window, cx| {
+                                on_go(Go::Files(format!("reveal:{path}")), window, cx)
+                            }));
+                            if crate::compositor::present(cx) {
+                                let pin = serde_json::json!({ "kind": "file", "path": file.path });
+                                items.push(item("Pin to dock", move |_, cx| {
+                                    crate::compositor::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx)
+                                }));
+                            }
+                        }
                         items.push(Item::Separator);
                     }
-                    let this = this.clone();
-                    items.push(item("Edit home screen", move |_, cx| {
-                        let _ = this.update(cx, |this, cx| this.set_editing(true, cx));
-                    }));
+                    if !self.editing {
+                        let this = this.clone();
+                        items.push(item("Edit home screen", move |_, cx| {
+                            let _ = this.update(cx, |this, cx| this.set_editing(true, cx));
+                        }));
+                    }
+                    if let Some(launch::Kind::File(file)) = by_key.get(id).map(|l| &l.kind) {
+                        let path = file.path.clone();
+                        items.push(
+                            item("Remove from home screen", move |_, cx| {
+                                let _ = this.update(cx, |this, cx| this.unkeep(std::slice::from_ref(&path), cx));
+                            })
+                            .destructive(),
+                        );
+                    }
                     items
                 }
                 None => {
@@ -342,6 +393,69 @@ impl HomeScreen {
         layout.widgets = Some(widgets.unwrap_or_else(|| self.chosen(cx)));
         layout.greeted = true;
         layout.spots.insert(grid.band.to_string(), to_spots(&placed, grid));
+        self.save(layout, cx);
+    }
+
+    fn change(&mut self, change: impl FnOnce(&mut Layout), cx: &mut Context<Self>) {
+        if data::query_ref::<data::HomeLayout>(cx).is_none() {
+            return;
+        }
+        let before = self.layout(cx);
+        let mut after = before.clone();
+        change(&mut after);
+        if after != before {
+            self.save(after, cx);
+        }
+    }
+
+    fn unkeep(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        self.change(
+            |layout| {
+                for path in paths {
+                    let id = Kept { path: path.clone(), mime: String::new() }.id();
+                    layout.files.retain(|f| f.path != *path);
+                    for spots in layout.spots.values_mut() {
+                        spots.remove(&id);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Puts files near `at` or in the first open space, moving the ones already here only when there's an `at`.
+    fn keep(&mut self, files: Vec<Kept>, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        if files.is_empty() || data::query_ref::<data::HomeLayout>(cx).is_none() {
+            return;
+        }
+        let grid = self.grid;
+        let launchers = self.launchers(cx);
+        let mut placed = self.settled(&launchers, grid, cx);
+        let (_, pitch_x, pitch_y) = self.pitch(grid);
+        let cell = at.zip(self.area.get()).map(|(at, area)| {
+            let across = f32::from(at.x - area.origin.x) / pitch_x;
+            let down = f32::from(at.y - area.origin.y) / pitch_y;
+            (across.floor() as i32, down.floor().max(0.) as i32)
+        });
+        let mut layout = self.layout(cx);
+        for file in files {
+            let id = file.id();
+            match layout.files.iter().position(|f| f.path == file.path) {
+                Some(_) if cell.is_none() => continue,
+                Some(_) => placed.retain(|p| p.id != id),
+                None => layout.files.push(file),
+            }
+            let spot = match cell {
+                Some((x, y)) => nearest(&placed, &Placed { id, w: 1, h: 1, x, y }, grid),
+                None => first_free(&placed, &id, 1, 1, grid),
+            };
+            placed.push(spot);
+        }
+        self.saved = Some(layout);
+        self.commit(placed, None, grid, cx);
+    }
+
+    fn save(&mut self, layout: Layout, cx: &mut Context<Self>) {
         self.saved = Some(layout.clone());
         let value = serde_json::to_value(&layout).unwrap_or_default();
         data::set::<data::HomeLayout>(value.clone(), cx);
@@ -521,7 +635,7 @@ impl HomeScreen {
 
     pub fn add(&mut self, widget: &str, window: &Window, cx: &mut Context<Self>) {
         let grid = self.grid(window);
-        let launchers = launch::launchers(cx);
+        let launchers = self.launchers(cx);
         let settled = self.settled(&launchers, grid, cx);
         let sizes = def(widget, cx).map(|d| d.sizes).unwrap_or_default();
         let size = if sizes.contains(&Size::Medium) { Size::Medium } else { sizes.first().copied().unwrap_or(Size::Medium) };
@@ -595,7 +709,7 @@ impl HomeScreen {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.mist)
                         .cursor_pointer()
-                        .child(crate::dock::app_art(&app.name, app.icon.as_deref(), app.icon_style == "glyph", app.hue.as_deref(), 20., theme, cx))
+                        .child(icon_element(&crate::dock::native_icon(app), 20., theme, cx))
                         .child(def(id, cx).map(|d| d.title).unwrap_or_default())
                         .on_click(move |_, window, cx| on_go(Go::Window(open_key.clone().into()), window, cx)),
                 )
@@ -606,9 +720,13 @@ impl HomeScreen {
 
     fn launcher(&self, launcher: &Launcher, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let (icons, key) = (self.icons.clone(), launcher.key.to_string());
+        let picture = match &launcher.kind {
+            launch::Kind::File(file) => self.picture(file, theme, cx),
+            _ => None,
+        };
         let mut tile = div()
             .relative()
-            .child(icon_element(&launcher.icon, ICON, theme, cx))
+            .child(picture.unwrap_or_else(|| icon_element(&launcher.icon, ICON, theme, cx)))
             .child(
                 gpui::canvas(|_, _, _| {}, move |bounds, _, _, _| {
                     icons.borrow_mut().insert(key.clone(), bounds);
@@ -1012,8 +1130,10 @@ impl Render for HomeScreen {
         }
         self.check_hold(window, cx);
         let grid = self.grid(window);
-        let launchers = launch::launchers(cx);
-        let ready = data::query::<data::HomeLayout>(cx).read(cx).data.is_some()
+        self.grid = grid;
+        self.follow_pictures(cx);
+        let launchers = self.launchers(cx);
+        let ready=data::query::<data::HomeLayout>(cx).read(cx).data.is_some()
             || data::query::<data::HomeLayout>(cx).read(cx).error.is_some();
         let settled = self.settled(&launchers, grid, cx);
         let placed = if !ready {
@@ -1042,7 +1162,8 @@ impl Render for HomeScreen {
             .relative()
             .mx_auto()
             .w(px((grid.cols as f32 * pitch_x - GAP_X).max(col)))
-            .h(px(height));
+            .h(px(height))
+            .child(crate::wm::track_bounds(self.area.clone()));
         if editing {
             for i in 0..rows * grid.cols {
                 let (left, top, w, h) = self.rect(
@@ -1165,6 +1286,8 @@ impl Render for HomeScreen {
                         launching(&go, &target.key, &icons, cx);
                         on_go(go, window, cx);
                     }));
+                } else if matches!(launcher.kind, launch::Kind::File(_)) {
+                    piece = piece.child(self.options(&id, &theme, cx));
                 }
             } else if p.id == GREETING {
                 piece = piece
@@ -1268,6 +1391,9 @@ impl Render for HomeScreen {
                 cx.listener(move |this, _, _, cx| this.drop(grid, cx)),
             )
             .context_menu(context_menu::items(cx, |this, _, window, cx| this.menu_items(None, window, cx)))
+            .on_drop(cx.listener(|this, dragged: &crate::apps::files::Dragged, window, cx| {
+                this.keep(dragged.keep.clone(), Some(window.mouse_position()), cx)
+            }))
             .child(
                 div()
                     .w_full()

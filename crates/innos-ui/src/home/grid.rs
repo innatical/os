@@ -40,6 +40,8 @@ pub struct Layout {
     #[serde(default)]
     pub widgets: Option<Vec<Chosen>>,
     #[serde(default)]
+    pub files: Vec<super::files::Kept>,
+    #[serde(default)]
     pub spots: BTreeMap<String, Spots>,
     #[serde(default)]
     pub greeted: bool,
@@ -110,7 +112,7 @@ pub fn first_free(placed: &[Placed], id: &str, w: i32, h: i32, grid: Grid) -> Pl
     }
 }
 
-fn nearest(placed: &[Placed], b: &Placed, grid: Grid) -> Placed {
+pub fn nearest(placed: &[Placed], b: &Placed, grid: Grid) -> Placed {
     let mut best = None;
     let mut distance = i32::MAX;
     for y in 0..=bottom(placed) + b.h {

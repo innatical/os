@@ -1,0 +1,117 @@
+{
+  "/home": {},
+  "/jobs": [],
+  "/cluster": { "cluster": null },
+  "/backups": [],
+  "/keyring": { "person": "sam", "keyring": null, "linked": false },
+  "/found": { "found": [] },
+  "/alerts": { "alerts": [], "unreachable": [] },
+  "/account": { "user": "sam", "accounts": [{ "name": "sam", "full_name": "Sam Rivera" }], "suggested": "sam", "has_password": true },
+  "/account/innatical-id": { "linked": false, "cloud": false },
+  "/cloud/account": { "account": null, "sign_in": null },
+  "/locked": [],
+  "/linux/services": [],
+  "/dev/tokens": [],
+  "/remote": { "local": true, "link": null },
+  "/tailscale": { "on": false, "phase": "off", "login_url": null, "ip": null, "name": null, "problem": null },
+  "/update": { "version": "1.0.0", "supported": true, "channel": "ga", "available": null, "state": "idle", "target": null, "detail": null },
+  "/machine": { "timezone": "Europe/London", "hostname": "studio", "keyboard": "us", "timezones": ["America/New_York", "Asia/Tokyo", "Europe/London"] },
+  "/system": {
+    "version": "1.0.0", "hostname": "studio", "os": "innaticalOS", "arch": "x86_64", "uptime": 273600, "cpu_cores": 16, "cpu_percent": 18.5,
+    "memory": { "used": 13400000000, "total": 32000000000 }, "disk": { "used": 412000000000, "total": 1000000000000 }
+  },
+  "/people": {
+    "cloud": false,
+    "people": [
+      { "id": "1", "name": "sam", "role": "admin", "account": "sam", "owner": true, "me": true },
+      { "id": "2", "name": "robin", "role": "member", "account": "robin" }
+    ]
+  },
+  "/stats/processes": {
+    "total": 214,
+    "processes": [
+      { "pid": 2104, "parent": 1, "name": "firefox", "cpu": 14.2, "memory": 1840000000, "read": 120000, "write": 48000, "runtime": 8200, "app": null },
+      { "pid": 1022, "parent": 1, "name": "innos-desktop", "cpu": 3.1, "memory": 310000000, "read": 0, "write": 0, "runtime": 273000, "app": null },
+      { "pid": 3310, "parent": 1, "name": "blender", "cpu": 42.8, "memory": 3900000000, "read": 2400000, "write": 910000, "runtime": 3100, "app": null },
+      { "pid": 988, "parent": 1, "name": "innos", "cpu": 0.6, "memory": 92000000, "read": 0, "write": 12000, "runtime": 273500, "app": null }
+    ]
+  },
+  "/secrets": {
+    "protection": "tpm", "holder": null,
+    "vaults": [
+      { "which": "personal", "exists": true, "unlocked": true, "secrets": 3, "recovering": null },
+      { "which": "server", "exists": true, "unlocked": true, "secrets": 1, "recovering": null }
+    ]
+  },
+  "/secrets/personal": [
+    { "id": "wifi", "name": "Studio Wi-Fi", "note": "The 5 GHz network", "updated_at": "@-864000" },
+    { "id": "printer", "name": "Printer PIN", "note": "", "updated_at": "@-2592000" },
+    { "id": "alarm", "name": "Alarm code", "note": "Changes every spring", "updated_at": "@-172800" }
+  ],
+  "/secrets/personal/wifi": { "name": "Studio Wi-Fi", "value": "example-password", "note": "The 5 GHz network" },
+  "/secrets/personal/printer": { "name": "Printer PIN", "value": "0000", "note": "" },
+  "/secrets/personal/alarm": { "name": "Alarm code", "value": "0000", "note": "Changes every spring" },
+  "/secrets/server": [{ "id": "db", "name": "DB_PASSWORD", "note": "", "updated_at": "@-604800" }],
+  "/secrets/server/db": { "name": "DB_PASSWORD", "value": "example-password", "note": "" },
+  "/store/services": {
+    "services": [
+      { "id": "home-assistant", "name": "Home Assistant", "tagline": "Run your smart home", "category": "Smart home", "website": null, "hue": "#18bcf2", "compose": "", "web_port": 8123 },
+      { "id": "jellyfin", "name": "Jellyfin", "tagline": "Stream your own films and music", "category": "Media", "website": null, "hue": "#a35ac4", "compose": "", "web_port": 8096 }
+    ]
+  },
+  "/store/desktop": {
+    "linux": [
+      { "id": "org.mozilla.firefox", "name": "Firefox", "tagline": "A fast, private browser", "category": "Internet", "developer": "Mozilla", "verified": true },
+      { "id": "org.blender.Blender", "name": "Blender", "tagline": "Model, animate and render in 3D", "category": "Creative", "developer": "Blender Foundation", "verified": true },
+      { "id": "org.videolan.VLC", "name": "VLC", "tagline": "Plays almost any video", "category": "Media", "developer": "VideoLAN", "verified": true },
+      { "id": "org.inkscape.Inkscape", "name": "Inkscape", "tagline": "Draw vector graphics", "category": "Creative", "developer": "Inkscape", "verified": true },
+      { "id": "org.libreoffice.LibreOffice", "name": "LibreOffice", "tagline": "Documents, sheets and slides", "category": "Work", "developer": "The Document Foundation", "verified": true },
+      { "id": "org.audacityteam.Audacity", "name": "Audacity", "tagline": "Record and edit sound", "category": "Creative", "developer": "Audacity", "verified": true }
+    ],
+    "linux_discover": {
+      "feature": { "flatpak": "org.blender.Blender", "kicker": "Creative", "headline": "Make something in 3D", "blurb": "Model, animate and render with Blender." },
+      "collections": [{ "title": "Good to start with", "flatpaks": ["org.mozilla.firefox", "org.videolan.VLC", "org.libreoffice.LibreOffice", "org.inkscape.Inkscape"] }],
+      "start": ["org.mozilla.firefox", "org.videolan.VLC", "org.libreoffice.LibreOffice"]
+    }
+  },
+  "/files/places": { "home": "home/sam", "disks": [] },
+  "/files/usage": { "used": 412000000000, "total": 1000000000000, "free": 588000000000 },
+  "/files/trash": [
+    { "id": "1", "name": "Old draft.md", "path": "home/sam/Documents/Old draft.md", "kind": "file", "size": 4100, "deleted_at": "@-86400" }
+  ],
+  "folders": {
+    "": [{ "name": "home", "kind": "folder" }, { "name": "etc", "kind": "folder" }, { "name": "srv", "kind": "folder" }],
+    "home": [{ "name": "sam", "kind": "folder" }],
+    "home/sam": [
+      { "name": "Documents", "kind": "folder", "modified": "@-7200" },
+      { "name": "Downloads", "kind": "folder", "modified": "@-3600" },
+      { "name": "Music", "kind": "folder", "modified": "@-864000" },
+      { "name": "Pictures", "kind": "folder", "modified": "@-172800" },
+      { "name": "Projects", "kind": "folder", "modified": "@-5400" },
+      { "name": "Videos", "kind": "folder", "modified": "@-2592000" },
+      { "name": "Packing list.txt", "kind": "file", "size": 640, "type": "text/plain", "modified": "@-10800" }
+    ],
+    "home/sam/Documents": [
+      { "name": "Recipes", "kind": "folder", "modified": "@-604800" },
+      { "name": "Garden plan.pdf", "kind": "file", "size": 2480000, "type": "application/pdf", "modified": "@-259200" },
+      { "name": "Budget.ods", "kind": "file", "size": 48200, "type": "application/vnd.oasis.opendocument.spreadsheet", "modified": "@-86400" },
+      { "name": "Letter to the council.odt", "kind": "file", "size": 31800, "type": "application/vnd.oasis.opendocument.text", "modified": "@-7200" }
+    ],
+    "home/sam/Documents/Recipes": [
+      { "name": "Flatbread.md", "kind": "file", "size": 1200, "type": "text/markdown", "modified": "@-604800" },
+      { "name": "Tomato soup.md", "kind": "file", "size": 980, "type": "text/markdown", "modified": "@-1209600" }
+    ],
+    "home/sam/Downloads": [
+      { "name": "Field recordings.zip", "kind": "file", "size": 184000000, "type": "application/zip", "modified": "@-3600" },
+      { "name": "Train ticket.pdf", "kind": "file", "size": 92000, "type": "application/pdf", "modified": "@-90000" }
+    ],
+    "home/sam/Pictures": [
+      { "name": "Lake at dusk.png", "kind": "file", "size": 1840000, "type": "image/png", "modified": "@-172800" },
+      { "name": "Ridge portrait.png", "kind": "file", "size": 1320000, "type": "image/png", "modified": "@-259200" }
+    ],
+    "home/sam/Projects": [
+      { "name": "website", "kind": "folder", "modified": "@-5400" },
+      { "name": "bird-counter", "kind": "folder", "modified": "@-432000" }
+    ]
+  }
+}

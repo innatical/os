@@ -46,12 +46,7 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
         let app = crate::data::query_ref::<crate::data::Native>(cx)?
             .into_iter()
             .find(|a| a.id == id)?;
-        let icon = DockIcon::App {
-            name: app.name.clone().into(),
-            image: app.icon.clone().map(Into::into),
-            glyph: app.icon_style == "glyph",
-            hue: app.hue.clone().map(Into::into),
-        };
+        let icon = crate::dock::native_icon(&app);
         let title = app.name.clone().into();
         let route = route.to_owned();
         let (view, tools) = native::open(app, route, cx);

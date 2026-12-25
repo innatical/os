@@ -1,16 +1,18 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnimationExt, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, SharedString,
+    AnimationExt, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder, px,
 };
+use innos_desktop_protocol::Backdrop;
 
 use crate::{
     apps::settings::kit::pill_slider,
     color::Color,
     dialog::{self, Dialogs},
+    glass::{Glass, Pane},
     menu::{self, Item},
     motion::{self, Change},
     parts::{display, tabular},
@@ -22,10 +24,10 @@ use crate::{
 pub const WIDTH: f32 = 380.;
 pub const LEFT: f32 = 28.;
 /// How far from the left edge the blur behind is at full strength, and where it has faded out.
-pub const BLUR_SOLID: f32 = 412.;
-pub const BLUR_GONE: f32 = 520.;
-pub const BLUR: f32 = 18.;
-pub const SATURATE: f32 = 1.2;
+const BLUR_SOLID: f32 = 412.;
+const BLUR_GONE: f32 = 520.;
+const BLUR: f32 = 18.;
+const SATURATE: f32 = 1.2;
 const TINT_SOLID: f32 = 400.;
 const TINT_GONE: f32 = 540.;
 const TOP: f32 = 52.;
@@ -99,8 +101,7 @@ pub struct ControlCenter {
     sent: f32,
     sent_brightness: f32,
     ticking: Option<gpui::Task<()>>,
-    on_blur: Option<Rc<dyn Fn(Option<Bounds<Pixels>>, &mut App)>>,
-    blurring: Option<Bounds<Pixels>>,
+    glass: Glass,
     menu: bool,
     windows: Option<bool>,
     dialogs: Option<Entity<Dialogs>>,
@@ -116,26 +117,16 @@ impl ControlCenter {
             sent: -1.,
             sent_brightness: -1.,
             ticking: None,
-            on_blur: None,
-            blurring: None,
+            glass: Glass::default(),
             menu: false,
             windows: None,
             dialogs: None,
         }
     }
 
-    /// Says where what's behind should be blurred, in this window's pixels, whenever that changes.
-    pub fn on_blur(&mut self, report: impl Fn(Option<Bounds<Pixels>>, &mut App) + 'static) {
-        self.on_blur = Some(Rc::new(report));
-    }
-
-    fn blur(&mut self, wanted: Option<Bounds<Pixels>>, cx: &mut App) {
-        if wanted != self.blurring {
-            self.blurring = wanted;
-            if let Some(report) = self.on_blur.clone() {
-                report(wanted, cx);
-            }
-        }
+    /// Leaves blurring what's behind to whoever puts this window on screen.
+    pub fn on_blur(&mut self, report: impl Fn(Vec<Backdrop>, &mut App) + 'static) {
+        self.glass.report(report);
     }
 
     pub fn set_state(&mut self, state: ControlState, cx: &mut Context<Self>) {
@@ -602,10 +593,10 @@ impl Render for ControlCenter {
         let theme = *cx.global::<Theme>();
         let open = self.state.open;
         self.opened.track(open);
+        self.glass.begin();
         if !open {
             self.ticking = None;
-            self.blur(None, cx);
-            return div().size_full().into_any_element();
+            return div().size_full().children(self.glass.end()).into_any_element();
         }
         if self.ticking.is_none() {
             self.ticking = Some(cx.spawn(async move |this, cx| {
@@ -624,8 +615,6 @@ impl Render for ControlCenter {
         }
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
-        let reach = BLUR_GONE.min(width);
-        self.blur(Some(Bounds::new(point(px(0.), px(0.)), gpui::size(px(reach), viewport.height))), cx);
         let tint = theme.background.alpha(if theme.dark { 0.30 } else { 0.26 });
         let reach = TINT_GONE.min(width);
         let veil = div()
@@ -639,24 +628,14 @@ impl Render for ControlCenter {
                 linear_color_stop(tint.alpha(0.), 0.),
                 linear_color_stop(tint, (reach - TINT_SOLID) / reach),
             ));
-        let backdrop = self.on_blur.is_none().then(|| {
-            let fade = BLUR_GONE - BLUR_SOLID;
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(BLUR_GONE.min(width)))
-                .child(
-                    gpui::canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            window.paint_backdrop_blur_faded(bounds, gpui::Corners::default(), px(BLUR), px(0.), px(-fade))
-                        },
-                    )
-                    .size_full(),
-                )
-        });
+        let pane = Pane { saturate: SATURATE, fade_right: BLUR_GONE - BLUR_SOLID, ..Pane::new(BLUR, 0.) };
+        let backdrop = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(BLUR_GONE.min(width)))
+            .child(self.glass.pane(pane, || 1.));
         let column = div()
             .id("control-center")
             .absolute()
@@ -710,10 +689,12 @@ impl Render for ControlCenter {
             .id("control-backdrop")
             .size_full()
             .relative()
+            .when_some(dialogs, |el, dialogs| el.capture_any_mouse_down(move |_, _, cx| dialog::register(&dialogs, cx)))
             .track_focus(&focus)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.emit(ControlEvent::Close, window, cx)))
-            .children(backdrop)
+            .child(backdrop)
+            .children(self.glass.end())
             .child(veil)
             .child(column)
             .children(menu)

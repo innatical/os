@@ -142,8 +142,10 @@ pub fn adopt_look(look: LookPrefs, cx: &mut App) {
         prefs.mode = mode;
         (prefs.store)(MODE_KEY, Some(mode.name().into()));
     }
+    let pack = look.icon_pack.clone();
     prefs.look = look;
     apply(cx);
+    crate::icon_pack::show(pack, cx);
     if redraw {
         cx.refresh_windows();
     }

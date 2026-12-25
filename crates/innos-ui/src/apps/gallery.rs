@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -15,7 +17,7 @@ use crate::{
     color::Color,
     FONT, context_menu,
     dialog::{self, Dialogs},
-    fa_icons::FA,
+    icon_set,
     menu,
     parts::{big, display, facts, label, link, meter, pending, pills, problem, qr, section},
     select::Select,
@@ -27,8 +29,15 @@ use crate::{
 pub const KEY: &str = "gallery";
 pub const NAME: &str = "UI Gallery";
 
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
 pub fn enabled() -> bool {
-    cfg!(debug_assertions) || option_env!("INNOS_GALLERY").is_some()
+    (cfg!(debug_assertions) || option_env!("INNOS_GALLERY").is_some()) && !HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Leaves the gallery out of debug builds too, so they look like a release.
+pub fn hide() {
+    HIDDEN.store(true, Ordering::Relaxed);
 }
 
 pub fn dock_icon() -> crate::dock::DockIcon {
@@ -645,7 +654,7 @@ impl Gallery {
     fn icons(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let query = self.filter.read(cx).value().to_lowercase();
         let mut grid = div().grid().grid_cols(4).gap_2();
-        for (name, _) in FA.iter().filter(|(n, _)| n.contains(query.as_str())) {
+        for name in icon_set::names().into_iter().filter(|name| name.contains(query.as_str())) {
             grid = grid.child(
                 div()
                     .flex()
@@ -654,13 +663,13 @@ impl Gallery {
                     .p_2()
                     .rounded_xl()
                     .min_w_0()
-                    .child(icon(name).size_4().flex_none().text_color(theme.foreground))
-                    .child(div().text_size(px(13.)).text_color(theme.mist).truncate().child(*name)),
+                    .child(icon(&name).size_4().flex_none().text_color(theme.foreground))
+                    .child(div().text_size(px(13.)).text_color(theme.mist).truncate().child(name)),
             );
         }
         page(
             "Icons",
-            "Font Awesome glyphs listed in fa.txt",
+            "From icons.txt and solid.txt. icon_at draws them at any thickness",
             vec![div().max_w(px(320.)).child(self.filter.clone()).into_any_element(), grid.into_any_element()],
             theme,
         )

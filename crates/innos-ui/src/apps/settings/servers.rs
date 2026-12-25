@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use api::{ApiError, Cluster, ClusterServer, ClusterState, ServerLabels};
+use api::{ApiError, Cluster, ClusterServer, ClusterState, ServerLabels, Staying};
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
@@ -66,6 +66,7 @@ fn input(cx: &mut Context<Servers>, placeholder: &'static str, mono: bool) -> En
 
 pub struct Servers {
     state: Option<Result<ClusterState, ApiError>>,
+    staying: BTreeMap<String, Vec<Staying>>,
     token: Option<Result<String, ApiError>>,
     show_join: bool,
     name: Entity<TextInput>,
@@ -87,6 +88,15 @@ fn written(labels: &BTreeMap<String, String>) -> String {
     each.collect::<Vec<_>>().join(", ")
 }
 
+fn left(staying: &[Staying], theme: &Theme) -> gpui::Div {
+    let lines = staying.iter().map(|s| hint(format!("{}: {}", s.service, s.why), theme));
+    let title = match staying.is_empty() {
+        true => "It's empty, so you can turn it off or remove it.",
+        false => "Still on it:",
+    };
+    div().flex().flex_col().gap_1().px_4().pb_4().child(hint(title, theme)).children(lines)
+}
+
 /// Anything that isn't `name=value` is kept as a name without a value, so the server can refuse it.
 fn read_labels(text: &str) -> BTreeMap<String, String> {
     text.split([',', ' '])
@@ -103,9 +113,18 @@ impl Servers {
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 let state = api.cluster().await;
+                let cluster = state.as_ref().ok().and_then(|state| state.cluster.as_ref());
+                let servers = cluster.map(|cluster| cluster.servers.as_slice()).unwrap_or_default();
+                let mut staying = BTreeMap::new();
+                for server in servers.iter().filter(|server| server.empty) {
+                    if let Ok(found) = api.server_emptying(&server.id).await {
+                        staying.insert(server.id.clone(), found.staying);
+                    }
+                }
                 if this
                     .update(cx, |this, cx| {
                         this.state = Some(state);
+                        this.staying = staying;
                         cx.notify();
                     })
                     .is_err()
@@ -117,6 +136,7 @@ impl Servers {
         });
         Self {
             state: None,
+            staying: BTreeMap::new(),
             token: None,
             show_join: false,
             name: input(cx, "Name it, like Home lab", false),
@@ -270,6 +290,7 @@ impl Servers {
             (server.me, "This server"),
             (server.leader, "Leader"),
             (server.role == "learner", "Standby"),
+            (server.empty, "Being emptied"),
         ] {
             if on {
                 name = name.child(tag(text, theme));
@@ -279,6 +300,7 @@ impl Servers {
             server.about.zone.clone().map(|zone| format!("Zone {zone}")),
             server.arch.clone(),
             Some(written(&server.about.labels)).filter(|labels| !labels.is_empty()),
+            server.disk.map(|disk| format!("Disk {}% full", disk.used_percent())),
         ];
         let labelling = self.labelling.as_ref() == Some(&server.id);
         let mut row = div()
@@ -378,6 +400,29 @@ impl Servers {
                 ));
             }
         }
+        if !alone && !server.witness {
+            let this = this.clone();
+            let (id, empty) = (id.clone(), !server.empty);
+            let (label, title, description) = if empty {
+                (
+                    "Empty",
+                    format!("Move everything off {}?", server.name),
+                    "Its services, databases and jobs move to the other servers, and nothing new starts on it. Services that are set to run on it stay, and so does anything that doesn't fit elsewhere. Do this before you work on the server or remove it.",
+                )
+            } else {
+                (
+                    "Use again",
+                    format!("Let {} run services again?", server.name),
+                    "New copies can start on it. What moved away stays where it is until something changes.",
+                )
+            };
+            row = row.child(dialog::confirm_button(format!("empty-{id}"), label, title, description, busy, theme, move |cx| {
+                let id = id.clone();
+                let _ = this.update(cx, |this, cx| {
+                    this.run(cx, async move |api| api.set_server_empty(&id, empty).await.map(Some), |_, _| {})
+                });
+            }));
+        }
         if !guarded {
             row = row.child(if server.me {
                 let description = if alone {
@@ -413,8 +458,10 @@ impl Servers {
                 })
             });
         }
+        let staying = self.staying.get(&server.id).filter(|_| server.empty);
         div()
             .child(row)
+            .children(staying.map(|staying| left(staying, theme)))
             .when(labelling, |el| el.child(self.label_editor(server, theme, cx)))
             .into_any_element()
     }

@@ -100,16 +100,19 @@ impl Cluster {
                 .and_then(|matched| matched.as_ref())
                 .is_some_and(|matched| matched.index() + CAUGHT_UP >= last)
         };
-        let (preferred, witnesses, writers) = {
+        let (preferred, witnesses, writers, emptied) = {
             let shared = running.shared.borrow();
             let writers: Vec<u64> = shared.deploy.writers.values().map(|w| w.server).collect();
-            (shared.primary, shared.witnesses.clone(), writers)
+            let emptied: BTreeSet<u64> =
+                shared.about.iter().filter(|(_, facts)| facts.empty).map(|(id, _)| *id).collect();
+            let preferred = shared.primary.filter(|id| !emptied.contains(id));
+            (preferred, shared.witnesses.clone(), writers, emptied)
         };
         let writes = |id: u64| writers.iter().filter(|w| **w == id).count();
         let Some(primary) = preferred.or_else(|| {
             let best = membership
                 .voter_ids()
-                .filter(|id| *id != me && !witnesses.contains(id))
+                .filter(|id| *id != me && !witnesses.contains(id) && !emptied.contains(id))
                 .filter(|id| health.get(id) == Some(&Health::Up) && caught_up(*id))
                 .filter(|id| self.reads_deploy(*id) != Some(false))
                 .max_by_key(|id| (writes(*id), std::cmp::Reverse(*id)))?;

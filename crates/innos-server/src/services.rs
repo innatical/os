@@ -28,6 +28,7 @@ pub(crate) mod contain;
 pub mod disks;
 mod found;
 pub(crate) mod gpus;
+mod images;
 mod logs;
 pub mod policies;
 pub mod policy;
@@ -43,6 +44,7 @@ use crate::{
     docker::{Container, Docker},
     jobs::{Jobs, Running},
     pull::{self, Pull},
+    space::MIN_FREE,
     template::{self, Values},
 };
 use innos::{
@@ -62,7 +64,7 @@ const FOLDER_FILE: &str = "innos.folder";
 const GENERATION_FILE: &str = "innos.generation";
 const PREVIOUS_FILE: &str = "innos.previous.yaml";
 const REGISTRY_DIR: &str = "innos.docker";
-const MIN_FREE: u64 = 2_000_000_000;
+const COPY_ID: usize = 12;
 const PORT_HELD_FOR: Duration = Duration::from_secs(10 * 60);
 const SETTLE_POLL: Duration = Duration::from_secs(2);
 const NAMES_WITHIN: Duration = Duration::from_secs(30);
@@ -145,6 +147,7 @@ pub struct Services {
     seen: Mutex<HashMap<String, (Instant, Vec<(std::net::IpAddr, bool)>)>>,
     pub leases: crate::lease::Leases,
     runs: runs::Runs,
+    used: images::Used,
     pub logbook: Arc<crate::logbook::Logbook>,
     pub uses: crate::wake::Uses,
 }
@@ -367,17 +370,6 @@ fn only_scales(previous: &str, compose: &str) -> bool {
     }
 }
 
-fn free_space(path: &Path) -> Option<u64> {
-    let docker = Path::new("/var/lib/docker");
-    let path = if docker.exists() { docker } else { path };
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    disks
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(sysinfo::Disk::available_space)
-}
-
 impl Service {
     pub fn name(&self) -> &str {
         &self.name
@@ -422,6 +414,7 @@ impl Services {
             locks: Mutex::default(),
             jobs: Arc::default(),
             runs: runs::Runs::default(),
+            used: images::Used::default(),
             logbook,
             steady_for: Duration::from_secs(10),
             settle_within: Duration::from_secs(120),
@@ -1473,9 +1466,7 @@ impl Services {
     }
 
     async fn download(&self, job: &Running, name: &str) -> Result<()> {
-        if let Some(free) = free_space(&self.dir)
-            && free < MIN_FREE
-        {
+        if crate::space::for_docker(&self.dir).is_some_and(|space| space.free < MIN_FREE) {
             return Err(AppError::Api(StatusCode::INSUFFICIENT_STORAGE, "low_disk"));
         }
         job.step("downloading");
@@ -2424,11 +2415,17 @@ impl Services {
         }
     }
 
-    pub async fn mesh_address(
+    pub async fn mesh_address(&self, name: &str, port: u16) -> Result<Option<std::net::SocketAddr>> {
+        Ok(self.mesh_copy(name, port, None).await?.map(|(_, address)| address))
+    }
+
+    /// A copy that takes connections on a port, by the start of its container's id, or `wanted` if it still does.
+    pub(crate) async fn mesh_copy(
         &self,
         name: &str,
         port: u16,
-    ) -> Result<Option<std::net::SocketAddr>> {
+        wanted: Option<&str>,
+    ) -> Result<Option<(String, std::net::SocketAddr)>> {
         self.service_dir(name)?;
         if self.cuts.borrow().get(name).is_some_and(|cut| cut.off) {
             return Ok(None);
@@ -2441,6 +2438,7 @@ impl Services {
             .into_iter()
             .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")
             .filter(|c| ready(std::slice::from_ref(c)))
+            .filter(|c| wanted.is_none_or(|wanted| c.id.starts_with(wanted)))
             .filter(|c| {
                 c.ports
                     .iter()
@@ -2462,7 +2460,8 @@ impl Services {
                 .filter_map(|n| n["IPAddress"].as_str())
                 .find_map(|ip| ip.parse::<std::net::IpAddr>().ok());
             if let Some(ip) = address {
-                return Ok(Some(std::net::SocketAddr::new(ip, port)));
+                let id = container.id.chars().take(COPY_ID).collect();
+                return Ok(Some((id, std::net::SocketAddr::new(ip, port))));
             }
         }
         Ok(None)

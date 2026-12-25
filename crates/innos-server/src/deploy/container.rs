@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -42,6 +42,8 @@ pub struct Container {
     pub env: BTreeMap<String, String>,
     pub port: Option<u16>,
     pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp: Vec<u16>,
     pub volumes: BTreeMap<String, String>,
     pub files: BTreeMap<String, String>,
     pub tmpfs: Vec<String>,
@@ -138,7 +140,7 @@ pub(super) struct Raw {
     pub env: BTreeMap<String, toml::Value>,
     pub port: Option<u16>,
     #[serde(default)]
-    pub ports: Vec<u16>,
+    pub ports: Vec<RawPort>,
     #[serde(default)]
     pub volumes: BTreeMap<String, String>,
     #[serde(skip)]
@@ -173,6 +175,31 @@ pub(super) struct Raw {
     pub scratch: BTreeMap<String, String>,
     #[serde(default)]
     pub with: BTreeMap<String, Raw>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RawPort {
+    Number(u16),
+    Text(String),
+}
+
+impl RawPort {
+    fn read(self) -> Result<(u16, bool), String> {
+        let text = match self {
+            Self::Number(port) => return Ok((port, false)),
+            Self::Text(text) => text,
+        };
+        let (port, udp) = match text.split_once('/') {
+            None | Some((_, "tcp")) => (text.trim_end_matches("/tcp"), false),
+            Some((port, "udp")) => (port, true),
+            Some(_) => ("", false),
+        };
+        let digits = port.bytes().all(|b| b.is_ascii_digit());
+        let read = port.parse().ok().filter(|_| digits);
+        let read = read.ok_or_else(|| format!("{text} isn't a port. Write it like 9090 or \"8125/udp\"."))?;
+        Ok((read, udp))
+    }
 }
 
 #[derive(Deserialize)]
@@ -361,10 +388,15 @@ impl Raw {
         if self.gpus.is_some_and(|gpus| !(1..=MOST).contains(&gpus)) {
             note(format!("Set gpus to a whole number between 1 and {MOST}, for each copy."));
         }
-        let mut ports = self.ports;
-        ports.sort_unstable();
-        ports.dedup();
-        ports.retain(|p| Some(*p) != self.port);
+        let (mut open, mut open_udp) = (BTreeSet::new(), BTreeSet::new());
+        for port in self.ports {
+            match port.read() {
+                Ok((port, true)) => _ = open_udp.insert(port),
+                Ok((port, false)) => _ = open.insert(port),
+                Err(problem) => note(problem),
+            }
+        }
+        let ports: Vec<u16> = open.into_iter().filter(|p| Some(*p) != self.port).collect();
         let mut with = BTreeMap::new();
         for (part, raw) in self.with {
             let mut own = Vec::new();
@@ -387,6 +419,7 @@ impl Raw {
             env,
             port: self.port,
             ports,
+            udp: open_udp.into_iter().collect(),
             volumes: self.volumes,
             shared: self.shared,
             files: self.files,
@@ -455,7 +488,7 @@ impl Container {
         if !self.with.is_empty() {
             note("Containers in with can't have a with of their own.");
         }
-        if self.port.is_some() || !self.ports.is_empty() {
+        if self.port.is_some() || !self.ports.is_empty() || !self.udp.is_empty() {
             note("It shares the service's network, so add its ports to the service's own port or ports.");
         }
         if self.gpus > 0 {
@@ -596,10 +629,10 @@ impl Container {
                 note(format!("{key} is too long."));
             }
         }
-        if self.port == Some(0) || self.ports.contains(&0) {
+        if self.port == Some(0) || self.ports.contains(&0) || self.udp.contains(&0) {
             note("Ports go from 1 to 65535.".into());
         }
-        if self.ports.len() > MAX_MOUNTS {
+        if self.ports.len() + self.udp.len() > MAX_MOUNTS {
             note("List at most 20 ports.".into());
         }
         let mounts = self.volumes.len() + self.shared.len() + self.files.len() + self.tmpfs.len() + self.scratch.len();
@@ -896,6 +929,7 @@ impl Container {
             .iter()
             .chain(&self.ports)
             .map(u16::to_string)
+            .chain(self.udp.iter().map(|port| format!("{port}/udp")))
             .collect();
         if !exposed.is_empty() {
             entry.insert("expose".into(), json!(exposed));
@@ -1390,7 +1424,7 @@ mod tests {
             user = "1000:1000"
             env = { LOG = "info", WORKERS = 4, DSN = "postgres://app:${DB_PASSWORD}@db/app" }
             port = 8080
-            ports = [9000, 8080, 9000]
+            ports = [9000, 8080, 9000, "9001", "8080/udp", "8125/udp"]
             volumes = { data = "/data" }
             files = { "/etc/app.toml" = "deploy/app.toml" }
             tmpfs = ["/tmp"]
@@ -1410,7 +1444,10 @@ mod tests {
         assert_eq!(build.context, "api");
         assert_eq!(build.args["RUST"], "1.5");
         assert_eq!(container.env["WORKERS"], "4");
-        assert_eq!(container.ports, vec![9000]);
+        assert_eq!((container.ports.as_slice(), container.udp.as_slice()), (&[9000, 9001][..], &[8080, 8125][..]));
+        for wrong in ["\"8125/sctp\"", "\"udp\"", "\"70000\"", "\"+5\"", "\"0/udp\"", "\"\""] {
+            assert!(checked(&format!("image = \"a\"\nports = [{wrong}]"), &[]).is_err(), "{wrong}");
+        }
         assert_eq!(container.memory, Some(512 * 1024 * 1024));
         assert_eq!(container.stop_timeout, Some(30));
         assert_eq!(container.health.as_ref().unwrap().start, Some(60));

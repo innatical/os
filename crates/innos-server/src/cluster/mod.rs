@@ -476,6 +476,10 @@ pub struct ServerView {
     pub about: Traits,
     /// The part of `about` that people chose, which is what they can change.
     pub set: Traits,
+    /// Whether everything that can run elsewhere should.
+    pub empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<crate::space::Space>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1614,11 +1618,14 @@ impl Cluster {
             (shared.primary, shared.witnesses.clone())
         };
         let mut about = self.about().await;
+        let disks = self.disks(running.identity.node);
         let mut servers: Vec<ServerView> = membership
             .nodes()
             .map(|(id, member)| (id, member, about.remove(id).unwrap_or_default()))
             .map(|(id, member, facts)| ServerView {
                 about: facts.all(),
+                empty: facts.empty,
+                disk: disks.get(id).copied(),
                 set: facts.set,
                 id: id.to_string(),
                 name: member.name.clone(),

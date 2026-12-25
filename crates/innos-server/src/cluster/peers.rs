@@ -22,6 +22,7 @@ use crate::deploy::{
     providers::{self, Hardware},
     room::Room,
 };
+use crate::space::{self, Space};
 use innos::error::Result;
 
 const EVERY: Duration = Duration::from_secs(1);
@@ -57,6 +58,8 @@ pub struct Hello {
     pub hardware: Hardware,
     #[serde(default)]
     pub about: Option<Traits>,
+    #[serde(default)]
+    pub disk: Option<Space>,
 }
 
 #[derive(Default)]
@@ -100,7 +103,14 @@ impl Cluster {
             public: crate::dns::here(),
             hardware: providers::hardware(),
             about: Some(super::about::here()),
+            disk: space::here(),
         })
+    }
+
+    pub(super) fn disks(&self, me: u64) -> BTreeMap<u64, Space> {
+        let heard = self.heard.0.lock().unwrap();
+        let said = heard.iter().filter_map(|(id, peer)| Some((*id, peer.hello.as_ref()?.0.disk?)));
+        said.chain(space::here().map(|space| (me, space))).collect()
     }
 
     pub async fn identities(&self) -> BTreeMap<u64, Hardware> {

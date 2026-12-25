@@ -704,7 +704,7 @@ struct RawService {
     env: BTreeMap<String, toml::Value>,
     port: Option<u16>,
     #[serde(default)]
-    ports: Vec<u16>,
+    ports: Vec<container::RawPort>,
     #[serde(default)]
     volumes: BTreeMap<String, RawVolume>,
     #[serde(default)]
@@ -1659,8 +1659,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
                 );
             }
             if scale.min == 0 {
-                if port.is_none() || raw.public.iter().any(|port| port.ends_with("/udp")) {
-                    problem("A service with min = 0 wakes up when something connects to it, so give it a port, and no UDP ports in public.");
+                let udp = matches!(&source, Some(Source::Container(c)) if !c.udp.is_empty());
+                if port.is_none() || udp || raw.public.iter().any(|port| port.ends_with("/udp")) {
+                    problem("A service with min = 0 wakes up when something connects to it, so give it a port, and no UDP ports in ports or public.");
                 }
                 if !stateless {
                     problem("A service with min = 0 can't have volumes, since its last copy is removed when it's quiet.");
@@ -1831,6 +1832,9 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     let visitors = raw
         .visitors
         .map(|raw| raw.check(&domains, !public.is_empty(), public_tcp, &mut problem));
+    if visitors.as_ref().is_some_and(|v| v.sticky) && scale.as_ref().is_some_and(|scale| scale.min == 0) {
+        problem("A service with min = 0 can't be sticky, since the copy a visitor had is gone after a quiet spell.");
+    }
     let databases = uses(name, raw.databases, &mut problem);
     if !databases.is_empty() && matches!(source, Some(Source::Store(_))) {
         problem("Only your own services can use databases.");

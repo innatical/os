@@ -21,6 +21,7 @@ use crate::{
         visitors::{Limit, SignIn, Visitors},
     },
     gate::{OURS, cookie, redirect, safe_path, set_cookie},
+    mesh::Copy,
     node::Hosted,
     roles, visits,
 };
@@ -30,6 +31,7 @@ pub const KEY: &str = "INNOS_SIGN_IN_KEY";
 /// Who's signed in, for services with `sign_in`. Nobody else can send it.
 pub const USER: &str = "x-innos-user";
 const COOKIE: &str = "__Host-innos_in";
+const COPY: &str = "innos_copy_";
 const SIGN_IN: &str = "/_innos/sign-in";
 const SIGN_OUT: &str = "/_innos/sign-out";
 const ENTER: &str = "/_innos/enter";
@@ -204,6 +206,15 @@ fn safe(path: Option<String>) -> String {
     path.filter(|path| safe_path(path)).unwrap_or_else(|| "/".into())
 }
 
+pub fn copy_in(headers: &HeaderMap, service: &str) -> Option<Copy> {
+    Copy::read(&cookie(headers, &format!("{COPY}{service}"))?)
+}
+
+pub fn copy_cookie(service: &str, copy: &Copy, secure: bool) -> Option<HeaderValue> {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{COPY}{service}={copy}; Path=/; HttpOnly; SameSite=Lax{secure}")).ok()
+}
+
 /// Services never see the entry's own cookies.
 pub fn drop_ours(headers: &mut HeaderMap) {
     let cookies: Vec<&str> = headers
@@ -213,10 +224,11 @@ pub fn drop_ours(headers: &mut HeaderMap) {
         .flat_map(|value| value.split(';'))
         .map(str::trim)
         .collect();
-    if !cookies.iter().any(|pair| pair.starts_with(OURS)) {
+    let ours = |pair: &str| pair.starts_with(OURS) || pair.starts_with(COPY);
+    if !cookies.iter().any(|pair| ours(pair)) {
         return;
     }
-    let left: Vec<&str> = cookies.into_iter().filter(|pair| !pair.starts_with(OURS)).collect();
+    let left: Vec<&str> = cookies.into_iter().filter(|pair| !ours(pair)).collect();
     let left = HeaderValue::from_str(&left.join("; ")).ok().filter(|value| !value.is_empty());
     headers.remove(header::COOKIE);
     if let Some(left) = left {
@@ -263,6 +275,10 @@ impl Rules {
             .header(header::CACHE_CONTROL, "max-age=3600")
             .body(Body::empty())
             .ok()
+    }
+
+    pub fn sticky(&self) -> bool {
+        self.wanted.sticky
     }
 
     pub fn finish(&self, headers: &mut HeaderMap) {
@@ -615,6 +631,13 @@ mod tests {
         headers.insert(header::COOKIE, HeaderValue::from_static("a=1; __Host-innos_in=secret; b=2"));
         drop_ours(&mut headers);
         assert_eq!(headers[header::COOKIE], "a=1; b=2");
+        headers.insert(header::COOKIE, HeaderValue::from_static("a=1; innos_copy_web=1f-0123456789ab"));
+        let copy = copy_in(&headers, "web").unwrap();
+        assert!(copy_in(&headers, "api").is_none());
+        let sent = copy_cookie("web", &copy, true).unwrap();
+        assert_eq!(sent, "innos_copy_web=1f-0123456789ab; Path=/; HttpOnly; SameSite=Lax; Secure");
+        drop_ours(&mut headers);
+        assert_eq!(headers[header::COOKIE], "a=1");
         headers.insert(header::COOKIE, HeaderValue::from_static("__Host-innos_in=secret"));
         drop_ours(&mut headers);
         assert!(!headers.contains_key(header::COOKIE));

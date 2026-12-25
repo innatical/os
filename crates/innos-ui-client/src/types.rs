@@ -286,6 +286,39 @@ pub struct ClusterServer {
     /// The part of `about` that people chose. The server says the rest itself.
     #[serde(default)]
     pub set: ServerLabels,
+    /// Whether its services are moved to the other servers.
+    #[serde(default)]
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskSpace>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct DiskSpace {
+    pub free: u64,
+    pub total: u64,
+}
+
+impl DiskSpace {
+    pub fn used_percent(&self) -> u64 {
+        match self.total {
+            0 => 0,
+            total => ((total.saturating_sub(self.free)) as f64 / total as f64 * 100.).round() as u64,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Emptying {
+    pub empty: bool,
+    pub staying: Vec<Staying>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Staying {
+    pub service: String,
+    pub moving: bool,
+    pub why: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
@@ -1468,6 +1501,8 @@ pub struct DeployedItem {
     pub moving_now: bool,
     #[serde(default)]
     pub ports: Vec<u32>,
+    #[serde(default)]
+    pub udp: Vec<u32>,
     #[serde(default)]
     pub servers: Vec<DeployedServer>,
     #[serde(default)]

@@ -250,9 +250,12 @@ impl Cluster {
             });
             return switching();
         }
-        let Ok(Some(address)) = services.mesh_address(&service, port).await else {
+        let copy = request.uri().query().and_then(|query| query.strip_prefix(COPY));
+        let wanted = copy.filter(|copy| !copy.is_empty());
+        let Ok(Some((found, address))) = services.mesh_copy(&service, port, wanted).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        let named = copy.and_then(|_| HeaderValue::from_str(&found).ok());
         let Ok(Ok(socket)) =
             tokio::time::timeout(net::CONNECT, tokio::net::TcpStream::connect(address)).await
         else {
@@ -274,7 +277,25 @@ impl Cluster {
                 services.carry(&service, round, &mut upgraded, &mut socket).await
             };
         });
-        switching()
+        let mut response = switching();
+        if let Some(named) = named {
+            response.headers_mut().insert(COPY_FOUND, named);
+        }
+        response
+    }
+
+    /// Dials one copy, or any when there's none to prefer, and says which one answered.
+    pub async fn mesh_dial_copy(
+        &self,
+        server: u64,
+        service: &str,
+        port: u16,
+        wanted: Option<&str>,
+    ) -> Result<(hyper::upgrade::Upgraded, Option<String>)> {
+        let wanted = wanted.unwrap_or_default();
+        let response = self.ask_mesh(server, service, format!("/mesh/{service}/{port}?{COPY}{wanted}")).await?;
+        let found = response.headers().get(COPY_FOUND).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        Ok((hyper::upgrade::on(response).await.map_err(AppError::internal)?, found))
     }
 
     pub async fn mesh_dial_datagrams(
@@ -305,6 +326,11 @@ impl Cluster {
     }
 
     async fn dial(&self, server: u64, service: &str, path: String) -> Result<hyper::upgrade::Upgraded> {
+        let response = self.ask_mesh(server, service, path).await?;
+        hyper::upgrade::on(response).await.map_err(AppError::internal)
+    }
+
+    async fn ask_mesh(&self, server: u64, service: &str, path: String) -> Result<Response<Incoming>> {
         let running = self
             .running
             .read()
@@ -340,12 +366,12 @@ impl Cluster {
                 response.status()
             )));
         }
-        hyper::upgrade::on(response)
-            .await
-            .map_err(AppError::internal)
+        Ok(response)
     }
 }
 
+const COPY: &str = "copy=";
+const COPY_FOUND: &str = "x-innos-copy";
 const MESH: &str = "innos-mesh";
 const READS: &str = "reads";
 const DATAGRAMS: &str = "datagrams";

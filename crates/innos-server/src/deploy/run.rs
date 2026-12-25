@@ -378,12 +378,13 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
             primary: listed.primary,
             entry_only: traffic.entries.get(&id).is_some_and(|e| e.only),
             temporary: temporary.contains(&id),
-            draining: draining.contains(&id),
+            draining: listed.empty || draining.contains(&id),
             witness: listed.witness,
             room,
             machine,
             machines: BTreeMap::new(),
             about,
+            disk: listed.disk.map(crate::space::Space::level).unwrap_or_default(),
         });
     }
     let before = world.servers.iter().find(|s| s.temporary).map(|s| &s.about);

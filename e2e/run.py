@@ -4,7 +4,7 @@
 changed            instead of suites: what changed or failed since it last passed on GitHub
 changed=<ref>      what changed since a commit
 --quick            one layout for each suite
---only=<text>      only scenarios with this in their title
+--only=<text>      only scenarios with this in their title, or one of several: "a disk|a zone"
 INNOS_E2E_KEEP=1   leave the servers up afterwards
 INNOS_E2E_IMAGE    the server image (docker/drill.sh build makes innos-drill)
 INNOS_E2E_LOGS     where logs go: of failed scenarios always (default target/e2e-logs), and of the rest when it's set
@@ -74,7 +74,7 @@ def run(suite, layout, only):
         traceback.print_exc()
         return [("the servers start and form the layout", str(error), time.monotonic() - began)], {}
     for title, when, body in module.scenarios:
-        if not when(layout) or (only and only not in title):
+        if not when(layout) or (only and not any(part in title for part in only.split("|"))):
             continue
         began = time.monotonic()
         failure = None

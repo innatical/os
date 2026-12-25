@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from shlex import quote
 
 from bed import PASSWORD, PYTHON, check, docker, until
 from suites._shared import client, suite, web
@@ -314,6 +315,82 @@ public = {json.dumps(ports)}
     b.deploy(source(["2701:7001/udp"]))
     until("the port to close", lambda: all(line.startswith("lost") for line in visit("tcp", 2700)), 60)
     check(fine(visit("udp", 2701)), "closing one port broke the other")
+
+
+@scenario("services send each other datagrams, unless reached_by keeps them out")
+def inside_datagrams(b):
+    near, far = b.workers[0], b.workers[-1]
+    here = f'on = "{near.hostname}"'
+    asks = client("friend", image=PYTHON, extra=here) + client("stranger", image=PYTHON, extra=here)
+    meter = lambda extra="": f"""
+[services.meter]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(DATAGRAMS)}]
+port = 7000
+ports = ["7001/udp"]
+init = true
+on = "{far.hostname}"
+{extra}
+"""
+    def visit(service):
+        return near.inside(service, f"python3 -Iuc {quote(VISIT)} udp meter.innos 7001", check=False).splitlines()
+    fine = lambda seen: len(seen) == 6 and all(line.startswith("got") for line in seen)
+    b.deploy(asks + meter())
+    for service in ("friend", "stranger"):
+        until(f"the {service}'s datagrams to be answered", lambda: fine(visit(service)), 90)
+    b.deploy(asks + meter('reached_by = ["friend"]'))
+    until("the stranger to be kept out", lambda: not any(line.startswith("got") for line in visit("stranger")), 60)
+    until("the friend's datagrams to be answered", lambda: fine(visit("friend")), 60)
+
+
+COPY = '''
+import http.server, socket
+class Say(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"copy={socket.gethostname()} cookies={self.headers.get('Cookie')}\\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *more):
+        pass
+http.server.ThreadingHTTPServer(("", 8080), Say).serve_forever()
+'''
+
+
+@scenario("a visitor stays on one copy until it's gone")
+def sticky(b):
+    entry, host = b.workers[0], "sticky.example.test"
+    kept = web(extra='domains = ["shop.example.test"]') + web("api", text="api", extra='domains = ["api.example.test"]')
+    source = lambda extra: kept + f"""
+[services.basket]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(COPY)}]
+port = 8080
+init = true
+copies = 2
+domains = ["{host}"]
+{extra}
+"""
+    def visit(cookie=None):
+        out = curl(entry, host, "/", "https", "-i", *(["-H", f"Cookie: a=1; {cookie}"] if cookie else []))
+        copy, given = re.search(r"copy=(\S+) cookies=(.*)", out), re.search(r"set-cookie: (innos_copy_basket=[^;\s]+)", out, re.I)
+        return (copy[1], copy[2].strip(), given and given[1]) if copy else None
+    b.deploy(source("[services.basket.visitors]\nsticky = true"))
+    until("both copies to answer", lambda: len({visit()[0] for _ in range(6)}) == 2, 180)
+    copy, _, cookie = visit()
+    check(cookie, "the visitor got no cookie")
+    for _ in range(8):
+        seen = visit(cookie)
+        check(seen == (copy, "a=1", None), f"a visitor of {copy} got {seen}")
+    where = next(s for s in b.workers if any(s.sh(f"docker inspect -f '{{{{.Config.Hostname}}}}' {c}") == copy for c in s.containers("basket")))
+    where.sh(f"docker rm -f {copy}")
+    other, _, fresh = until("the visitor to get another copy", lambda: (seen := visit(cookie)) and seen[0] != copy and seen, 60)
+    check(fresh and fresh != cookie, f"the visitor kept the cookie of a copy that's gone: {fresh}")
+    check(visit(fresh) == (other, "a=1", None), "the visitor didn't stay on the new copy")
+    b.deploy(source(""))
+    until("no more cookies", lambda: visit()[2] is None, 60)
+    b.deploy(kept)
 
 
 @scenario("a busy domain gets more copies")

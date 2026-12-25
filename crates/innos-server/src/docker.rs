@@ -45,6 +45,8 @@ pub struct Container {
     pub names: Vec<String>,
     #[serde(rename(deserialize = "Image"))]
     pub image: String,
+    #[serde(rename(deserialize = "ImageID"), default, skip_serializing)]
+    pub image_id: String,
     #[serde(rename(deserialize = "State"))]
     pub state: String,
     #[serde(rename(deserialize = "Status"))]
@@ -63,6 +65,41 @@ pub struct Container {
     /// The part this container runs next to, when it isn't a copy itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Image {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "RepoTags", default)]
+    tags: Option<Vec<String>>,
+    #[serde(rename = "RepoDigests", default)]
+    digests: Option<Vec<String>>,
+    #[serde(rename = "Size", default)]
+    pub size: i64,
+    #[serde(rename = "Labels", default, deserialize_with = "or_empty")]
+    pub labels: HashMap<String, String>,
+}
+
+fn or_empty<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<HashMap<String, String>, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or_default())
+}
+
+impl Image {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let both = self.tags.iter().chain(&self.digests).flatten();
+        both.map(String::as_str).filter(|name| !name.contains("<none>"))
+    }
+
+    /// What to pass to `docker image rm`, which refuses an id with several names.
+    pub fn removable(&self) -> Vec<&str> {
+        let (digests, tags): (Vec<&str>, Vec<&str>) = self.names().partition(|name| name.contains('@'));
+        match (tags.is_empty(), digests.is_empty()) {
+            (false, _) => tags,
+            (true, false) => digests,
+            (true, true) => vec![&self.id],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -192,6 +229,10 @@ impl Docker {
 
     pub(crate) async fn listed(&self) -> Result<Vec<Container>> {
         self.get("/containers/json?all=1").await
+    }
+
+    pub(crate) async fn images(&self) -> Result<Vec<Image>> {
+        self.get("/images/json").await
     }
 
     /// Every network's address ranges.

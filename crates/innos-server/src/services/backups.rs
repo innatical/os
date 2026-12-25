@@ -194,15 +194,6 @@ pub(super) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn space_at(path: &Path) -> Option<u64> {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    disks
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(sysinfo::Disk::available_space)
-}
-
 async fn private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path).await?;
     fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await
@@ -440,7 +431,7 @@ impl Services {
         }
         let root = self.backups_dir();
         private_dir(&root.join(name)).await?;
-        if space_at(&root).is_some_and(|free| free < needed + MIN_FREE) {
+        if crate::space::at(&root).is_some_and(|space| space.free < needed + MIN_FREE) {
             return Err(AppError::Api(StatusCode::INSUFFICIENT_STORAGE, "low_disk"));
         }
         let running = self

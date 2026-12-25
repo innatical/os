@@ -39,6 +39,9 @@ pub struct Visitors {
     pub redirects: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub proxy: bool,
+    /// Whether someone keeps coming back to the same copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sticky: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,8 @@ pub(super) struct RawVisitors {
     redirects: BTreeMap<String, String>,
     #[serde(default)]
     proxy: bool,
+    #[serde(default)]
+    sticky: bool,
 }
 
 #[derive(Deserialize)]
@@ -201,9 +206,10 @@ impl RawVisitors {
             }
             redirects.insert(from, to);
         }
-        let web = limit.is_some() || sign_in.is_some() || !headers.is_empty() || !redirects.is_empty();
+        let web =
+            limit.is_some() || sign_in.is_some() || self.sticky || !headers.is_empty() || !redirects.is_empty();
         if web && domains.is_empty() {
-            problem("limit, sign_in, headers and redirects are for people who come in through a domain, so list one in domains.");
+            problem("limit, sign_in, sticky, headers and redirects are for people who come in through a domain, so list one in domains.");
         }
         if self.proxy && !tcp {
             problem("proxy tells the service who connects to its public ports, so list a TCP port in public.");
@@ -211,7 +217,7 @@ impl RawVisitors {
         if domains.is_empty() && !public && !(allow.is_empty() && block.is_empty()) {
             problem("allow and block are for people who come in through a domain or a public port. Use reached_by for other services.");
         }
-        Visitors { limit, allow, block, sign_in, headers, redirects, proxy: self.proxy }
+        Visitors { limit, allow, block, sign_in, headers, redirects, proxy: self.proxy, sticky: self.sticky }
     }
 }
 
@@ -236,6 +242,9 @@ impl Visitors {
         if !self.block.is_empty() {
             told.push("Blocks some addresses".to_owned());
         }
+        if self.sticky {
+            told.push("Keeps each visitor on one copy".to_owned());
+        }
         told
     }
 }
@@ -249,6 +258,10 @@ impl Spec {
 impl ServiceSpec {
     pub fn signs_in(&self) -> bool {
         self.visitors.as_ref().is_some_and(|visitors| visitors.sign_in.is_some())
+    }
+
+    pub fn sticky(&self) -> bool {
+        self.visitors.as_ref().is_some_and(|visitors| visitors.sticky)
     }
 }
 
@@ -278,6 +291,7 @@ mod tests {
             headers = { X-Frame-Options = "DENY", Server = "" }
             redirects = { "/old" = "/new", "/docs/*" = "https://docs.example.com/*", "www.example.com" = "https://example.com" }
             proxy = true
+            sticky = true
             "#,
         )
         .unwrap();
@@ -287,6 +301,7 @@ mod tests {
         assert!(visitors.sign_in.as_ref().unwrap().people.contains("ada"));
         assert_eq!(visitors.told()[1], "300 requests a minute for each visitor");
         assert_eq!(visitors.headers["server"], "");
+        assert!(visitors.sticky);
         let kept: Visitors = serde_json::from_value(serde_json::to_value(&visitors).unwrap()).unwrap();
         assert_eq!(kept, visitors);
         assert_eq!(read("sign_in = true").unwrap().sign_in, Some(SignIn::default()));
@@ -315,7 +330,7 @@ mod tests {
             assert!(read(wrong).is_err(), "{wrong}");
         }
         let alone = |extra: &str| parse_toml(&format!("[services.web]\nimage = \"web\"\nport = 80\nvisitors = {{ {extra} }}"));
-        for wrong in ["sign_in = true", "allow = [\"10.0.0.1\"]", "proxy = true"] {
+        for wrong in ["sign_in = true", "allow = [\"10.0.0.1\"]", "proxy = true", "sticky = true"] {
             assert!(alone(wrong).is_err(), "{wrong}");
         }
     }

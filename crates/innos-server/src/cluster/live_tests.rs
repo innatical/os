@@ -238,6 +238,41 @@ async fn a_leader_that_cant_read_the_deploy_file_hands_over() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_being_emptied_does_not_get_the_lead_back() {
+    let nodes = cluster_of(3).await;
+    let view = nodes[0].view().await;
+    let leader = view.servers.iter().find(|s| s.leader).unwrap().id.clone();
+    let ids = ids(&nodes).await;
+    let at = ids.iter().position(|id| *id == leader).unwrap();
+    let emptied: u64 = leader.parse().unwrap();
+    nodes[at].cluster.set_primary(Some(emptied)).await.unwrap();
+    nodes[at].cluster.set_empty(emptied, true).await.unwrap();
+    nodes[at].cluster.step_down().await.unwrap();
+    eventually("another server leads", || async {
+        nodes[at].cluster.leader_id().await.is_some_and(|id| id != emptied)
+    })
+    .await;
+    let steered = || async {
+        let next = nodes[at].cluster.leader_id().await.unwrap().to_string();
+        let cluster = &nodes[ids.iter().position(|id| *id == next).unwrap()].cluster;
+        let running = cluster.current().await.unwrap();
+        *cluster.primary_ready.lock().unwrap() = std::time::Instant::now().checked_sub(Duration::from_secs(60));
+        cluster.steer_toward_primary(&running).await.unwrap_or(false)
+    };
+    for _ in 0..10 {
+        assert!(!steered().await, "the lead went back to the server that's being emptied");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let next = nodes[at].cluster.leader_id().await.unwrap().to_string();
+    let now = ids.iter().position(|id| *id == next).unwrap();
+    nodes[now].cluster.set_empty(emptied, false).await.unwrap();
+    eventually("the primary leads again", || async {
+        steered().await || nodes[at].cluster.leader_id().await == Some(emptied)
+    })
+    .await;
+}
+
 async fn a_change_is_refused_when_only_one_of_three_is_left(leads: bool) {
     let nodes = cluster_of(3).await;
     let ids = ids(&nodes).await;

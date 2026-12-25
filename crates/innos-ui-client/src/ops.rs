@@ -482,6 +482,14 @@ impl Api {
             .await
     }
 
+    pub async fn set_server_empty(&self, server: &str, empty: bool) -> Result<crate::ClusterState> {
+        self.put(&format!("/cluster/servers/{server}/empty"), json!({ "empty": empty })).await
+    }
+
+    pub async fn server_emptying(&self, server: &str) -> Result<crate::Emptying> {
+        self.get(&format!("/cluster/servers/{server}/empty")).await
+    }
+
     pub async fn add_cluster_server(
         &self,
         address: &str,

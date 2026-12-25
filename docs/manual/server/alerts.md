@@ -1,6 +1,6 @@
 # Alerts
 
-When something needs you, like a database without its standby, a service that couldn't be deployed or a job that failed, it shows up in control center and in **Settings > Alerts**.
+When something needs you, like a database without its standby, a service that couldn't be deployed, a disk that's almost full or a job that failed, it shows up in control center and in **Settings > Alerts**.
 
 ![Control center showing that a database can't save changes because its server is offline](../images/server-notifications.webp)
 

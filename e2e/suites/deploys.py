@@ -5,9 +5,10 @@ import re
 import time
 
 from bed import PASSWORD, PYTHON, RCLONE, USER, Refused, check, docker, until
-from suites._shared import BUSYBOX, ask, client, suite, watch, web
+from suites._shared import BUSYBOX, ask, client, settled, suite, watch, web
 
 LAYOUTS = ["single", "pair", "three"]
+DISK = "/etc/innos/disk-space"
 scenarios, scenario = suite()
 
 many = lambda layout: layout.workers > 1
@@ -15,7 +16,7 @@ many = lambda layout: layout.workers > 1
 
 def bed(layout):
     """Docker only needs the toolkit's hook to pass GPUs on, so each server can pretend to have two."""
-    return {"env": {"INNOS_NVIDIA_GPUS": "/etc/innos/gpus"},
+    return {"env": {"INNOS_NVIDIA_GPUS": "/etc/innos/gpus", "INNOS_DISK_SPACE": DISK},
             "files": {"usr/local/bin/nvidia-container-runtime-hook": "#!/bin/sh\n", "etc/innos/gpus/0": "", "etc/innos/gpus/1": ""}}
 
 
@@ -382,6 +383,86 @@ def labels(bed):
     finally:
         for server in (first, second):
             label(server)
+
+
+@scenario("emptying a server moves its services, their files and the database's writer", many)
+def emptying(bed):
+    database = '\n[databases.main]\nengine = "postgres"\nversion = "18"\ncopies = 2\n'
+    files = lambda extra="": client("files", extra=f'volumes = {{ data = "/data" }}\n{extra}')
+    bed.deploy(database, seconds=600)
+    settled(bed)
+    first = bed.writer("main")
+    here = f'on = "{first.hostname}"'
+    rest = database + client("pinned", extra=here) + client("agent", copies='"every"')
+    bed.deploy(rest + files(here))
+    first.inside("files", "echo kept > /data/note")
+    bed.deploy(rest + files())
+    check(bed.where("files") == [first], "taking the pin off moved it")
+    path = f"/cluster/servers/{bed.id(first.name)}/empty"
+    via = next(s for s in bed.workers if s is not first)
+    try:
+        bed.main.api("PUT", path, {"empty": True})
+        until("the files to move", lambda: (now := bed.where("files")) and first not in now, 240)
+        check(bed.where("files")[0].inside("files", "cat /data/note") == "kept", "the service moved without its files")
+        until("another server to take the writes", lambda: bed.writer("main", via) is not first, 180)
+        until("another server to lead", lambda: bed.leader(via) != first.name, 120)
+        stays = lambda: {s["service"]: s["moving"] for s in via.api("GET", path)["staying"]}
+        until("only what can't move to stay", lambda: "files" not in stays() and stays().get("pinned") is False, 120)
+        check("agent" not in stays(), f"it lists {stays()}")
+        bed.deploy(rest + files() + client("new", copies=2))
+        check(first not in bed.where("new"), "a new service went to the server that's being emptied")
+        check(first in bed.where("pinned") and first in bed.where("agent"), "it stopped something that should stay")
+    finally:
+        bed.main.api("PUT", path, {"empty": False})
+    until("it to be used again", lambda: not bed.member(first.name)["empty"], 30)
+    bed.deploy(rest + files() + client("later", copies=len(bed.workers)))
+    until("it to get services again", lambda: first in bed.where("later"), 120)
+    bed.deploy(client("app"), seconds=300)
+
+
+@scenario("a full disk raises an alert and gets nothing new", many)
+def full_disk(bed):
+    first = bed.workers[0]
+    key = f"cluster:disk:{bed.id(first.name)}"
+    raised = lambda: next((a for a in bed.alerts() if a["key"] == key), None)
+    names = ["fresh1", "fresh2", "fresh3"]
+    try:
+        first.sh(f"echo 1000000000 100000000000 > {DISK}")
+        alert = until("the alert", raised, 200)
+        check(alert["title"] == f"{first.hostname}'s disk is full", f"it says {alert}")
+        until("the other servers to know", lambda: bed.member(first.name)["disk"] == {"free": 1000000000, "total": 100000000000}, 15)
+        bed.deploy(client("app") + "".join(client(name) for name in names))
+        for name in names:
+            check(bed.where(name) and first not in bed.where(name), f"{name} went to the server with a full disk")
+    finally:
+        first.sh(f"rm -f {DISK}")
+    until("the alert to resolve", lambda: not raised(), 200)
+    bed.deploy(client("app"))
+
+
+@scenario("old images go when the disk gets low, and other people's stay")
+def old_images(bed):
+    server = bed.workers[0]
+    kept = "/var/lib/innos/images.json"
+    source = lambda image, tag: client("app", image=image, extra=f'on = "{server.hostname}"\nenv = {{ TAG = "{tag}" }}')
+    has = lambda image: server.sh(f"docker image inspect -f here {image}", check=False) == "here"
+    bed.deploy(source("busybox:1.36", 1))
+    old = server.sh("docker inspect -f '{{.Image}}' " + server.containers("app")[0])
+    until("it to note the image", lambda: old in json.loads(server.sh(f"cat {kept}")), 150)
+    server.sh("docker pull -q busybox:1.35")
+    for tag in (2, 3):
+        bed.deploy(source(BUSYBOX, tag))
+    try:
+        server.sh(f"echo 30000000000 1000000000000 > {DISK}")
+        used = json.loads(server.sh(f"cat {kept}"))
+        server.sh(f"cat > {kept}; kill -KILL $(cat /var/lib/innos/innos.pid)", stdin=json.dumps({**used, old: 1}))
+        until("the old image to go", lambda: not has("busybox:1.36"), 200)
+        check(has("busybox:1.35"), "it removed an image that no service used")
+        check(has(BUSYBOX) and server.containers("app"), "it removed an image that's in use")
+    finally:
+        server.sh(f"rm -f {DISK}; docker image rm busybox:1.35", check=False)
+    server.wait()
+    bed.deploy(client("app"))
 
 
 @scenario("one server runs more services than Docker has networks for")

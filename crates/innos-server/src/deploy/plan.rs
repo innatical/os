@@ -10,7 +10,7 @@ use super::{
     disks::{self, Disk, Machine},
     room::{Room, cores_text, memory_text},
 };
-use crate::{cluster::Traits, services::policy::Policy, visits::sha256};
+use crate::{cluster::Traits, services::policy::Policy, space::Level, visits::sha256};
 
 #[derive(Clone, Debug, Default)]
 pub struct World {
@@ -83,6 +83,16 @@ fn nobody(service: &str, wanted: &ServiceSpec, world: &World) -> Option<String> 
     let made_for = world.platforms.get(service)?;
     allowed.peek()?;
     (!allowed.any(|s| world.suits(service, s))).then(|| wrong_processor(made_for))
+}
+
+fn full_disks(world: &World, asked: impl Fn(&Server) -> bool) -> Option<String> {
+    let full = world.servers.iter().filter(|s| s.up && s.disk == Level::Full && asked(s));
+    let names: Vec<&str> = full.map(|s| s.name.as_str()).collect();
+    match names.as_slice() {
+        [] => None,
+        [one] => Some(format!("The disk of {one} is full, so nothing new goes there.")),
+        many => Some(format!("The disks of {} are full, so nothing new goes there.", many.join(" and "))),
+    }
 }
 
 fn in_zone(world: &World, hosts: &[u64], zone: Option<&String>) -> usize {
@@ -243,9 +253,14 @@ pub struct Server {
     pub machine: Option<Machine>,
     pub machines: BTreeMap<String, Machine>,
     pub about: Traits,
+    pub disk: Level,
 }
 
 impl Server {
+    fn takes_more(&self) -> bool {
+        self.up && self.disk < Level::Full
+    }
+
     /// An image runs anywhere until its registry says which processors it's made for.
     pub fn suits(&self, processors: Option<&BTreeSet<String>>) -> bool {
         made_for(&self.about, processors)
@@ -870,7 +885,7 @@ fn plan_service(
         }
     }
 
-    let open = |s: &&Server| s.up && eligible(s) && !holders.iter().any(|h| h.id == s.id);
+    let open = |s: &&Server| s.takes_more() && eligible(s) && !holders.iter().any(|h| h.id == s.id);
     let available =
         kept.len() + world.servers.iter().filter(|s| open(s) && fits(s, needs, load) > 0).count();
     let stacked = world.numbers.get(service).is_some_and(|had| {
@@ -887,7 +902,7 @@ fn plan_service(
         let chosen = world
             .servers
             .iter()
-            .filter(|s| s.up && eligible(s) && !taken.contains(&s.id))
+            .filter(|s| s.takes_more() && eligible(s) && !taken.contains(&s.id))
             .filter(|s| fits(s, needs, load) > 0)
             .min_by_key(|s| {
                 let here = load.get(&s.id).copied().unwrap_or_default();
@@ -897,6 +912,7 @@ fn plan_service(
                     None => 1000,
                 };
                 (
+                    s.disk,
                     is_database && !s.primary,
                     s.temporary,
                     in_zone(world, spread, s.about.zone.as_ref()),
@@ -913,11 +929,14 @@ fn plan_service(
     };
     let asked = |taken: &BTreeSet<u64>| -> Vec<&Server> {
         let servers = world.servers.iter();
-        servers.filter(|s| s.up && eligible(s) && !taken.contains(&s.id)).collect()
+        servers.filter(|s| s.takes_more() && eligible(s) && !taken.contains(&s.id)).collect()
     };
     let full = |taken: &BTreeSet<u64>, load: &Loads| {
         let asked = asked(taken);
-        (!asked.is_empty() && !needs.is_nothing()).then(|| no_room(needs, &asked, load))
+        if asked.is_empty() {
+            return full_disks(world, |s| eligible(s) && !taken.contains(&s.id));
+        }
+        (!needs.is_nothing()).then(|| no_room(needs, &asked, load))
     };
     let grows = world.grows(service, &wanted.on);
     let per_new_server = world.new_server.map_or(usize::MAX, |room| room.holds(needs));
@@ -1002,6 +1021,7 @@ fn plan_service(
                             && s.up
                             && eligible(s)
                             && !taken.contains(&s.id)
+                            && (least == 0 || s.takes_more())
                             && fits(s, needs, load) >= least
                     })
                 })
@@ -1145,7 +1165,8 @@ fn plan_service(
                     (true, false) => here,
                     (true, true) => {
                         let stays = if way.contains_key(id) { 0 } else { here };
-                        server.map_or(here, |s| fits(s, needs, load)).max(stays)
+                        let more = server.filter(|s| s.takes_more());
+                        more.map_or(here, |s| fits(s, needs, load)).max(stays)
                     }
                 };
                 Host { id: *id, up: *up, most }
@@ -1364,7 +1385,7 @@ fn plan_on_disk(
         let near: Vec<&Server> = world
             .servers
             .iter()
-            .filter(|s| s.up && eligible(s) && !holders.iter().any(|h| h.id == s.id))
+            .filter(|s| s.takes_more() && eligible(s) && !holders.iter().any(|h| h.id == s.id))
             .filter(|s| can_attach(s, disk, wanted, world))
             .collect();
         let chosen = near.iter().filter(|s| fits(s, needs, load) > 0).min_by_key(|s| {
@@ -1373,7 +1394,7 @@ fn plan_on_disk(
                 Some(room) if !needs.is_nothing() => here.used.plus(needs).share_of(room),
                 _ => 0,
             };
-            (s.temporary, share, here.services, s.id)
+            (s.disk, s.temporary, share, here.services, s.id)
         });
         if let Some(chosen) = chosen {
             load.entry(chosen.id).or_default().services += 1;
@@ -1382,13 +1403,16 @@ fn plan_on_disk(
         if make_way(service, wanted, spec, world, &near, load, out).is_some() {
             return None;
         }
+        let blocked = full_disks(world, |s| {
+            eligible(s) && !holders.iter().any(|h| h.id == s.id) && can_attach(s, disk, wanted, world)
+        });
         let text = match (disk, near.is_empty()) {
             (_, false) => no_room(needs, &near, load),
-            (Some(disk), true) => format!(
-                "Its disk is in {}, and no other server there can take it right now.",
-                disk.zone
-            ),
-            (None, true) => nobody(service, wanted, world)
+            (Some(disk), true) => blocked.unwrap_or_else(|| {
+                format!("Its disk is in {}, and no other server there can take it right now.", disk.zone)
+            }),
+            (None, true) => blocked
+                .or_else(|| nobody(service, wanted, world))
                 .unwrap_or_else(|| no_disk_server(wanted.provider.as_deref(), world)),
         };
         note(out, text);
@@ -1645,6 +1669,7 @@ mod tests {
             machine: None,
             machines: BTreeMap::new(),
             about: Traits::default(),
+            disk: Level::Fine,
         }
     }
 
@@ -1755,6 +1780,40 @@ mod tests {
             steps.iter().all(|s| s.describe(&world).starts_with("Update web on")),
             "{steps:?}"
         );
+    }
+
+    #[test]
+    fn full_disks_take_nothing_new_and_low_ones_come_last() {
+        let read = |copies: usize| {
+            parse_toml(&format!("[services.web]\nimage = \"a\"\nbackground = true\ncopies = {copies}")).unwrap()
+        };
+        let on = |out: &Plan| -> BTreeSet<u64> {
+            let steps = out.steps.iter().filter_map(|step| match step {
+                Step::Install { on, .. } => Some(*on),
+                _ => None,
+            });
+            steps.collect()
+        };
+        let mut world = world();
+        world.servers[0].disk = Level::Nearly;
+        world.servers[1].disk = Level::Full;
+        assert_eq!(on(&plan(&read(1), &world)), [3].into());
+        let out = plan(&read(2), &world);
+        assert_eq!(on(&out), [1, 3].into());
+        assert!(out.notes.iter().all(|n| !n.text.contains("disk")), "{:?}", out.notes);
+
+        for server in &mut world.servers {
+            server.disk = Level::Full;
+        }
+        let out = plan(&read(1), &world);
+        assert!(out.steps.is_empty(), "{:?}", out.steps);
+        assert!(out.notes[0].text.contains("are full, so nothing new goes there"), "{:?}", out.notes);
+
+        world.services.insert(1, vec![Installed { background: true, ..service("web", "") }]);
+        world.placed.insert("web".into(), [1].into());
+        world.listed.insert(1);
+        let steps = plan(&read(1), &world).steps;
+        assert!(!steps.iter().any(|s| matches!(s, Step::Remove { .. } | Step::Move { .. })), "{steps:?}");
     }
 
     #[test]

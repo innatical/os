@@ -8,7 +8,10 @@ use openraft::async_runtime::WatchReceiver;
 use serde::{Deserialize, Serialize};
 
 use super::{Cluster, Command, Running, write_error};
-use crate::deploy::{disks, reading::LABELS};
+use crate::deploy::{
+    disks,
+    reading::{EMPTYING, LABELS},
+};
 use innos::error::{AppError, Result};
 
 const MOST: usize = 50;
@@ -65,6 +68,8 @@ pub struct Facts {
     pub own: Traits,
     #[serde(default)]
     pub set: Traits,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
 }
 
 impl Facts {
@@ -79,12 +84,13 @@ impl Facts {
     }
 }
 
-// Only written once every server knows the labels feature.
+// Only written once every server knows the labels feature, and Empty the one for emptying servers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AboutChange {
     Own(Traits),
     Set(Traits),
     Gone,
+    Empty(bool),
 }
 
 pub(super) fn apply(facts: &mut BTreeMap<u64, Facts>, node: u64, change: &AboutChange) {
@@ -94,6 +100,7 @@ pub(super) fn apply(facts: &mut BTreeMap<u64, Facts>, node: u64, change: &AboutC
         AboutChange::Gone => {
             facts.remove(&node);
         }
+        AboutChange::Empty(empty) => facts.entry(node).or_default().empty = *empty,
     }
 }
 
@@ -154,7 +161,15 @@ impl Cluster {
         if let Some(problem) = set.problem() {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, problem));
         }
-        let behind = self.lacking(&BTreeSet::from([LABELS])).await;
+        self.change_about(node, LABELS, AboutChange::Set(set)).await
+    }
+
+    pub async fn set_empty(&self, node: u64, empty: bool) -> Result<()> {
+        self.change_about(node, EMPTYING, AboutChange::Empty(empty)).await
+    }
+
+    async fn change_about(&self, node: u64, feature: &'static str, change: AboutChange) -> Result<()> {
+        let behind = self.lacking(&BTreeSet::from([feature])).await;
         if !behind.is_empty() {
             return Err(crate::failed::servers_behind(&behind));
         }
@@ -165,7 +180,7 @@ impl Cluster {
         if !known {
             return Err(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"));
         }
-        self.write(Command::About { node, change: AboutChange::Set(set) }).await
+        self.write(Command::About { node, change }).await
     }
 
     pub(super) async fn keep_about(&self, running: &Running) -> Result<()> {
@@ -235,6 +250,11 @@ mod tests {
         assert_eq!(all.labels, labels(&[("ssd", "true"), ("rack", "2")]));
         apply(&mut facts, 1, &AboutChange::Set(Traits::default()));
         assert_eq!(facts[&1].all().zone.as_deref(), Some("a"));
+        apply(&mut facts, 1, &AboutChange::Empty(true));
+        apply(&mut facts, 1, &AboutChange::Own(Traits::default()));
+        assert!(facts[&1].empty);
+        apply(&mut facts, 1, &AboutChange::Empty(false));
+        assert!(!facts[&1].empty);
         apply(&mut facts, 1, &AboutChange::Gone);
         assert!(facts.is_empty());
     }

@@ -323,6 +323,8 @@ fn hosting(
         let cluster = node.cluster.clone();
         async move { cluster.keep_telling_health().await }
     });
+    tokio::spawn(innos_server::space::keep_space(node.clone()));
+    tokio::spawn(innos_server::emptying::keep_emptying(node.clone()));
     tokio::spawn(innos_server::alerts::keep_sending(node.clone()));
     tokio::spawn(innos_server::events::keep_noting(node.clone()));
     tokio::spawn(innos_server::events::keep_sending(node.clone()));

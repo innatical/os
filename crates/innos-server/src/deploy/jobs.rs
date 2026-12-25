@@ -783,8 +783,10 @@ pub fn pick(
         .filter(|s| s.up && !s.draining && on.allows(s))
         .min_by_key(|s| {
             (
+                s.disk == crate::space::Level::Full,
                 !fits(s),
                 !preferred.contains(&s.id),
+                s.disk,
                 busy.get(&s.id).copied().unwrap_or(0),
                 s.id,
             )
@@ -2142,6 +2144,7 @@ mod tests {
             machine: None,
             machines: BTreeMap::new(),
             about: Default::default(),
+            disk: Default::default(),
         };
         let servers = vec![
             server(1, "tower"),

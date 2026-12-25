@@ -21,6 +21,7 @@ redirects = { "www.example.com" = "https://example.com" }
 | `allow` | The only addresses that get in, like `"203.0.113.7"` or `"10.0.0.0/8"` |
 | `block` | Addresses that never get in, even if `allow` has them |
 | `sign_in` | [Asks people to sign in](#asking-people-to-sign-in) |
+| `sticky` | [Keeps each visitor on one copy](#staying-on-one-copy) |
 | `headers` | Headers to put on every answer from the service. An empty one is taken off |
 | `redirects` | [Sends visitors somewhere else](#redirects) |
 | `proxy` | [Tells the service who connects](#other-ports) to its public ports |
@@ -55,6 +56,19 @@ Someone gets in if they're listed, or if they have one of the [roles](people.md)
 The service finds the person's name in the `X-Innos-User` header. Visitors can't set that header themselves. People stay signed in for a week on each domain, and changing their password signs them out. To add a way to sign out, link to `/_innos/sign-out`.
 
 Signing in needs HTTPS. Requests that aren't from a browser get the status 401, so put an API that programs use on its own service or domain.
+
+## Staying on one copy
+
+Each request can go to a different copy of a service. If a copy keeps something about a visitor in its own memory, like a login or an open upload, that doesn't work. With `sticky = true`, a visitor keeps coming back to the copy that answered them first:
+
+```toml
+[services.web.visitors]
+sticky = true
+```
+
+The entry remembers the copy in a cookie that lasts until the browser is closed. When that copy is gone, after an update or because its server went offline, the visitor gets another one and stays there. Whatever the old copy remembered is lost, so it's better to keep logins in a [database](databases.md) if you can.
+
+A service that [sleeps when it's quiet](autoscaling.md#sleeping-when-its-quiet) can't be sticky.
 
 ## Redirects
 

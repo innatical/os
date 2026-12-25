@@ -427,20 +427,7 @@ async fn advance(
                 return server.cluster.step_down().await.map_err(|e| e.to_string());
             }
             if let Some(current) = run::current(server).await.map_err(|e| e.to_string())? {
-                for (service, writer) in &current.state.writers {
-                    if writer.server != node {
-                        continue;
-                    }
-                    let other = holders(&current.world, service)
-                        .into_iter()
-                        .find(|s| s.id != node && s.up)
-                        .map(|s| s.id);
-                    if let Some(other) = other
-                        && let Err(error) = run::switch_writer(server, service, other).await
-                    {
-                        tracing::warn!(%error, service, "moving writes off a server before updating it");
-                    }
-                }
+                crate::emptying::move_writers_off(server, &current, &[node].into()).await;
                 let busy = current
                     .spec
                     .services

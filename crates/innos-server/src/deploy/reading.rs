@@ -98,6 +98,17 @@ pub const FEATURES: &[Feature] = &[
         used: |spec| spec.services.values().any(|s| !s.public.is_empty()),
     },
     Feature {
+        name: "udp-between-services",
+        used: |spec| {
+            let mut all = spec.services.values().filter_map(|s| s.container());
+            all.any(|c| !c.udp.is_empty())
+        },
+    },
+    Feature {
+        name: "sticky",
+        used: |spec| spec.services.values().any(ServiceSpec::sticky),
+    },
+    Feature {
         name: "every-server",
         used: |spec| spec.services.values().any(|s| s.every),
     },
@@ -226,7 +237,13 @@ pub const FEATURES: &[Feature] = &[
         name: ORG_ROLES,
         used: |_| false,
     },
+    Feature {
+        name: EMPTYING,
+        used: |_| false,
+    },
 ];
+
+pub const EMPTYING: &str = "empty-servers";
 
 pub const JOB_RUNS: &str = "job-runs";
 pub const RECOVERY: &str = "recovery";

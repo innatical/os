@@ -37,6 +37,7 @@ RULES = [
     (SERVER + r"src/(events|service_api|api/v1|deploy/(api|hooks|outlet))\.", "observe jobs"),
     (SERVER + r"src/deploy/container\.rs", "deploys updates"),
     (SERVER + r"src/deploy/(rollout|gauge)\.rs", "deploys domains"),
+    (SERVER + r"src/(space|emptying|services/images)\.rs", "deploys"),
     (SERVER + r"src/(outside|services/(gpus|disks|together)|deploy/(providers|disks|names|environments))\.rs", "deploys"),
     (SERVER + r"src/deploy/", "deploys updates power databases standbys engines jobs loss terraform"),
     (SERVER + r"src/(alerts|metrics|roles|audit|api/(alerts|metrics|roles|scope))\.rs", "observe"),

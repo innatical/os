@@ -102,9 +102,12 @@ The migration runs once for each new version, not once for each copy.
 | Job, CronJob | A [job](jobs.md) with `schedule` or `before` |
 | Jobs that your code creates | A job with [`on_demand`](jobs.md#when-something-asks-for-it) |
 | Service | Nothing to write. Others reach it at `api.innos:3000` |
+| UDP ports on a Service | [`ports = ["8125/udp"]`](deploy-file.md#reaching-it) |
 | LoadBalancer or NodePort | [`public`](domains.md#other-ports) |
 | Ingress and certificates | [`domains`](domains.md), and [`certificate`](domains.md#using-your-own-certificate) for your own |
 | Ingress annotations for limits, addresses, sign-in and redirects | [`visitors`](visitors.md) |
+| Cookie affinity | [`sticky`](visitors.md#staying-on-one-copy) |
+| Removing unused images | Nothing to set. It's [done for you](help.md#the-disk-is-full) |
 | DNS records | [`dns`](domains.md#letting-innaticalos-look-after-dns) |
 | ConfigMap | `env`, or `files` for whole files |
 | Secret | [`secrets`](secrets.md), kept in a vault and not in the file |
@@ -145,6 +148,8 @@ And the commands you use most:
 | `kubectl rollout restart` | `inn os services restart api` |
 | `kubectl rollout undo` | [Roll back](deploys.md#going-back) in Deploy |
 | `kubectl get nodes` | `inn os cluster` |
+| `kubectl drain` and `kubectl cordon` | [`inn os cluster empty tower`](clusters.md#emptying-a-server) |
+| `kubectl uncordon` | `inn os cluster empty tower --off` |
 
 ## What works differently
 

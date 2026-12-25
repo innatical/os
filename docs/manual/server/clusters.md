@@ -34,7 +34,7 @@ It isn't preferred for anything else. Services go wherever there's [the most roo
 
 ## Zones and labels
 
-A **zone** is a group of servers that tend to fail together, like the ones in one building or one part of a cloud. The cluster [spreads copies over zones](deploy-file.md#zones-labels-and-processors), so losing one doesn't take every copy with it. Servers on DigitalOcean, AWS and Google Cloud know their own zone.
+A **zone** is a group of servers that tend to fail together, like the ones in one building or one part of a cloud. The cluster [spreads copies over zones](deploy-file.md#zones-labels-and-processors), so losing one doesn't take every copy with it. Servers on DigitalOcean, AWS, Google Cloud and Azure know their own zone.
 
 **Labels** are notes of your own, like `ssd=true`, that services can ask for when they choose where to run.
 
@@ -65,9 +65,29 @@ You can change these times for each service with `heal_after` in the [deploy fil
 
 During an update, some servers have the new version before others. A deploy file that uses something new is refused until every server can read it, and the message says which ones to update.
 
+## Emptying a server
+
+Before you open up a server, replace its disk or take it away, choose **Empty** next to it in **Settings > Servers**. Its services, databases and jobs move to the others, and nothing new starts on it. Services with volumes stop for as long as it takes to copy them. **Use again** lets it run services again.
+
+On the command line, this waits until everything has moved and lists what hasn't:
+
+```sh
+inn os cluster empty tower
+inn os cluster empty tower --off
+```
+
+Some things stay:
+
+- a service that the deploy file puts on that server or on the primary
+- a service you installed yourself and that isn't in the deploy file
+- a service that doesn't fit on any other server
+- a service that runs on every server.
+
+If the server is an [entry](domains.md), visitors can still arrive there. Turn that off in **Deploy > Traffic** if they shouldn't.
+
 ## Removing a server
 
-Move what it's running first, then remove it in **Settings > Servers**. It goes back to running on its own.
+[Empty it](#emptying-a-server) first, then remove it in **Settings > Servers**. It goes back to running on its own.
 
 ## When most of the servers are gone
 

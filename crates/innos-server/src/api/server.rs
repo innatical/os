@@ -103,6 +103,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/cluster/servers/{id}", delete(remove_cluster_server))
         .route("/cluster/servers/{id}/witness", put(set_witness))
         .route("/cluster/servers/{id}/labels", put(set_labels))
+        .route("/cluster/servers/{id}/empty", get(emptying).put(set_empty))
         .route("/dev/deploy", get(dev_deployment).put(dev_apply_deploy))
         .route("/dev/deploy/plan", post(dev_plan_deploy))
         .route(
@@ -1851,6 +1852,39 @@ async fn set_labels(
     Ok(Json(json!({ "cluster": state.cluster.view().await? })))
 }
 
+#[derive(Deserialize)]
+struct Empty {
+    empty: bool,
+}
+
+async fn set_empty(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Path(id): Path<String>,
+    Json(body): Json<Empty>,
+) -> Result<Json<Value>> {
+    let id = id
+        .parse()
+        .map_err(|_| AppError::Api(StatusCode::NOT_FOUND, "server_not_found"))?;
+    state.cluster.set_empty(id, body.empty).await?;
+    Ok(Json(json!({ "cluster": state.cluster.view().await? })))
+}
+
+async fn emptying(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let view = state.cluster.view().await?;
+    let listed = view.as_ref().and_then(|v| v.servers.iter().find(|s| s.id == id));
+    let missing = AppError::Api(StatusCode::NOT_FOUND, "server_not_found");
+    let (Some(listed), Ok(node)) = (listed, id.parse()) else {
+        return Err(missing);
+    };
+    let staying = crate::emptying::staying(&state, node).await?;
+    Ok(Json(json!({ "empty": listed.empty, "staying": staying })))
+}
+
 async fn leave_cluster(State(state): State<AppState>, _: Admin)-> Result<Json<Value>> {
     let cluster = state.cluster.clone();
     to_completion(async move { cluster.leave().await }).await?;
@@ -2016,6 +2050,7 @@ fn items_json(
                 "heal_after": service.heal_after.map(|d| d.as_secs()),
                 "moving_now": now.state.hurry.contains(name),
                 "ports": now.state.ports.get(name).cloned().unwrap_or_default(),
+                "udp": service.container().map(|c| c.udp.clone()).unwrap_or_default(),
                 "servers": servers,
                 "tunnel": service.tunnel.as_ref().map(|secret| json!({
                     "secret": secret,

@@ -55,10 +55,10 @@ env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 | Setting | What it does |
 | --- | --- |
 | `port` | The port its page or API answers on |
-| `ports` | Any others |
+| `ports` | Any others, like `9090` or `"8125/udp"` |
 | `domains` | [Addresses on the internet](domains.md), like `example.com`, `example.com/api` or `*.example.com` |
 | `public` | [Ports on the internet](domains.md#other-ports), like `"25565"` or `"19132/udp"`, for anything that isn't a website |
-| `visitors` | [Limits, address lists, sign-in, headers and redirects](visitors.md) for people who come in from outside |
+| `visitors` | [Limits, address lists, sign-in, staying on one copy, headers and redirects](visitors.md) for people who come in from outside |
 | `dns` | [Keeps those domains' DNS records](domains.md#letting-innaticalos-look-after-dns) |
 | `certificate` | [Your own certificate](domains.md#using-your-own-certificate) for those domains |
 | `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc) |
@@ -68,6 +68,8 @@ env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 | `reaches` | [The only things it may connect to](#limiting-what-it-reaches) |
 
 Services reach each other by name, so another service finds this one at `api.innos:3000`, whichever server it's on. Without `reached_by`, all of your services can connect to it. Databases are stricter, and only accept the services that list them.
+
+A UDP port works the same way, at `statsd.innos:8125`. Packets from the same place go to the same copy until it's been quiet for a minute. UDP never promises that a packet arrives, so the service has to cope if one doesn't.
 
 ### Limiting what it reaches
 
@@ -221,6 +223,8 @@ The cluster adds up what the services on each server need, and only puts a new o
 Set `priority = "high"` on what has to run even when the servers are full, or `priority = "low"` on what can wait. When something has no room, services with a lower priority make way for it. They move to another server if they fit there, and wait for room if they don't. Databases, services with volumes and services on every server never make way, and neither do services that don't say what they need.
 
 Part of each server is held back for the system, which is a quarter of the first 2 GB of memory and a twentieth of the rest. Anything that's already running stays where it is, even if its server turns out to be too full. Jobs prefer a server with room, but run anyway if there isn't one.
+
+A server whose disk is [almost full](help.md#the-disk-is-full) is only chosen when no other will do. With less than 2 GB free, nothing new starts on it at all.
 
 If there's no room for the extra copy during an update, and other servers are running the service, the old copy stops first.
 

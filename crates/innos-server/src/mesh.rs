@@ -17,7 +17,7 @@ use crate::{
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::AsyncWriteExt,
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -34,6 +34,8 @@ const READS_CHECKED: Duration = Duration::from_secs(2);
 const READS_OPEN: Duration = Duration::from_secs(8);
 const UNREADABLE: &str = "deploy-file";
 const UNREADABLE_FOR: Duration = Duration::from_secs(30);
+const UDP_QUIET: u64 = 60;
+const UDP_CALLERS: usize = 512;
 const STUB: &str = "innos-mesh-";
 const API: &str = crate::deploy::api::HOST;
 const API_PORT: u16 = 80;
@@ -111,7 +113,8 @@ type Stubs = Arc<std::sync::Mutex<HashMap<String, IpAddr>>>;
 
 #[derive(Default)]
 struct Mesh {
-    listening: HashMap<(String, u16), Listening>,
+    listening: HashMap<(String, u16, bool), Listening>,
+    udp: BTreeMap<String, Vec<u16>>,
     stub_ips: Stubs,
     readable: bool,
 }
@@ -155,13 +158,14 @@ pub async fn keep_meshed(server: Node) {
     }
 }
 
-pub fn script(gateway: IpAddr, forwards: &[(u16, u16)]) -> String {
-    let mut lines: Vec<String> = forwards
+pub fn script(gateway: IpAddr, forwards: &[(u16, u16)], datagrams: &[(u16, u16)]) -> String {
+    let tcp = forwards
         .iter()
-        .map(|(port, local)| {
-            format!("socat TCP-LISTEN:{port},fork,reuseaddr TCP:{gateway}:{local} &")
-        })
-        .collect();
+        .map(|(port, local)| format!("socat TCP-LISTEN:{port},fork,reuseaddr TCP:{gateway}:{local} &"));
+    let udp = datagrams.iter().map(|(port, local)| {
+        format!("socat -T {UDP_QUIET} UDP-LISTEN:{port},fork,reuseaddr,max-children={UDP_CALLERS} UDP:{gateway}:{local} &")
+    });
+    let mut lines: Vec<String> = tcp.chain(udp).collect();
     lines.push("wait".into());
     lines.join("\n")
 }
@@ -205,6 +209,16 @@ impl Mesh {
         if !api_users.is_empty() {
             wanted.insert(API.into(), vec![API_PORT]);
         }
+        if let Some(spec) = reading.spec() {
+            let services = spec.services.iter().filter_map(|(name, s)| Some((name, &s.container()?.udp)));
+            let udp = services.filter(|(_, ports)| !ports.is_empty());
+            self.udp = udp.map(|(name, ports)| (name.clone(), ports.clone())).collect();
+        } else if matches!(reading, Reading::Nothing) {
+            self.udp.clear();
+        }
+        for name in self.udp.keys() {
+            wanted.entry(name.clone()).or_default();
+        }
         let service_of = |name: &String| readers.get(name).unwrap_or(name).clone();
         let route_of = |name: &String| Route {
             name: name.clone(),
@@ -225,14 +239,32 @@ impl Mesh {
                 .map_err(|_| AppError::internal("the service network has no gateway"))?
         };
 
-        self.listening.retain(|(service, port), listening| {
+        let udp = &self.udp;
+        self.listening.retain(|(service, port, datagrams), listening| {
+            let ports = if *datagrams { udp.get(service) } else { wanted.get(service) };
             listening.gateway == gateway
                 && listening.service == service_of(service)
-                && wanted.get(service).is_some_and(|ports| ports.contains(port))
+                && !listening.task.is_finished()
+                && ports.is_some_and(|ports| ports.contains(port))
         });
+        for (service, ports) in udp {
+            for port in ports {
+                let key = (service.clone(), *port, true);
+                if self.listening.contains_key(&key) {
+                    continue;
+                }
+                let socket = UdpSocket::bind((gateway, 0)).await?;
+                let local = socket.local_addr()?.port();
+                let (stubs, name) = (self.stub_ips.clone(), service.clone());
+                let from_stub = move |ip| stubs.lock().unwrap().get(&name) == Some(&ip);
+                let to = crate::public::Copies { service: service.clone(), port: *port, near: true };
+                let task = tokio::spawn(crate::public::datagrams(server.clone(), to, socket, from_stub));
+                self.listening.insert(key, Listening { service: service.clone(), gateway, local, task });
+            }
+        }
         for (service, ports) in &wanted {
             for port in ports {
-                let key = (service.clone(), *port);
+                let key = (service.clone(), *port, false);
                 if self.listening.contains_key(&key) {
                     continue;
                 }
@@ -259,11 +291,12 @@ impl Mesh {
         }
 
         for (service, ports) in &wanted {
-            let forwards: Vec<(u16, u16)> = ports
-                .iter()
-                .filter_map(|port| Some((*port, self.listening.get(&(service.clone(), *port))?.local)))
-                .collect();
-            let script = script(gateway, &forwards);
+            let forwards = |ports: &[u16], udp: bool| -> Vec<(u16, u16)> {
+                let local = |port: u16| self.listening.get(&(service.clone(), port, udp)).map(|l| (port, l.local));
+                ports.iter().filter_map(|port| local(*port)).collect()
+            };
+            let udp = self.udp.get(service).map(Vec::as_slice).unwrap_or_default();
+            let script = script(gateway, &forwards(ports, false), &forwards(udp, true));
             let spec = hex(&crate::visits::sha256(&format!(
                 "{IMAGE}\n{}\n{script}",
                 LOCKED.join(" ")
@@ -536,16 +569,88 @@ async fn open_any(
     Err(AppError::internal(format!("no copy of {service} answered")))
 }
 
+/// One copy of a service, which a visitor's cookie can name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copy {
+    server: u64,
+    container: String,
+}
+
+impl std::fmt::Display for Copy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:x}-{}", self.server, self.container)
+    }
+}
+
+impl Copy {
+    pub fn read(text: &str) -> Option<Self> {
+        let (server, container) = text.split_once('-')?;
+        let hex = (1..=64).contains(&container.len()) && container.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then_some(())?;
+        Some(Self { server: u64::from_str_radix(server, 16).ok()?, container: container.to_owned() })
+    }
+}
+
+/// Opens the copy a visitor had before, or another one if that's gone, and says which one it is.
+pub async fn open_copy(
+    server: &Hosted,
+    service: &str,
+    port: u16,
+    turn: &AtomicUsize,
+    had: Option<&Copy>,
+) -> Result<(Box<dyn Io>, Option<Copy>)> {
+    let cluster = &server.cluster;
+    let me = cluster.me().await;
+    let here = me.unwrap_or_default();
+    let open = async |id: u64, wanted: Option<&str>| -> Result<(Box<dyn Io>, Option<Copy>)> {
+        if id == here {
+            let (container, address) = server
+                .services
+                .mesh_copy(service, port, wanted)
+                .await?
+                .ok_or_else(|| AppError::internal(format!("{service} isn't running here")))?;
+            let socket = timeout(CONNECT, TcpStream::connect(address))
+                .await
+                .map_err(|_| AppError::internal(format!("{service} didn't answer")))??;
+            let io: Box<dyn Io> = Box::new(socket);
+            return Ok((io, Some(Copy { server: id, container })));
+        }
+        let (upgraded, container) = cluster.mesh_dial_copy(id, service, port, wanted).await?;
+        let copy = container.map(|container| Copy { server: id, container });
+        let io: Box<dyn Io> = Box::new(TokioIo::new(upgraded));
+        Ok((io, copy))
+    };
+    let state = cluster.deploy_state().await.unwrap_or_default();
+    let servers = match me {
+        Some(_) => in_turn(cluster, &state, me, service, turn, false),
+        None => vec![here],
+    };
+    if let Some(had) = had.filter(|had| servers.contains(&had.server)) {
+        match open(had.server, Some(&had.container)).await {
+            Ok(found) => return Ok(found),
+            Err(error) => tracing::debug!(%error, service, "a visitor's copy is gone"),
+        }
+    }
+    for id in servers {
+        match open(id, None).await {
+            Ok(found) => return Ok(found),
+            Err(error) => tracing::debug!(%error, service, server = id, "trying another copy"),
+        }
+    }
+    Err(AppError::internal(format!("no copy of {service} answered")))
+}
+
 pub async fn open_datagrams(
     server: &Hosted,
     service: &str,
     port: u16,
     turn: &AtomicUsize,
+    prefer_local: bool,
 ) -> Result<Box<dyn Io>> {
     let cluster = &server.cluster;
     let me = cluster.me().await;
     let state = cluster.deploy_state().await.unwrap_or_default();
-    for server_id in in_turn(cluster, &state, me, service, turn, false) {
+    for server_id in in_turn(cluster, &state, me, service, turn, prefer_local) {
         if Some(server_id) == me {
             if let Ok(Some(here)) = crate::public::Here::open(&server.services, service, port).await {
                 return Ok(here.piped());
@@ -863,15 +968,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cookie_names_one_copy() {
+        let copy = Copy { server: 0xbeef, container: "0123456789ab".into() };
+        assert_eq!(copy.to_string(), "beef-0123456789ab");
+        assert_eq!(Copy::read("beef-0123456789ab"), Some(copy));
+        for wrong in ["", "beef", "beef-", "x-01", "1-../a", "1-a&b=c", "-ab"] {
+            assert_eq!(Copy::read(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
     fn forwards_each_port_to_its_listener() {
         let script = script(
             IpAddr::from([172, 20, 0, 1]),
             &[(5432, 40001), (8080, 40002)],
+            &[(8125, 40003)],
         );
         assert_eq!(
             script,
             "socat TCP-LISTEN:5432,fork,reuseaddr TCP:172.20.0.1:40001 &\n\
-             socat TCP-LISTEN:8080,fork,reuseaddr TCP:172.20.0.1:40002 &\nwait"
+             socat TCP-LISTEN:8080,fork,reuseaddr TCP:172.20.0.1:40002 &\n\
+             socat -T 60 UDP-LISTEN:8125,fork,reuseaddr,max-children=512 UDP:172.20.0.1:40003 &\nwait"
         );
     }
 }

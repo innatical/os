@@ -1,6 +1,8 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use innos_ui_client::{ClusterServer, ClusterState, ServerLabels};
+use innos_ui_client::{ClusterServer, ClusterState, ServerLabels, Staying};
 use innterm::{Progress, Table, accent, bold, dim, done, green, next, note, red, yellow};
 
 use crate::{
@@ -49,6 +51,16 @@ pub enum Cluster {
         /// Lets it run services again
         #[arg(long)]
         off: bool,
+    },
+    /// Moves a server's services to the others, so you can work on it or take it away
+    Empty {
+        server: String,
+        /// Lets it run services again
+        #[arg(long)]
+        off: bool,
+        /// How many minutes to wait for the services to move, or 0 to not wait
+        #[arg(long, value_name = "MINUTES", default_value_t = 15, conflicts_with = "off")]
+        wait: u64,
     },
     /// Describes a server, so services can choose where they run with `on`
     Label {
@@ -130,13 +142,14 @@ fn print(state: &ClusterState, json: bool) -> Result<()> {
         return Ok(());
     };
     note(format!("Cluster {}", bold(&cluster.name)));
-    let mut table = Table::new(["Server", "Status", "Address", "Labels", ""]);
+    let mut table = Table::new(["Server", "Status", "Address", "Disk", "Labels", ""]);
     for server in &cluster.servers {
         let marks = [
             (server.me, "this one"),
             (server.primary, "primary"),
             (server.leader, "leads"),
             (server.witness, "only votes"),
+            (server.empty, "being emptied"),
         ];
         let marks: Vec<_> = marks
             .iter()
@@ -147,6 +160,7 @@ fn print(state: &ClusterState, json: bool) -> Result<()> {
             &accent(&server.name),
             &health(&server.health),
             &server.address,
+            &server.disk.map(|disk| format!("{}%", disk.used_percent())).unwrap_or_default(),
             &described(server),
             &dim(marks.join(", ")),
         ]);
@@ -170,6 +184,49 @@ async fn member(server: &Server, wanted: &str) -> Result<(String, String)> {
     }
     let names = show::list(cluster.servers.iter().map(|s| s.name.as_str()));
     bail!("there's no server called {wanted:?} in the cluster. It has {names}")
+}
+
+/// Whether waiting longer could still move something. Services that just say they can't move get a few looks first.
+fn settled(staying: &[Staying], looks: u32) -> bool {
+    staying.is_empty() || (looks >= 6 && staying.iter().all(|s| !s.moving))
+}
+
+async fn empty(server: &Server, id: &str, name: &str, wait: Duration, json: bool) -> Result<()> {
+    let moving = Progress::start(format!("Emptying {name}"));
+    let started = Instant::now();
+    let (mut looks, mut now) = (0, None);
+    loop {
+        // The server itself may be the one that hands over the cluster, so it can miss a few answers.
+        match server.server_emptying(id).await {
+            Ok(found) => {
+                looks += 1;
+                now = Some(found);
+            }
+            Err(error) if started.elapsed() >= wait => return Err(error.into()),
+            Err(_) => {}
+        }
+        let finished = now.as_ref().is_some_and(|now| settled(&now.staying, looks));
+        if finished || started.elapsed() >= wait {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    let left = now.context("the server didn't say what's left")?;
+    if json {
+        return show::json(&left);
+    }
+    if left.staying.is_empty() {
+        moving.done(format!("{name} is empty"));
+    } else {
+        moving.done(format!("{name} takes nothing new, and these are still on it"));
+        let mut table = Table::new(["Service", "Why"]);
+        for staying in &left.staying {
+            table.row([&accent(&staying.service).to_string(), &staying.why]);
+        }
+        table.print();
+    }
+    next(format!("Let it run services again with {}", accent(format!("inn os cluster empty {name} --off"))));
+    Ok(())
 }
 
 pub async fn run(server: &Server, command: Option<Cluster>, json: bool) -> Result<()> {
@@ -259,6 +316,15 @@ pub async fn run(server: &Server, command: Option<Cluster>, json: bool) -> Resul
                 false => done(format!("{name} only votes now")),
             }
         }
+        Cluster::Empty { server: wanted, off, wait } => {
+            let (id, name) = member(server, &wanted).await?;
+            server.set_server_empty(&id, !off).await?;
+            if off {
+                done(format!("{name} runs services again"));
+            } else {
+                empty(server, &id, &name, Duration::from_secs(wait * 60), json).await?;
+            }
+        }
         Cluster::Label {
             server: wanted,
             labels,
@@ -315,6 +381,15 @@ pub async fn run(server: &Server, command: Option<Cluster>, json: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_while_something_can_still_move() {
+        let staying = |moving| [Staying { service: "web".into(), moving, why: String::new() }];
+        assert!(settled(&[], 1));
+        assert!(!settled(&staying(false), 1));
+        assert!(settled(&staying(false), 6));
+        assert!(!settled(&staying(true), 60));
+    }
 
     #[test]
     fn labels_are_added_changed_and_taken_off() {

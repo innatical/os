@@ -62,6 +62,8 @@ PUT /cluster/primary servers
 POST /cluster/recover admin
 POST /cluster/servers admin
 DELETE /cluster/servers/{id} admin
+GET /cluster/servers/{id}/empty servers
+PUT /cluster/servers/{id}/empty servers
 PUT /cluster/servers/{id}/entry traffic
 PUT /cluster/servers/{id}/labels servers
 PUT /cluster/servers/{id}/witness servers

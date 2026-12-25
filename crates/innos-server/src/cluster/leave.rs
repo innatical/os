@@ -80,7 +80,11 @@ impl Cluster {
         let membership = metrics.membership_config.membership().clone();
         let health = self.health().await.unwrap_or_default();
         let up = |id: &u64| *id != me && health.get(id) == Some(&Health::Up);
-        let next = match membership.voter_ids().find(up) {
+        let last_choice = |id: &u64| {
+            let shared = running.shared.borrow();
+            (shared.about.get(id).is_some_and(|facts| facts.empty), shared.witnesses.contains(id))
+        };
+        let next = match membership.voter_ids().filter(up).min_by_key(last_choice) {
             Some(voter) => voter,
             None => {
                 let learner = membership

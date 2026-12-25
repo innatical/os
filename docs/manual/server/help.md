@@ -33,7 +33,11 @@ Your services keep running on the old version in the meantime, so there's no nee
 
 ## The disk is full
 
-Open **Stats** and look at **Storage**. If backups are taking the space, keep fewer of them on the server and more in a bucket. For a busy database, lower its [`rewind`](backups.md).
+You get an [alert](alerts.md) when a server's disk is almost full, which is at 85%, or with less than 40 GB free on a big disk. **Settings > Servers** shows how full each one is.
+
+Old images are removed for you. One that a service or job used goes a week after its last use, and anything that's still in the deploy file stays. When the disk is almost full, images go an hour after their last use instead, starting with the oldest, until there's room again. Images you downloaded yourself are left alone. If you go back to a version whose image is gone, it's downloaded or built again.
+
+If that isn't enough, open **Stats** and look at **Storage**. If backups are taking the space, keep fewer of them on the server and more in a bucket. For a busy database, lower its [`rewind`](backups.md).
 
 ## A server in the cluster is offline
 

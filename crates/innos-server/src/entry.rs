@@ -905,9 +905,11 @@ async fn handle(
             return answer;
         }
     }
-    visitors::drop_ours(request.headers_mut());
     let route = route.for_visitor(visitor);
     let service = &route.service;
+    let sticky = route.server.is_none() && rules.as_ref().is_some_and(|rules| rules.sticky());
+    let had = sticky.then(|| visitors::copy_in(request.headers(), service)).flatten();
+    visitors::drop_ours(request.headers_mut());
     front.hit(service, Instant::now());
     let Some(port) = route.port else {
         return page(
@@ -921,7 +923,8 @@ async fn handle(
         route: &route,
         port,
         host: &host,
-        pool: format!("{service}:{port}:{:?}", route.server),
+        sticky,
+        copy: Mutex::new(had.clone()),
         upstreams,
     };
     let method = request.method().clone();
@@ -937,6 +940,12 @@ async fn handle(
             }
             if let Some(rules) = &rules {
                 rules.finish(response.headers_mut());
+            }
+            let copy = to.copy.into_inner().unwrap();
+            if let Some(copy) = copy.filter(|copy| Some(copy) != had.as_ref())
+                && let Some(cookie) = visitors::copy_cookie(service, &copy, secure)
+            {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
             }
             response
         }
@@ -983,11 +992,23 @@ struct To<'a> {
     route: &'a Route,
     port: u16,
     host: &'a str,
-    pool: String,
+    sticky: bool,
+    /// The copy a sticky visitor had, and then the one that answered.
+    copy: Mutex<Option<mesh::Copy>>,
     upstreams: &'a Upstreams,
 }
 
 impl To<'_> {
+    /// Which connections can be shared, if that's known before opening one.
+    fn pool(&self) -> Option<String> {
+        let (service, port) = (&self.route.service, self.port);
+        if !self.sticky {
+            return Some(format!("{service}:{port}:{:?}", self.route.server));
+        }
+        let copy = self.copy.lock().unwrap();
+        copy.as_ref().map(|copy| format!("{service}:{port}:{copy}"))
+    }
+
     async fn forward(
         &self,
         mut request: Request<Incoming>,
@@ -1082,6 +1103,13 @@ impl To<'_> {
         let (service, port) = (&self.route.service, self.port);
         match self.route.server {
             Some(id) => mesh::open_on_server(self.server, service, port, id).await,
+            None if self.sticky => {
+                let turn = self.front.turn(service);
+                let had = self.copy.lock().unwrap().take();
+                let (io, copy) = mesh::open_copy(self.server, service, port, &turn, had.as_ref()).await?;
+                *self.copy.lock().unwrap() = copy;
+                Ok(io)
+            }
             None => {
                 let turn = self.front.turn(service);
                 mesh::open(self.server, service, port, &turn, false).await
@@ -1090,11 +1118,14 @@ impl To<'_> {
     }
 
     async fn send(&self, mut request: Request<Body>, upgrade: bool) -> Result<Response<Incoming>> {
-        while !upgrade && let Some(mut sender) = self.upstreams.idle(&self.pool) {
+        while !upgrade
+            && let Some(pool) = self.pool()
+            && let Some(mut sender) = self.upstreams.idle(&pool)
+        {
             let sent = sender.try_send_request(request).await;
             match sent {
                 Ok(response) => {
-                    self.upstreams.keep(&self.pool, sender);
+                    self.upstreams.keep(&pool, sender);
                     return Ok(response);
                 }
                 Err(mut error) => match error.take_message() {
@@ -1113,14 +1144,14 @@ impl To<'_> {
             .send_request(request)
             .await
             .map_err(AppError::internal)?;
-        if !upgrade {
-            self.upstreams.keep(&self.pool, sender);
+        if let Some(pool) = self.pool().filter(|_| !upgrade) {
+            self.upstreams.keep(&pool, sender);
         }
         Ok(response)
     }
 
     async fn send_http2(&self, mut request: Request<Body>) -> Result<Response<Incoming>> {
-        if let Some(mut sender) = self.upstreams.shared(&self.pool) {
+        if let Some(mut sender) = self.pool().and_then(|pool| self.upstreams.shared(&pool)) {
             let sent = sender.try_send_request(request).await;
             match sent {
                 Ok(response) => return Ok(response),
@@ -1139,7 +1170,9 @@ impl To<'_> {
             .await
             .map_err(AppError::internal)?;
         tokio::spawn(connection);
-        self.upstreams.share(&self.pool, sender.clone());
+        if let Some(pool) = self.pool() {
+            self.upstreams.share(&pool, sender.clone());
+        }
         sender.ready().await.map_err(AppError::internal)?;
         sender
             .send_request(request)

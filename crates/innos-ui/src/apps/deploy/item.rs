@@ -99,12 +99,14 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
             }
             format!("From {} to {} copies {}, at {at}", s.from, s.to, ago(Some(s.at)))
         });
-    let reach = if item.ports.is_empty() {
+    let reach = if item.ports.is_empty() && item.udp.is_empty() {
         "No open ports yet".to_owned()
     } else {
+        let udp = item.udp.iter().map(|p| format!("{}:{p} (UDP)", item.name));
         item.ports
             .iter()
             .map(|p| format!("{}:{p}", item.name))
+            .chain(udp)
             .collect::<Vec<_>>()
             .join(", ")
     };

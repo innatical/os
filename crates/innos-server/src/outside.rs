@@ -196,7 +196,7 @@ impl Outside {
             .iter()
             .filter_map(|port| Some((*port, self.listening.get(&(key.clone(), *port))?.local)))
             .collect();
-        let script = script(gateway, &forwards);
+        let script = script(gateway, &forwards, &[]);
         let spec = hex(&format!("{IMAGE}\n{}\n{script}", LOCKED.join(" ")));
         let name = stub_name(key);
         if have != Some(&(spec.clone(), true)) {

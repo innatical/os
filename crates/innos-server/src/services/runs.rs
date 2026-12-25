@@ -136,7 +136,11 @@ impl Services {
         if let Some(config) = login {
             command.env("DOCKER_CONFIG", config);
         }
-        output(command).await.map(drop)
+        output(command).await?;
+        if let Err(error) = self.note_images().await {
+            tracing::debug!(%error, "noting the images in use");
+        }
+        Ok(())
     }
 
     pub async fn run_status(&self, id: &str) -> Result<Value> {

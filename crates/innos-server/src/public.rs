@@ -190,7 +190,10 @@ async fn note(server: &Node, key: &str, (service, port): &Target, why: ErrorKind
 fn open(server: &Node, (service, port): &Target) -> std::io::Result<JoinHandle<()>> {
     let (server, service, to) = (server.clone(), service.clone(), port.to);
     Ok(if port.udp {
-        tokio::spawn(datagrams(server, service, to, listen_udp(port.port)?))
+        let socket = listen_udp(port.port)?;
+        let (door, name) = (server.clone(), service.clone());
+        let lets_in = move |ip| door.deployer.front.door.lets_in(&name, ip);
+        tokio::spawn(datagrams(server, Copies { service, port: to, near: false }, socket, lets_in))
     } else {
         tokio::spawn(connections(server, service, to, crate::entry::listen(port.port)?))
     })
@@ -246,7 +249,15 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
     }
 }
 
-async fn datagrams(server: Node, service: String, port: u16, socket: UdpSocket) {
+pub(crate) struct Copies {
+    pub service: String,
+    pub port: u16,
+    /// Whether a copy on this server goes first.
+    pub near: bool,
+}
+
+pub(crate) async fn datagrams(server: Node, to: Copies, socket: UdpSocket, lets_in: impl Fn(IpAddr) -> bool) {
+    let Copies { service, port, near } = to;
     let socket = Arc::new(socket);
     let turn = Arc::new(AtomicUsize::new(0));
     let mut visitors: HashMap<SocketAddr, mpsc::Sender<Bytes>> = HashMap::new();
@@ -256,7 +267,7 @@ async fn datagrams(server: Node, service: String, port: u16, socket: UdpSocket) 
             sleep(Duration::from_millis(50)).await;
             continue;
         };
-        if !server.deployer.front.door.lets_in(&service, visitor.ip()) {
+        if !lets_in(visitor.ip()) {
             continue;
         }
         let packet = Bytes::copy_from_slice(&buffer[..length]);
@@ -277,7 +288,7 @@ async fn datagrams(server: Node, service: String, port: u16, socket: UdpSocket) 
         visitors.insert(visitor, sender);
         let (server, service, socket, turn) = (server.clone(), service.clone(), socket.clone(), turn.clone());
         tokio::spawn(async move {
-            match mesh::open_datagrams(&server, &service, port, &turn).await {
+            match mesh::open_datagrams(&server, &service, port, &turn, near).await {
                 Ok(upstream) => talk(upstream, packets, &socket, visitor).await,
                 Err(error) => tracing::debug!(%error, service, port, "a public visitor"),
             }

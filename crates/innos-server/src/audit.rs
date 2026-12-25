@@ -134,6 +134,7 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
         ("POST", ["terminals"]) => found("Opened a terminal", ""),
         ("POST", ["cluster", "servers"]) => found("Added a server", ""),
         ("DELETE", ["cluster", "servers", id]) => found("Removed a server", id),
+        ("PUT", ["cluster", "servers", id, "empty"]) => found("Changed whether a server is emptied", id),
         ("POST", ["system", "packages", "reboot"]) => found("Restarted a server", ""),
         _ => found(method, &parts.join("/")),
     }

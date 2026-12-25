@@ -192,6 +192,7 @@ async fn signed_in(
     else {
         return Ok(say("no_account"));
     };
+    state.remote.learn_roles(&visitor).await?;
     let session = auth.session_for(&user.id).await?;
     Ok(redirect(
         &format!("/#innos-token={session}"),

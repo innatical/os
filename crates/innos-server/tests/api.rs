@@ -6201,6 +6201,84 @@ async fn nobody_gives_out_more_than_they_have() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn organization_roles_follow_innatical_cloud() {
+    const SERVER: &str = "7f1f5d0e-58a4-4d6c-9c67-0d1b7f0f9a11";
+    const BACKEND: &str = "11111111-1111-4111-8111-111111111111";
+    const KIT: &str = "22222222-2222-4222-8222-222222222222";
+    let told = Arc::new(std::sync::Mutex::new(json!({ "organization": {
+        "name": "Acme",
+        "roles": [{ "id": BACKEND, "name": "Backend", "everyone": false }],
+        "people": [{ "id": KIT, "access": "standard", "roles": [BACKEND] }],
+    } })));
+    let reply = told.clone();
+    let service = Router::new().route(
+        "/os/servers/{id}/check",
+        post(async move || Json(reply.lock().unwrap().clone())),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await });
+
+    let a = harness_with(&url).await;
+    let ada = a.set_up().await;
+    a.remote.use_accounts(stub_accounts(&a.dir));
+    a.store
+        .save_link(SERVER, "u1", "ada@example.com", "acme.innatical.cloud")
+        .await
+        .unwrap();
+    fs::write(a.dir.join("device.key"), "A".repeat(43)).unwrap();
+    let (id, kit) = limited(&a, &ada, "kit").await;
+    a.store.set_cloud_id(&id, Some(KIT)).await.unwrap();
+    let may = async || a.get("/api/status", &kit).await.1["reach"]["everywhere"].clone();
+    assert_eq!(may().await, json!([]));
+
+    a.remote.check().await.unwrap();
+    let (_, known) = a.get("/api/roles", &ada).await;
+    let organization = &known["organization"];
+    assert_eq!(organization["name"], "Acme");
+    assert_eq!(organization["people"]["kit"], json!([BACKEND]));
+    let path = format!("/api/roles/organization/{BACKEND}");
+    let viewer = json!({ "roles": [{ "role": "viewer" }] });
+    let (status, reply) = a.call("PUT", &path, &ada, viewer.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, _) = a.call("PUT", "/api/roles/organization/x", &ada, viewer.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(may().await, json!(["see", "logs"]));
+    let (_, known) = a.get("/api/roles", &ada).await;
+    assert_eq!(known["organization"]["roles"][0]["grants"][0]["role"], "viewer");
+    assert_eq!(known["people"], json!({}), "it isn't kit's own role");
+    let (_, log) = a.get("/api/audit", &ada).await;
+    let entry = &log["entries"][0];
+    assert_eq!((&entry["result"], &entry["target"]), (&json!("failed"), &json!("x")));
+    assert_eq!(log["entries"][1]["target"], "Backend");
+
+    let helper = json!({ "permissions": ["people"], "note": "" });
+    a.call("PUT", "/api/roles/helper", &ada, helper).await;
+    let (lin, session) = limited(&a, &ada, "lin").await;
+    give(&a, &ada, &lin, json!([{ "role": "helper" }])).await;
+    let (status, _) = a.call("PUT", &path, &session, viewer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "gave out more than they have");
+    let (status, _) = a.call("PUT", &path, &session, json!({ "roles": [] })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "took away more than they have");
+    let own = format!("/api/people/{id}");
+    let (status, _) = a.call("DELETE", &own, &session, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "kit can do more through the organization");
+
+    told.lock().unwrap()["organization"]["people"] = json!([]);
+    a.remote.check().await.unwrap();
+    assert_eq!(may().await, json!([]), "kit left the organization");
+
+    *told.lock().unwrap() = json!({});
+    a.remote.check().await.unwrap();
+    let (_, known) = a.get("/api/roles", &ada).await;
+    assert_eq!(known["organization"]["name"], "Acme", "an older Cloud says nothing about it");
+    *told.lock().unwrap() = json!({ "organization": null });
+    a.remote.check().await.unwrap();
+    let (_, known) = a.get("/api/roles", &ada).await;
+    assert_eq!(known["organization"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tokens_only_do_what_their_roles_allow() {
     let (a, ada) = two_projects().await;
     let all: Vec<&str> = innos::roles::Permission::ALL.iter().map(|p| p.name()).collect();

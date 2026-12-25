@@ -1,11 +1,11 @@
-use api::{ApiError, Grant, NewPerson, Person};
+use api::{ApiError, Grant, NewPerson, OrganizationRole, Person};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 
-use super::roles::{GiveRoles, RoleList};
+use super::roles::{GiveRoles, Receiver, RoleList};
 use crate::{
     place::pick,
     data::{self, Query},
@@ -556,7 +556,7 @@ impl Render for RemovePerson {
     }
 }
 
-fn describe(person: &Person, grants: &[Grant]) -> String {
+fn describe(person: &Person, grants: &[Grant], through: &[&OrganizationRole]) -> String {
     let mut parts = vec![
         if person.owner {
             "Owner"
@@ -571,10 +571,13 @@ fn describe(person: &Person, grants: &[Grant]) -> String {
     ];
     if !person.owner && person.role != "admin" {
         match (grants, person.role.as_str()) {
-            ([], "limited") => parts.push("No roles yet".into()),
+            ([], "limited") if through.is_empty() => parts.push("No roles yet".into()),
             ([], _) => {}
             (grants, _) => parts.push(super::roles::describe(grants)),
         }
+        parts.extend(through.iter().map(|role| {
+            format!("{} through {}", super::roles::describe(&role.grants), role.name)
+        }));
     }
     if person.pending {
         parts.push("Invited, hasn't signed in yet".into());
@@ -725,6 +728,10 @@ impl Render for People {
                     .as_ref()
                     .map(|given| given.of(&person.name).to_vec())
                     .unwrap_or_default();
+                let through = given
+                    .as_ref()
+                    .map(|given| given.through(&person.name))
+                    .unwrap_or_default();
                 let mut row = div()
                     .flex()
                     .flex_wrap()
@@ -762,7 +769,7 @@ impl Render for People {
                                     .truncate()
                                     .text_size(px(14.))
                                     .text_color(theme.mist)
-                                    .child(describe(&person, &grants)),
+                                    .child(describe(&person, &grants, &through)),
                             ),
                     );
                 if !fixed {
@@ -795,7 +802,8 @@ impl Render for People {
                             )
                             .on_click(move |_, _, cx| {
                                 let (person, grants) = (person.clone(), grants.clone());
-                                let view = cx.new(|cx| GiveRoles::new(person, grants, cx));
+                                let to = Receiver::Person(person);
+                                let view = cx.new(|cx| GiveRoles::new(to, grants, cx));
                                 dialog::show(view, cx);
                             }),
                         );
@@ -840,6 +848,10 @@ impl Render for People {
             page = page.child(list);
         }
         let roles = self.roles.clone().filter(|_| crate::launch::admin(cx));
-        div().flex().flex_col().gap_10().child(page).children(roles)
+        let organization = given
+            .as_ref()
+            .and_then(|given| given.organization.as_ref())
+            .map(|known| super::roles::organization(known, &theme));
+        div().flex().flex_col().gap_10().child(page).children(organization).children(roles)
     }
 }

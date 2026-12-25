@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod mux;
 pub mod node;
 pub mod offsite;
+pub mod orgs;
 pub mod packages;
 pub mod people;
 pub mod port;

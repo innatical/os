@@ -1,6 +1,6 @@
 use innos::{
     accounts::{self, Accounts},
-    auth::ADMIN,
+    auth::{ADMIN, LIMITED, STANDARD},
     error::{AppError, Result},
     store::{Mode, Store, User},
 };
@@ -88,10 +88,7 @@ pub async fn admit(
         let Some(access) = &visitor.access else {
             return Ok(false);
         };
-        if &member.role != access {
-            store.set_member_role(&member.email, access).await?;
-            sudo(accounts, &member.linux_user, access)?;
-        }
+        follow_access(store, accounts, &member, access).await?;
         return Ok(true);
     }
     let (Some(access), Some(email)) = (&visitor.access, &visitor.email) else {
@@ -124,6 +121,28 @@ pub async fn admit(
         return Err(error);
     }
     Ok(true)
+}
+
+/// Gives someone the account type their organization says. Limited people only change by becoming admins.
+pub async fn follow_access(
+    store: &Store,
+    accounts: &Accounts,
+    member: &Member,
+    access: &str,
+) -> Result<bool> {
+    let access = match (member.role.as_str(), access) {
+        (LIMITED, STANDARD) => LIMITED,
+        (_, access) => access,
+    };
+    let changed = member.role != access;
+    if changed {
+        store.set_member_role(&member.email, access).await?;
+        if member.role == LIMITED && accounts.find(&member.linux_user).is_some() {
+            accounts.set_login(&member.linux_user, true).await?;
+        }
+    }
+    sudo(accounts, &member.linux_user, access)?;
+    Ok(changed)
 }
 
 fn sudo(accounts: &Accounts, name: &str, access: &str) -> Result<()> {

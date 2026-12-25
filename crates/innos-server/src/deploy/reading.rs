@@ -68,11 +68,16 @@ pub const FEATURES: &[Feature] = &[
         name: ROLES,
         used: |_| false,
     },
+    Feature {
+        name: ORG_ROLES,
+        used: |_| false,
+    },
 ];
 
 pub const STACKED_COPIES: &str = "stacked-copies";
 pub const READ_ADDRESSES: &str = "read-addresses";
 pub const ROLES: &str = "roles";
+pub const ORG_ROLES: &str = "org-roles";
 
 pub fn known() -> Vec<String> {
     FEATURES.iter().map(|f| f.name.to_owned()).collect()

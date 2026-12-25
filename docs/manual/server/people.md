@@ -37,6 +37,21 @@ Two roles give more than their names suggest:
 
 Someone who can manage people can only give out roles they have themselves, and can't change admins.
 
+## Organizations
+
+If the server belongs to an innaticalCloud organization, you can give roles to a whole team at once. **Settings > People** lists the organization's roles. Choose **Roles** next to one, and everyone who has it on innaticalCloud gets what you pick, on top of any roles of their own.
+
+```sh
+inn os roles organization
+inn os roles give Backend developer --project shop
+```
+
+The organization decides who can open the server, with its **Use servers** and **Administer servers** permissions. Someone who can administer servers is an admin here, so roles don't change anything for them. Everyone else gets a standard account the first time they sign in, which you can change to limited.
+
+When someone gets a role on innaticalCloud, they have it here the next time they sign in. The server also checks every 15 minutes. If someone lost a role or left the organization by then, the server takes back what it gave them, and signs them out if they can't open the server anymore. On a server with its own accounts, their account stays until you remove it.
+
+Anyone who can give out a role on innaticalCloud can give people what it allows here, so keep that in mind before you connect it to a powerful role.
+
 ## The audit log
 
 **Settings > Audit log** shows who changed something, what it was, when, and where they connected from. It also lists sign-ins, refused attempts, and every time someone read a password. Developer tokens are listed by name.

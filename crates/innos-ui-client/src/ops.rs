@@ -240,6 +240,12 @@ impl Api {
             .await
     }
 
+    /// Gives roles to everyone who has an organization role on innaticalCloud.
+    pub async fn give_organization_roles(&self, id: &str, roles: &[Grant]) -> Result<Value> {
+        self.put(&format!("/roles/organization/{}", encode(id)), json!({ "roles": roles }))
+            .await
+    }
+
     pub async fn audit(&self, who: Option<&str>, until: Option<i64>, limit: u32) -> Result<AuditLog> {
         let mut path = format!("/audit?limit={limit}");
         if let Some(who) = who {

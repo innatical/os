@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use api::{Grant, Person, Role};
+use api::{Grant, OrganizationRole, Person, Role};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -137,8 +137,14 @@ pub(super) trait Chooses: Sized + 'static {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Receiver {
+    Person(Person),
+    Organization(OrganizationRole),
+}
+
 pub(super) struct GiveRoles {
-    person: Person,
+    to: Receiver,
     grants: Vec<Grant>,
     choice: Choice,
     pending: bool,
@@ -146,11 +152,11 @@ pub(super) struct GiveRoles {
 }
 
 impl GiveRoles {
-    pub fn new(person: Person, grants: Vec<Grant>, cx: &mut Context<Self>) -> Self {
+    pub fn new(to: Receiver, grants: Vec<Grant>, cx: &mut Context<Self>) -> Self {
         data::watch::<data::Roles, _>(cx);
         data::watch::<data::Projects, _>(cx);
         Self {
-            person,
+            to,
             grants,
             choice: Choice::new("viewer"),
             pending: false,
@@ -223,12 +229,18 @@ impl Render for GiveRoles {
             false => rows.into_any_element(),
         };
         let selects = self.selects(None, &theme, cx);
-        dialog::card(528., &theme)
-            .child(dialog::header(
-                format!("Roles for {}", self.person.name),
+        let (name, lead) = match &self.to {
+            Receiver::Person(person) => (
+                &person.name,
                 "A role can count for the whole cluster or for one project.",
-                &theme,
-            ))
+            ),
+            Receiver::Organization(role) => (
+                &role.name,
+                "Everyone with this role on innaticalCloud gets these here, and loses them when they lose it.",
+            ),
+        };
+        dialog::card(528., &theme)
+            .child(dialog::header(format!("Roles for {name}"), lead, &theme))
             .child(list)
             .child(div().flex().flex_wrap().items_center().gap_2().child(selects).child(add))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
@@ -242,14 +254,96 @@ impl Render for GiveRoles {
                         if this.pending {
                             return;
                         }
-                        let (id, grants) = (this.person.id.clone(), this.grants.clone());
+                        let (to, grants) = (this.to.clone(), this.grants.clone());
                         this.act(cx, false, async move |api| {
-                            api.give_roles(&id, &grants).await.map(drop)
+                            match to {
+                                Receiver::Person(person) => api.give_roles(&person.id, &grants).await,
+                                Receiver::Organization(role) => {
+                                    api.give_organization_roles(&role.id, &grants).await
+                                }
+                            }
+                            .map(drop)
                         });
                     }))
                     .into_any_element(),
             ]))
     }
+}
+
+/// The roles of the server's innaticalCloud organization, with what each one gives here.
+pub(super) fn organization(known: &api::Organization, theme: &Theme) -> AnyElement {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .rounded_2xl()
+        .border_1()
+        .border_color(theme.foreground.alpha(0.1));
+    for (i, role) in known.roles.iter().enumerate() {
+        let gives = match role.grants.is_empty() {
+            true => "Nothing here yet".to_owned(),
+            false => describe(&role.grants),
+        };
+        let target = role.clone();
+        list = list.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .when(i > 0, |el| {
+                    el.border_t_1().border_color(theme.foreground.alpha(0.1))
+                })
+                .child(icon("users").size_4().flex_none().text_color(theme.mist))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(role.name.clone()))
+                        .child(hint(gives, theme)),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("organization-{}", role.id)),
+                        "Roles",
+                        Variant::Outline,
+                        Size::Small,
+                        theme,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let role = target.clone();
+                        let grants = role.grants.clone();
+                        let view = cx.new(|cx| {
+                            GiveRoles::new(Receiver::Organization(role), grants, cx)
+                        });
+                        dialog::show(view, cx);
+                    }),
+                ),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{} on innaticalCloud", known.name)),
+                )
+                .child(hint(
+                    "Give roles here to everyone who has a role in your organization. Who has them is managed on innaticalCloud.",
+                    theme,
+                )),
+        )
+        .child(list)
+        .into_any_element()
 }
 
 struct SaveRole {

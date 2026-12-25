@@ -130,7 +130,7 @@ health = {{ http = "/", interval = "2s", retries = 2 }}
 
 
 def crowd(bed):
-    return {name for s in bed.workers for name in s.containers("crowd")}
+    return {(s.name, name) for s in bed.workers for name in s.containers("crowd")}
 
 
 @scenario("every copy on a shared server gets traffic")
@@ -259,11 +259,12 @@ def exec_command(bed):
 
 @scenario("a copy that isn't ready gets no traffic and isn't restarted")
 def unready(bed):
-    bed.deploy(web(copies=2, extra='ready = { command = "test ! -e /tmp/busy", interval = "1s", retries = 1 }') + client())
-    server = bed.where("web")[0]
+    server = bed.workers[0]
+    here = f'on = "{server.hostname}"'
+    ready = 'ready = { command = "test ! -e /tmp/busy", interval = "1s", retries = 1 }'
+    bed.deploy(web(copies=2, extra=f"{ready}\n{here}") + client(extra=here))
+    until("both copies to run", lambda: len(server.containers("web")) == 2, 120)
     paused = server.containers("web")[0]
-    copies = sum(len(s.containers("web")) for s in bed.where("web"))
-    check(copies == 2, f"{copies} copies run")
     server.sh(f"docker exec {paused} sh -c 'echo paused > /tmp/w/index.html'")
     started = lambda: server.sh(f"docker inspect -f '{{{{.State.StartedAt}}}} {{{{.RestartCount}}}}' {paused}")
     before = started()

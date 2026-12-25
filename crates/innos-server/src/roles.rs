@@ -10,7 +10,10 @@ use innos::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::store::{BY_ROLES, DevToken, Hosting as _};
+use crate::{
+    orgs,
+    store::{BY_ROLES, DevToken, Hosting as _},
+};
 
 const MAX_ROLES: usize = 100;
 const MAX_GRANTS: usize = 100;
@@ -228,11 +231,19 @@ pub async fn reach(store: &Store, user: &User) -> Result<Reach> {
             None => Ok(Reach::default()),
         };
     }
-    let grants = grants_of(store, &subject(user)).await?;
+    let mut grants = grants_of(store, &subject(user)).await?;
+    for role in orgs::held(store, user).await? {
+        grants.extend(grants_of(store, &orgs::subject(&role)).await?);
+    }
     if grants.is_empty() {
         return Ok(Reach::default());
     }
     Ok(total(&all(store).await?, &grants))
+}
+
+/// What the grants of `subject` add up to on their own.
+pub async fn reach_of(store: &Store, subject: &str) -> Result<Reach> {
+    Ok(total(&all(store).await?, &grants_of(store, subject).await?))
 }
 
 pub async fn token_reach(store: &Store, token: &DevToken) -> Result<Reach> {

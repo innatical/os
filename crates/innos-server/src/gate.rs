@@ -620,6 +620,7 @@ impl Gate {
                 "You don't have access to this server. Ask its owner to invite you.",
             ));
         }
+        self.remote.learn_roles(&visitor).await?;
         let visit = visits::random()?;
         let dashboard = host == link.address
             || host == format!("local.{}", link.address)

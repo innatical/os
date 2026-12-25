@@ -13,6 +13,8 @@ use super::{Admin, AppState, May, forbidden, may_change, needs};
 use crate::{
     audit::{self, Entry, Search},
     copies::robot,
+    deploy::reading::{ORG_ROLES, ROLES},
+    orgs,
     roles::{self, Grant},
 };
 use innos::{
@@ -26,6 +28,7 @@ const ASK_WAIT: Duration = Duration::from_secs(4);
 pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
     api.route("/roles", get(list))
         .route("/roles/{name}", put(save).delete(remove))
+        .route("/roles/organization/{id}", put(give_organization))
         .route("/people/{id}/roles", put(give))
         .route("/audit", get(log))
         .route("/audit/local", get(local))
@@ -34,7 +37,8 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
 async fn list(State(state): State<AppState>, _: May<needs::People>) -> Result<Json<Value>> {
     let store = state.auth.store();
     let mut given: BTreeMap<String, Vec<Grant>> = roles::grants(store).await?;
-    given.retain(|subject, _| !subject.starts_with("token:"));
+    given.retain(|subject, _| !subject.starts_with("token:") && !orgs::is_subject(subject));
+    state.remote.check_soon();
     let permissions: Vec<Value> = Permission::ALL
         .iter()
         .map(|p| json!({ "name": p, "per_project": p.per_project() }))
@@ -43,6 +47,7 @@ async fn list(State(state): State<AppState>, _: May<needs::People>) -> Result<Js
         "roles": roles::all(store).await?,
         "permissions": permissions,
         "people": given,
+        "organization": orgs::known(store).await?,
     })))
 }
 
@@ -96,6 +101,34 @@ async fn give(
     let store = state.auth.store();
     let wanted = roles::check(store, &body.roles).await?;
     if !who.reach.covers(&wanted) {
+        return Err(forbidden());
+    }
+    roles::set_grants(store, &subject, &body.roles).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Gives roles to everyone who has a role in the server's innaticalCloud organization.
+async fn give_organization(
+    State(state): State<AppState>,
+    May(who, _): May<needs::People>,
+    Path(id): Path<String>,
+    Json(body): Json<Give>,
+) -> Result<StatusCode> {
+    let behind = state.cluster.lacking(&[ROLES, ORG_ROLES].into()).await;
+    if !behind.is_empty() {
+        return Err(crate::failed::behind_on(
+            "Not every server knows about organization roles yet.",
+            &behind,
+        ));
+    }
+    let store = state.auth.store();
+    if orgs::role_name(store, &id).await?.is_none() {
+        return Err(AppError::Api(StatusCode::NOT_FOUND, "not_found"));
+    }
+    let subject = orgs::subject(&id);
+    let wanted = roles::check(store, &body.roles).await?;
+    let have = roles::reach_of(store, &subject).await?;
+    if !who.reach.covers(&wanted) || !who.reach.covers(&have) {
         return Err(forbidden());
     }
     roles::set_grants(store, &subject, &body.roles).await?;

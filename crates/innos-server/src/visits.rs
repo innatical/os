@@ -10,6 +10,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
+use uuid::Uuid;
 
 use innos::{
     auth::{ADMIN, STANDARD},
@@ -45,6 +46,7 @@ pub struct Visitor {
     pub username: Option<String>,
     pub auth_at: Option<i64>,
     pub access: Option<String>,
+    pub roles: Option<Vec<Uuid>>,
     pub purpose: Option<String>,
 }
 
@@ -113,6 +115,9 @@ impl Keys {
                 .as_str()
                 .filter(|access| [ADMIN, STANDARD].contains(access))
                 .map(str::to_owned),
+            roles: claims["roles"]
+                .as_array()
+                .map(|roles| roles.iter().filter_map(|role| role.as_str()?.parse().ok()).collect()),
             purpose: claims["purpose"].as_str().map(str::to_owned),
         })
     }

@@ -765,9 +765,45 @@ pub struct Roles {
     /// The roles people have, by the name they're listed with, in lowercase.
     #[serde(default)]
     pub people: std::collections::BTreeMap<String, Vec<Grant>>,
+    #[serde(default)]
+    pub organization: Option<Organization>,
+}
+
+/// The innaticalCloud organization a server belongs to.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Organization {
+    pub name: String,
+    pub roles: Vec<OrganizationRole>,
+    /// The ids of the organization roles people have, by the name they're listed with, in lowercase.
+    #[serde(default)]
+    pub people: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct OrganizationRole {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub everyone: bool,
+    #[serde(default)]
+    pub grants: Vec<Grant>,
 }
 
 impl Roles {
+    /// The organization roles that give someone something here.
+    pub fn through(&self, person: &str) -> Vec<&OrganizationRole> {
+        let Some(organization) = &self.organization else {
+            return Vec::new();
+        };
+        let held = organization.people.get(&person.to_lowercase());
+        organization
+            .roles
+            .iter()
+            .filter(|role| !role.grants.is_empty())
+            .filter(|role| held.is_some_and(|held| held.contains(&role.id)))
+            .collect()
+    }
+
     pub fn of(&self, person: &str) -> &[Grant] {
         self.people
             .get(&person.to_lowercase())

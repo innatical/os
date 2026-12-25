@@ -28,7 +28,7 @@ class Echo(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/slow":
             time.sleep(6)
-        body = f"asked for {self.path}\\n{self.headers}".encode()
+        body = f"asked for {self.requestline.split()[1]}\\n{self.headers}".encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -188,7 +188,7 @@ def protocols(b):
     for flag, version in [("--http2", "2"), ("--http1.1", "1.1")]:
         out = curl(entry, "echo.example.test", "/", "https", flag, "-w", "\nversion %{http_version}", "-H", "Cookie: a=1")
         check(f"version {version}" in out, f"{flag} answered {out}")
-        check("Host: echo.example.test" in out and "a=1" in out, f"the service saw {out}")
+        check("\nhost: echo.example.test" in out.lower() and "a=1" in out, f"the service saw {out}")
     out = docker("run", "--rm", "--network", b.network, PYTHON, "python3", "-Iuc", SOCKET, address(entry), "echo.example.test", check=False)
     check("echo hi" in out.stdout, f"the WebSocket answered {out.stdout}{out.stderr}")
 

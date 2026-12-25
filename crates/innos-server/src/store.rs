@@ -279,12 +279,20 @@ impl Hosting for Store {
     }
 
     async fn delete_link(&self) -> Result<()> {
-        sqlx::query("DELETE FROM link").execute(&self.pool()).await?;
-        sqlx::query("DELETE FROM visits").execute(&self.pool()).await?;
-        sqlx::query("DELETE FROM members").execute(&self.pool()).await?;
+        for sql in [
+            "DELETE FROM link",
+            "DELETE FROM visits",
+            "DELETE FROM members",
+            "DELETE FROM org_roles",
+            "DELETE FROM org_people",
+            "DELETE FROM grants WHERE subject LIKE 'org:%'",
+        ] {
+            sqlx::query(sql).execute(&self.pool()).await?;
+        }
         self.touched("link", "id", 1);
-        self.touched_all("members");
-        self.touched_all("visits");
+        for table in ["members", "visits", "org_roles", "org_people", "grants"] {
+            self.touched_all(table);
+        }
         Ok(())
     }
 
@@ -674,6 +682,7 @@ impl Hosting for Store {
                 "DELETE FROM windows WHERE user_id = $1",
                 "DELETE FROM looks WHERE user_id = $1",
                 "DELETE FROM file_passwords WHERE user_id = $1",
+                "DELETE FROM org_people WHERE account_id = $1",
             ] {
                 sqlx::query(sql).bind(account).execute(&mut *tx).await?;
             }
@@ -683,6 +692,7 @@ impl Hosting for Store {
         if let Some(Some(account)) = &account {
             self.touched_person(account);
             self.touched("visits", "account_id", account.as_str());
+            self.touched("org_people", "account_id", account.as_str());
         }
         Ok(account.is_some())
     }

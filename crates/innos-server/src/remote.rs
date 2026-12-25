@@ -4,8 +4,8 @@ use std::{
     net::Ipv4Addr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ::aws_lc_rs::{
@@ -19,13 +19,14 @@ use hyper::{Method, Request, Uri, body::Bytes, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{interval, sleep, timeout},
 };
 
 use crate::store::Hosting as _;
 use crate::tunnel::State;
 use innos::{
+    accounts::Accounts,
     auth::{new_setup_code, remove},
     cloud::{Cloud, allowed_url},
     error::{AppError, Result},
@@ -33,6 +34,7 @@ use innos::{
 };
 
 use crate::{
+    orgs::{self, Organization},
     store::Link,
     visits::{Keys, Visitor},
 };
@@ -51,7 +53,8 @@ struct SavedPairing {
     url: String,
     expires_at: u64,
 }
-const MAX_BODY: usize = 64 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+const CHECK_AGAIN: Duration = Duration::from_secs(10);
 
 pub struct Remote {
     cloud: Arc<Cloud>,
@@ -67,6 +70,9 @@ pub struct Remote {
     pub local: watch::Sender<bool>,
     pub local_problem: watch::Sender<Option<&'static str>>,
     changing: tokio::sync::Mutex<()>,
+    accounts: OnceLock<Accounts>,
+    check_now: Notify,
+    asked: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -209,6 +215,9 @@ impl Remote {
             local: watch::Sender::new(false),
             local_problem: watch::Sender::new(None),
             changing: tokio::sync::Mutex::default(),
+            accounts: OnceLock::new(),
+            check_now: Notify::new(),
+            asked: Mutex::default(),
         })
     }
 
@@ -558,7 +567,43 @@ impl Remote {
                 innos::changes::emit(&["remote", "cloud", "account", "people"]);
                 forgot
             }
-            result => result.map(drop),
+            result => self.follow(&result?).await,
+        }
+    }
+
+    /// Follows the server's organization, if innaticalCloud said anything about it.
+    async fn follow(&self, reply: &[u8]) -> Result<()> {
+        let reply: Value = serde_json::from_slice(reply).unwrap_or_default();
+        let (Some(told), Some(accounts)) = (reply.get("organization"), self.accounts.get()) else {
+            return Ok(());
+        };
+        let organization = Option::<Organization>::deserialize(told)
+            .map_err(|e| AppError::Innatical(e.to_string()))?;
+        if orgs::follow(&self.store, accounts, organization.as_ref()).await? {
+            innos::changes::emit(&["people", "roles", "deploy", "services"]);
+        }
+        Ok(())
+    }
+
+    pub fn use_accounts(&self, accounts: Accounts) {
+        let _ = self.accounts.set(accounts);
+    }
+
+    /// Keeps the organization roles someone signed in with, and asks about any that are new.
+    pub async fn learn_roles(&self, visitor: &Visitor) -> Result<()> {
+        orgs::signed_in(&self.store, visitor).await?;
+        if orgs::unheard(&self.store, visitor).await? {
+            self.check_soon();
+        }
+        Ok(())
+    }
+
+    /// Checks again now instead of at the next round, unless that just happened.
+    pub fn check_soon(&self) {
+        let mut asked = self.asked.lock().unwrap();
+        if asked.is_none_or(|at| at.elapsed() >= CHECK_AGAIN) {
+            *asked = Some(Instant::now());
+            self.check_now.notify_one();
         }
     }
 
@@ -853,7 +898,10 @@ impl Remote {
         });
         let mut every = interval(Duration::from_secs(15 * 60));
         loop {
-            every.tick().await;
+            tokio::select! {
+                _ = every.tick() => {}
+                () = self.check_now.notified() => {}
+            }
             if let Err(error) = self.check().await {
                 tracing::warn!(%error, "checking the link to innatical");
             }

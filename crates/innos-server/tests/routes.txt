@@ -224,6 +224,7 @@ POST /remote/pair admin
 GET /roles people
 DELETE /roles/{name} admin
 PUT /roles/{name} admin
+PUT /roles/organization/{id} people
 GET /secrets person
 GET /secrets/{vault} person
 POST /secrets/{vault} person

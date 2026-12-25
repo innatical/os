@@ -10,6 +10,7 @@ const KEEP_FOR: i64 = 90 * 24 * 3600;
 const KEEP_AT_MOST: i64 = 100_000;
 const PRUNE_EVERY: i64 = 500;
 pub const PAGE: u32 = 200;
+const ORGANIZATION_ROLE: &str = "Changed an organization role's roles";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Entry {
@@ -119,6 +120,7 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
         ("PUT", ["people", id]) => found("Changed someone's account type", id),
         ("PUT", ["people", id, "roles"]) => found("Changed someone's roles", id),
         ("DELETE", ["people", id]) => found("Removed someone", id),
+        ("PUT", ["roles", "organization", id]) => found(ORGANIZATION_ROLE, id),
         ("PUT", ["roles", name]) => found("Saved a role", name),
         ("DELETE", ["roles", name]) => found("Deleted a role", name),
         ("POST", ["dev", "tokens"]) => found("Made a token", ""),
@@ -146,6 +148,11 @@ pub async fn asked(store: &Store, asked: Asked) {
         (None, Some(tried)) => tried,
         (None, None) => return,
     };
+    if action == ORGANIZATION_ROLE
+        && let Ok(Some(name)) = crate::orgs::role_name(store, &target).await
+    {
+        target = name;
+    }
     if let Some(server) = passed_to(&asked.path) {
         let space = if target.is_empty() { "" } else { " " };
         target = format!("{target}{space}on server {server}");

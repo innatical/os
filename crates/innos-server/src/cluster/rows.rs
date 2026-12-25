@@ -14,11 +14,11 @@ use innos::{
 
 pub use innos::store::{Cell, Touched};
 
-use crate::deploy::reading::ROLES;
+use crate::deploy::reading::{ORG_ROLES, ROLES};
 
 // A server that doesn't know a table or column stops following the cluster. Don't add columns to these, and add new
 // tables to `LATER` as well.
-pub const TABLES: [(&str, &str); 26] = [
+pub const TABLES: [(&str, &str); 28] = [
     ("link", "id"),
     ("users", "id"),
     ("members", "email"),
@@ -45,10 +45,17 @@ pub const TABLES: [(&str, &str); 26] = [
     ("alert_settings", "id"),
     ("roles", "name"),
     ("grants", "id"),
+    ("org_roles", "id"),
+    ("org_people", "account_id"),
 ];
 
 /// Tables that are only shared once every server has a feature.
-const LATER: [(&str, &str); 2] = [("roles", ROLES), ("grants", ROLES)];
+const LATER: [(&str, &str); 4] = [
+    ("roles", ROLES),
+    ("grants", ROLES),
+    ("org_roles", ORG_ROLES),
+    ("org_people", ORG_ROLES),
+];
 
 pub fn feature_for(table: &str) -> Option<&'static str> {
     LATER
@@ -74,7 +81,9 @@ pub fn areas(table: &str) -> &'static [&'static str] {
         "keyrings" | "locked_vaults" | "locked_keys" | "locked_items" => &["keyring", "locked"],
         "update_schedule" => &["update", "system"],
         "alert_settings" => &["alerts"],
-        "roles" | "grants" => &["people", "roles", "deploy", "services"],
+        "roles" | "grants" | "org_roles" | "org_people" => {
+            &["people", "roles", "deploy", "services"]
+        }
         _ => &[],
     }
 }

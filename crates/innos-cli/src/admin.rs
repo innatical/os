@@ -7,7 +7,7 @@ use innterm::{Progress, Table, accent, bold, dim, done, next, note, prompt, red,
 use serde_json::json;
 
 use crate::{
-    roles::{ACCOUNTS, describe, grants},
+    roles::{ACCOUNTS, changed, describe, grants, through},
     server::Server,
     show::{self, ago, confirm, node},
 };
@@ -110,19 +110,6 @@ async fn check_role(server: &Server, role: &str) -> Result<()> {
     );
 }
 
-/// What someone has after a role is given to them or taken away.
-fn changed(have: &[Grant], change: &[Grant], remove: bool) -> Vec<Grant> {
-    let mut now: Vec<Grant> = have
-        .iter()
-        .filter(|grant| !change.contains(grant))
-        .cloned()
-        .collect();
-    if !remove {
-        now.extend_from_slice(change);
-    }
-    now
-}
-
 async fn give(server: &Server, wanted: &str, account: &str, change: &[Grant]) -> Result<()> {
     let people = server.people().await?.people;
     let added = people
@@ -153,11 +140,16 @@ pub async fn people(server: &Server, command: Option<People>, json: bool) -> Res
                 } else {
                     person.role.as_str()
                 };
-                let roles = given
-                    .as_ref()
-                    .map(|given| describe(given.of(&person.name)))
-                    .filter(|roles| !roles.is_empty() && person.role != "admin")
-                    .unwrap_or_else(|| "-".into());
+                let mut roles = Vec::new();
+                if let Some(given) = given.as_ref().filter(|_| person.role != "admin") {
+                    roles.push(describe(given.of(&person.name)));
+                    roles.extend(given.through(&person.name).into_iter().map(through));
+                }
+                roles.retain(|roles| !roles.is_empty());
+                let roles = match roles.is_empty() {
+                    true => "-".to_owned(),
+                    false => roles.join(", "),
+                };
                 let mark = match (person.me, person.pending) {
                     (true, _) => "you",
                     (_, true) => "invited",

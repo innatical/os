@@ -144,6 +144,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
         tracing::warn!(%error, "services won't work until docker is reachable");
     }
     let remote = Remote::new(base.cloud.clone(), store.clone(), &data_dir);
+    remote.use_accounts(innos::accounts::Accounts::system());
     tokio::spawn(remote.clone().keep_checking());
     if let Some(cloud) = &config.cloud {
         remote.claim_for(cloud.owner.clone(), cloud.address.clone());

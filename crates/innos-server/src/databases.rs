@@ -57,17 +57,17 @@ const RELEASES: &[Release] = &[
     Release {
         engine: Engine::Postgres,
         major: "17",
-        image: "ghcr.io/innatical/postgres:17.12-trixie-vector0.8.7@sha256:65a7462917e833bf7fe0c836b532e7a4aeb182b8f83ada3cf8edfd333ea00016",
+        image: "ghcr.io/innatical/postgres:17.12-trixie-vector0.8.7-pool1.26.2@sha256:4b413ab8045c6a09932da646e67c3de06336007e0710ebc39cb21c921734d06a",
     },
     Release {
         engine: Engine::Postgres,
         major: "18",
-        image: "ghcr.io/innatical/postgres:18.7-trixie-vector0.8.7@sha256:134c660b73260b1f1c8e30e8e79bca62f6ba67aec55165fb620204e7121e0d6d",
+        image: "ghcr.io/innatical/postgres:18.7-trixie-vector0.8.7-pool1.26.2@sha256:37589e4e0f39edbd8e51d746f70a0b63d20ca499eae9f202c81a70a11a0e8e6b",
     },
     Release {
         engine: Engine::Postgres,
         major: "19",
-        image: "ghcr.io/innatical/postgres:19.0-trixie-vector0.8.7@sha256:47191c4c1e9b498fea445f41201e6efbf67db38b2278391f5ca8be0bee5e1378",
+        image: "ghcr.io/innatical/postgres:19.0-trixie-vector0.8.7-pool1.26.2@sha256:d1b90eb27d64f487187525730be868fa8dee71762bad3198b68b5be9ef5dfa14",
     },
     Release {
         engine: Engine::Mysql,
@@ -92,8 +92,32 @@ struct Upgrade {
     image: &'static str,
 }
 
-const UPGRADES: &[Upgrade] = &[];
-const POSTGIS: &[(&str, &str)] = &[];
+const UPGRADES: &[Upgrade] = &[
+    Upgrade {
+        to: "18",
+        from: &["17"],
+        image: "ghcr.io/innatical/postgres-upgrade:18.7-trixie-vector0.8.7-postgis3.7.1@sha256:9a34bbb2d65387850d4768366acfe063f46cfc5514d6309fa487dfbdaf842aee",
+    },
+    Upgrade {
+        to: "19",
+        from: &["17", "18"],
+        image: "ghcr.io/innatical/postgres-upgrade:19.0-trixie-vector0.8.7-postgis3.7.1@sha256:c4fd0b5ee306874ece4cea124a879eb9a60158dd778f7a24d76cc9738669ada8",
+    },
+];
+const POSTGIS: &[(&str, &str)] = &[
+    (
+        "17",
+        "ghcr.io/innatical/postgres:17.12-trixie-vector0.8.7-pool1.26.2-postgis3.7.1@sha256:d035ab710b19c7fa25f943ebe60ec7284d0ea1d8fd888ee7849998105cc66762",
+    ),
+    (
+        "18",
+        "ghcr.io/innatical/postgres:18.7-trixie-vector0.8.7-pool1.26.2-postgis3.7.1@sha256:c05a06bbd002ba445554477237d99930a0be5e85a33d4bc8d2f88c1bb04401a3",
+    ),
+    (
+        "19",
+        "ghcr.io/innatical/postgres:19.0-trixie-vector0.8.7-pool1.26.2-postgis3.7.1@sha256:e2cd34d5e128aace04838b85df3266e5c8f0695df7c4d2ed5b7d6215e6ec4fa1",
+    ),
+];
 const UPGRADE: &str = include_str!("databases/upgrade.sh");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,12 +279,11 @@ impl Database {
     }
 
     pub fn drops_postgis(from: &str, to: &str) -> bool {
-        let has = |compose: &str| {
-            compose
-                .lines()
-                .any(|line| line.contains("image") && line.contains("-postgis"))
-        };
-        has(from) && !has(to)
+        Self::has_postgis(from) && !Self::has_postgis(to)
+    }
+
+    fn has_postgis(compose: &str) -> bool {
+        compose.lines().any(|line| line.contains("image") && line.contains("-postgis"))
     }
 
     pub fn uses_postgis_script() -> String {
@@ -473,7 +496,7 @@ volumes:
         let upgrade = upgrades
             .iter()
             .find(|u| u.to == version && u.from.contains(&had.as_str()))?;
-        let image = Self { engine, version: version.clone() }.image()?;
+        let image = Self { engine, version: version.clone() }.image_with(Self::has_postgis(to))?;
         Some(Raise { from: had, to: version, upgrader: upgrade.image, image })
     }
 
@@ -1850,9 +1873,9 @@ mod tests {
             Some((Engine::Postgres, "17".into()))
         );
         assert!(Database::change_refused(saved, &postgres("17")).is_none());
-        assert!(Database::change_refused(saved, &postgres("18")).is_some());
+        assert!(Database::change_refused(saved, &postgres("18")).is_none());
         assert!(Database::change_refused(&postgres("17"), &postgres("17")).is_none());
-        assert!(Database::change_refused(&postgres("17"), &postgres("18")).is_some());
+        assert!(Database::change_refused(&postgres("18"), &postgres("17")).is_some());
         assert!(Database::change_refused(&postgres("17"), &redis("8")).is_some());
         assert!(Database::change_refused(&postgres("17"), "services: {}\n").is_some());
         assert!(Database::change_refused("services: {}\n", &postgres("18")).is_none());
@@ -1879,6 +1902,11 @@ mod tests {
         let found = raise(&postgres("17"), &postgres("18")).unwrap();
         assert_eq!((found.from.as_str(), found.to.as_str(), found.upgrader), ("17", "18", "upgrader"));
         assert!(found.script().starts_with("set -- 17 18\nset -eu\n"));
+        let places = Limits { postgis: true, ..Limits::default() };
+        let with = |version: &str| {
+            Database { engine: Engine::Postgres, version: version.into() }.compose_with(&BTreeMap::new(), false, &places)
+        };
+        assert!(raise(&with("17"), &with("18")).unwrap().image.contains("-postgis"));
         assert!(raise(&postgres("18"), &postgres("17")).is_none());
         assert!(raise(&postgres("18"), &postgres("18")).is_none());
         assert!(raise(&postgres("17"), &postgres("19")).is_none());

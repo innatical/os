@@ -388,26 +388,26 @@ def labels(bed):
 @scenario("emptying a server moves its services, their files and the database's writer", many)
 def emptying(bed):
     database = '\n[databases.main]\nengine = "postgres"\nversion = "18"\ncopies = 2\n'
-    files = lambda extra="": client("files", extra=f'volumes = {{ data = "/data" }}\n{extra}')
+    files = lambda extra="": client("papers",extra=f'volumes = {{ data = "/data" }}\n{extra}')
     bed.deploy(database, seconds=600)
     settled(bed)
     first = bed.writer("main")
     here = f'on = "{first.hostname}"'
     rest = database + client("pinned", extra=here) + client("agent", copies='"every"')
     bed.deploy(rest + files(here))
-    first.inside("files", "echo kept > /data/note")
+    first.inside("papers", "echo kept > /data/note")
     bed.deploy(rest + files())
-    check(bed.where("files") == [first], "taking the pin off moved it")
+    check(bed.where("papers") == [first], "taking the pin off moved it")
     path = f"/cluster/servers/{bed.id(first.name)}/empty"
     via = next(s for s in bed.workers if s is not first)
     try:
         bed.main.api("PUT", path, {"empty": True})
-        until("the files to move", lambda: (now := bed.where("files")) and first not in now, 240)
-        check(bed.where("files")[0].inside("files", "cat /data/note") == "kept", "the service moved without its files")
+        until("the files to move", lambda: (now := bed.where("papers")) and first not in now, 240)
+        check(bed.where("papers")[0].inside("papers","cat /data/note") == "kept", "the service moved without its files")
         until("another server to take the writes", lambda: bed.writer("main", via) is not first, 180)
         until("another server to lead", lambda: bed.leader(via) != first.name, 120)
         stays = lambda: {s["service"]: s["moving"] for s in via.api("GET", path)["staying"]}
-        until("only what can't move to stay", lambda: "files" not in stays() and stays().get("pinned") is False, 120)
+        until("only what can't move to stay", lambda: "papers" not in stays() and stays().get("pinned") is False, 120)
         check("agent" not in stays(), f"it lists {stays()}")
         bed.deploy(rest + files() + client("new", copies=2))
         check(first not in bed.where("new"), "a new service went to the server that's being emptied")

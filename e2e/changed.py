@@ -31,6 +31,7 @@ RULES = [
     (SERVER + r"src/(certificates|cloudflare|dns|entry|public|project_tunnels|sites|tls|visitors|zones"
      r"|cluster/traffic|deploy/(address|dns|visitors))\.rs", "domains"),
     (SERVER + r"src/cluster/deploy\.rs", "deploys updates loss databases engines"),
+    (SERVER + r"src/cluster/(about|leave|primary)\.rs", "basics deploys growth loss databases power"),
     (SERVER + r"src/cluster/", "basics growth loss databases power"),
     (SERVER + r"src/(deploy/|api/)?jobs\.rs", "jobs"),
     (SERVER + r"src/(deploy/git|github)\.rs", "github"),

@@ -107,6 +107,34 @@ def failover(bed, name, read, want, write):
     until("every server to be up", lambda: all(m["health"] == "up" for m in bed.members()), 120)
 
 
+@scenario("raising the version upgrades a Postgres database, with its places and vectors")
+def upgraded(bed):
+    def source(version, extra="postgis = true"):
+        return database(bed, "places", "postgres", version) + extra + client(image=RELEASES["postgres", "19"], extra='databases = { places = "shop" }')
+    found = lambda: psql(bed, "select string_agg(name, ',' order by spot <-> '[1,0,0]') from places where st_dwithin(at, st_makepoint(4, 52), 1)", check=False)
+    bed.deploy(source("17"), seconds=600)
+    until("the service to reach its database", lambda: psql(bed, "select 1") == "1", 60)
+    psql(bed, "create extension postgis; create extension vector; create table places(id serial, name text, at geometry, spot vector(3)); "
+              "insert into places(name, at, spot) values ('near', st_makepoint(4, 52), '[1,0,1]'), ('next', st_makepoint(4, 52), '[9,9,9]'), ('far', st_makepoint(80, 1), '[1,0,0]')")
+    check(found() == "near,next", f"the search found {found()}")
+    for version in ("18", "19"):
+        bed.deploy(source(version), seconds=600)
+        until(f"the service to reach version {version}", lambda: psql(bed, "show server_version", check=False).startswith(version), 120)
+        check(found() == "near,next", f"after the upgrade to {version}, the search found {found()}")
+        psql(bed, f"insert into places(name) values ('since {version}')")
+        if copies(bed) > 1:
+            bed.replicating("places")
+            count = lambda: bed.standby("places").sql("places", "select count(*) from places", inside="shop")
+            until("the standby to have the same rows", lambda: count() == psql(bed, "select count(*) from places"), 60)
+    writer = bed.writer("places")
+    kept = [b for b in writer.api("GET", "/backups") if b["service"] == "places" and b["kind"] != "manual"]
+    check(kept, "it upgraded without making a backup")
+    release = bed.deploy(source("19", extra=""), wait=False)
+    until("taking PostGIS away to be refused", lambda: "PostGIS" in str(bed.release(release["id"])["error"]), 120)
+    check(found() == "near,next", "the database stopped working")
+    bed.deploy(source("19"))
+
+
 def older(version):
     def body(bed):
         bed.deploy(database(bed, f"pg{version}", "postgres", version) + client(image=RELEASES["postgres", version], extra=f'databases = {{ pg{version} = "shop" }}'))

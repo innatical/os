@@ -40,6 +40,7 @@ const RETRIES_PER_SERVER: usize = 2;
 const STEP_RETRY_CAP: Duration = Duration::from_secs(10 * 60);
 const DISKS_WAIT: u64 = 3 * 60;
 const SECRETS_WAIT: u64 = 10;
+const VAULT_WAIT: u64 = 3 * 60;
 const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
 const ACCOUNTS_EVERY: Duration = Duration::from_secs(10 * 60);
 
@@ -2067,7 +2068,8 @@ pub async fn round(server: &Node) -> Result<()> {
         .or(without_disk)
         .or_else(|| super::rollout::stopped(&now.state));
     let settled = now.plan.steps.is_empty();
-    if !blocked.is_empty() && failures.is_empty() && innos::now() < live.at + SECRETS_WAIT {
+    let patience = secrets_wait(now.world.locked);
+    if !blocked.is_empty() && failures.is_empty() && innos::now() < live.at + patience {
         return Ok(());
     }
     match (live.status, error) {
@@ -2080,6 +2082,11 @@ pub async fn round(server: &Node) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// A new leader can't open a vault until another server shares its key, so a secret it can't read may well be there.
+fn secrets_wait(locked: bool) -> u64 {
+    if locked { VAULT_WAIT } else { SECRETS_WAIT }
 }
 
 fn without_a_disk(now: &Current) -> Option<String> {
@@ -2979,14 +2986,17 @@ pub async fn switch_writer(server: &Hosted, service: &str, to: u64) -> Result<()
     role(server, to, service, "promote", json!({})).await?;
     set_writer(server, service, to, None).await?;
     if up {
-        send(
+        let started = send(
             server,
             from,
             "POST",
             format!("/api/services/{service}/start"),
             json!({}),
         )
-        .await?;
+        .await;
+        if let Err(error) = started {
+            tracing::warn!(%error, service, server = from, "starting the copy that took writes before; the next round tries again");
+        }
     }
     Ok(())
 }

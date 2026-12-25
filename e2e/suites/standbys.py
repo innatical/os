@@ -95,7 +95,8 @@ def waits(bed):
     check(bed.writer("main", via(bed)) is writer, "a copy without the last write took over")
     until("an alert that says so", lambda: any("waiting for another copy" in a["title"] for a in bed.alerts(via(bed))), 60)
     ahead.start()
-    until("a standby to take over once both answer", lambda: bed.writer("main", via(bed)) is ahead, 180)
+    # The paused copy can still find the write in its connection's buffer, and then either may take over.
+    until("a standby to take over once both answer", lambda: bed.writer("main", via(bed)) in (ahead, behind), 180)
     until("the last write to be there", lambda: written(bed) == "a,b,c,d", 90)
     back(bed, writer)
 

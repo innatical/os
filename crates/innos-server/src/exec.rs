@@ -116,8 +116,18 @@ pub async fn socket(
             }
         };
         let _ = sink.send(Message::Text(last.to_string().into())).await;
-        let _ = sink.close().await;
+        say_goodbye(&mut sink, &mut stream).await;
     })
+}
+
+/// Reads until the other side closes too. If it's still answering a ping when the connection ends, it can miss the last message.
+pub(crate) async fn say_goodbye(sink: &mut SplitSink<WebSocket, Message>, stream: &mut SplitStream<WebSocket>) {
+    let _ = timeout(HANG_UP, async {
+        if sink.close().await.is_ok() {
+            while let Some(Ok(_)) = stream.next().await {}
+        }
+    })
+    .await;
 }
 
 struct Session {

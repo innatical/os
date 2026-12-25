@@ -486,8 +486,7 @@ async fn serve(terminals: Arc<Terminals>, session: Arc<Session>, socket: WebSock
             sink.send(Message::Binary(replay.into())).await?;
         }
         if let Some(code) = exited {
-            sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await?;
-            return sink.close().await;
+            return sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await;
         }
         let mut poll = tokio::time::interval(PROCESS_POLL);
         let mut process = None;
@@ -496,8 +495,7 @@ async fn serve(terminals: Arc<Terminals>, session: Arc<Session>, socket: WebSock
                 event = events.recv() => match event {
                     Some(Event::Output(chunk)) => sink.send(Message::Binary(chunk.to_vec().into())).await?,
                     Some(Event::Exit(code)) => {
-                        sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await?;
-                        return sink.close().await;
+                        return sink.send(Message::Text(format!(r#"{{"exit":{code}}}"#).into())).await;
                     }
                     None => return Ok(()),
                 },
@@ -535,6 +533,7 @@ async fn serve(terminals: Arc<Terminals>, session: Arc<Session>, socket: WebSock
         _ = received => {}
     }
     terminals.detach(&session);
+    crate::exec::say_goodbye(&mut sink, &mut stream).await;
 }
 
 #[cfg(test)]

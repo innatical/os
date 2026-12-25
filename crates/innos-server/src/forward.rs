@@ -28,7 +28,7 @@ use tokio::{
 };
 
 use crate::{
-    exec::{EOF, FIRST_WORD, Operator, PING, SILENT_FOR},
+    exec::{EOF, FIRST_WORD, Operator, PING, SILENT_FOR, say_goodbye},
     mesh::Io,
     node::Node,
 };
@@ -72,7 +72,7 @@ pub async fn socket(
                 if sink.send(Message::text(json!({ "open": true }).to_string())).await.is_ok() {
                     let _ = carry(service, &mut sink, &mut stream).await;
                 }
-                let _ = sink.close().await;
+                say_goodbye(&mut sink, &mut stream).await;
                 return;
             }
             Err(AppError::Api(_, code)) => code,
@@ -82,7 +82,7 @@ pub async fn socket(
             }
         };
         let _ = sink.send(Message::text(json!({ "error": code }).to_string())).await;
-        let _ = sink.close().await;
+        say_goodbye(&mut sink, &mut stream).await;
     })
 }
 

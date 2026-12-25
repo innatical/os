@@ -21,7 +21,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::services::MESH_NETWORK;
+use crate::services::{MESH_NETWORK, network_of, network_owner};
 use innos::error::{AppError, Result};
 
 pub const IMAGE: &str =
@@ -34,7 +34,7 @@ const READS_OPEN: Duration = Duration::from_secs(8);
 const UNREADABLE: &str = "deploy-file";
 const UNREADABLE_FOR: Duration = Duration::from_secs(30);
 const STUB: &str = "innos-mesh-";
-const LOCKED: [&str; 4] = [
+pub(crate) const LOCKED: [&str; 4] = [
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges=true",
     "--read-only",
@@ -42,6 +42,10 @@ const LOCKED: [&str; 4] = [
 ];
 pub(crate) const SPEC_LABEL: &str = "innos.mesh";
 const SERVICE_LABEL: &str = "innos.mesh.service";
+
+pub(crate) fn is_stub(container: &str) -> bool {
+    container.starts_with(STUB) || container.starts_with(crate::outside::STUB)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Route {
@@ -286,20 +290,22 @@ impl Mesh {
         }
         let mut networks = server.services.service_networks().await?;
         let current = reading.spec().filter(|_| reading.is_current());
-        for job in current.into_iter().flat_map(|spec| spec.jobs.keys()) {
-            let network = crate::services::service_network(job);
-            if networks.contains(job) {
+        for (job, wanted) in current.into_iter().flat_map(|spec| &spec.jobs) {
+            let network = network_of(job, wanted.container.cut);
+            if networks.contains(&network) {
                 continue;
             }
-            match server
-                .services
-                .docker(&["network", "create", "--driver", "bridge", &network])
-                .await
-            {
-                Ok(_) => {
-                    networks.insert(job.clone());
+            match server.services.make_network(&network).await {
+                Ok(()) => {
+                    networks.insert(network);
                 }
                 Err(error) => tracing::warn!(%error, job, "making a job's network"),
+            }
+        }
+        for (name, cut) in current.into_iter().flat_map(crate::deploy::Spec::networked) {
+            let other = network_of(name, !cut);
+            if networks.contains(&other) {
+                server.services.drop_network(&other, true).await;
             }
         }
         let mut ips = HashMap::new();
@@ -309,7 +315,7 @@ impl Mesh {
                 service: service_of(service),
             };
             let reachers = reachers(&reading, &route.service);
-            match self.join(server, &route, &networks, reachers).await {
+            match self.join(server, &route, &networks, reachers, reading.spec()).await {
                 Ok(Some(ip)) => {
                     ips.insert(service.clone(), ip);
                 }
@@ -333,6 +339,7 @@ impl Mesh {
         route: &Route,
         networks: &BTreeSet<String>,
         reachers: Reachers,
+        spec: Option<&crate::deploy::Spec>,
     ) -> Result<Option<IpAddr>> {
         let service = route.name.as_str();
         let stub = format!("{STUB}{service}");
@@ -345,8 +352,15 @@ impl Mesh {
         };
         let allowed: BTreeSet<String> = networks
             .iter()
-            .filter(|name| **name == route.service || only.as_ref().is_none_or(|o| o.contains(*name)))
-            .map(|name| crate::services::service_network(name))
+            .filter(|network| {
+                let Some(name) = network_owner(network) else {
+                    return false;
+                };
+                name == route.service
+                    || (only.as_ref().is_none_or(|o| o.contains(name))
+                        && spec.is_none_or(|spec| spec.may_reach(name, &route.service)))
+            })
+            .cloned()
             .collect();
         for network in allowed.iter().filter(|n| !have.contains_key(*n)) {
             server
@@ -363,9 +377,10 @@ impl Mesh {
                 ])
                 .await?;
         }
-        for network in have.keys().filter(|n| {
-            n.starts_with(crate::services::SERVICE_NETWORK) && !allowed.contains(*n)
-        }) {
+        for network in have
+            .keys()
+            .filter(|n| network_owner(n).is_some() && !allowed.contains(*n))
+        {
             server
                 .services
                 .docker(&["network", "disconnect", "--force", network, &stub])
@@ -457,6 +472,65 @@ pub async fn open_with(
     if let Some(writer) = state.writers.get(service) {
         return open_on(cluster, services, service, port, writer.server, me).await;
     }
+    for server_id in in_turn(cluster, &state, me, service, turn, prefer_local) {
+        if Some(server_id) == me {
+            if let Ok(local) = local(services, service, port).await {
+                return Ok(local);
+            }
+            continue;
+        }
+        match cluster.mesh_dial(server_id, service, port).await {
+            Ok(upgraded) => return Ok(Box::new(TokioIo::new(upgraded))),
+            Err(error) => tracing::debug!(%error, service, server = server_id, "trying another copy"),
+        }
+    }
+    Err(AppError::internal(format!("no copy of {service} answered")))
+}
+
+pub async fn open_datagrams(
+    server: &Hosted,
+    service: &str,
+    port: u16,
+    turn: &AtomicUsize,
+) -> Result<Box<dyn Io>> {
+    let cluster = &server.cluster;
+    let me = cluster.me().await;
+    let state = cluster.deploy_state().await.unwrap_or_default();
+    for server_id in in_turn(cluster, &state, me, service, turn, false) {
+        if Some(server_id) == me {
+            if let Ok(Some(here)) = crate::public::Here::open(&server.services, service, port).await {
+                return Ok(here.piped());
+            }
+            continue;
+        }
+        match cluster.mesh_dial_datagrams(server_id, service, port).await {
+            Ok(upgraded) => return Ok(Box::new(TokioIo::new(upgraded))),
+            Err(error) => tracing::debug!(%error, service, server = server_id, "trying another copy"),
+        }
+    }
+    Err(AppError::internal(format!("no copy of {service} answered")))
+}
+
+pub async fn pass(
+    server: &Hosted,
+    service: &str,
+    port: u16,
+    socket: &mut TcpStream,
+    turn: &AtomicUsize,
+) -> Result<()> {
+    let round = server.services.round(service);
+    let mut upstream = open(server, service, port, turn, false).await?;
+    server.services.carry(service, round, socket, &mut upstream).await
+}
+
+fn in_turn(
+    cluster: &crate::cluster::Cluster,
+    state: &crate::cluster::DeployState,
+    me: Option<u64>,
+    service: &str,
+    turn: &AtomicUsize,
+    prefer_local: bool,
+) -> Vec<u64> {
     let mut placed: Vec<u64> = state
         .placed
         .get(service)
@@ -488,19 +562,7 @@ pub async fn open_with(
             .collect();
         placed.rotate_left(starting_at(&copies, turn.fetch_add(1, Ordering::Relaxed)));
     }
-    for server_id in placed {
-        if Some(server_id) == me {
-            if let Ok(local) = local(services, service, port).await {
-                return Ok(local);
-            }
-            continue;
-        }
-        match cluster.mesh_dial(server_id, service, port).await {
-            Ok(upgraded) => return Ok(Box::new(TokioIo::new(upgraded))),
-            Err(error) => tracing::debug!(%error, service, server = server_id, "trying another copy"),
-        }
-    }
-    Err(AppError::internal(format!("no copy of {service} answered")))
+    placed
 }
 
 fn starting_at(copies: &[usize], turn: usize) -> usize {
@@ -615,7 +677,7 @@ enum Standby {
     Elsewhere(Box<dyn Io>),
 }
 
-async fn open_standby(server: &Hosted, service: &str, port: u16) -> Option<Standby> {
+async fn open_standby(server: &Hosted, service: &str, port: u16, turn: &AtomicUsize) -> Option<Standby> {
     let me = server.cluster.me().await?;
     let state = server.cluster.deploy_state().await?;
     let writer = state.writers.get(service)?.server;
@@ -626,7 +688,10 @@ async fn open_standby(server: &Hosted, service: &str, port: u16) -> Option<Stand
         .copied()
         .filter(|id| *id != writer && (*id == me || !server.cluster.unreachable(*id)))
         .collect();
-    standbys.sort_by_key(|id| *id != me);
+    if !standbys.is_empty() {
+        let first = turn.fetch_add(1, Ordering::Relaxed) % standbys.len();
+        standbys.rotate_left(first);
+    }
     for id in standbys {
         if id == me {
             if may_read(&server.cluster, &server.services, service).await
@@ -659,7 +724,7 @@ async fn carry(
     if route.reads() {
         let key = crate::services::reads(service);
         let round = server.services.round(&key);
-        match open_standby(server, service, port).await {
+        match open_standby(server, service, port, turn).await {
             Some(Standby::Here(mut upstream)) => {
                 let (cluster, services) = (&server.cluster, &server.services);
                 return carry_reads(cluster, services, service, round, &mut socket, &mut upstream).await;

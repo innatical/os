@@ -83,6 +83,13 @@ To find an entry's public address, innaticalOS asks Cloudflare which address the
 
 innaticalOS never touches a record it didn't make. If a domain already has one, **Traffic** says so. Delete it in Cloudflare, and innaticalOS makes its own within a minute.
 
+## Moving a domain here
+
+A day before you move a site that people already use, lower the time to live on its DNS records, so that the change reaches everyone quickly. Add the domain to the deploy file, then point the records at your entries.
+
+- **On Cloudflare, with `dns`,** innaticalOS gets the certificate before you switch. Wait until **Traffic** shows it, then delete the old record. The new one is there within a minute.
+- **Anywhere else,** the certificate can only be made once the domain points here. That usually takes a minute or two, and until then the site can't be opened over HTTPS. Pick a quiet moment.
+
 ## HTTP/2 and gRPC
 
 Browsers use HTTP/2 with an entry by themselves. Services don't have to do anything for that, because the entry talks HTTP/1.1 to them.
@@ -98,6 +105,28 @@ domains = ["api.example.com"]
 ```
 
 The entry takes care of encryption, so the service should answer without TLS. This needs an entry with open ports, because gRPC doesn't work through a tunnel. HTTP health checks use HTTP/1.1, so give a service like this a [command](deploy-file.md#health-checks) instead.
+
+## Other ports
+
+Game servers, mail and anything else that doesn't speak HTTP can have ports of their own:
+
+```toml
+[services.game]
+image = "ghcr.io/acme/game:1.4"
+background = true
+public = ["25565", "19132/udp", "2222:22"]
+```
+
+Every entry with open ports listens on them and passes visitors on to the service's copies. `"2222:22"` opens port 2222 and sends it to port 22 of the service. Ports are TCP unless they end in `/udp`.
+
+Each port belongs to one service in the whole cluster, and the ports the server uses itself can't be given away. If another program already has a port, you get an [alert](alerts.md).
+
+- If your provider or router has a firewall, open the port there too.
+- The entry passes on what it gets without adding encryption, so the service has to bring its own.
+- The service sees connections coming from the cluster, not from the visitor's own address.
+- A UDP visitor stays with one copy until it's been quiet for two minutes.
+
+These need an entry with open ports. They don't work through a tunnel.
 
 ## Without opening ports
 

@@ -437,6 +437,62 @@ impl TrafficPage {
         section.into_any_element()
     }
 
+    fn ports(&self, view: &Deployment, theme: &Theme) -> Option<AnyElement> {
+        if view.traffic.public.is_empty() {
+            return None;
+        }
+        let open = view.traffic.entries.iter().any(|e| e.entry && e.ports);
+        let mut rows = list(theme);
+        for (i, port) in view.traffic.public.iter().enumerate() {
+            let go = self.go.clone();
+            let app = port.service.clone();
+            let kind = if port.udp { "UDP" } else { "TCP" };
+            let text = if port.to == port.port {
+                kind.to_owned()
+            } else {
+                format!("{kind} to port {} of the service", port.to)
+            };
+            rows = rows.child(
+                super::shared::row(i == 0, theme)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(port.port.to_string()))
+                            .child(div().text_size(px(14.)).text_color(theme.mist).child(text)),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("public-{}-{kind}", port.port)),
+                            port.service.clone(),
+                            Variant::Ghost,
+                            Size::Small,
+                            theme,
+                        )
+                        .text_color(theme.mist)
+                        .on_click(move |_, _, cx| go(Route::Item(app.clone()), cx)),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(heading("Ports", None))
+                .when(!open, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(amber_text(theme))
+                            .child("They open once an entry server has open ports."),
+                    )
+                })
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+
     fn tunnel(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let entries: Vec<String> = view
             .traffic
@@ -554,6 +610,7 @@ impl Render for TrafficPage {
                     .child(rows),
             )
             .child(self.domains(&view, &theme, cx))
+            .children(self.ports(&view, &theme))
             .child(self.tunnel(&view, &theme, cx))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .into_any_element()

@@ -149,8 +149,13 @@ pub async fn keep_collecting(node: Node) {
     let mut following: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut pruned: Option<Instant> = None;
     loop {
-        let source = node.cluster.me().await.map_or_else(|| super::LOCAL.to_owned(), |me| me.to_string());
-        book.set_source(source);
+        let me = node.cluster.me().await;
+        book.set_source(me.map_or_else(|| super::LOCAL.to_owned(), |me| me.to_string()));
+        let reading = node.cluster.deploy_reading().await;
+        if me.is_some() && reading.is_current() {
+            let logs = reading.spec().and_then(|spec| spec.logs.as_ref());
+            book.set_keep(logs.map(|logs| logs.keep).unwrap_or_default()).await;
+        }
         if let Ok(containers) = node.docker.listed().await {
             following.retain(|_, task| !task.is_finished());
             let live: HashSet<String> = containers.iter().map(|c| c.id.clone()).collect();

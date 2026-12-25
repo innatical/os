@@ -444,8 +444,9 @@ async fn advance(
                 let busy = current
                     .spec
                     .services
-                    .keys()
-                    .any(|service| holders(&current.world, service).iter().any(|s| s.id == node));
+                    .iter()
+                    .filter(|(_, spec)| !spec.every)
+                    .any(|(service, _)| holders(&current.world, service).iter().any(|s| s.id == node));
                 if busy && elapsed < DRAIN_LIMIT {
                     return Ok(());
                 }

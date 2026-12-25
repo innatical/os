@@ -21,7 +21,7 @@ That's a database, plus two copies of an API that can reach it, on a domain with
 
 ![The Deploy overview, with eight of eight copies running and the last deploy live](../images/server-deploy.webp)
 
-You need [a cluster](clusters.md) first, even if there's only one server in it.
+You need [a cluster](clusters.md) first, even if there's only one server in it. If you're coming from Kubernetes, [this page](moving-from-kubernetes.md) shows what everything is called here.
 
 ## Getting the file there
 
@@ -53,6 +53,30 @@ That's only as good as your health check. A service without one counts as health
 Services roll out side by side, a few at a time on each server, so one that's slow or broken doesn't hold up the others. A service that uses one of your databases waits until that database is ready.
 
 A service with volumes stops before the new copy starts, because two copies writing to the same files would damage them.
+
+### Trying a version on some visitors first
+
+For a service with a domain, you can let a new version prove itself on a few visitors before everyone gets it:
+
+```toml
+[services.web]
+image = "acme/web:2.4"
+port = 3000
+domains = ["example.com"]
+rollout = { steps = [5, 25, 50], wait = "10m" }
+```
+
+The new version starts beside the one that's running, as `web-next`, and gets 5% of visitors. After 10 minutes it gets 25%, then 50%, and then it replaces the old one. A visitor who got the new version stays on it. `rollout = {}` goes through 10% and 50%, 5 minutes apart.
+
+It's taken back by itself, with an [alert](alerts.md), if its copies stop passing their checks or clearly more of its answers are server errors than the old version's. A minute needs at least 20 requests to be compared. The service's page in Deploy shows how far it is, and lets you give it to everyone straight away or take it back.
+
+A few things to know:
+
+- The first deploy with `rollout` goes out as usual, because there's nothing to compare it with yet.
+- Both versions use the same secrets and databases, so a [migration](jobs.md) has to work for both. It runs once, before the new version starts.
+- Your other services, and visitors on [other ports](domains.md#other-ports), keep using the old version until the new one replaces it.
+- Visitors are told apart by their IP address, so people behind the same one get the same version.
+- It needs room for the extra copies. Services with volumes, numbered copies or GPUs can't use it.
 
 ## Going back
 

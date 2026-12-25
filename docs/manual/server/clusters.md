@@ -36,6 +36,7 @@ It isn't preferred for anything else. Services go wherever there's [the most roo
 - A service with volumes is restored from its latest backup after ten minutes. It waits longer because anything saved since that backup is left behind on the server that's offline, and most servers come back within ten minutes. Backups run once a day by default, so this can be up to a day of changes. For less, [back it up more often](deploy-file.md#keeping-data).
 - A service on a [cloud disk](deploy-file.md#cloud-disks) starts on another server after two minutes, with everything it had saved.
 - A database with a standby switches to it in about eight seconds.
+- A database without one waits for its server to come back. If it never will, restore the database from a backup on another server.
 
 Services only move to servers with enough room for them. Leave some spare, or whatever doesn't fit waits until the server is back.
 

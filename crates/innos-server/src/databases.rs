@@ -20,6 +20,13 @@ const QUANTUM_SAFE: &str = "X25519MLKEM768:X25519:prime256v1";
 pub const WAL_SEGMENT: usize = 16 * 1024 * 1024;
 pub const READS: &str = "-read";
 const READS_BEHIND: u32 = 30;
+pub const POOL_PORT: u16 = 6432;
+const REDIS_TLS_PORT: u16 = 6380;
+pub const POOL_SIZE: u16 = 20;
+const MAX_POOL: u16 = 1000;
+const POOL_DIR: &str = "/run/innos-pool";
+const POOL_CLIENTS: u32 = 5000;
+const KEEP_OLDER_MINUTES: u32 = 24 * 60;
 pub const RESERVED: &[&str] = &[
     "app",
     "postgres",
@@ -50,17 +57,17 @@ const RELEASES: &[Release] = &[
     Release {
         engine: Engine::Postgres,
         major: "17",
-        image: "postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9",
+        image: "ghcr.io/innatical/postgres:17.12-trixie-vector0.8.7@sha256:65a7462917e833bf7fe0c836b532e7a4aeb182b8f83ada3cf8edfd333ea00016",
     },
     Release {
         engine: Engine::Postgres,
         major: "18",
-        image: "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
+        image: "ghcr.io/innatical/postgres:18.7-trixie-vector0.8.7@sha256:134c660b73260b1f1c8e30e8e79bca62f6ba67aec55165fb620204e7121e0d6d",
     },
     Release {
         engine: Engine::Postgres,
         major: "19",
-        image: "postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
+        image: "ghcr.io/innatical/postgres:19.0-trixie-vector0.8.7@sha256:47191c4c1e9b498fea445f41201e6efbf67db38b2278391f5ca8be0bee5e1378",
     },
     Release {
         engine: Engine::Mysql,
@@ -79,6 +86,30 @@ const RELEASES: &[Release] = &[
     },
 ];
 
+struct Upgrade {
+    to: &'static str,
+    from: &'static [&'static str],
+    image: &'static str,
+}
+
+const UPGRADES: &[Upgrade] = &[];
+const POSTGIS: &[(&str, &str)] = &[];
+const UPGRADE: &str = include_str!("databases/upgrade.sh");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Raise {
+    pub from: String,
+    pub to: String,
+    pub upgrader: &'static str,
+    pub image: &'static str,
+}
+
+impl Raise {
+    pub fn script(&self) -> String {
+        format!("set -- {} {}\n{UPGRADE}", self.from, self.to)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Database {
     pub engine: Engine,
@@ -89,6 +120,10 @@ pub struct Database {
 pub struct Limits {
     pub memory: Option<u64>,
     pub cpus: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub postgis: bool,
 }
 
 impl Limits {
@@ -99,6 +134,9 @@ impl Limits {
     pub fn problem(&self) -> Option<&'static str> {
         if self.memory.is_some_and(|m| m < MIN_MEMORY) {
             return Some("Give it at least 128m of memory.");
+        }
+        if self.pool.is_some_and(|size| !(1..=MAX_POOL).contains(&size)) {
+            return Some("Set the pool's size between 1 and 1000 connections.");
         }
         self.cpus
             .is_some_and(|c| !(0.01..=512.0).contains(&c))
@@ -148,6 +186,13 @@ impl Engine {
         }
     }
 
+    pub fn client_port(self, tls: bool) -> u16 {
+        match self {
+            Self::Redis if tls => REDIS_TLS_PORT,
+            _ => self.port(),
+        }
+    }
+
     pub fn secrets(self) -> Vec<String> {
         match self {
             Self::Mysql => vec!["PASSWORD".into(), "ROOT_PASSWORD".into()],
@@ -156,12 +201,73 @@ impl Engine {
     }
 }
 
+fn pool_start(size: u16, tls: bool) -> String {
+    let mut lines = vec![
+        "[databases]".to_owned(),
+        "* = host=/var/run/postgresql port=5432".into(),
+        "[pgbouncer]".into(),
+        "listen_addr = *".into(),
+        format!("listen_port = {POOL_PORT}"),
+        "unix_socket_dir =".into(),
+        "auth_type = scram-sha-256".into(),
+        format!("auth_user = {ADMIN}"),
+        format!("auth_dbname = {ADMIN}"),
+        "pool_mode = transaction".into(),
+        format!("default_pool_size = {size}"),
+        format!("max_client_conn = {POOL_CLIENTS}"),
+        "max_prepared_statements = 200".into(),
+        "ignore_startup_parameters = extra_float_digits".into(),
+        "log_connections = 0".into(),
+        "log_disconnections = 0".into(),
+        "log_stats = 0".into(),
+    ];
+    if tls {
+        let dir = tls::DIR;
+        lines.extend([
+            "client_tls_sslmode = allow".into(),
+            // It refuses to start without one, even though it doesn't check visitors' certificates.
+            format!("client_tls_ca_file = {dir}/server.crt"),
+            format!("client_tls_cert_file = {dir}/server.crt"),
+            format!("client_tls_key_file = {dir}/server.key"),
+        ]);
+    }
+    let lines: Vec<String> = lines.iter().map(|line| format!("\"{line}\"")).collect();
+    let file = format!("{POOL_DIR}/pgbouncer.ini");
+    format!(
+        "mkdir -p {POOL_DIR} && printf \"%s\\n\" {} > {file} && {{ (while :; do gosu postgres pgbouncer {file}; sleep 1; done) & }}",
+        lines.join(" ")
+    )
+}
+
 impl Database {
     pub fn image(&self) -> Option<&'static str> {
         RELEASES
             .iter()
             .find(|r| r.engine == self.engine && r.major == self.version)
             .map(|r| r.image)
+    }
+
+    pub fn image_with(&self, postgis: bool) -> Option<&'static str> {
+        if !postgis || self.engine != Engine::Postgres {
+            return self.image();
+        }
+        POSTGIS.iter().find(|(major, _)| *major == self.version).map(|(_, image)| *image)
+    }
+
+    pub fn drops_postgis(from: &str, to: &str) -> bool {
+        let has = |compose: &str| {
+            compose
+                .lines()
+                .any(|line| line.contains("image") && line.contains("-postgis"))
+        };
+        has(from) && !has(to)
+    }
+
+    pub fn uses_postgis_script() -> String {
+        format!(
+            "{PSQL} -c \"select datname from pg_database where datallowconn\" | while read -r db; do \
+             psql -U {ADMIN} -d \"$db\" -h /var/run/postgresql -AtXqc \"select current_database() from pg_extension where extname = 'postgis'\"; done"
+        )
     }
 
     pub fn compose(&self) -> String {
@@ -174,18 +280,28 @@ impl Database {
         tls: bool,
         limits: &Limits,
     ) -> String {
-        let tls = tls && self.engine == Engine::Postgres;
         let mut tuned: String = settings
             .iter()
             .map(|(key, value)| format!(", \"-c\", \"{key}={value}\""))
             .collect();
-        let (mut tls_env, mut tls_start) = (String::new(), String::new());
+        let pool = limits.pool.filter(|_| self.engine == Engine::Postgres);
+        let mut tls_env = String::new();
+        let mut first: Vec<String> = Vec::new();
         if tls {
             let dir = tls::DIR;
-            tuned.push_str(&format!(
-                ", \"-c\", \"ssl=on\", \"-c\", \"ssl_cert_file={dir}/server.crt\", \"-c\", \"ssl_key_file={dir}/server.key\""
-            ));
-            if self.version != "17" {
+            let user = self.engine.name();
+            tuned.push_str(&match self.engine {
+                Engine::Postgres => format!(
+                    ", \"-c\", \"ssl=on\", \"-c\", \"ssl_cert_file={dir}/server.crt\", \"-c\", \"ssl_key_file={dir}/server.key\""
+                ),
+                Engine::Mysql => format!(
+                    ", \"--ssl-cert={dir}/server.crt\", \"--ssl-key={dir}/server.key\""
+                ),
+                Engine::Redis => format!(
+                    ", \"--tls-port\", \"{REDIS_TLS_PORT}\", \"--tls-cert-file\", \"{dir}/server.crt\", \"--tls-key-file\", \"{dir}/server.key\", \"--tls-ca-cert-file\", \"{dir}/server.crt\", \"--tls-auth-clients\", \"no\""
+                ),
+            });
+            if self.engine == Engine::Postgres && self.version != "17" {
                 tuned.push_str(&format!(", \"-c\", \"ssl_groups={QUANTUM_SAFE}\""));
             }
             tls_env = format!(
@@ -193,12 +309,20 @@ impl Database {
                 cert = tls::CERT,
                 key = tls::KEY
             );
-            tls_start = format!(
-                "    entrypoint: ['sh', '-c', 'mkdir -p {dir} && (umask 077 && echo \"$${cert}\" > {dir}/server.crt && echo \"$${key}\" > {dir}/server.key) && chown -R postgres:postgres {dir} && chmod 700 {dir} && unset {cert} {key} && exec docker-entrypoint.sh \"$$@\"', 'innos-tls']\n",
+            first.push(format!(
+                "mkdir -p {dir} && (umask 077 && echo \"$${cert}\" > {dir}/server.crt && echo \"$${key}\" > {dir}/server.key) && chown -R {user}:{user} {dir} && chmod 700 {dir} && unset {cert} {key}",
                 cert = tls::CERT,
                 key = tls::KEY
-            );
+            ));
         }
+        first.extend(pool.map(|size| pool_start(size, tls)));
+        let start = match first.is_empty() {
+            true => String::new(),
+            false => format!(
+                "    entrypoint: ['sh', '-c', '{} && exec docker-entrypoint.sh \"$$@\"', 'innos-tls']\n",
+                first.join(" && ")
+            ),
+        };
         let mut limited = String::new();
         if let Some(bytes) = limits.memory {
             limited.push_str(&format!("    mem_limit: {bytes}\n"));
@@ -206,8 +330,8 @@ impl Database {
         if let Some(cpus) = limits.cpus {
             limited.push_str(&format!("    cpus: {cpus}\n"));
         }
-        let image = self.image().unwrap_or_default();
-        let label = format!("{}:{}", self.engine.name(), self.version);
+        let image = self.image_with(limits.postgis).unwrap_or_default();
+        let label = self.label();
         let part = match self.engine {
             Engine::Postgres => format!(
                 r#"    environment:
@@ -216,7 +340,7 @@ impl Database {
       POSTGRES_PASSWORD: ${{PASSWORD}}
       POSTGRES_INITDB_ARGS: --data-checksums
       PGDATA: /var/lib/postgresql/{major}/docker
-{tls_env}{tls_start}    volumes:
+{tls_env}{start}    volumes:
       - data:/var/lib/postgresql
       - backup:{SCRATCH}
     command: ["postgres", "-c", "wal_keep_size=1024", "-c", "max_slot_wal_keep_size={SLOT_KEEP_MB}", "-c", "max_wal_senders=10", "-c", "hot_standby=on", "-c", "archive_mode=always", "-c", "archive_command={archive}", "-c", "archive_timeout=60"{tuned}]
@@ -229,9 +353,9 @@ impl Database {
                 archive = archive_command(),
             ),
             Engine::Mysql => format!(
-                r#"    command: ["--plugin-load-add=mysql_clone.so", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+                r#"{start}    command: ["--plugin-load-add=mysql_clone.so", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"{tuned}]
     environment:
-      MYSQL_ROOT_PASSWORD: ${{ROOT_PASSWORD}}
+{tls_env}      MYSQL_ROOT_PASSWORD: ${{ROOT_PASSWORD}}
       MYSQL_DATABASE: {ADMIN}
       MYSQL_USER: {ADMIN}
       MYSQL_PASSWORD: ${{PASSWORD}}
@@ -244,9 +368,9 @@ impl Database {
 "#
             ),
             Engine::Redis => format!(
-                r#"    command: ["redis-server", "--requirepass", "${{PASSWORD}}", "--masterauth", "${{PASSWORD}}", "--appendonly", "yes", "--appendfsync", "everysec", "--dir", "/data"]
+                r#"{start}    command: ["redis-server", "--requirepass", "${{PASSWORD}}", "--masterauth", "${{PASSWORD}}", "--appendonly", "yes", "--appendfsync", "everysec", "--dir", "/data"{tuned}]
     environment:
-      REDISCLI_AUTH: ${{PASSWORD}}
+{tls_env}      REDISCLI_AUTH: ${{PASSWORD}}
     volumes:
       - data:/data
       - backup:{SCRATCH}
@@ -260,7 +384,7 @@ impl Database {
   {SERVICE}:
     image: {image}
     restart: unless-stopped
-{limited}    expose: ["{port}"]
+{limited}    expose: ["{port}"{pooled}]
     labels:
       {LABEL}: "{label}"
 {part}      interval: 5s
@@ -272,6 +396,11 @@ volumes:
   backup:
 "#,
             port = self.engine.port(),
+            pooled = match (self.engine, pool) {
+                (Engine::Redis, _) if tls => format!(", \"{REDIS_TLS_PORT}\""),
+                (_, Some(_)) => format!(", \"{POOL_PORT}\""),
+                _ => String::new(),
+            },
         )
     }
 
@@ -328,7 +457,39 @@ volumes:
         Some((Engine::parse(engine)?, version.to_owned()))
     }
 
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.engine.name(), self.version)
+    }
+
+    pub fn raise(from: &str, to: &str) -> Option<Raise> {
+        Self::raise_with(UPGRADES, from, to)
+    }
+
+    fn raise_with(upgrades: &[Upgrade], from: &str, to: &str) -> Option<Raise> {
+        let ((was, had), (engine, version)) = (Self::labelled(from)?, Self::labelled(to)?);
+        if (was, engine) != (Engine::Postgres, Engine::Postgres) {
+            return None;
+        }
+        let upgrade = upgrades
+            .iter()
+            .find(|u| u.to == version && u.from.contains(&had.as_str()))?;
+        let image = Self { engine, version: version.clone() }.image()?;
+        Some(Raise { from: had, to: version, upgrader: upgrade.image, image })
+    }
+
+    pub fn forget_older_script(&self) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "find /var/lib/postgresql -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '{}' -mmin +{} -exec rm -rf {{}} +",
+                self.version, KEEP_OLDER_MINUTES
+            )
+        })
+    }
+
     pub fn change_refused(from: &str, to: &str) -> Option<String> {
+        if Self::raise(from, to).is_some() {
+            return None;
+        }
         let (was, had) = Self::labelled(from)?;
         let Some((engine, version)) = Self::labelled(to) else {
             return Some(format!(
@@ -831,6 +992,8 @@ impl Database {
                     "export PGPASSWORD=\"$POSTGRES_PASSWORD\"; seed=\"$PGDATA.seed\"; \
                      rm -rf \"$seed\" && mkdir -p \"$seed\" && chown postgres:postgres \"$seed\" && chmod 700 \"$seed\" && \
                      for i in $(seq 30); do pg_isready -q -h {host} -p {port} && break; sleep 1; done; \
+                     [ \"$(psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXqc 'show server_version_num' | cut -c1-2)\" = \"$PG_MAJOR\" ] || \
+                     {{ echo \"the copy that takes writes runs another major version\" >&2; exit 1; }}; \
                      psql -h {host} -p {port} -U {ADMIN} -d {ADMIN} -AtXq -c \"select pg_create_physical_replication_slot('{slot}', true) \
                      where not exists (select from pg_replication_slots where slot_name = '{slot}')\" >/dev/null && \
                      gosu postgres pg_basebackup -h {host} -p {port} -U {ADMIN} -D \"$seed\" -R -X stream -S {slot} -c fast && \
@@ -1397,17 +1560,21 @@ pub struct Use {
     pub database: String,
     pub password: String,
     pub ca: Option<String>,
+    pub pooled: bool,
 }
 
 impl Use {
     fn postgres_url(&self, host: &str) -> String {
+        self.postgres_url_at(host, self.engine.port())
+    }
+
+    fn postgres_url_at(&self, host: &str, port: u16) -> String {
         let Self {
             user,
             database,
             password,
             ..
         } = self;
-        let port = self.engine.port();
         let url = format!("postgres://{user}:{password}@{host}:{port}/{database}");
         match self.ca {
             Some(_) => format!("{url}?sslmode=verify-full&sslrootcert={}", tls::CA_PATH),
@@ -1489,19 +1656,35 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
             database,
             password,
             ca,
+            pooled,
         } = used;
         let host = address(name);
-        let port = engine.port();
-        let verify = ca.is_some() && *engine == Engine::Postgres;
-        if let Some(ca) = ca.as_ref().filter(|_| verify) {
+        let port = engine.client_port(ca.is_some());
+        if let Some(ca) = ca {
             env.insert(tls::CA_ENV.into(), ca.clone());
         }
         let url = match engine {
             Engine::Postgres => used.postgres_url(&host),
-            Engine::Mysql => format!("mysql://{user}:{password}@{host}:{port}/{database}"),
-            Engine::Redis => format!("redis://:{password}@{host}:{port}"),
+            Engine::Mysql => {
+                let verify = match ca {
+                    Some(_) => format!("?ssl-mode=VERIFY_IDENTITY&ssl-ca={}", tls::CA_PATH),
+                    None => String::new(),
+                };
+                format!("mysql://{user}:{password}@{host}:{port}/{database}{verify}")
+            }
+            Engine::Redis => {
+                let scheme = if ca.is_some() { "rediss" } else { "redis" };
+                format!("{scheme}://:{password}@{host}:{port}")
+            }
         };
         env.insert(format!("{}_URL", env_name(name)), url.clone());
+        if *pooled && *engine == Engine::Postgres {
+            let pool = used.postgres_url_at(&host, POOL_PORT);
+            if first_sql {
+                env.insert("DATABASE_POOL_URL".into(), pool.clone());
+            }
+            env.insert(format!("{}_POOL_URL", env_name(name)), pool);
+        }
         match engine {
             Engine::Postgres | Engine::Mysql if first_sql => {
                 first_sql = false;
@@ -1522,9 +1705,13 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
                 for (key, value) in keys.iter().zip(values) {
                     env.insert(format!("{prefix}{key}"), value);
                 }
-                if verify {
-                    env.insert("PGSSLMODE".into(), "verify-full".into());
-                    env.insert("PGSSLROOTCERT".into(), tls::CA_PATH.into());
+                if ca.is_some() {
+                    let (mode, verify, root) = match engine {
+                        Engine::Postgres => ("PGSSLMODE", "verify-full", "PGSSLROOTCERT"),
+                        _ => ("MYSQL_SSL_MODE", "VERIFY_IDENTITY", "MYSQL_SSL_CA"),
+                    };
+                    env.insert(mode.into(), verify.into());
+                    env.insert(root.into(), tls::CA_PATH.into());
                 }
             }
             Engine::Redis if first_redis => {
@@ -1533,6 +1720,9 @@ pub fn env_for(uses: &[Use]) -> BTreeMap<String, String> {
                 env.insert("REDIS_HOST".into(), host.clone());
                 env.insert("REDIS_PORT".into(), port.to_string());
                 env.insert("REDIS_PASSWORD".into(), password.clone());
+                if ca.is_some() {
+                    env.insert("REDIS_CA".into(), tls::CA_PATH.into());
+                }
             }
             _ => {}
         }
@@ -1599,6 +1789,7 @@ mod tests {
             let limits = Limits {
                 memory: Some(1280 << 20),
                 cpus: Some(1.5),
+                ..Limits::default()
             };
             let compose = db.compose_with(&BTreeMap::new(), false, &limits);
             assert!(compose.contains("\n    mem_limit: 1342177280\n    cpus: 1.5\n    expose:"));
@@ -1662,6 +1853,34 @@ mod tests {
         assert!(Database::change_refused(&postgres("17"), &redis("8")).is_some());
         assert!(Database::change_refused(&postgres("17"), "services: {}\n").is_some());
         assert!(Database::change_refused("services: {}\n", &postgres("18")).is_none());
+    }
+
+    #[test]
+    fn notices_when_postgis_goes_away() {
+        let with = "    image: ghcr.io/acme/postgres:18.7-postgis3.7@sha256:1\n";
+        let without = "    image: ghcr.io/acme/postgres:18.7@sha256:2\n";
+        assert!(Database::drops_postgis(with, without));
+        assert!(!Database::drops_postgis(without, with));
+        assert!(!Database::drops_postgis(with, with));
+        assert!(!Database::drops_postgis("    note: a-postgis\n", without));
+    }
+
+    #[test]
+    fn only_raises_postgres_to_a_newer_version_it_can_upgrade_to() {
+        let compose = |engine: Engine, version: &str| {
+            Database { engine, version: version.into() }.compose()
+        };
+        let postgres = |version: &str| compose(Engine::Postgres, version);
+        let upgrades = [Upgrade { to: "18", from: &["17"], image: "upgrader" }];
+        let raise = |from: &str, to: &str| Database::raise_with(&upgrades, from, to);
+        let found = raise(&postgres("17"), &postgres("18")).unwrap();
+        assert_eq!((found.from.as_str(), found.to.as_str(), found.upgrader), ("17", "18", "upgrader"));
+        assert!(found.script().starts_with("set -- 17 18\nset -eu\n"));
+        assert!(raise(&postgres("18"), &postgres("17")).is_none());
+        assert!(raise(&postgres("18"), &postgres("18")).is_none());
+        assert!(raise(&postgres("17"), &postgres("19")).is_none());
+        assert!(raise(&compose(Engine::Mysql, "8.4"), &compose(Engine::Mysql, "9.7")).is_none());
+        assert!(raise("services: {}\n", &postgres("18")).is_none());
     }
 
     #[test]
@@ -1893,6 +2112,7 @@ mod tests {
             database: database.into(),
             password: password.into(),
             ca: None,
+            pooled: false,
         };
         let env = env_for(&[
             using("main", Engine::Postgres, "shop", "pw"),
@@ -1936,6 +2156,37 @@ mod tests {
         assert_eq!(verified["PGSSLMODE"], "verify-full");
         assert_eq!(verified["PGSSLROOTCERT"], tls::CA_PATH);
         assert_eq!(verified[tls::CA_ENV], "PEM");
+        assert!(!verified.keys().any(|key| key.ends_with("POOL_URL")));
+
+        let pooled = env_for(&[Use { pooled: true, ..secure() }]);
+        assert_eq!(
+            pooled["DATABASE_POOL_URL"],
+            "postgres://api:pw@main.innos:6432/shop?sslmode=verify-full&sslrootcert=/etc/innos/ca.crt"
+        );
+        assert_eq!(pooled["MAIN_POOL_URL"], pooled["DATABASE_POOL_URL"]);
+        assert_eq!(pooled["DATABASE_URL"], verified["DATABASE_URL"]);
+    }
+
+    #[test]
+    fn the_pool_runs_beside_postgres_only_when_asked() {
+        let db = |engine: Engine| Database {
+            engine,
+            version: engine.default_version().into(),
+        };
+        let pool = Limits { pool: Some(25), ..Limits::default() };
+        let plain = db(Engine::Postgres).compose_with(&BTreeMap::new(), false, &pool);
+        assert!(plain.contains(r#"expose: ["5432", "6432"]"#));
+        assert!(plain.contains(r#""default_pool_size = 25""#));
+        assert!(!plain.contains("client_tls"));
+        let secure = db(Engine::Postgres).compose_with(&BTreeMap::new(), true, &pool);
+        let (keys, start) = (secure.find("server.key").unwrap(), secure.find("gosu postgres pgbouncer").unwrap());
+        assert!(keys < start, "the certificate is there before the pool needs it");
+        assert!(secure.contains("client_tls_key_file = /run/innos-tls/server.key"));
+        assert!(!db(Engine::Postgres).compose().contains("pgbouncer"));
+        assert_eq!(
+            db(Engine::Redis).compose_with(&BTreeMap::new(), false, &pool),
+            db(Engine::Redis).compose()
+        );
     }
 
     #[test]
@@ -1961,6 +2212,41 @@ mod tests {
             engine: Engine::Redis,
             version: "8".into(),
         };
-        assert_eq!(redis.compose_with(&BTreeMap::new(), true, &Limits::default()), redis.compose());
+        let secure = redis.compose_with(&BTreeMap::new(), true, &Limits::default());
+        assert!(secure.contains(r#"expose: ["6379", "6380"]"#));
+        assert!(secure.contains(r#""--tls-port", "6380""#) && secure.contains("chown -R redis:redis"));
+        assert!(secure.contains("environment:\n      TLS_CERT: ${TLS_CERT}\n"));
+        let mysql = Database {
+            engine: Engine::Mysql,
+            version: "8.4".into(),
+        };
+        let secure = mysql.compose_with(&BTreeMap::new(), true, &Limits::default());
+        assert!(secure.contains(r#", "--ssl-cert=/run/innos-tls/server.crt""#));
+        for plain in [redis.compose(), mysql.compose()] {
+            assert!(plain.contains("environment:\n      ") && !plain.contains("tls") && !plain.contains("ssl"));
+        }
+    }
+
+    #[test]
+    fn redis_and_mysql_clients_check_the_certificate_when_asked() {
+        let using = |engine, server: &str| Use {
+            server: server.into(),
+            engine,
+            user: "api".into(),
+            database: "shop".into(),
+            password: "pw".into(),
+            ca: Some("PEM".into()),
+            pooled: false,
+        };
+        let env = env_for(&[using(Engine::Mysql, "books"), using(Engine::Redis, "cache")]);
+        assert_eq!(env["REDIS_URL"], "rediss://:pw@cache.innos:6380");
+        assert_eq!((env["REDIS_PORT"].as_str(), env["REDIS_CA"].as_str()), ("6380", tls::CA_PATH));
+        assert_eq!(
+            env["DATABASE_URL"],
+            "mysql://api:pw@books.innos:3306/shop?ssl-mode=VERIFY_IDENTITY&ssl-ca=/etc/innos/ca.crt"
+        );
+        assert_eq!((env["MYSQL_SSL_MODE"].as_str(), env["MYSQL_SSL_CA"].as_str()), ("VERIFY_IDENTITY", tls::CA_PATH));
+        assert_eq!(env[tls::CA_ENV], "PEM");
+        assert!(!env.contains_key("PGSSLMODE"));
     }
 }

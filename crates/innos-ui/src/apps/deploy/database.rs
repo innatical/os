@@ -243,7 +243,7 @@ impl DatabasePage {
             })
         });
         let name = item.name.clone();
-        let logs = cx.new(|cx| Logs::new(item.clone(), cx));
+        let logs = cx.new(|cx| Logs::new(item.clone(), live.clone(), cx));
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 let Ok((api, item)) = this.update(cx, |this, cx| {
@@ -892,6 +892,9 @@ impl DatabasePage {
             .children(db.reads.as_ref().filter(|_| item.copies > 1).map(|reads| {
                 hint(format!("Services also get DATABASE_READ_URL, which reads from the standby at {reads}. It can be slightly behind."), theme)
             }))
+            .children(db.pool.as_ref().map(|pool| {
+                hint(format!("Services also get DATABASE_POOL_URL, which shares connections at {pool}. Migrations still need the normal address."), theme)
+            }))
             .into_any_element()
     }
 
@@ -1091,13 +1094,10 @@ impl DatabasePage {
                             ),
                             (
                                 "Copies".into(),
-                                if wants_standby {
-                                    format!(
-                                        "{}, one takes writes and one is a standby",
-                                        item.copies
-                                    )
-                                } else {
-                                    "1".into()
+                                match item.copies {
+                                    0 | 1 => "1".into(),
+                                    2 => "2, one takes writes and one is a standby".into(),
+                                    more => format!("{more}, one takes writes and {} are standbys", more - 1),
                                 },
                             ),
                             ("Runs on".into(), on),

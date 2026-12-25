@@ -7,6 +7,14 @@ on:
         description: The pgvector package to add, from apt.postgresql.org
         required: true
         default: 0.8.7-2.pgdg13+1
+      pgbouncer:
+        description: The PgBouncer package to add, from apt.postgresql.org
+        required: true
+        default: 1.26.2-1.pgdg13+1
+      postgis:
+        description: The PostGIS package to add, from apt.postgresql.org
+        required: true
+        default: 3.7.1+dfsg-1.pgdg13+1
 
 permissions:
   contents: read
@@ -16,7 +24,7 @@ concurrency: postgres-images
 jobs:
   publish:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: publish
     permissions:
       contents: read
@@ -24,10 +32,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        kind: [plain, postgis, upgrade]
         base:
           - postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
           - postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
           - postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+        exclude:
+          - kind: upgrade
+            base: postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,13 +54,32 @@ jobs:
       - name: Build, publish and print the digest for databases.rs
         env:
           BASE: ${{ matrix.base }}
+          KIND: ${{ matrix.kind }}
           PGVECTOR: ${{ inputs.pgvector }}
+          PGBOUNCER: ${{ inputs.pgbouncer }}
+          POSTGIS: ${{ inputs.postgis }}
         run: |
           tag="${BASE#postgres:}"
-          image="ghcr.io/innatical/postgres:${tag%@*}-vector${PGVECTOR%%-*}"
-          docker buildx build docker/postgres \
+          tag="${tag%@*}"
+          major="${tag%%.*}"
+          image="ghcr.io/innatical/postgres:$tag-vector${PGVECTOR%%-*}"
+          file=Dockerfile
+          args=(--build-arg PGBOUNCER="$PGBOUNCER")
+          extensions=(-c "create extension vector")
+          case "$KIND" in
+            plain) image="$image-pool${PGBOUNCER%%-*}" ;;
+            postgis)
+              image="$image-pool${PGBOUNCER%%-*}-postgis${POSTGIS%%+*}"
+              args+=(--build-arg POSTGIS="$POSTGIS")
+              extensions+=(-c "create extension postgis") ;;
+            upgrade)
+              image="ghcr.io/innatical/postgres-upgrade:$tag-vector${PGVECTOR%%-*}-postgis${POSTGIS%%+*}"
+              file=upgrade.Dockerfile
+              args=(--build-arg POSTGIS="$POSTGIS" --build-arg OLDER="$(seq -s ' ' 17 $((major - 1)))") ;;
+          esac
+          docker buildx build docker/postgres --file "docker/postgres/$file" \
             --platform linux/amd64,linux/arm64 \
-            --build-arg BASE="$BASE" --build-arg PGVECTOR="$PGVECTOR" \
+            --build-arg BASE="$BASE" --build-arg PGVECTOR="$PGVECTOR" "${args[@]}" \
             --label org.opencontainers.image.source=https://github.com/innatical/os \
             --tag "$image" --push --metadata-file "$RUNNER_TEMP/built.json"
           pinned="$image@$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/built.json")"
@@ -57,6 +88,13 @@ jobs:
           for _ in $(seq 60); do docker exec "$name" pg_isready -h 127.0.0.1 && break; sleep 1; done
           docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
             -c "create role owner" -c "create database shop owner owner" \
-            -c "\connect shop" -c "set role owner" -c "create extension vector" \
+            -c "\connect shop" -c "set role owner" "${extensions[@]}" \
             -c "select '[1,2,3]'::vector <-> '[1,2,4]'::vector"
+          if [ "$KIND" = upgrade ]; then
+            for older in $(seq 17 $((major - 1))); do
+              docker run --rm --entrypoint "/usr/lib/postgresql/$older/bin/postgres" "$pinned" --version
+            done
+          else
+            docker run --rm --entrypoint pgbouncer "$pinned" --version
+          fi
           echo "\`$pinned\`" >> "$GITHUB_STEP_SUMMARY"

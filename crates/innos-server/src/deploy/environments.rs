@@ -216,7 +216,7 @@ fn rename(file: &mut Table, names: &BTreeSet<String>, environment: &str) {
         };
         for (name, mut entry) in std::mem::take(entries) {
             if let Value::Table(entry) = &mut entry {
-                for key in ["before", "reached_by"] {
+                for key in ["before", "reached_by", "reaches"] {
                     if let Some(value) = entry.get_mut(key) {
                         in_list(value);
                     }

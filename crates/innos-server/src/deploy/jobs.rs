@@ -23,6 +23,7 @@ use super::{
 use crate::{
     alerts::{Raise, Severity},
     cluster::{DeployChange, DeployState},
+    outside::Reaches,
     node::{Hosted, Node},
 };
 use innos::error::{AppError, Result};
@@ -49,13 +50,17 @@ pub struct JobSpec {
     pub databases: BTreeMap<String, Grant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<Needs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaches: Option<Reaches>,
 }
 
 impl JobSpec {
     pub fn room(&self) -> Room {
-        self.needs
+        let room = self
+            .needs
             .unwrap_or_default()
-            .or(self.container.memory, self.container.cpus)
+            .or(self.container.memory, self.container.cpus);
+        Room { gpus: self.container.gpus, ..room }
     }
 }
 
@@ -106,9 +111,11 @@ pub(super) struct RawJob {
     memory: Option<toml::Value>,
     cpus: Option<toml::Value>,
     shm: Option<toml::Value>,
+    gpus: Option<u64>,
     registry: Option<container::Registry>,
     capabilities: Option<Vec<String>>,
     needs: Option<RawNeeds>,
+    reaches: Option<Vec<String>>,
 }
 
 impl Schedule {
@@ -230,9 +237,17 @@ pub(super) fn check(
         memory: raw.memory,
         cpus: raw.cpus,
         shm: raw.shm,
+        gpus: raw.gpus,
         registry: raw.registry,
         capabilities: raw.capabilities,
         ..container::Raw::default()
+    };
+    let reaches = match raw.reaches {
+        Some(raw) => Some(Reaches::check(raw, &mut problem)),
+        None => raw
+            .from
+            .as_ref()
+            .and_then(|from| services.get(from)?.reaches.clone()),
     };
     let container = match &raw.from {
         None => {
@@ -265,6 +280,7 @@ pub(super) fn check(
                     volumes: BTreeMap::new(),
                     health: None,
                     ready: None,
+                    gpus: own.gpus,
                     ..base.clone()
                 };
                 container.command = own.command.or(container.command);
@@ -296,7 +312,11 @@ pub(super) fn check(
     let needs = raw.needs.map(|raw| raw.check(limits.0, limits.1, &mut problem));
     match (container, schedule) {
         (Some(container), Ok(schedule)) if problems.is_empty() => Ok(JobSpec {
-            container,
+            container: Container {
+                cut: reaches.as_ref().is_some_and(Reaches::cut),
+                ..container
+            },
+            reaches,
             from: raw.from,
             schedule,
             before,
@@ -521,7 +541,14 @@ pub async fn fire(
             }
         }
     }
-    let on = pick(&world.servers, &job.on, &busy(&state), &preferred, |server| {
+    let gpus = job.container.gpus;
+    let servers: Vec<Server> = world
+        .servers
+        .iter()
+        .filter(|s| gpus == 0 || super::plan::free(s, &used).is_some_and(|free| free.gpus >= gpus))
+        .cloned()
+        .collect();
+    let on = pick(&servers, &job.on, &busy(&state), &preferred, |server| {
         super::plan::free(server, &used).is_none_or(|free| free.holds(job.room()) > 0)
     });
     let now = innos::now();
@@ -536,7 +563,10 @@ pub async fn fire(
         exit: None,
         error: on
             .is_none()
-            .then(|| "No server it's allowed to run on was online.".to_owned()),
+            .then(|| match gpus {
+                0 => "No server it's allowed to run on was online.".to_owned(),
+                _ => "No server it's allowed to run on had enough free GPUs.".to_owned(),
+            }),
         log: String::new(),
         key,
     };
@@ -555,21 +585,39 @@ pub async fn fire(
     ))
 }
 
-pub fn migration_key(job: &JobSpec, commit: Option<&str>, revisions: &BTreeMap<String, String>) -> String {
+/// A service with a rollout runs the same version under two names, and it should only be migrated for once.
+fn versions(now: &Current) -> BTreeMap<String, (String, String)> {
+    let mut versions: BTreeMap<String, (String, String)> = now
+        .world
+        .revisions
+        .iter()
+        .map(|(name, revision)| (name.clone(), (name.clone(), revision.clone())))
+        .collect();
+    versions.extend(now.spec.rollouts.versions.clone());
+    versions
+}
+
+fn migration_key(job: &JobSpec, commit: Option<&str>, versions: &BTreeMap<String, (String, String)>) -> String {
     let mut text = serde_json::to_string(&job.container).unwrap_or_default();
     if job.container.from_repo() {
         text.push_str(&format!("\ncommit {}", commit.unwrap_or_default()));
     }
-    for service in &job.before {
-        let revision = revisions.get(service).map_or("", String::as_str);
-        text.push_str(&format!("\n{service} {revision}"));
-    }
+    let mut lines: Vec<String> = job
+        .before
+        .iter()
+        .map(|service| match versions.get(service) {
+            Some((name, version)) => format!("\n{name} {version}"),
+            None => format!("\n{service} "),
+        })
+        .collect();
+    lines.sort();
+    text.push_str(&lines.concat());
     hex(&text)
 }
 
 pub fn current_key(now: &Current, name: &str) -> Option<String> {
     let job = now.spec.jobs.get(name).filter(|j| !j.before.is_empty())?;
-    Some(migration_key(job, super::run::deployed_commit(&now.state), &now.world.revisions))
+    Some(migration_key(job, super::run::deployed_commit(&now.state), &versions(now)))
 }
 
 fn retry_after(failures: usize) -> u64 {
@@ -635,7 +683,7 @@ pub async fn gate(server: &Hosted, now: &Current) -> BTreeMap<String, Hold> {
         if gated.is_empty() {
             continue;
         }
-        let key = migration_key(job, commit, &now.world.revisions);
+        let key = migration_key(job, commit, &versions(now));
         let runs = now.state.jobs.get(name).map_or(&[][..], |j| j.runs.as_slice());
         let ready = job.databases.keys().all(|db| now.state.writers.contains_key(db));
         let (next, failed) = decide(runs, &key, ready, innos::now());
@@ -1050,14 +1098,15 @@ mod tests {
         assert!(job.schedule.is_none());
         assert_eq!(job.before, BTreeSet::from(["api".to_owned(), "worker".to_owned()]));
 
+        let line = |name: &str, version: &str| (name.to_owned(), version.to_owned());
         let revisions = BTreeMap::from([
-            ("api".to_owned(), "a1".to_owned()),
-            ("worker".to_owned(), "w1".to_owned()),
+            ("api".to_owned(), line("api", "a1")),
+            ("worker".to_owned(), line("worker", "w1")),
         ]);
         let key = migration_key(job, None, &revisions);
         assert_eq!(key, migration_key(job, Some("abc"), &revisions));
         let mut worker_changed = revisions.clone();
-        worker_changed.insert("worker".into(), "w2".into());
+        worker_changed.insert("worker".into(), line("worker", "w2"));
         assert_ne!(key, migration_key(job, None, &worker_changed));
 
         let about = |text: &str| -> Vec<String> {

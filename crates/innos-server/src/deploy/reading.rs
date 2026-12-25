@@ -61,6 +61,65 @@ pub const FEATURES: &[Feature] = &[
         used: |spec| !spec.environments.is_empty(),
     },
     Feature {
+        name: "pool",
+        used: |spec| spec.services.values().any(|s| s.limits.pool.is_some()),
+    },
+    Feature {
+        name: "second-standby",
+        used: |spec| spec.services.values().any(|s| s.database.is_some() && s.copies > 2),
+    },
+    Feature {
+        name: "postgis",
+        used: |spec| spec.services.values().any(|s| s.limits.postgis),
+    },
+    Feature {
+        name: "scale-on-load",
+        used: |spec| {
+            spec.services
+                .values()
+                .filter_map(|s| s.scale.as_ref())
+                .any(|scale| scale.requests.is_some() || scale.metric.is_some())
+        },
+    },
+    Feature {
+        name: "logs",
+        used: |spec| spec.logs.is_some(),
+    },
+    Feature {
+        name: "public-ports",
+        used: |spec| spec.services.values().any(|s| !s.public.is_empty()),
+    },
+    Feature {
+        name: "every-server",
+        used: |spec| spec.services.values().any(|s| s.every),
+    },
+    Feature {
+        name: "tls-everywhere",
+        used: |spec| {
+            let engines = spec.services.values().filter(|s| s.tls).filter_map(|s| s.database.as_ref());
+            engines.into_iter().any(|db| db.engine != crate::databases::Engine::Postgres)
+        },
+    },
+    Feature {
+        name: "rollout",
+        used: Spec::has_rollouts,
+    },
+    Feature {
+        name: "gpus",
+        used: |spec| {
+            let jobs = spec.jobs.values().map(|j| &j.container);
+            let mut all = spec.services.values().filter_map(|s| s.container()).chain(jobs);
+            all.any(|c| c.gpus > 0)
+        },
+    },
+    Feature {
+        name: "reaches",
+        used: |spec| {
+            spec.services.values().any(|s| s.reaches.is_some())
+                || spec.jobs.values().any(|j| j.reaches.is_some())
+        },
+    },
+    Feature {
         name: READ_ADDRESSES,
         used: |_| false,
     },
@@ -104,6 +163,14 @@ impl Reading {
         match self {
             Self::Current(spec) | Self::Stale(spec) => Some(spec),
             Self::Nothing | Self::Unreadable => None,
+        }
+    }
+
+    pub fn map(self, change: impl FnOnce(Arc<Spec>) -> Arc<Spec>) -> Self {
+        match self {
+            Self::Current(spec) => Self::Current(change(spec)),
+            Self::Stale(spec) => Self::Stale(change(spec)),
+            other => other,
         }
     }
 

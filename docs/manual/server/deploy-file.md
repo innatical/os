@@ -55,13 +55,35 @@ env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 | `port` | The port its page or API answers on |
 | `ports` | Any others |
 | `domains` | [Addresses on the internet](domains.md), like `example.com`, `example.com/api` or `*.example.com` |
+| `public` | [Ports on the internet](domains.md#other-ports), like `"25565"` or `"19132/udp"`, for anything that isn't a website |
 | `dns` | [Keeps those domains' DNS records](domains.md#letting-innaticalos-look-after-dns) in Cloudflare |
 | `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc) |
 | `tunnel` | Publishes those domains through Cloudflare |
 | `databases` | The [databases](databases.md) it can use |
 | `reached_by` | The only services that may connect to it |
+| `reaches` | [The only things it may connect to](#limiting-what-it-reaches) |
 
 Services reach each other by name, so another service finds this one at `api.innos:3000`, whichever server it's on. Without `reached_by`, all of your services can connect to it. Databases are stricter, and only accept the services that list them.
+
+### Limiting what it reaches
+
+A service can connect to anything on the internet and to all of your services, unless you list what it needs:
+
+```toml
+[services.api]
+image = "acme/api"
+background = true
+databases = ["main"]
+reaches = ["search", "api.example.com:443", "smtp.example.com:587"]
+```
+
+List your own services by name, and anything outside as a domain with its port. Write `"internet"` to allow everything outside, or `reaches = []` to allow nothing. The databases it lists are always allowed, and jobs that run from a service follow the same limits.
+
+Without `"internet"`, a few things work differently:
+
+- It needs `background = true`, because the control panel can't open it. Its domains still work.
+- Only TCP connections get out, and only to the exact domains you list. Addresses in numbers and wildcards aren't allowed.
+- It can still connect to the server it runs on, so keep a password on anything that listens there.
 
 ## Keeping data
 
@@ -116,10 +138,13 @@ A service with volumes can't be updated without a short stop, and it's slower to
 | `memory`, `cpus` | The most each copy can use, like `"512m"` and `0.5` |
 | `needs` | What each copy needs to run, like `{ memory = "256m", cpus = 0.25 }`, for choosing a server |
 | `shm` | The size of its shared memory, like `"1g"` |
+| `gpus` | How many [GPUs](#gpus) each copy gets, like `1` |
 
 Copies are spread evenly over your servers, and share them when there are more copies than servers. When a server goes offline, the others take over its copies, and they spread out again once it's back. A service with volumes runs at most one copy on each server.
 
 `copies` can also be a range that [grows and shrinks](autoscaling.md) with how busy the service is.
+
+Set `copies = "every"` to run one on each server, which suits something like a monitoring agent. Servers that join later get a copy too. This includes servers that only take traffic, but not witnesses. Use `on` with a list to pick the servers.
 
 ### Choosing a server
 
@@ -130,6 +155,22 @@ The cluster adds up what the services on each server need, and only puts a new o
 Part of each server is held back for the system, which is a quarter of the first 2 GB of memory and a twentieth of the rest. Anything that's already running stays where it is, even if its server turns out to be too full. Jobs prefer a server with room, but run anyway if there isn't one.
 
 If there's no room for the extra copy during an update, and other servers are running the service, the old copy stops first.
+
+### GPUs
+
+Install NVIDIA's driver and its [Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on each server that has GPUs, then restart Docker. The cluster counts the GPUs by itself after that:
+
+```toml
+[services.model]
+image = "acme/model"
+port = 8000
+gpus = 1
+copies = 2
+```
+
+Each copy gets whole GPUs that nothing else uses, and it only runs on a server that has enough of them free. Copies are [numbered](#numbered-copies) and there's a fixed number of them. A copy stops before its new version starts, because the new one needs the same GPU.
+
+Jobs can have `gpus` too. A job that runs from a service doesn't get that service's GPUs, so set `gpus` on the job if it needs any. If none are free when it's due, that run fails.
 
 ## Health checks
 
@@ -171,6 +212,8 @@ If every copy fails `ready`, nothing answers. Don't let it depend on something a
 
 New copies normally start before the old ones stop, so for a moment both are running. When a server runs several, they're replaced a few at a time. If that would cause trouble, set `surge = false` and the old copy stops first.
 
+With `rollout`, a new version is [tried on some visitors first](deploys.md#trying-a-version-on-some-visitors-first).
+
 ## Numbered copies
 
 Some services need to know which copy they are, like a bot that splits its work into shards. Set `numbered = true`, and each copy gets `INNOS_COPY`, counting from 0, and `INNOS_COPIES`, the total:
@@ -198,7 +241,15 @@ Most programs are fine with `capabilities = []`. If one won't start that way, it
 
 ## Logs
 
-The cluster keeps seven days of logs from every service, with copies on other servers, so you can still read them when a server is down or a container has been replaced. Each server gives them at most 4 GB, and the oldest go first.
+The cluster keeps seven days of logs from every service, with copies on other servers, so you can still read them when a server is down or a container has been replaced. Each server gives them at most 4 GB, and the oldest go first. You can change both in the cluster's file:
+
+```toml
+[logs]
+keep = "30d"
+space = "20g"
+```
+
+`keep` can be up to 90 days. `space` includes the copies a server holds for others.
 
 Open a service in Deploy and look under Logs, or follow along from your computer:
 
@@ -206,3 +257,17 @@ Open a service in Deploy and look under Logs, or follow along from your computer
 inn os logs api -f
 inn os logs api --since 1h
 ```
+
+### Sending them somewhere else
+
+The cluster can also send every new line to a log service that takes OpenTelemetry over HTTP, which most of them do:
+
+```toml
+[logs.send]
+url = "https://logs.example.com/v1/logs"
+headers = { Authorization = "Bearer ${LOGS_TOKEN}" }
+```
+
+Use the full address, including the path, and put the token in the server vault. Each line arrives with the names of its service, project, container and server.
+
+If the log service is down, each server continues from where it stopped once it's back, as long as the lines are still kept. You get an [alert](alerts.md) after ten minutes of trouble.

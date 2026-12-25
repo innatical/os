@@ -11,6 +11,8 @@ const MB: u64 = 1 << 20;
 pub struct Room {
     pub memory: u64,
     pub millis: u64,
+    #[serde(default)]
+    pub gpus: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +80,7 @@ impl Needs {
         Room {
             memory: self.memory.or(memory).unwrap_or(0),
             millis: self.millis.or(cpus.map(millis)).unwrap_or(0),
+            gpus: 0,
         }
     }
 }
@@ -89,17 +92,19 @@ impl Room {
         Self {
             memory: memory - kept,
             millis: cores * 950,
+            gpus: 0,
         }
     }
 
     pub fn here() -> Self {
         static HERE: OnceLock<Room> = OnceLock::new();
-        *HERE.get_or_init(|| {
+        let room = *HERE.get_or_init(|| {
             let mut system = sysinfo::System::new();
             system.refresh_memory();
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             Self::usable(system.total_memory(), cores as u64)
-        })
+        });
+        Self { gpus: crate::services::gpus::here(), ..room }
     }
 
     pub fn is_nothing(self) -> bool {
@@ -111,6 +116,7 @@ impl Room {
         Self {
             memory: self.memory.saturating_mul(copies),
             millis: self.millis.saturating_mul(copies),
+            gpus: self.gpus.saturating_mul(copies),
         }
     }
 
@@ -118,6 +124,7 @@ impl Room {
         Self {
             memory: self.memory.saturating_add(other.memory),
             millis: self.millis.saturating_add(other.millis),
+            gpus: self.gpus.saturating_add(other.gpus),
         }
     }
 
@@ -125,12 +132,15 @@ impl Room {
         Self {
             memory: self.memory.saturating_sub(other.memory),
             millis: self.millis.saturating_sub(other.millis),
+            gpus: self.gpus.saturating_sub(other.gpus),
         }
     }
 
     pub fn holds(self, needs: Self) -> usize {
         let fit = |have: u64, each: u64| have.checked_div(each).unwrap_or(u64::MAX);
-        let copies = fit(self.memory, needs.memory).min(fit(self.millis, needs.millis));
+        let copies = fit(self.memory, needs.memory)
+            .min(fit(self.millis, needs.millis))
+            .min(fit(self.gpus, needs.gpus));
         usize::try_from(copies).unwrap_or(usize::MAX)
     }
 
@@ -166,22 +176,29 @@ pub fn cores_text(millis: u64) -> String {
 mod tests {
     use super::*;
 
+    fn room(memory: u64, millis: u64) -> Room {
+        Room { memory, millis, gpus: 0 }
+    }
+
     #[test]
     fn holds_some_back_for_the_system() {
         assert_eq!(Room::usable(GB, 2).memory, 768 * MB);
-        assert_eq!(Room::usable(2 * GB, 1), Room { memory: 1536 * MB, millis: 950 });
+        assert_eq!(Room::usable(2 * GB, 1), room(1536 * MB, 950));
         let big = Room::usable(64 * GB, 16);
         assert!(big.memory > 60 * GB && big.memory < 61 * GB);
     }
 
     #[test]
     fn counts_how_many_copies_fit() {
-        let room = Room { memory: 4 * GB, millis: 2000 };
-        assert_eq!(room.holds(Room { memory: GB, millis: 0 }), 4);
-        assert_eq!(room.holds(Room { memory: GB, millis: 1500 }), 1);
-        assert_eq!(room.holds(Room { memory: 5 * GB, millis: 0 }), 0);
-        assert_eq!(room.holds(Room::default()), usize::MAX);
-        assert_eq!(Room { memory: GB, millis: 1000 }.share_of(room), 500);
+        let total = room(4 * GB, 2000);
+        assert_eq!(total.holds(room(GB, 0)), 4);
+        assert_eq!(total.holds(room(GB, 1500)), 1);
+        assert_eq!(total.holds(room(5 * GB, 0)), 0);
+        assert_eq!(total.holds(Room::default()), usize::MAX);
+        assert_eq!(room(GB, 1000).share_of(total), 500);
+        let needs = Room { gpus: 2, ..room(GB, 0) };
+        assert_eq!(total.holds(needs), 0);
+        assert_eq!(Room { gpus: 5, ..total }.holds(needs), 2);
     }
 
     #[test]

@@ -162,8 +162,11 @@ pub struct Deployer {
     activity: Mutex<Activity>,
     accounts: Mutex<BTreeMap<String, (String, Instant)>>,
     generations: Mutex<BTreeMap<String, u64>>,
+    versions: Mutex<BTreeMap<String, String>>,
+    following: Mutex<BTreeMap<String, BTreeSet<u64>>>,
     positions: Mutex<BTreeMap<String, u64>>,
     pub scaler: super::scale::Scaler,
+    pub(super) watch: super::rollout::Watch,
     pub autoscaler: crate::autoscale::Autoscaler,
 }
 
@@ -398,6 +401,7 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
                     background: service["background"].as_bool().unwrap_or(false),
                     revision: service["revision"].as_str().map(str::to_owned),
                     status: service["status"].as_str().unwrap_or("unknown").to_owned(),
+                    database: service["database"].as_str().map(str::to_owned),
                     running: service["containers"]
                         .as_array()
                         .into_iter()
@@ -429,7 +433,7 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
     Ok(world)
 }
 
-pub(super) fn hex(text: &str) -> String {
+pub(crate) fn hex(text: &str) -> String {
     sha256(text)
         .iter()
         .take(6)
@@ -437,7 +441,7 @@ pub(super) fn hex(text: &str) -> String {
         .collect()
 }
 
-pub(super) fn deployed_commit(state: &DeployState) -> Option<&str> {
+pub(crate) fn deployed_commit(state: &DeployState) -> Option<&str> {
     match state.deployed.as_ref().map(|d| &d.origin) {
         Some(Origin::Git { commit }) => Some(commit),
         _ => None,
@@ -561,6 +565,7 @@ pub async fn secrets(server: &Hosted, spec: &Spec) -> Secrets {
                     database: grant.database.clone(),
                     password,
                     ca: ca.clone().filter(|_| tls),
+                    pooled: spec.services.get(db).is_some_and(|d| d.limits.pool.is_some()),
                 })
             })
             .collect();
@@ -685,7 +690,10 @@ pub fn revisions_at(
                         text.push_str(&format!("\ndisks {}", disks.join(",")));
                     }
                     match container.from_repo() {
-                        true => format!("{}-{}", commit?, hex(&text)),
+                        true => {
+                            let kept = spec.rollouts.commits.get(name).map(String::as_str);
+                            format!("{}-{}", kept.or(commit)?, hex(&text))
+                        }
                         false => hex(&text),
                     }
                 }
@@ -732,6 +740,7 @@ pub async fn preview(
     state: &DeployState,
 ) -> Result<(World, super::plan::Plan)> {
     deployable(server, spec, state).await?;
+    let spec = &spec.clone().rolled(state, commit);
     let mut world = world(server).await?;
     world.default_backups = Some(server.services.store().backup_policy().await?);
     let found = secrets(server, spec).await;
@@ -1094,7 +1103,13 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
         let revision =
             super::plan::revision_on(world.revisions.get(service), wanted.numbered, numbers, on);
         let repo = match wanted.from_repo() {
-            true => Some(repo_ref(state)?),
+            true => {
+                let mut repo = repo_ref(state)?;
+                if let Some(commit) = spec.rollouts.commits.get(service) {
+                    repo["commit"] = json!(commit);
+                }
+                Some(repo)
+            }
             false => None,
         };
         Ok(json!({
@@ -1215,6 +1230,11 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
                 body["env"] = json!({});
             } else {
                 body["disks"] = disks(*on).await?;
+                if let Some(db) = wanted.and_then(|w| w.database.as_ref())
+                    && world.writers.get(service) == Some(on)
+                {
+                    server.deployer.versions.lock().unwrap().insert(service.to_owned(), db.label());
+                }
             }
             send(server, *on, "PUT", format!("/api/services/{service}/deploy"), body).await?;
             match revision {
@@ -1867,6 +1887,16 @@ pub async fn round(server: &Node) -> Result<()> {
     if latest.as_ref().and_then(|s| s.live()).map(|r| r.id) != release || !server.cluster.leading().await {
         return Ok(());
     }
+    let gone_wrong = {
+        let failures = server.deployer.activity.lock().unwrap().failures.clone();
+        let rollouts = server.deployer.rollouts.lock().unwrap();
+        failures.into_iter().filter(|(service, _)| rollouts.failed.contains(service)).collect()
+    };
+    if super::rollout::keep(server, &now, &gone_wrong).await? {
+        let mut rollouts = server.deployer.rollouts.lock().unwrap();
+        rollouts.failed.retain(|service| !gone_wrong.contains_key(service) || !now.spec.rollouts.from.contains_key(service));
+        return Ok(());
+    }
     let now = Arc::new(now);
     give_up_on_replaced(server, &now.world);
     let started = start_rollouts(server, &now, release, &held);
@@ -1888,7 +1918,8 @@ pub async fn round(server: &Node) -> Result<()> {
         .values()
         .next()
         .cloned()
-        .or_else(|| blocked.first().cloned());
+        .or_else(|| blocked.first().cloned())
+        .or_else(|| super::rollout::stopped(&now.state));
     let settled = now.plan.steps.is_empty();
     match (live.status, error) {
         (ReleaseStatus::Deploying | ReleaseStatus::Failed, None) if settled => {
@@ -2066,6 +2097,38 @@ fn most_caught_up(
         .iter()
         .filter(|(_, stats)| wanted(stats))
         .max_by_key(|(id, stats)| (stats.generation, stats.position, stats.following, std::cmp::Reverse(**id)))
+}
+
+/// Copies that may have a synchronous write. One that didn't answer counts when the writer has more standbys than did.
+fn followers(
+    copies: &[u64],
+    writer: u64,
+    connected: u64,
+    roles: &BTreeMap<u64, crate::databases::Stats>,
+) -> BTreeSet<u64> {
+    let mut found: BTreeSet<u64> = roles
+        .iter()
+        .filter(|(id, stats)| **id != writer && stats.standby && stats.following)
+        .map(|(id, _)| *id)
+        .collect();
+    if connected > found.len() as u64 {
+        found.extend(copies.iter().filter(|id| **id != writer && !roles.contains_key(id)));
+    }
+    found
+}
+
+fn unheard(
+    following: Option<&BTreeSet<u64>>,
+    copies: &[u64],
+    writer: u64,
+    answered: &BTreeMap<u64, crate::databases::Stats>,
+) -> Vec<u64> {
+    copies
+        .iter()
+        .copied()
+        .filter(|id| *id != writer && !answered.contains_key(id))
+        .filter(|id| following.is_none_or(|known| known.contains(id)))
+        .collect()
 }
 
 async fn keep_slots(server: &Hosted, service: &str, writer: u64, standbys: Vec<u64>) -> Result<()> {
@@ -2333,7 +2396,59 @@ async fn keep_writers_noting(
                 }
                 continue;
             }
-            let Some((id, stats)) = most_caught_up(&roles, |s| s.standby && !s.fenced) else {
+            let last_ran = server.deployer.versions.lock().unwrap().get(service).cloned();
+            let last_ran = last_ran.or_else(|| wanted.database.as_ref().map(crate::databases::Database::label));
+            let outdated = |id: u64| {
+                super::plan::postgres_on(&now.world, id, service).is_some_and(|had| Some(had) != last_ran.as_deref())
+            };
+            let hurry = now.state.hurry.contains(service);
+            let known = server.deployer.following.lock().unwrap().get(service).cloned();
+            let copies: Vec<u64> = holders.iter().map(|s| s.id).collect();
+            let quiet = unheard(known.as_ref(), &copies, at.id, &roles);
+            if !hurry && wanted.synchronous && !quiet.is_empty() {
+                let names: Vec<String> = quiet.iter().map(|id| named(now, *id)).collect();
+                note(
+                    server,
+                    still,
+                    Duration::from_secs(30),
+                    Raise {
+                        key: format!("cluster:db:{service}:unheard"),
+                        kind: "database",
+                        severity: Severity::Bad,
+                        title: format!("{service} is waiting for another copy"),
+                        text: format!("The copy on {} may have saved changes that the others don't, so nothing has taken over yet. Bring it back, or move {service} now to go on without them.", names.join(" and ")),
+                        service: Some(service),
+                        server: names.first().cloned(),
+                    },
+                )
+                .await;
+                continue;
+            }
+            let ready = |id: u64, s: &crate::databases::Stats| s.standby && !s.fenced && (hurry || !outdated(id));
+            if !roles.iter().any(|(id, s)| ready(*id, s))
+                && let Some((id, _)) = roles.iter().find(|(id, s)| s.standby && !s.fenced && outdated(**id))
+            {
+                let (from, standby) = (named(now, at.id), named(now, *id));
+                note(
+                    server,
+                    still,
+                    Duration::ZERO,
+                    Raise {
+                        key: format!("cluster:db:{service}:outdated"),
+                        kind: "database",
+                        severity: Severity::Bad,
+                        title: format!("{service}'s standby is from before its upgrade"),
+                        text: format!("{from} went offline during the upgrade, so the copy on {standby} may be missing changes. Bring {from} back, or move {service} now to use that copy as it is."),
+                        service: Some(service),
+                        server: Some(standby),
+                    },
+                )
+                .await;
+                continue;
+            }
+            let mut candidates = roles.clone();
+            candidates.retain(|id, s| ready(*id, s));
+            let Some((id, stats)) = most_caught_up(&candidates, |_| true) else {
                 if server.deployer.worth_saying(service, "no standby") {
                     tracing::warn!(
                         service,
@@ -2388,6 +2503,15 @@ async fn keep_writers_noting(
         }
         if let Some(position) = writing.position {
             server.deployer.positions.lock().unwrap().insert(service.clone(), position);
+        }
+        let copies: Vec<u64> = holders.iter().map(|s| s.id).collect();
+        let known = followers(&copies, at.id, writing.standbys, &roles);
+        server.deployer.following.lock().unwrap().insert(service.clone(), known);
+        let runs = super::plan::postgres_on(&now.world, at.id, service);
+        if let Some(runs) = runs
+            && !now.world.rolling.contains_key(service)
+        {
+            server.deployer.versions.lock().unwrap().insert(service.clone(), runs.to_owned());
         }
         let notes = warnings.entry(service.clone()).or_default();
         if writing.archive_failing {
@@ -2457,7 +2581,8 @@ async fn keep_writers_noting(
             .collect();
         let mut slots_checked = false;
         for (id, stats) in &roles {
-            if *id == at.id {
+            let another = super::plan::postgres_on(&now.world, *id, service).zip(runs).is_some_and(|(a, b)| a != b);
+            if *id == at.id || another {
                 continue;
             }
             if stats.archive_failing {
@@ -2741,6 +2866,30 @@ mod tests {
             + Duration::from_secs(1)
             + crate::services::FENCE_WITHIN;
         assert!(worst_fence < TAKEOVER_MARGIN);
+    }
+
+    #[test]
+    fn a_standby_that_may_have_the_last_write_has_to_answer_first() {
+        use crate::databases::Stats;
+        let following = Stats { standby: true, following: true, ..Stats::default() };
+        let alone = Stats { standby: true, ..Stats::default() };
+        let writer = Stats::default();
+        let copies = [1, 2, 3];
+        let both = BTreeMap::from([(1, writer.clone()), (2, following.clone()), (3, following.clone())]);
+        let known = followers(&copies, 1, 2, &both);
+        assert_eq!(known, [2, 3].into());
+        let only = |id: u64| BTreeMap::from([(id, alone.clone())]);
+        assert_eq!(unheard(Some(&known), &copies, 1, &only(2)), [3]);
+        assert!(unheard(Some(&known), &copies, 1, &both).is_empty());
+
+        let building = BTreeMap::from([(1, writer.clone()), (2, following.clone())]);
+        let known = followers(&copies, 1, 1, &building);
+        assert!(unheard(Some(&known), &copies, 1, &only(2)).is_empty(), "a copy that isn't connected yet doesn't count");
+        let known = followers(&copies, 1, 2, &building);
+        assert_eq!(unheard(Some(&known), &copies, 1, &only(2)), [3], "the writer still has it connected");
+
+        assert_eq!(unheard(None, &copies, 1, &only(2)), [3], "a new leader can't know, so it waits");
+        assert!(unheard(None, &[1, 2], 1, &only(2)).is_empty(), "a single standby has everything");
     }
 
     #[test]

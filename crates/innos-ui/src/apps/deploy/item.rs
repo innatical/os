@@ -50,12 +50,15 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .filter(|d| d.service == item.name)
         .map(|d| d.domain.clone())
         .collect();
-    let copies = match item.scale {
+    let copies = match &item.scale {
+        None if item.every => format!("{}, one on every server", item.copies),
         None => item.copies.to_string(),
         Some(scale) => {
             let targets: Vec<String> = [("CPU", scale.cpu), ("memory", scale.memory)]
                 .into_iter()
                 .filter_map(|(what, target)| Some(format!("{what} near {}%", target?)))
+                .chain(scale.requests.map(|n| format!("each copy near {n} requests a second")))
+                .chain(scale.metric.as_ref().map(|m| format!("{} near {} for each copy", m.name, m.target)))
                 .collect();
             format!(
                 "{} now, {} to {} to keep {}",
@@ -71,13 +74,16 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .as_ref()
         .and_then(|a| a.scaled.get(&item.name))
         .map(|s| {
-            format!(
-                "From {} to {} copies {}, at {}% CPU",
-                s.from,
-                s.to,
-                ago(Some(s.at)),
-                (s.usage.cpu * 100.).round() as i64
-            )
+            let mut at = format!("{}% CPU", (s.usage.cpu * 100.).round() as i64);
+            if let Some(requests) = s.usage.requests {
+                at += &format!(" and {} requests a second for each copy", requests.round() as i64);
+            }
+            if let (Some(value), Some(metric)) =
+                (s.usage.metric, item.scale.as_ref().and_then(|s| s.metric.as_ref()))
+            {
+                at += &format!(" and {} {} for each copy", metric.name, value.round() as i64);
+            }
+            format!("From {} to {} copies {}, at {at}", s.from, s.to, ago(Some(s.at)))
         });
     let reach = if item.ports.is_empty() {
         "No open ports yet".to_owned()
@@ -133,6 +139,7 @@ type Found = HashMap<String, Result<Vec<LogLine>, api::ApiError>>;
 
 pub struct Logs {
     item: DeployedItem,
+    live: Entity<Live>,
     lines: Found,
     history: Option<Result<Vec<LogLine>, api::ApiError>>,
     paused: bool,
@@ -173,7 +180,7 @@ fn appended(mut old: Vec<LogLine>, new: Vec<LogLine>) -> Vec<LogLine> {
 }
 
 impl Logs {
-    pub fn new(item: DeployedItem, cx: &mut Context<Self>) -> Self {
+    pub fn new(item: DeployedItem, live: Entity<Live>, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| {
             TextInput::new(cx)
                 .placeholder("Filter")
@@ -253,6 +260,7 @@ impl Logs {
         });
         Self {
             item,
+            live,
             lines: HashMap::new(),
             history: None,
             paused: false,
@@ -323,6 +331,14 @@ impl Render for Logs {
             .collect();
         let shown = &shown[shown.len().saturating_sub(300)..];
         let paused = self.paused;
+        let kept = self.live.read(cx).view.as_ref().and_then(|v| v.logs.clone());
+        let time = match kept.as_ref().map_or(7 * 24, |k| k.hours) {
+            1 => "hour".to_owned(),
+            hours if hours % 24 != 0 => format!("{hours} hours"),
+            24 => "day".to_owned(),
+            hours => format!("{} days", hours / 24),
+        };
+        let sent = kept.and_then(|k| k.to);
         let action = div()
             .flex()
             .items_center()
@@ -371,7 +387,7 @@ impl Render for Logs {
                 } else if history && self.history.is_none() {
                     "Loading\u{2026}".into()
                 } else if history {
-                    "Nothing logged in the last 7 days.".into()
+                    format!("Nothing logged in the last {time}.")
                 } else if up.is_empty() {
                     "It isn't running anywhere right now.".into()
                 } else {
@@ -430,6 +446,7 @@ impl Render for Logs {
             .flex_col()
             .gap_3()
             .child(heading("Logs", Some(action.into_any_element())))
+            .children(sent.map(|to| hint(format!("New lines are also sent to {to}."), &theme)))
             .child(card(&theme).child(body))
     }
 }
@@ -472,7 +489,7 @@ impl ItemPage {
         })
         .detach();
         let name = item.name.clone();
-        let logs = cx.new(|cx| Logs::new(item.clone(), cx));
+        let logs = cx.new(|cx| Logs::new(item.clone(), live.clone(), cx));
         let secrets = cx.new(|cx| ServiceSecrets::new(name.clone(), live.clone(), cx));
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -664,6 +681,72 @@ impl ItemPage {
                     )
             }))
             .into_any_element()
+    }
+
+    fn rollout(&self, item: &DeployedItem, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(service) = &item.next_of {
+            let text = format!("This is the new version of {service}, while it's being tried out. It takes {service}'s place if all goes well.");
+            return Some(card(theme).child(hint(text, theme)).into_any_element());
+        }
+        let rollout = item.rollout.as_ref()?;
+        let minutes = (rollout.wait as f64 / 60.).ceil() as i64;
+        let wait = match minutes {
+            1 => "a minute".to_owned(),
+            minutes => format!("{minutes} minutes"),
+        };
+        let reason = rollout.reason.clone().unwrap_or_default();
+        let (title, text, actions): (String, String, &[(&str, &str)]) = match (rollout.phase.as_str(), rollout.since) {
+            ("trying", Some(_)) => (
+                format!("The new version gets {}% of visitors", rollout.share.unwrap_or_default()),
+                format!("Step {} of {}. It moves on after {wait} if nothing goes wrong.", rollout.step, rollout.steps),
+                &[("finish", "Give it to everyone"), ("stop", "Take it back")],
+            ),
+            ("trying", None) => (
+                "The new version is starting".into(),
+                "Everyone gets the version before it until this one is ready.".into(),
+                &[("stop", "Take it back")],
+            ),
+            ("finishing", _) => (
+                "The new version is going out to everyone".into(),
+                "It did well, so it's replacing the version before it.".into(),
+                &[("stop", "Take it back")],
+            ),
+            _ => (
+                "The new version was taken back".into(),
+                format!("{reason} Everyone gets the version before it. The next version you deploy is tried again."),
+                &[("retry", "Try again")],
+            ),
+        };
+        let allowed = crate::launch::may_in("deploy", item.project.as_deref(), cx);
+        let buttons = actions.iter().filter(|_| allowed).map(|(action, label)| {
+            let (service, action) = (item.name.clone(), *action);
+            button(action, *label, Variant::Outline, Size::Small, theme)
+                .disabled(self.pending)
+                .when(!self.pending, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        let service = service.clone();
+                        this.act(cx, async move |api| {
+                            api.steer_rollout(&service, action).await.map(Done::View)
+                        });
+                    }))
+                })
+        });
+        Some(
+            card(theme)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title))
+                        .child(hint(text, theme)),
+                )
+                .child(div().flex().gap_2().children(buttons))
+                .into_any_element(),
+        )
     }
 
     fn servers(&self, item: &DeployedItem, theme: &Theme) -> Option<AnyElement> {
@@ -910,6 +993,7 @@ impl Render for ItemPage {
                         .children(steps(&plan, None, &theme)),
                 )
             })
+            .children(self.rollout(&item, &theme, cx))
             .children(self.servers(&item, &theme))
             .children(
                 crate::launch::may_in("logs", item.project.as_deref(), cx)

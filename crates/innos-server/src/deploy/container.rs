@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{duration, git};
+use crate::services::gpus::{LABEL, MOST};
 
 const MAX_ENTRIES: usize = 100;
 const MAX_VALUE: usize = 8192;
@@ -19,6 +20,10 @@ const MIN_MEMORY: u64 = 6 * 1024 * 1024;
 pub enum Copies<'a> {
     Same(u8),
     Numbered { numbers: &'a [u8], of: u8 },
+}
+
+fn nothing(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,12 +49,16 @@ pub struct Container {
     pub memory: Option<u64>,
     pub cpus: Option<f64>,
     pub shm: Option<u64>,
+    #[serde(default, skip_serializing_if = "nothing")]
+    pub gpus: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<Health>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +136,7 @@ pub(super) struct Raw {
     pub memory: Option<toml::Value>,
     pub cpus: Option<toml::Value>,
     pub shm: Option<toml::Value>,
+    pub gpus: Option<u64>,
     pub registry: Option<Registry>,
     pub capabilities: Option<Vec<String>>,
 }
@@ -219,6 +229,7 @@ impl Raw {
             && self.memory.is_none()
             && self.cpus.is_none()
             && self.shm.is_none()
+            && self.gpus.is_none()
             && self.registry.is_none()
             && self.capabilities.is_none()
     }
@@ -308,6 +319,9 @@ impl Raw {
                 None
             }
         });
+        if self.gpus.is_some_and(|gpus| !(1..=MOST).contains(&gpus)) {
+            note(format!("Set gpus to a whole number between 1 and {MOST}, for each copy."));
+        }
         let mut ports = self.ports;
         ports.sort_unstable();
         ports.dedup();
@@ -333,8 +347,10 @@ impl Raw {
             memory,
             cpus,
             shm,
+            gpus: self.gpus.unwrap_or(0),
             registry: self.registry,
             ready,
+            cut: false,
             capabilities: self.capabilities.map(|mut caps| {
                 caps.iter_mut().for_each(|cap| {
                     *cap = cap.trim_start_matches("CAP_").to_ascii_uppercase();
@@ -631,6 +647,9 @@ impl Container {
             for key in ["ports", "expose", "labels"] {
                 entry.remove(key);
             }
+            if self.gpus > 0 {
+                entry.insert("labels".into(), json!({ LABEL: self.gpus.to_string() }));
+            }
             entry.insert("restart".into(), json!("no"));
             entry.insert("healthcheck".into(), json!({ "disable": true }));
             entry.insert("networks".into(), json!({ network: {} }));
@@ -705,7 +724,10 @@ impl Container {
         if !exposed.is_empty() {
             entry.insert("expose".into(), json!(exposed));
         }
-        if let Some(port) = self.port {
+        let network = crate::services::network_of(name, true);
+        if self.cut {
+            entry.insert("networks".into(), json!({ &network: {} }));
+        } else if let Some(port) = self.port {
             entry.insert(
                 "ports".into(),
                 json!([{ "target": port, "host_ip": "127.0.0.1" }]),
@@ -752,6 +774,9 @@ impl Container {
         }
         if let Some(ready) = &self.ready {
             labels.extend(crate::probe::Kind::Ready.labels(ready, self.port));
+        }
+        if self.gpus > 0 {
+            labels.insert(LABEL.into(), json!(self.gpus.to_string()));
         }
         if !labels.is_empty() {
             entry.insert("labels".into(), Value::Object(labels));
@@ -847,6 +872,12 @@ impl Container {
             }
         };
         compose.insert("services".into(), services);
+        if self.cut {
+            compose.insert(
+                "networks".into(),
+                json!({ &network: { "external": true, "name": network } }),
+            );
+        }
         if let (Some(registry), Some(image)) = (&self.registry, &self.image) {
             let auth = format!("{}:{}", registry.username, fill(&registry.password, secrets));
             compose.insert(
@@ -914,7 +945,7 @@ pub(super) fn scalar(value: toml::Value) -> Option<String> {
     }
 }
 
-pub(super) fn size(value: &toml::Value) -> Option<u64> {
+pub(crate) fn size(value: &toml::Value) -> Option<u64> {
     let text = match value {
         toml::Value::Integer(n) => return u64::try_from(*n).ok(),
         toml::Value::String(text) => text.trim().to_ascii_lowercase(),
@@ -952,7 +983,7 @@ fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn references(value: &str) -> Vec<&str> {
+pub(crate) fn references(value: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -964,7 +995,7 @@ fn references(value: &str) -> Vec<&str> {
     found
 }
 
-fn fill(value: &str, secrets: &BTreeMap<String, String>) -> String {
+pub(crate) fn fill(value: &str, secrets: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(start) = rest.find("${") {

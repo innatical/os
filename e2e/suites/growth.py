@@ -52,8 +52,10 @@ def no_room(bed):
     check(all(len(s.containers("hungry")) == 1 for s in bed.workers), "a server got more than it can hold")
 
 
-@scenario("a server joins with a token from Settings")
+@scenario("a server joins with a token from Settings, and gets a copy of what runs everywhere")
 def token(bed):
+    bed.deploy(hungry(bed, len(bed.workers) + 1) + client("agent", copies='"every"'), wait=False)
+    until("an agent on every server", lambda: all(len(s.containers("agent")) == 1 for s in bed.workers), 120)
     server = bed.add("extra", {"cluster_advertise": "innos-extra:8091"})
     server.wait_http()
     made = bed.main.api("GET", "/cluster/token")["token"]
@@ -64,6 +66,7 @@ def token(bed):
     server.api("GET", "/servers")
     ask(bed, "client", "http://web.innos:8080/", want="hello")
     until("the copy that waited to start there", lambda: server.containers("hungry"), 180)
+    until("an agent there too", lambda: server.containers("agent"), 60)
 
 
 @scenario("a server is added from the cluster with its address and code")

@@ -56,6 +56,23 @@ def mysql(bed):
     failover(bed, "books", MYSQL + '"select id from t"', "7", MYSQL + '"replace into t values (8)"')
 
 
+@scenario("Redis and MySQL connections are encrypted when asked")
+def encrypted(bed):
+    secure = lambda name, engine, version: database(bed, name, engine, version) + "tls = true\n"
+    bed.deploy(
+        secure("sessions", "redis", "8") + secure("books", "mysql", "8.4")
+        + client("cache-user", image=RELEASES["redis", "8"], extra='databases = ["sessions"]')
+        + client(image=RELEASES["mysql", "8.4"], extra='databases = { books = "shop" }'), seconds=600)
+    inside = lambda name, script: bed.where(name)[0].inside(name, script, check=False)
+    safe = REDIS + '--cacert "$REDIS_CA" '
+    until("Redis to take a write over TLS", lambda: "OK" in inside("cache-user", safe + "set a 1"), 120)
+    check("rediss://" in inside("cache-user", "echo $REDIS_URL"), "the address isn't a TLS one")
+    check("1" not in inside("cache-user", REDIS + "get a"), "it answered without the certificate authority being known")
+    verified = MYSQL.replace("mysql -h", 'mysql --ssl-mode="$MYSQL_SSL_MODE" --ssl-ca="$MYSQL_SSL_CA" -h')
+    until("MySQL to answer over TLS", lambda: "TLS" in inside("client", verified + "\"show status like 'Ssl_cipher'\"")
+          or "ECDHE" in inside("client", verified + "\"show status like 'Ssl_cipher'\""), 120)
+
+
 ROOT = 'mysql -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" -N -e '
 
 

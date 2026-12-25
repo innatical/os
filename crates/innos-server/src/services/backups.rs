@@ -187,7 +187,7 @@ fn valid_id(id: &str) -> bool {
     (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -274,6 +274,12 @@ impl Services {
         timeout(COPY_TIMEOUT, work)
             .await
             .map_err(|_| crate::failed::compose("copying the service's data timed out".into()))?
+    }
+
+    pub(super) async fn data_volume(&self, name: &str) -> Result<String> {
+        let data = self.volumes(name).await?.into_iter().find(|v| v.key == "data");
+        data.map(|v| v.name)
+            .ok_or_else(|| crate::failed::compose("the database has no data volume".into()))
     }
 
     async fn volumes(&self, name: &str) -> Result<Vec<Volume>> {
@@ -1110,6 +1116,9 @@ impl Services {
         };
         if database.engine != crate::databases::Engine::Postgres {
             return Ok(());
+        }
+        if let Some(script) = database.forget_older_script() {
+            self.database_exec(name, &script).await?;
         }
         let listing = self
             .database_exec(name, &database.closed_logs_script())

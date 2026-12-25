@@ -16,17 +16,21 @@ use tokio::{
 use innos::error::{AppError, Result};
 
 mod collect;
+mod send;
+pub mod settings;
 mod ship;
 
 pub use collect::{flush, keep_collecting};
+pub use send::keep_sending;
+pub use settings::Keep;
 pub use ship::keep_shipping;
 
 pub const LOCAL: &str = "local";
 pub const TAIL_MAX: usize = 5000;
-const KEEP_DAYS: i64 = 7;
-const KEEP_BYTES: u64 = 4 << 30;
 const LINE_CHARS: usize = 16 * 1024;
 const CURSORS: &str = "cursors.json";
+const KEEP: &str = "keep.json";
+const SENT: &str = "sent.json";
 const READ_CHUNK: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -65,6 +69,7 @@ struct State {
 pub struct Logbook {
     dir: PathBuf,
     source: RwLock<String>,
+    keep: RwLock<Keep>,
     state: Mutex<State>,
 }
 
@@ -112,9 +117,9 @@ pub fn since(text: &str) -> Result<String> {
     Ok(fixed(at))
 }
 
-fn cutoff() -> String {
+fn cutoff(keep: Keep) -> String {
     let at = jiff::Timestamp::now()
-        .checked_sub(jiff::SignedDuration::from_hours(KEEP_DAYS * 24))
+        .checked_sub(jiff::SignedDuration::from_hours(keep.hours.into()))
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     at.strftime("%Y-%m-%dT%H").to_string()
 }
@@ -203,8 +208,47 @@ impl Logbook {
         Self {
             dir,
             source: RwLock::new(LOCAL.to_owned()),
+            keep: RwLock::default(),
             state: Mutex::default(),
         }
+    }
+
+    async fn saved<T: serde::de::DeserializeOwned>(&self, file: &str) -> Option<T> {
+        let bytes = fs::read(self.dir.join(file)).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    async fn save<T: Serialize>(&self, file: &str, value: &T) -> io::Result<()> {
+        let fresh = self.dir.join(format!("{file}.new"));
+        private_dir(&self.dir).await?;
+        fs::write(&fresh, serde_json::to_vec(value)?).await?;
+        fs::rename(&fresh, self.dir.join(file)).await
+    }
+
+    pub fn keep(&self) -> Keep {
+        *self.keep.read().unwrap()
+    }
+
+    pub async fn set_keep(&self, keep: Keep) {
+        if self.keep() == keep {
+            return;
+        }
+        match self.save(KEEP, &keep).await {
+            Ok(()) => *self.keep.write().unwrap() = keep,
+            Err(error) => tracing::warn!(%error, "saving how long logs are kept"),
+        }
+    }
+
+    async fn sent(&self) -> Option<send::Sent> {
+        self.saved(SENT).await
+    }
+
+    async fn save_sent(&self, sent: &send::Sent) -> io::Result<()> {
+        self.save(SENT, sent).await
+    }
+
+    async fn forget_sent(&self) {
+        let _ = fs::remove_file(self.dir.join(SENT)).await;
     }
 
     pub fn source(&self) -> String {
@@ -240,11 +284,10 @@ impl Logbook {
     }
 
     pub async fn load(&self) {
-        let cursors = fs::read(self.dir.join(CURSORS))
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let cursors = self.saved(CURSORS).await.unwrap_or_default();
+        if let Some(keep) = self.saved(KEEP).await {
+            *self.keep.write().unwrap() = keep;
+        }
         let mut sizes = BTreeMap::new();
         for ((service, source, hour), path) in self.segments().await {
             if let Ok(meta) = fs::metadata(&path).await {
@@ -299,23 +342,15 @@ impl Logbook {
         if !state.changed && before == state.cursors.len() {
             return;
         }
-        let Ok(text) = serde_json::to_vec(&state.cursors) else {
-            return;
-        };
-        let fresh = self.dir.join(format!("{CURSORS}.new"));
-        let saved = async {
-            private_dir(&self.dir).await?;
-            fs::write(&fresh, &text).await?;
-            fs::rename(&fresh, self.dir.join(CURSORS)).await
-        };
-        match saved.await {
+        let saved = self.save(CURSORS, &state.cursors).await;
+        match saved {
             Ok(()) => state.changed = false,
             Err(error) => tracing::warn!(%error, "saving log cursors"),
         }
     }
 
     pub async fn own(&self, source: &str) -> Vec<(String, String, u64)> {
-        let oldest = cutoff();
+        let oldest = cutoff(self.keep());
         self.state
             .lock()
             .await
@@ -359,7 +394,7 @@ impl Logbook {
             return Err(AppError::Api(StatusCode::CONFLICT, "own_logs"));
         }
         let end = sent.offset + sent.text.len() as u64;
-        if sent.hour < cutoff() {
+        if sent.hour < cutoff(self.keep()) {
             return Ok(end);
         }
         let path = self.segment(&sent.source, &sent.service, &sent.hour);
@@ -413,7 +448,8 @@ impl Logbook {
     }
 
     pub async fn prune(&self) {
-        let oldest = cutoff();
+        let keep = self.keep();
+        let oldest = cutoff(keep);
         let mut segments: Vec<(Segment, PathBuf, u64)> = Vec::new();
         for (segment, path) in self.segments().await {
             let len = fs::metadata(&path).await.map_or(0, |m| m.len());
@@ -423,7 +459,7 @@ impl Logbook {
         let mut total: u64 = segments.iter().map(|s| s.2).sum();
         let mut gone = Vec::new();
         for ((service, source, hour), path, len) in segments {
-            if hour >= oldest && total <= KEEP_BYTES {
+            if hour >= oldest && total <= keep.bytes {
                 break;
             }
             if fs::remove_file(&path).await.is_ok() {
@@ -535,6 +571,17 @@ mod tests {
         again.load().await;
         assert_eq!(again.cursor("c1").await, Some(at));
         assert_eq!(again.own(LOCAL).await.len(), 1);
+
+        again.set_keep(Keep { hours: 24 * 365 * 60, bytes: 4 << 30 }).await;
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "2000-01-01T00:00:00.000000000Z c x\n").unwrap();
+        let later = Logbook::new(dir.clone());
+        later.load().await;
+        later.prune().await;
+        assert!(old.exists(), "how long to keep them is known before the cluster is");
+        later.set_keep(Keep { hours: 24 * 365 * 60, bytes: 1 }).await;
+        later.prune().await;
+        assert!(later.read("api", None, 10).await.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

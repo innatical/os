@@ -4,7 +4,11 @@ use openraft::async_runtime::WatchReceiver;
 use serde::{Deserialize, Serialize};
 
 use super::{Cluster, Command, unix_now};
-use crate::deploy::{Reading, disks::Disk};
+use crate::deploy::{
+    Reading, Spec,
+    disks::Disk,
+    rollout::{Kept, next_name},
+};
 use innos::error::Result;
 
 const QUORUM_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
@@ -44,6 +48,8 @@ pub struct DeployState {
     pub jobs: BTreeMap<String, crate::deploy::jobs::JobState>,
     #[serde(default)]
     pub disks: BTreeMap<String, Disk>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollouts: BTreeMap<String, Kept>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +64,7 @@ pub struct Urgent {
     release: Option<u64>,
     hurry: BTreeSet<String>,
     writers: BTreeMap<String, Writer>,
+    rollouts: BTreeMap<String, Kept>,
 }
 
 pub const HISTORY: usize = 30;
@@ -222,6 +229,12 @@ pub enum DeployChange {
         name: String,
         disk: Option<Box<Disk>>,
     },
+    // Only written for deploy files that need the rollout feature.
+    Rollout {
+        service: String,
+        was: Option<Kept>,
+        now: Option<Kept>,
+    },
 }
 
 impl std::fmt::Display for DeployChange {
@@ -252,6 +265,7 @@ impl std::fmt::Display for DeployChange {
             },
             DeployChange::Numbers { service, .. } => write!(f, "number {service}'s copies"),
             DeployChange::Job(change) => write!(f, "{change}"),
+            DeployChange::Rollout { service, .. } => write!(f, "move {service}'s rollout along"),
             DeployChange::Disk { name, disk: Some(_) } => write!(f, "note the disk {name}"),
             DeployChange::Disk { name, disk: None } => write!(f, "forget the disk {name}"),
         }
@@ -277,6 +291,7 @@ impl DeployState {
             release: self.history.last().map(|r| r.id),
             hurry: self.hurry.clone(),
             writers: self.writers.clone(),
+            rollouts: self.rollouts.clone(),
         }
     }
 
@@ -289,13 +304,43 @@ impl DeployState {
 
     fn deploy(&mut self, deployed: &Deployed) {
         self.retired = self.retiring(&deployed.services);
-        self.placed.retain(|service, _| deployed.services.contains(service));
-        self.hurry.retain(|service| deployed.services.contains(service));
-        self.ports.retain(|service, _| deployed.services.contains(service));
-        self.writers.retain(|service, _| deployed.services.contains(service));
-        self.scaled.retain(|service, _| deployed.services.contains(service));
-        self.numbers.retain(|service, _| deployed.services.contains(service));
+        for (service, kept) in std::mem::take(&mut self.rollouts) {
+            if deployed.services.contains(&service) {
+                self.rollouts.insert(service, kept);
+            } else if kept.running() {
+                self.retired.insert(next_name(&service));
+            }
+        }
+        let trying = self.rollouts.iter().filter(|(_, kept)| kept.running());
+        let mut services: BTreeSet<String> = trying.map(|(service, _)| next_name(service)).collect();
+        services.extend(deployed.services.iter().cloned());
+        self.placed.retain(|service, _| services.contains(service));
+        self.hurry.retain(|service| services.contains(service));
+        self.ports.retain(|service, _| services.contains(service));
+        self.writers.retain(|service, _| services.contains(service));
+        self.scaled.retain(|service, _| services.contains(service));
+        self.numbers.retain(|service, _| services.contains(service));
         self.deployed = Some(deployed.clone());
+    }
+
+    fn roll(&mut self, service: &str, was: &Option<Kept>, now: &Option<Kept>) {
+        if self.rollouts.get(service) != was.as_ref() {
+            return;
+        }
+        let next = next_name(service);
+        match now.as_ref().is_some_and(Kept::running) {
+            true => {
+                self.retired.remove(&next);
+            }
+            false if was.as_ref().is_some_and(Kept::running) => {
+                self.retired.insert(next);
+            }
+            false => {}
+        }
+        match now {
+            Some(kept) => self.rollouts.insert(service.to_owned(), kept.clone()),
+            None => self.rollouts.remove(service),
+        };
     }
 
     pub(super) fn apply(&mut self, change: &DeployChange) {
@@ -428,6 +473,7 @@ impl DeployState {
             DeployChange::Git(repo) => self.git = repo.clone(),
             DeployChange::Key(key) => self.key = key.clone(),
             DeployChange::Job(change) => crate::deploy::jobs::apply(&mut self.jobs, change),
+            DeployChange::Rollout { service, was, now } => self.roll(service, was, now),
             DeployChange::Disk { name, disk } => match disk {
                 Some(disk) => {
                     self.disks.insert(name.clone(), (**disk).clone());
@@ -442,7 +488,19 @@ impl DeployState {
 
 impl Cluster {
     pub fn read_deploy(&self, state: &DeployState) -> Reading {
-        self.specs.read(state.deployed.as_ref())
+        let commit = crate::deploy::run::deployed_commit(state);
+        self.specs.read(state.deployed.as_ref()).map(|spec| match spec.has_rollouts() {
+            true => Spec::clone(&spec).rolled(state, commit).into(),
+            false => spec,
+        })
+    }
+
+    /// The deploy file as it's written, without the versions its rollouts keep running.
+    pub fn deploy_file(&self, state: &DeployState) -> Option<std::sync::Arc<Spec>> {
+        match self.specs.read(state.deployed.as_ref()) {
+            Reading::Current(spec) => Some(spec),
+            _ => None,
+        }
     }
 
     pub async fn deploy_reading(&self) -> Reading {
@@ -684,5 +742,35 @@ mod tests {
         assert_eq!(state.retired, BTreeSet::from(["b".to_owned()]));
         state.apply(&DeployChange::Retired("b".into()));
         assert!(state.retired.is_empty());
+    }
+
+    #[test]
+    fn a_version_being_tried_is_removed_when_its_rollout_ends() {
+        use crate::deploy::rollout::{Next, Phase};
+        let kept = |phase: Option<Phase>| Kept {
+            stable: "{}".into(),
+            next: phase.map(|phase| Next { id: "a".into(), step: 0, since: None, phase, reason: None }),
+        };
+        let mut state = DeployState::default();
+        state.apply(&DeployChange::Apply(deployed(&["web"])));
+        let mut last = None;
+        let mut roll = |state: &mut DeployState, now: Option<Kept>| {
+            let was = std::mem::replace(&mut last, now.clone());
+            state.apply(&DeployChange::Rollout { service: "web".into(), was, now });
+        };
+        let next = BTreeSet::from(["web-next".to_owned()]);
+        roll(&mut state, Some(kept(Some(Phase::Trying))));
+        state.apply(&DeployChange::Placed { service: "web-next".into(), servers: [1].into() });
+        state.apply(&DeployChange::Apply(deployed(&["web", "api"])));
+        assert!(state.placed.contains_key("web-next") && state.retired.is_empty());
+        state.apply(&DeployChange::Rollout { service: "web".into(), was: None, now: None });
+        assert!(state.rollouts["web"].running(), "a change made from an old look does nothing");
+        roll(&mut state, Some(kept(Some(Phase::Stopped))));
+        assert_eq!(state.retired, next);
+        roll(&mut state, Some(kept(Some(Phase::Trying))));
+        assert!(state.retired.is_empty());
+        state.apply(&DeployChange::Apply(deployed(&["api"])));
+        assert_eq!(state.retired, BTreeSet::from(["web".to_owned(), "web-next".to_owned()]));
+        assert!(state.rollouts.is_empty());
     }
 }

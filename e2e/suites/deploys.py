@@ -1,14 +1,21 @@
 """Everything the deploy file promises for a cluster's own services."""
 
+import re
 import time
 
-from bed import PASSWORD, USER, Refused, check, until
+from bed import PASSWORD, USER, Refused, check, docker, until
 from suites._shared import ask, client, suite, watch, web
 
 LAYOUTS = ["single", "pair", "three"]
 scenarios, scenario = suite()
 
 many = lambda layout: layout.workers > 1
+
+
+def bed(layout):
+    """Docker only needs the toolkit's hook to pass GPUs on, so each server can pretend to have two."""
+    return {"env": {"INNOS_NVIDIA_GPUS": "/etc/innos/gpus"},
+            "files": {"usr/local/bin/nvidia-container-runtime-hook": "#!/bin/sh\n", "etc/innos/gpus/0": "", "etc/innos/gpus/1": ""}}
 
 
 @scenario("files with mistakes are refused and change nothing")
@@ -141,6 +148,7 @@ def crowded(bed):
     check(counts[-1] - counts[0] <= 1, f"the copies are spread {counts}")
     home = bed.where("client")[0]
     here = len(home.containers("crowd"))
+    ask(bed, "client", "http://crowd.innos:8080/", want="one")
     seen = home.inside("client", "for i in $(seq 40); do wget -qO- -T 5 http://crowd.innos:8080/; done").splitlines()
     check(len(seen) == 40, f"only {len(seen)} of 40 requests worked")
     check(len(set(seen)) >= here, f"{len(set(seen))} copies answered, with {here} on the client's own server")
@@ -192,6 +200,51 @@ def reached_by(bed):
             check("reached" not in direct, f"a service that isn't listed got in at {ip}")
 
 
+@scenario("reaches keeps a service from connecting to anything else")
+def reaches(bed):
+    page = ["busybox:1.37", "sh", "-c", "mkdir /w && echo outside > /w/index.html && httpd -f -p 9000 -h /w & exec httpd -f -p 9001 -h /"]
+    helper = bed.helper("mail", "--network-alias", "mail.example.com", *page)
+    address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", helper).stdout.strip()
+    kept = lambda reaches: client("kept", copies=min(2, bed.layout.workers), extra=f"reaches = {reaches}\nport = 8080").replace(
+        '["sleep", "infinity"]', '["sh", "-c", "mkdir /w && echo kept > /w/index.html && exec httpd -f -p 8080 -h /w"]')
+    rest = web() + client("other", extra="port = 8080").replace(
+        '["sleep", "infinity"]', '["sh", "-c", "mkdir /w && echo other > /w/index.html && exec httpd -f -p 8080 -h /w"]')
+    def got(server, url):
+        return server.inside("kept", f"wget -qO- -T 5 {url} && echo reached", check=False)
+    bed.deploy(rest + kept('["web", "mail.example.com:9000"]'))
+    for server in bed.where("kept"):
+        until("the service it lists", lambda: "hello" in got(server, "http://web.innos:8080/"), 60)
+        until("the domain it lists", lambda: "outside" in got(server, "http://mail.example.com:9000/"), 60)
+        for url in ("http://mail.example.com:9001/", f"http://{address}:9000/", "http://other.innos:8080/"):
+            check("reached" not in got(server, url), f"it reached {url}")
+    ask(bed, "other", "http://kept.innos:8080/", want="kept")
+    bed.deploy(rest + kept('["internet"]'))
+    for server in bed.where("kept"):
+        until("everything outside", lambda: "outside" in got(server, f"http://{address}:9000/"), 60)
+        check("reached" not in got(server, "http://web.innos:8080/"), "it reached a service it doesn't list")
+    bed.deploy(rest + kept("[]"))
+    for server in bed.where("kept"):
+        check("reached" not in got(server, f"http://{address}:9000/"), "it still reached outside")
+    until("the old ways out to go", lambda: not any(
+        s.sh("docker ps --all --quiet --filter name=innos-out-") for s in bed.workers), 60)
+
+
+@scenario("no GPU is given to two copies")
+def gpus(bed):
+    total = 2 * len(bed.workers)
+    held = lambda: [(s.name, gpu) for s in bed.workers for service in ("model", "other") for name in s.containers(service)
+                    for gpu in s.sh(f"docker exec {name} sh -c \"tr '\\0' '\\n' < /proc/1/environ | sed -n s/^NVIDIA_VISIBLE_DEVICES=//p\"").split(",") if gpu]
+    model = lambda copies, version="1": client("model", copies=copies, extra=f'gpus = 1\nenv = {{ VERSION = "{version}" }}')
+    bed.deploy(model(total - 1) + client("other", extra="gpus = 1"))
+    until("every GPU to be used once", lambda: len(held()) == total and len(set(held())) == total, 120)
+    bed.deploy(model(total - 1, "2") + client("other", extra="gpus = 1"))
+    check(len(held()) == total and len(set(held())) == total, f"after an update they hold {held()}")
+    bed.deploy(model(total) + client("other", extra="gpus = 1"), wait=False)
+    until("the plan to say why one waits", lambda: any("GPU" in n["text"] for n in bed.view()["plan"]["notes"]), 60)
+    check(len(set(held())) == len(held()), f"with too many copies they hold {held()}")
+    bed.deploy(model(1))
+
+
 @scenario("a service stays on the server it's pinned to", many)
 def pinned(bed):
     last = bed.workers[-1]
@@ -241,6 +294,46 @@ def logs(bed):
     check(any("tick" in line["text"] for line in lines()), "the logs went with the container")
 
 
+COLLECTOR = '''
+import http.server, os, sys
+class Take(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"]))
+        down = os.path.exists("/tmp/down") or self.headers["authorization"] != "Bearer hush"
+        if not down:
+            open("/tmp/got", "ab").write(body + b"\\n")
+        self.send_response(503 if down else 200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+http.server.HTTPServer(("", 4318), Take).serve_forever()
+'''
+
+
+@scenario("new log lines are sent on, each once, also after an outage")
+def sent_logs(bed):
+    collector = bed.helper("collector", "python:3.13-alpine", "python", "-c", COLLECTOR)
+    inside = lambda script: docker("exec", collector, "sh", "-c", script, check=False).stdout
+    copies = min(2, bed.layout.workers)
+    talk = client("talk", copies=copies).replace(
+        '["sleep", "infinity"]', '["sh", "-c", "n=0; while true; do n=$((n+1)); echo line $HOSTNAME $n.; sleep 1; done"]')
+    send = '\n[logs]\nkeep = "2d"\n[logs.send]\nurl = "http://collector:4318/v1/logs"\nheaders = { Authorization = "Bearer ${LOGS_TOKEN}" }\n'
+    bed.main.api("POST", "/secrets/server", {"name": "LOGS_TOKEN", "value": "hush"})
+    bed.deploy(send + talk)
+    def lines():
+        found = {}
+        for host, number in re.findall(r"line (\w+) (\d+)\.", inside("cat /tmp/got 2>/dev/null")):
+            found.setdefault(host, []).append(int(number))
+        return found
+    until("lines from every copy", lambda: len(lines()) == copies, 90)
+    inside("touch /tmp/down")
+    time.sleep(20)
+    before = {host: max(numbers) for host, numbers in lines().items()}
+    inside("rm /tmp/down")
+    until("the lines from the outage", lambda: all(max(lines()[host]) > last + 15 for host, last in before.items()), 120)
+    for host, numbers in lines().items():
+        check(numbers == list(range(numbers[0], numbers[0] + len(numbers))), f"{host} sent {numbers}")
+
+
 @scenario("inn os exec runs commands in a copy, wherever it is")
 def exec_command(bed):
     main, last = bed.main, bed.workers[-1]
@@ -255,6 +348,23 @@ def exec_command(bed):
     check(count == "20000000", f"{count} bytes arrived")
     main.sh(f"timeout 5 {inn} -- sleep 4242 </dev/null", check=False)
     until("the command to end with its session", lambda: not last.inside("app", "pgrep -f 'sleep 424[2]'", check=False), 30)
+
+
+@scenario("copies follow a number the service reports, and stay when it can't be read")
+def reported(bed):
+    metric = 'copies = { min = 1, max = 3, metric = { path = "/index.html", name = "queue_depth", target = 10, shared = true } }'
+    grows = lambda depth: web(text=f"queue_depth {depth}", copies="@").replace("copies = @", metric)
+    bed.deploy(grows(5) + client())
+    count = lambda: sum(len(s.containers("web")) for s in bed.workers)
+    time.sleep(90)
+    check(count() == 1, f"{count()} copies run for a short queue")
+    bed.deploy(grows(28) + client())
+    until("three copies for a longer queue", lambda: count() == 3, 240)
+    for server in bed.workers:
+        for copy in server.containers("web"):
+            server.sh(f"docker exec {copy} sh -c 'echo nothing here > /tmp/w/index.html'")
+    time.sleep(90)
+    check(count() == 3, f"{count()} copies are left after the number went missing")
 
 
 @scenario("a copy that isn't ready gets no traffic and isn't restarted")

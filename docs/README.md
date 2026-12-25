@@ -16,7 +16,7 @@ These are the same pages as in the **Manual** app. The desktop manual is for a c
 | [Keyboard shortcuts](manual/desktop/shortcuts.md) | [Backups](manual/server/backups.md) |
 | [Accounts and locking](manual/desktop/people.md) | [System updates](manual/server/updates.md) and [alerts](manual/server/alerts.md) |
 | [Saving passwords](manual/desktop/passwords.md) | [Clusters](manual/server/clusters.md) |
-| [What apps can see](manual/desktop/app-permissions.md) | [Deploying your own services](manual/server/deploys.md) and [the deploy file](manual/server/deploy-file.md) |
+| [What apps can see](manual/desktop/app-permissions.md) | [Deploying your own services](manual/server/deploys.md), [the deploy file](manual/server/deploy-file.md) and [moving from Kubernetes](manual/server/moving-from-kubernetes.md) |
 | [How it protects you](manual/desktop/security.md) and [the recovery key](manual/desktop/recovery-key.md) | [Databases](manual/server/databases.md) and [moving one in](manual/server/moving-postgres.md) |
 | [Keeping up to date](manual/desktop/updates.md) | [Jobs](manual/server/jobs.md), [projects](manual/server/projects.md), [domains](manual/server/domains.md) and [autoscaling](manual/server/autoscaling.md) |
 | [The terminal](manual/desktop/terminal.md) | [Command line](manual/server/command-line.md), [Prometheus](manual/server/monitoring.md), [Terraform](manual/server/terraform.md) and [the config file](manual/server/config.md) |

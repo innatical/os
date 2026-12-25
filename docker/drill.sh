@@ -9,7 +9,7 @@ base=${INNOS_DRILL_BASE:-}
 sync=${INNOS_DRILL_SYNC:-true}
 logs=${INNOS_DRILL_LOGS:-$PWD/target/drill-logs}
 port=${INNOS_DRILL_PORT_0:-9390}
-client_image="postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+client_image="ghcr.io/innatical/postgres:18.7-trixie-vector0.8.7@sha256:134c660b73260b1f1c8e30e8e79bca62f6ba67aec55165fb620204e7121e0d6d"
 export INNOS_DRILL_IMAGE=$image
 
 usage() {

@@ -234,7 +234,7 @@ impl Probes {
     }
 }
 
-fn address(container: &Container) -> Option<IpAddr> {
+pub(crate) fn address(container: &Container) -> Option<IpAddr> {
     let networks = &container.network.networks;
     networks
         .get(crate::services::MESH_NETWORK)

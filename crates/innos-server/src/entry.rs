@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::Infallible,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -12,6 +12,7 @@ use std::{
 
 use crate::node::{Hosted, Node};
 use axum::body::Body;
+use http_body_util::{BodyExt, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
     body::Incoming,
@@ -39,7 +40,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::{
     cluster::{Certificate, Keys, TRAFFIC_KEY, TrafficChange, TrafficState, certificate_context},
-    deploy::{Spec, address},
+    deploy::{Spec, address, rollout::Split},
     dns, mesh,
 };
 use innos::error::{AppError, Result};
@@ -55,6 +56,10 @@ const EVERY: Duration = Duration::from_secs(5);
 const CHALLENGE: &str = "/.well-known/acme-challenge/";
 const RENEW_WITHIN: u64 = 30 * 24 * 60 * 60;
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const RETRY_UNASKED: Duration = Duration::from_secs(60);
+const ARRIVED: &str = "innos";
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+const LOOK_FOR: Duration = Duration::from_secs(3);
 const RECORDS_SETTLE: Duration = Duration::from_secs(60);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const FIRST_REQUEST: Duration = Duration::from_secs(30);
@@ -63,6 +68,7 @@ const MAX_STREAMS: u32 = 128;
 const MAX_RESETS: usize = 20;
 const MAX_HEADERS: u32 = 64 * 1024;
 const KEPT_OPEN: usize = 16;
+const RATE_OVER: Duration = Duration::from_secs(60);
 const PREFERRED: [u16; 6] = [80, 8080, 3000, 8000, 5000, 443];
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -78,19 +84,43 @@ struct Route {
     port: Option<u16>,
     server: Option<u64>,
     h2c: bool,
+    next: Option<(Split, Option<u16>)>,
+}
+
+impl Route {
+    fn for_visitor(mut self, visitor: IpAddr) -> Self {
+        if let Some((split, port)) = self.next.take()
+            && split.takes(&self.service, visitor)
+        {
+            self.service = split.next;
+            self.port = port;
+        }
+        self
+    }
 }
 
 type Paths = BTreeMap<String, Route>;
+
+type Hits = Mutex<HashMap<String, VecDeque<(Instant, u32)>>>;
+
+#[derive(Clone, Copy, Debug)]
+struct Failed {
+    again: Instant,
+    look: Instant,
+    arrives: bool,
+}
 
 #[derive(Default)]
 pub struct Front {
     routes: RwLock<BTreeMap<String, Paths>>,
     certs: RwLock<HashMap<String, (u64, Arc<CertifiedKey>)>>,
     turns: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+    hits: Hits,
+    failures: Hits,
     problem: RwLock<Option<String>>,
     listening: AtomicBool,
     issuing: Mutex<BTreeMap<String, Issuing>>,
-    failed: Mutex<HashMap<String, Instant>>,
+    failed: Mutex<HashMap<String, Failed>>,
     pointed: Mutex<HashMap<String, Instant>>,
     busy: AtomicBool,
     cloudflare: Arc<crate::cloudflare::Ranges>,
@@ -117,6 +147,35 @@ impl Front {
 
     pub fn retry(&self) {
         self.failed.lock().unwrap().clear();
+    }
+
+    fn due_a_look(&self, domains: &[String], now: Instant) -> Vec<String> {
+        let mut failed = self.failed.lock().unwrap();
+        failed.retain(|domain, _| domains.contains(domain));
+        failed
+            .iter()
+            .filter(|(domain, f)| !domain.starts_with("*.") && now >= f.look && now < f.again)
+            .map(|(domain, _)| domain.clone())
+            .collect()
+    }
+
+    fn looked<'a>(&self, found: impl Iterator<Item = (&'a String, bool)>, now: Instant) {
+        let mut failed = self.failed.lock().unwrap();
+        for (domain, arrives) in found {
+            let Some(last) = failed.get_mut(domain) else { continue };
+            if arrives && !last.arrives {
+                last.again = now;
+            }
+            last.arrives |= arrives;
+            last.look = now + LOOK_EVERY;
+        }
+    }
+
+    fn gave_up(&self, domain: &str, arrived: bool, wait: Duration, now: Instant) {
+        let mut failed = self.failed.lock().unwrap();
+        let arrives = arrived || failed.get(domain).is_some_and(|last| last.arrives);
+        let next = Failed { again: now + wait, look: now + LOOK_EVERY, arrives };
+        failed.insert(domain.to_owned(), next);
     }
 
     fn note(&self, domain: &str, state: &'static str, error: Option<String>) {
@@ -149,6 +208,23 @@ impl Front {
             .or_default()
             .clone()
     }
+
+    fn hit(&self, service: &str, now: Instant) {
+        count(&self.hits, service, now);
+    }
+
+    fn fail(&self, service: &str, now: Instant) {
+        count(&self.failures, service, now);
+    }
+
+    pub fn rate(&self, service: &str) -> f64 {
+        rate_at(&self.hits, service, Instant::now())
+    }
+
+    pub fn failing(&self, service: &str) -> f64 {
+        rate_at(&self.failures, service, Instant::now())
+    }
+
 
     fn cert(&self, host: &str) -> Option<Arc<CertifiedKey>> {
         let certs = self.certs.read().unwrap();
@@ -187,6 +263,33 @@ impl Front {
             .get(host)
             .is_some_and(|since| since.elapsed() >= RECORDS_SETTLE)
     }
+}
+
+fn count(hits: &Hits, service: &str, now: Instant) {
+    let mut hits = hits.lock().unwrap();
+    if !hits.contains_key(service) {
+        hits.insert(service.to_owned(), VecDeque::new());
+    }
+    let seen = hits.get_mut(service).unwrap();
+    match seen.back_mut() {
+        Some((since, count)) if now.duration_since(*since) < Duration::from_secs(1) => {
+            *count = count.saturating_add(1);
+        }
+        _ => seen.push_back((now, 1)),
+    }
+    while seen.front().is_some_and(|(at, _)| now.duration_since(*at) > RATE_OVER) {
+        seen.pop_front();
+    }
+}
+
+fn rate_at(hits: &Hits, service: &str, now: Instant) -> f64 {
+    let hits = hits.lock().unwrap();
+    let recent = hits.get(service).into_iter().flatten();
+    let count: f64 = recent
+        .filter(|(at, _)| now.duration_since(*at) <= RATE_OVER)
+        .map(|(_, count)| f64::from(*count))
+        .sum();
+    count / RATE_OVER.as_secs_f64()
 }
 
 fn by_host<'a, T>(host: &str, get: impl Fn(&str) -> Option<&'a T>) -> Option<&'a T> {
@@ -256,6 +359,7 @@ fn port_for(ports: Option<&Vec<u16>>) -> Option<u16> {
 struct Listeners {
     public: Vec<JoinHandle<()>>,
     internal: Option<JoinHandle<()>>,
+    ports: crate::public::Ports,
 }
 
 impl Drop for Listeners {
@@ -305,7 +409,8 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     };
     let keys = traffic_keys(server).await.unwrap_or_default();
     let state = server.cluster.deploy_state().await.unwrap_or_default();
-    let spec = server.cluster.read_deploy(&state).or_default();
+    let reading = server.cluster.read_deploy(&state);
+    let spec = reading.or_default();
     let mut routes: BTreeMap<String, Paths> = BTreeMap::new();
     for (domain, site) in &traffic.sites {
         let route = Route {
@@ -313,17 +418,22 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
             port: Some(site.port),
             server: Some(site.server),
             h2c: false,
+            next: None,
         };
         let paths = routes.entry(domain.clone()).or_default();
         paths.insert(String::new(), route);
     }
     for (domain, service) in spec.routes() {
-        let declared = spec.services.get(&service).and_then(|a| a.port());
+        let port_of = |service: &str| {
+            let declared = spec.services.get(service).and_then(|a| a.port());
+            declared.or_else(|| port_for(state.ports.get(service)))
+        };
         let h2c = spec.services.get(&service).is_some_and(|a| a.h2c);
-        let port = declared.or_else(|| port_for(state.ports.get(&service)));
+        let split = spec.rollouts.splits.get(&service).cloned();
         let route = Route {
+            port: port_of(&service),
+            next: split.map(|split| (split.clone(), port_of(&split.next))),
             service,
-            port,
             server: None,
             h2c,
         };
@@ -381,6 +491,9 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     }
     if !public {
         front.set_problem(None);
+    }
+    if !matches!(reading, crate::deploy::Reading::Unreadable) {
+        listeners.ports.tick(server, &spec, public).await;
     }
 
     let tunnel = role.and(traffic.tunnel.clone());
@@ -497,7 +610,7 @@ enum Kind {
     Tunnel,
 }
 
-fn listen(port: u16) -> std::io::Result<TcpListener> {
+pub(crate) fn listen(port: u16) -> std::io::Result<TcpListener> {
     let bind = |domain, address: SocketAddr| {
         let socket = Socket::new(domain, Type::STREAM, None)?;
         if domain == Domain::IPV6 {
@@ -703,6 +816,12 @@ async fn handle(
     if kind == Kind::Plain
         && let Some(token) = path.strip_prefix(CHALLENGE)
     {
+        if token == ARRIVED
+            && let Some(host) = host_of(&request)
+            && let Ok(mark) = dns::mark(server, &host).await
+        {
+            return page(StatusCode::OK, &mark);
+        }
         let traffic = server.cluster.traffic_state().await.unwrap_or_default();
         return match traffic.challenges.get(token) {
             Some(value) => page(StatusCode::OK, value),
@@ -731,15 +850,17 @@ async fn handle(
             .body(Body::empty())
             .unwrap_or_default();
     }
+    let peer = client.ip().to_canonical();
+    let (visitor, cloudflare) = visitor(kind, &front.cloudflare, peer, request.headers());
+    let route = route.for_visitor(visitor);
     let service = &route.service;
+    front.hit(service, Instant::now());
     let Some(port) = route.port else {
         return page(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!("{service} isn't running yet."),
         );
     };
-    let peer = client.ip().to_canonical();
-    let (visitor, cloudflare) = visitor(kind, &front.cloudflare, peer, request.headers());
     let secure = kind != Kind::Plain;
     let to = To {
         server,
@@ -751,8 +872,14 @@ async fn handle(
         upstreams,
     };
     match to.forward(request, visitor, secure, cloudflare).await {
-        Ok(response) => response,
+        Ok(response) => {
+            if response.status().is_server_error() {
+                front.fail(service, Instant::now());
+            }
+            response
+        }
         Err(error) => {
+            front.fail(service, Instant::now());
             tracing::debug!(%error, service, "an entry request");
             page(
                 StatusCode::BAD_GATEWAY,
@@ -1091,11 +1218,35 @@ fn directory() -> String {
         .unwrap_or_else(|_| LetsEncrypt::Production.url().to_owned())
 }
 
+async fn arrives(server: &Hosted, domain: &str) -> bool {
+    if domain.starts_with("*.") {
+        return false;
+    }
+    let look = async {
+        let ours = dns::mark(server, domain).await.ok()?;
+        let stream = tokio::net::TcpStream::connect((domain, 80)).await.ok()?;
+        let (mut sender, connection) = client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
+        tokio::spawn(connection);
+        let request = Request::get(format!("{CHALLENGE}{ARRIVED}"))
+            .header(header::HOST, domain)
+            .body(Body::empty())
+            .ok()?;
+        let answer = sender.send_request(request).await.ok()?.into_body();
+        let answer = Limited::new(answer, 1024).collect().await.ok()?.to_bytes();
+        Some(answer.trim_ascii() == ours.as_bytes())
+    };
+    matches!(tokio::time::timeout(LOOK_FOR, look).await, Ok(Some(true)))
+}
+
 async fn certify(server: &Hosted, front: &Front, spec: &Spec, domains: &[String]) {
     let traffic = server.cluster.traffic_state().await.unwrap_or_default();
     let keys = traffic_keys(server).await;
     let seal = server.cluster.seal_traffic().await;
     let now = innos::now();
+    let due = front.due_a_look(domains, Instant::now());
+    let looks = due.iter().map(|domain| arrives(server, domain));
+    let found = futures_util::future::join_all(looks).await;
+    front.looked(due.iter().zip(found), Instant::now());
     for domain in domains {
         let fresh = traffic.certificates.get(domain).is_some_and(|c| {
             let lost = keys.as_ref().is_some_and(|keys| {
@@ -1112,22 +1263,22 @@ async fn certify(server: &Hosted, front: &Front, spec: &Spec, domains: &[String]
             .lock()
             .unwrap()
             .get(domain)
-            .is_some_and(|at| at.elapsed() < RETRY_AFTER);
+            .is_some_and(|failed| Instant::now() < failed.again);
         if waiting {
             continue;
         }
-        let first = !traffic.certificates.contains_key(domain);
-        let by_http = !domain.starts_with("*.");
-        if first && by_http && spec.dns_for(domain).is_some() && !front.has_settled(domain) {
-            front.note(domain, "waiting", None);
-            continue;
-        }
+        let by_dns = domain.starts_with("*.")
+            || (spec.dns_for(domain).is_some() && !front.has_settled(domain));
         front.note(domain, "issuing", None);
-        let issued = tokio::time::timeout(ISSUE_TIMEOUT, issue(server, spec, domain))
+        let arrived = arrives(server, domain).await;
+        let mut asked = false;
+        let issue = issue(server, spec, domain, by_dns, &mut asked);
+        let issued = tokio::time::timeout(ISSUE_TIMEOUT, issue)
             .await
             .unwrap_or_else(|_| Err(AppError::internal("Let's Encrypt took too long to answer.")));
         match issued {
             Ok(mut certificate) => {
+                front.failed.lock().unwrap().remove(domain);
                 if let Some(keys) = &keys {
                     let context = certificate_context(domain);
                     certificate.key = keys.seal_if(seal, &context, certificate.key);
@@ -1146,11 +1297,8 @@ async fn certify(server: &Hosted, front: &Front, spec: &Spec, domains: &[String]
             }
             Err(error) => {
                 tracing::warn!(%error, domain, "getting a certificate");
-                front
-                    .failed
-                    .lock()
-                    .unwrap()
-                    .insert(domain.clone(), Instant::now());
+                let wait = if asked { RETRY_AFTER } else { RETRY_UNASKED };
+                front.gave_up(domain, arrived, wait, Instant::now());
                 front.note(domain, "failed", Some(error.to_string()));
             }
         }
@@ -1211,13 +1359,14 @@ async fn account(server: &Hosted) -> Result<Account> {
     Ok(account)
 }
 
-async fn issue(server: &Hosted, spec: &Spec, domain: &str) -> Result<Certificate> {
-    let by_dns = match domain.starts_with("*.") {
+async fn issue(server: &Hosted, spec: &Spec, domain: &str, by_dns: bool, asked: &mut bool) -> Result<Certificate> {
+    let by_dns = match by_dns {
         true => Some(dns::Check::new(server, spec, domain).await.map_err(AppError::internal)?),
         false => None,
     };
     let account = account(server).await?;
     let identifiers = [Identifier::Dns(domain.to_owned())];
+    *asked = true;
     let mut order = account
         .new_order(&NewOrder::new(&identifiers))
         .await
@@ -1378,6 +1527,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counts_requests_over_the_last_minute() {
+        let front = Front::default();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        for second in 0..60 {
+            for _ in 0..5 {
+                front.hit("web", at(second));
+            }
+        }
+        assert_eq!(rate_at(&front.hits, "web", at(59)), 5.0);
+        assert_eq!(rate_at(&front.hits, "web", at(89)), 31.0 * 5.0 / 60.0);
+        assert_eq!(rate_at(&front.hits, "web", at(200)), 0.0);
+        assert_eq!(rate_at(&front.hits, "other", at(59)), 0.0);
+        assert_eq!(rate_at(&front.failures, "web", at(59)), 0.0);
+    }
+
+    #[test]
+    fn a_rollout_sends_its_share_of_visitors_to_the_new_version() {
+        let split = Split { next: "web-next".into(), share: 50, live: true };
+        let route = Route {
+            service: "web".into(),
+            port: Some(80),
+            server: None,
+            h2c: false,
+            next: Some((split, Some(8080))),
+        };
+        let sent: Vec<Route> = (0..=255u8).map(|n| route.clone().for_visitor([10, 0, 0, n].into())).collect();
+        let new = sent.iter().filter(|r| r.service == "web-next" && r.port == Some(8080)).count();
+        let old = sent.iter().filter(|r| r.service == "web" && r.port == Some(80)).count();
+        assert!(new + old == 256 && (90..166).contains(&new), "{new} went to the new version");
+    }
+
+    #[test]
     fn trusts_cloudflare_headers_only_from_cloudflare() {
         let ranges = crate::cloudflare::Ranges::default();
         let mut headers = hyper::HeaderMap::new();
@@ -1417,6 +1599,7 @@ mod tests {
             port: Some(80),
             server: None,
             h2c: false,
+            next: None,
         };
         let paths = |services: &[(&str, &str)]| -> Paths {
             services
@@ -1531,6 +1714,27 @@ mod tests {
             let (_, client) = listener.accept().await.unwrap();
             assert_eq!(client.ip(), Ipv6Addr::LOCALHOST);
         }
+    }
+
+    #[test]
+    fn a_domain_that_starts_arriving_is_tried_again_once() {
+        let front = Front::default();
+        let domains = ["app.example.com".to_owned()];
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let waits = |at| front.failed.lock().unwrap()["app.example.com"].again > at;
+        front.gave_up(&domains[0], false, RETRY_AFTER, start);
+        assert!(front.due_a_look(&domains, after(1)).is_empty());
+        assert_eq!(front.due_a_look(&domains, after(40)), domains);
+        front.looked(domains.iter().zip([false]), after(40));
+        assert!(waits(after(40)));
+        front.looked(domains.iter().zip([true]), after(80));
+        assert!(!waits(after(80)));
+
+        front.gave_up(&domains[0], false, RETRY_AFTER, after(90));
+        front.looked(domains.iter().zip([true]), after(130));
+        assert!(waits(after(130)));
+        assert!(front.due_a_look(&[], after(200)).is_empty());
     }
 
     #[test]

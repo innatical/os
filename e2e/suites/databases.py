@@ -3,6 +3,7 @@
 from bed import check, docker, until
 from suites._shared import POSTGRES, client, pause, psql, reachable, settled, suite, watch
 
+OUTSIDE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 LAYOUTS = ["single", "two", "pair", "three"]
 scenarios, scenario = suite()
 
@@ -33,6 +34,7 @@ def full(bed):
     reports = '''databases = { main = { name = "shop", access = "read", hide = ["sessions"], hide_columns = { users = ["password_hash"] }, connections = 2, statement_timeout = "2s" } }'''
     return database(copies(bed), extra='''memory = "512m"
 cpus = 1.5
+pool = { size = 5 }
 settings = { work_mem = "7MB", max_connections = 60 }
 logins = { analyst = { name = "shop", access = "read", hide = ["sessions"] } }''') + app() + app(reports, "reports") + client("stranger", image=POSTGRES)
 
@@ -67,6 +69,19 @@ def settings(bed):
     where = bed.where("main")[0]
     spec = where.sh("docker inspect " + where.containers("main")[0])
     check('"Memory": 536870912' in spec and '"NanoCpus": 1500000000' in spec, "limits are missing")
+
+
+@scenario("many clients share a few connections through the pool")
+def pooled(bed):
+    ask = lambda query, **more: psql(bed, query, url="$DATABASE_POOL_URL", **more)
+    until("the pool to answer", lambda: ask("select name from users", check=False) == "ada", 60)
+    where = bed.where("client")[0]
+    where.inside("client", '(for i in $(seq 40); do psql "$DATABASE_POOL_URL" -Atqc "select pg_sleep(2)" & done; wait) > /tmp/pooled 2>&1 &')
+    pause(1)
+    busy = int(bed.writer("main").sql("main", "select count(*) from pg_stat_activity where usename = 'client' and query like '%pg_sleep(2)%'"))
+    check(1 <= busy <= 5, f"40 clients used {busy} connections")
+    wrong = where.inside("client", 'psql "$(echo "$DATABASE_POOL_URL" | sed s/client:/client:x/)" -Atqc "select 1"', check=False)
+    check(wrong.strip() != "1", "a wrong password got in")
 
 
 @scenario("a read-only login can read, and only what it may")
@@ -333,7 +348,7 @@ def fewer_copies(bed):
 @scenario("a move from another Postgres copies, follows and cuts over")
 def import_database(bed):
     bed.deploy(database(copies(bed)) + app())
-    old = bed.helper("old", "-e", "POSTGRES_PASSWORD=old", POSTGRES, "postgres", "-c", "wal_level=logical")
+    old = bed.helper("old", "-e", "POSTGRES_PASSWORD=old", OUTSIDE,"postgres", "-c", "wal_level=logical")
     source = lambda query, inside="postgres": docker("exec", old, "psql", "-U", "postgres", "-h", "127.0.0.1", "-d", inside, "-AtXc", query).stdout.strip()
     until("the old server to start", lambda: source("select 1") == "1", 90)
     source("create database legacy")

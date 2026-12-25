@@ -198,7 +198,7 @@ class Server:
             for name, text in files.items():
                 entry = tarfile.TarInfo(name)
                 entry.size = len(text.encode())
-                entry.mode = 0o644
+                entry.mode = 0o755 if "/bin/" in name else 0o644
                 tar.addfile(entry, io.BytesIO(text.encode()))
         done = subprocess.run(["docker", "cp", "-", f"{self.container}:/"], input=packed.getvalue(), capture_output=True)
         check(done.returncode == 0, f"copying files to {self.name}: {done.stderr.decode()}")

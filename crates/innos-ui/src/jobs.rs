@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::{errors::error_text, parts::tabular, theme::Theme, widgets::icon};
 
-const STEPS: [(&str, &str); 13] = [
+const STEPS: [(&str, &str); 14] = [
     ("preparing", "Preparing…"),
     ("downloading", "Downloading…"),
     ("unpacking", "Unpacking…"),
@@ -18,6 +18,7 @@ const STEPS: [(&str, &str); 13] = [
     ("restoring", "Going back…"),
     ("removing", "Removing…"),
     ("backing_up", "Backing up…"),
+    ("upgrading", "Upgrading…"),
     ("copying", "Copying to the new server…"),
     ("removing_original", "Removing the original…"),
     ("restoring_backup", "Restoring…"),

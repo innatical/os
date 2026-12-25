@@ -1316,6 +1316,8 @@ pub struct DeployedDatabase {
     pub port: u32,
     pub address: String,
     #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
     pub reads: Option<String>,
     #[serde(default)]
     pub used_by: Vec<String>,
@@ -1412,6 +1414,8 @@ pub struct DeployedItem {
     #[serde(default)]
     pub copies: u32,
     #[serde(default)]
+    pub every: bool,
+    #[serde(default)]
     pub scale: Option<Scale>,
     #[serde(default)]
     pub secrets: Vec<String>,
@@ -1425,6 +1429,24 @@ pub struct DeployedItem {
     pub servers: Vec<DeployedServer>,
     #[serde(default)]
     pub tunnel: Option<DeployedTunnel>,
+    #[serde(default)]
+    pub rollout: Option<Rollout>,
+    #[serde(default)]
+    pub next_of: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Rollout {
+    pub phase: String,
+    pub step: u32,
+    pub steps: u32,
+    #[serde(default)]
+    pub share: Option<u32>,
+    #[serde(default)]
+    pub since: Option<i64>,
+    pub wait: i64,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1434,12 +1456,22 @@ pub struct DeployedTunnel {
     pub problem: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Scale {
     pub min: u32,
     pub max: u32,
     pub cpu: Option<u32>,
     pub memory: Option<u32>,
+    #[serde(default)]
+    pub requests: Option<u32>,
+    #[serde(default)]
+    pub metric: Option<ScaleMetric>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct ScaleMetric {
+    pub name: String,
+    pub target: u32,
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
@@ -1454,6 +1486,10 @@ pub struct Scaled {
 pub struct ScaledUsage {
     pub cpu: f64,
     pub memory: f64,
+    #[serde(default)]
+    pub requests: Option<f64>,
+    #[serde(default)]
+    pub metric: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1609,6 +1645,8 @@ pub struct Traffic {
     pub entries: Vec<TrafficEntry>,
     #[serde(default)]
     pub domains: Vec<TrafficDomain>,
+    #[serde(default)]
+    pub public: Vec<PublicPort>,
     pub tunnel: Option<Tunnel>,
     #[serde(default = "internal_port")]
     pub internal_port: u32,
@@ -1619,10 +1657,20 @@ impl Default for Traffic {
         Self {
             entries: Vec::new(),
             domains: Vec::new(),
+            public: Vec::new(),
             tunnel: None,
             internal_port: 7180,
         }
     }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct PublicPort {
+    pub port: u32,
+    pub to: u32,
+    #[serde(default)]
+    pub udp: bool,
+    pub service: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -1691,6 +1739,15 @@ pub struct Deployment {
     pub activity: Option<Activity>,
     #[serde(default)]
     pub autoscale: Option<Autoscale>,
+    #[serde(default)]
+    pub logs: Option<KeptLogs>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct KeptLogs {
+    pub hours: u32,
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]

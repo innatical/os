@@ -123,6 +123,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/deploy/pull", post(pull_deploy))
         .route("/deploy/services/{name}/logs", get(service_history))
         .route("/services/{name}/stats", get(service_stats))
+        .route("/services/{name}/load", get(service_load))
         .route("/services/{name}/logs", get(service_logs))
         .route("/services/{name}/mesh", get(service_mesh_ports))
         .route("/services/{name}/database", get(service_database))
@@ -185,6 +186,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
             put(set_project_secret).delete(delete_project_secret),
         )
         .route("/deploy/move-now", post(move_now))
+        .route("/deploy/rollout", post(steer_rollout))
         .route("/deploy/tunnel", put(set_tunnel).delete(remove_tunnel))
         .route("/deploy/certificates/retry", post(retry_certificates))
         .route("/cluster/servers/{id}/entry", put(set_entry))
@@ -1896,8 +1898,11 @@ fn items_json(
                 json!({
                     "engine": db.engine,
                     "version": db.version,
-                    "port": db.engine.port(),
+                    "port": db.engine.client_port(service.tls),
                     "address": crate::databases::address(name),
+                    "pool": service.limits.pool.map(|_| {
+                        format!("{}:{}", crate::databases::address(name), crate::databases::POOL_PORT)
+                    }),
                     "reads": (db.engine == crate::databases::Engine::Postgres
                         && !now.spec.services.contains_key(&crate::databases::read_name(name)))
                     .then(|| crate::databases::address(&crate::databases::read_name(name))),
@@ -1927,7 +1932,10 @@ fn items_json(
                 "group": now.spec.group(name),
                 "from": from,
                 "on": on,
-                "copies": service.running(),
+                "copies": crate::deploy::plan::running(name, service, &now.world),
+                "every": service.every,
+                "rollout": crate::deploy::rollout::view(&now.spec, &now.state, name),
+                "next_of": now.spec.rollouts.from.get(name),
                 "scale": service.scale,
                 "secrets": service.secrets,
                 "heal_after": service.heal_after.map(|d| d.as_secs()),
@@ -2155,9 +2163,18 @@ async fn traffic_json(
             "certificate": certificate(domain),
         })
     }));
+    let public: Vec<Value> = spec
+        .services
+        .iter()
+        .flat_map(|(name, service)| service.public.iter().map(move |port| (name, port)))
+        .map(|(service, port)| {
+            json!({ "port": port.port, "to": port.to, "udp": port.udp, "service": service })
+        })
+        .collect();
     json!({
         "entries": entries,
         "domains": domains,
+        "public": public,
         "tunnel": traffic.tunnel.map(|t| json!({ "set_at": t.set_at, "by": t.by })),
         "internal_port": crate::entry::INTERNAL,
     })
@@ -2235,6 +2252,10 @@ async fn deploy_view(state: &Hosted, who: &Caller) -> Result<Value> {
     };
     let spec = reading.or_default();
     let vaults = service_vaults_json(state, &spec).await?;
+    let logs = spec.logs.as_ref().map(|logs| json!({
+        "hours": logs.keep.hours,
+        "to": logs.send.as_ref().map(|send| send.host()),
+    }));
     let autoscale = autoscale_json(state, &spec, &activity).await;
     let traffic = traffic_json(state, &spec, &deploy).await;
     let history: Vec<Value> = deploy
@@ -2301,6 +2322,7 @@ async fn deploy_view(state: &Hosted, who: &Caller) -> Result<Value> {
         "vaults": vaults,
         "traffic": traffic,
         "autoscale": autoscale,
+        "logs": logs,
     })))
 }
 
@@ -2581,6 +2603,26 @@ async fn service_stats(
     Path(name): Path<String>,
 ) -> Result<Json<Vec<Value>>> {
     Ok(Json(state.services.stats(&name).await?))
+}
+
+async fn service_load(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(name): Path<String>,
+) -> Result<Json<crate::deploy::scale::Load>> {
+    let reading = state.cluster.deploy_reading().await;
+    let gauge = reading
+        .spec()
+        .and_then(|spec| spec.services.get(&name)?.scale.as_ref()?.metric.as_ref());
+    let metric = match gauge {
+        Some(gauge) => state.services.gauge(&name, gauge).await?,
+        None => Vec::new(),
+    };
+    Ok(Json(crate::deploy::scale::Load {
+        requests: state.deployer.front.rate(&name),
+        failed: state.deployer.front.failing(&name),
+        metric,
+    }))
 }
 
 async fn service_mesh_ports(
@@ -2938,6 +2980,7 @@ async fn database_connection(
         database: crate::databases::ADMIN.into(),
         password,
         ca: None,
+        pooled: false,
     }]);
     let url = env
         .get(&format!(
@@ -2984,6 +3027,7 @@ async fn database_login(
     let ssl = match (engine, wanted.tls) {
         (crate::databases::Engine::Postgres, true) => "?sslmode=require",
         (crate::databases::Engine::Postgres, false) => "?sslmode=disable",
+        (crate::databases::Engine::Mysql, true) => "?ssl-mode=REQUIRED",
         _ => "",
     };
     let url = host.as_ref().map(|host| {
@@ -3300,6 +3344,22 @@ async fn entry_status(
     _: May<needs::See>,
 ) -> Json<crate::entry::Status> {
     Json(crate::entry::status(&state).await)
+}
+
+#[derive(Deserialize)]
+struct Steer {
+    service: String,
+    action: crate::deploy::rollout::Action,
+}
+
+async fn steer_rollout(
+    State(state): State<AppState>,
+    Somewhere(who, _): Somewhere<needs::Deploy>,
+    Json(body): Json<Steer>,
+) -> Result<Json<Value>> {
+    super::scope::require(&state, &who, Permission::Deploy, &body.service).await?;
+    crate::deploy::rollout::act(&state, &body.service, body.action, &who.by).await?;
+    Ok(Json(deploy_view(&state, &who).await?))
 }
 
 #[derive(Deserialize)]

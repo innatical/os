@@ -27,6 +27,7 @@ pub mod chunks;
 pub(crate) mod contain;
 pub mod disks;
 mod found;
+pub(crate) mod gpus;
 mod logs;
 pub mod policies;
 pub mod policy;
@@ -53,6 +54,7 @@ const CLOSED_FILE: &str = "innos.closed.yaml";
 const MESH_FILE: &str = "innos.mesh.yaml";
 pub const MESH_NETWORK: &str = "innos-mesh";
 pub const SERVICE_NETWORK: &str = "innos-svc-";
+pub const CUT_NETWORK: &str = "innos-cut-";
 const FOLDER_FILE: &str = "innos.folder";
 const GENERATION_FILE: &str = "innos.generation";
 const PREVIOUS_FILE: &str = "innos.previous.yaml";
@@ -80,6 +82,8 @@ pub struct Service {
     settings: Option<BTreeMap<String, String>>,
     background: bool,
     revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<String>,
     pub domain: Option<String>,
 }
 
@@ -130,6 +134,7 @@ pub struct Services {
     making_mesh: tokio::sync::Mutex<()>,
     given_up: Mutex<HashSet<String>>,
     turns: AtomicUsize,
+    seen: Mutex<HashMap<String, (Instant, Vec<(std::net::IpAddr, bool)>)>>,
     pub leases: crate::lease::Leases,
     runs: runs::Runs,
     pub logbook: Arc<crate::logbook::Logbook>,
@@ -153,6 +158,7 @@ pub(crate) fn reads(name: &str) -> String {
 }
 
 const FOLLOWED_FOR: Duration = Duration::from_secs(2);
+const SEEN_FOR: Duration = Duration::from_secs(2);
 const FOLLOWS_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) const FENCE_WITHIN: Duration = Duration::from_secs(5);
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
@@ -218,7 +224,17 @@ fn closed_ports(config: &Value) -> Result<String> {
 }
 
 pub fn service_network(name: &str) -> String {
-    format!("{SERVICE_NETWORK}{name}")
+    network_of(name, false)
+}
+
+pub fn network_of(name: &str, cut: bool) -> String {
+    format!("{}{name}", if cut { CUT_NETWORK } else { SERVICE_NETWORK })
+}
+
+pub fn network_owner(network: &str) -> Option<&str> {
+    network
+        .strip_prefix(SERVICE_NETWORK)
+        .or_else(|| network.strip_prefix(CUT_NETWORK))
 }
 
 fn mesh_overlay(config: &Value, network: &str) -> Option<String> {
@@ -364,6 +380,7 @@ impl Services {
             making_mesh: tokio::sync::Mutex::default(),
             given_up: Mutex::default(),
             turns: AtomicUsize::default(),
+            seen: Mutex::default(),
             leases: crate::lease::Leases::default(),
             dir,
             docker,
@@ -542,6 +559,9 @@ impl Services {
                     settings: install
                         .map(|i| serde_json::from_str(&i.settings).unwrap_or_default()),
                     status: status(&containers),
+                    database: containers
+                        .iter()
+                        .find_map(|c| c.labels.get(crate::databases::LABEL).cloned()),
                     domain: None,
                     name,
                     containers,
@@ -1610,6 +1630,20 @@ impl Services {
         Ok(measured)
     }
 
+    pub async fn gauge(
+        &self,
+        name: &str,
+        gauge: &crate::deploy::gauge::Gauge,
+    ) -> Result<Vec<Option<f64>>> {
+        let mut copies = self.containers_of(name).await?;
+        copies.retain(|c| c.state == "running");
+        let asked = copies.iter().map(|copy| async {
+            let address = std::net::SocketAddr::new(crate::probe::address(copy)?, gauge.port);
+            crate::deploy::gauge::ask(address, gauge).await
+        });
+        Ok(futures_util::future::join_all(asked).await)
+    }
+
     pub async fn exists(&self, name: &str) -> bool {
         match self.service_dir(name) {
             Ok(dir) => fs::try_exists(dir.join(COMPOSE_FILE))
@@ -1721,7 +1755,19 @@ impl Services {
         if let Some(refused) = crate::databases::Database::change_refused(&previous, compose) {
             return Err(crate::failed::database_change(refused));
         }
-        let admin = crate::databases::Admin::of(&previous)
+        if crate::databases::Database::drops_postgis(&previous, compose) {
+            let using = self
+                .database_exec(name, &crate::databases::Database::uses_postgis_script())
+                .await?;
+            let using = String::from_utf8_lossy(&using);
+            if let Some(database) = using.lines().find(|line| !line.trim().is_empty()) {
+                return Err(crate::failed::database_change(format!(
+                    "{} still uses PostGIS. Drop the extension there first, or keep postgis = true.",
+                    database.trim()
+                )));
+            }
+        }
+        let admin =crate::databases::Admin::of(&previous)
             .zip(crate::databases::Admin::of(compose))
             .filter(|(from, to)| from != to);
         if let Some((from, to)) = &admin
@@ -1729,6 +1775,10 @@ impl Services {
         {
             self.change_admin(name, from, to).await?;
         }
+        let raised = match crate::databases::Database::raise(&previous, compose) {
+            Some(raise) => self.upgrade_postgres(job, name, &previous, &raise).await?,
+            None => false,
+        };
         write_private(&path, compose).await?;
         let applied = async {
             self.compose(name, &["config", "--quiet"]).await?;
@@ -1763,7 +1813,8 @@ impl Services {
             }
         }
         .await;
-        if applied.is_err() {
+        // An upgraded database may have taken writes by now, so the old version's files are out of date.
+        if applied.is_err() && !raised {
             write_private(&path, &previous).await?;
             if let Err(error) = self
                 .compose(name, &["up", "--detach", "--remove-orphans"])
@@ -1773,6 +1824,57 @@ impl Services {
             }
         }
         applied
+    }
+
+    async fn upgrade_postgres(
+        &self,
+        job: &Running,
+        name: &str,
+        previous: &str,
+        raise: &crate::databases::Raise,
+    ) -> Result<bool> {
+        let part = crate::databases::SERVICE;
+        let found = match self.database_stats(name).await {
+            Ok(found) => found,
+            Err(_) => {
+                self.compose(name, &["up", "--detach"]).await?;
+                self.settle(job, name).await?;
+                self.database_stats(name).await?
+            }
+        };
+        let (_, stats) = found.ok_or_else(|| crate::failed::compose("the database didn't answer".into()))?;
+        if stats.standby {
+            return Ok(false);
+        }
+        job.step("downloading");
+        for image in [raise.upgrader, raise.image] {
+            self.docker_copy(&["pull", "--quiet", image]).await?;
+        }
+        self.back_up_locked(job, name, previous, backups::Kind::BeforeUpdate, false).await?;
+        let mount = format!("{}:/var/lib/postgresql", self.data_volume(name).await?);
+        job.step("upgrading");
+        tracing::info!(service = name, from = raise.from, to = raise.to, "upgrading a database");
+        self.compose(name, &["stop", part]).await?;
+        let script = raise.script();
+        let upgraded = self
+            .docker_copy(&[
+                "run", "--rm", "--network", "none", "--shm-size", "256m", "--volume", &mount,
+                "--entrypoint", "sh", raise.upgrader, "-c", &script,
+            ])
+            .await;
+        if let Err(error) = upgraded {
+            tracing::warn!(%error, service = name, "the upgrade failed, so the old version starts again");
+            self.compose(name, &["up", "--detach"]).await?;
+            return Err(error);
+        }
+        self.set_generation(name, Some(backups::now_ms())).await?;
+        Ok(true)
+    }
+
+    async fn docker_copy(&self, args: &[&str]) -> Result<()> {
+        let mut command = Command::new(&self.program);
+        command.args(args);
+        output_within(self.run(command), COPY_TIMEOUT).await.map(drop)
     }
 
     pub async fn update(
@@ -1980,6 +2082,7 @@ impl Services {
     }
 
     async fn match_mode(&self, name: &str, dir: &Path) -> Result<()> {
+        self.give_gpus(dir).await?;
         let path = dir.join(CLOSED_FILE);
         let mesh = dir.join(MESH_FILE);
         for file in [&path, &mesh] {
@@ -1999,16 +2102,31 @@ impl Services {
         if closed {
             write_private(&path, &closed_ports(&config)?).await?;
         }
+        let cut = network_of(name, true);
+        if meshed && !config["networks"][&cut].is_null() {
+            self.mesh_network().await?;
+            return self.make_network(&cut).await;
+        }
         let network = service_network(name);
         if meshed && let Some(overlay) = mesh_overlay(&config, &network) {
             self.mesh_network().await?;
-            if self.docker(&["network", "inspect", &network]).await.is_err() {
-                self.docker(&["network", "create", "--driver", "bridge", &network])
-                    .await?;
-            }
+            self.make_network(&network).await?;
             write_private(&mesh, &overlay).await?;
         }
         Ok(())
+    }
+
+    /// Docker lets nothing out of an internal network, and keeps it that way while innos is stopped.
+    pub(crate) async fn make_network(&self, network: &str) -> Result<()> {
+        if self.docker(&["network", "inspect", network]).await.is_ok() {
+            return Ok(());
+        }
+        let mut args = vec!["network", "create", "--driver", "bridge"];
+        if network.starts_with(CUT_NETWORK) {
+            args.push("--internal");
+        }
+        args.push(network);
+        self.docker(&args).await.map(drop)
     }
 
     pub async fn mesh_network(&self) -> Result<String> {
@@ -2051,25 +2169,35 @@ impl Services {
             .await?;
         Ok(String::from_utf8_lossy(&listed)
             .lines()
-            .filter_map(|line| line.trim().strip_prefix(SERVICE_NETWORK))
+            .map(str::trim)
+            .filter(|name| network_owner(name).is_some())
             .map(str::to_owned)
             .collect())
     }
 
     async fn forget_network(&self, name: &str) {
-        let network = service_network(name);
+        for cut in [false, true] {
+            self.drop_network(&network_of(name, cut), false).await;
+        }
+    }
+
+    pub(crate) async fn drop_network(&self, network: &str, only_unused: bool) {
         let Ok(found) = self
-            .docker(&["network", "inspect", "--format", "{{range .Containers}}{{.Name}} {{end}}", &network])
+            .docker(&["network", "inspect", "--format", "{{range .Containers}}{{.Name}} {{end}}", network])
             .await
         else {
             return;
         };
-        for container in String::from_utf8_lossy(&found).split_whitespace() {
+        let found = String::from_utf8_lossy(&found).into_owned();
+        if only_unused && !found.split_whitespace().all(crate::mesh::is_stub) {
+            return;
+        }
+        for container in found.split_whitespace() {
             let _ = self
-                .docker(&["network", "disconnect", "--force", &network, container])
+                .docker(&["network", "disconnect", "--force", network, container])
                 .await;
         }
-        let _ = self.docker(&["network", "rm", &network]).await;
+        let _ = self.docker(&["network", "rm", network]).await;
     }
 
     pub async fn mesh_ports(&self, name: &str) -> Result<Vec<u16>> {
@@ -2088,6 +2216,43 @@ impl Services {
         ports.sort_unstable();
         ports.dedup();
         Ok(ports)
+    }
+
+    async fn copies_here(&self, name: &str) -> Result<Vec<(std::net::IpAddr, bool)>> {
+        if let Some((at, copies)) = self.seen.lock().unwrap().get(name)
+            && at.elapsed() < SEEN_FOR
+        {
+            return Ok(copies.clone());
+        }
+        let copies: Vec<(std::net::IpAddr, bool)> = self
+            .containers_of(name)
+            .await?
+            .iter()
+            .filter(|c| c.state == "running")
+            .filter_map(|c| Some((crate::probe::address(c)?, ready(std::slice::from_ref(c)))))
+            .collect();
+        let mut seen = self.seen.lock().unwrap();
+        seen.retain(|_, (at, _)| at.elapsed() < SEEN_FOR);
+        seen.insert(name.to_owned(), (Instant::now(), copies.clone()));
+        Ok(copies)
+    }
+
+    pub(crate) async fn copy_for(&self, name: &str) -> Result<Option<std::net::IpAddr>> {
+        self.service_dir(name)?;
+        if self.cuts.borrow().get(name).is_some_and(|cut| cut.off) {
+            return Ok(None);
+        }
+        let mut copies = self.copies_here(name).await?;
+        copies.retain(|(_, ready)| *ready);
+        let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+        Ok(copies.get(turn % copies.len().max(1)).map(|(ip, _)| *ip))
+    }
+
+    pub(crate) async fn runs_at(&self, name: &str, ip: std::net::IpAddr) -> bool {
+        match self.copies_here(name).await {
+            Ok(copies) => copies.iter().any(|(at, _)| *at == ip),
+            Err(_) => true,
+        }
     }
 
     pub async fn mesh_address(
@@ -2229,9 +2394,11 @@ impl Services {
         if fs::try_exists(&closed).await? {
             command.arg("--file").arg(&closed);
         }
-        let mesh = dir.join(MESH_FILE);
-        if fs::try_exists(&mesh).await? {
-            command.arg("--file").arg(&mesh);
+        for file in [MESH_FILE, gpus::FILE] {
+            let file = dir.join(file);
+            if fs::try_exists(&file).await? {
+                command.arg("--file").arg(&file);
+            }
         }
         command.args(args);
         let login = registry_login(&dir).await?;

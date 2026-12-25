@@ -92,7 +92,22 @@ fn no_room(needs: Room, asked: &[&Server], loads: &Loads) -> String {
     let most = asked.iter().filter_map(|s| free(s, loads)).fold(Room::default(), |most, free| Room {
         memory: most.memory.max(free.memory),
         millis: most.millis.max(free.millis),
+        gpus: most.gpus.max(free.gpus),
     });
+    if needs.gpus > most.gpus {
+        let gpus = |n: u64| if n == 1 { "1 GPU".to_owned() } else { format!("{n} GPUs") };
+        return match asked.iter().any(|s| s.room.is_some_and(|r| r.gpus > 0)) {
+            true => format!(
+                "It needs {}, and the most any server has free is {}.",
+                gpus(needs.gpus),
+                gpus(most.gpus)
+            ),
+            false => format!(
+                "It needs {}, and none of its servers has one that Docker can use.",
+                gpus(needs.gpus)
+            ),
+        };
+    }
     if needs.memory > most.memory {
         return format!(
             "It needs {} of memory, and the most any server has free is {}.",
@@ -181,6 +196,7 @@ pub struct Installed {
     pub revision: Option<String>,
     pub status: String,
     pub running: usize,
+    pub database: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -424,8 +440,42 @@ pub fn holders<'a>(world: &'a World, service: &str) -> Vec<&'a Server> {
         .collect()
 }
 
-fn installed<'a>(world: &'a World, server: u64, service: &str) -> Option<&'a Installed> {
+pub fn running(service: &str, wanted: &ServiceSpec, world: &World) -> usize {
+    if !wanted.every {
+        return wanted.running();
+    }
+    let holders: BTreeSet<u64> = holders(world, service).iter().map(|s| s.id).collect();
+    let servers = world.servers.iter().filter(|s| wanted.allowed_on(s));
+    servers.filter(|s| s.up || holders.contains(&s.id)).count()
+}
+
+pub(super) fn installed<'a>(world: &'a World, server: u64, service: &str) -> Option<&'a Installed> {
     world.services.get(&server)?.iter().find(|a| a.name == service)
+}
+
+pub fn postgres_on<'a>(world: &'a World, server: u64, service: &str) -> Option<&'a str> {
+    let label = installed(world, server, service)?.database.as_deref()?;
+    label.starts_with("postgres:").then_some(label)
+}
+
+/// A standby can only be made again once the copy it follows runs the new version.
+fn upgrades_later(service: &str, wanted: &ServiceSpec, world: &World, server: u64) -> bool {
+    let Some(label) = wanted
+        .database
+        .as_ref()
+        .filter(|db| db.engine == crate::databases::Engine::Postgres)
+        .map(crate::databases::Database::label)
+    else {
+        return false;
+    };
+    let runs_another = |id: u64| postgres_on(world,id, service).is_some_and(|had| had != label);
+    let writer = world.writers.get(service).copied();
+    runs_another(server)
+        && writer != Some(server)
+        && match writer {
+            Some(writer) => postgres_on(world,writer, service) != Some(label.as_str()),
+            None => wanted.running() > 1,
+        }
 }
 
 fn seconds(duration: Duration) -> String {
@@ -567,7 +617,7 @@ fn plan_service(
         );
         return None;
     }
-    let eligible = |server: &Server| wanted.on.allows(server);
+    let eligible = |server: &Server| wanted.allowed_on(server);
     let needs = wanted.room();
     let is_database = wanted.database.is_some();
     if let Placement::Servers(names) = &wanted.on {
@@ -641,7 +691,7 @@ fn plan_service(
     let stacks = wanted.stacked_before() || (wanted.stacks() && (world.stacks || stacked));
     let copies = match stacks {
         true => wanted.running().min(available.max(1)),
-        false => wanted.running(),
+        false => running(service, wanted, world),
     };
     let first_step = out.steps.len();
     let mut taken: BTreeSet<u64> = holders.iter().map(|s| s.id).collect();
@@ -695,7 +745,7 @@ fn plan_service(
 
     let mut stuck: Vec<&Server> = Vec::new();
     for server in &misplaced {
-        if need == 0 {
+        if need == 0 || wanted.every {
             out.steps.push(Step::Remove {
                 service: service.to_owned(),
                 on: server.id,
@@ -824,7 +874,7 @@ fn plan_service(
                         "There aren't enough suitable servers online for every copy.".into()
                     }),
                 );
-                if wanted.on == Placement::Any && helps {
+                if wanted.on == Placement::Any && helps && !wanted.every {
                     out.short = out.short.max(need - placed);
                 }
                 break;
@@ -914,7 +964,26 @@ fn plan_service(
         };
         let revision = revision_on(base, wanted.numbered, numbers.as_ref(), server.id);
         let stale = revision.is_some() && current.revision != revision;
+        if stale && upgrades_later(service, wanted, world, server.id) {
+            note(
+                out,
+                format!("The copy on {} is upgraded after the one that takes writes.", server.name),
+            );
+            continue;
+        }
         if stale || current.background != background {
+            if let Some((had, db)) = current.database.as_deref().zip(wanted.database.as_ref())
+                && let Some(from) = had.strip_prefix("postgres:").filter(|from| *from != db.version)
+                && world.writers.get(service).is_none_or(|writer| *writer == server.id)
+            {
+                note(
+                    out,
+                    format!(
+                        "This upgrades Postgres {from} to {}. It's backed up first, and can't be used while its data is copied. You can't go back to {from} afterwards.",
+                        db.version
+                    ),
+                );
+            }
             out.steps.push(Step::Update {
                 service: service.to_owned(),
                 on: server.id,
@@ -1213,7 +1282,7 @@ fn no_extra_copy(
                 && installed(world, *id, service).is_some_and(|a| a.status == "running")
         });
         let wanted = copies + copies.div_ceil(4);
-        let memory = Room { memory: needs.memory, millis: 0 };
+        let memory = Room { memory: needs.memory, ..Room::default() };
         if elsewhere && fits(server, memory, load) < wanted {
             out.tight.insert((service.to_owned(), *on));
             out.notes.push(Note {
@@ -1325,6 +1394,7 @@ mod tests {
             revision: None,
             status: "running".into(),
             running: 1,
+            database: None,
         }
     }
 
@@ -1425,6 +1495,58 @@ mod tests {
     }
 
     #[test]
+    fn a_service_can_run_on_every_server() {
+        let source = "[services.agent]\nimage = \"a\"\nbackground = true\ncopies = \"every\"\nneeds = { memory = \"1g\" }";
+        let spec = parse_toml(source).unwrap();
+        assert!(crate::deploy::reading::needs(&spec).contains("every-server"));
+        let mut world = world();
+        world.servers[0].entry_only = true;
+        world.servers[1].draining = true;
+        world.servers.push(Server { witness: true, ..server(4, "arbiter") });
+        world.servers.push(Server { up: false, ..server(5, "away") });
+        let installs = |out: &Plan| -> BTreeSet<u64> {
+            let on = |step: &Step| match step {
+                Step::Install { on, .. } => Some(*on),
+                _ => None,
+            };
+            out.steps.iter().filter_map(on).collect()
+        };
+        let out = plan(&spec, &world);
+        assert_eq!(installs(&out), BTreeSet::from([1, 2, 3]), "{:?}", out.steps);
+        assert_eq!((out.short, out.notes.len()), (0, 0), "{:?}", out.notes);
+
+        for id in [1, 2, 3] {
+            world.services.insert(id, vec![Installed { background: true, ..service("agent", "") }]);
+        }
+        world.placed.insert("agent".into(), BTreeSet::from([1, 2, 3]));
+        assert!(plan(&spec, &world).steps.is_empty());
+        world.servers.push(Server { room: Some(Room { memory: 1, millis: 1000, gpus: 0 }), ..server(6, "tiny") });
+        world.servers[4].up = true;
+        world.listed.extend([5, 6]);
+        let out = plan(&spec, &world);
+        assert_eq!((installs(&out), out.short), (BTreeSet::from([5]), 0));
+        assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+
+        world.servers[2].witness = true;
+        world.servers[0].up = false;
+        world.servers[0].offline_for = Duration::from_secs(3600);
+        let steps = plan(&spec, &world).steps;
+        assert!(matches!(steps[0], Step::Remove { on: 3, .. }), "{steps:?}");
+        assert!(!steps.iter().any(|s| matches!(s, Step::Move { .. } | Step::Restore { .. })));
+
+        for (extra, says) in [
+            ("copies = \"all\"", "\"every\""),
+            ("copies = \"every\"\nnumbered = true", "fixed count"),
+            ("copies = \"every\"\non = \"primary\"", "on the primary"),
+            ("copies = \"every\"\nheal_after = \"5m\"", "heal_after"),
+        ] {
+            let source = format!("[services.agent]\nimage = \"a\"\nbackground = true\n{extra}");
+            let problems = parse_toml(&source).unwrap_err();
+            assert!(problems.iter().any(|p| p.message.contains(says)), "{extra}: {problems:?}");
+        }
+    }
+
+    #[test]
     fn copies_only_share_servers_that_all_know_how() {
         let spec =
             parse_toml("[services.web]\nimage = \"web\"\nport = 80\ncopies = 5").unwrap();
@@ -1454,6 +1576,7 @@ mod tests {
             server.room = Some(Room {
                 memory: gigs << 30,
                 millis: 4000,
+                gpus: 0,
             });
         }
         world
@@ -1505,9 +1628,9 @@ mod tests {
             "It needs 6 GB of memory, and the most any server has free is 4 GB."
         );
         assert_eq!(out.short, 1);
-        world.new_server = Some(Room { memory: 2 << 30, millis: 2000 });
+        world.new_server = Some(Room { memory: 2 << 30, millis: 2000, gpus: 0 });
         assert_eq!(plan(&spec, &world).short, 0);
-        world.new_server = Some(Room { memory: 8 << 30, millis: 2000 });
+        world.new_server = Some(Room { memory: 8 << 30, millis: 2000, gpus: 0 });
         assert_eq!(plan(&spec, &world).short, 1);
     }
 
@@ -1533,14 +1656,14 @@ mod tests {
         assert_eq!(installs(&out).len(), 3);
         settled(&mut world, &out, &spec, "web");
         for server in &mut world.servers {
-            server.room = Some(Room { memory: 1 << 30, millis: 4000 });
+            server.room = Some(Room { memory: 1 << 30, millis: 4000, gpus: 0 });
         }
         let out = plan(&spec, &world);
         assert!(out.steps.is_empty(), "{:?}", out.steps);
         assert!(out.notes.iter().all(|n| n.text.ends_with("They stay where they are.")));
 
         for (server, gigs) in world.servers.iter_mut().zip([4, 3, 4]) {
-            server.room = Some(Room { memory: gigs << 30, millis: 4000 });
+            server.room = Some(Room { memory: gigs << 30, millis: 4000, gpus: 0 });
         }
         world.listed.remove(&3);
         world.services.remove(&3);
@@ -1549,11 +1672,31 @@ mod tests {
         let out = plan(&spec, &world);
         assert_eq!(numbers_on(out.numbers.get("web"), 1).len(), 2);
         assert_eq!(numbers_on(out.numbers.get("web"), 2).len(), 1);
-        world.servers[0].room = Some(Room { memory: 3 << 30, millis: 4000 });
+        world.servers[0].room = Some(Room { memory: 3 << 30, millis: 4000, gpus: 0 });
         let out = plan(&spec, &world);
         assert_eq!(out.numbers["web"].len(), 2);
         assert!(out.notes[0].text.starts_with("1 of 3 copies is waiting for room."));
         assert!(out.steps.is_empty(), "{:?}", out.steps);
+    }
+
+    #[test]
+    fn gpus_are_never_given_out_twice() {
+        let two = needing("ai", "gpus = 1\ncopies = 3") + &needing("web", "");
+        let spec = parse_toml(&two).unwrap();
+        assert!(spec.services["ai"].numbered && !spec.services["ai"].surge);
+        let mut world = with_room([4, 4, 4]);
+        world.stacks = true;
+        let said = |world: &World| plan(&spec, world).notes[0].text.clone();
+        assert!(said(&world).contains("none of its servers has one"), "{}", said(&world));
+        world.servers[1].room.as_mut().unwrap().gpus = 2;
+        let out = plan(&spec, &world);
+        assert_eq!(out.numbers["ai"].values().collect::<Vec<_>>(), [&2, &2]);
+        assert!(out.notes[0].text.starts_with("1 of 3 copies is waiting for room."), "{:?}", out.notes);
+        world.servers[2].room.as_mut().unwrap().gpus = 1;
+        assert_eq!(plan(&spec, &world).numbers["ai"].len(), 3);
+        for wrong in ["gpus = 0", "gpus = 17", "gpus = 1\ncopies = { min = 1, max = 3 }", "gpus = 1\ncopies = \"every\""] {
+            assert!(parse_toml(&needing("ai", wrong)).is_err(), "{wrong}");
+        }
     }
 
     #[test]
@@ -1579,6 +1722,51 @@ mod tests {
         assert_eq!(installs(&out), [("web", 1)]);
         let out = plan(&spec, &alone);
         assert!(!out.steps.is_empty() && out.tight.is_empty());
+    }
+
+    #[test]
+    fn a_new_major_version_reaches_the_writer_before_its_standby() {
+        let spec = parse_toml("[databases.main]\nengine = \"postgres\"\nversion = \"18\"\ncopies = 2").unwrap();
+        let copy = |version: &str, revision: &str| Installed {
+            revision: Some(revision.into()),
+            background: true,
+            database: Some(format!("postgres:{version}")),
+            ..service("main", "")
+        };
+        let mut world = world();
+        world.secrets.insert("main".into(), spec.services["main"].secrets.iter().cloned().collect());
+        world.revisions.insert("main".into(), "new".into());
+        world.placed.insert("main".into(), [1, 2].into());
+        world.writers.insert("main".into(), 2);
+        let updates = |world: &World| -> Vec<u64> {
+            let steps = plan(&spec, world).steps;
+            steps.iter().filter(|s| matches!(s, Step::Update { .. })).flat_map(Step::servers).collect()
+        };
+        world.services.insert(1, vec![copy("17", "old")]);
+        world.services.insert(2, vec![copy("17", "old")]);
+        assert_eq!(updates(&world), [2]);
+        let notes = plan(&spec, &world).notes;
+        assert!(notes.iter().any(|n| n.text.starts_with("This upgrades Postgres 17 to 18.")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.text.contains("tower is upgraded after")), "{notes:?}");
+
+        world.services.insert(2, vec![copy("18", "new")]);
+        assert_eq!(updates(&world), [1]);
+
+        world.services.insert(2, vec![copy("17", "old")]);
+        goes_down(&mut world, 2, 5);
+        assert!(updates(&world).is_empty(), "the standby waits for the writer to come back");
+
+        world.writers.insert("main".into(), 1);
+        assert_eq!(updates(&world), [1], "a standby that took over is upgraded itself");
+
+        let mut same = self::tests::world();
+        same.secrets.clone_from(&world.secrets);
+        same.revisions.clone_from(&world.revisions);
+        same.placed.insert("main".into(), [1, 2].into());
+        same.writers.insert("main".into(), 2);
+        same.services.insert(1, vec![copy("18", "old")]);
+        same.services.insert(2, vec![copy("18", "old")]);
+        assert_eq!(updates(&same).len(), 2, "other changes don't wait");
     }
 
     fn settled_alone(world: &mut World, on: u64) {

@@ -134,6 +134,7 @@ const SERVER: &[Section] = &[
             "projects" "Projects" "box",
             "domains" "Domains" "browser",
             "autoscaling" "Autoscaling" "gauge",
+            "moving-from-kubernetes" "Moving from Kubernetes" "arrow-right-arrow-left",
         },
     },
     Section {

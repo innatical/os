@@ -238,6 +238,18 @@ impl Cluster {
         if !open {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        if request.uri().query() == Some(DATAGRAMS) {
+            let Ok(Some(here)) = crate::public::Here::open(services, &service, port).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                if let Ok(upgraded) = upgrade.await {
+                    here.relay(hyper_util::rt::TokioIo::new(upgraded)).await;
+                }
+            });
+            return switching();
+        }
         let Ok(Some(address)) = services.mesh_address(&service, port).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -262,12 +274,16 @@ impl Cluster {
                 services.carry(&service, round, &mut upgraded, &mut socket).await
             };
         });
-        Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header(header::CONNECTION, "upgrade")
-            .header(header::UPGRADE, MESH)
-            .body(Body::empty())
-            .unwrap_or_default()
+        switching()
+    }
+
+    pub async fn mesh_dial_datagrams(
+        &self,
+        server: u64,
+        service: &str,
+        port: u16,
+    ) -> Result<hyper::upgrade::Upgraded> {
+        self.dial(server, service, format!("/mesh/{service}/{port}?{DATAGRAMS}")).await
     }
 
     pub async fn mesh_dial(
@@ -332,6 +348,16 @@ impl Cluster {
 
 const MESH: &str = "innos-mesh";
 const READS: &str = "reads";
+const DATAGRAMS: &str = "datagrams";
+
+fn switching() -> Response {
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, MESH)
+        .body(Body::empty())
+        .unwrap_or_default()
+}
 
 impl Elsewhere {
     pub async fn send(

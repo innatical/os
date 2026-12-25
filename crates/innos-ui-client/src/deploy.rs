@@ -162,6 +162,10 @@ impl Api {
         self.post("/deploy/move-now", json!({ "service": service })).await
     }
 
+    pub async fn steer_rollout(&self, service: &str, action: &str) -> Result<Deployment> {
+        self.post("/deploy/rollout", json!({ "service": service, "action": action })).await
+    }
+
     pub async fn service_stats(&self, name: &str, server: &str) -> Result<Vec<ContainerStats>> {
         self.get(&self.on(Some(server), &format!("/services/{}/stats", encode(name))))
             .await

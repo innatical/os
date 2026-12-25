@@ -91,6 +91,7 @@ PUT /deploy/projects/{project}/secrets/{name} secrets
 POST /deploy/pull deploy
 POST /deploy/resume deploy
 POST /deploy/rollback deploy
+POST /deploy/rollout deploy
 POST /deploy/runs admin
 DELETE /deploy/runs/{id} admin
 GET /deploy/runs/{id} see
@@ -260,6 +261,7 @@ PUT /services/{name}/domain admin
 POST /services/{name}/embed person
 POST /services/{name}/export admin
 POST /services/{name}/give-up admin
+GET /services/{name}/load admin
 GET /services/{name}/logs logs
 GET /services/{name}/mesh admin
 POST /services/{name}/move-here admin

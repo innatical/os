@@ -66,6 +66,7 @@ impl Services {
         id: &str,
         job: &str,
         build: bool,
+        cut: bool,
         compose: impl Future<Output = Result<String>> + Send + 'static,
     ) -> Result<()> {
         let name = checked(id)?;
@@ -82,6 +83,7 @@ impl Services {
         tokio::spawn(async move {
             let started = async {
                 let compose = compose.await?;
+                this.make_network(&network_of(&job, cut)).await?;
                 this.start_now(&id, &job, build, &compose).await
             }
             .await;
@@ -109,11 +111,8 @@ impl Services {
         if !fs::try_exists(&file).await? {
             write_private(&file, compose).await?;
         }
-        let network = service_network(job);
-        if self.docker(&["network", "inspect", &network]).await.is_err() {
-            self.docker(&["network", "create", "--driver", "bridge", &network])
-                .await?;
-        }
+        self.give_gpus(&dir).await?;
+        let gpus = dir.join(gpus::FILE);
         let mut command = Command::new(&self.program);
         command
             .arg("compose")
@@ -121,7 +120,11 @@ impl Services {
             .arg("--project-directory")
             .arg(&dir)
             .arg("--file")
-            .arg(&file)
+            .arg(&file);
+        if fs::try_exists(&gpus).await? {
+            command.arg("--file").arg(&gpus);
+        }
+        command
             .args(["run", "--detach", "--no-deps", "--name", &name])
             .args(["--label", &format!("{RUN_LABEL}={id}")]);
         if build {

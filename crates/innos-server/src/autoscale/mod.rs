@@ -437,7 +437,9 @@ async fn round(server: &Hosted, now: &Current, state: &AutoscaleState) -> Result
     let busy: BTreeSet<u64> = now
         .spec
         .services
-        .keys()
+        .iter()
+        .filter(|(_, spec)| !spec.every)
+        .map(|(service, _)| service)
         .chain(world.retired.iter())
         .flat_map(|service| holders(world, service))
         .map(|s| s.id)

@@ -243,6 +243,145 @@ domains = ["grpc.example.test"]
     until("the gRPC service to answer", lambda: "hello you" in called(), 180)
 
 
+DATAGRAMS = '''
+import socket, socketserver, threading
+name = socket.gethostname().encode()
+class Tcp(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(name + b" " + data)
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+threading.Thread(target=socketserver.ThreadingTCPServer(("", 7000), Tcp).serve_forever, daemon=True).start()
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("", 7001))
+while True:
+    data, who = udp.recvfrom(65535)
+    udp.sendto(name + b" " + data, who)
+'''
+VISIT = '''
+import socket, sys
+kind = socket.SOCK_DGRAM if sys.argv[1] == "udp" else socket.SOCK_STREAM
+for visitor in range(6):
+    s = socket.socket(socket.AF_INET, kind)
+    s.settimeout(3)
+    try:
+        s.connect((sys.argv[2], int(sys.argv[3])))
+        seen = set()
+        for n in range(3):
+            s.send(b"%d-%d" % (visitor, n))
+            who, _, said = s.recv(65535).partition(b" ")
+            assert said == b"%d-%d" % (visitor, n), said
+            seen.add(who.decode())
+        assert len(seen) == 1, seen
+        print("got", seen.pop())
+    except OSError as error:
+        print("lost", error)
+'''
+
+
+@scenario("a service has TCP and UDP ports of its own, and every copy gets visitors")
+def public_ports(b):
+    entry = b.workers[0]
+    copies = min(2, b.layout.workers)
+    source = lambda ports: f"""
+[services.game]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(DATAGRAMS)}]
+background = true
+init = true
+copies = {copies}
+public = {json.dumps(ports)}
+"""
+    def visit(kind, port):
+        return docker("run", "--rm", "--network", b.network, PYTHON, "python3", "-Iuc", VISIT, kind, address(entry), str(port),
+                      check=False).stdout.splitlines()
+    fine = lambda seen: len(seen) == 6 and all(line.startswith("got") for line in seen) and len(set(seen)) == copies
+    b.deploy(source(["2700:7000", "2701:7001/udp"]))
+    for kind, port in (("tcp", 2700), ("udp", 2701)):
+        until(f"every copy to answer over {kind}", lambda: fine(visit(kind, port)), 90)
+    shown = [(p["port"], p["to"], p["udp"]) for p in b.view()["traffic"]["public"]]
+    check(shown == [(2700, 7000, False), (2701, 7001, True)], f"it shows {shown}")
+    b.deploy(source(["2701:7001/udp"]))
+    until("the port to close", lambda: all(line.startswith("lost") for line in visit("tcp", 2700)), 60)
+    check(fine(visit("udp", 2701)), "closing one port broke the other")
+
+
+@scenario("a busy domain gets more copies")
+def busy(b):
+    entry = b.workers[0]
+    source = web(copies="@", extra='domains = ["shop.example.test"]')
+    b.deploy(source.replace("copies = @", "copies = { max = 3, requests = 2 }"))
+    until("the site to answer", lambda: "hello" in curl(entry, "shop.example.test"), 180)
+    visitors = f"{b.name}-visitors"
+    docker("run", "-d", "--name", visitors, "--network", b.network, "--entrypoint", "sh", CURL, "-c",
+           f"while true; do curl -sk -o /dev/null --resolve shop.example.test:443:{address(entry)} https://shop.example.test/; sleep 0.05; done")
+    try:
+        until("three copies", lambda: sum(len(s.containers("web")) for s in b.workers) == 3, 240)
+        seen = b.view()["activity"]["scaled"]["web"]
+        check(seen["to"] == 3 and seen["usage"]["requests"] > 2, f"it says {seen}")
+    finally:
+        docker("rm", "-f", visitors)
+
+
+VERSION = """
+import http.server, os
+class Version(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(int(os.environ["CODE"]) if self.path != "/health" else 200)
+        self.end_headers()
+        self.wfile.write(os.environ["TEXT"].encode())
+http.server.ThreadingHTTPServer(("", 8080), Version).serve_forever()
+"""
+
+
+@scenario("a new version is tried on some visitors, and taken back if it answers with errors")
+def rollout(b):
+    entry = b.workers[0]
+    version = lambda text, code=200: f"""
+[services.web]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(VERSION)}]
+port = 8080
+copies = 2
+init = true
+health = {{ http = "/health", interval = "2s", retries = 2 }}
+domains = ["shop.example.test"]
+env = {{ TEXT = "{text}", CODE = "{code}" }}
+rollout = {{ steps = [30], wait = "30s" }}
+"""
+    ask = "for n in $(seq 1 80); do echo $n $(curl -s --max-time 5 -w ' %{http_code}' -H 'Host: shop.example.test' -H \"cf-connecting-ip: 198.51.100.$n\" http://127.0.0.1:7180/); done"
+    def visitors():
+        out = docker("run", "--rm", "--network", f"container:{entry.container}", "--entrypoint", "sh", CURL, "-c", ask, check=False).stdout
+        return {line.split()[0]: tuple(line.split()[1:]) for line in out.splitlines()}
+    def got(text, code="200"):
+        return {who for who, answer in visitors().items() if answer == (text, code)}
+    state = lambda: next((s["rollout"] for s in b.view()["items"] if s["name"] == "web"), None)
+    b.main.api("PUT", "/deploy/tunnel", {"token": "e2e"})
+    try:
+        b.deploy(version("one"))
+        until("the first version for everyone", lambda: len(got("one")) == 80, 120)
+        b.deploy(version("two"), wait=False)
+        first = until("some visitors to get the new version", lambda: got("two"), 120)
+        check(8 <= len(first) <= 45, f"{len(first)} of 80 visitors got the new version")
+        answers = visitors()
+        check(all(answer[1:] == ("200",) for answer in answers.values()), f"some requests failed: {answers}")
+        check({who for who, answer in answers.items() if answer[0] == "two"} == first, "visitors changed version")
+        until("everyone to get it", lambda: len(got("two")) == 80, 180)
+        until("the extra copies to go", lambda: not b.where("web-next") and not state(), 120)
+        b.deploy(version("three", 500), wait=False)
+        until("some visitors to get errors", lambda: got("three", "500"), 120)
+        until("it to be taken back", lambda: visitors() and (state() or {}).get("phase") == "stopped", 120)
+        until("everyone to be on the old version", lambda: len(got("two")) == 80, 60)
+        check("errors" in state()["reason"], f"it says {state()}")
+        until("an alert", lambda: any("taken back" in str(a) for a in b.alerts()), 30)
+        b.deploy(version("four"), wait=False)
+        until("the next version to be tried", lambda: got("four"), 120)
+        b.main.api("POST", "/deploy/rollout", {"service": "web", "action": "finish"})
+        until("everyone to get it at once", lambda: len(got("four")) == 80, 120)
+    finally:
+        b.main.api("DELETE", "/deploy/tunnel")
+
+
 @scenario("two services share a domain by path, with a tunnel and without")
 def paths(b):
     entry = b.workers[0]
@@ -274,6 +413,22 @@ def kept(b):
     return {(r["name"], r["type"], r["content"]) for r in json.loads(out)["result"]}
 
 
+@scenario("a domain that moves here gets its certificate soon after DNS changes")
+def moving(b):
+    entry, host = b.workers[0], "moving.example.test"
+    def points_at(ip):
+        code = "import sys, urllib.request; print(urllib.request.urlopen('http://dns:8055/add-a', sys.argv[1].encode(), timeout=5).status)"
+        docker("run", "--rm", "--network", b.network, PYTHON, "python3", "-Iuc", code, json.dumps({"host": host + ".", "addresses": [ip]}))
+        for server in b.servers.values():
+            server.sh(f"grep -v {host} /etc/hosts > /tmp/hosts; echo '{ip} {host}' >> /tmp/hosts; cat /tmp/hosts > /etc/hosts")
+    state = lambda: b.view(b.leader())["activity"]["issuing"].get(host, {}).get("state")
+    points_at("127.0.0.2")
+    b.deploy(web(extra=f'domains = ["{host}"]'))
+    until("the first try to fail", lambda: state() == "failed", 180)
+    points_at(address(entry))
+    until("the site to answer over HTTPS", lambda: curl(entry, host).split() == ["hello", "200"], 120)
+
+
 TAKEN = ("taken.example.test", "A", "198.51.100.1")
 
 
@@ -292,6 +447,7 @@ def wildcard(b):
     until("the certificate check to be cleaned up", lambda: kept(b) == ours | {TAKEN}, 60)
     shown = {d["domain"]: d for d in b.view()["traffic"]["domains"]}
     check(shown["*.example.test"]["certificate"], f"there's no wildcard certificate: {shown}")
+    until("a certificate for the domain that isn't here yet", lambda: curl(entry, "taken.example.test").split() == ["tenant", "200"], 120)
     check("taken.example.test already has" in (shown["taken.example.test"]["problem"] or ""), f"it didn't say a record was taken: {shown}")
 
 

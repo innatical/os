@@ -108,7 +108,7 @@ async fn start(
             "this job is built from the repository, but no repository was sent".into(),
         ));
     }
-    let build = body.container.build.is_some();
+    let (build, cut) = (body.container.build.is_some(), body.container.cut);
     let (id, job) = (body.id.clone(), body.job.clone());
     let node = state.clone();
     let compose = async move {
@@ -119,7 +119,7 @@ async fn start(
             }
             _ => None,
         };
-        let network = crate::services::service_network(&body.job);
+        let network = crate::services::network_of(&body.job, cut);
         body.container
             .job_compose(
                 &body.job,
@@ -131,7 +131,7 @@ async fn start(
             .await
             .map_err(crate::failed::git)
     };
-    state.services.start_run(&id, &job, build, compose).await?;
+    state.services.start_run(&id, &job, build, cut, compose).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

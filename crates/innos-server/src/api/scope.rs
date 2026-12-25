@@ -169,6 +169,8 @@ impl Sees {
         self.list(&mut items, "name");
         let mut domains = view["traffic"]["domains"].take();
         self.list(&mut domains, "service");
+        let mut public = view["traffic"]["public"].take();
+        self.list(&mut public, "service");
         let mut vaults = view["vaults"]["services"].take();
         self.list(&mut vaults, "service");
         let mut own = view["vaults"]["projects"].take();
@@ -226,7 +228,8 @@ impl Sees {
                 "services": vaults,
                 "projects": own,
             },
-            "traffic": { "entries": [], "domains": domains, "tunnel": null },
+            "traffic": { "entries": [], "domains": domains, "public": public, "tunnel": null },
+            "logs": view["logs"],
             "autoscale": null,
         })
     }

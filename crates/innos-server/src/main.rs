@@ -327,11 +327,13 @@ fn hosting(
     tokio::spawn(innos_server::deploy::jobs::keep_jobs(node.clone()));
     tokio::spawn(innos_server::logbook::keep_collecting(node.clone()));
     tokio::spawn(innos_server::logbook::keep_shipping(node.clone()));
+    tokio::spawn(innos_server::logbook::keep_sending(node.clone()));
     if config.desktop_user.is_none() {
         tokio::spawn(innos_server::packages::keep_checked(node.clone()));
         tokio::spawn(innos_server::packages::keep_updated(node.clone()));
     }
     tokio::spawn(innos_server::mesh::keep_meshed(node.clone()));
+    tokio::spawn(innos_server::outside::keep_outside(node.clone()));
     tokio::spawn(innos_server::entry::keep_entry(node.clone()));
     tokio::spawn(innos_server::provision::keep_provisioned(
         node.clone(),

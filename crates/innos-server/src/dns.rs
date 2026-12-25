@@ -245,7 +245,7 @@ fn said_address(trace: &str) -> Option<IpAddr> {
         .ok()
 }
 
-async fn mark(server: &Hosted, key: &str) -> Result<String> {
+pub(crate) async fn mark(server: &Hosted, key: &str) -> Result<String> {
     let view = server.cluster.view().await.ok().flatten();
     let cluster = view.ok_or("There's no cluster yet.")?.id;
     Ok(fingerprint(&[&cluster, key]))

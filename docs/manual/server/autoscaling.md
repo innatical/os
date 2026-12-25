@@ -14,7 +14,42 @@ cpus = 1
 copies = { min = 2, max = 10, cpu = "70%" }
 ```
 
-`cpu` is how busy each copy should be on average, as a share of its `cpus`, or of one core if it has no limit. `memory` works the same way with the service's `memory` limit. If you set neither, the target is 70% of the processor.
+`cpu` is how busy each copy should be on average, as a share of its `cpus`, or of one core if it has no limit. `memory` works the same way with the service's `memory` limit. If you set no target at all, it's 70% of the processor. With more than one target, the one that asks for the most copies counts.
+
+### Requests
+
+`requests` is how many requests a second each copy should handle:
+
+```toml
+copies = { min = 2, max = 10, requests = 100 }
+```
+
+The cluster counts what comes in through the service's domains and averages it over the last minute. Requests from your other services aren't counted.
+
+### A number of your own
+
+A service can report how much work it has in the Prometheus format, and the cluster adds copies to keep that number near the target:
+
+```toml
+[services.worker]
+image = "ghcr.io/acme/worker:2.1"
+background = true
+copies = { max = 8, metric = { port = 9100, name = "queue_depth", target = 50, shared = true } }
+```
+
+| Setting | What it does |
+| --- | --- |
+| `name` | The number to read. Add labels to pick one series, like `'queue_depth{queue="mail"}'`. Series that match are added up |
+| `target` | How much each copy should have |
+| `path` | Where the service reports it, `/metrics` if you leave it out |
+| `port` | The port to ask, the service's own if you leave it out |
+| `shared` | Set it to `true` when every copy reports the same number for the whole service, like the length of a queue. Otherwise the copies are added up |
+
+Use a number that goes up and down, not one that only counts up.
+
+### When it changes
+
+If the cluster can't read a number it needs, it keeps the copies you have.
 
 Copies are added after a minute over the target and removed after five minutes under it. It's quicker to add than to remove on purpose, because traffic that has just dropped often comes back.
 

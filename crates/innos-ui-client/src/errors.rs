@@ -102,6 +102,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "project_token" => "That token doesn't reach this project.",
         "project_only" => "Only admins can make tokens for the whole cluster.",
         "too_many_roles" => "That's more roles than fit. Delete ones you don't use.",
+        "no_rollout" => "This rollout already ended or moved on. Look again and try once more.",
         "admin_has_everything" => {
             "Admins can already do everything. Change their account type first."
         }

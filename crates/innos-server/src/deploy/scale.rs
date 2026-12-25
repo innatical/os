@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::node::Hosted;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
@@ -24,6 +24,36 @@ const TOLERANCE: f64 = 0.1;
 pub struct Usage {
     pub cpu: f64,
     pub memory: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric: Option<f64>,
+}
+
+/// What one server knows about a service: the requests it passed on in a second, and what each copy there reports.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    pub requests: f64,
+    pub metric: Vec<Option<f64>>,
+    #[serde(default)]
+    pub failed: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Totals {
+    requests: Option<f64>,
+    metric: Option<f64>,
+}
+
+fn totals(scale: &Scale, loads: &[Load]) -> Option<Totals> {
+    let requests = scale.requests.map(|_| loads.iter().map(|l| l.requests).sum());
+    let mut said = loads.iter().flat_map(|l| l.metric.iter().copied());
+    let metric = match &scale.metric {
+        None => None,
+        Some(metric) if metric.shared => Some(said.flatten().reduce(f64::max)?),
+        Some(_) => Some(said.try_fold(None, |sum, one| Some(Some(sum.unwrap_or(0.0) + one?)))??),
+    };
+    Some(Totals { requests, metric })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -100,20 +130,23 @@ fn settle(track: &Track, at: Instant, current: u8) -> Option<u8> {
     None
 }
 
-pub fn wanted(scale: &Scale, current: u8, usage: &[Usage]) -> u8 {
+fn wanted(scale: &Scale, current: u8, usage: &[Usage], totals: Totals) -> u8 {
     if usage.is_empty() {
         return current;
     }
     let running = usage.len() as f64;
     let mut wanted = None;
+    let share = |percent: Option<u8>| Some(f64::from(percent?) / 100.0);
     for (target, total) in [
-        (scale.cpu, usage.iter().map(|u| u.cpu).sum::<f64>()),
-        (scale.memory, usage.iter().map(|u| u.memory).sum::<f64>()),
+        (share(scale.cpu), Some(usage.iter().map(|u| u.cpu).sum())),
+        (share(scale.memory), Some(usage.iter().map(|u| u.memory).sum())),
+        (scale.requests.map(f64::from), totals.requests),
+        (scale.metric.as_ref().map(|m| f64::from(m.target)), totals.metric),
     ] {
-        let Some(target) = target else {
+        let (Some(target), Some(total)) = (target, total) else {
             continue;
         };
-        let target = f64::from(target) / 100.0;
+        let total: f64 = total;
         let ratio = total / running / target;
         let copies = if (ratio - 1.0).abs() <= TOLERANCE {
             current
@@ -153,6 +186,7 @@ fn usage_of(service: &ServiceSpec, measured: &Value) -> Option<Vec<Usage>> {
             Some(Usage {
                 cpu: container["cpu_percent"].as_f64()? / 100.0 / cores,
                 memory: container["memory_bytes"].as_f64()? / limit,
+                ..Default::default()
             })
         })
         .collect()
@@ -163,6 +197,17 @@ fn room(service: &ServiceSpec, servers: &[Member]) -> u8 {
         s.up && !s.draining && service.on.allows(s)
     });
     u8::try_from(fits.count()).unwrap_or(u8::MAX)
+}
+
+pub(super) async fn loads(server: &Hosted, now: &Current, service: &str) -> Option<Vec<Load>> {
+    let path = format!("/api/services/{service}/load");
+    let up = now.world.servers.iter().filter(|s| s.up);
+    let asked = up.map(|s| ask(server, s.id, &path));
+    futures_util::future::join_all(asked)
+        .await
+        .into_iter()
+        .map(|load| serde_json::from_value(load.ok()?).ok())
+        .collect()
 }
 
 pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
@@ -181,7 +226,7 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
     }
     let growing = now.spec.servers.is_some();
     for (service, spec) in &now.spec.services {
-        let Some(scale) = spec.scale else {
+        let Some(scale) = &spec.scale else {
             continue;
         };
         if now.world.rolling.contains_key(service) || now.plan.steps.iter().any(|s| s.service() == service) {
@@ -205,21 +250,29 @@ pub async fn adjust(server: &Hosted, now: &Current) -> Result<()> {
         let Some(usage) = usage.map(|copies| copies.concat()) else {
             continue;
         };
+        let totals = if scale.requests.is_some() || scale.metric.is_some() {
+            let loads = loads(server, now, service).await;
+            let Some(totals) = loads.and_then(|loads| totals(scale, &loads)) else {
+                continue;
+            };
+            totals
+        } else {
+            Totals::default()
+        };
         let current = spec.copies;
-        let mut target = wanted(&scale, current, &usage);
+        let mut target = wanted(scale, current, &usage, totals);
         if !growing && !(now.world.stacks && spec.stacks()) {
             target = target.min(room(spec, &now.world.servers).max(scale.min));
         }
         let Some(to) = scaler.note(service, Instant::now(), target, current) else {
             continue;
         };
-        let total = usage.iter().fold(Usage::default(), |sum, u| Usage {
-            cpu: sum.cpu + u.cpu,
-            memory: sum.memory + u.memory,
-        });
+        let copies = usage.len() as f64;
         let average = Usage {
-            cpu: total.cpu / usage.len() as f64,
-            memory: total.memory / usage.len() as f64,
+            cpu: usage.iter().map(|u| u.cpu).sum::<f64>() / copies,
+            memory: usage.iter().map(|u| u.memory).sum::<f64>() / copies,
+            requests: totals.requests.map(|total| total / copies),
+            metric: totals.metric.map(|total| total / copies),
         };
         tracing::info!(service, from = current, to, cpu = average.cpu, "scaling");
         server
@@ -251,20 +304,52 @@ mod tests {
             min,
             max,
             cpu: Some(70),
-            memory: None,
+            ..Default::default()
         }
     }
 
     fn busy(cpu: f64, copies: usize) -> Vec<Usage> {
-        vec![Usage { cpu, memory: 0.1 }; copies]
+        vec![Usage { cpu, memory: 0.1, ..Default::default() }; copies]
+    }
+
+    fn want(scale: &Scale, current: u8, usage: &[Usage]) -> u8 {
+        wanted(scale, current, usage, Totals::default())
+    }
+
+    #[test]
+    fn follows_requests_and_reported_numbers() {
+        let metric = |shared| crate::deploy::gauge::Gauge {
+            path: "/metrics".into(),
+            port: 80,
+            name: "queue_depth".into(),
+            target: 50,
+            shared,
+        };
+        let on = |requests, metric: &[Option<f64>]| Load { requests, metric: metric.to_vec(), failed: 0.0 };
+        let count = |scale: &Scale, loads: &[Load]| {
+            Some(wanted(scale, 2, &busy(0.0, 2), totals(scale, loads)?))
+        };
+
+        let requests = Scale { cpu: None, requests: Some(100), ..scale(1, 10) };
+        assert_eq!(count(&requests, &[on(300.0, &[]), on(150.0, &[])]), Some(5));
+        assert_eq!(count(&requests, &[on(0.0, &[])]), Some(1));
+
+        let own = Scale { cpu: None, metric: Some(metric(false)), ..scale(1, 10) };
+        assert_eq!(count(&own, &[on(0.0, &[Some(120.0)]), on(0.0, &[Some(80.0)])]), Some(4));
+        assert_eq!(count(&own, &[on(0.0, &[Some(120.0)]), on(0.0, &[None])]), None);
+        assert_eq!(count(&own, &[on(0.0, &[])]), None);
+
+        let shared = Scale { cpu: None, metric: Some(metric(true)), ..scale(1, 10) };
+        assert_eq!(count(&shared, &[on(0.0, &[Some(150.0)]), on(0.0, &[Some(150.0), None])]), Some(3));
+        assert_eq!(count(&shared, &[on(0.0, &[None])]), None);
     }
 
     #[test]
     fn adds_copies_in_proportion_to_load() {
-        assert_eq!(wanted(&scale(1, 10), 2, &busy(1.4, 2)), 4);
-        assert_eq!(wanted(&scale(1, 10), 2, &busy(0.2, 2)), 1);
-        assert_eq!(wanted(&scale(1, 3), 2, &busy(2.0, 2)), 3);
-        assert_eq!(wanted(&scale(2, 10), 3, &busy(0.01, 3)), 2);
+        assert_eq!(want(&scale(1, 10), 2, &busy(1.4, 2)), 4);
+        assert_eq!(want(&scale(1, 10), 2, &busy(0.2, 2)), 1);
+        assert_eq!(want(&scale(1, 3), 2, &busy(2.0, 2)), 3);
+        assert_eq!(want(&scale(2, 10), 3, &busy(0.01, 3)), 2);
     }
 
     #[test]
@@ -286,9 +371,9 @@ mod tests {
 
     #[test]
     fn leaves_copies_alone_near_the_target() {
-        assert_eq!(wanted(&scale(1, 10), 3, &busy(0.74, 3)), 3);
-        assert_eq!(wanted(&scale(1, 10), 3, &busy(0.66, 3)), 3);
-        assert_eq!(wanted(&scale(1, 10), 3, &[]), 3);
+        assert_eq!(want(&scale(1, 10), 3, &busy(0.74, 3)), 3);
+        assert_eq!(want(&scale(1, 10), 3, &busy(0.66, 3)), 3);
+        assert_eq!(want(&scale(1, 10), 3, &[]), 3);
     }
 
     #[test]
@@ -301,10 +386,11 @@ mod tests {
             Usage {
                 cpu: 0.1,
                 memory: 0.9,
+                ..Default::default()
             };
             2
         ];
-        assert_eq!(wanted(&both, 2, &usage), 4);
+        assert_eq!(want(&both, 2, &usage), 4);
     }
 
     #[test]

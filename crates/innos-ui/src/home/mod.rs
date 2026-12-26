@@ -14,8 +14,8 @@ use gpui::{
 
 use files::Kept;
 use grid::{
-    Chosen, Grid, Layout, Placed, SIZES, Size, arrange, bottom, columns, first_free, nearest, on_top,
-    put, reading_order, span, spots_for, to_spots,
+    Chosen, Grid, Layout, Placed, SIZES, Size, above_dock, arrange, bottom, columns, first_free, nearest, on_top,
+    put, reading_order, space_below, span, spots_for, to_spots,
 };
 
 use crate::{
@@ -40,8 +40,6 @@ use crate::{
 
 const ROW: f32 = 136.;
 const BAND: f32 = 976.;
-const GAP_X: f32 = 20.;
-const GAP_Y: f32 = 24.;
 pub(crate) const ICON: f32 = 80.;
 const KEEP: usize = 60;
 const SLOP: f32 = 6.;
@@ -161,6 +159,8 @@ pub struct HomeScreen {
     /// The grid as last drawn, and where, for placing files that are dropped on it.
     grid: Grid,
     area: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    notices: Rc<Cell<f32>>,
+    scroll: gpui::ScrollHandle,
     pictures: files::Pictures,
 }
 
@@ -210,6 +210,8 @@ impl HomeScreen {
             greeting: cx.new(crate::greeting::Greeting::new),
             grid: Grid::new(6, 6),
             area: Rc::default(),
+            notices: Rc::default(),
+            scroll: gpui::ScrollHandle::new(),
             pictures: files::Pictures::new(cx),
         }
     }
@@ -473,29 +475,41 @@ impl HomeScreen {
         cx.notify();
     }
 
+    fn gaps(&self) -> (f32, f32) {
+        if self.width.get() < BAND { (12., 12.) } else { (20., 24.) }
+    }
+
     fn col(&self, band: i32) -> f32 {
         let width = self.width.get().min(BAND);
-        ((width - GAP_X * (band - 1) as f32) / band as f32).max(1.)
+        let widest = if band < 6 { 112. } else { BAND };
+        ((width - self.gaps().0 * (band - 1) as f32) / band as f32).clamp(1., widest)
+    }
+
+    fn icon_size(&self, band: i32) -> f32 {
+        (self.col(band) * 0.84).round().clamp(48., ICON)
     }
 
     fn grid(&self, window: &Window) -> Grid {
         let band = columns(f32::from(window.viewport_size().width));
-        let fit = ((self.width.get() + GAP_X) / (self.col(band) + GAP_X)).floor() as i32;
+        let gap = self.gaps().0;
+        let fit = ((self.width.get() + gap) / (self.col(band) + gap)).floor() as i32;
         Grid::new(band, fit)
     }
 
     fn pitch(&self, grid: Grid) -> (f32, f32, f32) {
         let col = self.col(grid.band);
-        (col, col + GAP_X, ROW + GAP_Y)
+        let (gap_x, gap_y) = self.gaps();
+        (col, col + gap_x, ROW + gap_y)
     }
 
     fn rect(&self, p: &Placed, grid: Grid) -> (f32, f32, f32, f32) {
         let (col, pitch_x, pitch_y) = self.pitch(grid);
+        let (gap_x, gap_y) = self.gaps();
         (
             p.x as f32 * pitch_x,
             p.y as f32 * pitch_y,
-            p.w as f32 * col + (p.w - 1) as f32 * GAP_X,
-            p.h as f32 * ROW + (p.h - 1) as f32 * GAP_Y,
+            p.w as f32 * col + (p.w - 1) as f32 * gap_x,
+            p.h as f32 * ROW + (p.h - 1) as f32 * gap_y,
         )
     }
 
@@ -718,15 +732,15 @@ impl HomeScreen {
             .into_any_element()
     }
 
-    fn launcher(&self, launcher: &Launcher, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn launcher(&self, launcher: &Launcher, size: f32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let (icons, key) = (self.icons.clone(), launcher.key.to_string());
         let picture = match &launcher.kind {
-            launch::Kind::File(file) => self.picture(file, theme, cx),
+            launch::Kind::File(file) => self.picture(file, size, theme, cx),
             _ => None,
         };
         let mut tile = div()
             .relative()
-            .child(picture.unwrap_or_else(|| icon_element(&launcher.icon, ICON, theme, cx)))
+            .child(picture.unwrap_or_else(|| icon_element(&launcher.icon, size, theme, cx)))
             .child(
                 gpui::canvas(|_, _, _| {}, move |bounds, _, _, _| {
                     icons.borrow_mut().insert(key.clone(), bounds);
@@ -743,17 +757,17 @@ impl HomeScreen {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(ICON * 0.3))
+                    .rounded(px(size * 0.3))
                     .bg(Color::BLACK.alpha(0.55))
                     .child(spinner(
                         SharedString::from(format!("job-{}", launcher.key)),
-                        ICON * 0.4,
+                        size * 0.4,
                         Color::WHITE,
                     )),
             );
         }
         if let launch::Kind::Linux(app) = &launcher.kind {
-            tile = tile.children(crate::linux::overlay(app, ICON));
+            tile = tile.children(crate::linux::overlay(app, size));
         }
         if launcher.badge > 0 {
             tile = tile.child(
@@ -790,7 +804,7 @@ impl HomeScreen {
                 div()
                     .max_w_full()
                     .truncate()
-                    .px_2()
+                    .px(px(if size < ICON { 2. } else { 8. }))
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.chip_foreground)
@@ -1154,14 +1168,15 @@ impl Render for HomeScreen {
             .map(|l| (l.key.to_string(), l.clone()))
             .collect();
         let rows = bottom(&placed) + if self.editing { 1 } else { 0 };
-        let height = (rows as f32 * (ROW + GAP_Y) - GAP_Y).max(0.);
         let editing = self.editing;
-        let (col, pitch_x, _) = self.pitch(grid);
+        let (col, pitch_x, pitch_y) = self.pitch(grid);
+        let (gap_x, gap_y) = self.gaps();
+        let height = (rows as f32 * pitch_y - gap_y).max(0.);
         let mut area = div()
             .id("home-grid")
             .relative()
             .mx_auto()
-            .w(px((grid.cols as f32 * pitch_x - GAP_X).max(col)))
+            .w(px((grid.cols as f32 * pitch_x - gap_x).max(col)))
             .h(px(height))
             .child(crate::wm::track_bounds(self.area.clone()));
         if editing {
@@ -1257,9 +1272,18 @@ impl Render for HomeScreen {
                 );
             }
         }
+        let noticed = self.unsealed.is_some() || self.update_didnt_start.is_some() || self.nvidia;
+        let notices = if noticed { self.notices.get() + 40. } else { 0. };
+        let start = crate::wm::TOP + 20.;
+        let screen = window.viewport_size();
+        let clear = f32::from(screen.height) - crate::wm::DOCK - start - notices - f32::from(self.scroll.offset().y);
         for p in &placed {
             let [left, top, w, h] = shown[&p.id];
             let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
+            let visible = if dragging { 1. } else { above_dock(top + h, h, clear) };
+            if visible <= 0. {
+                continue;
+            }
             let id = p.id.clone();
             let mut piece = div()
                 .id(SharedString::from(format!("piece-{id}")))
@@ -1275,7 +1299,7 @@ impl Render for HomeScreen {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.launcher(launcher, &theme, cx));
+                    .child(self.launcher(launcher, self.icon_size(grid.band), &theme, cx));
                 if !editing {
                     let icons = self.icons.clone();
                     piece = piece.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
@@ -1367,14 +1391,19 @@ impl Render for HomeScreen {
             }
             if dragging {
                 piece = piece.opacity(0.9).shadow_2xl();
+            } else if visible < 1. {
+                piece = piece.opacity(visible);
             }
             area = area.child(piece);
         }
-        let top = f32::from(window.viewport_size().height) * 0.12;
+        let buttons_below = editing && f32::from(screen.width) < crate::wm::COMPACT;
+        let covered = crate::wm::DOCK + if buttons_below { 48. } else { 0. };
+        let space = space_below(start + notices + height, f32::from(screen.height), covered, pitch_y);
         div()
             .id("home-screen")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| this.hold(event.position, cx)),
@@ -1398,14 +1427,16 @@ impl Render for HomeScreen {
                 div()
                     .w_full()
                     .px_6()
-                    .pt(px(top))
-                    .pb(px(112.))
+                    .pt(px(start))
+                    .pb(px(space))
                     .flex()
                     .flex_col()
                     .gap_10()
-                    .when(self.unsealed.is_some() || self.update_didnt_start.is_some() || self.nvidia, |el| {
+                    .when(noticed, |el| {
                         el.child(
                             div()
+                                .relative()
+                                .child(measure_height(self.notices.clone(), cx.entity_id()))
                                 .mx_auto()
                                 .w_full()
                                 .max_w(px(BAND))
@@ -1426,6 +1457,21 @@ impl Render for HomeScreen {
                     ),
             )
     }
+}
+
+fn measure_height(cell: Rc<Cell<f32>>, owner: gpui::EntityId) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, _, cx| {
+            let height = f32::from(bounds.size.height);
+            if (height - cell.get()).abs() > 1. {
+                cell.set(height);
+                cx.defer(move |cx| cx.notify(owner));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn app_actions(app: &api::NativeApp) -> Vec<(String, String)> {
@@ -1514,6 +1560,7 @@ impl Render for AddWidget {
 pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
     let (add, done) = (home.clone(), home.clone());
     div()
+        .occlude()
         .flex()
         .items_center()
         .gap_2()
@@ -1522,10 +1569,10 @@ pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
                 "add-widget",
                 "Add widget",
                 Variant::Outline,
-                ButtonSize::Default,
+                ButtonSize::Small,
                 theme,
             )
-            .bg(theme.surface)
+            .bg(theme.panel)
             .on_click(move |_, _, cx| {
                 let view = cx.new(|_| AddWidget::new(add.clone()));
                 dialog::show(view, cx);
@@ -1536,7 +1583,7 @@ pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
                 "done-editing",
                 "Done",
                 Variant::Primary,
-                ButtonSize::Default,
+                ButtonSize::Small,
                 theme,
             )
             .on_click(move |_, _, cx| done.update(cx, |home, cx| home.set_editing(false, cx))),

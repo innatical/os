@@ -24,7 +24,7 @@ use crate::{
 };
 
 pub const GAP: f32 = 8.0;
-pub const DOCK: f32 = 80.0;
+pub const DOCK: f32 = 82.0;
 pub const TOP: f32 = 36.0;
 pub const MIN: (f32, f32) = (380.0, 300.0);
 /// Screens narrower than this show one window at a time, filling the screen.

@@ -121,8 +121,8 @@ fn stats(day: bool) -> Value {
     let history: Vec<Value> = (0..120)
         .map(|i| {
             json!({
-                "t": now() - (119 - i as i64) * step,
-                "cpu": wave(i, 0.21, 6., 48.), "mem": wave(i, 0.05, 38., 46.), "swap": 0,
+                "t": (now() - (119 - i as i64) * step) * 1000,
+                "cpu": wave(i, 0.21, 6., 48.), "mem": wave(i, 0.05, 11.6e9, 14.4e9), "swap": 0,
                 "rx": wave(i, 0.33, 2e4, 4e6), "tx": wave(i, 0.27, 1e4, 9e5),
                 "read": wave(i, 0.4, 0., 6e6), "write": wave(i, 0.31, 1e5, 9e6),
             })

@@ -116,7 +116,7 @@ impl Width {
             "settings" => return Width { usual: 860.0, capped: true },
             "terminal" => 900.0,
             "secrets" => 960.0,
-            "files" | "manual" => 1000.0,
+            "files" | "manual" | "system" => 1000.0,
             _ => return Width::DEFAULT,
         };
         Width { usual, capped: false }

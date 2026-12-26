@@ -5,7 +5,7 @@ pub type Rect = Rectangle<i32, Logical>;
 
 pub const TOP: i32 = 36;
 const GAP: i32 = 8;
-const DOCK: i32 = 80;
+const DOCK: i32 = 82;
 pub const MIN: (i32, i32) = (380, 300);
 const COMPACT: i32 = 640;
 const CORNER: f64 = 120.0;

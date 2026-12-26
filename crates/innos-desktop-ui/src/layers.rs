@@ -27,6 +27,7 @@ impl Bridge {
 }
 
 const TOP: i32 = 36;
+const LOGO: i32 = 48;
 const LINUX: &str = "linux/";
 
 #[derive(Deserialize)]
@@ -443,6 +444,12 @@ fn control_input(open: bool) -> Vec<Area> {
     if open { vec![Area { x: 0, y: 0, w: 1 << 15, h: 1 << 15 }] } else { Vec::new() }
 }
 
+/// Only the logo, leaving the rest to the home screen's own buttons, unless the bar is over a full screen window.
+fn bar_input(windows: &[WindowState]) -> Vec<Area> {
+    let full = windows.iter().any(|w| w.fullscreen && !w.minimized);
+    vec![Area { x: 0, y: 0, w: if full { 1 << 15 } else { LOGO }, h: TOP }]
+}
+
 fn area(bounds: Bounds<Pixels>) -> Area {
     let (x, y) = (
         f32::from(bounds.origin.x).floor(),
@@ -773,6 +780,10 @@ impl Views {
             let mut l = self.live.borrow_mut();
             match event {
                 Event::Windows { windows, focused } => {
+                    let input = bar_input(&windows);
+                    if input != bar_input(&l.windows) {
+                        l.send_input("bar", input);
+                    }
                     l.windows = windows;
                     l.focused = focused;
                     // Windows' ids can change under the same key, so their dock spots follow.
@@ -782,7 +793,10 @@ impl Views {
                     log::info!("compositor mapped layer {name} as {id}");
                     l.layers.insert(name.clone(), id);
                     match name.as_str() {
-                        "bar" => l.send_input("bar", vec![Area { x: 0, y: 0, w: 1 << 15, h: TOP }]),
+                        "bar" => {
+                            let input = bar_input(&l.windows);
+                            l.send_input("bar", input);
+                        }
                         "dock" => {
                             let rects = l.dock_input.clone().unwrap_or_default();
                             l.send_input("dock", rects);

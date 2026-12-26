@@ -48,7 +48,7 @@ pub struct Layout {
 }
 
 pub fn columns(width: f32) -> i32 {
-    if width < 1024. { 4 } else { 6 }
+    if width < 700. { 4 } else { 6 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +92,15 @@ fn fits(placed: &[Placed], at: &Placed, grid: Grid) -> bool {
 
 pub fn bottom(placed: &[Placed]) -> i32 {
     placed.iter().map(|p| p.y + p.h).max().unwrap_or(0).max(0)
+}
+
+pub fn space_below(end: f32, screen: f32, covered: f32, row: f32) -> f32 {
+    if end + covered <= screen { covered } else { covered + row }
+}
+
+/// How visible something `tall` that ends at `end` is, fading out as it goes past `clear` and under the dock.
+pub fn above_dock(end: f32, tall: f32, clear: f32) -> f32 {
+    (1. - (end - clear) / (tall * 0.6)).clamp(0., 1.)
 }
 
 pub fn first_free(placed: &[Placed], id: &str, w: i32, h: i32, grid: Grid) -> Placed {
@@ -225,6 +234,21 @@ mod tests {
 
     fn boxes(ids: &[&str]) -> Vec<(String, i32, i32)> {
         ids.iter().map(|id| (id.to_string(), 1, 1)).collect()
+    }
+
+    #[test]
+    fn scrolls_by_at_least_a_row_or_not_at_all() {
+        let scroll = |end: f32| (end + space_below(end, 780., 80., 160.) - 780.).max(0.);
+        assert_eq!(scroll(672.), 0.);
+        assert_eq!(scroll(700.), 0.);
+        assert_eq!(scroll(701.), 161.);
+    }
+
+    #[test]
+    fn fades_out_on_the_way_under_the_dock() {
+        assert_eq!(above_dock(600., 100., 600.), 1.);
+        assert_eq!(above_dock(630., 100., 600.), 0.5);
+        assert_eq!(above_dock(661., 100., 600.), 0.);
     }
 
     #[test]

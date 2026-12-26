@@ -111,22 +111,22 @@ impl HomeScreen {
     }
 
     /// A picture in its own proportions, once it's loaded.
-    pub(super) fn picture(&self, file: &Kept, theme: &Theme, cx: &App) -> Option<AnyElement> {
+    pub(super) fn picture(&self, file: &Kept, size: f32, theme: &Theme, cx: &App) -> Option<AnyElement> {
         let entry = self.pictures.entries.get(&file.path)?;
         let image = self.pictures.thumbs.read(cx).get(&FilesAt::default(), entry)?;
         let (width, height) = match &image {
             ImageSource::Render(image) => (image.size(0).width.0 as f32, image.size(0).height.0 as f32),
             _ => (1., 1.),
         };
-        let scale = (ICON - 4.) / width.max(height);
+        let scale = (size - 4.) / width.max(height);
         let picture = img(image)
-            .w(px((width * scale).max(ICON / 4.)))
-            .h(px((height * scale).max(ICON / 4.)))
+            .w(px((width * scale).max(size / 4.)))
+            .h(px((height * scale).max(size / 4.)))
             .object_fit(ObjectFit::Cover)
             .rounded(px(8.))
             .bg(theme.raised)
-            .shadow(picture_shadow(ICON / 2., theme));
-        Some(div().flex().size(px(ICON)).items_center().justify_center().child(picture).into_any_element())
+            .shadow(picture_shadow(size / 2., theme));
+        Some(div().flex().size(px(size)).items_center().justify_center().child(picture).into_any_element())
     }
 }
 

@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::{
-    apps::sidebar::{self, nav_item, split},
+    apps::sidebar::{self, nav_item, split_with},
     chart::{Chart, OnHover, Series},
     color::Color,
     errors::error_text,
@@ -78,6 +78,10 @@ fn kib(v: f64) -> String {
     bytes(v)
 }
 
+fn card(content: impl IntoElement, theme: &Theme) -> AnyElement {
+    div().min_w_0().p_4().rounded_2xl().bg(theme.card).child(content).into_any_element()
+}
+
 impl Stats {
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
@@ -86,7 +90,7 @@ impl Stats {
                     (
                         cx.global::<Session>().api.clone(),
                         this.range,
-                        matches!(this.page, Page::Cpu | Page::Memory | Page::Processes),
+                        !matches!(this.page, Page::Disk | Page::Network),
                     )
                 }) else {
                     break;
@@ -167,7 +171,7 @@ impl Stats {
 
     fn header(
         &self,
-        title: &'static str,
+        title: impl Into<SharedString>,
         detail: Option<String>,
         range: bool,
         theme: &Theme,
@@ -185,7 +189,7 @@ impl Stats {
                     .flex_col()
                     .min_w_0()
                     .gap_1()
-                    .child(display(30., 37.5).child(title))
+                    .child(display(30., 37.5).truncate().child(title.into()))
                     .children(detail.map(|d| {
                         div()
                             .text_color(theme.mist)
@@ -227,10 +231,10 @@ impl Stats {
         div()
             .flex()
             .flex_col()
-            .gap_10()
+            .gap_6()
             .child(self.header(title, None, true, theme, cx))
             .children(trouble)
-            .children(body)
+            .child(div().flex().flex_col().gap_3().children(body))
             .into_any_element()
     }
 
@@ -345,28 +349,34 @@ impl Stats {
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
             .child(
                 div()
+                    .flex()
+                    .justify_between()
+                    .gap_4()
                     .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.mist)
-                    .child(title),
+                    .whitespace_nowrap()
+                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(div().min_w_0().overflow_hidden().font_features(tabular()).child(detail)),
             )
             .child(display(36., 36.).font_features(tabular()).child(value))
-            .child(
-                div()
-                    .min_h_5()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .font_features(tabular())
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(detail),
-            )
             .child(body)
             .into_any_element()
     }
 
     fn overview(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let host = cx.global::<Session>().host.clone();
+        let stats = self.reading();
+        let name = stats
+            .and_then(|s| s.hostname.clone())
+            .map(SharedString::from)
+            .unwrap_or_else(|| cx.global::<Session>().host.clone());
+        let facts = stats.map(|s| {
+            [Some(s.cpu.brand.clone()), s.os.clone(), Some(format!("up {}", uptime(s.uptime)))]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
         let body = match &self.reading {
             None => crate::parts::pending("loading", "Loading…", theme),
             Some(Err(error)) if error.code == "stats_warming_up" => div()
@@ -385,43 +395,36 @@ impl Stats {
                 )
                 .child(error_text(error))
                 .into_any_element(),
-            Some(Ok(stats)) => self
-                .server(&stats.clone(), &host, theme, cx)
-                .into_any_element(),
+            Some(Ok(stats)) => {
+                let wide = self.panel() >= 896.0;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.tiles(stats, theme, cx))
+                    .child(
+                        div()
+                            .when(wide, |el| el.grid().grid_cols(2))
+                            .when(!wide, |el| el.flex().flex_col())
+                            .gap_3()
+                            .child(self.top(true, 5, theme, cx))
+                            .child(self.top(false, 5, theme, cx)),
+                    )
+                    .into_any_element()
+            }
         };
         div()
             .flex()
             .flex_col()
-            .gap_10()
-            .child(self.header("Overview", None, true, theme, cx))
+            .gap_6()
+            .child(self.header(name, facts, true, theme, cx))
             .child(body)
             .into_any_element()
     }
 
-    fn server(
-        &self,
-        stats: &Reading,
-        host: &SharedString,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn tiles(&self, stats: &Reading, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = self.now();
         let disk = stats.disks.iter().find(|d| d.data).or(stats.disks.first());
-        let name = stats
-            .hostname
-            .clone()
-            .map(SharedString::from)
-            .unwrap_or_else(|| host.clone());
-        let facts = [
-            Some(stats.cpu.brand.clone()),
-            stats.os.clone(),
-            Some(format!("up {}", uptime(stats.uptime))),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
         let cpu_chart = self.line(
             "tile-cpu",
             "CPU",
@@ -542,50 +545,18 @@ impl Stats {
             theme,
             cx,
         );
-        let columns = if self.panel() >= 1024.0 {
-            4
-        } else if self.panel() >= 672.0 {
-            2
-        } else {
-            1
-        };
         div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_baseline()
-                    .justify_between()
-                    .gap_x_4()
-                    .gap_y_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(div().size_2().rounded_full().bg(Color::hex(0x10b981)))
-                            .child(name),
-                    )
-                    .child(div().text_size(px(14.)).text_color(theme.mist).child(facts)),
-            )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(columns)
-                    .gap_3()
-                    .child(cpu)
-                    .child(memory)
-                    .child(storage)
-                    .child(network),
-            )
+            .grid()
+            .grid_cols(if self.panel() >= 672.0 { 2 } else { 1 })
+            .gap_3()
+            .child(cpu)
+            .child(memory)
+            .child(storage)
+            .child(network)
+            .into_any_element()
     }
 
-    fn top(&self, by_cpu: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn top(&self, by_cpu: bool, most: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut list: Vec<_> = self
             .processes
             .as_ref()
@@ -597,9 +568,13 @@ impl Stats {
         } else {
             list.sort_by(|a, b| b.memory.cmp(&a.memory));
         }
-        list.truncate(6);
-        let all = link("all-processes", "All processes", theme)
-            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Processes, cx)));
+        list.truncate(most);
+        let (id, column) = if by_cpu { ("all-by-cpu", Column::Cpu) } else { ("all-by-memory", Column::Memory) };
+        let all = link(id, "Show all", theme).on_click(cx.listener(move |this, _, _, cx| {
+            this.group = Group::Processes;
+            this.sort = (column, true);
+            this.go(Page::Processes, cx);
+        }));
         let body = if list.is_empty() {
             div()
                 .text_size(px(14.))
@@ -649,16 +624,8 @@ impl Stats {
             }
             rows.into_any_element()
         };
-        section(
-            if by_cpu {
-                "Using the most CPU"
-            } else {
-                "Using the most memory"
-            },
-            Some(all.into_any_element()),
-            body,
-        )
-        .into_any_element()
+        let title = if by_cpu { "Using the most CPU" } else { "Using the most memory" };
+        card(section(title, Some(all.into_any_element()), body), theme)
     }
 
     fn headline(
@@ -668,10 +635,10 @@ impl Stats {
         chart: AnyElement,
         theme: &Theme,
     ) -> AnyElement {
-        div()
+        let content = div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap_8()
             .child(
                 div()
                     .flex()
@@ -689,8 +656,8 @@ impl Stats {
                     )
                     .children(side),
             )
-            .child(chart)
-            .into_any_element()
+            .child(chart);
+        card(content, theme)
     }
 
     fn cpu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -737,7 +704,7 @@ impl Stats {
             theme,
         )];
         let Some(stats) = stats else {
-            body.push(self.top(true, theme, cx));
+            body.push(self.top(true, 6, theme, cx));
             return self.page("CPU", body, theme, cx);
         };
         if !stats.cpu.cores.is_empty() {
@@ -777,7 +744,7 @@ impl Stats {
                         ),
                 );
             }
-            body.push(section("Cores", None, grid).into_any_element());
+            body.push(card(section("Cores", None, grid), theme));
         }
         let cores = stats.cpu.cores.len();
         let processor = section(
@@ -820,9 +787,9 @@ impl Stats {
             div()
                 .when(wide, |el| el.grid().grid_cols(2))
                 .when(!wide, |el| el.flex().flex_col())
-                .gap_12()
-                .child(self.top(true, theme, cx))
-                .child(processor)
+                .gap_3()
+                .child(self.top(true, 6, theme, cx))
+                .child(card(processor, theme))
                 .into_any_element(),
         );
         self.page("CPU", body, theme, cx)
@@ -873,7 +840,7 @@ impl Stats {
                 theme,
                 cx,
             );
-            body.push(
+            body.push(card(
                 section(
                     "Swap",
                     None,
@@ -903,11 +870,11 @@ impl Stats {
                                 ),
                         )
                         .child(swap),
-                )
-                .into_any_element(),
-            );
+                ),
+                theme,
+            ));
         }
-        body.push(self.top(false, theme, cx));
+        body.push(self.top(false, 6, theme, cx));
         self.page("Memory", body, theme, cx)
     }
 
@@ -962,19 +929,11 @@ impl Stats {
             ],
             theme,
         );
-        let mut body = vec![
-            div()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .child(legend)
-                .child(chart)
-                .into_any_element(),
-        ];
+        let mut body = vec![card(div().flex().flex_col().gap_8().child(legend).child(chart), theme)];
         if let Some(stats) = self.reading().filter(|s| !s.disks.is_empty()) {
             let main = stats.disks.iter().position(|d| d.data).unwrap_or(0);
             let columns = if self.panel() >= 768.0 { 2 } else { 1 };
-            let mut grid = div().grid().grid_cols(columns).gap_3();
+            let mut grid = div().grid().grid_cols(columns).gap_8();
             for (i, disk) in stats.disks.iter().enumerate() {
                 let kind = match disk.kind.as_str() {
                     "ssd" => "SSD",
@@ -995,9 +954,6 @@ impl Stats {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .p_4()
-                        .rounded_2xl()
-                        .bg(theme.card)
                         .child(
                             div()
                                 .flex()
@@ -1066,7 +1022,7 @@ impl Stats {
                         ),
                 );
             }
-            body.push(section("Drives", None, grid).into_any_element());
+            body.push(card(section("Drives", None, grid), theme));
         }
         self.page("Storage", body, theme, cx)
     }
@@ -1097,15 +1053,7 @@ impl Stats {
             ],
             theme,
         );
-        let mut body = vec![
-            div()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .child(legend)
-                .child(chart)
-                .into_any_element(),
-        ];
+        let mut body = vec![card(div().flex().flex_col().gap_8().child(legend).child(chart), theme)];
         if let Some(stats) = self.reading().filter(|s| !s.networks.is_empty()) {
             let wide = self.panel() >= 672.0;
             let cell = |text: String, right: bool| {
@@ -1153,7 +1101,7 @@ impl Stats {
                         }),
                 );
             }
-            body.push(section("Connections", None, table).into_any_element());
+            body.push(card(section("Connections", None, table), theme));
         }
         self.page("Network", body, theme, cx)
     }
@@ -1391,7 +1339,7 @@ impl Stats {
         div()
             .flex()
             .flex_col()
-            .gap_8()
+            .gap_6()
             .child(self.header("Processes", detail, false, theme, cx))
             .children(trouble)
             .child(controls)
@@ -1401,7 +1349,7 @@ impl Stats {
                     .child("Gathering readings…")
                     .into_any_element()
             } else {
-                table.into_any_element()
+                card(table, theme)
             })
             .when(total > count, |el| {
                 el.child(
@@ -1442,7 +1390,7 @@ impl Render for Stats {
             .flex_col()
             .flex_grow(1.)
             .child(self.width.probe(cx.entity_id()))
-            .child(split(cx.entity_id(), "system", nav, body, &theme, cx))
+            .child(split_with(cx.entity_id(), "system", nav, body, false, &theme, cx))
             .into_any_element()
     }
 }

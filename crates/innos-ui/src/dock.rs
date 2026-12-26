@@ -199,15 +199,26 @@ pub struct Dock {
     shown: Rc<Cell<f32>>,
 }
 
-const ICON: f32 = 32.0;
+const BUTTON: f32 = 54.0;
 const ITEM_ICON: f32 = 44.0;
-const HEIGHT: f32 = 54.0;
-const LIFT: f32 = 20.0;
+const GRID_ICON: f32 = 64.0;
+const PAD: f32 = 6.0;
+const GAP: f32 = 8.0;
+const HEIGHT: f32 = BUTTON + PAD * 2.0;
+const LIFT: f32 = 8.0;
+const SEARCH_WIDTH: f32 = 344.0;
+const INSTALL_WIDTH: f32 = 188.0;
 const BLUR: f32 = 40.0;
 const COMPACT: f32 = 640.0;
 const COLUMNS: usize = 5;
 const PANEL_WIDTH: f32 = 544.0;
 const PANEL_HEIGHT: f32 = 480.0;
+
+/// How big each of `count` buttons is, shrinking so a full dock still fits a screen `width` wide.
+fn button_size(width: f32, count: usize, install: bool) -> f32 {
+    let taken = 32.0 + SEARCH_WIDTH + 64.0 + if install { INSTALL_WIDTH } else { 0.0 };
+    ((width - taken) / count.max(1) as f32 - GAP).floor().clamp(36.0, BUTTON)
+}
 
 /// What a file or folder kept in the dock or on the home screen is called.
 pub fn file_name(path: &str) -> SharedString {
@@ -481,7 +492,7 @@ impl Dock {
         }
     }
 
-    fn search(&self, theme: &Theme) -> impl IntoElement {
+    fn search(&self, width: f32, theme: &Theme) -> impl IntoElement {
         let on = self.on.clone();
         let searching = self.state.searching;
         let typed = !self.query.is_empty();
@@ -499,15 +510,15 @@ impl Dock {
             div()
                 .id("search")
                 .flex()
-                .w(px(288.))
+                .w(px(width))
+                .h(px(BUTTON))
                 .items_center()
                 .gap_3()
-                .py(px(10.))
-                .pl_4()
-                .pr_3()
+                .pl_5()
+                .pr_4()
                 .rounded_full()
-                .text_size(px(14.))
-                .line_height(px(20.))
+                .text_size(px(17.))
+                .line_height(px(24.))
                 .text_color(theme.mist)
                 .cursor_text()
                 .on_click(move |_, window, cx| {
@@ -517,7 +528,7 @@ impl Dock {
                 })
                 .child(
                     icon_set::icon("magnifying-glass")
-                        .size(px(14.))
+                        .size(px(18.))
                         .flex_none()
                         .text_color(theme.mist),
                 )
@@ -530,24 +541,27 @@ impl Dock {
                         .overflow_hidden()
                         .when(typed, |el| el.text_color(theme.foreground))
                         .when(searching && !typed, |el| {
-                            el.child(div().mr(px(1.)).w(px(1.)).h(px(18.)).bg(theme.foreground))
+                            el.child(div().mr(px(1.)).w(px(1.)).h(px(22.)).bg(theme.foreground))
                         })
                         .child(div().whitespace_nowrap().child(text))
                         .when(searching && typed, |el| {
-                            el.child(div().ml(px(1.)).w(px(1.)).h(px(18.)).bg(theme.foreground))
+                            el.child(div().ml(px(1.)).w(px(1.)).h(px(22.)).bg(theme.foreground))
                         }),
                 )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded_md()
-                        .bg(theme.foreground.alpha(0.05))
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .when(searching, |el| el.opacity(0.))
-                        .child(key),
-                ),
+                .when(width >= SEARCH_WIDTH, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_md()
+                            .bg(theme.foreground.alpha(0.05))
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .when(searching, |el| el.opacity(0.))
+                            .child(key),
+                    )
+                }),
         )
     }
 
@@ -576,6 +590,7 @@ impl Dock {
             list.flex_col()
         };
         let cell = ((width - 2.0 - 24.0 - 4.0 * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor();
+        let size = if grid { GRID_ICON.min(cell - 8.0) } else { ITEM_ICON };
         for (n, item) in found.iter().enumerate() {
             let on = self.on.clone();
             let key = item.key.clone();
@@ -584,11 +599,11 @@ impl Dock {
             let icon = div()
                 .relative()
                 .flex_none()
-                .child(icon_element(&item.icon, ITEM_ICON, theme, cx))
+                .child(icon_element(&item.icon, size, theme, cx))
                 .children(
                     item.linux
                         .as_ref()
-                        .and_then(|app| crate::linux::overlay(app, ITEM_ICON)),
+                        .and_then(|app| crate::linux::overlay(app, size)),
                 )
                 .child(crate::wm::track_bounds(bounds.clone()));
             let linux = item.linux.clone();
@@ -796,7 +811,7 @@ impl Dock {
         });
         let place = move |el: gpui::Div, t: f32| {
             shown.set(t);
-            el.bottom(px(58.0 + 12.0 - 8.0 * (1.0 - t))).opacity(t)
+            el.bottom(px(HEIGHT + 6.0 - 8.0 * (1.0 - t))).opacity(t)
         };
         if !open {
             place(panel, 1.)
@@ -873,20 +888,21 @@ impl Dock {
         &self,
         index: usize,
         win: &DockWindow,
+        size: f32,
         bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
         dock: WeakEntity<Self>,
         theme: &Theme,
         cx: &mut App,
     ) -> impl IntoElement {
         let active = win.open && self.state.front.as_ref() == Some(&win.key);
-        let icon = icon_element(&win.icon, ICON, theme, cx);
+        let icon = icon_element(&win.icon, size, theme, cx);
         let on = self.on.clone();
         let key = win.key.clone();
         let (from, to) = if active { (4., 12.) } else { (12., 4.) };
         let changed = self.front.moved() && (active || self.previous_front == Some(index));
         let indicator = div()
             .absolute()
-            .bottom(px(-2.))
+            .bottom(px(-8.))
             .h_1()
             .rounded_full()
             .bg(theme.foreground)
@@ -914,18 +930,16 @@ impl Dock {
             .then(|| win.pin.clone().map(|pin| DockDrag { pin, icon: win.icon.clone() }))
             .flatten();
         let before = win.pinned.then(|| win.pin.clone()).flatten();
-        let lit = theme.raised;
         div()
             .id(ElementId::Name(win.key.clone()))
             .relative()
             .flex()
-            .size_10()
+            .size(px(size))
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded_full()
             .cursor_pointer()
-            .hover(|s| s.bg(theme.hover))
+            .hover(|s| s.opacity(0.85))
             .on_click({
                 let bounds = bounds.clone();
                 let on = on.clone();
@@ -961,7 +975,7 @@ impl Dock {
                 el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             })
             .when(self.state.pinning, |el| {
-                el.drag_over::<DockDrag>(move |s, _, _, _| s.bg(lit))
+                el.drag_over::<DockDrag>(|s, _, _, _| s.opacity(0.5))
                     .on_drop(move |drag: &DockDrag, window, cx| {
                         cx.stop_propagation();
                         on(DockEvent::Pin { pin: drag.pin.clone(), before: before.clone() }, window, cx)
@@ -978,13 +992,14 @@ impl Dock {
         div()
             .id("install")
             .flex()
-            .h_10()
+            .flex_none()
+            .h(px(BUTTON))
             .items_center()
-            .px_4()
+            .px_5()
             .rounded_full()
             .bg(primary)
             .hover(move |s| s.bg(primary.alpha(0.85)))
-            .text_size(px(14.))
+            .text_size(px(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(Color::WHITE)
             .cursor_pointer()
@@ -1057,17 +1072,26 @@ impl Render for Dock {
         } else {
             (searching || closing).then(|| self.panel(weak, &theme, window, cx))
         };
+        let across = f32::from(window.viewport_size().width);
+        let size = button_size(across, self.state.windows.len(), self.state.live);
+        let search = SEARCH_WIDTH.min(across - 32.0 - PAD * 2.0);
+        let shown = self.shown.clone();
         let mut nav = div()
             .flex()
             .items_center()
-            .gap_1()
-            .p(px(7.))
-            .when(!self.state.windows.is_empty(), |el| el.pr(px(13.)))
-            .rounded_full()
-            .bg(theme.frost)
+            .gap(px(GAP))
+            .p(px(PAD))
             .relative()
             .children(panel)
-            .child(self.search(&theme))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.glass.pane(Pane::new(BLUR, BUTTON / 2.), move || shown.get()))
+                    .child(crate::icon::tile_shadow(BUTTON / 2., &theme))
+                    .child(div().rounded_full().bg(theme.frost).child(self.search(search, &theme)))
+                    .child(crate::icon::tile_outline(BUTTON / 2., &theme)),
+            )
             .when(self.state.live, |el| el.child(self.install(&theme)))
             .when(self.state.pinning, |el| {
                 let on = self.on.clone();
@@ -1075,27 +1099,17 @@ impl Render for Dock {
                     on(DockEvent::Pin { pin: drag.pin.clone(), before: None }, window, cx)
                 })
             });
-        let divider = || {
-            div()
-                .mx(px(6.))
-                .h_6()
-                .w(px(1.))
-                .bg(theme.foreground.alpha(0.1))
-        };
-        if !self.state.windows.is_empty() {
-            nav = nav.child(divider());
-        }
         let windows: Vec<_> = self.state.windows.clone();
         let mut spots = Vec::new();
         for (index, win) in windows.iter().enumerate() {
             if index > 0 && windows[index - 1].pinned && !win.pinned {
-                nav = nav.child(divider());
+                nav = nav.child(div().mx_1().h_8().w(px(1.)).flex_none().bg(theme.foreground.alpha(0.2)));
             }
             let bounds = Rc::new(Cell::new(None));
             if win.open {
                 spots.push((win.key.clone(), bounds.clone()));
             }
-            nav = nav.child(self.window_button(index, win, bounds, dock.clone(), &theme, cx));
+            nav = nav.child(self.window_button(index, win, size, bounds, dock.clone(), &theme, cx));
         }
         if let Some(report) = self.on_spots.clone() {
             let reported = self.reported_spots.clone();
@@ -1145,21 +1159,13 @@ impl Render for Dock {
             shown.set(1.0 - t);
             el.bottom(px(LIFT - slide * t)).opacity(1.0 - t)
         };
-        let shown = self.shown.clone();
         let row = div()
             .absolute()
             .left_0()
             .right_0()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .relative()
-                    .child(self.glass.pane(Pane::new(BLUR, HEIGHT), move || shown.get()))
-                    .child(crate::icon::tile_shadow(HEIGHT / 2., &theme))
-                    .child(nav)
-                    .child(crate::icon::tile_outline(HEIGHT / 2., &theme)),
-            );
+            .child(nav);
         let row = if self.hidden.moved() {
             let (from, to) = if hidden { (0., 1.) } else { (1., 0.) };
             place(row, from)

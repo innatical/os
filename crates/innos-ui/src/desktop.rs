@@ -1032,11 +1032,15 @@ impl Render for Home {
                     .children(self.control.clone().map(|control| div().absolute().inset_0().child(control)))
             })
             .when(self.screen.read(cx).editing(), |el| {
+                let compact = f32::from(window.viewport_size().width) < crate::wm::COMPACT;
                 el.child(
                     div()
                         .absolute()
-                        .top(gpui::px(44.))
-                        .right_5()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .map(|el| if compact { el.bottom(gpui::px(crate::wm::DOCK + 8.)) } else { el.top(gpui::px(4.)) })
                         .child(editing_buttons(&self.screen, &theme)),
                 )
             })

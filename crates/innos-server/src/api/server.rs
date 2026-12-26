@@ -3020,23 +3020,11 @@ async fn service_database_tables(
     ))
 }
 
-#[derive(Deserialize)]
-struct RoleChange {
-    #[serde(default)]
-    host: String,
-    #[serde(default)]
-    server_id: u64,
-    #[serde(default)]
-    standbys: Vec<u64>,
-    #[serde(default)]
-    generation: Option<u64>,
-}
-
 async fn service_database_role(
     State(state): State<AppState>,
     _: Admin,
     Path((name, action)): Path<(String, String)>,
-    Json(body): Json<RoleChange>,
+    Json(body): Json<crate::services::RoleChange>,
 ) -> Result<StatusCode> {
     if !body.host.is_empty() && !crate::services::valid_name(body.host.trim_end_matches(".innos")) {
         return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
@@ -3044,20 +3032,7 @@ async fn service_database_role(
     if matches!(action.as_str(), "promote" | "unsync") && !state.cluster.reaches_quorum().await {
         return Err(AppError::Api(StatusCode::CONFLICT, "cut_off"));
     }
-    to_completion(async move {
-        state
-            .services
-            .database_role(
-                &name,
-                &action,
-                &body.host,
-                body.server_id,
-                &body.standbys,
-                body.generation,
-            )
-            .await
-    })
-    .await?;
+    to_completion(async move { state.services.database_role(&name, &action, &body).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

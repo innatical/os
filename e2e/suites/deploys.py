@@ -243,7 +243,8 @@ def gpus(bed):
     check(len(held()) == total and len(set(held())) == total, f"after an update they hold {held()}")
     bed.deploy(model(total) + client("other", extra="gpus = 1"), wait=False)
     until("the plan to say why one waits", lambda: any("GPU" in n["text"] for n in bed.view()["plan"]["notes"]), 60)
-    check(len(set(held())) == len(held()), f"with too many copies they hold {held()}")
+    seen = held()
+    check(len(set(seen)) == len(seen), f"with too many copies they hold {seen}")
     bed.deploy(model(1))
 
 

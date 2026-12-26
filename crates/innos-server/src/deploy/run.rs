@@ -2888,7 +2888,7 @@ async fn keep_writers_noting(
                         follower,
                         &service,
                         "follow",
-                        json!({ "host": crate::databases::address(&service), "server_id": follower, "generation": generation }),
+                        json!({ "host": crate::databases::address(&service), "server_id": follower, "generation": generation, "writer": writer }),
                     )
                     .await
                 }

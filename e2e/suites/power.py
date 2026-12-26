@@ -73,20 +73,29 @@ def under_way(bed):
 def rows(bed):
     bed.deploy('[databases.main]\nengine = "postgres"\n' + client(image=POSTGRES, extra='databases = ["main"]'))
     where = bed.where("client")[0]
-    where.inside("client", 'psql "$DATABASE_URL" -c "create table kept (n int primary key)"')
-    script = 'n=0; while :; do n=$((n+1)); psql "$DATABASE_URL" -qc "insert into kept values ($n)" && echo $n; done'
-    writing = subprocess.Popen(["docker", "exec", where.container, "docker", "exec", where.containers("client")[0], "sh", "-c", script],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    pause(8)
+    where.inside("client", 'psql "$DATABASE_URL" -c "create table kept (turn int, writer int, n int, at timestamptz default clock_timestamp())"')
     servers = list(bed.servers.values())
-    cut(servers)
-    saved = [int(line) for line in writing.communicate(timeout=60)[0].split()]
-    check(len(saved) > 10, f"only {len(saved)} rows were written")
-    back(bed, servers)
-    count = lambda: bed.where("client")[0].inside("client", f'psql "$DATABASE_URL" -AtXc "select count(*) from kept where n <= {saved[-1]}"', check=False)
-    until("the database to answer", lambda: count().isdigit(), 180)
-    check(int(count()) == len(saved), f"{len(saved)} rows were confirmed and {count()} are left")
-    bed.measure("rows confirmed before the power went", len(saved))
+    rows = lambda sql: bed.where("client")[0].inside("client", f'psql "$DATABASE_URL" -AtXc "{sql}"', check=False).split()
+    total = 0
+    for turn in range(3):
+        where = bed.where("client")[0]
+        script = lambda writer: ('n=0; while :; do n=$((n+1)); psql "$DATABASE_URL" -qc '
+                                 f'"insert into kept values ({turn}, {writer}, $n)" && echo $n; done')
+        writing = [subprocess.Popen(["docker", "exec", where.container, "docker", "exec", where.containers("client")[0], "sh", "-c", script(writer)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for writer in range(4)]
+        pause(5)
+        cut(servers)
+        saved = [[int(line) for line in one.communicate(timeout=60)[0].split()] for one in writing]
+        check(min(map(len, saved)) > 5, f"only {[len(s) for s in saved]} rows were written")
+        back(bed, servers)
+        until("the database to answer", lambda: rows("select 1") == ["1"], 180)
+        for writer, confirmed in enumerate(saved):
+            left = {int(n) for n in rows(f"select n from kept where turn = {turn} and writer = {writer}")}
+            missing = [n for n in confirmed if n not in left]
+            check(not missing, f"after cut {turn}, writer {writer} had rows up to {confirmed[-1]} confirmed, but {missing} are gone; "
+                               f"the newest row left is from {rows('select max(at)::time from kept')}")
+            total += len(confirmed)
+    bed.measure("rows confirmed before the power went", total)
 
 
 @scenario("everything loses power at once, again and again")

@@ -137,6 +137,7 @@ pub struct Services {
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
     follows: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Followed>>>>>,
+    copied: Mutex<HashMap<String, Copied>>,
     reserved: Mutex<HashMap<u16, (String, Instant)>>,
     making_mesh: tokio::sync::Mutex<()>,
     /// Chosen for networks that Docker hasn't made yet.
@@ -163,6 +164,32 @@ struct Followed {
     at: Instant,
     round: Option<u64>,
     follows: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct RoleChange {
+    pub host: String,
+    pub server_id: u64,
+    pub standbys: Vec<u64>,
+    pub generation: Option<u64>,
+    pub writer: Option<u64>,
+}
+
+struct Copied {
+    at: Instant,
+    writer: Option<u64>,
+    generation: Option<u64>,
+}
+
+impl Copied {
+    /// A new leader doesn't know what the last one asked for, so it may ask for the same copy again.
+    fn answers(&self, asked: Instant, change: &RoleChange) -> bool {
+        self.at >= asked
+            && change.writer.is_some()
+            && self.writer == change.writer
+            && self.generation == change.generation
+    }
 }
 
 pub(crate) fn reads(name: &str) -> String {
@@ -412,6 +439,7 @@ impl Services {
             store,
             program,
             locks: Mutex::default(),
+            copied: Mutex::default(),
             jobs: Arc::default(),
             runs: runs::Runs::default(),
             used: images::Used::default(),
@@ -829,11 +857,9 @@ impl Services {
         &self,
         name: &str,
         action: &str,
-        host: &str,
-        server_id: u64,
-        standbys: &[u64],
-        generation: Option<u64>,
+        change: &RoleChange,
     ) -> Result<()> {
+        let asked = Instant::now();
         self.service_dir(name)?;
         let database = self
             .database(name)
@@ -842,11 +868,12 @@ impl Services {
         let _guard = self.lock(name).await;
         match action {
             "prepare" => {
-                if let Some(script) = database.prepare_script(standbys) {
+                if let Some(script) = database.prepare_script(&change.standbys) {
                     self.database_exec(name, &script).await?;
                 }
             }
             "promote" => {
+                self.copied.lock().unwrap().remove(name);
                 // Cut on both sides, so no read connection lives on into a copy that takes writes.
                 self.cut(&reads(name));
                 let promoted = self.database_exec(name, &database.promote_script()).await;
@@ -859,11 +886,14 @@ impl Services {
                 }
             }
             "slot" => {
-                if let Some(script) = database.use_slot_script(server_id) {
+                if let Some(script) = database.use_slot_script(change.server_id) {
                     self.database_exec(name, &script).await?;
                 }
             }
             "follow" => {
+                if self.copied.lock().unwrap().get(name).is_some_and(|c| c.answers(asked, change)) {
+                    return Ok(());
+                }
                 if self.writing(name, &database).await {
                     let job = self.begin(name, "backup")?;
                     let compose =
@@ -875,8 +905,14 @@ impl Services {
                     job.finish(&saved);
                     saved?;
                 }
-                self.follow_now(name, &database, host, server_id).await?;
-                self.set_generation(name, generation).await?;
+                self.follow_now(name, &database, &change.host, change.server_id).await?;
+                self.set_generation(name, change.generation).await?;
+                let copied = Copied {
+                    at: Instant::now(),
+                    writer: change.writer,
+                    generation: change.generation,
+                };
+                self.copied.lock().unwrap().insert(name.to_owned(), copied);
             }
             _ => return Err(AppError::Api(StatusCode::NOT_FOUND, "unknown_action")),
         }
@@ -2801,6 +2837,19 @@ mod tests {
             "Id": "c", "Names": ["/c"], "Image": "i", "State": state, "Status": status,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_copy_finished_while_waiting_isnt_made_again() {
+        let asked = Instant::now();
+        let later = asked + Duration::from_secs(1);
+        let change = |writer, generation| RoleChange { writer, generation, ..RoleChange::default() };
+        let copied = |at| Copied { at, writer: Some(2), generation: Some(7) };
+        assert!(copied(later).answers(asked, &change(Some(2), Some(7))));
+        assert!(!copied(asked).answers(later, &change(Some(2), Some(7))));
+        assert!(!copied(later).answers(asked, &change(Some(3), Some(7))));
+        assert!(!copied(later).answers(asked, &change(Some(2), Some(8))));
+        assert!(!copied(later).answers(asked, &change(None, Some(7))));
     }
 
     #[test]

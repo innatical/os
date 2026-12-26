@@ -303,12 +303,12 @@ impl Servers {
             server.disk.map(|disk| format!("Disk {}% full", disk.used_percent())),
         ];
         let labelling = self.labelling.as_ref() == Some(&server.id);
-        let mut row = div()
+        let about = div()
             .flex()
+            .flex_1()
+            .min_w(px(260.))
             .items_center()
             .gap_3()
-            .px_4()
-            .py_3()
             .child(div().size(px(10.)).flex_none().rounded_full().bg(dot))
             .child(
                 div().min_w_0().flex_1().child(name).child(
@@ -325,7 +325,7 @@ impl Servers {
             );
         let this = cx.entity().downgrade();
         let id = server.id.clone();
-        row = row.child(
+        let mut row = div().flex().flex_wrap().items_center().gap_3().child(
             button(SharedString::from(format!("labels-{id}")), "Labels", Variant::Ghost, Size::Small, theme)
                 .text_color(theme.mist)
                 .on_click(cx.listener({
@@ -460,7 +460,7 @@ impl Servers {
         }
         let staying = self.staying.get(&server.id).filter(|_| server.empty);
         div()
-            .child(row)
+            .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1().px_4().py_3().child(about).child(row))
             .children(staying.map(|staying| left(staying, theme)))
             .when(labelling, |el| el.child(self.label_editor(server, theme, cx)))
             .into_any_element()

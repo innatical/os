@@ -128,6 +128,10 @@ impl Machine {
         }
     }
 
+    pub fn set_permissions(&mut self, permissions: Vec<AppPermissions>) {
+        self.permissions = permissions;
+    }
+
     /// How much room the screen has at its resolution and scale.
     pub fn size(&self) -> (f32, f32) {
         let display = &self.displays[0];

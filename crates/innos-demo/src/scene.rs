@@ -20,11 +20,12 @@ pub enum Screen {
     RecoveryKey,
     Unlock,
     UnlockKey,
+    Installer,
 }
 
 impl Screen {
     pub fn desktop_only(self) -> bool {
-        matches!(self, Screen::Lock | Screen::RecoveryKey | Screen::Unlock | Screen::UnlockKey)
+        matches!(self, Screen::Lock | Screen::RecoveryKey | Screen::Unlock | Screen::UnlockKey | Screen::Installer)
     }
 }
 
@@ -43,8 +44,12 @@ pub enum Step {
     Click(f32, f32),
     RightClick(f32, f32),
     Drag((f32, f32), (f32, f32)),
+    /// Scrolls down this far at a point.
+    Scroll((f32, f32), f32),
     Press(String),
     Type(String),
+    /// Lets this many seconds pass.
+    Wait(u32),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,6 +66,10 @@ pub struct Scene {
     pub online: bool,
     /// The store's apps that are installed, by name or ID, or the usual ones.
     pub installed: Option<Vec<String>>,
+    /// Files with answers to use instead of the usual ones.
+    pub data: Vec<String>,
+    /// Whether an app is asking to use a folder.
+    pub ask: bool,
     pub apps: Vec<(String, String)>,
     pub steps: Vec<Step>,
 }
@@ -78,6 +87,8 @@ impl Default for Scene {
             screen: Screen::Home,
             online: false,
             installed: None,
+            data: Vec::new(),
+            ask: false,
             apps: Vec::new(),
             steps: Vec::new(),
         }
@@ -123,6 +134,8 @@ impl Scene {
                 "--icon-pack" => scene.icon_pack = Some(value()?.clone()),
                 "--server" => scene.server = true,
                 "--offline" => scene.online = false,
+                "--data" => scene.data.push(value()?.clone()),
+                "--ask" => scene.ask = true,
                 "--installed" => {
                     let apps = value()?.split(',').map(|app| app.trim().to_owned()).filter(|app| !app.is_empty() && app != "none");
                     scene.installed = Some(apps.collect());
@@ -136,7 +149,8 @@ impl Scene {
                         "recovery-key" => Screen::RecoveryKey,
                         "unlock" => Screen::Unlock,
                         "unlock-key" => Screen::UnlockKey,
-                        other => bail!("{other} isn't home, sign-in, setup, lock, recovery-key, unlock or unlock-key"),
+                        "installer" => Screen::Installer,
+                        other => bail!("{other} isn't home, sign-in, setup, lock, recovery-key, unlock, unlock-key or installer"),
                     }
                 }
                 "--click" | "--right-click" => {
@@ -150,8 +164,18 @@ impl Scene {
                     let (from, to) = ends.with_context(|| format!("{path} isn't two points like 200,120:640,400"))?;
                     scene.steps.push(Step::Drag(from, to));
                 }
+                "--scroll" => {
+                    let text = value()?;
+                    let parts = text.split_once(':').and_then(|(at, by)| pair(at, ',').zip(by.parse().ok()));
+                    let (at, by) = parts.with_context(|| format!("{text} isn't a point and a distance like 200,120:400"))?;
+                    scene.steps.push(Step::Scroll(at, by));
+                }
                 "--press" => scene.steps.push(Step::Press(value()?.clone())),
                 "--type" => scene.steps.push(Step::Type(value()?.clone())),
+                "--wait" => {
+                    let text = value()?;
+                    scene.steps.push(Step::Wait(text.parse().ok().with_context(|| format!("{text} isn't a number of seconds"))?));
+                }
                 flag if flag.starts_with("--") => bail!("there's no {flag}"),
                 path if path.ends_with(".png") => out = Some(path.into()),
                 app => scene.apps.push(app_at(app)?),
@@ -162,6 +186,9 @@ impl Scene {
         }
         if scene.server && scene.installed.is_some() {
             bail!("only a desktop has the store's apps installed");
+        }
+        if scene.ask && (scene.server || scene.screen != Screen::Home) {
+            bail!("apps only ask on a desktop's home screen");
         }
         Ok((scene, out))
     }
@@ -194,6 +221,11 @@ impl Scene {
             Screen::RecoveryKey => words.push("--screen recovery-key".into()),
             Screen::Unlock => words.push("--screen unlock".into()),
             Screen::UnlockKey => words.push("--screen unlock-key".into()),
+            Screen::Installer => words.push("--screen installer".into()),
+        }
+        words.extend(self.data.iter().map(|file| format!("--data {file}")));
+        if self.ask {
+            words.push("--ask".into());
         }
         if !self.online {
             words.push("--offline".into());
@@ -278,7 +310,7 @@ mod tests {
 
     #[test]
     fn the_command_makes_the_same_scene() {
-        let text = "--size 1160x760,620x900 --light --accent moss --vivid --icon-pack pack.json --offline --installed firefox,org.blender.Blender files@left secrets@560x700 terminal shot.png";
+        let text = "--size 1160x760,620x900 --light --accent moss --vivid --icon-pack pack.json --data a.json --data b.json --ask --offline --installed firefox,org.blender.Blender files@left secrets@560x700 terminal shot.png";
         let (scene, out) = parse(text).unwrap();
         assert_eq!(out, Some("shot.png".into()));
         assert_eq!(scene.apps[1], ("secrets".into(), "560x700".into()));
@@ -290,7 +322,7 @@ mod tests {
 
     #[test]
     fn mistakes_are_caught() {
-        for wrong in ["--size big", "--accent pink", "files@middle", "notepad", "--nope", "--click", "--drag 200,120","--server --screen lock", "--server --installed firefox"] {
+        for wrong in ["--size big", "--accent pink", "files@middle", "notepad", "--nope", "--click", "--drag 200,120","--server --screen lock", "--server --ask","--server --installed firefox"] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }
         assert_eq!(parse("files#folder:~/a@b").unwrap().0.apps[0].1, "default");

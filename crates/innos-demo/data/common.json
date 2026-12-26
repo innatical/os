@@ -4,6 +4,39 @@
   "/cluster": { "cluster": null },
   "/backups": [],
   "/keyring": { "person": "sam", "keyring": null, "linked": false },
+  "passwords": [
+    {
+      "kind": "login", "title": "Acme Shop", "urls": ["https://shop.example.com"], "updated_at": "@-1900800",
+      "fields": [
+        { "key": "username", "label": "Username", "value": "sam@example.com", "kind": "text" },
+        { "key": "password", "label": "Password", "value": "example-password", "kind": "hidden" }
+      ]
+    },
+    {
+      "kind": "login", "title": "Example Mail", "urls": ["https://mail.example.com"], "favorite": true, "updated_at": "@-604800",
+      "fields": [
+        { "key": "username", "label": "Username", "value": "sam@example.com", "kind": "text" },
+        { "key": "password", "label": "Password", "value": "example-password", "kind": "hidden" },
+        { "key": "totp", "label": "One-time code", "value": "JBSWY3DPEHPK3PXP", "kind": "totp" }
+      ]
+    },
+    {
+      "kind": "card", "title": "Everyday card", "updated_at": "@-5184000",
+      "fields": [
+        { "key": "holder", "label": "Name on card", "value": "Sam Rivera", "kind": "text" },
+        { "key": "number", "label": "Number", "value": "0000 0000 0000 0042", "kind": "hidden" },
+        { "key": "expires", "label": "Expires", "value": "04/30", "kind": "text" }
+      ]
+    },
+    { "kind": "note", "title": "Studio alarm", "notes": "The panel is behind the coats", "updated_at": "@-2592000" },
+    {
+      "kind": "login", "title": "Train tickets", "urls": ["https://trains.example.com"], "updated_at": "@-864000",
+      "fields": [
+        { "key": "username", "label": "Username", "value": "sam", "kind": "text" },
+        { "key": "password", "label": "Password", "value": "example-password", "kind": "hidden" }
+      ]
+    }
+  ],
   "/found": { "found": [] },
   "/alerts": { "alerts": [], "unreachable": [] },
   "/account": { "user": "sam", "accounts": [{ "name": "sam", "full_name": "Sam Rivera" }], "suggested": "sam", "has_password": true },
@@ -24,7 +57,7 @@
     "cloud": false,
     "people": [
       { "id": "1", "name": "sam", "role": "admin", "account": "sam", "owner": true, "me": true },
-      { "id": "2", "name": "robin", "role": "member", "account": "robin" }
+      { "id": "2", "name": "robin", "role": "standard", "account": "robin" }
     ]
   },
   "/stats/processes": {

@@ -2,9 +2,11 @@ mod catalog;
 mod compose;
 mod fake;
 mod icons;
+mod installer;
 mod live;
 mod machine;
 mod panel;
+mod passwords;
 mod scene;
 mod shot;
 mod stage;
@@ -30,8 +32,11 @@ can start somewhere: 'files#folder:~/Documents' or manual#backups.
   --vivid            the vivid app icons
   --icon-pack FILE   an icon pack to use
   --server           a server's interface instead of a desktop's
-  --screen NAME      home, sign-in, setup, lock or recovery-key, or unlock or unlock-key for
-                     the screen that asks for the disk's password or recovery key
+  --screen NAME      home, sign-in, setup, lock, recovery-key or installer, or unlock or
+                     unlock-key for the screen that asks for the disk's password or recovery key
+  --ask              an app asking to use a folder
+  --data FILE        answers to use instead of the usual ones, as JSON like the files in
+                     crates/innos-demo/data. A later file goes over an earlier one
   --installed APPS   the store's apps that are installed, by name or ID, like 'firefox,obs studio',
                      or none
   --offline          a few made-up store apps without icons, instead of the real store
@@ -41,8 +46,10 @@ Pictures can also do things first, in the order given:
   --click X,Y        click a point
   --right-click X,Y  open the menu there
   --drag X,Y:X,Y     drag from one point to another
-  --press KEYS      press keys, like super-space or escape
+  --scroll X,Y:DOWN  scroll down at a point, or up if it's negative
+  --press KEYS       press keys, like super-space or escape
   --type TEXT        type text
+  --wait SECONDS     let time pass, for numbers that are measured over a while
 ";
 
 fn main() {

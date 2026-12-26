@@ -15,7 +15,7 @@ use gpui::{
     SharedString, Window, point, px, size,
 };
 use innos_desktop_protocol::{
-    Area, Backdrop, Dropped, Event, Layout, Look, Outgoing, Pick, Picked, Pin, Request, Saved, Width, WindowState,
+    Area, Backdrop, Dropped, Event, Layout, Look, Outgoing, Permission, Pick, Picked, Pin, Question, Request, Saved, Width, WindowState,
 };
 use innos_desktop_ui::layers::Layers;
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ use ui::{
 
 use crate::{
     fake::Fake,
+    installer::Installer,
     machine::{Answer, Machine},
     scene::{Scene, Screen, app_of, default_accent},
     surface::{Backing, Surface, hidden},
@@ -46,6 +47,7 @@ const READY_WAIT: Duration = Duration::from_secs(2);
 const GRIP: f32 = 40.;
 const SLOP: f32 = 4.;
 const BAR: f32 = 40.;
+const ASK: (f32, f32) = (460., 300.);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
@@ -158,6 +160,7 @@ pub struct Stage {
     pub spots: HashMap<u32, Rect>,
     picks: HashMap<u64, Waiting>,
     machine: Machine,
+    installer: Installer,
     look: Option<Look>,
     pub locked: bool,
     reveal: bool,
@@ -256,7 +259,7 @@ fn seen_from(mut input: PlatformInput, origin: Point<Pixels>) -> PlatformInput {
 }
 
 fn dialog(key: &str) -> bool {
-    key.starts_with("picker/")
+    key.starts_with("picker/") || key.starts_with("permission/")
 }
 
 impl Native {
@@ -275,6 +278,10 @@ impl Native {
 
 impl Stage {
     pub fn new(scene: &Scene, fake: Arc<Fake>, headless: bool, cx: &mut Context<Self>) -> Self {
+        let mut machine = Machine::new(scene.sizes[0]);
+        if let Some(permissions) = fake.permissions() {
+            machine.set_permissions(permissions);
+        }
         let mut stage = Self {
             size: scene.sizes[0],
             screen: scene.screen,
@@ -295,7 +302,8 @@ impl Stage {
             closing: Vec::new(),
             spots: HashMap::new(),
             picks: HashMap::new(),
-            machine: Machine::new(scene.sizes[0]),
+            machine,
+            installer: Installer::default(),
             look: None,
             locked: false,
             reveal: false,
@@ -370,7 +378,7 @@ impl Stage {
         ui::set_keys(keys.primary == innos_desktop_protocol::Primary::Super, keys.apple_keyboard);
         cx.set_global(Session {
             api: self.api.clone(),
-            host: if self.server { "demo.local" } else { "localhost" }.into(),
+            host: if self.server { self.fake.host() } else { "localhost".to_owned() }.into(),
             reauth: None,
             pick_file: compositor.clone().map(|compositor| {
                 let api = self.api.clone();
@@ -396,6 +404,11 @@ impl Stage {
         if matches!(self.screen, Screen::Unlock | Screen::UnlockKey) {
             let (password, fake) = (self.screen == Screen::Unlock, self.fake.clone());
             return self.open_window(Target::Home, full, cx, move |window, cx| cx.new(|cx| Unlock::new(password, fake, window, cx)));
+        }
+        if self.screen == Screen::Installer {
+            self.installer = Installer::default();
+            let view = |window: &mut Window, cx: &mut App| cx.new(|cx| Desktop::with_view(View::Install, None, |_| {}, window, cx));
+            return self.open_window(Target::Home, full, cx, view);
         }
         self.open_window(Target::Home, full, cx, move |window, cx| {
             let desktop = cx.new(|cx| Desktop::with_view(View::Desktop, None, |_| {}, window, cx));
@@ -783,7 +796,7 @@ impl Stage {
                 }
             }
             Request::Appearance { dark } => self.tell(None, &Event::Appearance { dark }),
-            Request::Installer { .. } => return Err("the demo has no disks to install on".into()),
+            Request::Installer { request } => return Ok(self.installer.answer(&request)),
             _ => {}
         }
         Ok(Value::Null)
@@ -922,6 +935,23 @@ impl Stage {
         let key = format!("picker/{id}");
         let window = self.open(key.clone(), key, view, None, Some(saved), None, cx);
         self.picks.insert(id, Waiting { asker: parent, reply, window });
+    }
+
+    /// Opens the question of an app that wants to use a folder.
+    pub fn ask(&mut self, cx: &mut Context<Self>) {
+        let asked = Permission { id: 1, app: "Acme.AppImage".into(), publisher: None, about: Question::Folder("Documents".into()) };
+        let route = serde_json::to_string(&asked).unwrap_or_default();
+        let (w, h) = ASK;
+        let (x, y) = ((self.size.0 - w) / 2., TOP + (self.size.1 - TOP - DOCK - h) / 2.);
+        let saved = Saved {
+            layout: Layout::Free,
+            float: Layout::Free,
+            rect: Some(area_of(rect([x.round(), y.round(), w, h]))),
+            back: None,
+            minimized: false,
+        };
+        let (key, view) = ("permission/1".to_owned(), View::Window { key: "permission".into(), route });
+        self.open(key.clone(), key, view, None, Some(saved), None, cx);
     }
 
     /// Works out where a window goes, and tells it how it's framed.

@@ -112,7 +112,7 @@ You can work on most of the interface without leaving your computer, and use a V
 The demo stands in for the compositor. The bar, the home screen and every app draw in windows of their own, and the demo places, frames and animates them and handles the desktop's shortcuts, so what you see is close to a real computer. It uses the compositor's sizes but not its code, so check changes to the compositor itself on a VM or a PC.
 The store in the demo is the real one, fetched once a day. You choose which of its apps are installed in the sidebar, or with `--installed`. If the [store's repo](https://github.com/innatical/apps) is checked out next to this one, its icons and downloaded apps show before they're published. `--offline` uses a few made-up apps instead.
 
-The rest of the demo's data is in `crates/innos-demo/data`. A picture ends by listing any requests it had no data for, which is where to look when a page in it says it couldn't load.
+The rest of the demo's data is in `crates/innos-demo/data`. A picture ends by listing any requests it had no data for, which is where to look when a page in it says it couldn't load. To show something else, put your own answers in a JSON file and pass it with `--data`. `--screen installer` shows the installer, and `--click`, `--scroll` and `--type` use the desktop before the picture is taken.
 
 [Icons and icon packs](icons.md) covers drawing icons for the interface. [Building images and testing on a PC](image.md) goes through the VM and the stick step by step.
 

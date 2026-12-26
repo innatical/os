@@ -6,7 +6,7 @@ Everything starts from three places: the home screen, the dock along the bottom,
 
 Your apps live here, and so do widgets. Click an app to open it. To rearrange things, right-click an empty spot and choose **Edit home screen**. You can then drag apps and widgets wherever you like, add widgets, and remove the ones you don't want.
 
-![The home screen, with a greeting, seven apps and the search box below them](../images/desktop-home.webp)
+![The home screen, with a greeting, eight apps and the search box below them](../images/desktop-home.webp)
 
 The greeting at the top is a widget too. Right-click it to change what it says or to remove it.
 
@@ -26,7 +26,7 @@ For most people this ends up being the fastest way to open anything.
 
 Click the logo in the top left corner. Volume, brightness, Wi-Fi, Bluetooth and dark mode are all there, along with the buttons to lock the computer, let it sleep, restart it or shut it down.
 
-![Control center open on the left, with the time, dark mode and notifications](../images/desktop-control.webp)
+![Control center open on the left, with the time, buttons for Wi-Fi, Bluetooth and dark mode, sliders for brightness and volume, and notifications](../images/desktop-control.webp)
 
 Anything innaticalOS wants to tell you waits here too. A red dot on the logo means something needs your attention.
 
@@ -41,5 +41,6 @@ Anything innaticalOS wants to tell you waits here too. A red dot on the logo mea
 | [Terminal](terminal.md) | Typing commands, if you like that sort of thing |
 | Settings | Everything you can change about this computer |
 | Manual | What you're reading |
+| Notes | Writing things down |
 
 There's no web browser until you pick one, so that's a good first stop in Apps.

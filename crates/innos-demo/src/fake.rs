@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     catalog, icons,
+    passwords::Passwords,
     scene::{Scene, Screen},
 };
 
@@ -41,6 +42,9 @@ pub struct Fake {
     common: Value,
     desktop: Value,
     server: Value,
+    /// The answers from `--data`, which come before the others.
+    given: Value,
+    passwords: Passwords,
     icon_pack: Option<Vec<u8>>,
     agent: ureq::Agent,
     /// Whether downloads finish before the request returns, for pictures.
@@ -54,13 +58,25 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Turns times written as `"@-3600"` into that many seconds from now.
+fn counted(rate: &str) -> Option<u64> {
+    let passed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+    Some((rate.parse::<u32>().ok()? as f64 * passed) as u64)
+}
+
+/// Turns times written as `"@-3600"` into that many seconds from now, and `"@500/s"` into a count
+/// that grows that fast.
 fn dated(value: Value) -> Value {
     match value {
-        Value::String(text) => match text.strip_prefix('@').and_then(|t| t.parse::<i64>().ok()) {
-            Some(offset) => (now() + offset).into(),
-            None => text.into(),
-        },
+        Value::String(text) => {
+            let Some(rest) = text.strip_prefix('@') else { return text.into() };
+            if let Some(count) = rest.strip_suffix("/s").and_then(counted) {
+                return count.into();
+            }
+            match rest.parse::<i64>() {
+                Ok(offset) => (now() + offset).into(),
+                Err(_) => text.into(),
+            }
+        }
         Value::Array(items) => items.into_iter().map(dated).collect(),
         Value::Object(fields) => fields.into_iter().map(|(k, v)| (k, dated(v))).collect(),
         other => other,
@@ -154,6 +170,13 @@ impl Fake {
             Some(wanted) => wanted.iter().map(find).collect::<Result<_>>()?,
             None => usual(&desktop),
         };
+        let mut given = json!({});
+        for file in &scene.data {
+            let text = std::fs::read_to_string(file).with_context(|| format!("{file} can't be read"))?;
+            let answers: serde_json::Map<String, Value> = serde_json::from_str(&text).with_context(|| format!("{file} isn't a JSON object"))?;
+            given.as_object_mut().unwrap().extend(answers);
+        }
+        let entries: Vec<_> = serde_json::from_value(common["passwords"].clone()).context("the passwords can't be read")?;
         let fake = Self {
             state: Mutex::new(State {
                 server: scene.server,
@@ -170,6 +193,8 @@ impl Fake {
             common,
             desktop,
             server: read(SERVER),
+            given,
+            passwords: Passwords::new(&entries)?,
             icon_pack: scene.icon_pack.as_ref().map(std::fs::read).transpose().context("the icon pack can't be read")?,
             agent,
             wait,
@@ -248,14 +273,24 @@ impl Fake {
 
     fn data(&self, path: &str) -> Option<Value> {
         let own = if self.state.lock().unwrap().server { &self.server } else { &self.desktop };
-        own.get(path).or_else(|| self.common.get(path)).cloned()
+        self.given.get(path).or_else(|| own.get(path)).or_else(|| self.common.get(path)).cloned().map(dated)
+    }
+
+    /// Where a server's interface says it is.
+    pub fn host(&self) -> String {
+        self.given["host"].as_str().unwrap_or("demo.local").to_owned()
+    }
+
+    /// What apps are allowed, if `--data` says.
+    pub fn permissions(&self) -> Option<Vec<innos_desktop_protocol::AppPermissions>> {
+        serde_json::from_value(dated(self.given["permissions"].clone())).ok()
     }
 
     fn status(&self) -> Value {
         let mut status = self.data("/status").unwrap_or_default();
         let state = self.state.lock().unwrap();
         match state.screen {
-            Screen::Home | Screen::Lock | Screen::RecoveryKey | Screen::Unlock | Screen::UnlockKey => {}
+            Screen::Home | Screen::Lock | Screen::RecoveryKey | Screen::Unlock | Screen::UnlockKey | Screen::Installer => {}
             Screen::SignIn => status["user"] = Value::Null,
             Screen::Setup => {
                 status["user"] = Value::Null;
@@ -303,6 +338,7 @@ impl Fake {
                     state.screen = Screen::Home;
                 }
             }
+            ("POST", "/keyring/open") => reply = self.passwords.open(),
             ("POST", "/disk/recovery-key/next") => {
                 reply = json!({ "id": "demo", "key": RECOVERY_KEY });
             }
@@ -334,6 +370,15 @@ impl Fake {
         if let Some(saved) = self.state.lock().unwrap().saved.get(path) {
             return Some(saved.clone());
         }
+        let worked_out = ["/status", "/linux", "/disk/recovery-key"].contains(&path);
+        if let Some(given) = self.given.get(path).filter(|_| !worked_out) {
+            return Some(dated(given.clone()));
+        }
+        if !self.state.lock().unwrap().server
+            && let Some(answer) = self.passwords.read(path)
+        {
+            return Some(answer);
+        }
         if let Some((_, rest)) = path.strip_prefix("/servers/").and_then(|rest| rest.split_once('/')) {
             return match rest {
                 "services" | "jobs" | "backups" | "terminals" => Some(json!([])),
@@ -359,15 +404,20 @@ impl Fake {
             "/store/services" if self.online => {
                 self.services.get_or_init(|| catalog::services(&self.agent)).clone().or_else(|| self.data(path))
             }
-            "/stats" => Some(stats(field("range").as_deref() == Some("day"))),
+            "/stats" => {
+                let mut stats = stats(field("range").as_deref() == Some("day"));
+                stats["hostname"] = self.data("/system")?["hostname"].clone();
+                Some(stats)
+            }
             "/files" => {
                 let folder = field("path").unwrap_or_default();
-                let entries = self.common["folders"].get(&folder).cloned().unwrap_or_else(|| json!([]));
+                let entries = self.data("folders")?.get(&folder).cloned().unwrap_or_else(|| json!([]));
                 Some(json!({ "path": folder, "entries": entries }))
             }
             "/files/search" => {
                 let wanted = field("q").unwrap_or_default().to_lowercase();
-                let folders = self.common["folders"].as_object()?;
+                let folders = self.data("folders")?;
+                let folders = folders.as_object()?;
                 let found = folders.iter().flat_map(|(folder, entries)| {
                     entries.as_array().into_iter().flatten().map(move |entry| {
                         let mut entry = entry.clone();
@@ -548,7 +598,8 @@ mod tests {
 
     #[test]
     fn times_are_relative_to_now() {
-        let then = dated(json!({ "at": "@-60", "name": "@sam" }));
+        let then = dated(json!({ "at": "@-60", "name": "@sam", "count": "@500/s" }));
+        assert!(then["count"].as_u64().is_some_and(|c| c > 0));
         assert!((now() - 60 - then["at"].as_i64().unwrap()).abs() <= 1);
         assert_eq!(then["name"], "@sam");
     }

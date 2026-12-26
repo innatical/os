@@ -2984,6 +2984,7 @@ dependencies = [
  "image",
  "innos-desktop-protocol",
  "innos-desktop-ui",
+ "innos-seal",
  "innos-ui",
  "innos-ui-client",
  "innos-unlock",

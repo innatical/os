@@ -2,7 +2,7 @@
 
 Open **Settings > People** to let someone else use the server.
 
-![People in Settings, with two admins and one standard user](../images/server-people.webp)
+![People in Settings, with an owner, an admin and a standard user](../images/server-people.webp)
 
 On a server with its own accounts, choose **Add person** and give them a username and a password of at least 12 characters. On a server that uses innaticalCloud, choose **Invite person** and enter their email. They sign in with their innaticalID, or make one with that email.
 

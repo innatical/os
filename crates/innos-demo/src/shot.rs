@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use gpui::{
     AppContext, Entity, HeadlessAppContext, InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    WindowId, point, px, size,
+    ScrollDelta, ScrollEvent, WindowId, point, px, size,
 };
 
 use crate::{
@@ -93,10 +93,23 @@ impl Shot {
                 }
                 self.mouse(MouseUpEvent { position: at(1.), modifiers, button, click_count: 1 });
             }
+            Step::Scroll((x, y), down) => {
+                let position = point(px(*x), px(*y));
+                self.mouse(MouseMoveEvent { position, modifiers, pressed_button: None });
+                self.mouse(ScrollEvent { position, delta: ScrollDelta::Pixels(point(px(0.), px(-down))), ..Default::default() });
+            }
             Step::Press(keys) => {
                 let os = self.cx.update(|cx| cx.platform_info().os);
                 for key in keys.split_whitespace() {
                     self.press(Keystroke::parse_with_os(key, os).ok().with_context(|| format!("{key} isn't a key"))?);
+                }
+            }
+            Step::Wait(seconds) => {
+                // Rates are measured with the real clock, so some of the time has to really pass.
+                for _ in 0..*seconds {
+                    std::thread::sleep(Duration::from_millis(250));
+                    self.cx.advance_clock(Duration::from_secs(1));
+                    self.settle();
                 }
             }
             Step::Type(text) => {
@@ -140,6 +153,10 @@ fn take(scene: &Scene, size: (f32, f32), path: &Path) -> Result<()> {
         if !shot.cx.update(|cx| stage.update(cx, |stage, cx| stage.arrange(&scene.apps, cx))) {
             bail!("the home screen didn't open");
         }
+        shot.settle();
+    }
+    if scene.ask {
+        shot.cx.update(|cx| stage.update(cx, |stage, cx| stage.ask(cx)));
         shot.settle();
     }
     for step in &scene.steps {

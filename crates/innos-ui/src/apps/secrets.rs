@@ -935,7 +935,7 @@ impl Secrets {
             Some(vault) if !vault.personal => self.named_header(
                 vault.title.clone(),
                 vault.members.clone(),
-                Some("Locked, so the server can't read it.".into()),
+                Some(pick("Locked, so the server can't read it.", "Only the people in it can open it.").into()),
                 extra,
                 theme,
                 cx,
@@ -952,7 +952,7 @@ impl Secrets {
                         .flex_col()
                         .gap_1()
                         .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Personal"))
-                        .child(hint("Only you can open it, and the server can't read it.", theme)),
+                        .child(hint(pick("Only you can open it, and the server can't read it.", "Only you can open it."), theme)),
                 )
                 .children(extra)
                 .into_any_element(),

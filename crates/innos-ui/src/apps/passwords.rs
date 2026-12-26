@@ -82,7 +82,11 @@ fn label(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
 fn text(error: &api::ApiError) -> SharedString {
     match error.code.as_str() {
         "no_cloud_unlock" => "innaticalID unlock isn't turned on for this keyring.".into(),
-        "account_key_changed" => "Your innaticalID encryption key changed, so this server won't trust it until an admin checks it.".into(),
+        "account_key_changed" => crate::place::pick(
+            "Your innaticalID encryption key changed, so this server won't trust it until an admin checks it.",
+            "Your innaticalID encryption key changed, so this computer won't trust it until an admin checks it.",
+        )
+        .into(),
         "items_changed" => "Someone changed this vault at the same time. Try again.".into(),
         _ => error_text(error).into(),
     }
@@ -685,7 +689,10 @@ impl LockedPane {
         let password = self.password.read(cx).value().to_owned();
         let confirm = self.confirm.read(cx).value().to_owned();
         let ready = !self.pending && password_problem(&password, &confirm).is_none();
-        let about = "Your keyring opens your locked vaults. They're encrypted on this device before they're saved, so the server only ever stores them sealed and can't read them.";
+        let about = crate::place::pick(
+            "Your keyring opens your locked vaults. They're encrypted on this device before they're saved, so the server only ever stores them sealed and can't read them.",
+            "Your keyring opens your locked vaults. They're encrypted before they're saved, so nobody else who uses this computer can read them.",
+        );
         let choice = if view.linked {
             "You'll unlock it with innaticalID. You can also add a password, which you'd need if innaticalID isn't reachable."
         } else {

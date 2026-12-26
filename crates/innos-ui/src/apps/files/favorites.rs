@@ -39,7 +39,7 @@ pub fn glyph(path: &str, home: Option<&str>) -> &'static str {
     symbol(&to_wire(path, home)).unwrap_or("solid-folder")
 }
 
-/// What's on the front of a folder that's for something, like Music.
+/// The symbol of a folder that's for something, like Music.
 pub fn symbol(wire: &str) -> Option<&'static str> {
     DEFAULTS.iter().find(|(at, _)| *at == wire).map(|(_, glyph)| *glyph)
 }

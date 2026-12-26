@@ -163,6 +163,8 @@ iso() {
     local skip=()
     [ "$arch" = arm64 ] && skip=(--exclude /bin/amd64)
     rsync -a --delete --exclude /out --exclude /desktop --exclude /vmtest ${skip[@]+"${skip[@]}"} "$repo/image/" "$copy/image/"
+    mkdir -p "$copy/packaging"
+    cp "$repo/packaging/packages.json" "$copy/packaging/"
     cp "$S/keys/secure-boot.der" "$copy/image/base/secure-boot.der"
     patch_copy "$arch"
 
@@ -187,7 +189,7 @@ iso() {
                 log "Building a signed tpm_tis module for $kver"
                 mkdir -p "$mods/work"
                 cp "$here/tpm-module.sh" "$mods/work/"
-                docker run --rm --platform linux/arm64 -v "$mods/work":/work -v "$S/keys":/keys:ro debian:sid sh /work/tpm-module.sh "$kver" \
+                docker run --rm --platform linux/arm64 -v "$mods/work":/work -v "$S/keys":/keys:ro --entrypoint sh "innos-vmtest-$arch" /work/tpm-module.sh "$kver" \
                     >"$S/logs/tpm-module.log" 2>&1 || die "tpm_tis didn't build; see $S/logs/tpm-module.log"
                 mv "$mods/work/tpm_tis.ko" "$mods/tpm_tis-$kver.ko"
             fi
@@ -534,6 +536,24 @@ EOF
 
     restart
     expect_tpm_unlock "the next clean start unlocks with the TPM"
+
+    vssh 'test -e /run/innos/recovery-key-used' || fail "a later start forgot that the recovery key was used"
+    cp "$D/recovery.txt" "$D/recovery.old"
+    vssh 'r=/run/innos/recovery-key; echo "{\"step\":\"offer\"}" > $r-request.json; systemctl start innos-recovery-key.service; cat $r.json; rm -f $r.json' >"$D/replaced.json" || true
+    local id
+    id=$(python3 - "$D/replaced.json" "$D/recovery.txt" <<'EOF'
+import json, sys
+reply = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(reply["key"])
+print(reply["id"])
+EOF
+    ) || fail "offering a new recovery key failed: $(cat "$D/replaced.json")"
+    vssh 'cryptsetup open --test-passphrase --key-file=- /dev/vda3' <"$D/recovery.old" || fail "the used recovery key stopped working before the new one was confirmed"
+    vssh "r=/run/innos/recovery-key; echo '{\"step\":\"confirm\",\"id\":\"$id\"}' > \$r-request.json; systemctl start innos-recovery-key.service && rm -f \$r.json" || fail "the new recovery key couldn't be confirmed"
+    vssh 'cryptsetup open --test-passphrase --key-file=- /dev/vda3' <"$D/recovery.old" && fail "the used recovery key still works"
+    vssh 'cryptsetup open --test-passphrase --key-file=- /dev/vda3' <"$D/recovery.txt" || fail "the confirmed recovery key doesn't work"
+    vssh 'test ! -e /run/innos/recovery-key-used' || fail "the recovery key still counts as used"
+    ok "a used recovery key is replaced once the new one is confirmed"
 
     vm_stop
     rm -rf "$D/tpm"

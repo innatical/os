@@ -92,6 +92,28 @@ fn straighten(image: &mut RgbaImage) {
             }
         }
     }
+    bleed(image);
+}
+
+/// Gives see-through pixels the color next to them, as gpui mixes it into edges when it draws the image at another size.
+fn bleed(image: &mut RgbaImage) {
+    let width = image.width() as usize;
+    let old = image.as_raw().clone();
+    let rows: Vec<&[[u8; 4]]> = old.as_chunks::<4>().0.chunks(width).collect();
+    let empty: Vec<bool> = rows.iter().map(|row| row.iter().all(|pixel| pixel[3] == 0)).collect();
+    for (y, row) in image.as_chunks_mut::<4>().0.chunks_mut(width).enumerate() {
+        let near = y.saturating_sub(1)..(y + 2).min(rows.len());
+        if empty[near.clone()].iter().all(|empty| *empty) {
+            continue;
+        }
+        for (x, pixel) in row.iter_mut().enumerate().filter(|(_, pixel)| pixel[3] == 0) {
+            let across = x.saturating_sub(1)..(x + 2).min(width);
+            let around = rows[near.clone()].iter().flat_map(|row| &row[across.clone()]);
+            if let Some(solid) = around.max_by_key(|pixel| pixel[3]).filter(|pixel| pixel[3] > 0) {
+                pixel[..3].copy_from_slice(&solid[..3]);
+            }
+        }
+    }
 }
 
 impl Surface {
@@ -187,8 +209,17 @@ mod tests {
 
     #[test]
     fn see_through_colors_come_back() {
-        let mut image = RgbaImage::from_raw(3, 1, vec![100, 50, 25, 128, 10, 20, 30, 255, 0, 0, 0, 0]).unwrap();
+        let mut image = RgbaImage::from_raw(2, 1, vec![100, 50, 25, 128, 10, 20, 30, 255]).unwrap();
         straighten(&mut image);
-        assert_eq!(image.as_raw(), &[50, 100, 199, 128, 30, 20, 10, 255, 0, 0, 0, 0]);
+        assert_eq!(image.as_raw(), &[50, 100, 199, 128, 30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn edges_do_not_mix_with_black() {
+        let mut image = RgbaImage::new(3, 3);
+        image.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        bleed(&mut image);
+        assert_eq!(image.get_pixel(1, 1).0, [10, 20, 30, 0]);
+        assert_eq!(image.get_pixel(2, 0).0, [0, 0, 0, 0]);
     }
 }

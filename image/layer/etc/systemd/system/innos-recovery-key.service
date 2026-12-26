@@ -1,9 +1,10 @@
 [Unit]
 Description=innaticalOS disk recovery key replacement
 ConditionKernelCommandLine=innos.installed
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/innos-diskd recovery-key /run/innos/recovery-key.json
+ExecStart=/usr/local/bin/innos-diskd recovery-key /run/innos/recovery-key.json /run/innos/recovery-key-request.json
 StandardOutput=journal
 StandardError=journal

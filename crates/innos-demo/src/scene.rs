@@ -17,6 +17,20 @@ pub enum Screen {
     SignIn,
     Setup,
     Lock,
+    RecoveryKey,
+    Unlock,
+    UnlockKey,
+}
+
+impl Screen {
+    pub fn desktop_only(self) -> bool {
+        matches!(self, Screen::Lock | Screen::RecoveryKey | Screen::Unlock | Screen::UnlockKey)
+    }
+}
+
+/// The accent an edition has until someone picks one.
+pub fn default_accent(server: bool) -> &'static str {
+    if server { "graphite" } else { "inndigo" }
 }
 
 /// The app in `manual#backups`.
@@ -119,7 +133,10 @@ impl Scene {
                         "sign-in" => Screen::SignIn,
                         "setup" => Screen::Setup,
                         "lock" => Screen::Lock,
-                        other => bail!("{other} isn't home, sign-in, setup or lock"),
+                        "recovery-key" => Screen::RecoveryKey,
+                        "unlock" => Screen::Unlock,
+                        "unlock-key" => Screen::UnlockKey,
+                        other => bail!("{other} isn't home, sign-in, setup, lock, recovery-key, unlock or unlock-key"),
                     }
                 }
                 "--click" | "--right-click" => {
@@ -140,8 +157,8 @@ impl Scene {
                 app => scene.apps.push(app_at(app)?),
             }
         }
-        if scene.server && scene.screen == Screen::Lock {
-            bail!("only a desktop has a lock screen");
+        if scene.server && scene.screen.desktop_only() {
+            bail!("only a desktop has that screen");
         }
         if scene.server && scene.installed.is_some() {
             bail!("only a desktop has the store's apps installed");
@@ -174,6 +191,9 @@ impl Scene {
             Screen::SignIn => words.push("--screen sign-in".into()),
             Screen::Setup => words.push("--screen setup".into()),
             Screen::Lock => words.push("--screen lock".into()),
+            Screen::RecoveryKey => words.push("--screen recovery-key".into()),
+            Screen::Unlock => words.push("--screen unlock".into()),
+            Screen::UnlockKey => words.push("--screen unlock-key".into()),
         }
         if !self.online {
             words.push("--offline".into());
@@ -208,7 +228,8 @@ pub fn setup(scene: &Scene, fake: &Arc<Fake>, cx: &mut App) -> Result<()> {
     ui::hide_gallery();
     let look = fake.look();
     let mode = if scene.dark { Mode::Dark } else { Mode::Light };
-    ui::init(cx, Prefs::new(look, mode, scene.dark, !scene.server, Rc::new(|_, _| {})))?;
+    let prefs = Prefs::new(look, mode, scene.dark, !scene.server, Rc::new(|_, _| {}));
+    ui::init(cx, prefs.with_default_accent(default_accent(scene.server)))?;
     cx.set_http_client(fake.clone());
     cx.set_global(Host::Local(Rc::new(shell)));
     Ok(())

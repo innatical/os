@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, FontWeight, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled,
-    StyledImage, Window, div, img, px, svg,
+    AnyElement, App, Corners, FontWeight, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled,
+    StyledImage, Window, div, img, prelude::FluentBuilder, px, svg,
 };
 
-use crate::{DISPLAY, color::Color, theme::Theme, wallpaper::raster_width};
+use crate::{DISPLAY, color::Color, theme::Theme, wallpaper::raster_width, widgets::backdrop_blur};
 
 const SLOPE: &str = "M-30 685 L132.9 145.8 C141.2 118.9 160.5 95.7 186 83.7 L900 -247";
 const W: f32 = 1600.0;
@@ -89,7 +89,34 @@ pub fn release(cx: &mut App) {
     }
 }
 
-pub fn wordmark(theme: &Theme) -> impl IntoElement {
+/// Blurs the lines behind a field that sits right on them. The disk's unlock screen draws its fields the same way.
+pub fn frosted(child: impl IntoElement) -> gpui::Div {
+    div()
+        .relative()
+        .child(div().absolute().inset_0().child(backdrop_blur(12., 0., Corners::all(px(22.)))))
+        .child(div().relative().child(child))
+}
+
+/// How wide the pages before the desktop get, so nothing on a large screen is far from the rest.
+pub const PAGE: f32 = 896.;
+
+/// The top of the pages before the desktop: the logo in the middle, or at the left when there's a `corner` at the right.
+pub fn masthead(corner: Option<AnyElement>, theme: &Theme) -> gpui::Div {
+    div().w_full().p_6().child(
+        div()
+            .flex()
+            .w_full()
+            .h(px(36.))
+            .max_w(px(PAGE))
+            .mx_auto()
+            .items_center()
+            .map(|el| if corner.is_some() { el.justify_between() } else { el.justify_center() })
+            .child(wordmark(theme))
+            .children(corner),
+    )
+}
+
+fn wordmark(theme: &Theme) -> impl IntoElement {
     let accent = theme.accent.color;
     let size = 28.0;
     let mark = size * 0.84;

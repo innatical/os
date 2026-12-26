@@ -9,6 +9,7 @@ mod scene;
 mod shot;
 mod stage;
 mod surface;
+mod unlock;
 
 use scene::Scene;
 
@@ -29,7 +30,8 @@ can start somewhere: 'files#folder:~/Documents' or manual#backups.
   --vivid            the vivid app icons
   --icon-pack FILE   an icon pack to use
   --server           a server's interface instead of a desktop's
-  --screen NAME      home, sign-in, setup or lock
+  --screen NAME      home, sign-in, setup, lock or recovery-key, or unlock or unlock-key for
+                     the screen that asks for the disk's password or recovery key
   --installed APPS   the store's apps that are installed, by name or ID, like 'firefox,obs studio',
                      or none
   --offline          a few made-up store apps without icons, instead of the real store

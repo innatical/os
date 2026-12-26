@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{HomeScreen, ICON, grid::Layout};
 use crate::{
     apps::files::{picture_shadow, preview::Thumbs},
+    color::Color,
     picker::from_wire,
     session::Session,
     theme::Theme,
@@ -125,6 +126,8 @@ impl HomeScreen {
             .object_fit(ObjectFit::Cover)
             .rounded(px(8.))
             .bg(theme.raised)
+            .border(px(size * 3. / 64.))
+            .border_color(Color::WHITE)
             .shadow(picture_shadow(size / 2., theme));
         Some(div().flex().size(px(size)).items_center().justify_center().child(picture).into_any_element())
     }

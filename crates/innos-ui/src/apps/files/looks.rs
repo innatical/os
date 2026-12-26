@@ -1,4 +1,4 @@
-use crate::{color::Color, theme::Theme};
+use crate::{color::Color, loose::Folder, theme::Theme};
 
 const RED: u32 = 0xe5484d;
 const ORANGE: u32 = 0xf76b15;
@@ -14,20 +14,25 @@ const PINK: u32 = 0xd6409f;
 pub struct Look {
     pub glyph: &'static str,
     pub hue: Option<u32>,
+    /// What's in the middle of a folder.
+    pub symbol: Option<&'static str>,
 }
 
 impl Look {
     const fn new(glyph: &'static str, hue: u32) -> Self {
-        Self { glyph, hue: Some(hue) }
+        Self { glyph, hue: Some(hue), symbol: None }
     }
 
     const fn plain(glyph: &'static str) -> Self {
-        Self { glyph, hue: None }
+        Self { glyph, hue: None, symbol: None }
     }
 
     /// The name of its solid icon, as files and folders aren't outlined like the rest of the interface.
     pub fn icon(&self) -> String {
-        format!("solid-{}", self.glyph)
+        match self.symbol {
+            Some(symbol) => format!("solid-{}+{symbol}", self.glyph),
+            None => format!("solid-{}", self.glyph),
+        }
     }
 
     pub fn color(&self, theme: &Theme) -> Color {
@@ -41,7 +46,7 @@ impl Look {
 
 pub fn look(name: &str, kind: &str, mime: &str) -> Look {
     if kind == "folder" {
-        return Look::plain("folder");
+        return Look { symbol: Folder::at(name).symbol(), ..Look::plain("folder") };
     }
     let name = name.to_ascii_lowercase();
     by_name(&name)
@@ -153,7 +158,8 @@ mod tests {
         assert_eq!(glyph(".env.local", ""), "gear");
         assert_eq!(glyph("photo", "image/png"), "file-image");
         assert_eq!(glyph("zip", ""), "file");
-        assert_eq!(look("old.zip", "folder", "").glyph, "folder");
+        assert_eq!(look("old.zip", "folder", "").icon(), "solid-folder");
+        assert_eq!(look("Music", "folder", "").icon(), "solid-folder+music");
     }
 
     #[test]

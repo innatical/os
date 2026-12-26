@@ -113,9 +113,12 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             tools: None,
         });
     }
-    if matches!(app, Builtin::Store | Builtin::Manual) {
-        let (view, search) =
-            if app == Builtin::Store { store::open(cx) } else { manual::open(route, cx) };
+    if matches!(app, Builtin::Store | Builtin::Manual | Builtin::Secrets) {
+        let (view, search) = match app {
+            Builtin::Store => store::open(cx),
+            Builtin::Secrets => secrets::open(cx),
+            _ => manual::open(route, cx),
+        };
         return Some(Opened {
             title: app.name().into(),
             icon: DockIcon::Builtin(app),
@@ -127,9 +130,8 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
     let view: AnyView = match app {
         Builtin::System => cx.new(Stats::new).into(),
         Builtin::Settings => cx.new(settings::Settings::new).into(),
-        Builtin::Secrets => cx.new(secrets::Secrets::new).into(),
         Builtin::Deploy => cx.new(deploy::Deploy::new).into(),
-        Builtin::Store | Builtin::Terminal | Builtin::Manual => return None,
+        Builtin::Store | Builtin::Terminal | Builtin::Manual | Builtin::Secrets => return None,
         other => cx.new(|_| Pending { name: other.name() }).into(),
     };
     Some(Opened {

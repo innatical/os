@@ -28,8 +28,9 @@ use ui::{
 use crate::{
     fake::Fake,
     machine::{Answer, Machine},
-    scene::{Scene, Screen, app_of},
+    scene::{Scene, Screen, app_of, default_accent},
     surface::{Backing, Surface, hidden},
+    unlock::Unlock,
 };
 
 pub type Rect = Bounds<Pixels>;
@@ -339,7 +340,7 @@ impl Stage {
         self.start(cx);
     }
 
-    /// Shows the home, sign-in, setup or lock screen. Locking keeps the apps that are open.
+    /// Shows another screen. Locking keeps the apps that are open.
     pub fn show(&mut self, scene: &Scene, cx: &mut Context<Self>) {
         let session = |screen| matches!(screen, Screen::Home | Screen::Lock);
         if self.server == scene.server && session(self.screen) && session(scene.screen) && !self.wanted.is_empty() {
@@ -363,6 +364,7 @@ impl Stage {
             });
             ask
         });
+        ui::prefs::set_default_accent(default_accent(self.server), cx);
         ui::set_apple(self.server && cfg!(target_os = "macos"));
         let keys = self.machine.keys();
         ui::set_keys(keys.primary == innos_desktop_protocol::Primary::Super, keys.apple_keyboard);
@@ -391,6 +393,10 @@ impl Stage {
         self.home.resize(full, cx);
         let this = cx.entity().downgrade();
         let turn = self.turn;
+        if matches!(self.screen, Screen::Unlock | Screen::UnlockKey) {
+            let (password, fake) = (self.screen == Screen::Unlock, self.fake.clone());
+            return self.open_window(Target::Home, full, cx, move |window, cx| cx.new(|cx| Unlock::new(password, fake, window, cx)));
+        }
         self.open_window(Target::Home, full, cx, move |window, cx| {
             let desktop = cx.new(|cx| Desktop::with_view(View::Desktop, None, |_| {}, window, cx));
             let made = desktop.clone();
@@ -487,6 +493,7 @@ impl Stage {
         self.screen = match self.screen {
             Screen::Home | Screen::Lock if self.locked => Screen::Lock,
             Screen::Lock => Screen::Home,
+            Screen::RecoveryKey if !self.wanted.is_empty() => Screen::Home,
             _ if self.server => self.fake.screen(),
             screen => screen,
         };

@@ -48,7 +48,7 @@ impl Display {
     }
 
     fn draw(&mut self, view: &mut View, time: f32, caret: bool) -> io::Result<()> {
-        self.canvas.pixels.data_mut().copy_from_slice(self.backdrop.pixels.data());
+        self.canvas.start(&self.backdrop);
         view.paint(&mut self.canvas, &mut self.fonts, time, caret);
         self.screen.show(self.canvas.pixels.data())
     }

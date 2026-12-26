@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::{
     DISPLAY,
-    backdrop::{backdrop, wordmark},
+    backdrop::{PAGE, backdrop, frosted, masthead},
     color::Color,
     errors::error_text,
     parts::{problem, qr},
@@ -772,7 +772,7 @@ pub(crate) fn keyboard_picker(
         .items_center()
         .gap_3()
         .child(icon("keyboard").size(px(18.)).text_color(theme.mist))
-        .child(div().rounded_full().bg(theme.background).child(select.render(theme, toggle, pick)))
+        .child(frosted(select.render(theme, toggle, pick)))
         .into_any_element()
 }
 
@@ -790,6 +790,24 @@ pub(crate) fn recovery_words(key: &str, theme: &Theme) -> impl IntoElement + use
             .child(word.to_owned())
     });
     div().grid().grid_cols(2).gap_2().text_size(px(16.)).font_weight(FontWeight::MEDIUM).children(words)
+}
+
+pub(crate) fn wrote_down(
+    saved: bool,
+    theme: &Theme,
+    toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("recovery-saved")
+        .flex()
+        .items_center()
+        .gap_3()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .child(checkbox("recovery-saved-box", saved, theme.primary, theme))
+        .child(div().flex_1().min_w_0().child("I wrote these words down somewhere off this computer."))
+        .on_click(toggle)
 }
 
 pub fn page(
@@ -824,7 +842,7 @@ pub(crate) fn page_with(
         Some((headline, text)) => div()
             .flex()
             .w_full()
-            .max_w(px(1152.))
+            .max_w(px(PAGE))
             .items_center()
             .gap_16()
             .child(
@@ -854,7 +872,7 @@ pub(crate) fn page_with(
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
-                .child(div().w_full().p_6().pt(px(24.) + top).child(div().flex().w_full().h(px(36.)).max_w(px(1152.)).mx_auto().items_center().justify_between().child(wordmark(&theme)).children(corner)))
+                .child(masthead(corner, &theme).pt(px(24.) + top))
                 .child(div().flex().flex_1().items_center().justify_center().px_6().pb(px(80.)).child(main)),
         )
         .into_any_element()

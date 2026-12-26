@@ -92,10 +92,10 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("recovery-key") {
         let Some(out) = args.get(2) else {
-            eprintln!("usage: innos-diskd recovery-key <reply file>");
+            eprintln!("usage: innos-diskd recovery-key <reply file> [request file]");
             std::process::exit(2);
         };
-        if !recovery::replace_into(out) {
+        if !recovery::change_into(out, args.get(3).map(String::as_str)) {
             std::process::exit(1);
         }
         return;

@@ -53,3 +53,23 @@ The dev image lets root in over ssh with your keys, at `innos.local`. What you p
 ## How an image is built
 
 `image/base` is Debian, built with live-build. It only rebuilds when that folder changes, and the result is kept in `image/out/base`. Your fresh builds and `image/layer` go on top as a small squashfs, so most rebuilds take seconds.
+
+## Where the packages come from
+
+Packages in the image only change when someone commits newer ones:
+
+| File | Pins |
+| --- | --- |
+| `image/base/snapshot` | Debian sid as it was at one moment, from [snapshot.debian.org](https://snapshot.debian.org) |
+| `image/base/nvidia/versions` | NVIDIA's driver, from NVIDIA's repository |
+| `image/base/mac/kernel` | The Mac kernel, from Debian's Apple silicon archive |
+
+On the first of every month, the **Image packages** workflow moves all three to the newest versions, builds every image and opens a pull request that lists what changed. Security fixes only arrive when you merge it. To do it yourself, for example before a release:
+
+```sh
+just desktop packages
+```
+
+The build warns once the packages are over 45 days old. The Mac archive only keeps a kernel for a few months, so a Mac image can't be built from pins much older than that.
+
+Every build also compares the packages in the image with `packaging/packages.json` and stops if one is blocked. Servers follow the same list. When a bad package turns up, add its exact versions there, because a range can also catch another distribution's fixed version.

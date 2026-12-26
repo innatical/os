@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, DispatchPhase, Entity, FocusHandle, HitboxBehavior, InputEvent, InteractiveElement,
+    AnyElement, App, AppContext, ClipboardItem, Context, DispatchPhase, Entity, FocusHandle, HitboxBehavior, InputEvent, InteractiveElement,
     IntoElement, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Pixels, Point, Render,
     ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px, size,
 };
@@ -22,7 +22,7 @@ use ui::{
 use crate::{
     compose,
     fake::Fake,
-    scene::{ACCENTS, Scene, Screen, app_of},
+    scene::{ACCENTS, Scene, Screen, app_of, default_accent},
     stage::Stage,
 };
 
@@ -494,23 +494,38 @@ impl Panel {
             move |server, _, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.scene.server = server;
-                    if server && this.scene.screen == Screen::Lock {
+                    if server && this.scene.screen.desktop_only() {
                         this.scene.screen = Screen::Home;
                     }
                     this.restart(cx);
                 });
             }
         });
-        let mut screens = vec![(Screen::Home, "Home"), (Screen::SignIn, "Sign in"), (Screen::Setup, "Setup")];
-        if !self.scene.server {
-            screens.push((Screen::Lock, "Lock"));
-        }
-        let screen = pills("screen", self.scene.screen, &screens, theme, {
+        let show = {
             let this = this.clone();
-            move |screen, _, cx| {
+            move |screen, _: &mut Window, cx: &mut App| {
                 let _ = this.update(cx, |this, cx| this.show(screen, cx));
             }
-        });
+        };
+        let screens = [(Screen::Home, "Home"), (Screen::SignIn, "Sign in"), (Screen::Setup, "Setup")];
+        let own = [(Screen::Lock, "Lock"), (Screen::RecoveryKey, "New recovery key")];
+        let unlock = [(Screen::Unlock, "Disk password"), (Screen::UnlockKey, "Recovery key")];
+        let hint = match self.scene.screen {
+            Screen::Unlock => Some("The password is “demo”. Get it wrong five times to be offered the recovery key."),
+            Screen::UnlockKey => Some("Any eight different words from our list work. Use one twice to see it fail."),
+            _ => None,
+        };
+        let screen = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(pills("screen", self.scene.screen, &screens, theme, show.clone()))
+            .when(!self.scene.server, |el| {
+                el.child(pills("desktop-screen", self.scene.screen, &own, theme, show.clone()))
+                    .child(pills("unlock-screen", self.scene.screen, &unlock, theme, show))
+            })
+            .children(hint.map(|hint| div().text_size(px(13.)).text_color(theme.mist).child(hint)));
 
         let (width, height) = self.scene.sizes[0];
         let note = format!("{width} × {height}, shown at {}%", (zoom * 100.).round());
@@ -532,7 +547,7 @@ impl Panel {
         let icons = pills("icons", theme.icons, &packs, theme, |pack, _, cx| {
             prefs::set_look(|look| look.icons = if pack == IconPack::Duo { "duo" } else { "paper" }.into(), cx);
         });
-        let accent = if self.scene.accent.is_empty() { ACCENTS[0] } else { &self.scene.accent };
+        let accent = if self.scene.accent.is_empty() { default_accent(self.scene.server) } else { &self.scene.accent };
         let mut accents = div().flex().gap(px(6.));
         for name in ACCENTS {
             let this = this.clone();
@@ -680,7 +695,7 @@ pub fn smallest() -> gpui::Size<Pixels> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{HeadlessAppContext, Modifiers, MouseButton, WindowHandle};
+    use gpui::{HeadlessAppContext, Keystroke, Modifiers, MouseButton, WindowHandle};
 
     use super::*;
 
@@ -771,6 +786,40 @@ mod tests {
         settle(&mut cx, window);
         assert!(cx.update(|cx| window.update(cx, |panel, _, cx| panel.stage.read(cx).locked).unwrap()));
         cx.update(|cx| window.update(cx, |panel, _, cx| panel.show(Screen::Home, cx)).unwrap());
+        settle(&mut cx, window);
+        assert_eq!(open(&mut cx), ["files"]);
+
+        let screen = |cx: &mut HeadlessAppContext| cx.update(|cx| window.update(cx, |panel, _, _| panel.scene.screen).unwrap());
+        cx.update(|cx| window.update(cx, |panel, _, cx| panel.show(Screen::RecoveryKey, cx)).unwrap());
+        settle(&mut cx, window);
+        assert_eq!(screen(&mut cx), Screen::RecoveryKey);
+        for up in 0..20 {
+            if screen(&mut cx) == Screen::RecoveryKey {
+                click(&mut cx, window, MARGIN + 320., MARGIN + 300. - up as f32 * 8.);
+            }
+        }
+        assert_eq!(screen(&mut cx), Screen::Home, "“Not now” didn't go to the home screen");
+
+        let enter = |cx: &mut HeadlessAppContext, text: &str| {
+            let letters = text.chars().map(|c| Keystroke { key: c.to_string(), key_char: Some(c.to_string()), ..Default::default() });
+            for key in letters.chain([Keystroke { key: "enter".into(), ..Default::default() }]) {
+                cx.update(|cx| window.update(cx, |panel, _, cx| panel.stage.update(cx, |stage, cx| stage.press(key, cx))).unwrap());
+            }            for _ in 0..3 {
+                settle(cx, window);
+            }
+        };
+        cx.update(|cx| window.update(cx, |panel, _, cx| panel.show(Screen::UnlockKey, cx)).unwrap());
+        settle(&mut cx, window);
+        enter(&mut cx, &["candle"; 8].join(" "));
+        assert_eq!(screen(&mut cx), Screen::UnlockKey);
+        cx.update(|cx| window.update(cx, |panel, _, cx| panel.show(Screen::UnlockKey, cx)).unwrap());
+        settle(&mut cx, window);
+        enter(&mut cx, crate::fake::RECOVERY_KEY);
+        assert_eq!(screen(&mut cx), Screen::RecoveryKey);
+        cx.update(|cx| window.update(cx, |panel, _, cx| panel.show(Screen::Unlock, cx)).unwrap());
+        settle(&mut cx, window);
+        enter(&mut cx, "demo");
+        assert_eq!(screen(&mut cx), Screen::Home);
         settle(&mut cx, window);
         assert_eq!(open(&mut cx), ["files"]);
     }

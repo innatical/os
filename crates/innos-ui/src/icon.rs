@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc};
 
 use gpui::{BoxShadow, DevicePixels, Image, ImageFormat, IntoElement, Styled, SvgRenderer, SvgSize, div, px, size};
 
@@ -6,7 +6,9 @@ use crate::{
     app_icon::{Drawing, Shipped, Showing, Shown, two_tones},
     apps::files::looks::Look,
     color::Color,
+    glyphs::{Glyphs, Kind},
     icon_set,
+    loose::{self, Folder},
     picture::{Picture, STANDING},
     theme::{IconPack, Theme},
 };
@@ -83,7 +85,7 @@ fn svg(body: String) -> Arc<Image> {
 }
 
 /// Drawn for a tile shown at `tile` points: gpui rasterizes at the SVG's own size, and scaling that down breaks up thin borders.
-fn svg_at(tile: f32, body: String) -> Arc<Image> {
+pub(crate) fn svg_at(tile: f32, body: String) -> Arc<Image> {
     let (min, size) = (-BLEED, 64.0 + BLEED * 2.0);
     let shown = size * tile / 64.0;
     let text = format!(
@@ -186,8 +188,20 @@ fn dark_base(tint: Color, fade_to: Color, strength: f32) -> String {
     )
 }
 
+thread_local! {
+    /// The last gradient drawn, as most tiles have the same one.
+    static GRADIENT: RefCell<Option<([Color; 2], Rc<str>)>> = const { RefCell::new(None) };
+}
+
+fn dithered_gradient(top: Color, bottom: Color) -> Rc<str> {
+    GRADIENT.with_borrow_mut(|last| match last {
+        Some((colors, image)) if *colors == [top, bottom] => image.clone(),
+        _ => last.insert(([top, bottom], draw_gradient(top, bottom).into())).1.clone(),
+    })
+}
+
 /// SVG gradients rasterize to 8 bits without dithering, which bands across a dark tile.
-fn dithered_gradient(top: Color, bottom: Color) -> String {
+fn draw_gradient(top: Color, bottom: Color) -> String {
     use base64::Engine;
     use image::{
         ImageEncoder,
@@ -283,15 +297,23 @@ fn read_picture(url: &str, svgs: &SvgRenderer) -> Option<Picture> {
 
 /// A tile for an app's own icon: a glyph in the accent color, or with the vivid pack, the icon on its
 /// `background`, top and bottom, or on one that suits it.
-fn picture_tile(theme: &Theme, url: &str, background: Option<[Color; 2]>, shape: &str, size: f32, svgs: &SvgRenderer) -> Arc<Image> {
-    let picture = read_picture(url, svgs);
+fn picture_tile(
+    theme: &Theme,
+    url: &str,
+    background: Option<[Color; 2]>,
+    shape: &str,
+    size: f32,
+    svgs: &SvgRenderer,
+    glyphs: &mut Glyphs,
+) -> Arc<Image> {
     if theme.icons == IconPack::Paper {
-        return match picture.and_then(|picture| picture.glyph(theme.dark)) {
+        let kind = if theme.dark { Kind::Dark } else { Kind::Light };
+        return match glyphs.get(url, kind, || read_picture(url, svgs)?.glyph(theme.dark)) {
             Some(glyph) => themed(&Art::Glyph { image: &glyph, hue: Hue::of(None) }, theme, theme.icons),
             None => plain_tile(theme, Some(url), shape, size),
         };
     }
-    let Some(picture) = picture else { return plain_tile(theme, Some(url), shape, size) };
+    let Some(picture) = read_picture(url, svgs) else { return plain_tile(theme, Some(url), shape, size) };
     let Some((image, share)) = picture.standing(background.is_some()) else {
         return plain_tile(theme, Some(url), shape, size);
     };
@@ -325,65 +347,6 @@ fn full_tile(theme: &Theme, art: &str, shape: &str, size: f32) -> Arc<Image> {
         r##"<defs><filter id="t" color-interpolation-filters="sRGB" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity=".07"/><feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="{shade}" flood-opacity=".14"/></filter><linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="q"><path d="{SQUIRCLE}"/></clipPath></defs>{under}<g filter="url(#t)"><g clip-path="url(#q)">{art}</g></g>{over}"##
     );
     svg_at(size, body.replace(SQUIRCLE, shape))
-}
-
-/// The shadow under a file or folder, which has no tile. It's sRGB like [`full_tile`]'s.
-fn loose_shadow(theme: &Theme) -> String {
-    let shade = shade_of(theme).alpha(1.0).css();
-    let (near, far) = if theme.dark { (0.3, 0.35) } else { (0.12, 0.2) };
-    format!(
-        r##"<filter id="t" color-interpolation-filters="sRGB" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="0.6" stdDeviation="0.6" flood-color="{shade}" flood-opacity="{near}"/><feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="{shade}" flood-opacity="{far}"/></filter>"##
-    )
-}
-
-/// A solid icon in the square of `side` around `x` and `y`.
-fn solid_at(name: &str, at: [f32; 3], fill: &str) -> String {
-    icon_set::nested(&format!("solid-{name}"), at, fill)
-}
-
-fn folder(symbol: Option<&str>, size: f32, theme: &Theme) -> Arc<Image> {
-    const BACK: &str = "M2 18.7C2 9.23 3.73 7.5 13.2 7.5H20.98C24.17 7.5 24.76 7.7 27.3 9.64L30.2 11.86C32.74 13.8 33.33 14 36.52 14H50.8C60.27 14 62 15.73 62 25.2V44.8C62 54.27 60.27 56 50.8 56H13.2C3.73 56 2 54.27 2 44.8Z";
-    const FRONT: &str = "M2 31.2C2 21.73 3.73 20 13.2 20H50.8C60.27 20 62 21.73 62 31.2V44.8C62 54.27 60.27 56 50.8 56H13.2C3.73 56 2 54.27 2 44.8Z";
-    const RIM: &str = "M2.5 30.9C2.5 22.11 4.11 20.5 12.9 20.5H51.1C59.89 20.5 61.5 22.11 61.5 30.9V45.1C61.5 53.89 59.89 55.5 51.1 55.5H12.9C4.11 55.5 2.5 53.89 2.5 45.1Z";
-    let color = theme.primary;
-    let front = [color.mix_oklab(82.0, Color::WHITE), color];
-    let symbol = symbol.map(|name| solid_at(name, [32.0, 38.5, 27.0], &color.mix_oklab(62.0, Color::BLACK).css())).unwrap_or_default();
-    let body = format!(
-        r##"<defs>{}{}<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".45"/><stop offset=".4" stop-color="#fff" stop-opacity="0"/></linearGradient></defs><g filter="url(#t)"><path d="{BACK}" fill="{}"/><path d="{FRONT}" fill="url(#f)"/></g><path d="{RIM}" fill="none" stroke="url(#r)"/>{symbol}"##,
-        loose_shadow(theme),
-        gradient("f", front[0], front[1]),
-        color.mix_oklab(if theme.dark { 76.0 } else { 86.0 }, Color::BLACK).css(),
-    );
-    svg_at(size, body)
-}
-
-/// A sheet of paper with a file's symbol on it, drawn on a page of 384 by 512.
-fn page(look: Look, size: f32, theme: &Theme) -> Arc<Image> {
-    const SHEET: &str = "M0 83.2C0 12.88 12.88 0 83.2 0H262L384 122V428.8C384 499.12 371.12 512 300.8 512H83.2C12.88 512 0 499.12 0 428.8Z";
-    const FOLD: &str = "M262 0V64.4C262 113.08 270.92 122 319.6 122H384Z";
-    const PLACE: &str = "translate(9.5 2) scale(.1172)";
-    let accent = theme.accent.color;
-    let [top, bottom, fold] = match theme.dark {
-        true => [22.0, 14.0, 42.0].map(|tint| accent.mix_oklab(tint, Color::hex(0x23262d))),
-        false => [2.0, 9.0, 24.0].map(|tint| accent.mix_oklab(tint, Color::WHITE)),
-    };
-    let ink = look.color(theme).css();
-    let symbol = match look.glyph {
-        "file" => String::new(),
-        glyph if glyph.starts_with("file-") => icon_set::file_symbol(glyph, &ink)
-            .map(|art| format!(r#"<g transform="translate(192 325) scale(35) translate(-12 -14.1)">{art}</g>"#))
-            .unwrap_or_default(),
-        glyph => solid_at(glyph, [192.0, 325.0, 200.0], &ink),
-    };
-    let body = format!(
-        r#"<defs>{}{}</defs><g filter="url(#t)"><path d="{SHEET}" fill="url(#p)" transform="{PLACE}"/></g><g transform="{PLACE}"><path d="{SHEET}" fill="none" stroke="{}" stroke-width="{}"/><path d="{FOLD}" fill="{}"/>{symbol}</g>"#,
-        loose_shadow(theme),
-        gradient("p", top, bottom),
-        theme.outline.css(),
-        512.0 / size,
-        fold.css(),
-    );
-    svg_at(size, body)
 }
 
 fn gradient(id: &str, top: Color, bottom: Color) -> String {
@@ -449,9 +412,15 @@ pub struct Icons {
     live: HashMap<(Shipped, Colors), Shown>,
     pub(crate) ticking: bool,
     apps: HashMap<u64, Arc<Image>>,
+    glyphs: Glyphs,
 }
 
 impl Icons {
+    /// Keeps apps' converted icons in `folder`, so they're ready the next time the desktop starts.
+    pub fn keep_in(&mut self, folder: &Path) {
+        self.glyphs.keep_in(folder);
+    }
+
     pub fn builtin(&mut self, app: Builtin, theme: &Theme) -> Arc<Image> {
         self.packed(app, theme, theme.icons)
     }
@@ -493,11 +462,11 @@ impl Icons {
             .entry(hasher.finish())
             .or_insert_with(|| match image {
                 Some(image) if glyph => {
-                    let layered = read_picture(image, svgs).and_then(|picture| picture.layered());
+                    let layered = self.glyphs.get(image, Kind::Ready, || read_picture(image, svgs)?.layered());
                     let Some(image) = layered.as_deref() else { return plain_tile(theme, None, SQUIRCLE, 64.0) };
                     themed(&Art::Glyph { image, hue: Hue::of(hue) }, theme, theme.icons)
                 }
-                Some(image) => picture_tile(theme, image, None, SQUIRCLE, 64.0, svgs),
+                Some(image) => picture_tile(theme, image, None, SQUIRCLE, 64.0, svgs, &mut self.glyphs),
                 None => plain_tile(theme, None, SQUIRCLE, 64.0),
             })
             .clone()
@@ -524,7 +493,7 @@ impl Icons {
                 let shape = power.map_or_else(|| SQUIRCLE.to_owned(), squircle);
                 let background = background.and_then(|[top, bottom]| Some([Color::parse(top)?, Color::parse(bottom)?]));
                 match image {
-                    Some(image) => picture_tile(theme, image, background, &shape, size, svgs),
+                    Some(image) => picture_tile(theme, image, background, &shape, size, svgs, &mut self.glyphs),
                     None => plain_tile(theme, None, &shape, size),
                 }
             })
@@ -546,19 +515,18 @@ impl Icons {
             .clone()
     }
 
-    /// A folder, with what it's for on its front if there's a `symbol`.
-    pub fn folder(&mut self, symbol: Option<&'static str>, size: f32, theme: &Theme) -> Arc<Image> {
-        self.loose(("folder", symbol, None), size, theme, || folder(symbol, size, theme))
+    pub fn folder(&mut self, folder: Folder, size: f32, theme: &Theme) -> Arc<Image> {
+        self.loose(("folder", folder), size, theme, || loose::folder(folder, size, theme))
     }
 
     /// A file that has no picture to show.
     pub fn page(&mut self, look: Look, size: f32, theme: &Theme) -> Arc<Image> {
-        self.loose(("page", Some(look.glyph), look.hue), size, theme, || page(look, size, theme))
+        self.loose(("page", look.glyph, look.hue), size, theme, || loose::page(look, size, theme))
     }
 
     fn loose(
         &mut self,
-        what: (&str, Option<&str>, Option<u32>),
+        what: impl std::hash::Hash,
         size: f32,
         theme: &Theme,
         draw: impl FnOnce() -> Arc<Image>,
@@ -566,7 +534,7 @@ impl Icons {
         use std::hash::{Hash, Hasher};
         let c = theme.accent.color;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (what, icon_set::version(), size.to_bits(), theme.dark,[c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
+        (what, icon_set::version(), size.to_bits(), theme.dark, theme.icons, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
         self.apps.entry(hasher.finish()).or_insert_with(draw).clone()
     }
 }

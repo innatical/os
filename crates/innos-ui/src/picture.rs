@@ -1,13 +1,14 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{Rgba, RgbaImage, imageops};
 
-use crate::color::Color;
+use crate::{
+    color::Color,
+    regions::{self, Lab, apart, smooth},
+};
 
 /// How much of a tile an app's symbol takes up, with either icon pack.
 pub const STANDING: f32 = 0.66;
 const LARGEST: u32 = 256;
-
-type Lab = [f32; 3];
 
 /// An app's own icon, read closely enough to redraw it in one color or to pick a tile for it.
 pub struct Picture {
@@ -28,15 +29,6 @@ impl Plate {
         let [flat, across, down] = self.slopes;
         std::array::from_fn(|i| flat[i] + across[i] * x + down[i] * y)
     }
-}
-
-fn apart(a: Lab, b: Lab) -> f32 {
-    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
-}
-
-fn smooth(low: f32, high: f32, v: f32) -> f32 {
-    let t = ((v - low) / (high - low)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 fn gray(light: f32, shown: f32) -> Rgba<u8> {
@@ -195,33 +187,19 @@ impl Picture {
             .collect()
     }
 
-    /// The icon as a glyph in grays, which run from black for its quietest parts to white for the ones
-    /// that stand out: the light parts on a dark tile, or on a dark background of its own.
+    /// The icon as a glyph in grays, which run from black for its quiet parts to white for the ones that
+    /// stand out. Parts that are quieter still let the tile show through.
     pub fn glyph(&self, dark: bool) -> Option<String> {
         let plate = self.plain_plate();
         let shown: Vec<f32> = match plate {
             Some(plate) => self.symbol_on(plate),
             None => self.image.pixels().map(|p| f32::from(p[3]) / 255.0).collect(),
         };
-        let mut tones: Vec<f32> =
-            shown.iter().zip(&self.labs).filter(|(s, _)| **s > 0.5).map(|(_, lab)| lab[0]).collect();
-        if tones.is_empty() {
-            return None;
-        }
-        tones.sort_by(f32::total_cmp);
-        let (low, high) = (tones[tones.len() / 25], tones[tones.len() * 24 / 25]);
-        let range = high - low;
-        let light_stands_out = plate.map_or(dark,|plate| plate.at(0.5, 0.5)[0] < 0.7);
-        let tone = |l: f32| {
-            let t = ((l - low) / range.max(0.01)).clamp(0.0, 1.0);
-            if light_stands_out { t } else { 1.0 - t }
-        };
-        let mean = tones.iter().map(|l| tone(*l)).sum::<f32>() / tones.len() as f32;
-        let lift = (0.62_f32.ln() / mean.clamp(0.05, 0.95).ln()).clamp(0.45, 1.5);
-        let depth = smooth(0.04, 0.3, range);
+        let light_stands_out = plate.map_or(dark, |plate| plate.at(0.5, 0.5)[0] < 0.7);
+        let levels = regions::levels(&self.labs, &shown, self.image.width() as usize, light_stands_out, dark);
         let mut out = RgbaImage::new(self.image.width(), self.image.height());
-        for ((pixel, shown), lab) in out.pixels_mut().zip(&shown).zip(&self.labs) {
-            *pixel = gray(1.0 - depth * (1.0 - tone(lab[0]).powf(lift)), *shown);
+        for (pixel, (level, shown)) in out.pixels_mut().zip(levels.into_iter().zip(shown)) {
+            *pixel = gray((level * 2.0 - 1.0).max(0.0), shown * (level * 2.0).min(1.0));
         }
         png(&trim(&out, 12)?)
     }
@@ -306,7 +284,7 @@ mod tests {
     #[test]
     fn glyphs_have_no_color_and_two_tones() {
         let bottle = drawn(|x, y| match (x, y) {
-            (20..44, 0..30) => [255, 255, 255, 255],
+            (20..44, 0..32) => [255, 255, 255, 255],
             (20..44, _) => [200, 60, 0, 255],
             _ => [0; 4],
         });
@@ -314,9 +292,98 @@ mod tests {
             let glyph = glyph(&bottle, dark);
             assert!(glyph.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
             let (light, deep) = (glyph.get_pixel(12, 10), glyph.get_pixel(12, 50));
-            assert_eq!(light[0] > deep[0], dark);
+            let (loud, quiet) = if dark { (light, deep) } else { (deep, light) };
+            assert!(loud[0] == 255 && quiet[0] < 110, "{loud:?} {quiet:?}");
             assert_eq!((light[3], deep[3]), (255, 255));
         }
+    }
+
+    #[test]
+    fn most_of_an_icon_stands_out_from_its_details() {
+        let inside = |x: u32, y: u32, by: u32| (32 - by..32 + by).contains(&x) && (32 - by..32 + by).contains(&y);
+        let eye = drawn(|x, y| match () {
+            () if inside(x, y, 8) => [35, 85, 135, 255],
+            () if inside(x, y, 14) => [255, 255, 255, 255],
+            () => [235, 125, 15, 255],
+        });
+        let sign = drawn(|x, y| if inside(x, y, 14) { [255, 255, 255, 255] } else { [30, 60, 160, 255] });
+        let [eye, sign] = [eye, sign].map(|picture| Picture { plate: None, ..picture });
+        for dark in [true, false] {
+            let eye = glyph(&eye, dark);
+            let [body, ring, dot] = [2, 20, 32].map(|x| eye.get_pixel(x, 32).0);
+            assert!(body[0] > 215 && body[3] == 255);
+            assert!(ring[0] < 5 && ring[3] < 130 && dot[3] == 255);
+            let sign = glyph(&sign, dark);
+            assert!(sign.get_pixel(2, 32)[0] > 250);
+            assert!(sign.get_pixel(32, 32)[0] < 5 && sign.get_pixel(32, 32)[3] < 100);
+        }
+    }
+
+    #[test]
+    fn parts_that_touch_can_be_told_apart() {
+        let wheel = drawn(|x, y| {
+            let (across, down) = (x as f32 - 31.5, y as f32 - 31.5);
+            match (across.hypot(down), down.atan2(across).to_degrees()) {
+                (32.0.., _) => [0; 4],
+                (..11.0, _) => [26, 115, 232, 255],
+                (..16.0, _) => [255, 255, 255, 255],
+                (_, ..-30.0) => [217, 48, 37, 255],
+                (_, 90.0..) => [30, 142, 62, 255],
+                _ => [252, 201, 52, 255],
+            }
+        });
+        for dark in [true, false] {
+            let glyph = glyph(&wheel, dark);
+            let level = |x, y| {
+                let [gray, .., shown] = glyph.get_pixel(x, y).0;
+                i32::from(gray) + i32::from(shown)
+            };
+            let [center, ring, red, green, yellow] =
+                [(32, 32), (32, 18), (32, 6), (12, 48), (54, 44)].map(|(x, y)| level(x, y));
+            for (a, b) in [(center, ring), (ring, red), (ring, green), (ring, yellow), (red, green), (green, yellow), (yellow, red)] {
+                assert!(a.abs_diff(b) > 70, "{:?}", [center, ring, red, green, yellow]);
+            }
+            assert!([red, green, yellow].iter().all(|segment| *segment >= 230));
+        }
+    }
+
+    #[test]
+    fn parts_that_stand_alone_differ_but_never_sink() {
+        let word = drawn(|x, y| match (x, y) {
+            (0..40, _) => [255, 255, 255, 255],
+            (50..64, 0..14) => [60, 60, 60, 255],
+            _ => [0; 4],
+        });
+        let glyph = glyph(&word, true);
+        let ([letter, ..], [dot, .., shown]) = (glyph.get_pixel(5, 5).0, glyph.get_pixel(55, 5).0);
+        assert!(letter == 255 && dot < 200 && shown == 255, "{letter} {dot} {shown}");
+    }
+
+    #[test]
+    fn shades_of_one_color_stay_close() {
+        let cube = drawn(|x, y| match (x, y) {
+            (16..48, 16..32) => [255, 255, 255, 255],
+            (16..48, 32..48) => [218, 218, 218, 255],
+            _ => [80, 60, 45, 255],
+        });
+        let cube = Picture { plate: None, ..cube };
+        for dark in [true, false] {
+            let glyph = glyph(&cube, dark);
+            let [top, front] = [24, 40].map(|y| {
+                let [gray, .., shown] = glyph.get_pixel(32, y).0;
+                i32::from(gray) + i32::from(shown)
+            });
+            assert!((10..230).contains(&top.abs_diff(front)), "{top} {front}");
+        }
+    }
+
+    #[test]
+    fn a_gradient_stays_one() {
+        let ramp = drawn(|x, y| if y < 40 { [60 + 3 * x as u8, 60 + 3 * x as u8, 60 + 3 * x as u8, 255] } else { [0; 4] });
+        let glyph = glyph(&ramp, true);
+        let row: Vec<u8> = (0..64).map(|x| glyph.get_pixel(x, 5)[0]).collect();
+        assert!(row.is_sorted() && row[0] < 10 && row[63] > 245);
+        assert!(row.windows(2).all(|pair| pair[1] - pair[0] < 24));
     }
 
     #[test]

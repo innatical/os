@@ -81,6 +81,10 @@ ui-release out arch="arm64":
         --entrypoint sh "$image" -c 'cargo build --release --locked -p innos-desktop-ui && cp target/release/innos-desktop-ui /out/'
     echo "built {{out}}/innos-desktop-ui"
 
+# Move the images to the newest Debian, NVIDIA driver and Mac kernel (or to a Debian snapshot like 20261225T143819Z)
+packages snapshot="":
+    sh scripts/image-packages.sh {{snapshot}}
+
 # Build the arm64 ISO (dev: with ssh)
 iso mode="": dev-image iso-files arm-bins
     #!/usr/bin/env bash

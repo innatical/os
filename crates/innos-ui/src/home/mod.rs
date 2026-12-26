@@ -6,7 +6,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 use web_time::Instant;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnimationExt, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
     prelude::FluentBuilder, px,
@@ -22,7 +22,7 @@ use crate::{
     DISPLAY,
     chart::{dial, sparkline},
     color::Color,
-    data, dialog,
+    data,
     dock::icon_element,
     format::{bytes, percent},
     jobs::spinner,
@@ -30,7 +30,7 @@ use crate::{
     measure::Width,
     context_menu::{self, ContextMenuExt},
     menu::{Item, item},
-    motion::Tween,
+    motion::{self, Tween},
     parts::{meter, tabular},
     session::Session,
     theme::Theme,
@@ -41,6 +41,7 @@ use crate::{
 const ROW: f32 = 136.;
 const BAND: f32 = 976.;
 pub(crate) const ICON: f32 = 80.;
+const WIDGETS: f32 = 300.;
 const KEEP: usize = 60;
 const SLOP: f32 = 6.;
 const GREETING: &str = "widget/greeting";
@@ -140,6 +141,9 @@ pub struct HomeScreen {
     laid_out: (f32, i32),
     tuning: bool,
     editing: bool,
+    adding: bool,
+    /// When a click outside the widget list closed it, so the same click on its button doesn't open it again.
+    dismissed: Option<Instant>,
     drag: Option<Drag>,
     history: (Vec<f64>, Vec<f64>),
     saved: Option<Layout>,
@@ -194,6 +198,8 @@ impl HomeScreen {
             laid_out: (0., 0),
             tuning: false,
             editing: false,
+            adding: false,
+            dismissed: None,
             drag: None,
             history: (Vec::new(), Vec::new()),
             saved: None,
@@ -254,6 +260,16 @@ impl HomeScreen {
 
     pub fn set_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
         self.editing = editing;
+        self.adding = false;
+        cx.notify();
+    }
+
+    pub fn adding(&self) -> bool {
+        self.adding
+    }
+
+    pub fn set_adding(&mut self, adding: bool, cx: &mut Context<Self>) {
+        self.adding = adding;
         cx.notify();
     }
 
@@ -1481,85 +1497,94 @@ fn app_actions(app: &api::NativeApp) -> Vec<(String, String)> {
         .collect()
 }
 
-pub struct AddWidget {
-    home: Entity<HomeScreen>,
-}
-
-impl AddWidget {
-    pub fn new(home: Entity<HomeScreen>) -> Self {
-        Self { home }
+/// The widgets that can be added, next to the button: above it when `above`.
+fn widget_popover(home: &Entity<HomeScreen>, above: bool, theme: &Theme, window: &Window, cx: &mut App) -> AnyElement {
+    let available = home.read(cx).available(cx);
+    let mut list = div()
+        .id("widget-list")
+        .flex()
+        .flex_col()
+        .max_h(px((f32::from(window.viewport_size().height) - 240.).clamp(120., 420.)))
+        .p_2()
+        .overflow_y_scroll();
+    if available.is_empty() {
+        list = list.child(
+            div()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .text_size(px(14.))
+                .text_color(theme.mist)
+                .child("Every widget is already on your home screen."),
+        );
     }
-}
-
-impl Render for AddWidget {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        let available = self.home.read(cx).available(cx);
-        let mut body = div().flex().flex_col().gap_2();
-        if available.is_empty() {
-            body = body.child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("Every widget is already on your home screen."),
-            );
-        }
-        let hover = theme.foreground.alpha(0.2);
-        for found in available {
-            let home = self.home.clone();
-            let id = found.id.clone();
-            let glyph = def_icon(&found, &theme, cx);
-            body = body.child(
-                div()
-                    .id(SharedString::from(found.id.clone()))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.foreground.alpha(0.1))
-                    .hover(move |s| s.border_color(hover))
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        home.update(cx, |home, cx| home.add(&id, window, cx));
-                        dialog::close(cx);
-                    })
-                    .child(glyph)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(found.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(14.))
-                                    .text_color(theme.mist)
-                                    .child(found.from.clone()),
-                            ),
-                    ),
-            );
-        }
-        dialog::card(528., &theme)
-            .child(dialog::header(
-                "Add a widget",
-                "It goes in the first open space. Drag it wherever you like.",
-                &theme,
-            ))
-            .child(body)
+    let raised = theme.raised;
+    for found in available {
+        let home = home.clone();
+        let id = found.id.clone();
+        let glyph = def_icon(&found, theme, cx);
+        list = list.child(
+            div()
+                .id(SharedString::from(found.id.clone()))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(14.))
+                .hover(move |s| s.bg(raised))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    home.update(cx, |home, cx| {
+                        home.set_adding(false, cx);
+                        home.add(&id, window, cx);
+                    });
+                })
+                .child(div().flex().flex_none().size(px(24.)).items_center().justify_center().child(glyph))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child(found.title.clone()))
+                        .child(div().truncate().text_size(px(13.)).text_color(theme.mist).child(found.from.clone())),
+                ),
+        );
     }
-}
-
-pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
-    let (add, done) = (home.clone(), home.clone());
+    let shadow = gpui::BoxShadow::new(px(0.), px(20.), Color::BLACK.alpha(0.35).into()).blur_radius(px(40.));
+    let home = home.clone();
     div()
+        .id("widget-popover")
+        .occlude()
+        .absolute()
+        .left(gpui::relative(0.5))
+        .ml(px(-WIDGETS / 2.))
+        .w(px(WIDGETS))
+        .overflow_hidden()
+        .rounded(px(22.))
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.outline)
+        .shadow(vec![shadow.spread_radius(px(-10.))])
+        .on_mouse_down_out(move |_, _, cx| {
+            home.update(cx, |home, cx| {
+                home.dismissed = Some(Instant::now());
+                home.set_adding(false, cx);
+            })
+        })
+        .child(list)
+        .with_animation("widget-popover-in", motion::spring_quick(), move |el, t| {
+            let gap = px(40. - 4. * (1. - t));
+            if above { el.bottom(gap) } else { el.top(gap) }.opacity(t)
+        })
+        .into_any_element()
+}
+
+pub fn editing_buttons(home: &Entity<HomeScreen>, below: bool, theme: &Theme, window: &Window, cx: &mut App) -> AnyElement {
+    let (add, done) = (home.clone(), home.clone());
+    let popover = home.read(cx).adding.then(|| widget_popover(home, below, theme, window, cx));
+    div()
+        .relative()
         .occlude()
         .flex()
         .items_center()
@@ -1574,8 +1599,10 @@ pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
             )
             .bg(theme.panel)
             .on_click(move |_, _, cx| {
-                let view = cx.new(|_| AddWidget::new(add.clone()));
-                dialog::show(view, cx);
+                add.update(cx, |home, cx| {
+                    let closed = home.dismissed.take().is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+                    home.set_adding(!home.adding && !closed, cx);
+                })
             }),
         )
         .child(
@@ -1588,6 +1615,7 @@ pub fn editing_buttons(home: &Entity<HomeScreen>, theme: &Theme) -> AnyElement {
             )
             .on_click(move |_, _, cx| done.update(cx, |home, cx| home.set_editing(false, cx))),
         )
+        .children(popover)
         .into_any_element()
 }
 

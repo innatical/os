@@ -546,6 +546,15 @@ impl Api {
         self.post::<Made>("/disk/recovery-key", serde_json::json!({})).await.map(|made| made.key)
     }
 
+    /// Makes the next key. The current one works until the new one is confirmed.
+    pub async fn next_disk_recovery_key(&self) -> Result<NextRecoveryKey> {
+        self.post("/disk/recovery-key/next", serde_json::json!({})).await
+    }
+
+    pub async fn confirm_disk_recovery_key(&self, id: &str) -> Result<()> {
+        self.put::<serde_json::Value>("/disk/recovery-key/next", serde_json::json!({ "id": id })).await.map(drop)
+    }
+
     pub async fn has_windows(&self) -> Result<bool> {
         #[derive(serde::Deserialize)]
         struct Found {

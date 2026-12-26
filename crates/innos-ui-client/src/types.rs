@@ -256,6 +256,15 @@ pub struct DiskEncryption {
     pub replaceable: bool,
     #[serde(default)]
     pub password: bool,
+    /// Someone unlocked the disk with the recovery key, and it hasn't been replaced since.
+    #[serde(default)]
+    pub used: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct NextRecoveryKey {
+    pub id: String,
+    pub key: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]

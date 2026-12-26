@@ -1,0 +1,6 @@
+nvidia-open 620.70.10-1
+libnvidia-egl-gbm1 1.1.4-2
+libnvidia-egl-wayland1 1:1.1.21-1
+libnvidia-egl-wayland21 1.0.2-1
+libnvidia-egl-xcb1 1:1.0.6-1
+libnvidia-egl-xlib1 1:1.0.6-1

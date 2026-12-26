@@ -7,3 +7,4 @@ pub mod screen;
 #[cfg(target_os = "linux")]
 pub mod tty;
 pub mod view;
+mod words;

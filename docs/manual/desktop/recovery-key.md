@@ -13,7 +13,11 @@ How it unlocks depends on the computer:
 
 ## The eight words
 
-The recovery key you wrote down while installing opens the disk when the usual way doesn't. The most likely time is after a firmware update, or after someone changes the settings that appear before the system starts. Type the words in order. On a computer that unlocks itself, that normally goes back to working from the next start.
+The recovery key you wrote down while installing opens the disk when the usual way doesn't. The most likely time is after a firmware update, or after someone changes the settings that appear before the system starts. Type the words in order, one in each box, and press Space to go to the next. A word finishes itself once only one fits, and turns red if it isn't one of ours. On a computer that unlocks itself, that normally goes back to working from the next start.
+
+On a computer that asks for your password, **Use recovery key** appears after five wrong passwords. You can also type the eight words where the password goes.
+
+Each key is meant to be used once. The next time an administrator signs in, they're shown eight new words to write down, and the old ones stop working when they continue. If they choose **Not now**, the old key keeps working and they're asked again at the next sign-in.
 
 If you're asked for the key and you haven't changed anything, stop and think about who else has had the computer. That question is also how it tells you that something about the way it starts is different.
 

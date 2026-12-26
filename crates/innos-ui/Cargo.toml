@@ -114,6 +114,14 @@ opt-level = 3
 [profile.dev.package.innos-demo]
 opt-level = 2
 
+[profile.dev.package.innos-unlock]
+debug = false
+opt-level = 2
+
+[profile.dev.package.tiny-skia]
+debug = false
+opt-level = 3
+
 [profile.dev.package.png]
 debug = false
 opt-level = 3

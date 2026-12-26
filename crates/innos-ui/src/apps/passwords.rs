@@ -9,12 +9,13 @@ use api::{
     seal::{Keys, generate, totp::Totp},
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
+    AnyElement, AppContext, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
     WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
+use super::secrets::{Place, Secrets, Showing};
 use crate::{
     MONO,
     color::Color,
@@ -115,6 +116,7 @@ fn password_problem(password: &str, confirm: &str) -> Option<&'static str> {
 }
 
 pub struct LockedPane {
+    secrets: WeakEntity<Secrets>,
     keyring: Option<Result<KeyringView, SharedString>>,
     vaults: Option<Result<Vec<LockedVault>, SharedString>>,
     opened: HashMap<String, Result<Opened, SharedString>>,
@@ -131,15 +133,10 @@ pub struct LockedPane {
 }
 
 impl LockedPane {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| {
-            TextInput::new(cx)
-                .placeholder("Search")
-                .leading("magnifying-glass")
-        });
+    pub fn new(secrets: WeakEntity<Secrets>, search: Entity<TextInput>, cx: &mut Context<Self>) -> Self {
         let password = cx.new(|cx| TextInput::new(cx).placeholder("Password").secret());
         let confirm = cx.new(|cx| TextInput::new(cx).placeholder("Type it again").secret());
-        for field in [&search, &password, &confirm] {
+        for field in [&password, &confirm] {
             let this = cx.entity().downgrade();
             field.update(cx, |field, _| {
                 field.on_change(move |_, cx| {
@@ -178,6 +175,7 @@ impl LockedPane {
             }
         });
         let mut pane = Self {
+            secrets,
             keyring: None,
             vaults: None,
             opened: HashMap::new(),
@@ -401,34 +399,31 @@ impl LockedPane {
         .detach();
     }
 
-    fn desktop_card(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn desktop_gate(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let changed = view.changed;
         let cloud = view.keyring.as_ref().is_some_and(|k| k.cloud.is_some());
         let ready = !self.pending && !self.password.read(cx).value().is_empty();
-        let mut card = card(theme).child(icon("lock").size_6().text_color(theme.mist));
-        card = if changed {
-            card.child(div().font_weight(FontWeight::MEDIUM).child("Your sign-in password changed"))
-                .child(hint(
-                    if cloud {
-                        "Your keyring still opens with your previous password. Enter it once, or unlock with innaticalID, and it opens with your new one from then on."
-                    } else {
-                        "Your keyring still opens with your previous password. Enter it once, and it opens with your new one from then on."
-                    },
-                    theme,
-                ))
+        let mut card = if changed {
+            let about = if cloud {
+                "Your keyring still opens with your previous password. Enter it once, or unlock with innaticalID, and it opens with your new one from then on."
+            } else {
+                "Your keyring still opens with your previous password. Enter it once, and it opens with your new one from then on."
+            };
+            gate("lock", "Your sign-in password changed", theme).child(hint(about, theme).text_center())
         } else {
-            card.child(div().font_weight(FontWeight::MEDIUM).child("Your passwords are locked"))
-                .child(hint("Enter your sign-in password to open them.", theme))
+            gate("lock", "Your passwords are locked", theme)
+                .child(hint("Enter your sign-in password to open them.", theme).text_center())
         };
         card = card.child(
             div()
                 .w_full()
                 .max_w(px(360.))
+                .mt_2()
                 .flex()
                 .gap_2()
                 .child(div().flex_1().min_w_0().child(self.password.clone()))
                 .child(
-                    button("unlock-desktop", if self.pending { "Unlocking…" } else { "Unlock" }, Variant::Primary, Size::Default, theme)
+                    button("unlock-desktop", if self.pending { "Unlocking…" } else { "Unlock" }, Variant::Primary, Size::Large, theme)
                         .disabled(!ready)
                         .when(ready, |el| el.on_click(cx.listener(|this, _, _, cx| this.submit_password(cx)))),
                 ),
@@ -440,6 +435,8 @@ impl LockedPane {
                     card.child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .justify_center()
                             .gap_1()
                             .text_size(px(14.))
                             .child("Waiting for you to approve in the page that opened.")
@@ -594,21 +591,70 @@ impl LockedPane {
         .detach();
     }
 
-    fn edit(&mut self, id: Option<String>, kind: Kind, cx: &mut Context<Self>) {
+    fn edit(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(vault) = self.current() else {
             return;
         };
         let Some(Ok(opened)) = self.opened.get(&vault.id).cloned() else {
             return;
         };
+        let Some(entry) = opened.entries.iter().find(|(i, _)| *i == id).map(|(_, entry)| entry.clone()) else {
+            return;
+        };
         touch(cx);
-        let entry = id
-            .as_ref()
-            .and_then(|id| opened.entries.iter().find(|(i, _)| i == id))
-            .map(|(_, entry)| entry.clone());
         let pane = cx.entity().downgrade();
-        let view = cx.new(|cx| EntryEditor::new(pane, opened, id, entry, kind, cx));
-        dialog::show(view, cx);
+        let view = cx.new(|cx| EntryEditor::new(pane, opened, Some((id, entry)), cx));
+        let _ = self.secrets.update(cx, |secrets, cx| secrets.show("Edit secret", Showing::Sealed, view, cx));
+    }
+
+    /// Makes the form for a new entry in `vault`, opening the vault first if it hasn't been.
+    pub fn compose(
+        &mut self,
+        vault: LockedVault,
+        place: Place,
+        draft: Option<Entry>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<EntryEditor>, SharedString>> {
+        touch(cx);
+        if let Some(Ok(opened)) = self.opened.get(&vault.id).cloned() {
+            return Task::ready(Ok(Self::new_entry(opened, place, draft, cx)));
+        }
+        let Some(keys) = unlocked(cx) else {
+            return Task::ready(Err("Unlock your keyring first.".into()));
+        };
+        let api = cx.global::<Session>().api.clone();
+        cx.spawn(async move |this, cx| {
+            let id = vault.id.clone();
+            let opened = cx
+                .background_spawn(async move { api.open_locked(&keys, &vault).await })
+                .await
+                .map_err(|e| text(&e))?;
+            this.update(cx, |this, cx| {
+                if unlocked(cx).is_none() {
+                    return Err("Unlock your keyring first.".into());
+                }
+                this.opened.insert(id, Ok(opened.clone()));
+                Ok(Self::new_entry(opened, place, draft, cx))
+            })
+            .unwrap_or_else(|_| Err("The window was closed.".into()))
+        })
+    }
+
+    fn new_entry(opened: Opened, place: Place, draft: Option<Entry>, cx: &mut Context<Self>) -> Entity<EntryEditor> {
+        let pane = cx.entity().downgrade();
+        cx.new(|cx| {
+            let mut editor = EntryEditor::new(pane, opened, None, cx);
+            editor.place = Some(place);
+            if let Some(draft) = draft {
+                editor.load(draft, cx);
+            }
+            editor
+        })
+    }
+
+    pub fn failed(&mut self, trouble: SharedString, cx: &mut Context<Self>) {
+        self.problem = Some(trouble);
+        cx.notify();
     }
 
     fn delete(&mut self, id: String, cx: &mut Context<Self>) {
@@ -635,64 +681,64 @@ impl LockedPane {
         .detach();
     }
 
-    fn setup_card(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn setup_gate(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let password = self.password.read(cx).value().to_owned();
         let confirm = self.confirm.read(cx).value().to_owned();
         let ready = !self.pending && password_problem(&password, &confirm).is_none();
-        let mut card = card(theme)
-            .child(icon("key").size_6().text_color(theme.mist))
-            .child(div().font_weight(FontWeight::MEDIUM).child("Set up your keyring"))
-            .child(hint(
-                "Your keyring opens your locked vaults. They're encrypted on this device before they're saved, so the server only ever stores them sealed and can't read them.",
-                theme,
-            ));
-        if view.linked {
-            card = card.child(hint(
-                "You'll unlock it with innaticalID. You can also add a password, which you'd need if innaticalID isn't reachable.",
-                theme,
-            ));
+        let about = "Your keyring opens your locked vaults. They're encrypted on this device before they're saved, so the server only ever stores them sealed and can't read them.";
+        let choice = if view.linked {
+            "You'll unlock it with innaticalID. You can also add a password, which you'd need if innaticalID isn't reachable."
         } else {
-            card = card.child(hint(
-                "Pick a password only you know. Nobody can reset it, so if you forget it, your locked vaults are gone.",
-                theme,
-            ));
-        }
-        card = card
-            .child(div().w_full().max_w(px(360.)).flex().flex_col().gap_2().child(self.password.clone()).child(self.confirm.clone()))
-            .children(self.problem.clone().map(|p| problem(p, theme)));
-        let mut actions = div().flex().gap_2();
+            "Pick a password only you know. Nobody can reset it, so if you forget it, your locked vaults are gone."
+        };
+        let mut form = div()
+            .w_full()
+            .max_w(px(360.))
+            .mt_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.password.clone())
+            .child(self.confirm.clone())
+            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .child(
+                button("setup", if self.pending { "Setting up…" } else { "Create keyring" }, Variant::Primary, Size::Large, theme)
+                    .w_full()
+                    .mt_2()
+                    .disabled(!ready)
+                    .when(ready, |el| el.on_click(cx.listener(|this, _, _, cx| this.set_up(true, cx)))),
+            );
         if view.linked {
-            actions = actions.child(
-                button("setup-cloud", if self.pending { "Setting up…" } else { "Use innaticalID only" }, Variant::Outline, Size::Default, theme)
+            form = form.child(
+                button("setup-cloud", if self.pending { "Setting up…" } else { "Use innaticalID only" }, Variant::Outline, Size::Large, theme)
+                    .w_full()
                     .disabled(self.pending)
                     .when(!self.pending, |el| el.on_click(cx.listener(|this, _, _, cx| this.set_up(false, cx)))),
             );
         }
-        actions = actions.child(
-            button("setup", if self.pending { "Setting up…" } else { "Create keyring" }, Variant::Primary, Size::Default, theme)
-                .disabled(!ready)
-                .when(ready, |el| el.on_click(cx.listener(|this, _, _, cx| this.set_up(true, cx)))),
-        );
-        card.child(actions).into_any_element()
+        gate("key", "Set up your keyring", theme)
+            .child(hint(about, theme).text_center())
+            .child(hint(choice, theme).text_center())
+            .child(form)
+            .into_any_element()
     }
 
-    fn unlock_card(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn unlock_gate(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let keyring = view.keyring.as_ref().expect("unlock needs a keyring");
-        let mut card = card(theme)
-            .child(icon("lock").size_6().text_color(theme.mist))
-            .child(div().font_weight(FontWeight::MEDIUM).child("Your keyring is locked"))
-            .child(hint("Unlock it to open your locked vaults on this device.", theme));
+        let mut card = gate("lock", "Your keyring is locked", theme)
+            .child(hint("Unlock it to open your locked vaults on this device.", theme).text_center());
         if keyring.password.is_some() {
             let ready = !self.pending && !self.password.read(cx).value().is_empty();
             card = card.child(
                 div()
                     .w_full()
                     .max_w(px(360.))
+                    .mt_2()
                     .flex()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(self.password.clone()))
                     .child(
-                        button("unlock-password", if self.pending && self.waiting.is_none() { "Unlocking…" } else { "Unlock" }, Variant::Primary, Size::Default, theme)
+                        button("unlock-password", if self.pending && self.waiting.is_none() { "Unlocking…" } else { "Unlock" }, Variant::Primary, Size::Large, theme)
                             .disabled(!ready)
                             .when(ready, |el| el.on_click(cx.listener(|this, _, _, cx| this.unlock_password(cx)))),
                     ),
@@ -705,6 +751,8 @@ impl LockedPane {
                     card.child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .justify_center()
                             .gap_1()
                             .text_size(px(14.))
                             .child("Waiting for you to approve in the page that opened.")
@@ -930,7 +978,7 @@ impl LockedPane {
                     .pt_1()
                     .child(
                         button(SharedString::from(format!("edit-{id}")), "Edit", Variant::Outline, Size::Small, theme)
-                            .on_click(cx.listener(move |this, _, _, cx| this.edit(Some(edit.clone()), Kind::Login, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.edit(edit.clone(), cx))),
                     )
                     .child({
                         let this = cx.entity().downgrade();
@@ -955,17 +1003,6 @@ impl LockedPane {
 
     fn opened_list(&self, vault: &LockedVault, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut section = div().flex().flex_col().gap_5();
-        let new_button = button("new-entry", "", Variant::Primary, Size::Large, theme)
-            .child(icon("plus").size(px(14.)).text_color(Color::WHITE))
-            .child("New")
-            .on_click(cx.listener(|this, _, _, cx| this.edit(None, Kind::Login, cx)));
-        section = section.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(self.search.clone()))
-                .child(new_button),
-        );
         section = section.children(self.problem.clone().map(|p| problem(p, theme)));
         match self.opened.get(&vault.id) {
             None => section = section.child(hint("Opening…", theme)),
@@ -994,20 +1031,23 @@ impl LockedPane {
         section.into_any_element()
     }
 
-    pub fn body(&self, header: AnyElement, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut section = div().flex().flex_col().gap_5().child(header);
+    /// `named` vaults keep their header while locked, for its buttons.
+    pub fn body(&self, header: AnyElement, named: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let gate = match &self.keyring {
+            Some(Ok(view)) if crate::place::desktop() && unlocked(cx).is_none() => {
+                Some(self.desktop_gate(view, theme, cx))
+            }
+            Some(Ok(view)) if view.keyring.is_none() => Some(self.setup_gate(view, theme, cx)),
+            Some(Ok(view)) if unlocked(cx).is_none() => Some(self.unlock_gate(view, theme, cx)),
+            _ => None,
+        };
+        let mut section = div().flex().flex_col().gap_5().when(named || gate.is_none(), |el| el.child(header));
+        if let Some(gate) = gate {
+            return section.flex_grow(1.).child(centered(gate)).into_any_element();
+        }
         match &self.keyring {
             None => return section.child(hint("Loading…", theme)).into_any_element(),
             Some(Err(trouble)) => return section.child(problem(trouble.clone(), theme)).into_any_element(),
-            Some(Ok(view)) if crate::place::desktop() && unlocked(cx).is_none() => {
-                return section.child(self.desktop_card(view, theme, cx)).into_any_element();
-            }
-            Some(Ok(view)) if view.keyring.is_none() => {
-                return section.child(self.setup_card(view, theme, cx)).into_any_element();
-            }
-            Some(Ok(view)) if unlocked(cx).is_none() => {
-                return section.child(self.unlock_card(view, theme, cx)).into_any_element();
-            }
             Some(Ok(_)) => {}
         }
         match self.current() {
@@ -1035,18 +1075,34 @@ impl LockedPane {
     }
 }
 
-fn card(theme: &Theme) -> gpui::Div {
+/// What a vault shows in place of its contents until it's open.
+pub fn gate(glyph: &str, title: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .items_start()
+        .items_center()
         .gap_3()
-        .px_5()
-        .py_6()
-        .rounded_2xl()
-        .border_1()
-        .border_dashed()
-        .border_color(theme.border)
+        .w_full()
+        .max_w(px(440.))
+        .child(icon(glyph).size(px(32.)).mb_1().text_color(theme.mist))
+        .child(div().text_center().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(title.into()))
+}
+
+/// Puts a [`gate`] or a [`form`] in the middle of the space it has.
+pub fn centered(content: AnyElement) -> gpui::Div {
+    div().flex().flex_col().flex_grow(1.).items_center().justify_center().child(content)
+}
+
+/// A form that takes the place of the vault's contents.
+pub fn form(title: impl Into<SharedString>, about: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    div().flex().flex_col().gap_6().w_full().max_w(px(560.)).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(title.into()))
+            .child(hint(about, theme)),
+    )
 }
 
 struct FieldInput {
@@ -1059,6 +1115,8 @@ pub struct EntryEditor {
     opened: Opened,
     id: Option<String>,
     old: Option<Entry>,
+    place: Option<Place>,
+    moving: Option<Task<()>>,
     kind: Kind,
     favorite: bool,
     title: Entity<TextInput>,
@@ -1074,11 +1132,10 @@ impl EntryEditor {
     fn new(
         pane: WeakEntity<LockedPane>,
         opened: Opened,
-        id: Option<String>,
-        entry: Option<Entry>,
-        kind: Kind,
+        editing: Option<(String, Entry)>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (id, entry) = editing.unzip();
         let title = cx.new(|cx| TextInput::new(cx).placeholder("Title"));
         let urls = cx.new(|cx| TextInput::new(cx).placeholder("example.com, one per line").rows(2));
         let notes = cx.new(|cx| TextInput::new(cx).placeholder("Optional").rows(3));
@@ -1091,7 +1148,9 @@ impl EntryEditor {
             opened,
             id,
             old: entry.clone(),
-            kind,
+            place: None,
+            moving: None,
+            kind: Kind::Login,
             favorite: false,
             title,
             fields: Vec::new(),
@@ -1101,15 +1160,29 @@ impl EntryEditor {
             pending: false,
             problem: None,
         };
-        let entry = entry.unwrap_or_else(|| Entry::new(kind));
-        editor.load(entry, cx);
+        editor.load(entry.unwrap_or_else(|| Entry::new(Kind::Login)), cx);
         editor
+    }
+
+    fn move_to(&mut self, vault: SharedString, cx: &mut Context<Self>) {
+        let draft = self.collect(cx);
+        let Some(place) = self.place.as_ref().filter(|_| !self.pending) else { return };
+        let moved = place.move_to(&vault, draft, cx);
+        self.moving = Some(cx.spawn(async move |this, cx| {
+            if let Err(trouble) = moved.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(trouble);
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     fn watch(input: &Entity<TextInput>, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         input.update(cx, |field, _| {
             field.on_change(move |_, cx| {
+                touch(cx);
                 let _ = this.update(cx, |_, cx| cx.notify());
             })
         });
@@ -1258,8 +1331,11 @@ impl EntryEditor {
                 this.pending = false;
                 match result {
                     Ok(_) => {
+                        if let Some(place) = &this.place {
+                            place.saved(cx);
+                        }
                         let _ = pane.update(cx, |pane, cx| pane.reopen(cx));
-                        dialog::close(cx);
+                        cx.emit(DismissEvent);
                     }
                     Err(error) => this.problem = Some(text(&error)),
                 }
@@ -1270,11 +1346,30 @@ impl EntryEditor {
     }
 }
 
+impl EventEmitter<DismissEvent> for EntryEditor {}
+
 impl Render for EntryEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let ready = !self.pending && !self.title.read(cx).value().trim().is_empty();
-        let mut body = div().flex().flex_col().gap_4();
+        let place = self.place.as_ref().map(|place| {
+            let (a, b) = (cx.entity().downgrade(), cx.entity().downgrade());
+            place.field(
+                &theme,
+                move |open, _, cx| {
+                    let _ = a.update(cx, |this, cx| {
+                        if let Some(place) = &mut this.place {
+                            place.open = open;
+                        }
+                        cx.notify();
+                    });
+                },
+                move |vault, _, cx| {
+                    let _ = b.update(cx, |this, cx| this.move_to(vault, cx));
+                },
+            )
+        });
+        let mut body = div().flex().flex_col().gap_4().children(place);
         if self.old.is_none() {
             let mut kinds = div().flex().flex_wrap().gap_2();
             for kind in Kind::ALL {
@@ -1344,23 +1439,17 @@ impl Render for EntryEditor {
                 .child(icon(if favorite { "solid-star" } else { "star" }).size(px(12.)).text_color(if favorite { theme.primary } else { theme.mist }))
                 .child(if favorite { "Pinned to the top" } else { "Pin to the top" }),
         );
-        dialog::card(576., &theme)
-            .child(dialog::header(
-                match (&self.old, self.kind) {
-                    (Some(_), _) => format!("Edit {}", self.kind.label().to_lowercase()),
-                    (None, kind) => format!("New {}", kind.label().to_lowercase()),
-                },
-                if self.opened.vault.members.len() > 1 {
-                    format!("Everyone {} is shared with can open it.", self.opened.vault.title)
-                } else {
-                    "Only you can open it.".to_owned()
-                },
-                &theme,
-            ))
+        let title = if self.old.is_some() { "Edit secret" } else { "New secret" };
+        let about = if self.opened.vault.members.len() > 1 {
+            format!("Everyone {} is shared with can open it.", self.opened.vault.title)
+        } else {
+            "Only you can open it.".to_owned()
+        };
+        form(title, about, &theme)
             .child(body.children(self.problem.clone().map(|p| problem(p, &theme))))
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Ghost, Size::Default, &theme)
-                    .on_click(|_, _, cx| dialog::close(cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
                     .into_any_element(),
                 button("save", if self.pending { "Saving…" } else { "Save" }, Variant::Primary, Size::Default, &theme)
                     .disabled(!ready)
@@ -1370,7 +1459,7 @@ impl Render for EntryEditor {
     }
 }
 
-pub struct KeyringDialog {
+pub struct KeyringPage {
     pane: WeakEntity<LockedPane>,
     view: KeyringView,
     password: Entity<TextInput>,
@@ -1380,7 +1469,7 @@ pub struct KeyringDialog {
     done: Option<SharedString>,
 }
 
-impl KeyringDialog {
+impl KeyringPage {
     pub fn new(pane: WeakEntity<LockedPane>, view: KeyringView, cx: &mut Context<Self>) -> Self {
         let password = cx.new(|cx| TextInput::new(cx).placeholder("New password").secret());
         let confirm = cx.new(|cx| TextInput::new(cx).placeholder("Type it again").secret());
@@ -1436,7 +1525,9 @@ impl KeyringDialog {
     }
 }
 
-impl Render for KeyringDialog {
+impl EventEmitter<DismissEvent> for KeyringPage {}
+
+impl Render for KeyringPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let keyring = self.view.keyring.as_ref();
@@ -1539,21 +1630,19 @@ impl Render for KeyringDialog {
                                     pane.lock(cx);
                                     pane.load(cx);
                                 });
-                                dialog::close(cx);
                             });
                         })
                         .detach();
                     },
                 )),
         );
-        dialog::card(520., &theme)
-            .child(dialog::header("Keyring", "Your keyring opens your locked vaults.", &theme))
+        form("Keyring", "Your keyring opens your locked vaults.", &theme)
             .child(
                 body.children(self.done.clone().map(|d| hint(d, &theme)))
                     .children(self.problem.clone().map(|p| problem(p, &theme))),
             )
-            .child(dialog::footer([button("close", "Done", Variant::Ghost, Size::Default, &theme)
-                .on_click(|_, _, cx| dialog::close(cx))
+            .child(dialog::footer([button("close", "Done", Variant::Primary, Size::Default, &theme)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
                 .into_any_element()]))
     }
 }

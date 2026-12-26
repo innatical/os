@@ -179,6 +179,19 @@ fn prefs_path() -> Option<PathBuf> {
     Some(config.join("innos").join("desktop.json"))
 }
 
+/// Keeps apps' converted icons with the person's other caches. The sign-in screen has nobody to keep them for.
+pub(crate) fn keep_icons(cx: &mut App) {
+    if std::env::var_os("INNOS_DESKTOP_GREETER").is_some() {
+        return;
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    if let Some(cache) = cache {
+        cx.global_mut::<ui::Icons>().keep_in(&cache.join("innos").join("icons"));
+    }
+}
+
 fn read_prefs() -> HashMap<String, String> {
     prefs_path()
         .and_then(|path| std::fs::read(path).ok())
@@ -256,8 +269,9 @@ pub fn run(url: String) -> Result<()> {
             .unwrap_or_default();
         let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save_pref))
             .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str));
-        if let Err(error) = ui::init(cx, prefs) {
-            log::error!("fonts didn't load: {error}");
+        match ui::init(cx, prefs) {
+            Ok(()) => keep_icons(cx),
+            Err(error) => log::error!("fonts didn't load: {error}"),
         }
         ui::set_keys(true, false);
         let keys = bridge.request(None, json!({ "type": "keys" }));

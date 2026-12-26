@@ -8,27 +8,27 @@ case "$arch" in
         secure_boot=enable
         areas="main contrib non-free non-free-firmware"
         console="console=tty0"
-        bootstrap="--include=ca-certificates"
         ;;
     *)
         bootloaders="grub-efi"
         secure_boot=disable
         areas="main contrib non-free-firmware"
         console="console=tty0 console=ttyAMA0,115200"
-        bootstrap=""
         ;;
 esac
 flavour=$arch
 if [ "$variant" = mac ]; then
-    flavour=asahi
+    read -r kernel kernel_version < /os/image/base/mac/kernel
+    flavour=$kernel
     console="console=tty0"
-    bootstrap="--include=ca-certificates"
 fi
+snapshot=$(cat /os/image/base/snapshot)
 lb config \
+    --mirror-bootstrap "https://snapshot.debian.org/archive/debian/$snapshot/" \
     --distribution sid \
     --architecture "$arch" \
     --archive-areas "$areas" \
-    --debootstrap-options "$bootstrap" \
+    --debootstrap-options "--include=ca-certificates" \
     --binary-image iso-hybrid \
     --bootloaders "$bootloaders" \
     --uefi-secure-boot "$secure_boot" \
@@ -43,6 +43,8 @@ lb config \
     --iso-volume INNOS_DESKTOP \
     --bootappend-live "boot=live quiet loglevel=3 $console"
 cp -r /os/image/base/config/. config/
+mkdir -p config/archives
+printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > config/archives/snapshot.conf.chroot
 printf 'grub-efi-%s-bin\ngrub-efi-%s-signed\n' "$arch" "$arch" > config/package-lists/installer.list.chroot
 if [ "$arch" = amd64 ]; then
     cat > config/package-lists/hardware.list.chroot <<'LIST'
@@ -66,15 +68,13 @@ LIST
     mkdir -p config/archives
     echo "deb https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/ /" > config/archives/nvidia.list.chroot
     cp /os/image/base/nvidia/cuda-archive-keyring.gpg config/archives/nvidia.key.chroot
-    cat > config/archives/nvidia.pref.chroot <<'PREF'
-Package: *
-Pin: origin developer.download.nvidia.com
-Pin-Priority: 100
-
-Package: *nvidia* libcuda* libnvcuvid* libnvoptix* libxnvctrl* xserver-xorg-video-nvidia firmware-nvidia-gsp
-Pin: origin developer.download.nvidia.com
-Pin-Priority: 1001
-PREF
+    {
+        while read -r package version; do
+            [ "$package" = nvidia-open ] && package="*nvidia* libcuda* libnvcuvid* libnvoptix* libxnvctrl* xserver-xorg-video-nvidia firmware-nvidia-gsp"
+            printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "$package" "$version"
+        done < /os/image/base/nvidia/versions
+        printf 'Package: *\nPin: origin developer.download.nvidia.com\nPin-Priority: -1\n'
+    } > config/archives/nvidia.pref.chroot
     install -D -m 0644 /os/image/base/secure-boot.der config/includes.chroot/usr/share/innos/secure-boot.der
     if [ -f /keys/secure-boot.key ]; then
         install -D -m 0600 /keys/secure-boot.key config/includes.chroot_before_packages/var/lib/dkms/mok.key
@@ -106,14 +106,14 @@ LIST
     mkdir -p config/archives
     echo "deb https://bananas-archive.debian.net/bananas-archive unstable-bananas main" > config/archives/bananas.list.chroot
     cp /os/image/base/mac/bananas-archive-keyring.gpg config/archives/bananas.key.chroot
-    cat > config/archives/bananas.pref.chroot <<'PREF'
+    cat > config/archives/bananas.pref.chroot <<PREF
+Package: linux-*-$kernel
+Pin: version $kernel_version
+Pin-Priority: 1001
+
 Package: *
 Pin: release a=unstable-bananas
-Pin-Priority: 100
-
-Package: linux-*asahi*
-Pin: release a=unstable-bananas
-Pin-Priority: 1001
+Pin-Priority: -1
 PREF
 fi
 mkdir -p config/bootloaders

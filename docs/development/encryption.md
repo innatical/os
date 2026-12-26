@@ -45,11 +45,17 @@ Either way, the first start checks the firmware's event log. Once that passes, i
 
 This can happen after a firmware update. The initramfs asks for the recovery key, and it only seals the key again if the event log passes the same check. Typing the recovery key into a computer that was tampered with never gives the attacker a sealed key.
 
+### Replacing a used recovery key
+
+When the recovery key opens the disk, its `innos-recovery` token is marked `used`. Every start with a marked token writes `/run/innos/recovery-key-used`, and the desktop then offers a new key when an administrator signs in. Repairing from the stick marks it too.
+
+The new key gets its own slot and a `pending` ID, and the old one keeps working until that ID is confirmed. If nobody confirms it, the next offer replaces it. `innos-recovery-key.service` does each step, as root.
+
 ## With a password
 
 The installer asks for a password, typed on the keyboard layout chosen in the top right corner. At every start, the initramfs asks for it, unlocks the disk, and leaves it for innos to use once. The first start makes the first account with it. Later ones sign in whoever it belongs to, and if two people share a password, the sign-in screen asks which of them it is.
 
-Each person has their own LUKS slot, marked with an `innos-password` token. `innos-disk-password.service` adds one when a person is added and removes it when they are. A disk has 32 slots, and the disk key and the recovery key take two of them. The recovery key works at the same prompt but doesn't sign anyone in.
+Each person has their own LUKS slot, marked with an `innos-password` token. `innos-disk-password.service` adds one when a person is added and removes it when they are. A disk has 32 slots, and the disk key and the recovery key take two of them. The recovery key works at the same prompt but doesn't sign anyone in. The screen only offers a separate field for it after five wrong passwords.
 
 ### The unlock screen
 
@@ -107,7 +113,7 @@ Each run builds a dev ISO signed with throwaway keys, installs it with diskd, an
 - the first start unlocks with the values predicted during the install,
 - that start is counted as good, and the next one unlocks too,
 - a boot credential next to the UKI makes it ask for the recovery key, without sealing to it,
-- the next clean start unlocks again,
+- the next clean start unlocks again, and the used recovery key can be replaced,
 - after the TPM is cleared, the recovery key seals the disk again and the next start unlocks.
 
 `password` checks that passwords unlock the disk.

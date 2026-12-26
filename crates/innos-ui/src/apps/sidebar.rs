@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui::{
-    AnyElement, App, CursorStyle, DispatchPhase, EntityId, FontWeight, Global, InteractiveElement, IntoElement,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful, Styled, canvas,
-    div, prelude::FluentBuilder, px,
+    AnyElement, App, BoxShadow, CursorStyle, DispatchPhase, EntityId, FontWeight, Global, InteractiveElement,
+    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful,
+    Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
+use web_time::Instant;
 
 use crate::{
+    color::Color,
     prefs::{self, Prefs},
     sticky::sticky,
     theme::Theme,
@@ -59,6 +61,7 @@ pub const STACK: f32 = MIN_WIDTH + GAP * 3.0 + PAGE;
 /// The width a page keeps while the sidebar beside it shrinks.
 const PAGE: f32 = 380.0;
 
+const LIFT: Duration = Duration::from_millis(700);
 const MIN_WIDTH: f32 = 176.0;
 const MAX_WIDTH: f32 = 360.0;
 const WIDTH: f32 = 224.0;
@@ -83,6 +86,10 @@ fn room(window: f32) -> f32 {
 
 fn room_in(owner: EntityId, cx: &App) -> f32 {
     cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)?.window).map_or(MAX_WIDTH, room)
+}
+
+pub(crate) fn window_width(owner: EntityId, cx: &App) -> f32 {
+    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)?.window).unwrap_or(STACK)
 }
 
 /// How wide the app's sidebar is: what was chosen, or less when the window is short on space.
@@ -185,6 +192,7 @@ struct Stack {
     shown: bool,
     scroll: gpui::ScrollHandle,
     list: Point<Pixels>,
+    lift: Cell<Option<(f32, Instant)>>,
 }
 
 pub fn show(owner: EntityId, title: impl Into<SharedString>, cx: &mut App) {
@@ -227,8 +235,46 @@ pub(crate) fn layout(owner: EntityId, width: f32, scroll: &gpui::ScrollHandle, c
     page
 }
 
+/// Moves `at` toward `target`. A long wait since the last frame counts as one frame, so a fade starts at its beginning.
+fn lifted(at: f32, target: f32, since: Duration) -> f32 {
+    let step = since.min(Duration::from_millis(34)).as_secs_f32() / LIFT.as_secs_f32();
+    if at < target { (at + step).min(target) } else { (at - step).max(target) }
+}
+
+/// The background of a search field in the window's header, which lifts once the page scrolls under it.
+pub(crate) fn search_back(owner: EntityId, window: &mut Window, cx: &App) -> gpui::Div {
+    let theme = *cx.global::<Theme>();
+    let target = if scrolled(owner, cx) { 1. } else { 0. };
+    let mut lift = target;
+    if let Some(stack) = cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)) {
+        let now = Instant::now();
+        if let Some((at, last)) = stack.lift.get().filter(|_| !cx.reduce_motion()) {
+            lift = lifted(at, target, now.saturating_duration_since(last));
+        }
+        stack.lift.set(Some((lift, now)));
+        if lift != target {
+            window.request_animation_frame();
+        }
+    }
+    let lift = lift * lift * (3. - 2. * lift);
+    let (fill, edge, shade) = if theme.dark {
+        (theme.line, theme.accent.soft.alpha(0.25), 0.45)
+    } else {
+        (theme.panel, theme.line, 0.14)
+    };
+    let shadow = BoxShadow::new(px(0.), px(4.), Color::BLACK.alpha(shade * lift).into()).blur_radius(px(14.));
+    div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .bg(fill.mix_oklab(lift * 100., theme.panel))
+        .border_1()
+        .border_color(edge.alpha(lift))
+        .when(lift > 0., |el| el.shadow(vec![shadow]))
+}
+
 /// Whether the window's content has scrolled under its header.
-pub(crate) fn scrolled(owner: EntityId, cx: &App) -> bool {
+fn scrolled(owner: EntityId, cx: &App) -> bool {
     cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).is_some_and(|s| {
         // The offset can briefly pass the end, or outlive a longer page.
         (-s.scroll.offset().y).min(s.scroll.max_offset().y) > px(4.)

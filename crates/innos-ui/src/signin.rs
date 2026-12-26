@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::{
     DISPLAY,
-    backdrop::{backdrop, wordmark},
+    backdrop::{backdrop, masthead},
     errors::{error_text, innatical_id_error},
     session::{Browser, Session},
     theme::Theme,
@@ -233,12 +233,7 @@ impl Render for SignIn {
                     .inset_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .w_full()
-                            .p_6()
-                            .child(div().w_full().max_w(px(1152.)).mx_auto().child(wordmark(&theme))),
-                    )
+                    .child(masthead(None, &theme))
                     .child(
                         div()
                             .flex()

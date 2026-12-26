@@ -15,6 +15,8 @@ pub const REGULAR: f32 = 1.75;
 const CUT: f32 = 6.0 / 7.0;
 /// Shapes without a solid version are drawn with lines this much thicker instead.
 const BOLD: f32 = 1.3;
+/// Where a folder's symbol goes: its middle and size.
+const MARK: [f32; 3] = [12.0, 13.4, 8.0];
 const MAX_PACK: usize = 4 * 1024 * 1024;
 
 type Shapes = HashMap<&'static str, &'static str>;
@@ -200,24 +202,41 @@ fn document([x, y, w, h]: &[f32; 4], art: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {w} {h}">{art}</svg>"#)
 }
 
-/// An icon's viewBox and what's in it, in `ink`. Names starting with `solid-` are the filled ones.
+/// A solid folder with a symbol cut out of its middle.
+fn marked(folder: &str, symbol: ([f32; 4], String), weight: f32, ink: &str) -> String {
+    let [x, y, w, h] = OURS.view(weight);
+    let area = format!(r#"x="{x}" y="{y}" width="{w}" height="{h}""#);
+    format!(
+        r#"<mask id="marked" maskUnits="userSpaceOnUse" {area}>{}{}</mask><rect {area} fill="{ink}" mask="url(#marked)"/>"#,
+        group(folder, "white", "white", weight, weight / REGULAR),
+        placed(symbol, MARK),
+    )
+}
+
+/// An icon's viewBox and what's in it, in `ink`. Names starting with `solid-` are the filled ones, and
+/// `solid-folder+music` is a folder with that symbol in the middle.
 fn draw(name: &str, weight: f32, ink: &str, pack: Option<&Pack>) -> Option<([f32; 4], String)> {
     let theirs = pack.map(|pack| (pack, pack.grid()));
-    let lined = |name: &str, weight: f32| match &theirs {
+    let lined = |name: &str, weight: f32, ink: &str| match &theirs {
         Some((pack, grid)) if pack.line.contains_key(name) => {
             Some((grid.view(weight), line(&pack.line[name], grid, weight, ink)))
         }
         _ => LINE.get(name).map(|shapes| (OURS.view(weight), line(shapes, &OURS, weight, ink))),
     };
-    let Some(name) = name.strip_prefix("solid-") else { return lined(name, weight) };
+    let Some(name) = name.strip_prefix("solid-") else { return lined(name, weight, ink) };
+    let (name, symbol) = name.split_once('+').map_or((name, None), |(name, symbol)| (name, Some(symbol)));
     if let Some((pack, grid)) = &theirs
         && let Some(shapes) = pack.solid.get(name)
     {
         return Some((grid.view(weight), solid("cut", shapes, grid, weight, ink)));
     }
+    if let Some(symbol) = symbol {
+        let symbol = lined(symbol, weight * BOLD, "black")?;
+        return Some((OURS.view(weight), marked(SOLID.get(name)?, symbol, weight, ink)));
+    }
     match SOLID.get(name) {
         Some(shapes) => Some((OURS.view(weight), solid(name, shapes, &OURS, weight, ink))),
-        None => lined(name, weight * BOLD),
+        None => lined(name, weight * BOLD, ink),
     }
 }
 
@@ -261,11 +280,12 @@ pub(crate) fn load(path: &str) -> Option<Vec<u8>> {
 }
 
 /// An icon to put in another SVG, in the square of `side` around `x` and `y`.
-pub(crate) fn nested(name: &str, [x, y, side]: [f32; 3], ink: &str) -> String {
+pub(crate) fn nested(name: &str, weight: f32, at: [f32; 3], ink: &str) -> String {
     let shown = SHOWN.read().unwrap();
-    let Some(([left, top, w, h], art)) = draw(name, REGULAR, ink, shown.pack.as_deref()) else {
-        return String::new();
-    };
+    draw(name, weight, ink, shown.pack.as_deref()).map(|icon| placed(icon, at)).unwrap_or_default()
+}
+
+fn placed(([left, top, w, h], art): ([f32; 4], String), [x, y, side]: [f32; 3]) -> String {
     format!(
         r#"<svg x="{}" y="{}" width="{side}" height="{side}" viewBox="{left} {top} {w} {h}">{art}</svg>"#,
         x - side / 2.0,

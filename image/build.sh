@@ -20,7 +20,12 @@ if [ "$mode" = layer ]; then
     mode=all only=layer
 fi
 
-prepare() {
+build_base() {
+taken=$(cut -c1-8 /os/image/base/snapshot)
+if [ $(($(date +%s) - $(date -d "$taken" +%s))) -gt $((45 * 86400)) ]; then
+    echo "::warning::the image's packages are from $taken, so it's missing newer security fixes; run just desktop packages" >&2
+fi
+dpkg-query -W | python3 -I /os/image/blocked.py /os/packaging/packages.json
 if [ "$only" = layer ]; then
     :
 elif [ ! -f "$base/base.iso" ] || [ "$(cat "$base/hash" 2>/dev/null)" != "$hash" ]; then
@@ -36,7 +41,14 @@ elif [ ! -f "$base/base.iso" ] || [ "$(cat "$base/hash" 2>/dev/null)" != "$hash"
 else
     echo "reusing the base image"
 fi
+[ -f "$base/base.iso" ] || { echo "there's no $base/base.iso yet, so build the whole image first" >&2; exit 1; }
+rm -f "$base/packages"
+xorriso -osirrox on -indev "$base/base.iso" -extract /live/filesystem.packages "$base/packages" >/dev/null 2>&1
+python3 -I /os/image/blocked.py /os/packaging/packages.json < "$base/packages"
+}
 
+prepare() {
+build_base
 rm -rf "$stage"
 mkdir -p "$layer"
 cp -a /os/image/layer/. "$layer/"
@@ -89,7 +101,6 @@ cmdline="$cmdline quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3
 printf '%s\n' "$cmdline" > "$layer/usr/lib/innos/cmdline"
 
 case "$arch" in arm64) efi=aa64 ;; *) efi=x64 ;; esac
-[ -f "$base/base.iso" ] || { echo "the UKI is built from the base image, so $base/base.iso has to exist" >&2; exit 1; }
 root=$(mktemp -d)
 live=$(mktemp -d)
 xorriso -osirrox on -indev "$base/base.iso" -extract /live "$live" >/dev/null 2>&1
@@ -277,11 +288,12 @@ echo "built /out/$iso"
 }
 
 case "$mode" in
+    base) build_base ;;
     prepare) prepare ;;
     finish) finish ;;
     all)
         prepare
         finish
         ;;
-    *) echo "usage: build-image [prepare|finish|layer] [layer]" >&2; exit 2 ;;
+    *) echo "usage: build-image [base|prepare|finish|layer] [layer]" >&2; exit 2 ;;
 esac

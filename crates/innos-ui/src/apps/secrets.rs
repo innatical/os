@@ -2,14 +2,14 @@ use std::{collections::HashMap, time::Duration};
 
 use api::{ApiError, Secret, SecretSummary, SecretsStatus, VaultPerson};
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, prelude::FluentBuilder, px,
+    AnyElement, AnyView, App, AppContext, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 
-use api::passwords::LockedVault;
+use api::passwords::{Entry, Field, FieldKind, Kind, LockedVault};
 
-use super::passwords::{KeyringDialog, LockedPane};
+use super::passwords::{KeyringPage, LockedPane, centered, form, gate};
 use crate::{
     MONO,
     apps::sidebar::{self, nav_item, split},
@@ -19,6 +19,7 @@ use crate::{
     format::day,
     parts::problem,
     place::pick,
+    select::Select,
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
@@ -75,10 +76,120 @@ fn hint(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
         .child(text.into())
 }
 
+/// Secrets, and the search field and New button for its window's bar.
+pub fn open(cx: &mut App) -> (AnyView, AnyView) {
+    let secrets = cx.new(Secrets::new);
+    let bar = cx.new(|cx| {
+        cx.observe(&secrets, |_, _, cx| cx.notify()).detach();
+        Bar { secrets: secrets.clone() }
+    });
+    (secrets.into(), bar.into())
+}
+
+struct Bar {
+    secrets: Entity<Secrets>,
+}
+
+impl Render for Bar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = self.secrets.update(cx, |secrets, cx| secrets.bar(window, cx));
+        div().flex_1().min_w_0().child(bar)
+    }
+}
+
+/// Which vault a new secret goes in, and the others it could.
+pub struct Place {
+    secrets: WeakEntity<Secrets>,
+    vault: String,
+    options: Vec<(SharedString, SharedString)>,
+    keyring_locked: bool,
+    pub open: bool,
+}
+
+impl Place {
+    pub fn field(
+        &self,
+        theme: &Theme,
+        toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+        pick: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let mut select = Select::new("vault", self.options.clone(), self.vault.clone());
+        select.open = self.open;
+        select.width = 240.;
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.))
+            .child(hint("Vault", theme).font_weight(FontWeight::MEDIUM))
+            .child(select.render(theme, toggle, pick))
+            .when(self.keyring_locked, |el| {
+                el.child(hint("Your keyring is locked, so Personal and other locked vaults aren't listed.", theme))
+            })
+            .into_any_element()
+    }
+
+    /// Starts over in another vault with what's been typed. The task ends with what went wrong, if anything did.
+    pub fn move_to(&self, vault: &str, draft: Entry, cx: &mut App) -> Task<Result<(), SharedString>> {
+        if vault == self.vault {
+            return Task::ready(Ok(()));
+        }
+        self.secrets
+            .update(cx, |secrets, cx| secrets.compose(vault.to_owned(), Some(draft), cx))
+            .unwrap_or_else(|_| Task::ready(Ok(())))
+    }
+
+    /// Shows the vault the secret was saved in.
+    pub fn saved(&self, cx: &mut App) {
+        let _ = self.secrets.update(cx, |secrets, cx| {
+            if secrets.open != self.vault {
+                let name = self.options.iter().find(|(v, _)| *v == self.vault).map(|(_, name)| name.clone());
+                sidebar::show(cx.entity_id(), name.unwrap_or_default(), cx);
+                secrets.select(self.vault.clone(), cx);
+            }
+        });
+    }
+}
+
+/// The part of an entry that a plain secret keeps as its value.
+fn main_value(entry: &Entry) -> String {
+    entry.fields.iter().find(|f| f.kind == FieldKind::Hidden).map(|f| f.value.clone()).unwrap_or_default()
+}
+
+fn set_main_value(entry: &mut Entry, value: String) {
+    if let Some(field) = entry.fields.iter_mut().find(|f| f.kind == FieldKind::Hidden) {
+        field.value = value;
+    } else if !value.is_empty() {
+        entry.fields.push(Field { key: "custom-secret".into(), label: "Secret".into(), value, kind: FieldKind::Hidden });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_survives_changing_vaults() {
+        for kind in Kind::ALL {
+            let mut entry = Entry::new(kind);
+            set_main_value(&mut entry, "hunter2".into());
+            assert_eq!(main_value(&entry), "hunter2");
+            set_main_value(&mut entry, "changed".into());
+            assert_eq!(main_value(&entry), "changed");
+        }
+        let mut note = Entry::new(Kind::Note);
+        set_main_value(&mut note, String::new());
+        assert!(note.fields.is_empty());
+    }
+}
+
 struct Editor {
     vault: String,
     title: Option<String>,
     editing: Option<String>,
+    place: Option<Place>,
+    draft: Entry,
+    moving: Option<Task<()>>,
     name: Entity<TextInput>,
     value: Entity<TextInput>,
     note: Entity<TextInput>,
@@ -125,6 +236,9 @@ impl Editor {
             vault,
             title,
             editing,
+            place: None,
+            draft: Entry::new(Kind::Login),
+            moving: None,
             name,
             value,
             note,
@@ -132,6 +246,34 @@ impl Editor {
             pending: false,
             problem: None,
         }
+    }
+
+    fn placed(mut self, place: Place, draft: Option<Entry>, cx: &mut Context<Self>) -> Self {
+        self.place = Some(place);
+        if let Some(draft) = draft {
+            self.name.update(cx, |f, cx| f.set_value(draft.title.clone(), cx));
+            self.value.update(cx, |f, cx| f.set_value(main_value(&draft), cx));
+            self.note.update(cx, |f, cx| f.set_value(draft.notes.clone(), cx));
+            self.draft = draft;
+        }
+        self
+    }
+
+    fn move_to(&mut self, vault: SharedString, cx: &mut Context<Self>) {
+        let Some(place) = self.place.as_ref().filter(|_| !self.pending) else { return };
+        let mut draft = self.draft.clone();
+        draft.title = self.name.read(cx).value().to_owned();
+        draft.notes = self.note.read(cx).value().to_owned();
+        set_main_value(&mut draft, self.value.read(cx).value().to_owned());
+        let moved = place.move_to(&vault, draft, cx);
+        self.moving = Some(cx.spawn(async move |this, cx| {
+            if let Err(trouble) = moved.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(trouble);
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     fn ready(&self, cx: &gpui::App) -> bool {
@@ -167,8 +309,11 @@ impl Editor {
                 this.pending = false;
                 match result {
                     Ok(_) => {
+                        if let Some(place) = &this.place {
+                            place.saved(cx);
+                        }
                         crate::data::refresh::<crate::data::SecretsStatus>(cx);
-                        dialog::close(cx);
+                        cx.emit(DismissEvent);
                     }
                     Err(error) => this.problem = Some(secret_text(&error)),
                 }
@@ -178,6 +323,8 @@ impl Editor {
         .detach();
     }
 }
+
+impl EventEmitter<DismissEvent> for Editor {}
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -190,28 +337,39 @@ impl Render for Editor {
                 .text_color(theme.mist)
                 .child(text)
         };
-        dialog::card(576., &theme)
-            .child(dialog::header(
-                if self.editing.is_some() {
-                    "Edit secret"
-                } else {
-                    "New secret"
-                },
-                match (self.vault.as_str(), &self.title, crate::place::desktop()) {
-                    (_, Some(title), _) => format!("Everyone {title} is shared with can open it."),
-                    ("server", _, false) => "Apps can ask for it by name, like DB_PASSWORD.".into(),
-                    ("server", _, true) => "Every admin on this computer can open it.".into(),
-                    (_, _, false) => "Only you can open it, on any of your servers.".into(),
-                    (_, _, true) => "Only you can open it.".into(),
-                },
+        let place = self.place.as_ref().map(|place| {
+            let (a, b) = (cx.entity().downgrade(), cx.entity().downgrade());
+            place.field(
                 &theme,
-            ))
+                move |open, _, cx| {
+                    let _ = a.update(cx, |this, cx| {
+                        if let Some(place) = &mut this.place {
+                            place.open = open;
+                        }
+                        cx.notify();
+                    });
+                },
+                move |vault, _, cx| {
+                    let _ = b.update(cx, |this, cx| this.move_to(vault, cx));
+                },
+            )
+        });
+        let title = if self.editing.is_some() { "Edit secret" } else { "New secret" };
+        let about = match (self.vault.as_str(), &self.title, crate::place::desktop()) {
+            (_, Some(title), _) => format!("Everyone {title} is shared with can open it."),
+            ("server", _, false) => "Apps can ask for it by name, like DB_PASSWORD.".into(),
+            ("server", _, true) => "Every admin on this computer can open it.".into(),
+            (_, _, false) => "Only you can open it, on any of your servers.".into(),
+            (_, _, true) => "Only you can open it.".into(),
+        };
+        form(title, about, &theme)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .when(!self.loaded, |el| el.opacity(0.5))
+                    .children(place)
                     .child(
                         div()
                             .flex()
@@ -240,7 +398,7 @@ impl Render for Editor {
             )
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Ghost, Size::Default, &theme)
-                    .on_click(|_, _, cx| dialog::close(cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
                     .into_any_element(),
                 button(
                     "save",
@@ -263,7 +421,25 @@ struct Shown {
     value: Option<Result<String, SharedString>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Showing {
+    Plain,
+    /// Shows what the keyring opens, so it closes when the keyring locks.
+    Sealed,
+    NewVault,
+}
+
+struct Form {
+    view: AnyView,
+    showing: Showing,
+    /// Whether it was opened from a narrow window's list, to go back to.
+    from_list: bool,
+    _dismissed: Subscription,
+}
+
 pub struct Secrets {
+    form: Option<Form>,
+    opening: Option<Task<()>>,
     status: Entity<crate::data::Query<crate::data::SecretsStatus>>,
     open: String,
     lists: HashMap<String, Result<Vec<SecretSummary>, ApiError>>,
@@ -291,12 +467,21 @@ impl Secrets {
             TextInput::new(cx)
                 .placeholder("Search")
                 .leading("magnifying-glass")
+                .height(36.)
         });
         let this = cx.entity().downgrade();
         search.update(cx, |field, _| {
+            let cancel = this.clone();
             field.on_change(move |_, cx| {
                 let _ = this.update(cx, |_, cx| cx.notify());
-            })
+            });
+            field.on_cancel(move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| {
+                    this.search.update(cx, |field, cx| field.set_value("", cx));
+                    window.blur(cx);
+                    cx.notify();
+                });
+            });
         });
         let watch = cx.spawn(async move |this, cx| {
             loop {
@@ -313,9 +498,18 @@ impl Secrets {
                 }
             }
         });
-        let locked = cx.new(LockedPane::new);
-        cx.observe(&locked, |_, _, cx| cx.notify()).detach();
+        let this = cx.entity().downgrade();
+        let locked = cx.new(|cx| LockedPane::new(this, search.clone(), cx));
+        cx.observe(&locked, |this, locked, cx| {
+            if this.form.as_ref().is_some_and(|f| f.showing == Showing::Sealed) && !locked.read(cx).is_unlocked(cx) {
+                this.close(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
+            form: None,
+            opening: None,
             status,
             locked,
             open: "personal".into(),
@@ -432,15 +626,156 @@ impl Secrets {
         .detach();
     }
 
-    fn edit(&self, editing: Option<String>, cx: &mut Context<Self>) {
+    fn title_of(&self, vault: &str, cx: &App) -> Option<String> {
+        self.vaults(cx).into_iter().find(|v| v.which == vault).and_then(|v| v.title)
+    }
+
+    fn edit(&mut self, id: String,cx: &mut Context<Self>) {
         let vault = self.open.clone();
-        let title = self
-            .vaults(cx)
-            .into_iter()
-            .find(|v| v.which == vault)
-            .and_then(|v| v.title);
-        let view = cx.new(|cx| Editor::new(vault, title, editing, cx));
-        dialog::show(view, cx);
+        let title = self.title_of(&vault, cx);
+        let view = cx.new(|cx| Editor::new(vault, title, Some(id), cx));
+        self.show("Edit secret", Showing::Plain, view, cx);
+    }
+
+    /// Puts a form where the vault's contents are, until it's dismissed or another vault is picked.
+    pub fn show<V: Render + EventEmitter<DismissEvent>>(
+        &mut self,
+        title: &'static str,
+        showing: Showing,
+        view: Entity<V>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity_id();
+        let from_list = sidebar::listing(owner, cx) || self.form.as_ref().is_some_and(|f| f.from_list);
+        let id = view.entity_id();
+        let dismissed = cx.subscribe(&view, move |this, _, _: &DismissEvent, cx| {
+            if this.form.as_ref().is_some_and(|f| f.view.entity_id() == id) {
+                this.close(cx);
+            }
+        });
+        self.form = Some(Form { view: view.into(), showing, from_list, _dismissed: dismissed });
+        sidebar::show(owner, title, cx);
+        sidebar::to_top(owner, cx);
+        cx.notify();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.form.take() else { return };
+        let owner = cx.entity_id();
+        if form.from_list {
+            sidebar::back(owner, cx);
+        } else if !sidebar::listing(owner, cx) {
+            sidebar::show(owner, self.name_of(&self.open, cx), cx);
+            sidebar::to_top(owner, cx);
+        }
+        cx.notify();
+    }
+
+    fn name_of(&self, which: &str, cx: &App) -> SharedString {
+        if which == "personal" {
+            return "Personal".into();
+        }
+        if let Some((_, name, ..)) = vault_kinds().into_iter().find(|(w, ..)| *w == which) {
+            return name.into();
+        }
+        let sealed = self.locked.read(cx).vaults().into_iter().find(|v| v.name == which).map(|v| v.title);
+        sealed.or_else(|| self.title_of(which, cx)).unwrap_or_default().into()
+    }
+
+    /// The vaults a new secret can go in, in the sidebar's order.
+    fn place(&self, vault: &str, cx: &mut Context<Self>) -> Place {
+        let pane = self.locked.read(cx);
+        let unlocked = pane.is_unlocked(cx);
+        let sealed = if unlocked { pane.vaults() } else { Vec::new() };
+        let vaults = self.vaults(cx);
+        let usable = |v: &&api::VaultView| !v.exists || v.unlocked;
+        let mut options: Vec<(SharedString, SharedString)> = Vec::new();
+        options.extend(sealed.iter().filter(|v| v.personal).map(|v| (v.name.clone().into(), "Personal".into())));
+        for (which, name, ..) in vault_kinds() {
+            if vaults.iter().filter(usable).any(|v| v.which == which) {
+                options.push((which.into(), name.into()));
+            }
+        }
+        options.extend(sealed.iter().filter(|v| !v.personal).map(|v| (v.name.clone().into(), v.title.clone().into())));
+        options.extend(
+            vaults.iter().filter(usable).filter_map(|v| Some((v.which.clone().into(), v.title.clone()?.into()))),
+        );
+        Place {
+            secrets: cx.entity().downgrade(),
+            vault: vault.to_owned(),
+            options,
+            keyring_locked: !unlocked,
+            open: false,
+        }
+    }
+
+    fn compose(&mut self, vault: String, draft: Option<Entry>, cx: &mut Context<Self>) -> Task<Result<(), SharedString>> {
+        let place = self.place(&vault, cx);
+        if let Some(sealed) = self.locked.read(cx).vaults().into_iter().find(|v| v.name == vault) {
+            let made = self.locked.update(cx, |pane, cx| pane.compose(sealed, place, draft, cx));
+            return cx.spawn(async move |this, cx| {
+                let view = made.await?;
+                let _ = this.update(cx, |this, cx| this.show("New secret", Showing::Sealed, view, cx));
+                Ok(())
+            });
+        }
+        let title = self.title_of(&vault, cx);
+        let view = cx.new(|cx| Editor::new(vault, title, None, cx).placed(place, draft, cx));
+        self.show("New secret", Showing::Plain, view, cx);
+        Task::ready(Ok(()))
+    }
+
+    fn new_secret(&mut self, cx: &mut Context<Self>) {
+        let shown = self.compose(self.open.clone(), None, cx);
+        self.opening = Some(cx.spawn(async move |this, cx| {
+            if let Err(trouble) = shown.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.locked.update(cx, |pane, cx| pane.failed(trouble, cx));
+                });
+            }
+        }));
+    }
+
+    /// Whether the vault that's showing is open, rather than asking to be set up or unlocked.
+    fn usable(&self, cx: &App) -> bool {
+        let pane = self.locked.read(cx);
+        if self.open == "personal" || pane.vaults().iter().any(|v| v.name == self.open) {
+            return pane.is_unlocked(cx);
+        }
+        self.vaults(cx).iter().any(|v| v.which == self.open && (!v.exists || v.unlocked))
+    }
+
+    fn bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity_id();
+        if self.form.is_some() || sidebar::listing(owner, cx) || !self.usable(cx) {
+            return div().into_any_element();
+        }
+        let theme = *cx.global::<Theme>();
+        let narrow = sidebar::stacked(owner, cx);
+        let width = sidebar::window_width(owner, cx);
+        let field = if narrow { (width - 310.).clamp(110., 200.) } else { (width - 470.).clamp(120., 420.) };
+        let search = div()
+            .relative()
+            .flex_none()
+            .w(px(field))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if this.search.focus_handle(cx).is_focused(window) {
+                    window.blur(cx);
+                }
+            }))
+            .child(sidebar::search_back(owner, window, cx))
+            .child(self.search.clone());
+        let new = button("new-secret", "", Variant::Primary, Size::Default, &theme)
+            .when(narrow, |el| el.w(px(36.)).px_0())
+            .child(icon("plus").size(px(12.)).text_color(Color::WHITE))
+            .when(!narrow, |el| el.child("New"))
+            .on_click(cx.listener(|this, _, _, cx| this.new_secret(cx)));
+        let row = div().relative().flex().w_full().items_center();
+        if narrow {
+            row.justify_end().gap_2().child(search).child(new).into_any_element()
+        } else {
+            row.justify_center().pl(px(30.)).child(search).child(div().absolute().right_0().child(new)).into_any_element()
+        }
     }
 
     fn change(&mut self, change: serde_json::Value, cx: &mut Context<Self>) {
@@ -486,6 +821,8 @@ impl Secrets {
 
     fn select(&mut self, which: String, cx: &mut Context<Self>) {
         self.open = which.clone();
+        self.form = None;
+        self.opening = None;
         self.problem = None;
         self.shown.clear();
         self.locked.update(cx, |pane, cx| pane.select(&which, cx));
@@ -516,8 +853,10 @@ impl Secrets {
             .child("People")
             .on_click(move |_, _, cx| {
                 let (entity, members) = (entity.clone(), members.clone());
-                let view = cx.new(|cx| PeopleDialog::new(entity, members, cx));
-                dialog::show(view, cx);
+                let _ = entity.clone().update(cx, |this, cx| {
+                    let view = cx.new(|cx| PeoplePage::new(entity, members, cx));
+                    this.show("People", Showing::Plain, view, cx);
+                });
             });
         let delete = {
             let this = cx.entity().downgrade();
@@ -583,11 +922,11 @@ impl Secrets {
                     button("keyring-settings", "", Variant::Outline, Size::Small, theme)
                         .child(icon("key").size(px(12.)).text_color(theme.mist))
                         .child("Keyring")
-                        .on_click(move |_, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             let (weak, view) = (weak.clone(), view.clone());
-                            let dialog = cx.new(|cx| KeyringDialog::new(weak, view, cx));
-                            dialog::show(dialog, cx);
-                        })
+                            let page = cx.new(|cx| KeyringPage::new(weak, view, cx));
+                            this.show("Keyring", Showing::Sealed, page, cx);
+                        }))
                         .into_any_element(),
                 );
             }
@@ -635,47 +974,27 @@ impl Secrets {
                 .as_ref()
                 .is_some_and(|s| s.cloud)
         };
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_3()
-            .px_5()
-            .py_6()
-            .rounded_2xl()
-            .border_1()
-            .border_dashed()
-            .border_color(theme.border)
-            .child(icon("lock").size_6().text_color(theme.mist))
-            .child(div().font_weight(FontWeight::MEDIUM).child(pick(
-                "These secrets are locked on this server",
-                "These secrets are locked on this computer",
-            )))
-            .child(hint(
-                pick(
-                    "This server can't open its copy of the key, usually after a firmware, TPM or Secure Boot change. Another server in this cluster that still has them shares them automatically.",
-                    "This computer can't open its copy of the key, usually after a firmware, TPM or Secure Boot change.",
-                ),
-                theme,
-            ));
+        let title = pick("These secrets are locked on this server", "These secrets are locked on this computer");
+        let say = |text: &'static str| hint(text, theme).text_center();
+        let mut card = gate("lock", title, theme)
+            .child(say(pick(
+                "This server can't open its copy of the key, usually after a firmware, TPM or Secure Boot change. Another server in this cluster that still has them shares them automatically.",
+                "This computer can't open its copy of the key, usually after a firmware, TPM or Secure Boot change.",
+            )));
         if crate::place::desktop() && !cloud {
-            card = card.child(hint(
-                "To unlock them with innaticalID, sign in to innaticalID in Settings first.",
-                theme,
-            ));
+            card = card.child(say("To unlock them with innaticalID, sign in to innaticalID in Settings first."));
         }
         if cloud {
-            card = card.child(hint(
-                pick(
-                    "You can also unlock them with innaticalID. innaticalCloud only passes the key along, encrypted, and can't read it.",
-                    "You can also unlock them with innaticalID. innaticalID only passes the key along, encrypted, and can't read it.",
-                ),
-                theme,
-            ));
+            card = card.child(say(pick(
+                "You can also unlock them with innaticalID. innaticalCloud only passes the key along, encrypted, and can't read it.",
+                "You can also unlock them with innaticalID. innaticalID only passes the key along, encrypted, and can't read it.",
+            )));
             card = match recovering {
                 Some(url) => card.child(
                     div()
                         .flex()
+                        .flex_wrap()
+                        .justify_center()
                         .gap_1()
                         .text_size(px(14.))
                         .child("Waiting for you to approve in the page that opened.")
@@ -772,7 +1091,7 @@ impl Secrets {
                             theme,
                         )
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.edit(Some(edit.clone()), cx)),
+                            cx.listener(move |this, _, _, cx| this.edit(edit.clone(), cx)),
                         ),
                     )
                     .child({
@@ -849,9 +1168,10 @@ impl Secrets {
         let locked = locked_vaults.iter().find(|v| v.name == self.open).cloned();
         if self.open == "personal" || locked.is_some() {
             let header = self.locked_header(locked.as_ref(), theme, cx);
+            let named = locked.is_some_and(|v| !v.personal);
             return self
                 .locked
-                .update(cx, |pane, cx| pane.body(header, theme, cx));
+                .update(cx, |pane, cx| pane.body(header, named, theme, cx));
         }
         let Some(view) = status.vaults.iter().find(|v| v.which == self.open).cloned() else {
             return div().into_any_element();
@@ -878,23 +1198,13 @@ impl Secrets {
                 cx,
             ),
         };
-        let mut section = div().flex().flex_col().gap_5().child(header);
-        if view.exists && !view.unlocked {
-            section = section.child(self.locked(view.recovering.clone(), theme, cx));
+        let locked = view.exists && !view.unlocked;
+        let named = view.title.is_some();
+        let mut section = div().flex().flex_col().gap_5().when(named || !locked, |el| el.child(header));
+        if locked {
+            section = section.flex_grow(1.).child(centered(self.locked(view.recovering.clone(), theme, cx)));
         } else {
             let needle = self.search.read(cx).value().trim().to_lowercase();
-            section = section.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(self.search.clone()))
-                    .child(
-                        button("new-secret", "", Variant::Primary, Size::Large, theme)
-                            .child(icon("plus").size(px(14.)).text_color(Color::WHITE))
-                            .child("New")
-                            .on_click(cx.listener(|this, _, _, cx| this.edit(None, cx))),
-                    ),
-            );
             section = section.children(self.problem.clone().map(|p| problem(p, theme)));
             match self.lists.get(&self.open) {
                 Some(Ok(list)) => {
@@ -943,6 +1253,7 @@ impl Render for Secrets {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let vaults = self.vaults(cx);
+        let making = self.form.as_ref().is_some_and(|f| f.showing == Showing::NewVault);
         let mut nav = Vec::new();
         let mut entries: Vec<(String, SharedString, &'static str, Option<bool>)> = Vec::new();
         entries.push(("personal".into(), "Personal".into(), "user", None));
@@ -964,7 +1275,7 @@ impl Render for Secrets {
             }
         }
         for (which, name, glyph, shared) in entries {
-            let current = self.open == which;
+            let current = self.open == which && !making;
             let label = name.clone();
             let mut item = nav_item(cx.entity_id(), name, glyph, current, &theme, cx);
             if let Some(shared) = shared {
@@ -991,19 +1302,22 @@ impl Render for Secrets {
                 .into_any_element(),
             );
         }
-        let entity = cx.entity().downgrade();
         let admin = vaults.iter().any(|v| v.which == "server") && !crate::place::desktop();
+        let listing = sidebar::listing(cx.entity_id(), cx);
         nav.push(
-            sidebar::sidebar_item("New vault", "plus", false, &theme)
+            sidebar::sidebar_item("New vault", "plus", making && !listing, &theme)
                 .id("new-vault")
-                .on_click(move |_, _, cx| {
-                    let entity = entity.clone();
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let entity = cx.entity().downgrade();
                     let view = cx.new(|cx| NewVault::new(entity, admin, cx));
-                    dialog::show(view, cx);
-                })
+                    this.show("New vault", Showing::NewVault, view, cx);
+                }))
                 .into_any_element(),
         );
-        let body = self.vault(&theme, cx);
+        let body = match &self.form {
+            Some(form) => centered(form.view.clone().into_any_element()).into_any_element(),
+            None => self.vault(&theme, cx),
+        };
         div()
             .flex()
             .flex_col()
@@ -1061,10 +1375,10 @@ impl NewVault {
                     Ok(made) => {
                         let _ = secrets.update(cx, |secrets, cx| {
                             secrets.locked.update(cx, |pane, cx| pane.load(cx));
+                            sidebar::show(cx.entity_id(), title, cx);
                             secrets.select(made.name, cx);
                         });
                         crate::data::refresh::<crate::data::SecretsStatus>(cx);
-                        dialog::close(cx);
                     }
                     Err(error) => this.problem = Some(secret_text(&error)),
                 }
@@ -1075,16 +1389,13 @@ impl NewVault {
     }
 }
 
+impl EventEmitter<DismissEvent> for NewVault {}
+
 impl Render for NewVault {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let ready = !self.title.read(cx).value().trim().is_empty() && !self.pending;
-        dialog::card(480., &theme)
-            .child(dialog::header(
-                "New vault",
-                "Only you can open it at first. Share it with people afterwards.",
-                &theme,
-            ))
+        form("New vault", "Only you can open it at first. Share it with people afterwards.", &theme)
             .child(self.title.clone())
             .when(self.admin, |el| {
                 let choice = |id: &'static str, deploys: bool, title: &'static str, about: &'static str, cx: &mut Context<Self>| {
@@ -1124,7 +1435,7 @@ impl Render for NewVault {
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Ghost, Size::Default, &theme)
-                    .on_click(|_, _, cx| dialog::close(cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
                     .into_any_element(),
                 button(
                     "create",
@@ -1140,13 +1451,13 @@ impl Render for NewVault {
     }
 }
 
-struct PeopleDialog {
+struct PeoplePage {
     secrets: gpui::WeakEntity<Secrets>,
     people: Option<Result<Vec<VaultPerson>, SharedString>>,
     chosen: std::collections::BTreeSet<String>,
 }
 
-impl PeopleDialog {
+impl PeoplePage {
     fn new(secrets: gpui::WeakEntity<Secrets>, members: Vec<String>, cx: &mut Context<Self>) -> Self {
         let api = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
@@ -1165,7 +1476,9 @@ impl PeopleDialog {
     }
 }
 
-impl Render for PeopleDialog {
+impl EventEmitter<DismissEvent> for PeoplePage {}
+
+impl Render for PeoplePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let mut list = div().flex().flex_col().gap_1();
@@ -1210,16 +1523,11 @@ impl Render for PeopleDialog {
             }
         }
         let ready = !self.chosen.is_empty() && matches!(self.people, Some(Ok(_)));
-        dialog::card(480., &theme)
-            .child(dialog::header(
-                "Who can open it",
-                "People you remove lose access right away, and the vault gets a new key.",
-                &theme,
-            ))
+        form("Who can open it", "People you remove lose access right away, and the vault gets a new key.", &theme)
             .child(list)
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Ghost, Size::Default, &theme)
-                    .on_click(|_, _, cx| dialog::close(cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
                     .into_any_element(),
                 button("save", "Save", Variant::Primary, Size::Default, &theme)
                     .disabled(!ready)
@@ -1229,7 +1537,7 @@ impl Render for PeopleDialog {
                             let _ = this.secrets.update(cx, |secrets, cx| {
                                 secrets.change(serde_json::json!({ "members": members }), cx)
                             });
-                            dialog::close(cx);
+                            cx.emit(DismissEvent);
                         }))
                     })
                     .into_any_element(),

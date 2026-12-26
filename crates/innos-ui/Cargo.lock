@@ -2986,6 +2986,7 @@ dependencies = [
  "innos-desktop-ui",
  "innos-ui",
  "innos-ui-client",
+ "innos-unlock",
  "jiff 0.2.15",
  "serde",
  "serde_json",
@@ -3125,6 +3126,16 @@ dependencies = [
  "innos-seal",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "innos-unlock"
+version = "0.1.0"
+dependencies = [
+ "innos-look",
+ "libc",
+ "swash",
+ "tiny-skia",
 ]
 
 [[package]]

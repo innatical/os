@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::{
     DISPLAY,
-    backdrop::{backdrop, wordmark},
+    backdrop::{backdrop, frosted, masthead},
     errors::error_text,
     motion,
     session::Session,
@@ -314,7 +314,7 @@ impl Greeter {
                     .w_full()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(self.password.clone()))
+                    .child(frosted(self.password.clone()).flex_1().min_w_0())
                     .children(go),
             )
             .children(problem)
@@ -350,15 +350,7 @@ impl Render for Greeter {
                     .inset_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div().w_full().p_6().child(
-                            div()
-                                .w_full()
-                                .max_w(px(1152.))
-                                .mx_auto()
-                                .child(wordmark(&theme)),
-                        ),
-                    )
+                    .child(masthead(None, &theme))
                     .child(
                         div()
                             .flex()

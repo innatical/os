@@ -48,6 +48,7 @@ pub struct Fake {
 }
 
 const PACK: &str = "icon-pack.json";
+pub const RECOVERY_KEY: &str = "stadium-candle-violet-silver-lantern-garden-harbor-ribbon";
 
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -194,6 +195,11 @@ impl Fake {
         self.state.lock().unwrap().screen
     }
 
+    /// Starts over at another screen.
+    pub fn go(&self, screen: Screen) {
+        self.state.lock().unwrap().session = Some(screen);
+    }
+
     pub fn take_session(&self) -> Option<Screen> {
         self.state.lock().unwrap().session.take()
     }
@@ -249,7 +255,7 @@ impl Fake {
         let mut status = self.data("/status").unwrap_or_default();
         let state = self.state.lock().unwrap();
         match state.screen {
-            Screen::Home | Screen::Lock => {}
+            Screen::Home | Screen::Lock | Screen::RecoveryKey | Screen::Unlock | Screen::UnlockKey => {}
             Screen::SignIn => status["user"] = Value::Null,
             Screen::Setup => {
                 status["user"] = Value::Null;
@@ -297,6 +303,10 @@ impl Fake {
                     state.screen = Screen::Home;
                 }
             }
+            ("POST", "/disk/recovery-key/next") => {
+                reply = json!({ "id": "demo", "key": RECOVERY_KEY });
+            }
+            ("PUT", "/disk/recovery-key/next") => self.state.lock().unwrap().screen = Screen::Home,
             ("POST", "/desktop/disk-password") => return (404, json!({ "error": "not_found" })),
             ("POST", "/desktop/session") => self.state.lock().unwrap().session = Some(Screen::Home),
             ("DELETE", "/desktop/session") => self.state.lock().unwrap().session = Some(Screen::SignIn),
@@ -332,6 +342,11 @@ impl Fake {
         }
         match path {
             "/status" => Some(self.status()),
+            "/disk/recovery-key" => {
+                let mut disk = self.data(path)?;
+                disk["used"] = (self.screen() == Screen::RecoveryKey).into();
+                Some(disk)
+            }
             "/linux" => {
                 let mut linux = self.data(path)?;
                 if linux["available"] == true {

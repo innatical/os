@@ -830,18 +830,7 @@ impl LinuxApps {
             return div().into_any_element();
         };
         let narrow = sidebar::stacked(self.owner, cx);
-        let back = div().absolute().inset_0().rounded_full();
-        let back = if sidebar::scrolled(self.owner, cx) {
-            let (fill, edge, shade) = if theme.dark {
-                (theme.line, theme.accent.soft.alpha(0.25), 0.45)
-            } else {
-                (theme.panel, theme.line, 0.14)
-            };
-            let shadow = BoxShadow::new(px(0.), px(4.), crate::color::Color::BLACK.alpha(shade).into()).blur_radius(px(14.));
-            back.bg(fill).border_1().border_color(edge).shadow(vec![shadow])
-        } else {
-            back.bg(theme.panel)
-        };
+        let back = sidebar::search_back(self.owner, window, cx);
         let field = (self.window - 360.).clamp(150., 420.);
         let list = 500_f32.min(self.window - 24.);
         let popover = self.showing(cx).then(|| {

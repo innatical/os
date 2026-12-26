@@ -41,6 +41,10 @@ pub fn run() -> Result<()> {
         if let Err(error) = ui::init(cx, prefs) {
             log::error!("fonts didn't load: {error}");
         }
+        #[cfg(target_os = "linux")]
+        if cx.has_global::<ui::Icons>() {
+            crate::host::keep_icons(cx);
+        }
         let sender = bridge.clone();
         let layers = Layers::new(Rc::new(move |view, request| sender.send(view, request)), dark, false, cx);
         #[cfg(target_os = "linux")]

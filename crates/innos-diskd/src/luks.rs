@@ -81,7 +81,11 @@ pub fn attach(name: &str, node: &str, recovery_key: &Secret, readonly: bool) -> 
         args.push("--readonly");
     }
     args.extend([node, name]);
-    input("cryptsetup", &args, &key).map_err(|e| if e.contains("No key available") { "That recovery key didn't work.".to_owned() } else { e })
+    input("cryptsetup", &args, &key).map_err(|e| if e.contains("No key available") { "That recovery key didn't work.".to_owned() } else { e })?;
+    if !readonly {
+        crate::recovery::mark_used_key(node, &key);
+    }
+    Ok(())
 }
 
 pub fn close() {

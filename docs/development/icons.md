@@ -32,7 +32,15 @@ An icon can also be live. The clock has `{hour}` and `{minute}` for its hands, a
 
 Apps that ship with innaticalOS but aren't part of the interface, like Notes, are in `Shipped`. They get their drawing by their ID, and only if they're built in.
 
-Every other app's icon is redrawn in the same tones with the Default style. The parts that stand out are drawn in `{main}` and the quieter ones in `{mid}`.
+Every other app's icon is redrawn in the same tones with the Default style. `picture.rs` takes off the icon's own background if it's plain, and `regions.rs` finds the parts of the icon that have different colors. It gives each part a level from `{main}` to `{mid}`, so that parts which touch look different and most of the icon stays close to `{main}`. Parts that don't touch but have different colors are kept apart too, only less strongly. Parts inside the icon can also let the tile show through, but the ones that make up its outline can't. Gradients are kept, and an icon with too much texture to find parts in is only shaded by how light it is.
+
+That conversion doesn't depend on the accent color, so `glyphs.rs` does it once for each icon in dark and in light mode, and the colors go on top. The desktop also keeps the results in `~/.cache/innos/icons` so they're ready the next time it starts. A change to `picture.rs` or `regions.rs` makes it convert them again.
+
+## Files and folders
+
+Files and folders on the home screen and in the dock have no tile, so they don't look like apps. They're drawn in `loose.rs`, and nothing in them is taller than an app's tile. The front of a folder is the bottom of a tile, and what's inside sticks out above it. A folder's name decides how it looks. `NAMED` has the words to look for, each with a symbol for the front and what sticks out, like a record for Music or a paperclip for Receipts. Those two shouldn't show the same thing. Any other folder has plain paper and no symbol. The small folders in the Files app have the same symbols, cut out of the middle.
+
+They only use the accent color with the Default style. With Vivid, a file's symbol has the color of its type.
 
 ## Making an icon pack
 

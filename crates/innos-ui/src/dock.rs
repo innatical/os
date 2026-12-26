@@ -18,11 +18,12 @@ use innos_desktop_protocol::{Backdrop, Pin};
 
 use crate::{
     app_icon::{self, Shipped},
-    apps::files::{favorites, looks::{self, Look}},
+    apps::files::looks::{self, Look},
     color::Color,
     glass::{Glass, Pane},
     icon::{Builtin, Icons, BLEED},
     icon_set,
+    loose::Folder,
     menu::{item, Item},
     motion::{self, Change},
     theme::{IconPack, Theme},
@@ -50,8 +51,7 @@ pub enum DockIcon {
         image: SharedString,
         background: [SharedString; 2],
     },
-    /// A folder, with the symbol for what it's for on the larger ones.
-    Folder(Option<&'static str>),
+    Folder(Folder),
     File(Look),
 }
 
@@ -233,7 +233,7 @@ pub fn file_name(path: &str) -> SharedString {
 pub fn file_icon(path: &str, mime: &str) -> DockIcon {
     let path = path.trim_end_matches('/');
     if mime == Pin::FOLDER {
-        return DockIcon::Folder(favorites::symbol(path));
+        return DockIcon::Folder(Folder::at(path));
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     DockIcon::File(looks::look(name, "file", mime))
@@ -304,9 +304,8 @@ pub fn icon_element(icon: &DockIcon, size: f32, theme: &Theme, cx: &mut App) -> 
             let art = cx.global_mut::<Icons>().pictured(Some(image), Some([top, bottom]), 64., None, theme, &svgs);
             art_tile("", art, false, size, theme)
         }
-        DockIcon::Folder(symbol) => {
-            let symbol = symbol.filter(|_| size > ITEM_ICON);
-            let art = cx.global_mut::<Icons>().folder(symbol, size, theme);
+        DockIcon::Folder(folder) => {
+            let art = cx.global_mut::<Icons>().folder(*folder, size, theme);
             art_tile("", art, false, size, theme)
         }
         DockIcon::File(look) => {

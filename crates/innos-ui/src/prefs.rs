@@ -176,6 +176,12 @@ pub fn set_sidebar(app: &str, width: f32, save: bool, cx: &mut App) {
     }
 }
 
+/// Changes which edition's accent is used until someone picks one, for the demo.
+pub fn set_default_accent(name: &'static str, cx: &mut App) {
+    cx.global_mut::<Prefs>().default_accent = name;
+    apply(cx);
+}
+
 pub fn set_onboarding(on: bool, cx: &mut App) {
     let prefs = cx.global_mut::<Prefs>();
     prefs.onboarding = on.then(|| prefs.first_theme());

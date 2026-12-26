@@ -136,6 +136,13 @@ pub(crate) fn two_tones(own: Hue, theme: &Theme, pack: IconPack) -> String {
     tones.into_iter().filter(|(name, _)| ["main", "mid"].contains(name)).map(|(name, colors)| tone(name, colors)).collect()
 }
 
+/// The Default style's `main`, `mid` or another tone, top and bottom.
+pub(crate) fn accent_tones(name: &str, theme: &Theme) -> [Color; 2] {
+    let accent = Hue { soft: theme.accent.soft, color: theme.accent.color };
+    let tones = Tones::of(accent, accent.soft, theme, IconPack::Paper).all;
+    tones.into_iter().find(|(tone, _)| *tone == name).expect("a tone's name").1
+}
+
 /// The small shadow between one layer of a drawing and the next.
 fn lift(theme: &Theme, shade: Color) -> String {
     let strength = if theme.dark { 0.45 } else { 0.28 };

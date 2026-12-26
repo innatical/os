@@ -2,17 +2,23 @@ use std::{
     fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, process::Command, sync::Arc,
 };
 
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    routing::{get, post},
+};
 use innos::{
     api::{Admin, Server},
     error::{AppError, Result as Answer},
 };
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 const UNIT: &str = "innos-recovery-key.service";
+const REQUEST: &str = "/run/innos/recovery-key-request.json";
 const REPLY: &str = "/run/innos/recovery-key.json";
+const USED: &str = "/run/innos/recovery-key-used";
 const DISK_KEY: &str = "/etc/innos/disk.key";
 const PASSWORD_UNIT: &str = "innos-disk-password.service";
 const PASSWORD_REQUEST: &str = "/run/innos/disk-password-request.json";
@@ -25,11 +31,12 @@ struct Encryption {
     encrypted: bool,
     replaceable: bool,
     password: bool,
+    used: bool,
 }
 
-#[derive(Serialize)]
-struct RecoveryKey {
-    key: String,
+#[derive(Deserialize)]
+struct Saved {
+    id: String,
 }
 
 static REPLACING: Mutex<()> = Mutex::const_new(());
@@ -38,6 +45,7 @@ static CHANGING: Mutex<()> = Mutex::const_new(());
 pub fn routes(server: Arc<Server>) -> Router {
     Router::new()
         .route("/disk/recovery-key", get(encryption).post(replace))
+        .route("/disk/recovery-key/next", post(offer).put(confirm))
         .with_state(server)
 }
 
@@ -50,6 +58,7 @@ async fn encryption(_: Admin) -> Answer<Json<Encryption>> {
         encrypted,
         replaceable,
         password: encrypted && Path::new(BY_PASSWORD).exists(),
+        used: replaceable && Path::new(USED).exists(),
     }))
 }
 
@@ -64,30 +73,51 @@ fn encrypted_root(blocks: &Path) -> bool {
     })
 }
 
-async fn replace(_: Admin) -> Answer<Json<RecoveryKey>> {
-    let _one = REPLACING.lock().await;
-    let reply = tokio::task::spawn_blocking(run)
-        .await
-        .map_err(AppError::internal)??;
-    Ok(Json(reply))
+async fn replace(_: Admin) -> Answer<Json<Value>> {
+    change(json!({ "step": "replace" })).await.map(Json)
 }
 
-fn run() -> Answer<RecoveryKey> {
-    if !innos::power::managed() {
-        return Err(AppError::Api(StatusCode::CONFLICT, "unmanaged"));
-    }
-    let reply = answer(UNIT, REPLY)?;
-    match (reply["key"].as_str(), reply["error"].as_str()) {
-        (Some(key), _) => Ok(RecoveryKey {
-            key: key.to_owned(),
-        }),
-        (None, Some(error)) => Err(AppError::Failed {
+/// Makes the next recovery key. The current one works until the new one is confirmed.
+async fn offer(_: Admin) -> Answer<Json<Value>> {
+    change(json!({ "step": "offer" })).await.map(Json)
+}
+
+async fn confirm(_: Admin, Json(saved): Json<Saved>) -> Answer<Json<Value>> {
+    change(json!({ "step": "confirm", "id": saved.id })).await.map(Json)
+}
+
+async fn change(request: Value) -> Answer<Value> {
+    let _one = REPLACING.lock().await;
+    tokio::task::spawn_blocking(move || {
+        if !innos::power::managed() {
+            return Err(AppError::Api(StatusCode::CONFLICT, "unmanaged"));
+        }
+        ask(UNIT, REQUEST, &request, REPLY, "recovery_key_failed")
+    })
+    .await
+    .map_err(AppError::internal)?
+}
+
+fn ask(unit: &str, path: &str, request: &Value, reply: &str, code: &'static str) -> Answer<Value> {
+    let _ = fs::remove_file(path);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(request.to_string().as_bytes()))
+        .map_err(AppError::internal)?;
+    let reply = answer(unit, reply);
+    let _ = fs::remove_file(path);
+    let reply = reply?;
+    match reply["error"].as_str() {
+        None => Ok(reply),
+        Some(error) => Err(AppError::Failed {
             status: StatusCode::CONFLICT,
-            code: "recovery_key_failed",
+            code,
             detail: error.to_owned(),
             shown: true,
         }),
-        (None, None) => Err(AppError::internal("the recovery key reply was empty")),
     }
 }
 
@@ -122,25 +152,7 @@ pub async fn sync(request: Value) -> Answer<()> {
         if !innos::power::managed() || !encrypted_root(Path::new("/sys/block")) {
             return Ok(());
         }
-        let _ = fs::remove_file(PASSWORD_REQUEST);
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(PASSWORD_REQUEST)
-            .and_then(|mut file| file.write_all(request.to_string().as_bytes()))
-            .map_err(AppError::internal)?;
-        let reply = answer(PASSWORD_UNIT, PASSWORD_REPLY);
-        let _ = fs::remove_file(PASSWORD_REQUEST);
-        match reply?["error"].as_str() {
-            None => Ok(()),
-            Some(error) => Err(AppError::Failed {
-                status: StatusCode::CONFLICT,
-                code: "disk_password_failed",
-                detail: error.to_owned(),
-                shown: true,
-            }),
-        }
+        ask(PASSWORD_UNIT, PASSWORD_REQUEST, &request, PASSWORD_REPLY, "disk_password_failed").map(drop)
     })
     .await
     .map_err(AppError::internal)?

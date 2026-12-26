@@ -13,7 +13,7 @@ use crate::{
     format::bytes,
     parts::problem,
     theme::Theme,
-    welcome::{card, field, keyboard_picker, page_with, recovery_words, steps, text_button},
+    welcome::{card, field, keyboard_picker, page_with, recovery_words, steps, text_button, wrote_down},
     widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon},
 };
 
@@ -1227,22 +1227,10 @@ impl Installer {
             .flex_col()
             .gap_6()
             .child(recovery_words(code, theme))
-            .child(
-                div()
-                    .id("installer-saved")
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .child(checkbox("installer-saved-box", self.saved, theme.primary, theme))
-                    .child(div().flex_1().min_w_0().child("I wrote these words down somewhere off this computer."))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.saved = !this.saved;
-                        cx.notify();
-                    })),
-            )
+            .child(wrote_down(self.saved, theme, cx.listener(|this, _, _, cx| {
+                this.saved = !this.saved;
+                cx.notify();
+            })))
             .child(
                 button("installer-recovery", "Continue", Variant::Primary, Size::Large, theme)
                     .w_full()

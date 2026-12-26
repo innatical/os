@@ -21,6 +21,7 @@ use crate::{
     greeter::Greeter,
     server_setup::{ServerSetup, Start},
     signin::SignIn,
+    new_key::NewKey,
     welcome::Welcome,
     theme::Theme,
     wm::{Layout, WindowManager},
@@ -35,6 +36,7 @@ enum Phase {
     Welcome(Entity<Welcome>),
     ServerSetup(Entity<ServerSetup>),
     Installer(Entity<Installer>),
+    NewKey(Entity<NewKey>),
     Window(Entity<StandaloneWindow>),
     Frame(Entity<FrameView>),
     Home(Entity<Home>),
@@ -287,7 +289,61 @@ impl Desktop {
         cx.notify();
     }
 
+    /// Goes to the home screen, after replacing the recovery key if someone used it.
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.view, View::Desktop) || !compositor::present(cx) {
+            return self.enter(window, cx);
+        }
+        self.phase = Phase::Loading;
+        cx.notify();
+        let api = cx.global::<Session>().api.clone();
+        let system = compositor::request(serde_json::json!({ "type": "system" }), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let locked = system.await.is_ok_and(|system| system["locked"] == true);
+            let used = !locked && api.disk_encryption().await.is_ok_and(|disk| disk.used);
+            let _ = this.update_in(cx, |this, window, cx| if used { this.new_key(window, cx) } else { this.enter(window, cx) });
+        })
+        .detach();
+    }
+
+    fn new_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::prefs::set_onboarding(true, cx);
+        let this = cx.entity().downgrade();
+        let screen = cx.new(|cx| {
+            NewKey::new(
+                move |window, cx| {
+                    let this = this.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = this.update(cx, |this, cx| this.enter(window, cx));
+                    });
+                },
+                cx,
+            )
+        });
+        self.phase = Phase::NewKey(screen);
+        cx.notify();
+        let window = window.window_handle();
+        compositor::listen(cx, move |this: &mut Self, event, cx| {
+            if event["type"] != "locked" || event["locked"] != true || !matches!(this.phase, Phase::NewKey(_)) {
+                return;
+            }
+            this.phase = Phase::Loading;
+            cx.notify();
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.enter(window, cx);
+                        if let Phase::Home(home) = &this.phase {
+                            home.update(cx, |home, cx| home.set_locked(true, cx));
+                        }
+                    })
+                });
+            });
+        });
+    }
+
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::prefs::set_onboarding(false, cx);
         let this = cx.entity().downgrade();
         let reload = cx
@@ -359,6 +415,7 @@ impl Render for Desktop {
             Phase::Welcome(screen) => (2, screen.clone().into_any_element()),
             Phase::ServerSetup(screen) => (2, screen.clone().into_any_element()),
             Phase::Installer(screen) => (3, screen.clone().into_any_element()),
+            Phase::NewKey(screen) => (7, screen.clone().into_any_element()),
             Phase::Window(screen) => (4, screen.clone().into_any_element()),
             Phase::Frame(screen) => (5, screen.clone().into_any_element()),
             Phase::Home(home) => (6, home.clone().into_any_element()),
@@ -962,8 +1019,9 @@ impl Home {
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && self.screen.read(cx).editing() {
-            self.screen
-                .update(cx, |screen, cx| screen.set_editing(false, cx));
+            self.screen.update(cx, |screen, cx| {
+                if screen.adding() { screen.set_adding(false, cx) } else { screen.set_editing(false, cx) }
+            });
             return;
         }
         if keystroke.key == "k" && (keystroke.modifiers.platform || keystroke.modifiers.control) {
@@ -1041,7 +1099,7 @@ impl Render for Home {
                         .flex()
                         .justify_center()
                         .map(|el| if compact { el.bottom(gpui::px(crate::wm::DOCK + 8.)) } else { el.top(gpui::px(4.)) })
-                        .child(editing_buttons(&self.screen, &theme)),
+                        .child(editing_buttons(&self.screen, compact, &theme, window, cx)),
                 )
             })
             .child(div().absolute().inset_0().child(self.menus.clone()))

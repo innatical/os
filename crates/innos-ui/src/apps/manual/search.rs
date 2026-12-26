@@ -202,18 +202,7 @@ impl Manual {
         let theme = *cx.global::<Theme>();
         let width = self.width.get() + 40.;
         let narrow = sidebar::stacked(cx.entity_id(), cx);
-        let back = div().absolute().inset_0().rounded_full();
-        let back = if sidebar::scrolled(cx.entity_id(), cx) {
-            let (fill, edge, shade) = if theme.dark {
-                (theme.line, theme.accent.soft.alpha(0.25), 0.45)
-            } else {
-                (theme.panel, theme.line, 0.14)
-            };
-            let shadow = BoxShadow::new(px(0.), px(4.), Color::BLACK.alpha(shade).into()).blur_radius(px(14.));
-            back.bg(fill).border_1().border_color(edge).shadow(vec![shadow])
-        } else {
-            back.bg(theme.panel)
-        };
+        let back = sidebar::search_back(cx.entity_id(), window, cx);
         let field = (width - 360.).clamp(150., 420.);
         let list = 500_f32.min(width - 24.);
         let popover = self.showing(cx).then(|| {

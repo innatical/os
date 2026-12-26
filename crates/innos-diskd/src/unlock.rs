@@ -49,6 +49,7 @@ pub fn unlock() -> Result<()> {
         eprintln!("innos: the TPM unlocked the disk ({} slot{})", tokens.len(), if tokens.len() == 1 { "" } else { "s" });
         let tightened = tighten(&root, &tokens);
         seal(tpm)?;
+        crate::recovery::announce_used(&root);
         if let Err(why) = tightened {
             note(&why);
         }
@@ -62,6 +63,7 @@ pub fn unlock() -> Result<()> {
     let key = ask(&root, &passwords, layout.as_deref().unwrap_or("us"))?;
     let enrolled = if tpm { enroll(&root, &key) } else { Err("this computer has no TPM".into()) };
     seal(tpm)?;
+    crate::recovery::announce_used(&root);
     if let Err(why) = enrolled {
         if passwords.is_empty() || !tokens.is_empty() {
             note(&why);
@@ -247,7 +249,11 @@ fn open_with_recovery_key(root: &str, key: &str, slots: &[String]) -> bool {
     if slots.is_empty() {
         return input("cryptsetup", &open, key).is_ok();
     }
-    slots.iter().any(|slot| input("cryptsetup", &[&open[..], &["--key-slot", slot]].concat(), key).is_ok())
+    let opened = slots.iter().find(|slot| input("cryptsetup", &[&open[..], &["--key-slot", slot]].concat(), key).is_ok());
+    if let Some(slot) = opened {
+        crate::recovery::mark_used(root, slot);
+    }
+    opened.is_some()
 }
 
 pub fn normalize(typed: &str) -> String {

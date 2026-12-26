@@ -220,7 +220,9 @@ class Server:
             self.wait()
 
     def cut_power(self):
-        """Loses everything that wasn't flushed to the disk. Needs a bed with a disk."""
+        """Loses everything that wasn't flushed to the disk. Needs a bed with a disk.
+        The server is frozen first, because nothing can still answer once the power is gone."""
+        docker("pause", self.container)
         docker("run", "--rm", "--privileged", f"--pid=container:{self.container}", PYTHON, "python3", "-Ic", POWER_CUT)
         docker("kill", self.container)
         disk = f"{self.hostname}-{self.bed.name}.img"

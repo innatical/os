@@ -169,6 +169,7 @@ pub struct Deployer {
     versions: Mutex<BTreeMap<String, String>>,
     following: Mutex<BTreeMap<String, BTreeSet<u64>>>,
     positions: Mutex<BTreeMap<String, u64>>,
+    seen_in: Mutex<Option<u64>>,
     pub scaler: super::scale::Scaler,
     pub(super) watch: super::rollout::Watch,
     pub autoscaler: crate::autoscale::Autoscaler,
@@ -208,6 +209,19 @@ impl Deployer {
             .iter()
             .map(|(service, rollout)| (service.clone(), rollout.servers.clone()))
             .collect()
+    }
+
+    /// Another server may have led since, so what was seen in an earlier term can't decide a takeover.
+    fn lead_in(&self, term: Option<u64>) {
+        let mut seen_in = self.seen_in.lock().unwrap();
+        if term.is_some() && *seen_in == term {
+            return;
+        }
+        *seen_in = term;
+        self.following.lock().unwrap().clear();
+        self.positions.lock().unwrap().clear();
+        self.versions.lock().unwrap().clear();
+        self.drifting.lock().unwrap().clear();
     }
 
     fn switching(&self, service: &str) -> bool {
@@ -2490,6 +2504,7 @@ async fn tell(server: &Node, raise: crate::alerts::Raise<'_>) {
 }
 
 async fn keep_writers(server: &Node, now: &Current) -> Result<()> {
+    server.deployer.lead_in(server.cluster.term().await);
     let mut still = BTreeSet::new();
     let result = keep_writers_noting(server, now, &mut still).await;
     if let Err(error) = server.services.alerts.keep_only("cluster:db:", &still).await {
@@ -2904,7 +2919,9 @@ async fn keep_writers_noting(
                             let answered = !matches!(error, AppError::Api(_, "server_unreachable"));
                             if answered && !server.cluster.unreachable(follower) {
                                 let mut following = server.deployer.following.lock().unwrap();
-                                following.entry(service.clone()).or_default().remove(&follower);
+                                if let Some(known) = following.get_mut(&service) {
+                                    known.remove(&follower);
+                                }
                             }
                             let tries =
                                 retry.get(&(service.clone(), follower)).map_or(0, |(n, _)| *n) + 1;
@@ -3088,6 +3105,18 @@ mod tests {
             + Duration::from_secs(1)
             + crate::services::FENCE_WITHIN;
         assert!(worst_fence < TAKEOVER_MARGIN);
+    }
+
+    #[test]
+    fn a_server_that_leads_again_forgets_which_copies_followed() {
+        let deployer = Deployer::default();
+        let knows = || deployer.following.lock().unwrap().contains_key("main");
+        deployer.lead_in(Some(4));
+        deployer.following.lock().unwrap().insert("main".into(), [3].into());
+        deployer.lead_in(Some(4));
+        assert!(knows());
+        deployer.lead_in(Some(6));
+        assert!(!knows(), "server 2 may have followed since");
     }
 
     #[test]

@@ -360,7 +360,7 @@ def import_database(bed):
     legacy("create table nokey(a int)")
     legacy("insert into orders(note) select 'n' || g from generate_series(1, 5000) g")
     writer = bed.writer("main")
-    address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", old).stdout.strip()
+    address = bed.address(old)
     start = {"database": "legacy", "from": f"postgres://postgres:old@{address}/legacy"}
     refused = writer.request("POST", "/api/services/main/database/imports", start, writer.admin())
     check(refused.status >= 400 and "nokey" in refused.text, f"a table without a key was taken: {refused}")

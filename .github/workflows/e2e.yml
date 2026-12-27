@@ -45,6 +45,7 @@ jobs:
       actions: read
     outputs:
       areas: ${{ steps.plan.outputs.areas }}
+      older: ${{ steps.plan.outputs.older }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,6 +59,9 @@ jobs:
           areas=$(python3 e2e/run.py --areas $SUITES)
           echo "$areas"
           echo "areas=$areas" >> "$GITHUB_OUTPUT"
+          older=$(python3 e2e/run.py --older)
+          echo "Upgrades start from $older"
+          echo "older=$(git rev-parse "$older^{commit}")" >> "$GITHUB_OUTPUT"
 
   image:
     needs: plan
@@ -73,6 +77,25 @@ jobs:
           artifact: e2e-image
           # Every night and for every release, so an old image can't go unnoticed.
           fresh: ${{ github.event_name == 'schedule' || github.event_name == 'push' }}
+
+  older-image:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.areas).upgrades
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.older }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: .now
+      - uses: ./.now/.github/actions/drill-image
+        with:
+          artifact: e2e-older-image
+          cache: older-image
 
   databases:
     needs: [plan, image]
@@ -105,6 +128,14 @@ jobs:
           profile=/etc/apparmor.d/usr.sbin.mysqld
           if [ -f "$profile" ]; then sudo apparmor_parser -R "$profile"; fi
           if sudo grep mysqld /sys/kernel/security/apparmor/profiles; then exit 1; fi
+      - if: startsWith(matrix.suite, 'upgrade')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-older-image
+          path: ${{ runner.temp }}/older
+      - if: startsWith(matrix.suite, 'upgrade')
+        # Both are saved as innos-drill, so the older one gets its own name before the other is loaded.
+        run: docker load -qi "$RUNNER_TEMP/older/innos-drill.tar.gz" && docker tag innos-drill innos-older
       - run: docker load -qi "$RUNNER_TEMP/innos-drill.tar.gz"
       - env:
           INNOS_E2E_LOGS: ${{ runner.temp }}/e2e-logs
@@ -162,6 +193,19 @@ jobs:
     name: ${{ matrix.suite }}
     steps: *steps
 
+  upgrades:
+    needs: [plan, image, older-image]
+    if: fromJSON(needs.plan.outputs.areas).upgrades
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions: *permissions
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.areas).upgrades }}
+    name: ${{ matrix.suite }}
+    steps: *steps
+
   cluster:
     needs: [plan, image]
     if: fromJSON(needs.plan.outputs.areas).cluster
@@ -176,7 +220,7 @@ jobs:
     steps: *steps
 
   report:
-    needs: [plan, image, databases, deploys, network, outages, cluster, install]
+    needs: [plan, image, older-image, databases, deploys, network, outages, upgrades, cluster, install]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.areas != '{}' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

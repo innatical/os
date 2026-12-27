@@ -202,6 +202,14 @@ The run's page lists what failed, how long each suite took and the slowest tests
 - `AREAS` in `e2e/run.py` decides how suites are grouped on GitHub.
 - Long suites are split into parts that run at the same time, such as `deploys-servers:three`. `deploys` and `deploys:three` still run every part.
 - The `power` suite cuts the power for real, so anything a server hadn't flushed to its disk is lost.
+- The `upgrade` suite starts a cluster on the last server release and updates it to your code, one server at a time. `python3 e2e/run.py --older` prints which version that is. To run it yourself, check that version out in another folder, build it there with `INNOS_DRILL_IMAGE=innos-older docker/drill.sh build`, and then build your own.
+
+**On real servers.** The same suites can run on servers at DigitalOcean, where a power cut is a real one. Start **Real servers** under Actions on GitHub. It makes up to five servers, stops after 105 minutes and deletes everything it made.
+
+- **It costs money while it runs.** The log shows the price an hour, and the total at the end.
+- It needs `DIGITALOCEAN_TOKEN` in the `digitalocean` environment. The token may only need droplets, SSH keys, VPCs, firewalls and tags.
+- If something is left over, `python3 e2e/real.py clean <run>` deletes it.
+- Suites that change the test image, like `deploys` and `domains`, only run in Docker.
 
 **`e2e/install.sh` tests `install.sh` on the machine you run it on**, so only use it on one you can throw away.
 

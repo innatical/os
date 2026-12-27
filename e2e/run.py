@@ -4,10 +4,13 @@
 changed            instead of suites: what changed or failed since it last passed on GitHub
 changed=<ref>      what changed since a commit
 --areas            like --list, but by area
+--older            only print the version that the upgrade suite starts from
 --quick            one layout for each suite
+--on=digitalocean  on real servers that it makes and deletes, which costs money. See e2e/real.py
 --only=<text>      only scenarios with this in their title, or one of several: "a disk|a zone"
 INNOS_E2E_KEEP=1   leave the servers up afterwards
 INNOS_E2E_IMAGE    the server image (docker/drill.sh build makes innos-drill)
+INNOS_E2E_OLDER    the server image that the upgrade suite starts from (default innos-older)
 INNOS_E2E_LOGS     where logs go: of failed scenarios always (default target/e2e-logs), and of the rest when it's set
 """
 
@@ -22,8 +25,9 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 os.chdir(Path(__file__).parent.parent)
 
-from bed import LOGS, Bed, say
-from changed import affected
+import bed as beds
+from bed import LOGS, say
+from changed import affected, older
 from layouts import LAYOUTS
 
 SUITES = sorted(p.stem for p in (Path(__file__).parent / "suites").glob("[a-z]*.py"))
@@ -39,6 +43,7 @@ AREAS = {
     "deploys": ("deploys", "jobs", "apps", "github", "terraform"),
     "network": ("domains",),
     "outages": ("loss", "power", "recovery", "whole"),
+    "upgrades": ("upgrade",),
     "cluster": (),
 }
 
@@ -97,7 +102,7 @@ def run(name, only):
     say(f"== {name.split(':')[0]} on {layout.name}")
     bed = None
     try:
-        bed = Bed(name.replace(":", "-"), servers=layout.servers, cluster=layout.cluster, **options)
+        bed = beds.Bed(name.replace(":", "-"), servers=layout.servers, cluster=layout.cluster, **options)
         bed.layout = layout
         results.append(("the servers start and form the layout", None, time.monotonic() - began))
         say(f"  ok    up in {time.monotonic() - began:.0f}s")
@@ -132,6 +137,12 @@ def run(name, only):
 
 def main():
     args = sys.argv[1:]
+    if "--older" in args:
+        print(older())
+        return
+    if "--on=digitalocean" in args:
+        import real
+        real.use()
     chosen = choose([a for a in args if not a.startswith("--")], "--quick" in args)
     if "--list" in args or "--areas" in args:
         suite = lambda name: name.split(":")[0]

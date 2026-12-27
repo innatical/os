@@ -144,6 +144,8 @@ pub struct Services {
     subnets: tokio::sync::Mutex<BTreeMap<String, subnets::Subnet>>,
     pub meshed: tokio::sync::watch::Sender<u64>,
     given_up: Mutex<HashSet<String>>,
+    /// Containers that were healthy at some point since they started.
+    well: Mutex<HashSet<String>>,
     turns: AtomicUsize,
     seen: Mutex<HashMap<String, (Instant, Vec<(std::net::IpAddr, bool)>)>>,
     pub leases: crate::lease::Leases,
@@ -432,6 +434,7 @@ impl Services {
             subnets: tokio::sync::Mutex::default(),
             meshed: tokio::sync::watch::Sender::new(0),
             given_up: Mutex::default(),
+            well: Mutex::default(),
             turns: AtomicUsize::default(),
             uses: crate::wake::Uses::default(),
             seen: Mutex::default(),
@@ -493,10 +496,14 @@ impl Services {
         }
     }
 
+    fn note_well(&self, containers: &[Container]) {
+        let healthy = containers.iter().filter(|c| c.status.contains("(healthy)"));
+        self.well.lock().unwrap().extend(healthy.map(|c| c.id.clone()));
+    }
+
     pub async fn keep_healthy(self: Arc<Self>) {
         let mut sick: HashMap<String, Instant> = HashMap::new();
         let mut restarted: HashMap<String, (u32, Instant)> = HashMap::new();
-        let mut well: HashSet<String> = HashSet::new();
         let mut seen = Vec::new();
         loop {
             tokio::time::sleep(HEALTH_EVERY).await;
@@ -513,8 +520,8 @@ impl Services {
                 innos::changes::emit(&["services", "deploy"]);
             }
             self.rejoin(&containers).await;
-            well.retain(|id| containers.iter().any(|c| &c.id == id && c.state == "running"));
-            well.extend(containers.iter().filter(|c| c.status.contains("(healthy)")).map(|c| c.id.clone()));
+            self.well.lock().unwrap().retain(|id| containers.iter().any(|c| &c.id == id && c.state == "running"));
+            self.note_well(&containers);
             let unhealthy: Vec<(String, String)> = containers
                 .into_iter()
                 .filter(|c| c.state == "running" && c.status.contains("(unhealthy)"))
@@ -531,7 +538,7 @@ impl Services {
             restarted.retain(|_, (_, at)| at.elapsed() < 2 * RESTART_BACKOFF_CAP);
             for (id, name) in unhealthy {
                 let since = *sick.entry(id.clone()).or_insert_with(Instant::now);
-                let sick_for = if well.contains(&id) { SICK_FOR } else { NEVER_WELL_FOR };
+                let sick_for = if self.well.lock().unwrap().contains(&id) { SICK_FOR } else { NEVER_WELL_FOR };
                 let tries = restarted.get(&id).map_or(0, |(tries, _)| *tries);
                 let waiting = restarted
                     .get(&id)
@@ -548,7 +555,7 @@ impl Services {
                     Ok(_) => {
                         self.docker.probes.forget(&id);
                         restarted.insert(id.clone(), (tries + 1, Instant::now()));
-                        well.remove(&id);
+                        self.well.lock().unwrap().remove(&id);
                         sick.remove(&id);
                     }
                     Err(error) => tracing::warn!(%error, service = name, "restarting an unhealthy copy"),
@@ -1632,6 +1639,7 @@ impl Services {
                 .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
                 .filter(|c| !old.contains(&c.id))
                 .collect();
+            self.note_well(&containers);
             if health(&containers) {
                 let since = *steady.get_or_insert_with(Instant::now);
                 let steady_for = match checked(&containers) {

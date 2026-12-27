@@ -1,0 +1,109 @@
+name: Real servers
+
+# Makes servers at DigitalOcean, which cost money until they're deleted at the end.
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: Which suites to run, one after another on the same servers
+        required: false
+        default: upgrade:pair loss:pair databases:pair whole:pair power:three
+      minutes:
+        description: When to stop and delete everything, at most 105
+        required: false
+        default: "105"
+
+permissions:
+  contents: read
+
+concurrency: real-servers
+
+env:
+  INNOS_REAL_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      older: ${{ steps.older.outputs.older }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: older
+        run: |
+          older=$(python3 e2e/run.py --older)
+          echo "older=$(git rev-parse "$older^{commit}")" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/drill-image
+        with:
+          artifact: e2e-image
+
+  older-image:
+    needs: image
+    if: contains(inputs.suites, 'upgrade')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.image.outputs.older }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: .now
+      - uses: ./.now/.github/actions/drill-image
+        with:
+          artifact: e2e-older-image
+          cache: older-image
+
+  test:
+    needs: [image, older-image]
+    if: ${{ !cancelled() && needs.image.result == 'success' && needs.older-image.result != 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    environment: digitalocean
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-*image
+          path: ${{ runner.temp }}/images
+      - name: Load the images
+        run: |
+          older="$RUNNER_TEMP/images/e2e-older-image/innos-drill.tar.gz"
+          if [ -f "$older" ]; then docker load -qi "$older" && docker tag innos-drill innos-older; fi
+          docker load -qi "$RUNNER_TEMP/images/e2e-image/innos-drill.tar.gz"
+      - name: Run the suites
+        env:
+          DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          INNOS_E2E_LOGS: ${{ runner.temp }}/e2e-logs
+          INNOS_REAL_MINUTES: ${{ inputs.minutes }}
+          SUITES: ${{ inputs.suites }}
+        run: python3 e2e/run.py --on=digitalocean $SUITES
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: real-logs
+          path: ${{ runner.temp }}/e2e-logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  delete:
+    # On another machine, in case the one that made the servers died.
+    needs: test
+    if: ${{ always() && needs.test.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: digitalocean
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+        run: python3 e2e/real.py clean "$INNOS_REAL_RUN"

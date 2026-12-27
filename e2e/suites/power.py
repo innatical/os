@@ -3,7 +3,7 @@
 import subprocess
 import threading
 
-from bed import check, until
+from bed import check, quote, until
 from suites._shared import POSTGRES, ask, client, pause, suite, web
 
 LAYOUTS = ["single", "three"]
@@ -81,7 +81,8 @@ def rows(bed):
         where = bed.where("client")[0]
         script = lambda writer: ('n=0; while :; do n=$((n+1)); psql "$DATABASE_URL" -qc '
                                  f'"insert into kept values ({turn}, {writer}, $n)" && echo $n; done')
-        writing = [subprocess.Popen(["docker", "exec", where.container, "docker", "exec", where.containers("client")[0], "sh", "-c", script(writer)],
+        name = where.containers("client")[0]
+        writing = [subprocess.Popen(where.command(f"docker exec {name} sh -c {quote(script(writer))}"),
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for writer in range(4)]
         pause(5)
         cut(servers)

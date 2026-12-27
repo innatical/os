@@ -8,6 +8,9 @@ inputs:
   fresh:
     description: Build it even when nothing has changed
     default: "false"
+  cache:
+    description: What its caches are called. Only the newest of each name is kept
+    default: drill-image
 
 runs:
   using: composite
@@ -16,6 +19,8 @@ runs:
       name: Find out what the image is made from
       # Only what can never end up in the image is left out, so anything new counts until it's listed here.
       shell: bash
+      env:
+        NAME: ${{ inputs.cache }}
       run: |
         made_from=$({
           git ls-files -s -- . ':!.github' ':!docs' ':!e2e' ':!image' ':!docker/desktop' ':!docker/native' ':!docker/postgres' \
@@ -23,7 +28,7 @@ runs:
             ':!crates/innos-portal' ':!crates/innos-server-ui' ':!crates/innos-ui' ':!crates/innos-unlock'
           git ls-files -s -- .github/actions/drill-image
         } | sha256sum | cut -d' ' -f1)
-        echo "key=drill-image-$made_from" >> "$GITHUB_OUTPUT"
+        echo "key=$NAME-$made_from" >> "$GITHUB_OUTPUT"
     - id: saved
       if: inputs.fresh != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

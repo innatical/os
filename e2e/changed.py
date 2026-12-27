@@ -9,13 +9,15 @@ from functools import cache
 
 BROAD = "broad"
 SERVER = "crates/innos-server/"
-STORED = "databases engines backups recovery"
+STORED = "databases engines backups recovery upgrade"
+FIRST_OLDER = "de969b78918976343ae396464d3003a34b23ce8f"
 
 RULES = [
     (r"e2e/suites/_shared\.py", BROAD),
     (r"e2e/hooks\.py", "observe"),
+    (r"e2e/real\.py|\.github/workflows/real\.yml", ""),
     (r"e2e/install\.sh|install\.sh", ""),
-    (r"e2e/(run|changed|report)\.py|\.github/(workflows/e2e\.yml|actions/drill-image/.*)", "basics"),
+    (r"e2e/(run|changed|report)\.py|\.github/(workflows/e2e\.yml|actions/drill-image/.*)", "basics upgrade"),
     (r"e2e/", BROAD),
     (r"docker/(Dockerfile|drill\.Dockerfile|drill\.sh|start\.sh)", BROAD),
     (r"docker/postgres/", "databases backups"),
@@ -30,17 +32,17 @@ RULES = [
     (SERVER + r"src/(lease|fence|cluster/lease)\.rs", "loss databases standbys engines"),
     (SERVER + r"src/(certificates|cloudflare|dns|entry|public|project_tunnels|sites|tls|visitors|zones"
      r"|cluster/traffic|deploy/(address|dns|visitors))\.rs", "domains"),
-    (SERVER + r"src/cluster/deploy\.rs", "deploys updates loss databases engines"),
-    (SERVER + r"src/cluster/(about|leave|primary)\.rs", "basics deploys growth loss databases power"),
-    (SERVER + r"src/cluster/", "basics growth loss databases power"),
+    (SERVER + r"src/cluster/deploy\.rs", "deploys updates loss databases engines upgrade"),
+    (SERVER + r"src/cluster/(about|leave|primary)\.rs", "basics deploys growth loss databases power upgrade"),
+    (SERVER + r"src/cluster/", "basics growth loss databases power upgrade"),
     (SERVER + r"src/(deploy/|api/)?jobs\.rs", "jobs"),
     (SERVER + r"src/(deploy/git|github)\.rs", "github"),
     (SERVER + r"src/(events|service_api|api/v1|deploy/(api|hooks|outlet))\.", "observe jobs"),
-    (SERVER + r"src/deploy/container\.rs", "deploys updates"),
+    (SERVER + r"src/deploy/container\.rs", "deploys updates upgrade"),
     (SERVER + r"src/deploy/(rollout|gauge)\.rs", "deploys domains"),
     (SERVER + r"src/(space|emptying|services/images)\.rs", "deploys"),
     (SERVER + r"src/(outside|services/(gpus|disks|together)|deploy/(providers|disks|names|environments))\.rs", "deploys"),
-    (SERVER + r"src/deploy/", "deploys updates power databases standbys engines jobs loss terraform"),
+    (SERVER + r"src/deploy/", "deploys updates power databases standbys engines jobs loss terraform upgrade"),
     (SERVER + r"src/(alerts|metrics|roles|audit|api/(alerts|metrics|roles|scope))\.rs", "observe"),
     (SERVER + r"src/probe\.rs", "observe updates"),
     (SERVER + r"src/(logbook/|services/logs)", "deploys observe"),
@@ -65,6 +67,12 @@ def output(*args):
     if done.returncode:
         sys.exit(f"{' '.join(args)}: {done.stderr.strip()}")
     return done.stdout
+
+
+def older():
+    """The last server release before this commit, or where updating was first tested from when there's none since."""
+    tags = output("git", "tag", "--list", "v*", "--contains", FIRST_OLDER, "--merged", "HEAD^", "--sort=-creatordate").split()
+    return next((tag for tag in tags if "+" not in tag or "server" in tag.partition("+")[2].split(".")), FIRST_OLDER)
 
 
 def lock_matters(ref):

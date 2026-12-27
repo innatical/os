@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 IMAGE = os.environ.get("INNOS_E2E_IMAGE", "innos-drill")
+OLDER = os.environ.get("INNOS_E2E_OLDER", "innos-older")
 LOGS = Path(os.environ.get("INNOS_E2E_LOGS", "target/e2e-logs"))
 KEEP = os.environ.get("INNOS_E2E_KEEP")
 RCLONE = "rclone/rclone:1.71"
@@ -96,9 +97,13 @@ def failure(args, done):
     return Failed(f"{' '.join(args)[:300]} exited {done.returncode}: {(done.stderr or done.stdout)[-1500:]}")
 
 
+def docker_command(*args):
+    return ["docker", *args]
+
+
 def docker(*args, check=True, **options):
     for wait in (5, 10, 20, 40, None):
-        done = run("docker", *args, check=False, **options)
+        done = run(*docker_command(*args), check=False, **options)
         if done.returncode and wait and REGISTRY_DOWN.search(done.stderr):
             say(f"        a registry didn't answer, trying again in {wait}s: {done.stderr.strip()[-300:]}")
             time.sleep(wait)
@@ -161,9 +166,12 @@ class Server:
         self.port = None
         self.token = None
 
+    def command(self, script, stdin=False):
+        """What to run on this computer to run a script on the server."""
+        return docker_command("exec", *(["-i"] if stdin else []), self.container, "sh", "-c", script)
+
     def sh(self, script, check=True, timeout=300, stdin=None):
-        args = ["exec"] + (["-i"] if stdin is not None else []) + [self.container, "sh", "-c", script]
-        return docker(*args, check=check, timeout=timeout, stdin=stdin).stdout.strip()
+        return run(*self.command(script, stdin is not None), check=check, timeout=timeout, stdin=stdin).stdout.strip()
 
     def find_port(self):
         out = docker("port", self.container, "8090/tcp").stdout.split()[0]
@@ -258,6 +266,24 @@ class Server:
         """Ends only the innos process, like a crash, leaving its containers running."""
         self.sh(f"kill -{signal} $(cat /var/lib/innos/innos.pid)", check=False)
 
+    def pid(self):
+        return self.sh("cat /var/lib/innos/innos.pid", check=False)
+
+    def update(self, image=IMAGE):
+        """Replaces innos and restarts it like install.sh does, leaving everything it runs alone."""
+        with subprocess.Popen(["docker", "run", "--rm", "--entrypoint", "tar", image, "-cC", "/usr/local/bin", "innos", "inn"], stdout=subprocess.PIPE) as new:
+            put = subprocess.run(
+                ["docker", "exec", "-i", self.container, "sh", "-c",
+                 "cd /usr/local/bin && mkdir -p .new && tar -xC .new && mv .new/innos .new/inn . && rmdir .new"],
+                stdin=new.stdout, capture_output=True, text=True, timeout=120)
+        check(new.returncode == 0 and put.returncode == 0, f"putting the new version on {self.name}: {put.stderr}")
+        before = self.pid()
+        self.restart_innos("TERM")
+        until(f"innos to restart on {self.name}", lambda: self.pid() not in ("", before), 60)
+        self.wait()
+        same = self.sh("cmp /proc/$(cat /var/lib/innos/innos.pid)/exe /usr/local/bin/innos && echo same", check=False)
+        check(same == "same", f"{self.name} still runs the older version")
+
     def containers(self, service, all=False):
         out = self.sh(
             f"docker ps {'-a' if all else ''} --filter label=com.docker.compose.project=innos-{service} "
@@ -287,7 +313,7 @@ def quote(text):
 
 
 class Bed:
-    def __init__(self, name, servers=SERVERS, cluster=True, bucket=None, key=None, extra=None, shared=None, setup=True, env=None, files=None, disk=None):
+    def __init__(self, name, servers=SERVERS, cluster=True, bucket=None, key=None, extra=None, shared=None, setup=True, env=None, files=None, disk=None, image=IMAGE):
         """bucket: the S3 bucket to connect from the config. shared: another bed whose S3 server and network to use.
         disk: the size of a real filesystem to keep each server's data on, so its power can be cut."""
         self.name = f"innos-e2e-{name}"
@@ -303,6 +329,7 @@ class Bed:
         self.env = env or {}
         self.files = files or {}
         self.disk = disk
+        self.image = image
         self.measured = {}
         self.cluster = cluster
         self.servers = {}
@@ -321,8 +348,7 @@ class Bed:
         if not self.shared:
             docker("network", "create", self.network)
             self.start_helpers()
-        for server in servers:
-            self.add(server)
+        self.add_all(servers)
         self.main.wait()
         if setup:
             self.sign_in()
@@ -379,6 +405,13 @@ class Bed:
         self.helpers.append(container)
         return container
 
+    def address(self, helper):
+        return docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", helper).stdout.strip()
+
+    def add_all(self, names):
+        for name in names:
+            self.add(name)
+
     def config(self, name):
         config = {"cluster_advertise": f"innos-{name}:8091", "cluster": {"secret": self.cluster_secret}}
         if not self.cluster:
@@ -420,7 +453,7 @@ class Bed:
             *[part for name, value in env.items() for part in ("-e", f"{name}={value}")],
             "-p", "127.0.0.1::8090",
             *[part for volume, path in volumes.items() for part in ("-v", f"{server.container}-{volume}:{path}")],
-            "--entrypoint", "sh", IMAGE, "-c", START,
+            "--entrypoint", "sh", self.image, "-c", START,
         )
         server.put({
             "etc/innos/config.json": json.dumps(self.config(name) if config is None else config),

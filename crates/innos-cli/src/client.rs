@@ -441,7 +441,7 @@ fn newest_release() -> Result<String> {
 }
 
 fn install(ssh: &Ssh, sudo: &Sudo, installer: &str, archive: Option<&[u8]>) -> Result<()> {
-    let made = ssh.run("mktemp -d", b"")?;
+    let made = ssh.run("mktemp -d /var/tmp/innos-install.XXXXXX", b"")?;
     let dir = String::from_utf8_lossy(&made.stdout).trim().to_owned();
     let safe = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
     if !made.status.success() || !dir.starts_with('/') || !dir.chars().all(safe) {

@@ -310,7 +310,8 @@ main() {
         esac
         shift
     done
-    tmp=$(mktemp -d)
+    # /tmp is often in memory, which is too small for this on a 1 GB server.
+    tmp=$(mktemp -d "${TMPDIR:-/var/tmp}/innos-install.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     if [ -n "$client" ] || [ "$(uname -s)" = Darwin ]; then
         install_client

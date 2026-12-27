@@ -279,12 +279,15 @@ def writer_cut_off(bed):
     writer, standby = bed.writer("main"), bed.standby("main")
     standby.admin()
     writer.cut()
-    until("the standby to take over", lambda: bed.writer("main", standby) is standby, 60)
-    out = writer.sh("timeout 10 docker exec $(docker ps -aq --filter label=com.docker.compose.project=innos-main) "
-                    "psql -U app -d shop -h /var/run/postgresql -AtXc \"insert into ledger default values returning 'wrote'\"", check=False)
-    check("wrote" not in out, "both sides took writes at once")
-    writer.join()
-    writer.find_port()
+    try:
+        # A copy made while a server was away may still be there too, and then either may take over.
+        until("a standby to take over", lambda: bed.writer("main", standby) is not writer, 60)
+        out = writer.sh("timeout 10 docker exec $(docker ps -aq --filter label=com.docker.compose.project=innos-main) "
+                        "psql -U app -d shop -h /var/run/postgresql -AtXc \"insert into ledger default values returning 'wrote'\"", check=False)
+        check("wrote" not in out, "both sides took writes at once")
+    finally:
+        writer.join()
+        writer.find_port()
     until("every server to be up", lambda: all(m["health"] == "up" for m in bed.members(standby)), 120)
     settled(bed)
 

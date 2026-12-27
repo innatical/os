@@ -132,9 +132,17 @@ class Machine:
             return status == "completed"
         until(f"DigitalOcean to {what} {self.public}", finished, seconds, every=2)
 
-    def power_off(self, how="power_off"):
-        self.act(how)
-        until(f"{self.public} to be off", lambda: api("GET", f"/droplets/{self.id}")["droplet"]["status"] == "off", 60)
+    def shut_down(self):
+        self.act("shutdown")
+        self.went_off()
+
+    def cut_power(self):
+        """DigitalOcean's power_off lets the server shut down cleanly first, so the server's kernel cuts the power itself."""
+        self.sh("(sleep 0.2; echo o > /proc/sysrq-trigger) > /dev/null 2>&1 &")
+        self.went_off()
+
+    def went_off(self):
+        until(f"{self.public} to be off", lambda: api("GET", f"/droplets/{self.id}")["droplet"]["status"] == "off", 90)
         self.on = False
         self.hang_up()
 
@@ -247,7 +255,7 @@ class Cloud:
     def give_back(self, machine):
         """It's lost to its cluster from here on, like a server that's gone for good."""
         if machine.on:
-            machine.power_off()
+            machine.cut_power()
         self.free.append(machine)
 
     def build(self, image):
@@ -340,7 +348,10 @@ class Server(beds.Server):
 
     def stop(self, kill=False):
         self.hang_up()
-        self.machine.power_off("power_off" if kill else "shutdown")
+        if kill:
+            self.machine.cut_power()
+        else:
+            self.machine.shut_down()
 
     def start(self, wait=True):
         self.machine.power_on()

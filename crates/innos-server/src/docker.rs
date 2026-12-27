@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Mutex,
+    time::Duration,
+};
 
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
@@ -15,6 +20,19 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 pub struct Docker {
     pub socket: PathBuf,
     pub probes: crate::probe::Probes,
+    leaving: Mutex<HashSet<String>>,
+}
+
+/// Containers that get no new connections, because they're about to stop.
+pub(crate) struct Leaving<'a> {
+    docker: &'a Docker,
+    ids: Vec<String>,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.docker.leaving.lock().unwrap().retain(|id| !self.ids.contains(id));
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -119,6 +137,19 @@ impl Docker {
         Self {
             socket,
             probes: Default::default(),
+            leaving: Default::default(),
+        }
+    }
+
+    pub(crate) fn leave(&self, ids: Vec<String>) -> Leaving<'_> {
+        self.leaving.lock().unwrap().extend(ids.iter().cloned());
+        Leaving { docker: self, ids }
+    }
+
+    fn mark_leaving(&self, containers: &mut [Container]) {
+        let leaving = self.leaving.lock().unwrap();
+        for container in containers.iter_mut().filter(|c| leaving.contains(&c.id)) {
+            container.ready = Some(false);
         }
     }
 
@@ -224,6 +255,7 @@ impl Docker {
         let mut containers = self.listed().await?;
         self.probes.overlay(&mut containers);
         crate::services::together::fold(&mut containers);
+        self.mark_leaving(&mut containers);
         Ok(containers)
     }
 

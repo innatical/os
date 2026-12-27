@@ -44,7 +44,7 @@ Turn on **Approve each commit** in Deploy's settings, and new commits wait on th
 
 | Service | How it's replaced |
 | --- | --- |
-| Without volumes | The new copy starts next to the old one, which stops once the new one is healthy. Visitors don't notice |
+| Without volumes | The new copy starts next to the old one. Once it's healthy, the old one gets no new visitors, has two seconds to finish, and is asked to stop. Visitors don't notice |
 | With volumes | The old copy stops first, because two copies writing to the same files would damage them |
 
 If the new copy never becomes healthy, Deploy tells you what went wrong. A service without volumes keeps its old copy running.

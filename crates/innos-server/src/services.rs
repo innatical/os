@@ -198,6 +198,8 @@ pub(crate) fn reads(name: &str) -> String {
 
 const FOLLOWED_FOR: Duration = Duration::from_secs(2);
 const SEEN_FOR: Duration = Duration::from_secs(2);
+/// How long a copy finishes what it was asked before it's told to stop.
+const LEAVES_FOR: Duration = Duration::from_secs(2);
 const FOLLOWS_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) const FENCE_WITHIN: Duration = Duration::from_secs(5);
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
@@ -1783,9 +1785,18 @@ impl Services {
         Ok(copied.map(|old| (new, old)))
     }
 
+    async fn leave(&self, name: &str, ids: Vec<String>) -> crate::docker::Leaving<'_> {
+        let leaving = self.docker.leave(ids);
+        self.seen.lock().unwrap().remove(name);
+        tokio::time::sleep(LEAVES_FOR).await;
+        leaving
+    }
+
     async fn retire(&self, name: &str, copies: Vec<together::Copied>) -> Result<()> {
+        let ids: Vec<String> = copies.into_iter().flat_map(|copy| copy.ids).collect();
+        let _leaving = self.leave(name, ids.clone()).await;
         self.keeping_logs(name, async {
-            let ids: Vec<&str> = copies.iter().flat_map(|c| &c.ids).map(String::as_str).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
             self.docker(&[&["stop"], &ids[..]].concat()).await?;
             self.docker(&[&["rm"], &ids[..]].concat()).await.map(drop)
         })
@@ -1914,11 +1925,16 @@ impl Services {
         let applied = async {
             self.check_compose(name, &dir).await?;
             self.match_mode(name, &dir).await?;
-            if scales && let Some((new, old)) = self.serving(name, compose).await? {
+            if scales && let Some((new, mut old)) = self.serving(name, compose).await? {
                 job.step("starting");
                 match new {
                     New::Groups(groups) => self.scale_groups(name, &groups, old).await?,
-                    New::Scaled(..) => self.compose(name, &["up", "--detach", "--no-recreate"]).await?,
+                    New::Scaled(_, copies) => {
+                        if old.len() > copies {
+                            self.retire(name, old.split_off(copies)).await?;
+                        }
+                        self.compose(name, &["up", "--detach", "--no-recreate"]).await?
+                    }
                 }
                 return self.settle(job, name).await;
             }
@@ -2160,6 +2176,17 @@ impl Services {
             let volumes = match delete_volumes {
                 true => self.volumes_to_delete(name).await,
                 false => Vec::new(),
+            };
+            let _leaving = match self.is_deployed(name).await? {
+                true => {
+                    let mut serving = self.containers_of(name).await.unwrap_or_default();
+                    serving.retain(|c| c.state == "running" && !c.labels.contains_key(crate::databases::LABEL));
+                    match serving.is_empty() {
+                        true => None,
+                        false => Some(self.leave(name, serving.into_iter().map(|c| c.id).collect()).await),
+                    }
+                }
+                false => None,
             };
             self.compose(name, &args).await?;
             for volume in volumes {
@@ -2947,6 +2974,51 @@ mod tests {
         assert_eq!(same_ports(&containers, 9002), [9002]);
         assert_eq!(same_ports(&containers, 9005), [9005]);
         assert!(same_ports(&containers, 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_copy_leaves_traffic_before_it_stops() {
+        let dir = std::env::temp_dir().join(format!("innos-leaving-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("docker.sock");
+        let _ = std::fs::remove_file(&socket);
+        let copy = |id: &str, ip: &str| {
+            json!({
+                "Id": id, "Names": [format!("/{id}")], "Image": "i", "State": "running", "Status": "Up 1 minute",
+                "Labels": { "com.docker.compose.project": "innos-web", "com.docker.compose.service": "web" },
+                "Ports": [{ "PrivatePort": 80, "Type": "tcp" }],
+                "NetworkSettings": { "Networks": { MESH_NETWORK: { "IPAddress": ip } } },
+            })
+        };
+        let copies = json!([copy("a1", "172.20.0.2"), copy("b2", "172.20.0.3")]);
+        let docker = axum::Router::new().fallback(async move |uri: axum::http::Uri| {
+            axum::Json(match uri.path() {
+                "/containers/a1/json" => copies[0].clone(),
+                "/containers/b2/json" => copies[1].clone(),
+                _ => copies.clone(),
+            })
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, docker).await });
+        let store = Store::open(&dir.join("innos.db")).await.unwrap();
+        let services =
+            Services::new(dir.join("services"), Arc::new(Docker::new(socket)), store, "docker".into());
+        let picked = async || {
+            let mut found = BTreeSet::new();
+            for _ in 0..4 {
+                found.extend(services.mesh_copy("web", 80, None).await.unwrap().map(|(id, _)| id));
+            }
+            found.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(picked().await, ["a1", "b2"]);
+        assert_eq!(services.copies_here("web").await.unwrap().iter().filter(|(_, ready)| *ready).count(), 2);
+        let leaving = services.leave("web", vec!["a1".into()]).await;
+        assert_eq!(picked().await, ["b2"]);
+        assert_eq!(services.copies_here("web").await.unwrap().iter().filter(|(_, ready)| *ready).count(), 1);
+        assert!(services.mesh_copy("web", 80, Some("a1")).await.unwrap().is_none(), "a cookie still reached it");
+        drop(leaving);
+        assert_eq!(picked().await, ["a1", "b2"], "a copy that didn't stop after all gets traffic again");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

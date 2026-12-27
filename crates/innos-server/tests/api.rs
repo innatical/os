@@ -3741,7 +3741,8 @@ async fn a_slow_service_holds_up_neither_the_others_nor_a_newer_deploy() {
     assert_eq!(view["history"][0]["status"], "deploying", "{view}");
 
     deploy(&format!("{slow}[services.new]\nimage = \"x\"\n")).await;
-    soon("a newer deploy goes ahead", &|| up("new") && !up("web")).await;
+    soon("a newer deploy goes ahead", &|| up("new")).await;
+    soon("the service it leaves out is removed", &|| !up("web")).await;
     assert!(a.server.deployer.activity().rolling.contains_key("aaa"));
 
     fs::remove_file(a.dir.join("slow")).unwrap();

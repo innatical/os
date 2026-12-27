@@ -1,6 +1,6 @@
 # Writing a DNS provider
 
-innaticalOS can [look after DNS](domains.md#letting-innaticalos-look-after-dns) at Cloudflare, DigitalOcean, Route 53, Google Cloud and Azure. For anywhere else, you can write a provider. It's a small web service that answers three requests, and you can write it in any language.
+innaticalOS can [look after DNS](domains.md#letting-innaticalos-look-after-dns) at Cloudflare, DigitalOcean, Route 53, Google Cloud and Azure. For anywhere else, you can write a provider. It's a small web service in any language that answers three requests.
 
 ## Adding it
 
@@ -36,4 +36,7 @@ Everything is JSON. Names are whole and have no dot at the end, like `shop.examp
 
 Answer any other request with a status of 400 or higher, and put what went wrong in `{"error": "…"}`. People see that text in **Traffic**.
 
-innaticalOS adds a `TXT` record like `_innos.shop.example.com` next to the ones it makes, so that it never changes anyone else's. It also uses `TXT` records to prove that a domain is yours when it gets a certificate, and waits a minute for them to spread.
+innaticalOS uses `TXT` records for two things:
+
+- One like `_innos.shop.example.com` marks the records it made, so it never changes anyone else's.
+- Others prove that a domain is yours when it gets a certificate. It waits a minute for them to spread.

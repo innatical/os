@@ -58,6 +58,12 @@ import fcntl, os, struct
 fcntl.ioctl(os.open("/proc/1/root/mnt/disk", os.O_RDONLY), 0x8004587D, struct.pack("I", 2))
 """
 
+REGISTRY_DOWN = re.compile(
+    r"Unable to find image .*Error response from daemon: .*"
+    r"(HTTP status: 5\d\d|TLS handshake timeout|i/o timeout|connection reset|Client\.Timeout|context deadline exceeded|\bEOF\b)",
+    re.DOTALL,
+)
+
 INSECURE = ssl.create_default_context()
 INSECURE.check_hostname = False
 INSECURE.verify_mode = ssl.CERT_NONE
@@ -82,12 +88,24 @@ def say(text):
 def run(*args, check=True, timeout=600, stdin=None):
     done = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=stdin)
     if check and done.returncode:
-        raise Failed(f"{' '.join(args)[:300]} exited {done.returncode}: {(done.stderr or done.stdout)[-1500:]}")
+        raise failure(args, done)
     return done
 
 
-def docker(*args, **options):
-    return run("docker", *args, **options)
+def failure(args, done):
+    return Failed(f"{' '.join(args)[:300]} exited {done.returncode}: {(done.stderr or done.stdout)[-1500:]}")
+
+
+def docker(*args, check=True, **options):
+    for wait in (5, 10, 20, 40, None):
+        done = run("docker", *args, check=False, **options)
+        if done.returncode and wait and REGISTRY_DOWN.search(done.stderr):
+            say(f"        a registry didn't answer, trying again in {wait}s: {done.stderr.strip()[-300:]}")
+            time.sleep(wait)
+            continue
+        if check and done.returncode:
+            raise failure(("docker", *args), done)
+        return done
 
 
 def check(condition, message):

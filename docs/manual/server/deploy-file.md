@@ -1,6 +1,6 @@
 # The deploy file
 
-The deploy file is written in [TOML](https://toml.io). Each service has a section with its name, and the name uses lowercase letters, numbers and hyphens.
+The deploy file is written in [TOML](https://toml.io). Each service has a section with its name, in lowercase letters, numbers and hyphens:
 
 ```toml
 [services.api]
@@ -9,9 +9,11 @@ port = 3000
 env = { LOG_LEVEL = "info" }
 ```
 
-`inn os deploy plan deploy.toml` checks a file and tells you what's wrong with it before anything changes.
+To check a file before anything changes, run `inn os deploy plan deploy.toml`.
 
 ## What to run
+
+Every service needs exactly one of `image`, `build` or `from`.
 
 | Setting | What it does |
 | --- | --- |
@@ -23,8 +25,6 @@ env = { LOG_LEVEL = "info" }
 | `workdir`, `user` | The folder it starts in and who it runs as |
 | `background` | Set it to `true` for services without a page, so they stay off the home screen |
 | `group` | Keeps related services together in the sidebar |
-
-Every service needs exactly one of `image`, `build` or `from`.
 
 ### Private images
 
@@ -39,18 +39,23 @@ registry = { username = "acme-bot", password = "${GHCR_TOKEN}" }
 
 ## Settings and secrets
 
-`env` sets environment variables. `secrets` lists names the service gets from [its vaults](secrets.md), also as environment variables, or [as files](secrets.md#as-a-file). You can use a secret inside `env`:
+| Setting | What it does |
+| --- | --- |
+| `env` | Sets environment variables |
+| `secrets` | Names the service gets from [its vaults](secrets.md#secrets-for-services), as environment variables or [as files](secrets.md#as-a-file) |
+| `files` | Puts a file from your repository into the container, like `{ "/etc/api.toml" = "deploy/api.toml" }` |
+| `identity` | Lets it use AWS, Google Cloud or Azure [without a saved key](cloud-access.md) |
+
+You can use a secret inside `env`:
 
 ```toml
 secrets = ["SMTP_PASSWORD"]
 env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 ```
 
-`identity` lets a service use AWS, Google Cloud or Azure [without a saved key](cloud-access.md).
-
-`files` puts a file from your repository into the container, like `files = { "/etc/api.toml" = "deploy/api.toml" }`.
-
 ## Reaching it
+
+Services reach each other by name, so another service finds this one at `api.innos:3000`, whichever server it's on.
 
 | Setting | What it does |
 | --- | --- |
@@ -62,18 +67,18 @@ env = { SMTP_URL = "smtp://acme:${SMTP_PASSWORD}@mail.example.com" }
 | `dns` | [Keeps those domains' DNS records](domains.md#letting-innaticalos-look-after-dns) |
 | `certificate` | [Your own certificate](domains.md#using-your-own-certificate) for those domains |
 | `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc) |
-| `tunnel` | Publishes those domains through Cloudflare |
+| `tunnel` | [Publishes those domains through Cloudflare](domains.md#without-opening-ports) |
 | `databases` | The [databases](databases.md) it can use |
 | `reached_by` | The only services that may connect to it |
 | `reaches` | [The only things it may connect to](#limiting-what-it-reaches) |
 
-Services reach each other by name, so another service finds this one at `api.innos:3000`, whichever server it's on. Without `reached_by`, all of your services can connect to it. Databases are stricter, and only accept the services that list them.
+Without `reached_by`, all of your services can connect to it. Databases only accept the services that list them.
 
-A UDP port works the same way, at `statsd.innos:8125`. Packets from the same place go to the same copy until it's been quiet for a minute. UDP never promises that a packet arrives, so the service has to cope if one doesn't.
+With UDP, packets from the same place go to the same copy until it's been quiet for a minute.
 
 ### Limiting what it reaches
 
-A service can connect to anything on the internet and to all of your services, unless you list what it needs:
+A service can connect to anything, unless you list what it needs:
 
 ```toml
 [services.api]
@@ -83,43 +88,52 @@ databases = ["main"]
 reaches = ["search", "api.example.com:443", "smtp.example.com:587"]
 ```
 
-List your own services by name, and anything outside as a domain with its port. Write `"internet"` to allow everything outside, or `reaches = []` to allow nothing. The databases it lists are always allowed, and jobs that run from a service follow the same limits.
+- List your own services by name, and anything outside as a domain with its port.
+- `"internet"` allows everything outside, and `reaches = []` allows nothing.
+- The databases it lists are always allowed.
+- Jobs that run from the service follow the same limits.
 
-Without `"internet"`, a few things work differently:
+Without `"internet"`, a few more rules apply:
 
 - It needs `background = true`, because the control panel can't open it. Its domains still work.
-- Only TCP connections get out, and only to the exact domains you list. Addresses in numbers and wildcards aren't allowed.
+- Only TCP gets out, and only to the exact domains you list. IP addresses and wildcards aren't allowed.
 - It can still connect to the server it runs on, so keep a password on anything that listens there.
 
 ## Keeping data
 
-A container's own files disappear when it's replaced. Give it a volume for anything that should stay:
+A container's own files disappear when it's replaced. Use a volume for anything that should stay:
 
 ```toml
 volumes = { data = "/var/lib/acme" }
 ```
 
-`tmpfs` lists folders to keep in memory, and `read_only = true` makes everything except volumes and `tmpfs` read-only.
+There are three places to keep it:
 
-A volume like this lives on one server. If that server is lost, the service is restored on another one from its latest backup, and anything saved since then is gone. [Backups](backups.md) run once a day by default, so that can be a whole day of changes. Back it up more often if that's too much:
+| | If the server is lost | Copies |
+| --- | --- | --- |
+| A volume on one server | You go back to the latest backup | One on each server |
+| A [cloud disk](#cloud-disks) | Everything moves to another server | One |
+| [Shared storage](#shared-storage) | Nothing happens to it | As many as you like |
+
+**With an ordinary volume, you can lose up to a day of changes**, because [backups](backups.md) run once a day. Back it up more often if that's too much. The service pauses for a moment each time.
 
 ```toml
 backups = { every = "1h" }
 ```
 
-The service pauses for a moment each time.
+`tmpfs` lists folders to keep in memory. `read_only = true` makes everything except volumes and `tmpfs` read-only.
 
 ### Cloud disks
 
-On DigitalOcean, AWS, Google Cloud and Azure, a volume can be on a disk of its own instead, which outlives the server it's attached to:
+On DigitalOcean, AWS, Google Cloud and Azure, a volume can have a disk of its own that outlives the server:
 
 ```toml
 volumes = { data = { path = "/var/lib/acme", disk = "10g" } }
 ```
 
-If the server is lost, the disk is attached to another one after two minutes, and the service starts there with everything it had saved. Moving the service brings the disk along too, so nothing is copied.
+If the server is lost, the disk is attached to another one after two minutes, with everything on it.
 
-The cluster needs a key for your cloud to make disks, so put it in the server vault. These are the same ones that [adding servers](autoscaling.md#servers) uses:
+You need a second server in the same region or zone with room for the service, and a key for your cloud in the server vault. It's the same key that [adding servers](autoscaling.md#servers) uses:
 
 | Cloud | Secrets | The disk stays in one |
 | --- | --- | --- |
@@ -128,29 +142,33 @@ The cluster needs a key for your cloud to make disks, so put it in the server va
 | Google Cloud | `GOOGLE_CREDENTIALS` | Zone |
 | Azure | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Availability zone, or region if the server has no zone |
 
-Your cloud charges you for the disk. You need a second server in the same region or zone, with room for the service. On AWS, use instances built on Nitro, which is nearly all of the current ones. On Google Cloud, use a machine type that takes balanced persistent disks. On Azure, disks go in the resource group of your servers, so give the app the Virtual Machine Contributor role there. Servers in a uniform scale set can't use them.
+Some clouds need a little more:
 
-- Either all of a service's volumes are on disks, or none are, and the service runs a single copy.
+- **AWS** needs instances built on Nitro, which is nearly all of the current ones.
+- **Google Cloud** needs a machine type that takes balanced persistent disks.
+- **Azure** puts disks in your servers' resource group, so give the app the Virtual Machine Contributor role there. Servers in a uniform scale set can't use them.
+
+A few rules apply everywhere:
+
+- Put all of a service's volumes on disks, or none. The service runs a single copy.
 - Sizes are whole gigabytes. You can make a disk bigger later, but not smaller.
-- When you give a volume a disk, the service stops while its data is copied over.
-- A disk isn't a backup, because it can't undo a mistake. Keep the backups on.
+- When you give an existing volume a disk, the service stops while its data is copied.
+- Keep the backups on, because a disk can't undo a mistake.
 
-Disks are never deleted with their service. Once you're sure you don't need one, delete it with `inn os disks delete`. `inn os disks` lists them all.
+Your cloud charges for each disk, and **disks aren't deleted with their service**. List them with `inn os disks`, and delete one with `inn os disks delete`.
 
-Your servers are somewhere else? You can [write your own disk provider](disk-providers.md).
-
-Databases can't use cloud disks. Give them a [standby](databases.md) instead, which takes over sooner.
+Databases can't use cloud disks, so give them a [standby](databases.md#a-standby) instead. For another cloud, you can [write a disk provider](disk-providers.md).
 
 ### Shared storage
 
-If you already have a file server, like a NAS, Amazon EFS or Google Filestore, every copy of a service can use the same folder on it over NFS:
+Every copy of a service can use the same folder on a file server you already have, like a NAS, Amazon EFS or Google Filestore:
 
 ```toml
 copies = 3
 volumes = { media = { path = "/media", shared = "nfs://10.0.0.5/media" } }
 ```
 
-The service still counts as one without volumes. It can run as many copies as you like, on any server, and updates don't need a stop. [Jobs](jobs.md) can use shared storage as well.
+The service can run anywhere and updates without a stop. [Jobs](jobs.md) can use shared storage too.
 
 | Setting | What it does |
 | --- | --- |
@@ -158,24 +176,23 @@ The service still counts as one without volumes. It can run as many copies as yo
 | `read_only` | Set it to `true` if the service only reads |
 | `version` | `"3"`, `"4"`, `"4.1"` or `"4.2"`. It's `"4.1"` if you leave it out, and basic Filestore needs `"3"` |
 
-- Your servers connect to the file server, not the container, so it has to let your servers in.
-- Files keep the user and group numbers the container writes them with. If a service isn't allowed to write, the folder on the file server belongs to someone else.
-- innaticalOS doesn't back this storage up. The file server has to do that.
-- When the file server is down, anything that reads from it waits until it's back.
+- **innaticalOS doesn't back this storage up**, so the file server has to.
+- **Don't keep a database's files on it.** It's slow, and most databases don't support it.
+- Your servers connect to the file server, not the container, so it has to let them in.
+- If a service isn't allowed to write, the folder belongs to another user. Files keep the user and group numbers the container uses.
+- When the file server is down, anything that reads from it waits.
 - With version 3, a file that's locked on one server isn't locked on the others.
 
-A [project](projects.md) can only use folders that the cluster file gives it, along with anything inside them:
+A [project](projects.md) can only use folders that the cluster's file gives it, and what's inside them:
 
 ```toml
 [projects.shop]
 storage = ["nfs://10.0.0.5/media/shop"]
 ```
 
-Don't keep a database's files on shared storage. It's slow for that, and most databases don't support it.
-
 ### Without volumes
 
-A service with its own volumes can't be updated without a short stop, and it's slower to come back when a server goes offline. If a service can keep its data in a database instead, it's worth doing.
+Keep data in a database instead of a volume when you can. The service then updates without a stop and comes back sooner when a server goes offline.
 
 ## Where it runs
 
@@ -190,11 +207,12 @@ A service with its own volumes can't be updated without a short stop, and it's s
 | `shm` | The size of its shared memory, like `"1g"` |
 | `gpus` | How many [GPUs](#gpus) each copy gets, like `1` |
 
-Copies are spread evenly over your servers, and share them when there are more copies than servers. When a server goes offline, the others take over its copies, and they spread out again once it's back. A service with volumes runs at most one copy on each server.
+Copies are spread evenly over your servers, and spread out again when a server comes back. A service with volumes runs at most one copy on each server.
 
-`copies` can also be a range that [grows and shrinks](autoscaling.md) with how busy the service is.
+`copies` has two other forms:
 
-Set `copies = "every"` to run one on each server, which suits something like a monitoring agent. Servers that join later get a copy too. This includes servers that only take traffic, but not witnesses. Use `on` with a list or with labels to pick the servers.
+- A range [grows and shrinks](autoscaling.md) with how busy the service is.
+- `copies = "every"` runs one on each server, including ones that join later but not witnesses. That suits a monitoring agent. Use `on` to pick the servers.
 
 ### Zones, labels and processors
 
@@ -208,29 +226,35 @@ copies = 3
 on = { ssd = true, zone = ["a", "b"], arch = "arm64" }
 ```
 
-A server has to match every one of them, and a list means that any of its values will do. `zone` is the server's zone and `arch` is its processor, `"amd64"` or `"arm64"`. When you change a server's labels, services that no longer match move to a server that does.
+A server has to match all of them, and any value in a list will do. `arch` is `"amd64"` or `"arm64"`. If you change a server's labels, services that no longer match move away.
 
-You don't need `on` to spread copies over zones. A new copy goes to the zone that has the fewest of them, as long as there's room, and the standby of a database goes to another zone than the one taking writes.
+Some of this happens without `on`:
 
-If your servers have different processors, the cluster asks the registry which ones each image is made for and only runs it on those. When the registry can't say, the image can go anywhere.
+- Copies spread over zones as long as there's room, and a database's standby goes to another zone than the main copy.
+- An image only runs on processors it's made for, if the registry says which those are.
 
 ### Choosing a server
 
-The cluster adds up what the services on each server need, and only puts a new one where there's room. If it fits on several, it goes where the largest share is left. When it doesn't fit anywhere, it waits, and Deploy says how much it needs and how much is free.
+A new copy goes to the server with the largest share of free room. If it doesn't fit anywhere, it waits, and Deploy says how much it needs.
 
-`needs` is what counts here. Without it, `memory` and `cpus` are counted instead. A service with none of these isn't counted, so set at least `needs.memory` on everything if you want servers never to run out. Store services and databases can have `needs` too.
+**Set at least `needs.memory` on everything**, so servers never run out. Without `needs`, the cluster counts `memory` and `cpus`. A service with none of these isn't counted at all.
 
-Set `priority = "high"` on what has to run even when the servers are full, or `priority = "low"` on what can wait. When something has no room, services with a lower priority make way for it. They move to another server if they fit there, and wait for room if they don't. Databases, services with volumes and services on every server never make way, and neither do services that don't say what they need.
+When servers are full, `priority` decides:
 
-Part of each server is held back for the system, which is a quarter of the first 2 GB of memory and a twentieth of the rest. Anything that's already running stays where it is, even if its server turns out to be too full. Jobs prefer a server with room, but run anyway if there isn't one.
+- Services with a lower priority make way for ones with a higher priority. They move to another server or wait.
+- Databases, services with volumes, services on every server and services that don't say what they need never make way.
 
-A server whose disk is [almost full](help.md#the-disk-is-full) is only chosen when no other will do. With less than 2 GB free, nothing new starts on it at all.
+A few more things affect the choice:
 
-If there's no room for the extra copy during an update, and other servers are running the service, the old copy stops first.
+- Part of each server is held back for the system. That's a quarter of the first 2 GB of memory and a twentieth of the rest.
+- A server with an [almost full disk](help.md#the-disk-is-full) is only used if no other will do. With less than 2 GB free, nothing new starts there.
+- What's already running stays, even if its server is too full.
+- Jobs prefer a server with room, but run anyway if there isn't one.
+- If an update has no room for an extra copy and other servers run the service too, the old copy stops first.
 
 ### GPUs
 
-Install NVIDIA's driver and its [Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on each server that has GPUs, then restart Docker. The cluster counts the GPUs by itself after that:
+Install NVIDIA's driver and its [Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on each server that has GPUs, then restart Docker. The cluster then finds the GPUs by itself:
 
 ```toml
 [services.model]
@@ -240,55 +264,58 @@ gpus = 1
 copies = 2
 ```
 
-Each copy gets whole GPUs that nothing else uses, and it only runs on a server that has enough of them free. Copies are [numbered](#numbered-copies) and there's a fixed number of them. A copy stops before its new version starts, because the new one needs the same GPU.
-
-Jobs can have `gpus` too. A job that runs from a service doesn't get that service's GPUs, so set `gpus` on the job if it needs any. If none are free when it's due, that run fails.
+- Each copy gets whole GPUs that nothing else uses.
+- Copies are [numbered](#numbered-copies), and `copies` has to be a fixed number.
+- A copy stops before its new version starts, because both need the same GPU.
+- A job needs its own `gpus`, even if it runs from a service. If none are free when it's due, that run fails.
 
 ## Health checks
 
-A check tells the cluster whether a copy is working, not just running. Deploys and traffic both wait for it. A copy that was working and starts to fail is restarted after about ten seconds, and one that never worked after a minute. If it keeps failing, the restarts get further apart.
+A check tells the cluster whether a copy really works. Deploys and traffic both wait for it.
 
 ```toml
 health = { http = "/healthz", start = "30s" }
 ```
 
-With `http`, the request comes from outside the container, so it works for images that don't have curl or a shell. Any answer from 200 to 399 passes. It goes to `port`, unless you set `health.port`.
-
-You can run a command inside the container instead, with `health = "bin/check"`.
+- `http` asks for a page from outside the container, and any answer from 200 to 399 passes. It uses `port` unless you set `health.port`.
+- `health = "bin/check"` runs a command inside the container instead.
 
 | Setting | Default | |
 | --- | --- | --- |
 | `interval` | `10s` | How often to check |
 | `timeout` | `5s` | How long to wait for an answer |
 | `retries` | `3` | How many failures in a row count |
-| `start` | | How long after starting that failures are ignored |
+| `start` | | How long after starting that failures are ignored. Set it for anything slow to warm up |
 
-Set `start` for anything that takes a while to warm up.
+A copy that stops working is restarted after about ten seconds, and one that never worked after a minute. If it keeps failing, restarts get further apart.
 
 ### Pausing traffic
 
-Sometimes a copy is fine but shouldn't get visitors for a while, such as when it's loading a cache or has lost its connection to something it needs. Restarting wouldn't help, so give the service a second check for that:
+Sometimes a copy is fine but shouldn't get visitors, like while it loads a cache. Add a second check for that:
 
 ```toml
 health = { http = "/healthz" }
 ready = { http = "/ready", interval = "2s" }
 ```
 
-`ready` takes the same settings as `health`. A copy that fails it gets no new connections until it passes again, and is never restarted for it. Connections that are already open stay open. A deploy waits for both checks.
+A copy that fails `ready` gets no new connections until it passes, but is never restarted for it. Open connections stay open. It takes the same settings as `health`, and a deploy waits for both.
 
-If every copy fails `ready`, nothing answers. Don't let it depend on something all of them share, like a database, unless an error is worse than a slow page.
+**If every copy fails `ready`, nothing answers.** Don't let it depend on something they all share, like a database, unless an error is worse than a slow page.
 
 ## Stopping and updating
 
-`stop_timeout` is how long a service gets to finish what it's doing before it's killed, and `stop_signal` is the signal it's sent.
+| Setting | What it does |
+| --- | --- |
+| `stop_timeout` | How long it gets to finish before it's killed |
+| `stop_signal` | The signal it's sent to stop |
+| `surge` | Set it to `false` to stop the old copy before the new one starts. Normally both run for a moment |
+| `rollout` | [Tries a new version on some visitors first](deploys.md#trying-a-version-on-some-visitors-first) |
 
-New copies normally start before the old ones stop, so for a moment both are running. When a server runs several, they're replaced a few at a time. If that would cause trouble, set `surge = false` and the old copy stops first.
-
-With `rollout`, a new version is [tried on some visitors first](deploys.md#trying-a-version-on-some-visitors-first).
+When a server runs several copies, they're replaced a few at a time.
 
 ## Numbered copies
 
-Some services need to know which copy they are, like a bot that splits its work into shards. Set `numbered = true`, and each copy gets `INNOS_COPY`, counting from 0, and `INNOS_COPIES`, the total:
+Some services need to know which copy they are, like a bot that splits its work into shards. With `numbered = true`, each copy gets `INNOS_COPY`, counting from 0, and `INNOS_COPIES`, the total:
 
 ```toml
 [services.gateway]
@@ -303,7 +330,7 @@ No number ever runs twice at once, and a copy keeps its number when servers come
 
 ## Several containers in one service
 
-Some services need a helper next to every copy, like a proxy or something that ships its files elsewhere. Add it under `with`:
+Add helpers that run next to every copy, like a proxy, under `with`:
 
 ```toml
 [services.api]
@@ -321,22 +348,23 @@ first = true
 scratch = { config = "/out" }
 ```
 
-Each copy of `api` now has its own `proxy`, and they start, stop, move and scale together. They share a network, so they reach each other at `localhost`, and all the ports belong to the service. A copy only gets traffic while everything next to it is healthy too.
+They start, stop, move and scale with their copy, and reach each other at `localhost`. A copy only gets traffic while all of them are healthy.
 
-A container with `first = true` runs to the end before the copy starts. If there are several, they run one at a time in the order of their names. When one fails, the new version doesn't start and the old one stays. It runs for every new copy, so for something that should happen once per deploy, like migrating a database, use [a job](jobs.md) instead.
+**`first = true` runs a container to the end before the copy starts.** If there are several, they run one at a time in the order of their names. If one fails, the old version stays. It runs for every new copy, so use [a job](jobs.md) for something that should happen once per deploy, like a migration.
 
-- They take the same settings as any container, and get the service's secrets and databases as well.
-- `scratch` is a folder that a copy's containers share. It goes away with the copy, so don't keep anything there.
-- They can use the service's `volumes` too, if you list the same volume in both.
-- Limits like `memory` and `cpus` are for each container. Placement and `needs` count them together.
+- They take the same settings as any container, and get the service's secrets and databases.
+- `scratch` is a folder that a copy's containers share. It's deleted with the copy.
+- To share one of the service's `volumes`, list it in both.
+- `memory` and `cpus` are for each container. `needs` and placement count them together.
 
 To run something in one of them, use `inn os exec api --part proxy`.
 
 ## What services are allowed to do
 
-A service can't look at the cluster or change it, unless you give it [the API](api.md) with `api`.
+- A service can't see or change the cluster, unless you give it [the API](api.md) with `api`.
+- Services can't gain privileges after they start, and run without the `NET_RAW`, `MKNOD` and `AUDIT_WRITE` capabilities.
 
-Your services can't gain privileges after they start, and they run without the `NET_RAW`, `MKNOD` and `AUDIT_WRITE` capabilities. To take away the rest as well, list only the ones it needs, or none at all:
+To take away the other capabilities too, list only the ones it needs:
 
 ```toml
 capabilities = ["NET_BIND_SERVICE"]
@@ -346,7 +374,14 @@ Most programs are fine with `capabilities = []`. If one won't start that way, it
 
 ## Logs
 
-The cluster keeps seven days of logs from every service, with copies on other servers, so you can still read them when a server is down or a container has been replaced. Each server gives them at most 4 GB, and the oldest go first. You can change both in the cluster's file:
+Read them under Logs on a service's page in Deploy, or from your computer:
+
+```sh
+inn os logs api -f
+inn os logs api --since 1h
+```
+
+The cluster keeps seven days of logs, up to 4 GB on each server. Other servers have copies, so you can read them even when a server is down. You can change both limits in the cluster's file:
 
 ```toml
 [logs]
@@ -354,18 +389,11 @@ keep = "30d"
 space = "20g"
 ```
 
-`keep` can be up to 90 days. `space` includes the copies a server holds for others.
-
-Open a service in Deploy and look under Logs, or follow along from your computer:
-
-```sh
-inn os logs api -f
-inn os logs api --since 1h
-```
+`keep` can be up to 90 days. `space` includes the copies a server holds for others, and the oldest logs go first.
 
 ### Sending them somewhere else
 
-The cluster can also send every new line to a log service that takes OpenTelemetry over HTTP, which most of them do:
+The cluster can send every new line to a log service that takes OpenTelemetry over HTTP:
 
 ```toml
 [logs.send]
@@ -373,6 +401,6 @@ url = "https://logs.example.com/v1/logs"
 headers = { Authorization = "Bearer ${LOGS_TOKEN}" }
 ```
 
-Use the full address, including the path, and put the token in the server vault. Each line arrives with the names of its service, project, container and server.
+Use the full address, including the path, and put the token in the server vault. Each line says which service, project, container and server it's from.
 
-If the log service is down, each server continues from where it stopped once it's back, as long as the lines are still kept. You get an [alert](alerts.md) after ten minutes of trouble.
+If the log service is down, sending continues from where it stopped once it's back, as long as the lines are still kept. You get an [alert](alerts.md) after ten minutes.

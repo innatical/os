@@ -1,8 +1,8 @@
 # The cluster API
 
-A service or a script can look at your cluster and change it over a small HTTP API. Use it to build what your team needs on top of innaticalOS, like a page that shows every deploy, or a worker that starts jobs.
+A service or a script can see and change your cluster over a small HTTP API. Use it to build your own tools, like a page that shows every deploy or a worker that starts jobs.
 
-This API only changes by adding to it. New fields and new kinds of events can appear at any time, so ignore the ones you don't know.
+New fields and new kinds of events can appear at any time, so ignore the ones you don't know. Nothing is taken away.
 
 ## From a service
 
@@ -15,7 +15,7 @@ port = 3000
 api = ["see", "logs"]
 ```
 
-It then gets two environment variables. `INNOS_API_URL` is the address of the API, and `INNOS_TOKEN` is a token that only works for this service:
+It then gets the API's address in `INNOS_API_URL` and a token of its own in `INNOS_TOKEN`:
 
 ```sh
 curl -H "Authorization: Bearer $INNOS_TOKEN" "$INNOS_API_URL/services"
@@ -28,9 +28,12 @@ curl -H "Authorization: Bearer $INNOS_TOKEN" "$INNOS_API_URL/services"
 | `operate` | Restarting services, and starting and stopping jobs |
 | `deploy` | Deploying a project |
 
-Give a service as little as it needs. To keep it to one project, write `api = { allow = ["deploy"], project = "shop" }`. Jobs can have `api` too, and a job made with `from` gets the same as its service.
+Give a service as little as it needs.
 
-The token stops working as soon as you take `api` out of the file. It only works on the service network, so it's no use to anyone outside the cluster. If one leaks, delete `INNOS_API_KEY` from the server vault. Every service with `api` is then restarted with a new token.
+- To keep it to one project, write `api = { allow = ["deploy"], project = "shop" }`.
+- Jobs can have `api` too. A job made with `from` gets the same as its service.
+- The token only works inside the cluster, and stops working when you take `api` out of the file.
+- **If a token leaks,** delete `INNOS_API_KEY` from the server vault. Every service with `api` restarts with a new one.
 
 ### In a project
 
@@ -71,8 +74,8 @@ curl -H "Authorization: Bearer <token>" https://<server>/api/v1/services
 | `PUT /v1/projects/{project}` | Deploys a project |
 | `GET /v1/events` | Reads [what happens](events.md) |
 
-`INNOS_API_URL` already ends in `/v1`, so inside the cluster you add only what comes after it. A service in a project goes by its full name, like `shop-api`.
+- `INNOS_API_URL` already ends in `/v1`, so add only what comes after it.
+- A service in a project goes by its full name, like `shop-api`.
+- Errors have an error status and look like `{"error": "job_not_found"}`, sometimes with a `detail`.
 
 Every server describes the whole API at `/api/v1/openapi.json`, which most languages can turn into a client.
-
-When something goes wrong, you get an error status and `{"error": "job_not_found"}`. Sometimes there's a `detail` with more to read.

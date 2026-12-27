@@ -1,6 +1,6 @@
 # Moving from Kubernetes
 
-If you know Kubernetes, you already know most of what a [cluster](clusters.md) does here. The difference is that you describe a service once, in one section of a [deploy file](deploy-file.md), and the cluster works out the rest.
+A [cluster](clusters.md) here does most of what Kubernetes does. You describe each service once, in one section of a [deploy file](deploy-file.md), and the cluster works out the rest.
 
 ## One service, side by side
 
@@ -153,12 +153,12 @@ And the commands you use most:
 
 ## What works differently
 
-- **A service is usually one container.** You may not need your sidecars anymore, because logs, certificates and database connections are looked after for you. For the ones you do, add them [next to each copy](deploy-file.md#several-containers-in-one-service).
-- **Databases are built in.** With `copies = 2`, a [standby](databases.md#a-standby) on another server has a live copy of everything. If the main server is lost, the standby takes over in about eight seconds, without going back to a backup.
-- **Ordinary volumes live on one server.** This is about files that your own services save. If that server is lost, the service comes back from its latest backup. For anything that can't lose its last few hours, use a [cloud disk](deploy-file.md#cloud-disks), or keep it in a database with a standby.
-- **Services can be updated without a policy.** New copies start before old ones stop, so there's no disruption budget to write.
+- **You may not need sidecars.** Logs, certificates and database connections are looked after for you. You can still add others [next to each copy](deploy-file.md#several-containers-in-one-service).
+- **Databases are built in.** With `copies = 2`, a [standby](databases.md#a-standby) takes over in about eight seconds if the main server is lost.
+- **Ordinary volumes live on one server.** If it's lost, the service comes back from its latest backup. If you can't lose the last few hours, use a [cloud disk](deploy-file.md#cloud-disks) or a database with a standby.
+- **There's no disruption budget to write.** New copies start before old ones stop.
 - **Names work like in a namespace.** Two [projects](projects.md#names) can both have a service called `api`, and each reaches its own.
-- **There are no custom resources.** The deploy file is all there is to learn. If you wrote a controller of your own, it can be an ordinary service that uses [the API](api.md).
+- **There are no custom resources.** A controller of your own can be an ordinary service that uses [the API](api.md).
 
 ## Moving over
 
@@ -167,7 +167,7 @@ You can move one service at a time, and the old cluster keeps running until you'
 1. [Start a cluster](clusters.md#starting-one) with three servers.
 2. Write the deploy file, and check it with `inn os deploy plan`.
 3. Add each secret with `inn os secrets set`.
-4. Move the data. Postgres can be [copied while it's in use](moving-postgres.md), and the last step there is a switch that takes a few seconds. For files, stop the old service and copy them into the new one:
+4. Move the data. Postgres can be [copied while it's in use](moving-postgres.md). For files, stop the old service and copy them into the new one:
 
    ```sh
    kubectl exec files-0 -- tar -C /data -c . | inn os exec files -- tar -C /data -x

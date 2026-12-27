@@ -1,27 +1,29 @@
 # Wi-Fi, sound and devices
 
-The quickest way to most of this is control center, which opens from the logo in the top left corner. Settings has the details.
+Control center has the quick switches. Click the logo in the top left corner to open it.
 
 ## Wi-Fi
 
-Pick your network in **Settings > Wi-Fi and network** and enter its password. The computer joins it by itself after that. If a network cable is plugged in, it needs no setting up.
+Pick your network in **Settings > Wi-Fi and network** and enter its password. The computer remembers it. A network cable needs no setting up.
 
 ## Bluetooth
 
-Put the headphones, mouse or keyboard in pairing mode first. That usually means holding a button until a light blinks. Then open **Settings > Bluetooth** and choose it under **Nearby devices**. If it doesn't appear, it has probably stopped waiting, so put it in pairing mode again.
+1. Put the device in pairing mode, usually by holding a button until a light blinks.
+2. Open **Settings > Bluetooth** and choose it under **Nearby devices**.
+
+If it doesn't appear, put it in pairing mode again.
 
 ## Sound
 
-**Settings > Sound** picks which speakers and microphone to use. If you can't hear anything, check there first, because a display plugged in over HDMI often counts as a speaker.
+Choose your speakers and microphone in **Settings > Sound**. If you can't hear anything, look there first, because a display can count as a speaker.
 
-You can turn the microphone off from control center when you don't want to be heard.
+You can turn the microphone off in control center.
 
 ## Mouse, trackpad and keyboard
 
-**Settings > Mouse and trackpad** has the pointer's speed, which way scrolling goes, and whether tapping the trackpad counts as a click.
-
-**Settings > Keyboard** has the layout. There's a box to type in, so you can check that the keys do what they say.
+- **Settings > Mouse and trackpad** has the pointer speed, scroll direction and tap to click.
+- **Settings > Keyboard** has the layout, with a box to try it in.
 
 ## Battery
 
-**Settings > Power** shows how long the battery needs until it's full, and the percentage is in control center.
+Control center shows the percentage. **Settings > Power** shows how long until it's full.

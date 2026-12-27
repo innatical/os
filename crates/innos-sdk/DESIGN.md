@@ -4,9 +4,15 @@ This is the plan the SDK follows, and it changes as apps find gaps in it.
 
 ## How an app is built
 
-A native app is a WebAssembly component with a manifest (`innapp.toml`), and it can add a container called a daemon. The OS runs the component with wasmtime, which can only reach what the OS gives it, and calls into it to draw screens and widgets, handle input, answer searches and run timers. The daemon is for work a component can't do, like heavy processing or existing Linux software.
+| Part | What it is |
+| --- | --- |
+| Component | The app itself, a WebAssembly component that the OS runs with wasmtime. It can only reach what the OS gives it |
+| Manifest | `innapp.toml`, with its name, permissions, settings, widgets and actions |
+| Daemon | An optional container, for work a component can't do, like heavy processing or existing Linux software |
 
-The interface is written in WIT (`wit/`), so any language with component tooling works, and Rust gets the `innos-sdk` crate on top. Store apps that are plain Docker apps keep working as they are.
+The OS calls into the component to draw screens and widgets, handle input, answer searches and run timers.
+
+The interface is written in WIT (`wit/`), so any language with component tooling works. Rust gets the `innos-sdk` crate on top. Store apps that are plain Docker apps keep working as they are.
 
 ## Manifest
 
@@ -48,9 +54,11 @@ memory_mb = 512
 network = []
 ```
 
-`icon` must be a square PNG or WebP of at least 256 pixels. With `icon_style = "full"`, the default, the desktop shows the artwork on a plain tile. With `"glyph"`, it uses only the icon's transparency to draw the symbol over the middle 60% of a system tile, tinted with the person's accent or `hue`, so the icon should have no background or padding.
-
-Actions, up to six, appear when someone right-clicks or long-presses the icon. Permissions are shown at install, and an update can't widen them without asking again.
+- `icon` is a square PNG or WebP of at least 256 pixels.
+- `icon_style = "full"`, the default, shows the artwork on a plain tile.
+- `icon_style = "glyph"` draws the icon's transparency as a symbol over the middle 60% of a system tile, tinted with the person's accent or `hue`. Leave out the background and padding.
+- `actions`, up to six, appear when someone right-clicks or long-presses the icon.
+- `permissions` are shown at install, and an update can't widen them without asking again.
 
 ## What the OS gives an app
 
@@ -79,7 +87,9 @@ Actions, up to six, appear when someone right-clicks or long-presses the icon. P
 
 ## UI
 
-Apps return a tree of nodes instead of HTML (see `wit/ui.wit`), and the desktop draws it with its own components, so every app looks like part of the OS and no app code runs on the desktop's address. Screens are stateless, because the OS sends the route and the app's last state and gets the next tree back. Widgets are smaller trees with a refresh interval.
+Apps return a tree of nodes instead of HTML (see `wit/ui.wit`), and the desktop draws it with its own components. Every app looks like part of the OS, and no app code runs on the desktop's address.
+
+Screens are stateless. The OS sends the route and the app's last state, and gets the next tree back. Widgets are smaller trees with a refresh interval.
 
 Some nodes are worth knowing about:
 
@@ -90,11 +100,25 @@ Some nodes are worth knowing about:
 - Icons are either an OS `symbol` from Font Awesome Free or an `image`.
 - `markdown` only opens web and mail links.
 
-Each screen also returns `chrome` for its window. `title-style` picks a large title that shrinks on scroll or a small one, `tint` colors the area behind the large title, `toolbar-start` and `toolbar-end` hold buttons, and `sidebar` lists items that turn into tabs on narrow windows. `accent` colors buttons, selection and focus rings.
+Each screen also returns `chrome` for its window:
+
+| Field | What it does |
+| --- | --- |
+| `title-style` | Picks a large title that shrinks on scroll, or a small one |
+| `tint` | Colors the area behind the large title |
+| `accent` | Colors buttons, selection and focus rings |
+| `toolbar-start`, `toolbar-end` | Hold buttons |
+| `sidebar` | Lists items that turn into tabs on narrow windows |
 
 ## Daemons
 
-The component calls its daemon with `daemon.call` over a private channel, and the daemon has no published ports. On the same channel, the daemon can message the component (`events.on-daemon`), refresh widgets and send notifications. With `run = "on-demand"` it stops after `idle_stop_minutes` without calls, while `"always"` keeps it running and needs approval at install. It has no network unless `network` lists sites or `["internet"]`, and its volumes are backed up with the app. The `innos-daemon` crate helps in Rust, though anything that speaks HTTP over a Unix socket works.
+The component calls its daemon with `daemon.call` over a private channel. On the same channel, the daemon can message the component (`events.on-daemon`), refresh widgets and send notifications.
+
+- **Running:** `run = "on-demand"` stops it after `idle_stop_minutes` without calls. `"always"` keeps it running and needs approval at install.
+- **Network:** it has none unless `network` lists sites or `["internet"]`, and it never has published ports.
+- **Data:** its volumes are backed up with the app.
+
+The `innos-daemon` crate helps in Rust, though anything that speaks HTTP over a Unix socket works.
 
 ## Versions
 
@@ -110,7 +134,11 @@ inn os sdk login https://adam.innatical.cloud
 inn os sdk push
 ```
 
-`inn os sdk build` makes an `.inapp` file, which is a gzipped tar of `innapp.toml`, `app.wasm` and the icon. You can also install one from Settings > Developer, where you make the token the tool signs in with. A token can only install and remove native apps. A new version replaces the old one only once it loads, and the data in `native-data/` survives updates.
+Make the token for `login` in Settings > Developer. It can only install and remove native apps.
+
+`inn os sdk build` makes an `.inapp` file, a gzipped tar of `innapp.toml`, `app.wasm` and the icon. You can install one from Settings > Developer too.
+
+A new version replaces the old one only once it loads. The data in `native-data/` survives updates.
 
 ## Built-in apps
 

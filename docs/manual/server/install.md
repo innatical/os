@@ -1,25 +1,30 @@
 # Installing on a server
 
-innaticalOS installs on top of the Linux you already have. It needs a 64-bit machine with systemd, either x86 or ARM. It uses Docker, and adds it on most common distributions if it isn't there.
+innaticalOS installs on top of the Linux you already have. You need a 64-bit x86 or ARM machine with systemd. Docker is added for you on most common distributions.
 
-```sh
-curl -fsSL https://innatical.cloud/install | sudo sh
-sudo inn os setup
-```
+1. Run this on the server. The second command prints a code.
 
-The second command prints a code. Open `http://<your server>:8090`, enter the code, and choose how you'll reach the server:
+   ```sh
+   curl -fsSL https://innatical.cloud/install | sudo sh
+   sudo inn os setup
+   ```
 
-- **Use innaticalCloud** gives the server an address that works from anywhere, and you sign in with your innaticalID.
-- **Set it up on your own** keeps it on your network, with a username and password.
-- **Join a cluster** links it to servers you already run.
+2. Open `http://<your server>:8090` and enter the code.
+3. Choose how you'll reach the server:
 
-You can change your mind about the first two later, and [Reaching your server](reaching.md) compares them.
+| Choice | What you get |
+| --- | --- |
+| **Use innaticalCloud** | An address that works from anywhere. You sign in with your innaticalID |
+| **Set it up on your own** | A server on your own network, with a username and password |
+| **Join a cluster** | A link to servers you already run |
 
-If the page doesn't load, a firewall is the usual reason. The installer tells you which command opens the port when it finds one.
+You can switch between the first two later. [Reaching your server](reaching.md) compares them.
+
+If the page doesn't load, a firewall is probably blocking port 8090. The installer shows the command that opens it when it finds one.
 
 ## On your own
 
-Your browser will warn you the first time, because the server made its own certificate and nobody else has vouched for it. That's expected, but check that you're talking to your own server before you type a password. Run this on the server and compare the result with the SHA-256 fingerprint your browser shows:
+Your browser warns you the first time, because the server made its own certificate. Before you type a password, check that it's really your server. Run this on it, and compare the result with the SHA-256 fingerprint in your browser:
 
 ```sh
 sudo inn os fingerprint
@@ -27,16 +32,16 @@ sudo inn os fingerprint
 
 ## From your own computer, over ssh
 
-If you can ssh into the server, you don't have to open any ports. Install `inn` on your computer, then let it do the rest:
+This way you don't have to open any ports. Run it on your computer:
 
 ```sh
 curl -fsSL https://innatical.cloud/install | sh -s -- --client
 inn os install user@server
 ```
 
-It installs innaticalOS and opens the setup page through an ssh tunnel. If you close the page too early, `inn os setup user@server` opens it again.
+It installs innaticalOS and opens the setup page through ssh. To open that page again, run `inn os setup user@server`.
 
-A server that can't download releases can be sent one with `--archive <file>`.
+If the server can't download releases, send it one with `--archive <file>`.
 
 ## Updating
 
@@ -47,8 +52,10 @@ sudo inn os update            # on the server
 inn os update user@server     # from your computer
 ```
 
-If the new version doesn't start, the previous one comes back by itself. `--version <version>` picks a particular release, and `--beta` includes unfinished ones.
+If the new version doesn't start, the previous one comes back by itself.
 
-Going back to an older version needs `--force`, and it may not work, because the newer version could have changed its database in ways the old one doesn't understand. Make a backup first.
+- `--version <version>` picks a release.
+- `--beta` includes unfinished ones.
+- `--force` lets you go back to an older version. Make a backup first, because the older version may not understand the newer one's data.
 
-Updating innaticalOS is separate from updating the Linux underneath it, which it can also [take care of](updates.md).
+The Linux underneath has [updates of its own](updates.md).

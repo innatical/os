@@ -1,26 +1,32 @@
 # Backups
 
-innaticalOS backs up every service once a day without being asked. That covers mistakes and bad updates. It doesn't cover losing the server, so the most useful thing you can do on this page is connect a bucket.
+Every service is backed up once a day by itself. That covers mistakes and bad updates, but not losing the server. **For that, [connect a bucket](#sending-them-somewhere-else).**
 
 ![This server's backups undo a mistake, other servers cover losing one, and a bucket covers losing everything](../images/backups.webp)
 
 ## What you have already
 
-Backups run in the three hours from 3am UTC. A service pauses for a moment while its data is copied, and a database keeps running. Each backup only stores what changed since the last one.
+| | By default |
+| --- | --- |
+| When | Between 3am and 6am UTC, and before every update and restore |
+| Kept | The newest from each of the last 24 hours, 7 days, 4 weeks and 3 months |
+| While it runs | A service pauses for a moment, and a database keeps running |
+| In a cluster | Other servers get copies too |
 
-You keep the newest from each of the last 24 hours, 7 days, 4 weeks and 3 months. **Settings > Backups** changes how often they run, when, and how many to keep. There's also a backup before every update and before every restore.
+You can change the schedule and how many to keep in **Settings > Backups**.
 
 ![The backup schedule in Settings, with how often backups run and when they start](../images/server-backups.webp)
 
-In a cluster, copies go to other servers as well.
+**These aren't backed up:**
 
-Files in people's home folders aren't part of this. For services you [brought in from Docker Compose](services.md), backups include folders they use inside their own project folder, but not folders from elsewhere on the server, such as a media library.
+- files in people's home folders
+- folders outside the project folder of a service you [brought in from Docker Compose](services.md#bringing-in-what-you-already-run), like a media library.
 
 ## Restoring
 
-Pick a backup in **Settings > Backups** and restore it. The service goes back to how it was then, and whatever has changed since is replaced. How it is now is saved first, so you can undo it.
+Pick a backup in **Settings > Backups** and restore it. The service goes back to how it was then. How it is now is saved first, so you can undo it.
 
-Postgres and MySQL databases can go back to any second in the last 7 days. That's the one you want after a bad migration, because you can pick the moment just before it ran. Open the database in Deploy, or run:
+Postgres and MySQL databases can go back to any second in the last 7 days, like just before a bad migration. Open the database in Deploy, or run:
 
 ```sh
 inn os db rewind main --to "2026-12-21 10:00"
@@ -30,36 +36,42 @@ Redis databases can only go back to a backup.
 
 ## Sending them somewhere else
 
-Under **Offsite backups**, choose your storage provider and enter a bucket and its access keys. Amazon S3, Cloudflare R2, DigitalOcean Spaces, Backblaze B2 and anything else that speaks S3 will do.
+1. Under **Offsite backups**, choose your storage provider. Anything that speaks S3 works, like Amazon S3, Cloudflare R2 or Backblaze B2.
+2. Enter a bucket and its access keys.
+3. Save the **recovery key** you're shown somewhere that isn't the server.
 
-From then on, backups go to the bucket as soon as they're made, and databases send their changes every minute. The bucket keeps more history too, with 30 days, 12 weeks and 12 months, and databases can go back to any point in the last 14 days.
+**Without the recovery key, the backups can't be opened**, not even by you. Everything is encrypted before it leaves the server.
 
-Everything is encrypted before it leaves the server. When you connect the bucket, you're shown a **recovery key**. Save it somewhere that isn't the server. The bucket is useless without it, which is the point, and that's just as true for you.
+Backups then go to the bucket as soon as they're made, and databases send their changes every minute. The bucket keeps 30 days, 12 weeks and 12 months, and databases can go back to any point in the last 14 days.
 
 ## If you lose everything
 
-Install innaticalOS on a new server and open **Settings > Backups**. Connect the same bucket with its access keys and your recovery key. Then choose how much you want back.
+1. Install innaticalOS on a new server.
+2. Open **Settings > Backups** and connect the same bucket with your recovery key.
+3. Choose **Bring back a cluster** for everything, or **Restore from the bucket** for single services.
 
-**Bring back a cluster** brings back all of it. The bucket has a copy of your people, roles, secrets, developer tokens, certificates and deploy file, saved within about a minute of a change. They come back first, then the data of every service, and then everything is started. Databases come back with the last changes that reached the bucket. The new cluster can have more or fewer servers than the old one, but add them before you start, and don't deploy anything yourself first.
+To bring back a whole cluster, add all its servers first and don't deploy anything yourself. It can have more or fewer servers than before.
 
-You keep the password you just set. Everyone else signs in with the one they had. If a service's data can't be restored, nothing is started, and you can try again or go on without that data.
-
-From the [command line](command-line.md) it looks like this:
+It comes back with its people, roles, secrets, developer tokens, certificates, deploy file and data, up to about the last minute. You keep the password you just set, and everyone else has their old one. If some data can't be restored, nothing starts until you try again or go on without it.
 
 ```sh
 inn os backups offsite clusters
 inn os backups offsite restore-cluster
 ```
 
-Some things belong to the old servers, so you set them up again: the link to innaticalCloud, Tailscale, which servers are entries, server labels, synced folders and people's home folders. The audit log isn't in the copy. Data on [cloud disks](deploy-file.md#cloud-disks) isn't restored from the bucket, because those disks outlive your servers and are attached again.
+You set these up again yourself:
 
-**Restore from the bucket** only brings back services. You can restore them one at a time or choose **Restore everything missing**.
+- the link to innaticalCloud, and Tailscale
+- which servers are entries, and server labels
+- synced folders and people's home folders.
 
-Try this once before you need it, on any spare machine. Restore a single service, look at it, and delete it again. It takes a few minutes, and afterwards you'll know that your recovery key is the right one.
+The audit log is lost. [Cloud disks](deploy-file.md#cloud-disks) aren't restored from the bucket, because they outlive your servers and are attached again.
+
+**Try it once before you need it.** Restore one service on a spare machine and delete it again. That proves your recovery key is the right one.
 
 ## In the deploy file
 
-A service or database in the [deploy file](deploy-file.md) can set its own:
+A service or database in the [deploy file](deploy-file.md) can have its own schedule:
 
 ```toml
 [databases.main.backups]
@@ -81,4 +93,7 @@ rewind = "7d"
 
 Whatever you leave out keeps its default. Settings shows these backups but can't change them.
 
-A long `rewind` on a busy Postgres database takes a lot of disk, because every change is kept, and saved at least once a minute. If you have a bucket, keep a short `rewind` on the server and a long one in the bucket. You can also save changes less often with `settings = { archive_timeout = "5min" }`, but if you lose every server you'd then lose up to five minutes of changes instead of one.
+A long `rewind` on a busy Postgres database takes a lot of disk. You can save space in two ways:
+
+- Keep a short `rewind` on the server and a long one in the bucket.
+- Save changes less often with `settings = { archive_timeout = "5min" }`. If you lose every server, you then lose up to five minutes of changes instead of one.

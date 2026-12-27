@@ -1,6 +1,6 @@
 # The config file
 
-Almost everything is in Settings. The few things a server has to know before it can show you Settings go in `/etc/innos/config.json`. The file is optional, and so is everything in it.
+Almost everything is in Settings. What a server has to know before that goes in `/etc/innos/config.json`. The file and everything in it are optional.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -22,4 +22,4 @@ Restart innaticalOS after you change the file:
 sudo systemctl restart innos
 ```
 
-A name it doesn't recognize stops it from starting, so a typo can't go unnoticed. If it won't start, `journalctl -u innos` says which one.
+**A typo in a setting's name stops it from starting.** `journalctl -u innos` says which one it is.

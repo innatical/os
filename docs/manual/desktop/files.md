@@ -1,16 +1,14 @@
 # Files
 
-Your home folder is where you'll spend most of your time. It's at the top of the sidebar under Favorites, and you can drag other folders there to keep them close. Drives show up under Places when they're connected.
+Your home folder is at the top of the sidebar, under Favorites. Drag other folders there to keep them close. Connected drives show up under Places.
 
 ![The Files window, with favorites and places in the sidebar and the home folder open](../images/desktop-files.webp)
 
 ## Moving things around
 
-Drag files onto a folder to move them, or hold <kbd>Alt</kbd> while you let go to copy them instead. If something with the same name is already there, Files asks whether to replace it, keep both or skip it.
-
-<kbd>Space</kbd> or <kbd>Enter</kbd> opens the file you've selected. Right-click for everything else, like renaming and duplicating.
-
-To keep a file or folder within reach, drag it onto the dock or the home screen. You can also right-click it and choose **Pin to dock** or **Add to home screen**. The file itself stays in its folder.
+- Drag files onto a folder to move them. Hold <kbd>Alt</kbd> as you let go to copy them instead.
+- Press <kbd>Space</kbd> or <kbd>Enter</kbd> to open the file you've selected.
+- Right-click for everything else, like **Pin to dock** and **Add to home screen**.
 
 | Press | To |
 | --- | --- |
@@ -24,12 +22,12 @@ To keep a file or folder within reach, drag it onto the dock or the home screen.
 
 ## Getting something back
 
-Deleted files wait in the **Trash** for 30 days. Open it, right-click the file and choose **Put back**, and it returns to the folder it came from. After 30 days, or when you empty the trash yourself, it's gone for good.
+Deleted files stay in the **Trash** for 30 days. Right-click one and choose **Put back** to return it to its folder.
 
-The trash is not a backup. If the computer is lost or the disk fails, everything in it goes too, so keep a second copy of anything you couldn't replace.
+The trash is not a backup, so keep a second copy somewhere else of anything you couldn't replace.
 
 ## Hidden and system files
 
-Names that start with a dot are hidden, because they're mostly settings that apps keep for themselves. Right-click an empty spot and choose **Show hidden files** if you need them.
+Names that start with a dot are hidden, because they're mostly app settings. Right-click an empty spot and choose **Show hidden files** to see them.
 
-Administrators can also open the rest of the computer under **Machine**. Files checks with you first, because changing the wrong file there can stop the computer from starting.
+Administrators can open the rest of the computer under **Machine**. Changing the wrong file there can stop the computer from starting.

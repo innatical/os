@@ -4,25 +4,30 @@ Open **Settings > People** to let someone else use the server.
 
 ![People in Settings, with an owner, an admin and a standard user](../images/server-people.webp)
 
-On a server with its own accounts, choose **Add person** and give them a username and a password of at least 12 characters. On a server that uses innaticalCloud, choose **Invite person** and enter their email. They sign in with their innaticalID, or make one with that email.
+- **With the server's own accounts,** choose **Add person** and give them a username and a password of at least 12 characters.
+- **With innaticalCloud,** choose **Invite person** and enter their email. They sign in with their innaticalID.
 
 ## Account types
 
-- **Standard** is for someone who uses the server. They get a desktop, files and an account on the server underneath, and can open the services you share with them. They can't install, change or remove anything.
-- **Limited** is for someone who only works on what you deploy. They have no desktop, files or terminal, and see nothing until you give them a role.
-- **Admin** can do everything. An admin can run any container and any command as root, so it's the same as giving someone the root password.
+| Type | What they can do |
+| --- | --- |
+| **Standard** | Use a desktop, their own files and the services you share with them. They can't install or change anything |
+| **Limited** | Only what their roles allow. They have no desktop, files or terminal |
+| **Admin** | Everything, including any command as root. Treat it like the root password |
 
 ## Roles
 
-Roles let someone who isn't an admin work on the cluster. Choose **Roles** next to their name, then pick a role and whether it counts for the whole cluster or for one [project](projects.md). Someone can have several.
+Roles let someone who isn't an admin work on the whole cluster or on one [project](projects.md). Choose **Roles** next to their name. Someone can have several.
 
-- **viewer** sees everything and reads logs.
-- **developer** can also deploy, restart services and set secrets, but not read the secrets back.
-- **operator** runs the cluster day to day. That includes databases, backups, commands in services, traffic and updates.
+| Role | What it allows |
+| --- | --- |
+| **viewer** | Seeing everything and reading logs |
+| **developer** | Also deploying, restarting services and setting secrets, but not reading them back |
+| **operator** | Running the cluster day to day, with databases, backups, commands in services, traffic and updates |
 
-Someone with a role in one project only sees that project's services, deploys, secrets and backups. Managing traffic, servers, people and the audit log always counts for the whole cluster.
+With a role in one project, someone only sees that project. Traffic, servers, people and the audit log always need a role for the whole cluster.
 
-To make your own role, choose **New role** and tick what it allows. Changing a role changes it right away for everyone who has it.
+To make your own, choose **New role** and tick what it allows. Changes reach everyone who has the role right away.
 
 ```sh
 inn os people add grace --role developer --project shop
@@ -30,34 +35,37 @@ inn os people role grace viewer
 inn os roles save release-manager --allow logs,deploy,operate
 ```
 
-Two roles give more than their names suggest:
+**Be careful with deploying.**
 
-- Someone who can deploy to the whole cluster can deploy any container there, so only give that to people you'd nearly trust as an admin.
-- Someone who can deploy a project can deploy code that prints the project's secrets, even if they can't read them any other way.
+- Someone who can deploy to the whole cluster can run any container, which is close to being an admin.
+- Someone who can deploy a project can also get at its secrets, by deploying code that prints them.
 
 Someone who can manage people can only give out roles they have themselves, and can't change admins.
 
 ## Organizations
 
-If the server belongs to an innaticalCloud organization, you can give roles to a whole team at once. **Settings > People** lists the organization's roles. Choose **Roles** next to one, and everyone who has it on innaticalCloud gets what you pick, on top of any roles of their own.
+If the server belongs to an innaticalCloud organization, you can give roles to a whole team. Choose **Roles** next to one of the organization's roles in **Settings > People**.
 
 ```sh
 inn os roles organization
 inn os roles give Backend developer --project shop
 ```
 
-The organization decides who can open the server, with its **Use servers** and **Administer servers** permissions. Someone who can administer servers is an admin here, so roles don't change anything for them. Everyone else gets a standard account the first time they sign in, which you can change to limited.
+The organization decides who can open the server:
 
-When someone gets a role on innaticalCloud, they have it here the next time they sign in. The server also checks every 15 minutes. If someone lost a role or left the organization by then, the server takes back what it gave them, and signs them out if they can't open the server anymore. On a server with its own accounts, their account stays until you remove it.
+- **Use servers** gives someone a standard account the first time they sign in. You can change it to limited.
+- **Administer servers** makes them an admin here.
 
-Anyone who can give out a role on innaticalCloud can give people what it allows here, so keep that in mind before you connect it to a powerful role.
+New roles count from the next sign-in. The server checks every 15 minutes for roles that were taken away, and signs out anyone who can't open it anymore. On a server with its own accounts, their account stays until you remove it.
+
+Anyone who can give out a role on innaticalCloud also gives out what you've connected to it here.
 
 ## The audit log
 
-**Settings > Audit log** shows who changed something, what it was, when, and where they connected from. It also lists sign-ins, refused attempts, and every time someone read a password. Developer tokens are listed by name.
+**Settings > Audit log** and `inn os audit` show who changed what, when and from where. They include sign-ins, refused attempts and every time someone read a password.
 
-Each server keeps its own entries for 90 days, and the page puts them together. `inn os audit` prints the same list. An admin can run commands as root, so the log won't stop one who wants to hide something.
+Entries are kept for 90 days. The log can't stop an admin who wants to hide something, because they can run commands as root.
 
 ## Removing someone
 
-They lose access right away. Their account and files stay on the server in case you need something from them.
+They lose access right away. Their account and files stay on the server.

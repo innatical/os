@@ -1,6 +1,6 @@
 # Cloud access without keys
 
-A service that uses AWS, Google Cloud or Azure doesn't need a key saved anywhere. Your cluster can vouch for it instead. The service gets a token that says who it is and only works for an hour, and the cloud swaps it for access to the things you allow.
+A service can use AWS, Google Cloud or Azure without a saved key. Your cluster gives it a token that says who it is and works for an hour, and the cloud swaps that for the access you allow.
 
 ## Give the cluster an address
 
@@ -11,20 +11,20 @@ The cloud needs somewhere to check the tokens. Pick a domain that no service use
 domain = "id.example.com"
 ```
 
-innaticalOS gets a certificate for it and answers there with the public half of its key. There's nothing secret at that address. The cluster makes a new key every 90 days, and clouds pick it up by themselves.
+innaticalOS answers there with its public key, so nothing secret is at that address.
 
-Choose a domain you'll keep. If it changes, every cloud has to be set up again.
+Choose a domain you'll keep. If it changes, you have to set up every cloud again.
 
 ## Who a service is
 
-Every token names one service. You use that name when you tell the cloud who gets in:
+Use this name when you tell the cloud who gets in:
 
 | Where the service is | Its name |
 | --- | --- |
 | `web` in the project `shop` | `project:shop:web` |
 | `web` in the cluster's own file | `cluster:web` |
 
-A project can't pretend to be another one, because innaticalOS writes the name. Check the whole name in the cloud's rules, and not only that the token came from your cluster.
+**Always check the whole name in the cloud's rules.** If you only check that the token came from your cluster, every service gets in.
 
 ## AWS
 
@@ -64,7 +64,7 @@ client = "66666666-7777-8888-9999-000000000000"
 
 ## In your program
 
-The clouds' own libraries find all of this by themselves, so there's nothing to change if you use one. The tokens are files in `/run/innos/identity`, and innaticalOS replaces them long before they run out. A program that reads them itself should read the file again each time.
+The clouds' own libraries find the tokens by themselves. If your program reads them itself, they're in `/run/innos/identity`. Read the file again each time, because it's replaced before it runs out.
 
 [Jobs](jobs.md) can use `identity` too. A job that starts `from` a service gets that service's settings, but its tokens carry the job's own name.
 
@@ -76,4 +76,4 @@ Set `audience` to who the token is for:
 identity = { audience = "https://vault.example.com" }
 ```
 
-The token is in the file that `INNOS_IDENTITY_TOKEN_FILE` names. Whoever receives it can check it with the keys at your domain, as long as they also check the audience and the name.
+The token is in the file that `INNOS_IDENTITY_TOKEN_FILE` names. Whoever receives it checks it with the keys at your domain, and has to check the audience and the name too.

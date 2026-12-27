@@ -1,6 +1,9 @@
 # Developing innaticalOS
 
-innaticalOS is one repository with two products in it. A server is the `innos` binary on somebody's Linux machine. A desktop is a whole system image with its own compositor. They share a core library and the same interface, which runs natively on the desktop and in the browser on a server.
+This repository has two products in it:
+
+- **The server** is the `innos` binary on somebody's Linux machine. Its interface runs in the browser.
+- **The desktop** is a whole system image with its own compositor. The same interface runs natively.
 
 ## Where things are
 
@@ -40,22 +43,21 @@ Two dependencies are patched, and cargo can't build without the patched copies.
 | `just base2histogram` | `.base2histogram`, a library openraft uses | The root workspace |
 | `just smithay` | `.smithay` | The compositor |
 
-Run them once, and again when their patches change. In both, every patch is one commit. To change one, commit in that folder and run `just base2histogram-save` or `just smithay-save`, which writes each commit back to `patches/`. Saving refuses to run while there are uncommitted edits. The gpui patches work the same way in the ui repo.
+Run them once, and again when their patches change.
+
+To change a patch, commit in that folder and run `just base2histogram-save` or `just smithay-save`. That writes each commit back to `patches/` as one patch, and refuses to run while there are uncommitted edits. The gpui patches work the same way in the ui repo.
 
 ## Building
 
-You need stable Rust.
+You need stable Rust. Run `just base2histogram` first.
 
-```sh
-just base2histogram
-cargo build --release --locked
-```
+| Command | What it builds |
+| --- | --- |
+| `cargo build --release --locked` | The server, at `target/release/innos` |
+| `cargo build -p innos-desktop --bin innos` | The desktop's version of the same service. It leaves out clustering, services, deploys, file sharing and the innaticalCloud link |
+| `cargo build -p innos-cli` | `inn` |
 
-That gives you the server at `target/release/innos`.
-
-`cargo build -p innos-desktop --bin innos` builds the desktop's version of the same service. It leaves out clustering, services, deploys, file sharing and the innaticalCloud link, because a desktop never joins a cluster.
-
-`cargo build -p innos-cli` builds `inn`. It talks to servers through their API, installs them over ssh, builds native apps, and passes commands like `setup` to the `innos` on the same machine. Every release archive includes it. Server releases also attach it to GitHub as `innos-cli-*`, which is what `inn add os` from [innatical/cli](https://github.com/innatical/cli) installs.
+`inn` talks to servers through their API, installs them over ssh, builds native apps, and passes commands like `setup` to the `innos` on the same machine. Every release archive includes it. Server releases also attach it to GitHub as `innos-cli-*`, which is what `inn add os` from [innatical/cli](https://github.com/innatical/cli) installs.
 
 ## Running a server
 
@@ -75,15 +77,24 @@ just server up dev    # with a local backend, and the interface from your checko
 just server code      # prints the setup code
 ```
 
-Open http://localhost:8090 and enter the code. Only ports 8080 to 8099 are published, so give test services those. `just server reset real` or `dev` wipes that server's data. The container is privileged, so don't use it for a server you care about.
+Open http://localhost:8090 and enter the code.
 
-To try your checkout on a machine you already have, run `just server deploy user@server`. It installs the server and its interface over ssh. The interface isn't signed, so that server stops looking for updates to it until `inn os update` puts it back on a release. If you'd rather install a binary you've built by hand, run `sudo sh install.sh target/release/innos` there.
+- Only ports 8080 to 8099 are published, so give test services those.
+- `just server reset real` or `dev` wipes that server's data.
+- The container is privileged, so don't use it for a server you care about.
+
+To try your checkout on a machine you already have, run `just server deploy user@server`. It installs the server and its interface over ssh. The interface isn't signed, so that server stops updating it until `inn os update` puts it back on a release.
+
+To install a binary you've built by hand, run `sudo sh install.sh target/release/innos` there.
 
 To use a different innaticalCloud API, set `api_url` in `/etc/innos/config.json`.
 
 ### Where a server gets its interface
 
-Release archives come with a signed build in `server-ui/`, which `install.sh` puts in `/usr/local/share/innos/server-ui`. The server also downloads newer signed builds for its channel from `cdn.innatical.com/releases/os/server-ui`, and serves whichever is newest.
+A server serves whichever of these is newest:
+
+- the signed build in the release archive's `server-ui/`, which `install.sh` puts in `/usr/local/share/innos/server-ui`
+- newer signed builds for its channel, which it downloads from `cdn.innatical.com/releases/os/server-ui`.
 
 A server you built yourself has neither at first, so it shows a waiting page until the download finishes. `just server up dev` avoids that by setting `INNOS_DESKTOP_LOCAL` to the folder with your own build.
 
@@ -109,10 +120,21 @@ You can work on most of the interface without leaving your computer, and use a V
 | `just desktop push [host]`, `just desktop pc-logs [host]` | Your checkout on a PC running a dev stick, and that PC's journal |
 | `just desktop vmtest [names]` | Tests of the encrypted boot chain in QEMU |
 
-The demo stands in for the compositor. The bar, the home screen and every app draw in windows of their own, and the demo places, frames and animates them and handles the desktop's shortcuts, so what you see is close to a real computer. It uses the compositor's sizes but not its code, so check changes to the compositor itself on a VM or a PC.
-The store in the demo is the real one, fetched once a day. You choose which of its apps are installed in the sidebar, or with `--installed`. If the [store's repo](https://github.com/innatical/apps) is checked out next to this one, its icons and downloaded apps show before they're published. `--offline` uses a few made-up apps instead.
+### The demo
 
-The rest of the demo's data is in `crates/innos-demo/data`. A picture ends by listing any requests it had no data for, which is where to look when a page in it says it couldn't load. To show something else, put your own answers in a JSON file and pass it with `--data`. `--screen installer` shows the installer, and `--click`, `--scroll` and `--type` use the desktop before the picture is taken.
+The demo stands in for the compositor, so what you see is close to a real computer. It uses the compositor's sizes but not its code, so check changes to the compositor itself on a VM or a PC.
+
+**The store** is the real one, fetched once a day. If the [store's repo](https://github.com/innatical/apps) is checked out next to this one, its icons and downloaded apps show before they're published.
+
+**The rest of its data** is in `crates/innos-demo/data`. If a page in a picture says it couldn't load, look at the end of the output, which lists the requests that had no data.
+
+| Option | What it does |
+| --- | --- |
+| `--installed` | Chooses which store apps are installed. You can also do that in the sidebar |
+| `--offline` | Uses a few made-up apps instead of the real store |
+| `--data` | Uses your own answers from a JSON file |
+| `--screen installer` | Shows the installer |
+| `--click`, `--scroll`, `--type` | Use the desktop before the picture is taken |
 
 [Icons and icon packs](icons.md) covers drawing icons for the interface. [Building images and testing on a PC](image.md) goes through the VM and the stick step by step.
 
@@ -120,9 +142,20 @@ The rest of the demo's data is in `crates/innos-demo/data`. A picture ends by li
 
 The pages in `docs/manual/desktop` and `docs/manual/server` are what people read in the Manual app, so write them for someone using the computer and not for someone building it.
 
+Keep it easy to scan:
+
+- Start with what to do. Leave out why, unless it changes what the reader does.
+- Keep paragraphs to about three short sentences, with one idea in each.
+- Use numbered steps for anything done in order, a table for settings and choices, and a list for limits and exceptions.
+- Put anything that can lose data, cost money or let someone in in bold.
+
 To add a page, put the file in the right folder and list it in `crates/innos-ui/src/apps/manual/contents.rs`. The app understands headings, paragraphs, lists, tables, code blocks, pictures and links to other pages. The only HTML it knows is `<kbd>` for keys, like `<kbd>Ctrl</kbd> <kbd>C</kbd>`.
 
-Show it whenever you can. A page about a screen should have a picture of that screen, and an idea with several parts is often easier to draw than to explain. Pictures go in `docs/manual/images` as WebP, at twice the size they're shown at and about 1400 pixels across for a whole window. They're built into the app, so keep each one under 80 KB. Add its name to `pictures.rs`, and put it on a line of its own between paragraphs:
+Show it whenever you can. A page about a screen should have a picture of that screen, and an idea with several parts is often easier to draw than to explain.
+
+1. Save the picture in `docs/manual/images` as WebP, at twice the size it's shown at. A whole window is about 1400 pixels across. Keep it under 80 KB, because it's built into the app.
+2. Add its name to `pictures.rs`.
+3. Put it on a line of its own between paragraphs:
 
 ```md
 ![People in Settings, with the Add person button in the top right](../images/desktop-people.webp)
@@ -154,17 +187,23 @@ just e2e                                    # run those on GitHub, for the branc
 just e2e loss engines:pair                  # run only these on GitHub
 ```
 
-Long suites are split into parts that run at the same time on GitHub, such as `deploys-servers:three`. `deploys` and `deploys:three` still run every part.
-
-`e2e/changed.py` says which suites test which files. A change that could affect anything runs the short set. Add a line there when you add a file or a suite.
-
 When a scenario fails, its logs go to `target/e2e-logs`. Set `INNOS_E2E_KEEP=1` to leave the servers running so you can look around.
 
-On GitHub, suites are grouped by area, which `AREAS` in `e2e/run.py` decides. A report on the run's page lists what failed, how long each suite took and the slowest tests. Every suite uploads its logs and timings, whether it passes or not. The `power` suite cuts the power for real: anything a server hadn't flushed to its disk is lost.
+| When | What runs on GitHub |
+| --- | --- |
+| Pull requests | The part of the short set that the changes affect |
+| Every night | Everything |
+| A full release of the server | Everything, and it isn't published until it passes |
+| A beta | Nothing |
 
-Pull requests run the part of the short set that their changes affect, and everything runs each night. A full release of the server isn't published until everything passes. Betas skip these tests.
+The run's page lists what failed, how long each suite took and the slowest tests. Every suite uploads its logs and timings.
 
-`e2e/install.sh` tests `install.sh` on the machine you run it on, so only use it on one you can throw away.
+- **When you add a file or a suite,** add a line to `e2e/changed.py`, which says which suites test which files. A change that could affect anything runs the short set.
+- `AREAS` in `e2e/run.py` decides how suites are grouped on GitHub.
+- Long suites are split into parts that run at the same time, such as `deploys-servers:three`. `deploys` and `deploys:three` still run every part.
+- The `power` suite cuts the power for real, so anything a server hadn't flushed to its disk is lost.
+
+**`e2e/install.sh` tests `install.sh` on the machine you run it on**, so only use it on one you can throw away.
 
 ## The installer app
 
@@ -178,9 +217,9 @@ cargo xwin clippy --tests --locked --manifest-path crates/innos-ui/Cargo.toml -p
 
 An OS release that changes the installer publishes it to `cdn.innatical.com/releases/os/installer` and attaches it to the GitHub release. Released copies look for a newer one when they start, and replace themselves after you click Update.
 
-CI signs and notarizes the DMG with the secrets in the `publish` environment. To sign one yourself, set `INNOS_SIGN_IDENTITY` (see `scripts/installer-dmg.sh`) and notarize it with `innship macos notarize`. The Windows exe isn't signed yet, so Windows warns people before opening it.
+**Signing.** CI signs and notarizes the DMG with the secrets in the `publish` environment. To sign one yourself, set `INNOS_SIGN_IDENTITY` (see `scripts/installer-dmg.sh`) and notarize it with `innship macos notarize`. The Windows exe isn't signed yet, so Windows warns people before opening it.
 
-The icon is `crates/innos-installer/icons/AppIcon.icon`, which opens in Icon Composer. Xcode compiles it so that macOS 26 draws it in Liquid Glass. Run `just installer-icons` on a Mac after changing it to export the Windows and Linux versions. The DMG background isn't in this repository, but if you have it in `../assets/os/dmg`, the same command exports it too.
+**The icon** is `crates/innos-installer/icons/AppIcon.icon`, which opens in Icon Composer. After changing it, run `just installer-icons` on a Mac to export the Windows and Linux versions. That also exports the DMG background if you have it in `../assets/os/dmg`, because it isn't in this repository.
 
 ## Release
 
@@ -195,7 +234,14 @@ just next-version            # only print the tag
 
 `just release` pulls `main`, works out the tag, checks it, and pushes it after you confirm. The first release of a week starts that week's line, and later ones are patches on it.
 
-Pushing a tag is what releases. Actions builds, tests and attaches both architectures, signs everything with [innship](https://github.com/innatical/ship), publishes it to `cdn.innatical.com/releases/os/<project>`, and bumps the versions on `main`. The projects are `server`, `desktop`, `installer`, `desktop-ui` and `server-ui`. Their settings are in `innship.toml`, and they share the signing key in `packaging/keys/release.pub`. Pushing to `main` only runs the tests.
+**Pushing a tag is what releases.** Pushing to `main` only runs the tests. For a tag, Actions:
+
+1. builds and tests both architectures and attaches them to the GitHub release,
+2. signs everything with [innship](https://github.com/innatical/ship),
+3. publishes it to `cdn.innatical.com/releases/os/<project>`,
+4. bumps the versions on `main`.
+
+The projects are `server`, `desktop`, `installer`, `desktop-ui` and `server-ui`. Their settings are in `innship.toml`, and they share the signing key in `packaging/keys/release.pub`.
 
 ### Lines and parts
 
@@ -206,7 +252,7 @@ A patch is refused if:
 - it leaves out a part that changed since that part's last release, or
 - `innos-desktop-protocol` or `innos-ui-client` changed since the line's `.0`.
 
-Those two crates are how the interface talks to the desktop and the server. Desktops and servers only take interface updates from their own line, so putting such changes on a new line keeps them away from machines that couldn't handle them. `just release` starts the new line for you.
+Those two crates are how the interface talks to the desktop and the server. Machines only take interface updates from their own line, so a change there needs a new one. `just release` starts it for you.
 
 ### Pre-releases
 

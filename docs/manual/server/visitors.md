@@ -1,6 +1,6 @@
 # Controlling who gets in
 
-An [entry](domains.md) can turn visitors away, slow them down or ask them to sign in before a service sees them. You set this per service in the deploy file, so the service needs no code for it:
+An [entry](domains.md) can turn visitors away, slow them down or ask them to sign in before they reach a service. You set this in the deploy file, and the service needs no code for it:
 
 ```toml
 [services.web]
@@ -28,45 +28,48 @@ redirects = { "www.example.com" = "https://example.com" }
 
 Changes take effect within a few seconds and don't restart the service.
 
-These settings are for visitors from outside. Use [`reached_by`](deploy-file.md#reaching-it) to say which of your own services can connect.
+These are for visitors from outside. For your own services, use [`reached_by`](deploy-file.md#reaching-it).
 
 ## Limits
 
-A visitor who goes over the limit gets the status 429 and is told how long to wait. They can make requests again little by little, not all at once when the minute is over.
+A visitor who goes over the limit gets the status 429 and is told how long to wait.
 
-Everyone behind the same address shares a limit, such as an office or a school, so leave plenty of room. Each entry counts for itself. With two entries, a visitor who uses both can make up to twice as many requests.
+- **Leave plenty of room**, because everyone in an office or a school can share one address.
+- Each entry counts for itself, so with two entries a visitor can make up to twice as many requests.
 
 ## Asking people to sign in
 
-This is for dashboards, previews and tools that only your own people should open:
+Use this for dashboards, previews and tools that only your own people should open:
 
 ```toml
 [services.metrics.visitors]
 sign_in = true
 ```
 
-Visitors sign in with their account on this cluster, or with their innatical ID if the cluster is linked to innaticalCloud. With `true`, everyone who has an account gets in. You can also list who does:
+People sign in with their account on this cluster, or with their innaticalID if it's linked to innaticalCloud. `true` lets in everyone who has an account. You can also list who gets in:
 
 ```toml
 sign_in = { people = ["sam"], roles = ["developer"] }
 ```
 
-Someone gets in if they're listed, or if they have one of the [roles](people.md) for the whole cluster or for the service's project. Administrators always get in.
+[Roles](people.md#roles) count for the whole cluster or for the service's project. Administrators always get in.
 
-The service finds the person's name in the `X-Innos-User` header. Visitors can't set that header themselves. People stay signed in for a week on each domain, and changing their password signs them out. To add a way to sign out, link to `/_innos/sign-out`.
-
-Signing in needs HTTPS. Requests that aren't from a browser get the status 401, so put an API that programs use on its own service or domain.
+- The service finds the person's name in the `X-Innos-User` header, which visitors can't set themselves.
+- People stay signed in for a week on each domain. Changing their password signs them out.
+- To let people sign out, link to `/_innos/sign-out`.
+- It needs HTTPS.
+- **Programs can't sign in** and get the status 401, so put an API on its own service or domain.
 
 ## Staying on one copy
 
-Each request can go to a different copy of a service. If a copy keeps something about a visitor in its own memory, like a login or an open upload, that doesn't work. With `sticky = true`, a visitor keeps coming back to the copy that answered them first:
+Each request can go to a different copy. That's a problem if a copy keeps something in its own memory, like a login or an open upload. With `sticky = true`, a visitor keeps coming back to the same copy:
 
 ```toml
 [services.web.visitors]
 sticky = true
 ```
 
-The entry remembers the copy in a cookie that lasts until the browser is closed. When that copy is gone, after an update or because its server went offline, the visitor gets another one and stays there. Whatever the old copy remembered is lost, so it's better to keep logins in a [database](databases.md) if you can.
+A cookie remembers the copy until the browser is closed. When that copy is gone, like after an update, the visitor gets another one and **whatever the old copy remembered is lost**. Keep logins in a [database](databases.md) if you can.
 
 A service that [sleeps when it's quiet](autoscaling.md#sleeping-when-its-quiet) can't be sticky.
 
@@ -76,12 +79,14 @@ A service that [sleeps when it's quiet](autoscaling.md#sleeping-when-its-quiet) 
 redirects = { "/old" = "/new", "/docs/*" = "https://docs.example.com/*", "www.example.com" = "https://example.com" }
 ```
 
-The left side is a path, everything below a path, or one of the service's domains. A `*` on the right keeps the rest of the path, and redirecting a domain always does. What comes after `?` is kept too.
+The left side is a path, everything below a path, or one of the service's domains.
 
-Browsers remember a redirect for up to an hour.
+- A `*` on the right keeps the rest of the path. Redirecting a domain always does.
+- What comes after `?` is kept too.
+- Browsers remember a redirect for up to an hour.
 
 ## Other ports
 
 `allow` and `block` also work for the service's [public ports](domains.md#other-ports).
 
-A service behind a public port sees connections coming from the cluster. With `proxy = true`, each TCP connection starts with a PROXY protocol header that says who is really connecting. Only turn it on if the service expects that header. HAProxy, nginx, Postfix and many game proxies can.
+On those ports, the service sees connections coming from the cluster. With `proxy = true`, each TCP connection starts with a PROXY protocol header that says who is really connecting. Only turn it on if the service expects that header, like HAProxy, nginx and Postfix can.

@@ -1,24 +1,25 @@
 # Tailscale
 
-Tailscale puts your devices on a private network of their own, called a tailnet. Add your server to it and you can open the server from any of them, wherever you are. Nothing goes through innaticalCloud, and you don't need to be linked to it.
+Tailscale puts your devices on a private network called a tailnet. Add your server, and you can open it from any of them, wherever you are. You don't need innaticalCloud for this.
 
-Open **Settings > Tailscale** and sign in, or paste an auth key. There's nothing to install on the server.
+1. Open **Settings > Tailscale** and sign in, or paste an auth key.
+2. Turn on HTTPS certificates in your tailnet's DNS settings.
+
+The control panel then opens at the server's tailnet name, like `tower.your-tailnet.ts.net`. You sign in as usual.
 
 ![Tailscale in Settings, with a button to add each service to your tailnet](../images/server-tailscale.webp)
 
-Next, turn on HTTPS certificates in the DNS settings of your tailnet. The control panel then opens at the server's tailnet name, like `tower.your-tailnet.ts.net`, and you sign in the way you do at home.
-
 ## Adding services
 
-Under Services on the same page, choose **Add to tailnet** next to a service and approve it in the window that opens. It joins as a device of its own, named after the cluster and the service, like `homelab-wiki.your-tailnet.ts.net`. A server that isn't in a cluster uses its own name instead.
+On the same page, choose **Add to tailnet** next to a service and approve it. It gets a name made from the cluster and the service, like `homelab-wiki.your-tailnet.ts.net`. Without a cluster, the server's name comes first.
 
-Services open at these names without a sign-in, because only your tailnet can reach them. Think about who else is on your tailnet before you add one.
-
-Each service counts as a device on your Tailscale plan. Tailscale also signs devices out after 180 days unless you turn off key expiry for them in its admin console. When that happens, the service shows its approval link again.
+- **Everyone on your tailnet can open it without signing in**, so think about who that is.
+- Each service counts as a device on your Tailscale plan.
+- Tailscale signs devices out after 180 days. Turn off key expiry in its admin console, or approve the service again when it asks.
 
 ## Databases
 
-Postgres and MySQL databases can join too, so you can connect from your own computer or a reporting tool. Give the database a login for it in the [deploy file](databases.md):
+Postgres and MySQL databases can join too, so you can use them from your own computer. Give the database a login in the [deploy file](databases.md#giving-out-less-access):
 
 ```toml
 [databases.main]
@@ -26,12 +27,12 @@ engine = "postgres"
 logins = { analyst = { name = "shop", access = "read", hide = ["sessions"], statement_timeout = "1m" } }
 ```
 
-The database then answers on its usual port, like `homelab-main.your-tailnet.ts.net:5432`, and always at whichever copy takes writes. `GET /api/deploy/databases/{name}/logins/{login}` gives an admin the password, the address and a ready-made URL ([how to call it](command-line.md#calling-the-api)). For Postgres it also returns the certificate authority to use with `sslmode=verify-ca`.
+It answers on its usual port, like `homelab-main.your-tailnet.ts.net:5432`, and always at the copy that takes writes.
+
+An admin can get the password and a ready-made URL from `GET /api/deploy/databases/{name}/logins/{login}` ([how to call it](command-line.md#calling-the-api)). For Postgres, that also returns the certificate authority for `sslmode=verify-ca`.
 
 ## In a cluster
 
-The services you've added belong to the whole cluster. If the server running their tailnet devices goes offline, another one takes over, and you don't have to approve them again.
-
-Each server's own connection is separate, so sign in on each one you want to open directly.
-
-The control panel needs port 443 on the server's tailnet address. An entry already uses that port for your public sites, so the panel can't open there on that server. Services aren't affected.
+- Services you add belong to the whole cluster. If a server goes offline, another takes over without a new approval.
+- Each server signs in to Tailscale separately, so do that on every one you want to open directly.
+- The control panel can't open at the tailnet name of an [entry](domains.md), because your public sites already use port 443 there. Services aren't affected.

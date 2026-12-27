@@ -1,14 +1,13 @@
 # The terminal
 
-You can use innaticalOS for years without opening the terminal. If you like working in one, a few things are different here.
+You never need the terminal, but if you like using one, a few things are different here.
 
 ## Installing command-line tools
 
-The system itself is read-only, which is what makes [updates](updates.md) safe to undo. It also means that `apt` can't install things straight into it.
+The system is read-only, so tools install into places of their own.
 
-When you run `apt install`, innaticalOS offers to set up a Debian environment for you, using Distrobox, and installs there instead. Commands and apps from it show up in your terminal and on your home screen like any others, and it can see your home folder. Run `apt` as yourself, without `sudo`.
-
-`brew` works too. The first time you run it, it sets up Homebrew in a folder of its own. It belongs to whoever set it up, so other accounts on the computer can't use it.
+- **`apt install`** offers to set up a Debian environment with Distrobox. Its commands and apps show up like any others, and it can see your home folder. Run it without `sudo`.
+- **`brew`** sets up Homebrew the first time you run it. Only the account that set it up can use it.
 
 ## Containers
 
@@ -16,7 +15,7 @@ Podman is already installed, and it runs without root.
 
 ## Looking after servers
 
-If you have innaticalOS servers, `inn` can manage them from here:
+`inn` manages your innaticalOS servers from here:
 
 ```sh
 inn login
@@ -28,4 +27,4 @@ inn os status
 
 ## What survives an update
 
-Your home folder does, and so do changes you make in `/etc`. Anything you force into `/usr` doesn't, because each update brings its own copy.
+Your home folder and changes in `/etc` stay. Changes in `/usr` don't.

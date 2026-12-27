@@ -1,6 +1,6 @@
 # The command line
 
-`inn` does from a terminal what you'd otherwise do here. It's already on your servers, and you can install it on any other computer:
+`inn` does from a terminal what you'd otherwise do here. It's already on your servers. To install it on another computer:
 
 ```sh
 curl -fsSL https://innatical.cloud/install | sh -s -- --client
@@ -22,9 +22,9 @@ For any other server, use its address, with your username and password there:
 inn os connect 192.168.1.20
 ```
 
-The first time, it shows the server's fingerprint. Compare it with `sudo inn os fingerprint` on the server, because that's what tells you it's really yours.
+The first time, it shows the server's fingerprint. Compare it with `sudo inn os fingerprint` on the server, to be sure it's really yours.
 
-Your sign-ins are encrypted with a key in your computer's keychain. If there's no keychain, `inn` warns you and saves them in `~/.config/innos/servers.json`, in a file only you can read.
+Your sign-ins are encrypted with a key in your computer's keychain. Without a keychain, `inn` warns you and saves them in `~/.config/innos/servers.json`, which only you can read.
 
 ## Everyday commands
 
@@ -55,13 +55,18 @@ inn os exec api -- bin/console
 inn os exec api -- cat /var/lib/acme/export.csv > export.csv
 ```
 
-It picks a healthy copy. Use `--on <server>` or `--copy <number>` to choose one yourself, and `--part <name>` for a service made of several containers. `inn` ends with the same exit code as the command, so it works in scripts too.
+It picks a healthy copy unless you choose one:
 
-Only admins and people whose [role](people.md#roles) lets them run commands can do this, because a session can read the service's secrets. The [audit log](people.md#the-audit-log) records who opened one, where and when, but not what they typed.
+- `--on <server>` or `--copy <number>` picks the copy.
+- `--part <name>` picks a container, for a service made of several.
+
+You have to be an admin or have a [role](people.md#roles) that lets you run commands, because a session can read the service's secrets. The [audit log](people.md#the-audit-log) records who opened one, but not what they typed.
+
+In scripts, `inn` ends with the same exit code as the command.
 
 ## Opening a service on your computer
 
-`inn os forward` puts a service's port on your own computer, whichever server the service is on. Use it to look at something that has no domain, or to open a database in the tools you already have:
+`inn os forward` puts a service's port on your own computer. Use it for something that has no domain, or to open a database in your own tools:
 
 ```sh
 inn os forward api 3000
@@ -69,21 +74,27 @@ inn os forward api 8080:3000
 inn os forward main 5432
 ```
 
-The second one uses port 8080 on your computer for the service's port 3000. Only programs on your computer can use it, and it stops when you press Ctrl+C. Name more than one port to open them together.
+`8080:3000` uses port 8080 on your computer for the service's port 3000. You can name more than one port. It stops when you press Ctrl+C.
 
-It needs the same permission as `inn os exec`, and the audit log records who used which port. A database still asks for its own user and password.
+Only programs on your computer can use the port, and a database still asks for its own user and password. You need the same permission as for `inn os exec`.
 
 ## In scripts and CI
 
-Make a developer token and give it to the script in place of your own sign-in:
+Give a script a developer token, not your own sign-in:
 
 ```sh
 inn os tokens create ci
 ```
 
-Set `INNOS_SERVER` to the server's address and `INNOS_TOKEN` to the token. If the server uses its own certificate, set `INNOS_FINGERPRINT` as well, which that command prints along with the token.
+Then set these for the script:
 
-A token can deploy, set secrets, read logs and install native apps. Add `--project <name>` to only let it deploy a single [project](projects.md), which is the better choice whenever it's enough.
+| Variable | What it holds |
+| --- | --- |
+| `INNOS_SERVER` | The server's address |
+| `INNOS_TOKEN` | The token |
+| `INNOS_FINGERPRINT` | The fingerprint printed with the token, if the server uses its own certificate |
+
+A token can deploy, set secrets, read logs and install native apps. **Add `--project <name>` when it only needs one [project](projects.md).**
 
 For anything else, give the token a [role](people.md#roles):
 
@@ -92,17 +103,19 @@ inn os tokens create dashboard --role viewer
 inn os tokens create nightly --role operator --project shop
 ```
 
-No token can manage people, whatever its role allows. If the server is on innaticalCloud, use its own address or its [tailnet name](tailscale.md) for a token with a role, because the innaticalCloud address only lets tokens deploy.
+- No token can manage people, whatever its role allows.
+- A token with a role doesn't work at the innaticalCloud address, which only lets tokens deploy. Use the server's own address or its [tailnet name](tailscale.md).
 
 ## Calling the API
 
-To build something of your own, use [the cluster API](api.md), which works with these tokens and stays the same between versions.
+To build something of your own, use [the cluster API](api.md). It works with these tokens and stays the same between versions.
 
-A few other things don't have a command yet, and other pages give you an address like `GET /api/metrics/token` for those. They need an admin, so sign in with a server account and send the token along:
+A few things have no command yet, and other pages give you an address like `GET /api/metrics/token` for those. They need an admin, so sign in with a server account and send the token along:
 
 ```sh
 TOKEN=$(curl -s https://<server>/api/login --json '{"username": "ada", "password": "<password>"}' | jq -r .token)
 curl -H "Authorization: Bearer $TOKEN" https://<server>/api/metrics/token
 ```
 
-`--json` needs curl 7.82 or newer. If the server made its own certificate, curl will refuse to connect, and the easiest way around that is to use the server's [tailnet name](tailscale.md).
+- `--json` needs curl 7.82 or newer.
+- If the server made its own certificate, curl refuses to connect. The easiest fix is to use the server's [tailnet name](tailscale.md).

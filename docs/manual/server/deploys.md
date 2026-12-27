@@ -1,8 +1,6 @@
 # Deploying your own services
 
-The store is for other people's software. Deploy is for yours. You write a file that says what should be running, and the cluster makes it so and keeps it that way.
-
-Here's a whole one:
+The store is for other people's software, and Deploy is for yours. You write a file that says what should run, and the cluster keeps it that way:
 
 ```toml
 [databases.main]
@@ -17,24 +15,22 @@ secrets = ["API_KEY"]
 copies = 2
 ```
 
-That's a database, plus two copies of an API that can reach it, on a domain with a certificate. [The deploy file](deploy-file.md) covers everything else you can put in it.
+That's a database and two copies of an API, on a domain with a certificate. [The deploy file](deploy-file.md) covers everything else.
 
 ![The Deploy overview, with eight of eight copies running and the last deploy live](../images/server-deploy.webp)
 
-You need [a cluster](clusters.md) first, even if there's only one server in it. If you're coming from Kubernetes, [this page](moving-from-kubernetes.md) shows what everything is called here.
+You need [a cluster](clusters.md) first, even if it only has one server. If you know Kubernetes, [this page](moving-from-kubernetes.md) shows what everything is called here.
 
 ## Getting the file there
 
-**From git.** Open **Deploy**, choose your repository, and the cluster checks the branch every five minutes and deploys each new commit. Services can be built from the code in the repository too. For a private repository, add the deploy key it shows you, or use an access token.
+**From git.** Open **Deploy** and choose your repository. The cluster checks the branch every five minutes and deploys each new commit. It can build services from the code too. For a private repository, add the deploy key it shows you or use an access token.
 
-**From your computer.** Upload it in Deploy, or use `inn`:
+**From your computer.** Upload it in Deploy, or use `inn`. `plan` shows what would change without changing it:
 
 ```sh
 inn os deploy plan deploy.toml
 inn os deploy apply deploy.toml
 ```
-
-`plan` shows what would change without changing it.
 
 ![The deploy file in Deploy, with a button to upload a new version](../images/server-source.webp)
 
@@ -42,21 +38,24 @@ inn os deploy apply deploy.toml
 
 ## Looking before you leap
 
-If every commit going live by itself makes you nervous, turn on **Approve each commit** in Deploy's settings. New commits then wait on the Deploys page with a list of what they'd change until someone lets them through.
+Turn on **Approve each commit** in Deploy's settings, and new commits wait on the Deploys page until someone lets them through. Each one lists what it would change.
 
 ## What happens during a deploy
 
-A service without volumes gets its new copy started next to the old one. The old one only stops once the new one is healthy, so visitors don't notice. If the new copy never becomes healthy, the old one stays, and Deploy tells you what went wrong.
+| Service | How it's replaced |
+| --- | --- |
+| Without volumes | The new copy starts next to the old one, which stops once the new one is healthy. Visitors don't notice |
+| With volumes | The old copy stops first, because two copies writing to the same files would damage them |
 
-That's only as good as your health check. A service without one counts as healthy when it starts, so [add a check](deploy-file.md) to anything you care about.
+If the new copy never becomes healthy, Deploy tells you what went wrong. A service without volumes keeps its old copy running.
 
-Services roll out side by side, a few at a time on each server, so one that's slow or broken doesn't hold up the others. A service that uses one of your databases waits until that database is ready.
+**Add a [health check](deploy-file.md#health-checks) to anything you care about.** Without one, a service counts as healthy as soon as it starts.
 
-A service with volumes stops before the new copy starts, because two copies writing to the same files would damage them.
+Services update side by side, so a slow one doesn't hold up the others. A service that uses a database waits for that database.
 
 ### Trying a version on some visitors first
 
-For a service with a domain, you can let a new version prove itself on a few visitors before everyone gets it:
+A service with a domain can give a new version to a few visitors before everyone gets it:
 
 ```toml
 [services.web]
@@ -66,26 +65,24 @@ domains = ["example.com"]
 rollout = { steps = [5, 25, 50], wait = "10m" }
 ```
 
-The new version starts beside the one that's running, as `web-next`, and gets 5% of visitors. After 10 minutes it gets 25%, then 50%, and then it replaces the old one. A visitor who got the new version stays on it. `rollout = {}` goes through 10% and 50%, 5 minutes apart.
+The new version starts next to the old one as `web-next` and gets 5% of visitors. It gets 25% after 10 minutes, then 50%, and then it replaces the old one. `rollout = {}` uses 10% and 50%, 5 minutes apart.
 
-It's taken back by itself, with an [alert](alerts.md), if its copies stop passing their checks or clearly more of its answers are server errors than the old version's. A minute needs at least 20 requests to be compared. The service's page in Deploy shows how far it is, and lets you give it to everyone straight away or take it back.
+**It's taken back by itself**, with an [alert](alerts.md), if its copies fail their checks or it clearly gives more server errors than the old version. That comparison needs at least 20 requests a minute. You can also finish or undo the rollout yourself on the service's page in Deploy.
 
-A few things to know:
-
-- The first deploy with `rollout` goes out as usual, because there's nothing to compare it with yet.
-- Both versions use the same secrets and databases, so a [migration](jobs.md) has to work for both. It runs once, before the new version starts.
-- Your other services, and visitors on [other ports](domains.md#other-ports), keep using the old version until the new one replaces it.
-- Visitors are told apart by their IP address, so people behind the same one get the same version.
-- It needs room for the extra copies. Services with volumes, numbered copies or GPUs can't use it.
+- The first deploy with `rollout` goes out as usual, because there's nothing to compare it with.
+- Both versions use the same databases, so a [migration](jobs.md) has to work for both. It runs once, before the new version starts.
+- Your other services, and visitors on [other ports](domains.md#other-ports), use the old version until it's replaced.
+- Visitors are told apart by IP address, and each one stays on the version they got.
+- It needs room for the extra copies, and doesn't work with volumes, numbered copies or GPUs.
 
 ## Going back
 
-Open an earlier deploy and choose **Roll back to this**. New commits then wait until you deploy one, so the bad commit doesn't come straight back.
+Open an earlier deploy and choose **Roll back to this**. New commits then wait until you deploy one, so the bad one doesn't come straight back.
 
 ![The list of deploys, with the newest one marked as live](../images/server-deploys.webp)
 
-A rollback changes what's running, not what's in your database. If a migration did the damage, [take the database back](backups.md) as well.
+**A rollback doesn't change your database.** If a migration did the damage, [take the database back](backups.md#restoring) as well.
 
 ## Stopping
 
-**Stop deploying** leaves everything running, but the cluster no longer looks after it. It won't move or restore those services when a server goes offline.
+**Stop deploying** leaves everything running, but the cluster no longer moves or restores those services when a server goes offline.

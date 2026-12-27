@@ -16,6 +16,8 @@ POSTGRES = RELEASES["postgres", "18"]
 
 
 def suite():
+    """scenario.part(name) splits a long suite, so its parts run at the same time on GitHub.
+    What comes before the first part runs in each of them."""
     scenarios = []
 
     def scenario(title, when=lambda layout: True):
@@ -24,6 +26,8 @@ def suite():
             return body
         return keep
 
+    scenario.parts = {}
+    scenario.part = lambda name: scenario.parts.update({name: len(scenarios)})
     return scenarios, scenario
 
 

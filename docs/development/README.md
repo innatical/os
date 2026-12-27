@@ -154,11 +154,13 @@ just e2e                                    # run those on GitHub, for the branc
 just e2e loss engines:pair                  # run only these on GitHub
 ```
 
+Long suites are split into parts that run at the same time on GitHub, such as `deploys-servers:three`. `deploys` and `deploys:three` still run every part.
+
 `e2e/changed.py` says which suites test which files. A change that could affect anything runs the short set. Add a line there when you add a file or a suite.
 
 When a scenario fails, its logs go to `target/e2e-logs`. Set `INNOS_E2E_KEEP=1` to leave the servers running so you can look around.
 
-On GitHub, every suite uploads its logs and timings, whether it passes or not. The `power` suite cuts the power for real: anything a server hadn't flushed to its disk is lost.
+On GitHub, suites are grouped by area, which `AREAS` in `e2e/run.py` decides. A report on the run's page lists what failed, how long each suite took and the slowest tests. Every suite uploads its logs and timings, whether it passes or not. The `power` suite cuts the power for real: anything a server hadn't flushed to its disk is lost.
 
 Pull requests run the part of the short set that their changes affect, and everything runs each night. A full release of the server isn't published until everything passes. Betas skip these tests.
 

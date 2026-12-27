@@ -171,6 +171,9 @@ def start_pebble(b, config):
     b.helpers.append(name)
 
 
+scenario.part("traffic")
+
+
 @scenario("plain HTTP is sent to HTTPS and unknown domains get nothing")
 def redirects(b):
     entry = b.workers[0]
@@ -470,6 +473,9 @@ rollout = {{ steps = [30], wait = "30s" }}
         until("everyone to get it at once", lambda: len(got("four")) == 80, 120)
     finally:
         b.main.api("DELETE", "/deploy/tunnel")
+
+
+scenario.part("rules")
 
 
 @scenario("two services share a domain by path, with a tunnel and without")

@@ -20,6 +20,9 @@ def bed(layout):
             "files": {"usr/local/bin/nvidia-container-runtime-hook": "#!/bin/sh\n", "etc/innos/gpus/0": "", "etc/innos/gpus/1": ""}}
 
 
+scenario.part("services")
+
+
 @scenario("files with mistakes are refused and change nothing")
 def mistakes(bed):
     bed.deploy(web())
@@ -248,6 +251,8 @@ def gpus(bed):
     bed.deploy(model(1))
 
 
+scenario.part("servers")
+
 PROVIDER = r"""
 import http.server, json, re
 disks = {}
@@ -464,6 +469,9 @@ def old_images(bed):
         server.sh(f"rm -f {DISK}; docker image rm busybox:1.35", check=False)
     server.wait()
     bed.deploy(client("app"))
+
+
+scenario.part("projects")
 
 
 @scenario("one server runs more services than Docker has networks for")

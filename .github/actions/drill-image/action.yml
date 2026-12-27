@@ -1,0 +1,75 @@
+name: Server image for tests
+description: Builds the innos-drill image, or takes the last one when nothing in it has changed, and uploads it as an artifact
+
+inputs:
+  artifact:
+    description: What to call the artifact
+    required: true
+  fresh:
+    description: Build it even when nothing has changed
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: inputs
+      name: Find out what the image is made from
+      # Only what can never end up in the image is left out, so anything new counts until it's listed here.
+      shell: bash
+      run: |
+        made_from=$({
+          git ls-files -s -- . ':!.github' ':!docs' ':!e2e' ':!image' ':!docker/desktop' ':!docker/native' ':!docker/postgres' \
+            ':!crates/innos-compositor' ':!crates/innos-demo' ':!crates/innos-desktop' ':!crates/innos-desktop-ui' ':!crates/innos-installer' \
+            ':!crates/innos-portal' ':!crates/innos-server-ui' ':!crates/innos-ui' ':!crates/innos-unlock'
+          git ls-files -s -- .github/actions/drill-image
+        } | sha256sum | cut -d' ' -f1)
+        echo "key=drill-image-$made_from" >> "$GITHUB_OUTPUT"
+    - id: saved
+      if: inputs.fresh != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/innos-drill.tar.gz
+        key: ${{ steps.inputs.outputs.key }}
+
+    - if: steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-wasip2 --target x86_64-unknown-linux-musl && rustup default 1.100.0
+    - name: Install Zig for cargo-zigbuild
+      if: steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        curl -fsSL --proto '=https' https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+        echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+        mkdir "$RUNNER_TEMP/zig" && tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+        echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+    - if: steps.saved.outputs.cache-hit != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/bin/cargo-zigbuild
+          target
+          apps/*/target
+        key: drills-${{ hashFiles('Cargo.lock', 'apps/*/Cargo.lock') }}
+        restore-keys: drills-
+    - if: steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      run: command -v cargo-zigbuild || cargo install --locked cargo-zigbuild --version =0.24.1
+    - if: steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      run: docker/drill.sh build
+    - if: steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      run: docker save innos-drill | gzip -1 > "$RUNNER_TEMP/innos-drill.tar.gz"
+    - if: steps.saved.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/innos-drill.tar.gz
+        key: ${{ steps.inputs.outputs.key }}
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/innos-drill.tar.gz
+        retention-days: 3
+        if-no-files-found: error

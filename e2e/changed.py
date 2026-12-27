@@ -15,7 +15,7 @@ RULES = [
     (r"e2e/suites/_shared\.py", BROAD),
     (r"e2e/hooks\.py", "observe"),
     (r"e2e/install\.sh|install\.sh", ""),
-    (r"e2e/(run|changed|report)\.py|\.github/workflows/e2e\.yml", "basics"),
+    (r"e2e/(run|changed|report)\.py|\.github/(workflows/e2e\.yml|actions/drill-image/.*)", "basics"),
     (r"e2e/", BROAD),
     (r"docker/(Dockerfile|drill\.Dockerfile|drill\.sh|start\.sh)", BROAD),
     (r"docker/postgres/", "databases backups"),

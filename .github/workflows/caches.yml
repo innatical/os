@@ -1,0 +1,28 @@
+name: Old caches
+
+# GitHub keeps 10 GB of caches. Past that it drops the ones used longest ago, which can be one that's still needed.
+on:
+  schedule:
+    - cron: "23 1 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  clean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Keep only the newest cache of each kind on each branch
+        run: |
+          gh cache list --limit 1000 --json id,key,ref,createdAt --jq '
+            group_by([.ref, (.key | sub("(-[0-9a-f]{8,})+$"; ""))])[] | sort_by(.createdAt)[:-1][] | "\(.id) \(.key)"' |
+          while read -r id key; do
+            echo "Removing $key"
+            gh cache delete "$id"
+          done

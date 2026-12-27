@@ -208,6 +208,7 @@ The run's page lists what failed, how long each suite took and the slowest tests
 
 - **It costs money while it runs.** The log shows the price an hour, and the total at the end.
 - It needs `DIGITALOCEAN_TOKEN` in the `digitalocean` environment. The token may only need droplets, SSH keys, VPCs, firewalls and tags.
+- You can also start it from your computer with `python3 e2e/run.py --on=digitalocean loss:pair`, with the token in `DIGITALOCEAN_TOKEN`. Both images must be built for x86, and the computer has to stay awake.
 - If something is left over, `python3 e2e/real.py clean <run>` deletes it.
 - Suites that change the test image, like `deploys` and `domains`, only run in Docker.
 

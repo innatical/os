@@ -87,6 +87,9 @@ def one_by_one(bed):
     app = bed.where("notes")[0]
     writer = bed.writer("main").name
     steady = {place: started for place, started in running(bed).items() if "-web-" not in place[1]}
+    forwarding = lambda: {server.name: set(server.sh("docker ps -q --no-trunc --filter label=innos.mesh.service").split()) for server in bed.workers}
+    forwarders = forwarding()
+    check(all(forwarders.values()), f"no server forwards connections between services: {forwarders}")
 
     for server in bed.workers:
         keep_doing(server, "client", "wget -qO- -T 5 http://web.innos:8080/ 2>&1 | tail -n 1", "/tmp/visits")
@@ -109,6 +112,8 @@ def one_by_one(bed):
     now = running(bed)
     changed = [place for place, started in steady.items() if now.get(place) != started]
     check(not changed, f"the update restarted {changed}")
+    replaced = {name: len(ids - forwarding()[name]) for name, ids in forwarders.items() if ids - forwarding()[name]}
+    check(not replaced, f"the update replaced what forwards connections between services, which cuts them off: {replaced}")
     check(bed.writer("main").name == writer, "the database moved to another server")
     for server in bed.workers:
         visits = server.inside("client", "cat /tmp/visits").splitlines()

@@ -14,7 +14,7 @@ use tokio::{
 
 use crate::{
     deploy::{Spec, run::hex, valid_domain},
-    mesh::{IMAGE, LOCKED, SPEC_LABEL, script},
+    mesh::{IMAGE, LOCKED, SPEC_LABEL, forwarded, script},
     node::{Hosted, Node},
     services::{MESH_NETWORK, network_of},
 };
@@ -157,11 +157,18 @@ impl Outside {
         self.listening.retain(|_, listening| listening.gateway == gateway);
         let mut ips = HashMap::new();
         for (key, ports) in &wanted {
+            let name = stub_name(key);
+            let known = self.listening.keys().any(|(listening, _)| listening == key);
+            let before = match stubs.contains_key(&name) && !known {
+                true => forwarded(&server.services, &name).await,
+                false => HashMap::new(),
+            };
             for port in ports {
-                self.listen(gateway, key, *port).await?;
+                self.listen(gateway, key, *port, before.get(&(*port, false))).await?;
             }
-            match self.stub(server, gateway, key, ports, stubs.get(&stub_name(key))).await {
+            match self.stub(server, gateway, key, ports, stubs.get(&name)).await {
                 Ok(Some(ip)) => {
+                    self.ips.lock().unwrap().insert(key.clone(), ip);
                     ips.insert(key.clone(), ip);
                 }
                 Ok(None) => {}
@@ -172,12 +179,12 @@ impl Outside {
         Ok(())
     }
 
-    async fn listen(&mut self, gateway: IpAddr, key: &Key, port: u16) -> Result<()> {
+    async fn listen(&mut self, gateway: IpAddr, key: &Key, port: u16, before: Option<&u16>) -> Result<()> {
         let at = (key.clone(), port);
         if self.listening.contains_key(&at) {
             return Ok(());
         }
-        let listener = TcpListener::bind((gateway, 0)).await?;
+        let listener = crate::mesh::listen(gateway, before).await?;
         let local = listener.local_addr()?.port();
         let task = tokio::spawn(accept(listener, key.clone(), port, self.ips.clone()));
         self.listening.insert(at, Listening { gateway, local, task });

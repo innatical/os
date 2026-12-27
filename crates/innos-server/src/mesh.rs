@@ -170,6 +170,40 @@ pub fn script(gateway: IpAddr, forwards: &[(u16, u16)], datagrams: &[(u16, u16)]
     lines.join("\n")
 }
 
+/// The ports a stub already forwards to. Listening on them again lets it stay when innos restarts.
+pub(crate) async fn forwarded(services: &crate::services::Services, stub: &str) -> HashMap<(u16, bool), u16> {
+    let command = services.command_of(stub).await.unwrap_or_default();
+    command.iter().flat_map(|part| read_script(part)).collect()
+}
+
+fn read_script(script: &str) -> HashMap<(u16, bool), u16> {
+    let read = |line: &str| {
+        let (kind, rest) = line.split_once("-LISTEN:")?;
+        let port = rest.split_once(',')?.0.parse().ok()?;
+        let local = line.strip_suffix(" &")?.rsplit_once(':')?.1.parse().ok()?;
+        Some(((port, kind.ends_with("UDP")), local))
+    };
+    script.lines().filter_map(read).collect()
+}
+
+pub(crate) async fn listen(gateway: IpAddr, before: Option<&u16>) -> std::io::Result<TcpListener> {
+    if let Some(port) = before
+        && let Ok(listener) = TcpListener::bind((gateway, *port)).await
+    {
+        return Ok(listener);
+    }
+    TcpListener::bind((gateway, 0)).await
+}
+
+async fn listen_datagrams(gateway: IpAddr, before: Option<&u16>) -> std::io::Result<UdpSocket> {
+    if let Some(port) = before
+        && let Ok(socket) = UdpSocket::bind((gateway, *port)).await
+    {
+        return Ok(socket);
+    }
+    UdpSocket::bind((gateway, 0)).await
+}
+
 impl Mesh {
     async fn note_reading(&mut self, server: &Hosted, reading: &Reading) -> Result<()> {
         let alerts = &server.services.alerts;
@@ -247,13 +281,20 @@ impl Mesh {
                 && !listening.task.is_finished()
                 && ports.is_some_and(|ports| ports.contains(port))
         });
+        let mut before = HashMap::new();
+        for service in wanted.keys().filter(|service| stubs.contains_key(*service)) {
+            if !self.listening.keys().any(|(listening, ..)| listening == service) {
+                before.insert(service, forwarded(&server.services, &format!("{STUB}{service}")).await);
+            }
+        }
+        let had = |service: &String, port: u16, udp: bool| before.get(service).and_then(|ports| ports.get(&(port, udp)));
         for (service, ports) in udp {
             for port in ports {
                 let key = (service.clone(), *port, true);
                 if self.listening.contains_key(&key) {
                     continue;
                 }
-                let socket = UdpSocket::bind((gateway, 0)).await?;
+                let socket = listen_datagrams(gateway, had(service, *port, true)).await?;
                 let local = socket.local_addr()?.port();
                 let (stubs, name) = (self.stub_ips.clone(), service.clone());
                 let from_stub = move |ip| stubs.lock().unwrap().get(&name) == Some(&ip);
@@ -268,7 +309,7 @@ impl Mesh {
                 if self.listening.contains_key(&key) {
                     continue;
                 }
-                let listener = TcpListener::bind((gateway, 0)).await?;
+                let listener = listen(gateway, had(service, *port, false)).await?;
                 let local = listener.local_addr()?.port();
                 let task = tokio::spawn(accept(
                     server.clone(),
@@ -369,6 +410,7 @@ impl Mesh {
             };
             match self.join(server, &route, &networks, reachers, reading.spec()).await {
                 Ok(Some(ip)) => {
+                    self.stub_ips.lock().unwrap().insert(service.clone(), ip);
                     ips.insert(service.clone(), ip);
                 }
                 Ok(None) => {}
@@ -990,5 +1032,20 @@ mod tests {
              socat TCP-LISTEN:8080,fork,reuseaddr TCP:172.20.0.1:40002 &\n\
              socat -T 60 UDP-LISTEN:8125,fork,reuseaddr,max-children=512 UDP:172.20.0.1:40003 &\nwait"
         );
+        let before = HashMap::from([((5432, false), 40001), ((8080, false), 40002), ((8125, true), 40003)]);
+        assert_eq!(read_script(&script), before);
+        assert!(read_script("-c").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restart_listens_on_the_same_port_unless_its_taken() {
+        let here = IpAddr::from([127, 0, 0, 1]);
+        let first = listen(here, None).await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let other = listen(here, Some(&port)).await.unwrap();
+        assert_ne!(other.local_addr().unwrap().port(), port);
+        drop(first);
+        let again = listen(here, Some(&port)).await.unwrap();
+        assert_eq!(again.local_addr().unwrap().port(), port);
     }
 }

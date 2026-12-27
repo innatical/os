@@ -2379,6 +2379,12 @@ impl Services {
         Ok(gateway(found))
     }
 
+    pub(crate) async fn command_of(&self, container: &str) -> Result<Vec<String>> {
+        let inspected = self.docker.inspect(container).await?;
+        let parts = inspected["Config"]["Cmd"].as_array().into_iter().flatten();
+        Ok(parts.filter_map(|part| part.as_str().map(str::to_owned)).collect())
+    }
+
     pub async fn networks_of(&self, container: &str) -> Result<BTreeMap<String, Joined>> {
         let inspected = self.docker.inspect(container).await?;
         Ok(inspected["NetworkSettings"]["Networks"]

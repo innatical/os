@@ -10,7 +10,7 @@ Every service is backed up once a day by itself. That covers mistakes and bad up
 | --- | --- |
 | When | Between 3am and 6am UTC, and before every update and restore |
 | Kept | The newest from each of the last 24 hours, 7 days, 4 weeks and 3 months |
-| While it runs | A service pauses for a moment, and a database keeps running |
+| While it runs | A service with volumes pauses for a moment. Databases and services without volumes keep running |
 | In a cluster | Other servers get copies too |
 
 You can change the schedule and how many to keep in **Settings > Backups**.

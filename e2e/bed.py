@@ -356,6 +356,12 @@ class Bed:
                 server.wait()
             if self.cluster:
                 self.settle(len(servers))
+            self.move_daily_backups()
+
+    def move_daily_backups(self):
+        """Keeps the daily backups, which pause services, twelve hours away from the test."""
+        policy = self.main.api("GET", "/backups/policy")["policy"]
+        self.main.api("PUT", "/backups/policy", policy | {"start": (time.gmtime().tm_hour + 12) % 24})
 
     def measure(self, what, value):
         self.measured[what] = value

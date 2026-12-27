@@ -1436,6 +1436,27 @@ async fn settings_are_asked_for_kept_and_changed() {
 }
 
 #[tokio::test]
+async fn a_backup_only_pauses_services_with_volumes() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    for (name, pauses) in [("web", true), ("host", false)] {
+        let compose = "services:\n  a:\n    image: nginx\n";
+        server.call("POST", "/api/services", &token, json!({ "name": name, "compose": compose })).await;
+        let (_, services) = server.get("/api/services", &token).await;
+        let service = services.as_array().unwrap().iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(service["containers"][0]["state"], "running", "{service}");
+        let before = server.calls().len();
+        let (status, _) = server.call("POST", &format!("/api/services/{name}/backups"), &token, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let calls = server.calls();
+        let during = &calls[before..];
+        assert_eq!((during.contains(" pause|"), during.contains(" unpause|")), (pauses, pauses), "{name}: {during}");
+        let (_, backups) = server.get("/api/backups", &token).await;
+        assert!(backups.as_array().unwrap().iter().any(|b| b["service"] == name), "{backups}");
+    }
+}
+
+#[tokio::test]
 async fn backs_up_restores_and_brings_back_uninstalled_services() {
     let server = harness().await;
     let token = server.set_up().await;

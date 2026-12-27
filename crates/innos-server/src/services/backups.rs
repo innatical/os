@@ -449,14 +449,16 @@ impl Services {
             self.prune(name, kind).await?;
             return Ok(true);
         }
-        let hold = if keep_stopped { "stop" } else { "pause" };
-        if running {
-            self.compose(name, &[hold]).await?;
+        let pauses = running && !keep_stopped && !volumes.is_empty();
+        if pauses {
+            self.compose(name, &["pause"]).await?;
+        } else if running && keep_stopped {
+            self.compose(name, &["stop"]).await?;
         }
         let saved = self.write_backup(name, compose, kind, volumes).await;
-        if running && !keep_stopped {
+        if pauses {
             self.compose(name, &["unpause"]).await?;
-        } else if running && saved.is_err() {
+        } else if running && keep_stopped && saved.is_err() {
             self.compose(name, &["start"]).await?;
         }
         saved?;

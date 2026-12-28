@@ -160,7 +160,7 @@ async fn read(remote: &Remote, id: &str) -> std::result::Result<Option<Saved>, S
     raw.map(|raw| unpacked(&raw)).transpose()
 }
 
-/// The clusters in the bucket, the newest first.
+/// The clusters in the bucket, the newest first and empty ones last.
 pub async fn list(server: &Hosted, remote: &Remote) -> std::result::Result<Vec<Found>, String> {
     let root = remote.path("cluster/");
     let mut copies: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -182,7 +182,8 @@ pub async fn list(server: &Hosted, remote: &Remote) -> std::result::Result<Vec<F
         };
         let people = saved.people();
         let deployed = saved.cluster.as_ref().and_then(|state| state.deploy.deployed.as_ref());
-        found.push(Found {
+        let empty = deployed.is_none() && saved.services.is_empty();
+        found.push((empty, Found {
             id,
             at: times[0],
             projects: deployed.map(|deployed| deployed.projects.keys().cloned().collect()).unwrap_or_default(),
@@ -192,10 +193,11 @@ pub async fn list(server: &Hosted, remote: &Remote) -> std::result::Result<Vec<F
             people,
             mine: mine.as_ref() == Some(&origin),
             earlier: times[1..].iter().map(|at| Earlier { id: format!("{origin}/{at}"), at: *at }).collect(),
-        });
+        }));
     }
-    found.sort_by_key(|one| std::cmp::Reverse(one.at));
-    Ok(found)
+    // A new cluster saves itself too, and nobody should bring back an empty one by mistake.
+    found.sort_by_key(|(empty, one)| (*empty, std::cmp::Reverse(one.at)));
+    Ok(found.into_iter().map(|(_, one)| one).collect())
 }
 
 pub fn recovering(server: &Hosted) -> bool {

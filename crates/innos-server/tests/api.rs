@@ -6632,12 +6632,23 @@ async fn a_lost_cluster_comes_back_from_its_bucket() {
     let now = remote.bucket.list("cluster/").await.unwrap();
     assert_eq!((kept.len(), now.len()), (1, 1), "nothing changed, so there's one copy");
 
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let empty = harness().await;
+    let lin = empty.set_up().await;
+    empty.call("PUT", "/api/edition", &lin, json!({ "edition": "pro" })).await;
+    empty.call("POST", "/api/cluster", &lin, json!({ "name": "Empty" })).await;
+    empty.call("PUT", "/api/backups/offsite", &lin, connect(made["recovery_key"].clone())).await;
+    let theirs = offsite::remote(&empty.server).await.unwrap().unwrap();
+    whole::save(&empty.server, &theirs, &mut whole::Last::default()).await.unwrap();
+    assert_eq!(remote.bucket.list("cluster/").await.unwrap().len(), 2);
+
     let b = harness().await;
     let ada = b.set_up().await;
     let (status, reply) = b.call("PUT", "/api/backups/offsite", &ada, connect(made["recovery_key"].clone())).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let (status, found) = b.get("/api/backups/offsite/clusters", &ada).await;
     assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["clusters"][1]["name"], "Empty", "{found}");
     let copy = &found["clusters"][0];
     assert_eq!((&copy["name"], &copy["people"], &copy["mine"]), (&json!("Lab"), &json!(2), &json!(false)), "{copy}");
     let path = "/api/backups/offsite/restore-cluster";

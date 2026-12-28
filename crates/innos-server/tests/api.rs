@@ -70,7 +70,9 @@ case "$*" in
   "volume ls "*) printf 'innos-web_data\tinnos-web\tdata\n'; exit 0;;
   *"du -sk /data"*) echo '8 /data'; exit 0;;
   *"tar -czf"*|*"tar -cf"*) printf 'snapshot'; exit 0;;
-  *"tar -xzf"*|*"tar -xf"*) cat > {restored}; exit 0;;
+  *"tar -xzf"*|*"tar -xf"*)
+    if rm {breaks} 2>/dev/null; then echo 'no space left' >&2; exit 1; fi
+    cat > {restored}; exit 0;;
 esac
 case "$*" in *" pull "*) if grep -q missing-image "$7"; then echo 'image not found' >&2; exit 1; fi;; esac
 case "$*" in *"config --format json --no-env-resolution")
@@ -95,6 +97,7 @@ esac
 "#,
         dir.join("calls").display(),
         slow = dir.join("slow").display(),
+        breaks = dir.join("breaks-once").display(),
         restored = dir.join("restored").display()
     );
     fs::write(&path, script).unwrap();
@@ -1544,6 +1547,27 @@ async fn backs_up_restores_and_brings_back_uninstalled_services() {
     assert_eq!(backups[0]["kind"], "before_restore");
     assert_eq!(backups[0]["version"], "2.0");
 
+    let piece = server.dir.join("backups/.chunks").join(&chunk[..2]).join(&chunk);
+    let kept = fs::read(&piece).unwrap();
+    fs::remove_file(&piece).unwrap();
+    let before = fs::read_to_string(server.dir.join("calls")).unwrap();
+    let (status, _) = server.call("POST", &path, &token, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let calls = fs::read_to_string(server.dir.join("calls")).unwrap();
+    assert!(!calls[before.len()..].contains(" stop|"), "it stopped the service for a backup with a missing piece");
+    fs::write(&piece, kept).unwrap();
+
+    fs::write(server.dir.join("breaks-once"), "").unwrap();
+    let update = json!({ "compose": template, "version": "3.0", "digest": DIGEST });
+    server.call("PUT", "/api/services/web/version", &token, update).await;
+    let (status, _) = server.call("POST", &path, &token, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(compose().contains("memos:3.0"), "a restore that failed left the service half changed");
+    assert_eq!(fs::read_to_string(server.dir.join("restored")).unwrap(), "snapshot");
+    let calls = fs::read_to_string(server.dir.join("calls")).unwrap();
+    let after = calls.rsplit_once("tar -xf").unwrap().1;
+    assert!(after.contains(" up --detach"), "it wasn't started again: {after}");
+
     server
         .call(
             "DELETE",
@@ -1994,6 +2018,7 @@ async fn the_config_connects_the_backup_bucket_once() {
             .unwrap(),
         ),
         alert_webhook: None,
+        secrets: Default::default(),
         clustered,
     };
     let waiting = keep_provisioned(server.server.clone(), wanted(true));
@@ -2033,6 +2058,7 @@ async fn the_config_sets_the_alert_webhook_once() {
         entry: false,
         backups: None,
         alert_webhook: Some("https://hooks.example.com/innos\n".into()),
+        secrets: Default::default(),
         clustered,
     };
     let waiting = keep_provisioned(server.server.clone(), wanted(true));
@@ -2049,6 +2075,34 @@ async fn the_config_sets_the_alert_webhook_once() {
     keep_provisioned(server.server.clone(), wanted(false)).await;
     let (_, view) = server.get("/api/alerts/webhook", &token).await;
     assert_eq!(view["url"], Value::Null, "stays removed");
+}
+
+#[tokio::test]
+async fn the_config_saves_secrets_once_and_keeps_the_ones_there() {
+    use innos_server::{offsite::set_secret, provision::{Provision, keep_provisioned}};
+    let server = harness().await;
+    server.set_up().await;
+    let wanted = |clustered| Provision {
+        tailscale_auth_key: None,
+        entry: false,
+        backups: None,
+        alert_webhook: None,
+        secrets: [("CLOUD_TOKEN", "from the config\n"), ("OTHER", "new")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+        clustered,
+    };
+    let secret = async |name| server.server.vaults.server_secret(name).await.unwrap();
+    set_secret(&server.server, "OTHER", "mine").await.unwrap();
+    let waiting = keep_provisioned(server.server.clone(), wanted(true));
+    assert!(tokio::time::timeout(Duration::from_millis(300), waiting).await.is_err());
+    assert_eq!(secret("CLOUD_TOKEN").await, None, "waits for the cluster");
+
+    keep_provisioned(server.server.clone(), wanted(false)).await;
+    assert_eq!(secret("CLOUD_TOKEN").await.as_deref(), Some("from the config"));
+    assert_eq!(secret("OTHER").await.as_deref(), Some("mine"));
+
+    set_secret(&server.server, "CLOUD_TOKEN", "changed").await.unwrap();
+    keep_provisioned(server.server.clone(), wanted(false)).await;
+    assert_eq!(secret("CLOUD_TOKEN").await.as_deref(), Some("changed"));
 }
 
 #[tokio::test]

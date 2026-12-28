@@ -689,8 +689,8 @@ impl Services {
                 "backup_not_found",
             ));
         }
-        if self.read_meta(service, id).await.is_ok() {
-            return Ok(());
+        if let Ok((dir, _)) = self.read_meta(service, id).await {
+            return self.fetch_missing(remote, &dir).await;
         }
         let raw = remote
             .get_opened(&remote.backup(service, id))
@@ -701,21 +701,23 @@ impl Services {
                 "backup_not_found",
             ))?;
         let meta: Meta = serde_json::from_slice(&raw).map_err(AppError::internal)?;
-        let names: Vec<String> = meta
-            .chunks
-            .values()
-            .flatten()
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        // It's listed before its pieces arrive, so a cleanup for another service doesn't take them.
+        let dir = self.incoming_backup(service, id).await?;
+        let text = serde_json::to_string_pretty(&meta).map_err(AppError::internal)?;
+        write_private(&dir.join(META), &text).await?;
+        if let Err(error) = self.fetch_missing(remote, &dir).await {
+            let _ = fs::remove_dir_all(&dir).await;
+            return Err(error);
+        }
+        self.finish_incoming(service, id).await
+    }
+
+    async fn fetch_missing(&self, remote: &Remote, dir: &std::path::Path) -> Result<()> {
         stream::iter(
-            names
+            self.missing_chunks(dir)
+                .await?
                 .into_iter()
                 .map(|chunk| async move {
-                    if self.chunks.has(&chunk).await {
-                        return Ok(());
-                    }
                     let packed = remote
                         .get_opened(&remote.chunk(&chunk))
                         .await
@@ -731,11 +733,7 @@ impl Services {
         )
         .buffer_unordered(PARALLEL)
         .try_collect::<()>()
-        .await?;
-        let dir = self.incoming_backup(service, id).await?;
-        let text = serde_json::to_string_pretty(&meta).map_err(AppError::internal)?;
-        write_private(&dir.join(META), &text).await?;
-        self.finish_incoming(service, id).await
+        .await
     }
 
     pub async fn restore_offsite(

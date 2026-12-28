@@ -11,6 +11,8 @@ changed=<ref>      what changed since a commit
 INNOS_E2E_KEEP=1   leave the servers up afterwards
 INNOS_E2E_IMAGE    the server image (docker/drill.sh build makes innos-drill)
 INNOS_E2E_OLDER    the server image that the upgrade suite starts from (default innos-older)
+INNOS_E2E_BUCKET   a real bucket for the recovery and whole suites, as the JSON of a config's backups without its key.
+                   It needs a prefix, and what's in that folder stays there afterwards
 INNOS_E2E_LOGS     where logs go: of failed scenarios always (default target/e2e-logs), and of the rest when it's set
 """
 

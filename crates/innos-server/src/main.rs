@@ -351,6 +351,7 @@ fn hosting(
             entry: config.entry && !config.witness,
             backups: config.backups.clone(),
             alert_webhook: config.alert_webhook.clone(),
+            secrets: config.secrets.clone(),
             clustered: config.cluster.is_some(),
         },
     ));

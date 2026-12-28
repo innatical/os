@@ -79,6 +79,14 @@ A new cluster with the same bucket and key can restore the old one's backups. Ad
 
 All of this is only read once, so change it in Settings afterwards.
 
+### Secrets
+
+```json
+{ "secrets": { "DIGITALOCEAN_TOKEN": "<token>" } }
+```
+
+These go into the server vault when the cluster is created, so the first deploy can already use [cloud disks](deploy-file.md#cloud-disks) or add servers. A secret that's already there keeps its value.
+
 ### Alerts
 
 ```json

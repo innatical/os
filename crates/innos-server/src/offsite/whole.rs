@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::{Remote, find_secret, set_secret};
 use crate::{
     cluster::saved::{Saved, VERSION},
+    deploy::disks::{self, Disk},
     node::{Hosted, Node},
     services::policy,
 };
@@ -243,13 +244,13 @@ pub async fn start(server: &Node, remote: Remote, id: &str, anyway: bool) -> Res
     Ok(())
 }
 
-async fn bring(server: &Node, remote: &Remote, saved: Saved, anyway: bool) -> Result<bool> {
+async fn bring(server: &Node, remote: &Remote, mut saved: Saved, anyway: bool) -> Result<bool> {
     if saved.cluster.is_some() && !server.cluster.in_cluster() {
         server.cluster.set_edition(innos::edition::Edition::Pro).await?;
         server.cluster.create(&saved.name).await?;
     }
     let origin = bring_people(server, &saved).await?;
-    let failed = bring_data(server, remote, &saved).await?;
+    let failed = bring_data(server, remote, &mut saved).await?;
     if !failed.is_empty() && !anyway {
         return Ok(false);
     }
@@ -305,10 +306,52 @@ async fn bring_people(server: &Node, saved: &Saved) -> Result<Option<String>> {
     Ok(origin)
 }
 
-async fn bring_data(server: &Node, remote: &Remote, saved: &Saved) -> Result<BTreeMap<String, String>> {
+/// Which services still have their data on cloud disks, and which disks to forget because they're gone.
+///
+/// A service comes back from the bucket when all its disks are gone. With only some of its volumes left it stays as it was,
+/// so nothing starts with half its data.
+fn left_on_disks(
+    disks: &BTreeMap<String, Disk>,
+    gone: &BTreeSet<String>,
+    backed_up: &BTreeSet<&String>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut services: BTreeMap<&String, BTreeMap<&String, bool>> = BTreeMap::new();
+    for (name, disk) in disks.iter().filter(|(_, disk)| disk.filled) {
+        *services.entry(&disk.service).or_default().entry(&disk.volume).or_default() |= !gone.contains(name);
+    }
+    let lost = |service: &String| {
+        let volumes = services.get(service);
+        volumes.is_none_or(|volumes| volumes.values().all(|left| !left)) && backed_up.contains(service)
+    };
+    let whole = |service: &String| services.get(service).is_some_and(|volumes| volumes.values().all(|left| *left));
+    let kept = services.keys().filter(|service| !lost(service)).map(|service| (*service).clone()).collect();
+    let forget = gone.iter().filter(|name| disks.get(*name).is_some_and(|disk| lost(&disk.service) || whole(&disk.service)));
+    (kept, forget.cloned().collect())
+}
+
+async fn bring_data(server: &Node, remote: &Remote, saved: &mut Saved) -> Result<BTreeMap<String, String>> {
     let backups = server.services.offsite_backups(remote).await.map_err(crate::failed::compose)?;
-    let disks = saved.cluster.iter().flat_map(|state| state.deploy.disks.values());
-    let on_disks: BTreeSet<&String> = disks.map(|disk| &disk.service).collect();
+    let mut failed = BTreeMap::new();
+    let mut on_disks = BTreeSet::new();
+    if let Some(state) = &mut saved.cluster {
+        let mut gone = BTreeSet::new();
+        for (name, disk) in &state.deploy.disks {
+            match disks::exists(server, name, disk).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    gone.insert(name.clone());
+                }
+                Err(problem) => {
+                    failed.insert(disk.service.clone(), format!("Its disk couldn't be checked. {problem}"));
+                }
+            }
+        }
+        let backed_up = backups.iter().map(|backup| &backup.service).collect();
+        let (kept, forget) = left_on_disks(&state.deploy.disks, &gone, &backed_up);
+        state.deploy.disks.retain(|name, _| !forget.contains(name));
+        on_disks = kept;
+        tell(server, |now| now.failed = failed.clone());
+    }
     let mut wanted = Vec::new();
     for service in &saved.services {
         let kept = backups.iter().any(|backup| backup.service == *service);
@@ -320,7 +363,6 @@ async fn bring_data(server: &Node, remote: &Remote, saved: &Saved) -> Result<BTr
         now.step = Step::Data;
         now.total = wanted.len();
     });
-    let mut failed = BTreeMap::new();
     for (done, service) in wanted.into_iter().enumerate() {
         tell(server, |now| {
             now.service = Some(service.clone());
@@ -392,6 +434,29 @@ mod tests {
         assert!(left.len() >= 30 && left.len() <= NEWEST + usize::from(DAYS) + 1, "{} left", left.len());
         assert!(left.iter().all(|at| *at >= now - 32 * day));
         assert!(doomed(vec![now - 90 * day]).is_empty(), "the only copy was dropped");
+    }
+
+    #[test]
+    fn data_comes_from_the_bucket_when_its_disks_are_gone() {
+        let disk = |service: &str, volume: &str, filled| Disk { service: service.into(), volume: volume.into(), filled, ..Disk::default() };
+        let disks = BTreeMap::from([
+            ("a1".to_owned(), disk("main", "data", true)),
+            ("a2".to_owned(), disk("main", "data", true)),
+            ("b1".to_owned(), disk("shop", "files", true)),
+            ("b2".to_owned(), disk("shop", "queue", true)),
+            ("c1".to_owned(), disk("moving", "data", false)),
+        ]);
+        let names = |all: &[&str]| all.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        let backed_up = names(&["main", "shop", "moving"]);
+        let look = |gone: &[&str]| left_on_disks(&disks, &names(gone), &backed_up.iter().collect());
+        assert_eq!(look(&[]), (names(&["main", "shop"]), names(&[])));
+        assert_eq!(look(&["a1"]), (names(&["main", "shop"]), names(&["a1"])));
+        assert_eq!(look(&["a1", "a2"]), (names(&["shop"]), names(&["a1", "a2"])));
+        assert_eq!(look(&["b1"]), (names(&["main", "shop"]), names(&[])), "it would start with half its data");
+        assert_eq!(look(&["b1", "b2"]), (names(&["main"]), names(&["b1", "b2"])));
+        assert_eq!(look(&["c1"]), (names(&["main", "shop"]), names(&["c1"])));
+        let none = left_on_disks(&disks, &names(&["a1", "a2"]), &BTreeSet::new());
+        assert_eq!(none, (names(&["main", "shop"]), names(&[])), "it would start empty without a backup");
     }
 
     #[test]

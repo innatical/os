@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use crate::cluster::{EntryRole, TrafficChange};
 use crate::node::Node;
@@ -10,12 +10,14 @@ const EVERY: Duration = Duration::from_secs(10);
 const TAILSCALE_DONE: &str = "tailscale-provisioned";
 const BACKUPS_DONE: &str = "backups-provisioned";
 const WEBHOOK_DONE: &str = "alert-webhook-provisioned";
+const SECRETS_DONE: &str = "secrets-provisioned";
 
 pub struct Provision {
     pub tailscale_auth_key: Option<String>,
     pub entry: bool,
     pub backups: Option<BackupSetup>,
     pub alert_webhook: Option<String>,
+    pub secrets: BTreeMap<String, String>,
     pub clustered: bool,
 }
 
@@ -30,10 +32,14 @@ pub async fn keep_provisioned(server: Node, mut wanted: Provision) {
         if let Err(error) = set_alert_webhook(&server, &mut wanted).await {
             tracing::warn!(%error, "setting the alert webhook from the config");
         }
+        if let Err(error) = save_secrets(&server, &mut wanted).await {
+            tracing::warn!(%error, "saving the secrets from the config");
+        }
         if wanted.tailscale_auth_key.is_none()
             && !wanted.entry
             && wanted.backups.is_none()
             && wanted.alert_webhook.is_none()
+            && wanted.secrets.is_empty()
         {
             return;
         }
@@ -96,6 +102,26 @@ async fn set_alert_webhook(server: &Node, wanted: &mut Provision) -> Result<()> 
         std::fs::write(&done, "")?;
     }
     wanted.alert_webhook = None;
+    Ok(())
+}
+
+async fn save_secrets(server: &Node, wanted: &mut Provision) -> Result<()> {
+    if wanted.secrets.is_empty() {
+        return Ok(());
+    }
+    let done = server.data_dir.join(SECRETS_DONE);
+    if !done.exists() {
+        if wanted.clustered && !server.cluster.in_cluster() {
+            return Ok(());
+        }
+        for (name, value) in &wanted.secrets {
+            if server.vaults.server_secret(name).await?.is_none() {
+                offsite::set_secret(server, name, value.trim()).await?;
+            }
+        }
+        std::fs::write(&done, "")?;
+    }
+    wanted.secrets.clear();
     Ok(())
 }
 

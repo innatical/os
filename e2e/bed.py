@@ -25,6 +25,7 @@ PYTHON = "python:3.14-alpine"
 BUSYBOX = "busybox:1.37"
 USER, PASSWORD = "ada", "innos-e2e-password"
 ACCESS, SECRET = "e2e-access", "e2e-secret-key"
+BUCKET = json.loads(os.environ.get("INNOS_E2E_BUCKET", "null"))
 RETRIED_FOR = 90
 SERVERS = ("witness", "one", "two")
 
@@ -418,6 +419,12 @@ class Bed:
         for name in names:
             self.add(name)
 
+    def target(self):
+        if BUCKET:
+            check(BUCKET.get("prefix", "").strip("/ "), "INNOS_E2E_BUCKET needs a prefix, so the tests stay in a folder of their own")
+            return {**BUCKET, "prefix": f"{BUCKET['prefix'].strip('/ ')}/{(self.shared or self).name}"}
+        return {"endpoint": "http://s3:9000", "region": "us-east-1", "bucket": self.bucket, "path_style": True, "access_key": ACCESS, "secret_key": SECRET}
+
     def config(self, name):
         config = {"cluster_advertise": f"innos-{name}:8091", "cluster": {"secret": self.cluster_secret}}
         if not self.cluster:
@@ -429,15 +436,7 @@ class Bed:
             config["developer_token"] = self.token
             config["setup_code"] = self.setup_code
             if self.bucket:
-                config["backups"] = {
-                    "endpoint": "http://s3:9000",
-                    "region": "us-east-1",
-                    "bucket": self.bucket,
-                    "path_style": True,
-                    "access_key": ACCESS,
-                    "secret_key": SECRET,
-                    "key": self.key,
-                }
+                config["backups"] = {**self.target(), "key": self.key}
         else:
             config["cluster"]["join"] = f"innos-{self.first}:8091"
         if not self.cluster:

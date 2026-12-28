@@ -63,6 +63,8 @@ impl DeployState {
             disk.server = None;
             disk.attached = false;
             disk.device = None;
+            // The old cluster may still be running, so its machines have to let go of the disks first.
+            disk.machines.clear();
         }
         self
     }
@@ -297,7 +299,13 @@ mod tests {
             scaled: BTreeMap::from([("web".into(), 4)]),
             disks: BTreeMap::from([(
                 "files-data".into(),
-                crate::deploy::disks::Disk { server: Some(1), attached: true, ready: true, ..Default::default() },
+                crate::deploy::disks::Disk {
+                    server: Some(1),
+                    attached: true,
+                    ready: true,
+                    machines: ["m1".into()].into(),
+                    ..Default::default()
+                },
             )]),
             ..Default::default()
         };
@@ -306,6 +314,7 @@ mod tests {
         assert_eq!((state.naming.len(), state.scaled["web"]), (1, 4));
         let disk = &state.disks["files-data"];
         assert_eq!((disk.server, disk.attached, disk.ready), (None, false, true));
+        assert!(disk.machines.is_empty(), "it could take the disk from a machine that's still running");
     }
 
     #[test]

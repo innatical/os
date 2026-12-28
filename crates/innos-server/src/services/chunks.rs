@@ -10,7 +10,7 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::RwLock,
+    sync::{RwLock, RwLockReadGuard},
     task::JoinHandle,
 };
 
@@ -77,6 +77,11 @@ impl Chunks {
         self.dir.join(&name[..2]).join(name)
     }
 
+    /// Nothing is cleaned up while this is held. A cleanup that starts later sees every backup that was listed before.
+    pub async fn writing(&self) -> RwLockReadGuard<'_, ()> {
+        self.collecting.read().await
+    }
+
     pub async fn has(&self, name: &str) -> bool {
         valid(name) && fs::try_exists(self.path(name)).await.unwrap_or(false)
     }
@@ -108,7 +113,7 @@ impl Chunks {
         }
         let parent = path.parent().expect("chunks have a folder");
         fs::create_dir_all(parent).await?;
-        let partial = path.with_extension("partial");
+        let partial = path.with_extension(format!("{}.partial", uuid::Uuid::new_v4().simple()));
         fs::write(&partial, packed).await?;
         fs::rename(&partial, &path).await?;
         Ok(())
@@ -130,11 +135,12 @@ impl Chunks {
         if hash(&raw) != name {
             return Err(AppError::internal("a chunk arrived damaged"));
         }
+        let _writing = self.writing().await;
         self.place(name, &packed).await
     }
 
     pub async fn store(&self, mut from: impl AsyncRead + Unpin) -> Result<Vec<String>> {
-        let _writing = self.collecting.read().await;
+        let _writing = self.writing().await;
         let mut names = Vec::new();
         let mut buffer: Vec<u8> = Vec::with_capacity(MAX * 2);
         let mut pending: VecDeque<Packing> = VecDeque::new();
@@ -214,8 +220,12 @@ impl Chunks {
         Ok(())
     }
 
-    pub async fn collect(&self, keep: &HashSet<String>) -> Result<()> {
+    /// Deletes what no backup needs. `keep` is only asked once nothing else is being written, and `None` leaves everything.
+    pub async fn collect(&self, keep: impl Future<Output = Result<Option<HashSet<String>>>>) -> Result<()> {
         let _only = self.collecting.write().await;
+        let Some(keep) = keep.await? else {
+            return Ok(());
+        };
         let Ok(mut folders) = fs::read_dir(&self.dir).await else {
             return Ok(());
         };
@@ -275,13 +285,33 @@ mod tests {
         );
 
         chunks
-            .collect(&second.iter().cloned().collect())
+            .collect(async { Ok(Some(second.iter().cloned().collect())) })
             .await
             .unwrap();
         let mut again = Vec::new();
         chunks.restore(&second, &mut again).await.unwrap();
         assert_eq!(again, changed);
         assert!(chunks.restore(&first, &mut Vec::new()).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_decides_after_whoever_is_writing() {
+        let dir = std::env::temp_dir().join(format!("innos-chunks-{}", uuid::Uuid::new_v4()));
+        let chunks = std::sync::Arc::new(Chunks::new(dir.clone()));
+        let listed = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let writing = chunks.writing().await;
+        let cleaning = tokio::spawn({
+            let (chunks, listed) = (chunks.clone(), listed.clone());
+            async move { chunks.collect(async { Ok(Some(listed.lock().unwrap().clone())) }).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let name = hash(b"hello");
+        chunks.place(&name, b"packed").await.unwrap();
+        listed.lock().unwrap().insert(name.clone());
+        drop(writing);
+        cleaning.await.unwrap().unwrap();
+        assert!(chunks.has(&name).await, "it deleted a piece of a backup that was just written");
         let _ = std::fs::remove_dir_all(dir);
     }
 

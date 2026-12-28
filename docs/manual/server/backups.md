@@ -65,7 +65,12 @@ You set these up again yourself:
 - which servers are entries, and server labels
 - synced folders and people's home folders.
 
-The audit log is lost. [Cloud disks](deploy-file.md#cloud-disks) aren't restored from the bucket, because they outlive your servers and are attached again.
+The audit log is lost.
+
+[Cloud disks](deploy-file.md#cloud-disks) outlive your servers, so they're attached again with everything on them. If they're gone too, the data comes from the bucket.
+
+- **If a lost server still exists in your cloud account, delete it or detach its disks first.** innaticalOS doesn't take a disk from a machine it doesn't know, so trying a recovery can't harm a cluster that's running.
+- Disks from your own [provider](disk-providers.md) aren't checked, so the service waits for them.
 
 **Try it once before you need it.** Restore one service on a spare machine and delete it again. That proves your recovery key is the right one.
 

@@ -36,8 +36,10 @@ API = os.environ.get("DIGITALOCEAN_API", "https://api.digitalocean.com/v2")
 PREFIX = "innos-e2e-"
 REGION = "sfo3"
 SYSTEM = "debian-13-x64"
+MADE = r"innos-[0-9a-f]{10}"
 SIZES = {"server": "s-2vcpu-4gb", "witness": "s-1vcpu-1gb", "helpers": "s-1vcpu-2gb"}
 HELPERS = ("cache", "s3", "hooks")
+MIRROR = json.dumps({"registry-mirrors": ["http://cache:5000"]})
 HERE = Path(__file__).parent.parent
 
 
@@ -84,15 +86,19 @@ def mark_disks(name, droplets):
 
 
 def clean(name):
-    """Deletes what a run made and nothing else: droplets need both its tag and its name, and disks its tag."""
+    """Deletes what a run made and nothing else: droplets need both its tag and a name from it or from innos, and disks its tag."""
     check(name.startswith(PREFIX) and len(name) > len(PREFIX) + 3, f"{name!r} isn't the name of a run")
-    mine = lambda: [d for d in api("GET", f"/droplets?tag_name={name}&per_page=200")["droplets"] if name in d["tags"] and d["name"].startswith(name + "-")]
+    named_here = lambda d: d["name"].startswith(name + "-") or re.fullmatch(MADE, d["name"])
+    mine = lambda: [d for d in api("GET", f"/droplets?tag_name={name}&per_page=200")["droplets"] if name in d["tags"] and named_here(d)]
     droplets = mine()
     if droplets:
         mark_disks(name, droplets)
     for droplet in droplets:
         api("DELETE", f"/droplets/{droplet['id']}")
     until("the servers to be deleted", lambda: not mine(), 300, every=5)
+    for droplet in droplets:
+        if re.fullmatch(MADE, droplet["name"]):
+            api("DELETE", f"/tags/{droplet['name']}")
     for disk in api("GET", "/volumes?per_page=200")["volumes"]:
         if name in disk["tags"]:
             gone = lambda: api("DELETE", f"/volumes/{disk['id']}", tries=1) is not None
@@ -237,6 +243,9 @@ class Cloud:
                 "name": f"{self.name}-{self.count}", "region": REGION, "size": SIZES[kind], "image": SYSTEM,
                 "ssh_keys": [self.key], "vpc_uuid": self.vpc, "tags": [self.name], "monitoring": False})["droplet"]["id"]
 
+        return self.started([(kind, one(kind)) for kind in kinds])
+
+    def started(self, droplets):
         def ready(made):
             kind, id = made
             get = lambda: api("GET", f"/droplets/{id}")["droplet"]
@@ -246,10 +255,14 @@ class Cloud:
             # Otherwise it writes /etc/hosts again on every start.
             machine.sh("cloud-init status --wait >/dev/null; touch /etc/cloud/cloud-init.disabled; echo 'DPkg::Lock::Timeout \"300\";' > /etc/apt/apt.conf.d/99wait", timeout=400)
             return machine
-        made = every(ready, [(kind, one(kind)) for kind in kinds])
+        made = every(ready, droplets)
         self.machines += made
         say(f"        {len(self.machines)} servers, about ${sum(m.price for m in self.machines):.2f} an hour together")
         return made
+
+    def made_by_innos(self):
+        found = api("GET", f"/droplets?tag_name={self.name}&per_page=200")["droplets"]
+        return {d["name"]: d["id"] for d in found if re.fullmatch(MADE, d["name"])}
 
     def take(self, kinds):
         kept, missing = [], []
@@ -434,8 +447,6 @@ class Bed(beds.Bed):
         machines = cloud.take(["witness" if name == "witness" else "server" for name in names])
         for name, machine in zip(names, machines):
             self.servers[name] = Server(self, name, machine)
-        known = [f"{cloud.helpers.private} {' '.join(HELPERS)}", *(f"{s.machine.private} {s.hostname}" for s in self.servers.values())]
-        lines = "\n".join(["127.0.0.1 localhost", "::1 localhost", *known]) + "\n"
         new = [self.servers[name] for name in names]
 
         def prepare(server):
@@ -443,13 +454,36 @@ class Bed(beds.Bed):
             config = (configs or {}).get(server.name)
             server.put({
                 "etc/innos/config.json": json.dumps(self.config(server.name) if config is None else config),
-                "etc/docker/daemon.json": json.dumps({"registry-mirrors": ["http://cache:5000"]}),
+                "etc/docker/daemon.json": MIRROR,
             })
             server.install(self.image)
             server.find_port()
         cloud.build(self.image)
-        every(lambda server: server.sh(f"printf %s {quote(lines)} > /etc/hosts"), self.servers.values())
+        self.introduce()
         every(prepare, new)
+
+    def introduce(self):
+        known = [f"{cloud.helpers.private} {' '.join(HELPERS)}", *(f"{s.machine.private} {s.hostname}" for s in self.servers.values())]
+        lines = "\n".join(["127.0.0.1 localhost", "::1 localhost", *known]) + "\n"
+        every(lambda server: server.sh(f"printf %s {quote(lines)} > /etc/hosts"), [s for s in self.servers.values() if s.machine.on])
+
+    def adopt(self, hostname, droplet):
+        """A server that innos made. Its first start did everything but install innos, since these versions aren't public."""
+        name = hostname.removeprefix("innos-")
+        [machine] = cloud.started([("server", droplet)])
+        server = self.servers[name] = Server(self, name, machine)
+        check(server.sh("hostname") == hostname, f"{hostname} calls itself {server.sh('hostname')}")
+        check(server.sh("stat -c %a /var/lib/innos/join", check=False) == "600", f"{hostname} has no join token")
+        self.introduce()
+        server.put({"etc/docker/daemon.json": MIRROR})
+        server.install(self.image)
+        server.find_port()
+        return server
+
+    def forget(self, server):
+        """innos deleted it itself."""
+        self.servers.pop(server.name).hang_up()
+        server.machine.on = False
 
     def destroy(self, name):
         server = self.servers.pop(name)

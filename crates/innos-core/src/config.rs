@@ -39,6 +39,7 @@ pub struct Config {
     pub setup_code: Option<String>,
     pub backups: Option<BackupSetup>,
     pub alert_webhook: Option<String>,
+    pub secrets: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -109,6 +110,7 @@ impl Default for Config {
             setup_code: None,
             backups: None,
             alert_webhook: None,
+            secrets: BTreeMap::new(),
         }
     }
 }

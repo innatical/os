@@ -614,7 +614,7 @@ impl Services {
             };
             let text = serde_json::to_string_pretty(&meta).map_err(AppError::internal)?;
             write_private(&partial.join(META), &text).await?;
-            fs::rename(&partial, &done).await?;
+            self.list_backup(&partial, &done).await?;
             self.backed_up.send_modify(|count| *count += 1);
             Ok(())
         }
@@ -720,6 +720,7 @@ impl Services {
         save_first: bool,
     ) -> Result<()> {
         let (folder, mut meta) = self.read_meta(name, id).await?;
+        self.whole(&folder).await?;
         let dir = self.service_dir(name)?;
         let installed = fs::try_exists(dir.join(COMPOSE_FILE)).await?;
         if installed {
@@ -752,6 +753,52 @@ impl Services {
             true
         };
         job.step("restoring_backup");
+        let mut put = self.put_back(name, &folder, &meta, remote, installed).await;
+        if let Err(error) = &put
+            && installed
+            && save_first
+            && let Some(saved) = self.newest_backup(name, Kind::BeforeRestore).await?
+        {
+            tracing::warn!(%error, service = name, "a restore failed, so the service is put back as it was");
+            job.step("restoring");
+            let (folder, meta) = self.read_meta(name, &saved).await?;
+            self.put_back(name, &folder, &meta, None, true).await?;
+        } else if put.is_err() {
+            return put;
+        }
+        if running {
+            job.step("starting");
+            let started = async {
+                self.compose(name, &["up", "--detach", "--remove-orphans"]).await?;
+                self.settle(job, name).await
+            };
+            put = put.and(started.await);
+        }
+        put
+    }
+
+    async fn newest_backup(&self, name: &str, kind: Kind) -> Result<Option<String>> {
+        let backups = self.backups().await?.into_iter();
+        let newest = backups.filter(|b| b.service == name && b.kind == kind).max_by_key(|b| b.created_at);
+        Ok(newest.map(|b| b.id))
+    }
+
+    async fn whole(&self, backup: &Path) -> Result<()> {
+        match self.missing_chunks(backup).await?.is_empty() {
+            true => Ok(()),
+            false => Err(crate::failed::compose("A piece of that backup is missing, so nothing was changed.".into())),
+        }
+    }
+
+    async fn put_back(
+        &self,
+        name: &str,
+        folder: &Path,
+        meta: &Meta,
+        remote: Option<&Remote>,
+        installed: bool,
+    ) -> Result<()> {
+        let dir = self.service_dir(name)?;
         let restored = crate::databases::Database::labelled(&meta.compose);
         let newest = match &restored {
             Some((crate::databases::Engine::Postgres, _)) => {
@@ -846,12 +893,6 @@ impl Services {
             && let Some(script) = database.new_timeline_script(newest)
         {
             self.one_off(name, &script).await?;
-        }
-        if running {
-            job.step("starting");
-            self.compose(name, &["up", "--detach", "--remove-orphans"])
-                .await?;
-            self.settle(job, name).await?;
         }
         Ok(())
     }
@@ -1031,7 +1072,8 @@ impl Services {
         fetched: Option<&(PathBuf, Vec<offsite::RemoteLog>)>,
         began: Option<u64>,
     ) -> Result<()> {
-        let (_, meta) = self.read_meta(name, base_id).await?;
+        let (folder, meta) = self.read_meta(name, base_id).await?;
+        self.whole(&folder).await?;
         let data = self.data_volume(name).await?;
         let names = meta
             .chunks
@@ -1320,9 +1362,15 @@ impl Services {
         Ok(dir)
     }
 
+    /// A cleanup that's reading the folder right now could miss it under both names.
+    async fn list_backup(&self, partial: &Path, done: &Path) -> Result<()> {
+        let _writing = self.chunks.writing().await;
+        Ok(fs::rename(partial, done).await?)
+    }
+
     pub async fn finish_incoming(&self, name: &str, id: &str) -> Result<()> {
         let folder = self.backups_dir().join(name);
-        fs::rename(folder.join(format!("{id}{PARTIAL}")), folder.join(id)).await?;
+        self.list_backup(&folder.join(format!("{id}{PARTIAL}")), &folder.join(id)).await?;
         let (dir, mut meta) = self.read_meta(name, id).await?;
         let used: Vec<u16> = self
             .store
@@ -1394,6 +1442,9 @@ impl Services {
                 stderr.read_to_string(&mut problem)
             );
             let status = child.wait().await?;
+            if matches!(written, Err(AppError::Api(..))) {
+                return Err(crate::failed::compose("A piece of that backup is missing.".into()));
+            }
             if !status.success() {
                 return Err(crate::failed::compose(problem.trim().to_owned()));
             }
@@ -1405,9 +1456,14 @@ impl Services {
     }
 
     async fn collect_chunks(&self) -> Result<()> {
+        self.chunks.collect(self.needed_chunks()).await
+    }
+
+    /// What the backups here and those on their way need, or nothing if that can't be said yet.
+    async fn needed_chunks(&self) -> Result<Option<HashSet<String>>> {
         let mut keep = HashSet::new();
         let Ok(mut services) = fs::read_dir(self.backups_dir()).await else {
-            return Ok(());
+            return Ok(None);
         };
         while let Some(service) = services.next_entry().await? {
             let name = service.file_name().to_string_lossy().into_owned();
@@ -1419,7 +1475,7 @@ impl Services {
                 let path = entry.path().join(META);
                 let Ok(text) = fs::read_to_string(&path).await else {
                     if entry.file_name().to_string_lossy().ends_with(PARTIAL) {
-                        return Ok(());
+                        return Ok(None);
                     }
                     continue;
                 };
@@ -1428,7 +1484,7 @@ impl Services {
                 }
             }
         }
-        self.chunks.collect(&keep).await
+        Ok(Some(keep))
     }
 
     pub async fn backup_chunks(&self, name: &str, id: &str) -> Result<Vec<String>> {
@@ -1439,6 +1495,8 @@ impl Services {
     pub async fn missing_chunks(&self, incoming: &Path) -> Result<Vec<String>> {
         let text = fs::read_to_string(incoming.join(META)).await?;
         let meta: Meta = serde_json::from_str(&text).map_err(AppError::internal)?;
+        // A cleanup that began before the backup was listed has to finish first.
+        drop(self.chunks.writing().await);
         let mut missing = Vec::new();
         for name in meta.chunks.into_values().flatten() {
             if !self.chunks.has(&name).await && !missing.contains(&name) {
@@ -1472,7 +1530,7 @@ impl Services {
 
     pub async fn accept_copy(&self, name: &str, id: &str) -> Result<()> {
         let folder = self.backups_dir().join(name);
-        fs::rename(folder.join(format!("{id}{PARTIAL}")), folder.join(id)).await?;
+        self.list_backup(&folder.join(format!("{id}{PARTIAL}")), &folder.join(id)).await?;
         let (_, meta) = self.read_meta(name, id).await?;
         self.prune(name, meta.kind).await
     }

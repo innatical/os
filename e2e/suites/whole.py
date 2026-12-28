@@ -42,7 +42,7 @@ def fill(b):
     b.main.api("PUT", f"/people/{kit}/roles", {"roles": [{"role": "developer", "project": "shop"}]})
     reachable(b)
     psql(b, "create table t(v text); insert into t values ('in the backup')")
-    b.where("files")[0].inside("files", "echo safe > /data/x")
+    b.big = b.where("files")[0].inside("files", "echo safe > /data/x; dd if=/dev/urandom of=/data/big bs=1M count=40 2>/dev/null; sha256sum /data/big")
     for name, home in (("main", b.writer("main")), ("files", b.where("files")[0])):
         home.api("POST", f"/services/{name}/backups")
     listed = lambda: {s["service"]: s for s in b.main.api("GET", "/backups/offsite/backups")["services"]}
@@ -89,6 +89,7 @@ def same(b):
     data = until("the app to see its data", lambda: psql(new, "select v from t").splitlines(), 120)
     check(set(data) == {"in the backup", "after the backup"}, f"the database holds {data}")
     check(new.where("files")[0].inside("files", "cat /data/x") == "safe", "the volume is empty")
+    check(new.where("files")[0].inside("files", "sha256sum /data/big") == b.big, "the big file changed")
     check(new.where("client")[0].inside("client", "printenv KEY") == "hush", "the secret is gone")
     view = new.main.api("GET", "/dev/deploy", token=b.token)
     check(view["file"] == SOURCE and "shop" in view["projects"], f"the deploy is {view}")

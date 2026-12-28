@@ -2,7 +2,7 @@
 
 import time
 
-from bed import ACCESS, SECRET, Bed, check, until
+from bed import Bed, check, until
 from layouts import LAYOUTS as ALL
 from suites._shared import POSTGRES, client, pause, psql, reachable, suite
 
@@ -87,7 +87,7 @@ def fresh(b):
 
 @scenario("a cluster with another key can't read or take over the bucket")
 def wrong_key(b):
-    body = {"endpoint": "http://s3:9000", "region": "us-east-1", "bucket": "backups", "path_style": True, "access_key": ACCESS, "secret_key": SECRET, "recovery_key": "a" * 64}
+    body = {**b.next.target(), "recovery_key": "a" * 64}
     reply = b.next.main.request("PUT", "/api/backups/offsite", body, b.next.admin)
     check(reply.status >= 400, f"another key was taken: {reply}")
     check(b.next.main.api("GET", "/backups/offsite/backups")["services"], "trying broke the bucket")

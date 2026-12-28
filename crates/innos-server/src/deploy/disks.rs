@@ -404,6 +404,19 @@ pub async fn cloud_of<'a>(server: &'a Hosted, cloud: &str, near: Option<&str>) -
     Provided::open(server, spec, cloud).await.map(Opened::Provided)
 }
 
+/// Whether the cloud still has a disk. Someone's own provider runs in the cluster, so it can't be asked before the cluster is back.
+pub async fn exists(server: &Hosted, name: &str, disk: &Disk) -> Result<bool, String> {
+    if !supported(&disk.cloud) {
+        return Ok(true);
+    }
+    let cloud = cloud_of(server, &disk.cloud, None).await?;
+    let found = match &disk.id {
+        Some(id) => cloud.get(id).await?,
+        None => cloud.named(name, &disk.zone).await?,
+    };
+    Ok(found.is_some())
+}
+
 pub async fn bring_all(
     server: &Hosted,
     service: &str,

@@ -40,11 +40,13 @@ impl DigitalOcean {
     pub fn body(&self, name: &str, script: &str) -> serde_json::Value {
         let mut tags = vec![name.to_owned(), "innos".to_owned()];
         tags.extend(self.tags.iter().cloned());
+        // Ids have to be numbers, unlike an image's name or a key's fingerprint.
+        let id = |text: &str| text.parse::<u64>().map_or_else(|_| json!(text), |id| json!(id));
         let mut body = json!({
             "name": name,
             "region": self.region,
             "size": self.size,
-            "image": self.image.as_deref().unwrap_or(IMAGE),
+            "image": id(self.image.as_deref().unwrap_or(IMAGE)),
             "user_data": script,
             "tags": tags,
             "monitoring": true,
@@ -53,7 +55,7 @@ impl DigitalOcean {
             body["vpc_uuid"] = json!(vpc);
         }
         if !self.ssh_keys.is_empty() {
-            body["ssh_keys"] = json!(self.ssh_keys);
+            body["ssh_keys"] = self.ssh_keys.iter().map(|key| id(key)).collect();
         }
         body
     }
@@ -128,5 +130,8 @@ mod tests {
         assert_eq!(body["image"], IMAGE);
         assert_eq!(body["vpc_uuid"], "vpc-1");
         assert!(body.get("ssh_keys").is_none());
+        let keys = vec!["123".into(), "3b:16:bf".into()];
+        let body = DigitalOcean { image: Some("456".into()), ssh_keys: keys, ..cloud }.body("innos-abc", "#!/bin/sh");
+        assert_eq!((&body["image"], &body["ssh_keys"]), (&json!(456), &json!([123, "3b:16:bf"])));
     }
 }

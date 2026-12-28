@@ -34,6 +34,8 @@ nightly=nightly-2026-11-30
 rustup run "$nightly" rustc --version >/dev/null 2>&1 && rustup component list --toolchain "$nightly" --installed | grep -q '^rust-src' ||
     rustup toolchain install "$nightly" --profile minimal --component rust-src --target wasm32-unknown-unknown
 target=crates/innos-ui/target/threads
+# libghostty-vt's build refuses release tags that aren't its own, so git mustn't find this repository from there.
+export GIT_CEILING_DIRECTORIES="$PWD/crates/innos-ui/target"
 # libghostty-vt is Zig; it must match the shared-memory features to link into the threaded module.
 LIBGHOSTTY_VT_SYS_CPU=generic+atomics+bulk_memory+mutable_globals \
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--max-memory=4294967296 -C link-arg=--import-memory -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base" \

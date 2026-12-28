@@ -22,6 +22,10 @@ pub const FEATURES: &[Feature] = &[
         used: |spec| spec.services.values().any(|s| !s.disks.is_empty()),
     },
     Feature {
+        name: "database-disks",
+        used: |spec| spec.services.values().any(|s| s.database.is_some() && !s.disks.is_empty()),
+    },
+    Feature {
         name: "disk-providers",
         used: |spec| !spec.providers.is_empty(),
     },

@@ -262,15 +262,16 @@ class Disks(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
     def show(self, disk):
-        self.answer({**disk, "device": "/dev/loop57"} if disk else {}, 200 if disk else 404)
+        self.answer(disk or {}, 200 if disk else 404)
     def handle_one(self):
         if self.headers["Authorization"] != "Bearer e2e":
             return self.answer({"error": "the token is wrong"}, 401)
         sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if self.path == "/machines/find":
-            return self.answer({"id": sent["name"], "zone": "here", "slots": 1})
+            return self.answer({"id": sent["name"], "zone": "here", "slots": 3})
         if self.path == "/disks" and self.command == "POST":
-            return self.show(disks.setdefault(sent["name"], {"id": sent["name"], "size": sent["size"], "attached_to": []}))
+            free = next(d for n in range(57, 63) if (d := f"/dev/loop{n}") not in [had["device"] for had in disks.values()])
+            return self.show(disks.setdefault(sent["name"], {"id": sent["name"], "size": sent["size"], "attached_to": [], "device": free}))
         if found := re.fullmatch(r"/disks\?name=([^&]+)&zone=here", self.path):
             return self.show(disks.get(found[1]))
         _, _, id, *what = self.path.split("/")
@@ -289,16 +290,7 @@ class Disks(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = handle_one
 http.server.ThreadingHTTPServer(("", 8080), Disks).serve_forever()
 """
-
-
-@scenario("a disk from someone's own provider follows its service", many)
-def provider(bed):
-    first, second = bed.workers[:2]
-    device = "/dev/loop57"
-    first.sh(f"truncate -s 1100M /var/lib/e2e-disk; [ -b {device} ] || mknod {device} b 7 57; losetup {device} /var/lib/e2e-disk")
-    second.sh(f"[ -b {device} ] || mknod {device} b 7 57")
-    volumes = 'volumes = { data = { path = "/data", disk = "1g", provider = "acme" } }'
-    source = lambda on: f"""
+PROVIDED = f"""
 [disks.acme]
 service = "disks"
 token = "${{DISKS_TOKEN}}"
@@ -309,8 +301,17 @@ command = ["python3", "-Iuc", {json.dumps(PROVIDER)}]
 port = 8080
 background = true
 init = true
-{client("files", extra=f'on = "{on.hostname}"' + chr(10) + volumes)}
 """
+
+
+@scenario("a disk from someone's own provider follows its service", many)
+def provider(bed):
+    first, second = bed.workers[:2]
+    device = "/dev/loop57"
+    first.sh(f"truncate -s 1100M /var/lib/e2e-disk; [ -b {device} ] || mknod {device} b 7 57; losetup {device} /var/lib/e2e-disk")
+    second.sh(f"[ -b {device} ] || mknod {device} b 7 57")
+    volumes = 'volumes = { data = { path = "/data", disk = "1g", provider = "acme" } }'
+    source = lambda on: PROVIDED + client("files", extra=f'on = "{on.hostname}"\n{volumes}')
     try:
         bed.main.api("POST", "/secrets/server", {"name": "DISKS_TOKEN", "value": "e2e"})
         bed.deploy(source(first), seconds=300)
@@ -327,6 +328,60 @@ init = true
         for server in (first, second):
             server.sh(f"umount {device}", check=False)
         first.sh(f"losetup -d {device}", check=False)
+
+
+@scenario("each copy of a database has its own disk, and the last one moves with its disk", many)
+def database_disks(bed):
+    devices = ["/dev/loop57", "/dev/loop58"]
+    for server in bed.workers:
+        for number, device in enumerate(devices, 57):
+            server.sh(f"[ -b {device} ] || mknod {device} b 7 {number}")
+    for device in devices:
+        bed.workers[0].sh(f"file=/var/lib/e2e-{device[5:]}; truncate -s 10300M $file; losetup {device} $file")
+    source = lambda copies, on: PROVIDED + f"""
+[databases.stored]
+engine = "postgres"
+version = "18"
+copies = {copies}
+disk = {{ size = "10g", provider = "acme" }}
+on = {json.dumps([server.hostname for server in on])}
+"""
+    mounts = lambda server: {d for d in devices if f"{d} " in server.sh("cat /proc/mounts")}
+    disks = lambda: [d for d in bed.main.api("GET", "/deploy/disks") if d["service"] == "stored"]
+    delete = lambda disk: bed.main.request("DELETE", f"/api/deploy/disks/{disk['name']}", token=bed.main.admin()).status
+    try:
+        bed.main.api("POST", "/secrets/server", {"name": "DISKS_TOKEN", "value": "e2e"}, want=(200, 201, 202, 204, 409))
+        bed.deploy(source(2, bed.workers[:2]), seconds=400)
+        settled(bed, "stored")
+        check([len(mounts(s)) for s in bed.where("stored")] == [1, 1], f"the disks are {disks()}")
+        check(len(disks()) == 2 and all(d["used"] for d in disks()), f"the disks are {disks()}")
+        writer, standby = bed.writer("stored"), bed.standby("stored")
+        writer.sql("stored", "create table notes (text text); insert into notes values ('kept')")
+        until("the standby to have it", lambda: standby.sql("stored", "select text from notes", check=False) == "kept", 60)
+        bed.deploy(source(1, [writer]), seconds=300)
+        until("one copy", lambda: bed.where("stored") == [writer], 120)
+        [spare] = until("the other disk to be free", lambda: [d for d in disks() if not d["used"]], 60)
+        check(delete(next(d for d in disks() if d["used"])) == 409, "a disk that's in use could be deleted")
+        check(delete(spare) == 204, "the free disk couldn't be deleted")
+        bed.deploy(source(1, [standby]), seconds=300)
+        until("the database to move with its disk", lambda: bed.where("stored") == [standby], 180)
+        until("its data", lambda: standby.sql("stored", "select text from notes", check=False) == "kept", 60)
+        check(len(mounts(standby)) == 1 and not mounts(writer), "the disk isn't only on its new server")
+        check(len(disks()) == 1, f"the disks are {disks()}")
+        [free] = set(devices) - mounts(standby)
+        standby.sh(f"dd if=/dev/zero of={free} bs=1M count=16 conv=fsync")
+        bed.deploy(source(2, bed.workers[:2]), seconds=400)
+        settled(bed, "stored")
+        until("the new copy on a server that had another disk to have the data", lambda: writer.sql("stored", "select text from notes", check=False) == "kept", 60)
+        check(mounts(writer) == {free}, f"the new copy is on {mounts(writer)}")
+        until("a backup to start", lambda: writer.request("POST", "/api/services/stored/backups", token=writer.admin()).status < 300, 60)
+        until("the backup", lambda: any(b["service"] == "stored" for b in writer.api("GET", "/backups")), 90)
+    finally:
+        bed.deploy(client("app"), seconds=300)
+        for device in devices:
+            for server in bed.workers:
+                server.sh(f"umount {device}", check=False)
+            bed.workers[0].sh(f"losetup -d {device}", check=False)
 
 
 @scenario("copies on different servers and a job share a folder on a file server", many)

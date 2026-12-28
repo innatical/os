@@ -33,6 +33,15 @@ fn found(volume: &Value) -> Option<Found> {
     })
 }
 
+/// A volume that was just made has null for its Droplets, not an empty list.
+fn created(mut reply: Value) -> Option<Found> {
+    let volume = reply.get_mut("volume")?;
+    if volume.get("droplet_ids").is_some_and(Value::is_null) {
+        volume["droplet_ids"] = json!([]);
+    }
+    found(volume)
+}
+
 fn droplet(machine: &str) -> Result<u64, String> {
     machine.parse().map_err(|_| format!("{machine} isn't a Droplet."))
 }
@@ -107,7 +116,7 @@ impl DiskCloud for DigitalOceanDisks {
             "tags": ["innos"],
         });
         let made = self.ask(Method::POST, "/volumes", Some(body)).await?.ok_or_else(odd)?;
-        found(&made["volume"]).ok_or_else(odd)
+        created(made).ok_or_else(odd)
     }
 
     async fn attach(&self, id: &str, zone: &str, machine: &str) -> Result<(), String> {
@@ -141,5 +150,9 @@ mod tests {
         assert_eq!(on, ["12", "13"]);
         assert!(found(&json!({ "id": "a", "size_gigabytes": 10 })).is_none());
         assert!(found(&json!({ "message": "slow down" })).is_none());
+        let new = json!({ "id": "a", "size_gigabytes": 10, "droplet_ids": null });
+        assert!(found(&new).is_none(), "only a new volume is surely free");
+        assert!(created(json!({ "volume": new })).unwrap().on.is_empty());
+        assert!(created(json!({ "message": "slow down" })).is_none());
     }
 }

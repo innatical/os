@@ -157,7 +157,7 @@ A few rules apply everywhere:
 
 Your cloud charges for each disk, and **disks aren't deleted with their service**. List them with `inn os disks`, and delete one with `inn os disks delete`.
 
-Databases can't use cloud disks, so give them a [standby](databases.md#a-standby) instead. For another cloud, you can [write a disk provider](disk-providers.md).
+Databases can use cloud disks too, and [each copy gets its own](databases.md#on-cloud-disks). For another cloud, you can [write a disk provider](disk-providers.md).
 
 ### Shared storage
 

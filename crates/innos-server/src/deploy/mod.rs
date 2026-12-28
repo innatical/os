@@ -56,6 +56,7 @@ const SLEEPS_LATEST: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_HEAL: Duration = Duration::from_secs(10 * 60);
 const STATELESS_HEAL: Duration = Duration::from_secs(60);
 const DATABASE_TAKEOVER: Duration = run::TAKEOVER_MARGIN;
+const POSTGRES_DISK: u64 = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
@@ -658,6 +659,17 @@ struct RawDatabase {
     #[serde(default)]
     postgis: bool,
     priority: Option<String>,
+    disk: Option<RawDatabaseDisk>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RawDatabaseDisk {
+    From {
+        size: toml::Value,
+        provider: Option<String>,
+    },
+    Size(toml::Value),
 }
 
 #[derive(Deserialize)]
@@ -2189,8 +2201,35 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             "Run 1 copy, or 2 for a standby that takes over. Only Postgres can have two standbys.",
         ));
     }
+    let mut disks = BTreeMap::new();
+    let mut provider = None;
+    if let Some(disk) = raw.disk {
+        let size = match disk {
+            RawDatabaseDisk::Size(size) => size,
+            RawDatabaseDisk::From { size, provider: from } => {
+                provider = from;
+                size
+            }
+        };
+        match disks::gigabytes(&size) {
+            Some(size) if engine == Engine::Postgres && size < POSTGRES_DISK => problems.push(Problem::service(
+                name,
+                format!(
+                    "Give Postgres a disk of at least {POSTGRES_DISK} GB. It keeps several gigabytes of recent changes next to its data."
+                ),
+            )),
+            Some(size) => {
+                disks.insert(crate::databases::DATA.to_owned(), size);
+            }
+            None => problems.push(Problem::service(
+                name,
+                "Set disk to a size in whole gigabytes, like \"10g\".",
+            )),
+        }
+    }
     let heal_after = match raw.heal_after.as_deref() {
         None if copies > 1 => Some(DATABASE_TAKEOVER),
+        None if !disks.is_empty() => Some(disks::HEAL),
         None | Some("never") => None,
         Some(text) => match duration(text) {
             Some(after) if after >= Duration::from_secs(10) => Some(after),
@@ -2371,6 +2410,8 @@ fn check_database(name: &str, raw: RawDatabase) -> Result<ServiceSpec, Vec<Probl
             tls,
             surge: false,
             logins,
+            disks,
+            provider,
             ..service
         }),
         Ok(_) => Err(problems),
@@ -3076,6 +3117,27 @@ mod tests {
         let volumes = "volumes = { data = \"/data\" }";
         assert!(!read(volumes).unwrap().stacks());
         assert!(read(&format!("{volumes}\ncopies = 3\non = [\"tower\", \"nas\"]")).is_err());
+    }
+
+    #[test]
+    fn databases_can_be_on_cloud_disks() {
+        let read = |more: &str| {
+            parse_toml(&format!("[databases.main]\nengine = \"postgres\"\n{more}"))
+                .map(|spec| (reading::needs(&spec), spec.services["main"].clone()))
+        };
+        let (needs, main) = read("disk = \"10g\"").unwrap();
+        assert_eq!(main.disks, BTreeMap::from([("data".to_owned(), 10)]));
+        assert_eq!((main.provider, main.heal_after), (None, Some(disks::HEAL)));
+        assert!(needs.contains("cloud-disks") && needs.contains("database-disks"));
+        let (_, pair) = read("disk = \"10g\"\ncopies = 2").unwrap();
+        assert_eq!(pair.heal_after, Some(DATABASE_TAKEOVER));
+        let from = "disk = { size = \"10g\", provider = \"acme\" }";
+        let (_, provided) = read(&format!("{from}\n[disks.acme]\nurl = \"http://10.0.0.9\"")).unwrap();
+        assert_eq!(provided.provider.as_deref(), Some("acme"));
+        assert!(read(from).is_err());
+        for bad in ["disk = \"9g\"", "disk = \"1500m\"", "disk = \"lots\"", "disk = { provider = \"acme\" }", "disk = true"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

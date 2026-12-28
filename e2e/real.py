@@ -3,7 +3,7 @@
 It costs money. Everything it makes is named after the run and deleted at the end, whatever happens, and it stops by itself
 when its time is up. If this computer dies in the middle, delete what's left with: python3 e2e/real.py clean <run>
 
-DIGITALOCEAN_TOKEN  a token that may read and change droplets, SSH keys, VPCs, firewalls and tags
+DIGITALOCEAN_TOKEN  a token that may read and change droplets, volumes, SSH keys, VPCs, firewalls and tags
 INNOS_REAL_RUN      what to call the run (default: a random name, which it prints first)
 INNOS_REAL_MINUTES  how long it may take, not counting deleting everything (default 105)
 """
@@ -75,13 +75,28 @@ def named(run_name):
     return PREFIX + run_name
 
 
+def mark_disks(name, droplets):
+    """innos names its disks itself, so the ones on a run's droplets get its tag. They're found by it once they're detached."""
+    droplets = {d["id"] for d in droplets}
+    for disk in api("GET", "/volumes?per_page=200")["volumes"]:
+        if name not in disk["tags"] and disk["droplet_ids"] and droplets.issuperset(disk["droplet_ids"]):
+            api("POST", f"/tags/{name}/resources", {"resources": [{"resource_id": disk["id"], "resource_type": "volume"}]})
+
+
 def clean(name):
-    """Deletes what a run made and nothing else: droplets need both its tag and its name."""
+    """Deletes what a run made and nothing else: droplets need both its tag and its name, and disks its tag."""
     check(name.startswith(PREFIX) and len(name) > len(PREFIX) + 3, f"{name!r} isn't the name of a run")
     mine = lambda: [d for d in api("GET", f"/droplets?tag_name={name}&per_page=200")["droplets"] if name in d["tags"] and d["name"].startswith(name + "-")]
-    for droplet in mine():
+    droplets = mine()
+    if droplets:
+        mark_disks(name, droplets)
+    for droplet in droplets:
         api("DELETE", f"/droplets/{droplet['id']}")
     until("the servers to be deleted", lambda: not mine(), 300, every=5)
+    for disk in api("GET", "/volumes?per_page=200")["volumes"]:
+        if name in disk["tags"]:
+            gone = lambda: api("DELETE", f"/volumes/{disk['id']}", tries=1) is not None
+            until("DigitalOcean to delete the disk", gone, 300, every=10)
     for kind, path in (("firewalls", "/firewalls"), ("ssh_keys", "/account/keys"), ("vpcs", "/vpcs")):
         for found in api("GET", f"{path}?per_page=200")[kind]:
             if found["name"] == name:

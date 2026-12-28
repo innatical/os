@@ -54,7 +54,8 @@ You can also put `zone` and `labels` in the [config file](config.md) before you 
 | A service on a [cloud disk](deploy-file.md#cloud-disks) | It starts on another server after two minutes, with all its data |
 | A service with volumes | It's restored from its latest backup after ten minutes |
 | A database with a standby | The standby takes over in about eight seconds |
-| A database without one | It waits for its server. If that never comes back, restore a backup on another server |
+| A database with one copy on a [cloud disk](databases.md#on-cloud-disks) | It starts on another server after two minutes, with everything it had saved |
+| Any other database with one copy | It waits for its server. If that never comes back, restore a backup on another server |
 
 **A service with volumes loses what it saved since its last backup**, which can be a whole day. To lose less, [back it up more often](deploy-file.md#keeping-data).
 

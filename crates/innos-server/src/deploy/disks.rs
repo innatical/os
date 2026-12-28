@@ -34,6 +34,7 @@ pub const HEAL: Duration = Duration::from_secs(2 * 60);
 const MOST: u64 = 16 * 1024;
 const GB: u64 = 1 << 30;
 const MACHINE_EVERY: Duration = Duration::from_secs(30);
+const VOLUME: &str = "innos-disk-";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
@@ -175,6 +176,31 @@ pub struct Want<'a> {
     pub size: u64,
     pub server: u64,
     pub machine: &'a Machine,
+    pub share: Share,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// The service has one disk, which goes where the service goes.
+    One,
+    /// Every copy has its own disk. `from` is the server whose disk this copy takes over.
+    Each { from: Option<u64> },
+}
+
+fn known(disks: BTreeMap<String, Disk>, want: &Want<'_>) -> Option<(String, Disk)> {
+    let mut mine = disks.into_iter().filter(|(_, d)| d.service == want.service && d.volume == want.volume);
+    let Share::Each { from } = want.share else {
+        return mine.next();
+    };
+    let rank = |disk: &Disk| match disk.server {
+        Some(on) if on == want.server => Some(0),
+        Some(on) if Some(on) == from => Some(1),
+        None if from.is_none() => Some(2),
+        _ => None,
+    };
+    mine.filter_map(|(name, disk)| Some((rank(&disk)?, name, disk)))
+        .min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))
+        .map(|(_, name, disk)| (name, disk))
 }
 
 async fn still_leading(book: &impl Book) -> Result<(), String> {
@@ -200,13 +226,11 @@ fn ours(name: &str, disk: &Disk, found: &Found) -> Result<(), String> {
 
 /// Makes the disk if it's new and attaches it to one server, after the cloud confirms no other machine has it.
 pub async fn bring(cloud: &impl DiskCloud, book: &impl Book, want: &Want<'_>) -> Result<(String, Disk), String> {
-    let known = book
-        .disks()
-        .await
-        .into_iter()
-        .find(|(_, d)| d.service == want.service && d.volume == want.volume);
-    let (name, mut disk) = match known {
+    let (name, mut disk) = match known(book.disks().await, want) {
         Some(known) => known,
+        None if matches!(want.share, Share::Each { from: Some(_) }) => {
+            return Err(format!("The disk that {} should take over isn't there any more.", want.service));
+        }
         None => {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let name = format!("innos-{}", &id[..16]);
@@ -216,6 +240,7 @@ pub async fn bring(cloud: &impl DiskCloud, book: &impl Book, want: &Want<'_>) ->
                 cloud: want.machine.cloud.clone(),
                 zone: want.machine.zone.clone(),
                 size: want.size,
+                server: (want.share != Share::One).then_some(want.server),
                 ..Disk::default()
             };
             note(book, &name, &disk).await?;
@@ -385,6 +410,7 @@ pub async fn bring_all(
     wanted: &super::ServiceSpec,
     on: &super::plan::Server,
     installed: bool,
+    from: Option<u64>,
 ) -> Result<Value, String> {
     let machine = on
         .machine_for(wanted.provider.as_deref())
@@ -401,6 +427,10 @@ pub async fn bring_all(
             size: *size,
             server: on.id,
             machine,
+            share: match wanted.database {
+                Some(_) => Share::Each { from },
+                None => Share::One,
+            },
         };
         let (name, mut disk) = bring(&cloud, server, &want).await?;
         let prepare = json!({
@@ -428,9 +458,9 @@ pub async fn bring_all(
     Ok(json!(mounted))
 }
 
-pub async fn filled(server: &Hosted, service: &str) -> Result<(), String> {
+pub async fn filled(server: &Hosted, service: &str, on: u64) -> Result<(), String> {
     for (name, mut disk) in server.disks().await {
-        if disk.service == service && disk.ready && !disk.filled {
+        if disk.service == service && disk.server == Some(on) && disk.ready && !disk.filled {
             disk.filled = true;
             note(server, &name, &disk).await?;
         }
@@ -457,7 +487,7 @@ pub struct Mounted {
 }
 
 pub fn volume_name(disk: &str) -> String {
-    format!("innos-disk-{disk}")
+    format!("{VOLUME}{disk}")
 }
 
 pub fn on_disks(compose: &str, disks: &BTreeMap<String, Mounted>) -> Option<String> {
@@ -472,6 +502,36 @@ pub fn on_disks(compose: &str, disks: &BTreeMap<String, Mounted>) -> Option<Stri
         });
     }
     serde_json::to_string_pretty(&config).ok()
+}
+
+/// A saved compose file with the volumes that are on disks where the service has them now, and what each of those is called.
+pub fn kept_on(current: &str, saved: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let current: Value = serde_json::from_str(current).ok()?;
+    let mut saved: Value = serde_json::from_str(saved).ok()?;
+    let mut names = BTreeMap::new();
+    for (key, had) in saved.get_mut("volumes")?.as_object_mut()? {
+        let now = &current["volumes"][key];
+        let Some(name) = now["name"].as_str() else {
+            continue;
+        };
+        let on_disk = |volume: &Value| volume["name"].as_str().is_some_and(is_disk);
+        if on_disk(now) || on_disk(had) {
+            names.insert(key.clone(), name.to_owned());
+            *had = now.clone();
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some((serde_json::to_string_pretty(&saved).ok()?, names))
+}
+
+pub fn is_disk(volume: &str) -> bool {
+    volume.starts_with(VOLUME)
+}
+
+pub fn uses_disks(compose: &str) -> bool {
+    compose.contains(&format!("\"{VOLUME}"))
 }
 
 #[cfg(test)]
@@ -629,6 +689,7 @@ mod tests {
             size,
             server,
             machine: &machine,
+            share: Share::One,
         };
         let done = bring(cloud, book, &want).await;
         assert!(!cloud.0.lock().unwrap().twice, "the disk was on two servers");
@@ -650,6 +711,43 @@ mod tests {
         assert_eq!((again, disk.server), (name, Some(2)));
         assert_eq!(cloud.on(), ["m2"]);
         assert_eq!(cloud.made(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_copy_of_a_database_has_its_own_disk() {
+        let (cloud, book) = (Pretend::default(), Notes::default());
+        let copy = async |server: u64, from: Option<u64>| {
+            let machine = at(server);
+            let want = Want {
+                service: "main",
+                volume: "data",
+                size: 10,
+                server,
+                machine: &machine,
+                share: Share::Each { from },
+            };
+            bring(&cloud, &book, &want).await
+        };
+        let first = copy(1, None).await.unwrap().0;
+        let second = copy(2, None).await.unwrap().0;
+        assert_ne!(first, second);
+        assert_eq!((copy(1, None).await.unwrap().0, cloud.made()), (first.clone(), 2));
+        let (moved, disk) = copy(3, Some(1)).await.unwrap();
+        assert_eq!((moved, disk.server), (first.clone(), Some(3)));
+        assert_eq!(copy(3, Some(1)).await.unwrap().0, first, "trying again finds the same disk");
+        assert!(copy(4, Some(1)).await.unwrap_err().contains("isn't there any more"));
+        assert_eq!((copy(2, None).await.unwrap().0, cloud.made()), (second, 2));
+    }
+
+    #[test]
+    fn a_restored_backup_stays_on_the_disk_the_service_has_now() {
+        let compose = |data: &str| json!({ "volumes": { "data": { "name": data }, "backup": { "name": "b" } } }).to_string();
+        let (now, names) = kept_on(&compose("innos-disk-new"), &compose("innos-disk-old")).unwrap();
+        assert!(now.contains("innos-disk-new") && !now.contains("innos-disk-old"));
+        assert_eq!(names, BTreeMap::from([("data".to_owned(), "innos-disk-new".to_owned())]));
+        assert!(kept_on(&compose("innos-disk-new"), &compose("innos-main_data")).is_some());
+        assert!(kept_on(&compose("innos-main_data"), &compose("innos-main_data")).is_none());
+        assert!(uses_disks(&compose("innos-disk-new")) && !uses_disks(&compose("innos-main_data")));
     }
 
     #[tokio::test]
@@ -731,6 +829,7 @@ mod tests {
             size: 10,
             server: 2,
             machine: &far,
+            share: Share::One,
         };
         assert!(bring(&cloud, &book, &want).await.unwrap_err().contains("nyc3"));
         assert_eq!(sized(&cloud, &book, 1, 20).await.unwrap().1.size, 20);

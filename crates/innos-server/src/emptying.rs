@@ -168,6 +168,7 @@ mod tests {
             status: "running".into(),
             running: 1,
             database: None,
+            on_disk: false,
         });
         let mut world = World {
             servers: vec![server(1, "tower"), server(2, "attic")],

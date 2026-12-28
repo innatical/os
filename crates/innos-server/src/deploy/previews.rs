@@ -195,6 +195,9 @@ pub(super) fn adapt(file: &mut Table, changes: &Table, preview: Preview, rules: 
             if let Some(domains) = entry.get_mut("domains").filter(|_| !set(section, &name, "domains")) {
                 *domains = moved(domains, preview, rules.domain.as_deref());
             }
+            if section == "databases" && !set(section, &name, "disk") {
+                entry.remove("disk");
+            }
             let volumes = entry.get_mut("volumes").and_then(Value::as_table_mut);
             for (_, volume) in volumes.into_iter().flatten() {
                 if let Some(path) = volume.get("path").cloned() {
@@ -298,6 +301,7 @@ mod tests {
         [databases.store]
         engine = "postgres"
         copies = 2
+        disk = "20g"
         synchronous = true
         memory = "512m"
 
@@ -333,7 +337,7 @@ mod tests {
         assert_eq!(web.container().unwrap().volumes["files"], "/files");
         assert!(web.backups.as_ref().is_some_and(|policy| !policy.enabled));
         let store = &spec.services["shop-preview-42-store"];
-        assert_eq!((store.copies, store.synchronous), (1, false));
+        assert_eq!((store.copies, store.synchronous, store.disks.len()), (1, false, 0));
         let lookup = spec.lookup("shop-preview-42-web");
         assert_eq!((lookup.project, lookup.preview), (Some("shop-preview-42"), Some("shop-preview")));
         assert_eq!(spec.limits_of("shop-preview-42").len(), 1);

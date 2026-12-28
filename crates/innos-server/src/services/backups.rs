@@ -183,6 +183,14 @@ fn own_volumes(listed: &str, project: &str, config: &serde_json::Value) -> Vec<V
         .collect()
 }
 
+/// Leaves out volumes the service used before, like a disk that has moved on or the volume its data was copied from.
+fn in_use(volumes: &mut Vec<Volume>, config: &serde_json::Value) {
+    volumes.retain(|volume| match config["volumes"][&volume.key]["name"].as_str() {
+        Some(now) => now == volume.name,
+        None => !crate::deploy::disks::is_disk(&volume.name),
+    });
+}
+
 fn valid_id(id: &str) -> bool {
     (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
@@ -275,6 +283,15 @@ impl Services {
 
     async fn volumes(&self, name: &str) -> Result<Vec<Volume>> {
         let config = self.config(name).await?;
+        let mut found = self.volumes_ever(name, &config).await?;
+        in_use(&mut found, &config);
+        let mut roots = vec![self.service_dir(name)?];
+        roots.extend(self.imported_from(name).await.map(PathBuf::from));
+        found.extend(own_folders(&config, &roots));
+        Ok(found)
+    }
+
+    async fn volumes_ever(&self, name: &str, config: &serde_json::Value) -> Result<Vec<Volume>> {
         let mut command = Command::new(&self.program);
         command.args([
             "volume",
@@ -288,12 +305,9 @@ impl Services {
         let mut found = own_volumes(
             &String::from_utf8_lossy(&out),
             &format!("{PREFIX}{name}"),
-            &config,
+            config,
         );
         found.retain(|volume| !together::is_scratch(name, &volume.key) && !crate::deploy::shared::is_shared(&volume.name));
-        let mut roots = vec![self.service_dir(name)?];
-        roots.extend(self.imported_from(name).await.map(PathBuf::from));
-        found.extend(own_folders(&config, &roots));
         Ok(found)
     }
 
@@ -303,12 +317,14 @@ impl Services {
     }
 
     pub(super) async fn volumes_to_delete(&self, name: &str) -> Vec<String> {
-        let (Ok(config), Ok(volumes)) = (self.config(name).await, self.volumes(name).await) else {
+        let Ok(config) = self.config(name).await else {
+            return Vec::new();
+        };
+        let Ok(volumes) = self.volumes_ever(name, &config).await else {
             return Vec::new();
         };
         volumes
             .into_iter()
-            .filter(|v| !v.is_folder())
             .filter(|v| config["volumes"][&v.key]["external"] != true)
             .map(|v| v.name)
             .collect()
@@ -703,9 +719,20 @@ impl Services {
         remote: Option<&Remote>,
         save_first: bool,
     ) -> Result<()> {
-        let (folder, meta) = self.read_meta(name, id).await?;
+        let (folder, mut meta) = self.read_meta(name, id).await?;
         let dir = self.service_dir(name)?;
         let installed = fs::try_exists(dir.join(COMPOSE_FILE)).await?;
+        if installed {
+            let current = fs::read_to_string(dir.join(COMPOSE_FILE)).await?;
+            if let Some((compose, names)) = crate::deploy::disks::kept_on(&current, &meta.compose) {
+                meta.compose = compose;
+                for volume in &mut meta.volumes {
+                    if let Some(now) = names.get(&volume.key) {
+                        volume.name.clone_from(now);
+                    }
+                }
+            }
+        }
         if installed
             && save_first
             && let Some(remote) = remote
@@ -1005,11 +1032,7 @@ impl Services {
         began: Option<u64>,
     ) -> Result<()> {
         let (_, meta) = self.read_meta(name, base_id).await?;
-        let data = meta
-            .volumes
-            .iter()
-            .find(|v| v.key == "data")
-            .ok_or_else(|| crate::failed::compose("that backup has no data".into()))?;
+        let data = self.data_volume(name).await?;
         let names = meta
             .chunks
             .get("data")
@@ -1047,7 +1070,7 @@ impl Services {
             self.copy_in_logs(&scratch.name, fetched, replace).await?;
         }
         let command = self.helper(
-            &data.name,
+            &data,
             false,
             &[
                 "sh",
@@ -1564,6 +1587,23 @@ mod tests {
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         assert_eq!(found, [(text(project.clone()), Some("app.conf".into())), (text(project.join("data")), None)]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_disk_a_service_has_now_is_its_data() {
+        let config = serde_json::json!({ "volumes": { "data": { "name": "innos-disk-new" } } });
+        let project = "innos-main";
+        let line = |name: &str, key: &str| format!("{name}\t{project}\t{key}\n");
+        let listed = line("innos-disk-gone", "data")
+            + &line("innos-disk-new", "data")
+            + &line("innos-main_data", "data")
+            + &line("innos-disk-other", "files")
+            + &line("innos-main_old", "old");
+        let mut found = own_volumes(&listed, project, &config);
+        assert_eq!(found.len(), 5);
+        in_use(&mut found, &config);
+        let names: Vec<_> = found.into_iter().map(|v| v.name).collect();
+        assert_eq!(names, ["innos-disk-new", "innos-main_old"]);
     }
 
     #[test]

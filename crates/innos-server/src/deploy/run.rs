@@ -461,6 +461,7 @@ pub(super) async fn world_seen(server: &Hosted, look: Look) -> Result<World> {
                     revision: service["revision"].as_str().map(str::to_owned),
                     status: service["status"].as_str().unwrap_or("unknown").to_owned(),
                     database: service["database"].as_str().map(str::to_owned),
+                    on_disk: service["on_disk"].as_bool().unwrap_or(false),
                     running: service["containers"]
                         .as_array()
                         .into_iter()
@@ -742,6 +743,14 @@ pub fn revisions(spec: &Spec, state: &DeployState, secrets: &Secrets) -> BTreeMa
     revisions_at(spec, deployed_commit(state), secrets)
 }
 
+fn on_disks(service: &super::ServiceSpec) -> String {
+    let disks: Vec<&str> = service.disks.keys().map(String::as_str).collect();
+    match disks.is_empty() {
+        true => String::new(),
+        false => format!("\ndisks {}", disks.join(",")),
+    }
+}
+
 pub fn revisions_at(
     spec: &Spec,
     commit: Option<&str>,
@@ -753,18 +762,17 @@ pub fn revisions_at(
             let base = match &service.source {
                 Source::Store(_) => return None,
                 Source::Database => {
-                    hex(&service.database.as_ref()?.compose_with(
+                    let mut text = service.database.as_ref()?.compose_with(
                         &service.settings,
                         service.tls,
                         &service.limits,
-                    ))
+                    );
+                    text.push_str(&on_disks(service));
+                    hex(&text)
                 }
                 Source::Container(container) => {
                     let mut text = serde_json::to_string(container).ok()?;
-                    if !service.disks.is_empty() {
-                        let disks: Vec<&str> = service.disks.keys().map(String::as_str).collect();
-                        text.push_str(&format!("\ndisks {}", disks.join(",")));
-                    }
+                    text.push_str(&on_disks(service));
                     match container.from_repo() {
                         true => {
                             let kept = spec.rollouts.commits.get(name).map(String::as_str);
@@ -1268,7 +1276,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             "surge": wanted.surge && !now.plan.tight.contains(&(service.to_owned(), on)),
         }))
     };
-    let disks = |on: u64| async move {
+    let disks = |on: u64, from: Option<u64>| async move {
         let Some(wanted) = wanted.filter(|w| !w.disks.is_empty()) else {
             return Ok(Value::Null);
         };
@@ -1281,31 +1289,31 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             .services
             .get(&on)
             .is_some_and(|services| services.iter().any(|a| a.name == service));
-        super::disks::bring_all(server, service, wanted, member, installed)
+        super::disks::bring_all(server, service, wanted, member, installed, from)
             .await
             .map_err(crate::failed::disk)
     };
-    let deployed_with_disks = |on: u64| async move {
+    let deployed_with_disks = |on: u64, from: Option<u64>| async move {
         let mut deploy = deploy_info(on)?;
-        deploy["disks"] = disks(on).await?;
+        deploy["disks"] = disks(on, from).await?;
         Ok::<_, AppError>(deploy)
     };
-    let filled = || async move {
+    let filled = |on: u64| async move {
         match wanted.is_some_and(|w| !w.disks.is_empty()) {
-            true => super::disks::filled(server, service).await.map_err(crate::failed::disk),
+            true => super::disks::filled(server, service, on).await.map_err(crate::failed::disk),
             false => Ok(()),
         }
     };
-    let start_on_disk = |on: u64| async move {
+    let start_on_disk = |on: u64, from: u64| async move {
         let wanted = wanted.ok_or_else(|| AppError::internal("not in the deploy"))?;
         let body = json!({
             "name": service,
             "local": wanted.local,
             "embed": wanted.embed,
-            "deploy": deployed_with_disks(on).await?,
+            "deploy": deployed_with_disks(on, Some(from)).await?,
         });
         send(server, on, "POST", "/api/services".into(), body).await?;
-        filled().await
+        filled(on).await
     };
     let prepare = |on: u64| async move {
         if wanted.is_some_and(|w| w.from_repo()) {
@@ -1317,7 +1325,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
     match step {
         Step::Install { on, version, .. } => {
             let wanted = wanted.ok_or_else(|| AppError::internal("not in the deploy"))?;
-            let deploy = deployed_with_disks(*on).await?;
+            let deploy = deployed_with_disks(*on, None).await?;
             let body = match (&wanted.source, store_service) {
                 (Source::Store(_), Some(store)) => {
                     let version = match version {
@@ -1350,7 +1358,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
                 _ => return Err(AppError::internal("the store service is missing")),
             };
             send(server, *on, "POST", "/api/services".into(), body).await?;
-            filled().await?;
+            filled(*on).await?;
             placed(server, world, service, &[*on], &[]).await
         }
         Step::Update { on, revision, .. } => {
@@ -1362,7 +1370,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
                 body["secrets"] = json!({});
                 body["env"] = json!({});
             } else {
-                body["disks"] = disks(*on).await?;
+                body["disks"] = disks(*on, None).await?;
                 if let Some(db) = wanted.and_then(|w| w.database.as_ref())
                     && world.writers.get(service) == Some(on)
                 {
@@ -1371,13 +1379,13 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             }
             send(server, *on, "PUT", format!("/api/services/{service}/deploy"), body).await?;
             match revision {
-                Some(_) => filled().await,
+                Some(_) => filled(*on).await,
                 None => Ok(()),
             }
         }
-        Step::Grow { on, .. } => disks(*on).await.map(drop),
+        Step::Grow { on, .. } => disks(*on, None).await.map(drop),
         Step::Reattach { on, lost, .. } => {
-            start_on_disk(*on).await?;
+            start_on_disk(*on, *lost).await?;
             placed(server, world, service, &[*on], &[*lost]).await
         }
         Step::Move { from, to, .. } if wanted.is_some_and(|w| !w.disks.is_empty()) => {
@@ -1390,7 +1398,7 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
                 send(server, *from, "DELETE", format!("/api/services/{service}"), body).await?;
             }
             super::disks::let_go(server, service, *from).await?;
-            start_on_disk(*to).await?;
+            start_on_disk(*to, *from).await?;
             placed(server, world, service, &[*to], &[*from]).await
         }
         Step::Start { on, .. } => {
@@ -1984,22 +1992,25 @@ pub async fn round(server: &Node) -> Result<()> {
         }
     }
     for (service, wanted) in &now.spec.services {
-        let settled = !now.world.rolling.contains_key(service)
-            && !now.plan.steps.iter().any(|s| s.service() == service)
-            && now.world.disks.values().any(|d| {
-                d.service == *service
-                    && !d.filled
-                    && d.server.is_some_and(|on| {
-                        let installed = now.world.services.get(&on).into_iter().flatten().find(|a| a.name == *service);
-                        installed.is_some_and(|a| {
-                            a.revision.is_some() && a.revision.as_ref() == now.world.revisions.get(service)
-                        })
-                    })
-            });
-        if settled && !wanted.disks.is_empty()
-            && let Err(error) = super::disks::filled(server, service).await
+        if wanted.disks.is_empty()
+            || now.world.rolling.contains_key(service)
+            || now.plan.steps.iter().any(|s| s.service() == service)
         {
-            tracing::warn!(error, service, "noting that a disk is in use");
+            continue;
+        }
+        let empty = now.world.disks.values().filter(|d| d.service == *service && !d.filled);
+        let settled: BTreeSet<u64> = empty
+            .filter_map(|d| d.server)
+            .filter(|on| {
+                super::plan::installed(&now.world, *on, service).is_some_and(|a| {
+                    a.revision.is_some() && a.revision.as_ref() == now.world.revisions.get(service)
+                })
+            })
+            .collect();
+        for on in settled {
+            if let Err(error) = super::disks::filled(server, service, on).await {
+                tracing::warn!(error, service, "noting that a disk is in use");
+            }
         }
     }
     if let Err(error) = super::scale::adjust(server, &now).await {
@@ -2542,6 +2553,14 @@ async fn keep_writers_noting(
             .get(service)
             .and_then(|w| holders.iter().find(|s| s.id == w.server).map(|s| (w, *s)));
         let Some((writer, at)) = current else {
+            let known = now.state.writers.contains_key(service);
+            let unheard = now.world.disks.values().any(|disk| {
+                disk.service == *service
+                    && disk.filled
+                    && disk.server.is_none_or(|on| {
+                        !roles.contains_key(&on) && (!known || holders.iter().any(|s| s.id == on))
+                    })
+            });
             if server.deployer.worth_saying(service, "choosing") {
                 tracing::info!(
                     service,
@@ -2552,7 +2571,7 @@ async fn keep_writers_noting(
                 );
             }
             let pick = most_caught_up(&roles, |s| !s.standby)
-                .or_else(|| most_caught_up(&roles, |s| s.standby));
+                .or_else(|| most_caught_up(&roles, |s| s.standby && !unheard));
             if let Some((id, stats)) = pick {
                 if stats.standby || stats.fenced {
                     role(server, *id, service, "promote", json!({})).await?;

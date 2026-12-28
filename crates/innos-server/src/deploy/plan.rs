@@ -284,6 +284,7 @@ pub struct Installed {
     pub status: String,
     pub running: usize,
     pub database: Option<String>,
+    pub on_disk: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -416,7 +417,7 @@ impl Step {
                 format!("Remove {service} from {} (its data is kept)", name(on))
             }
             Step::Reattach { service, on, lost } => {
-                match world.servers.iter().find(|s| s.id == *lost) {
+                match world.servers.iter().find(|s| s.id == *lost && !s.up) {
                     Some(lost) => format!(
                         "Move {service}'s disk to {} and start it there, since {} is offline",
                         name(on),
@@ -780,15 +781,18 @@ fn plan_service(
         d.service == service
             && d.filled
             && !wanted.disks.contains_key(&d.volume)
-            && wanted.container().is_some_and(|c| c.volumes.contains_key(&d.volume))
+            && (wanted.database.is_some() || wanted.container().is_some_and(|c| c.volumes.contains_key(&d.volume)))
     });
     if let Some(disk) = on_disk {
         note(
             out,
-            format!(
-                "Its volume {} is on a cloud disk, and the deploy file doesn't say so any more. Put disk back, or give the volume another name to start with an empty one.",
-                disk.volume
-            ),
+            match wanted.database {
+                Some(_) => "Its data is on a cloud disk, and the deploy file doesn't say so any more. Put disk back. To start with an empty one, take the database out, delete its disks and add it again.".into(),
+                None => format!(
+                    "Its volume {} is on a cloud disk, and the deploy file doesn't say so any more. Put disk back, or give the volume another name to start with an empty one.",
+                    disk.volume
+                ),
+            },
         );
         return None;
     }
@@ -803,10 +807,13 @@ fn plan_service(
     if let Some(disk) = elsewhere {
         note(
             out,
-            format!(
-                "The disk of {} is from {}, and a disk can't change providers. Put the provider back, or give the volume another name to start with an empty one.",
-                disk.volume, disk.cloud
-            ),
+            match wanted.database {
+                Some(_) => format!("Its disk is from {}, and a disk can't change providers. Put the provider back.", disk.cloud),
+                None => format!(
+                    "The disk of {} is from {}, and a disk can't change providers. Put the provider back, or give the volume another name to start with an empty one.",
+                    disk.volume, disk.cloud
+                ),
+            },
         );
         return None;
     }
@@ -843,9 +850,20 @@ fn plan_service(
             );
         }
     }
-    if !wanted.disks.is_empty() {
+    let on_disks = !wanted.disks.is_empty();
+    if on_disks && !is_database {
         return Some(plan_on_disk(service, wanted, spec, world, load, out));
     }
+    let own_disk = |server: u64| {
+        world
+            .disks
+            .values()
+            .filter(|d| on_disks && d.service == service && wanted.disks.contains_key(&d.volume))
+            .find(|d| d.server == Some(server))
+    };
+    let attaches = |server: &Server, disk: Option<&Disk>| {
+        !on_disks || can_attach(server, disk.or_else(|| own_disk(server.id)), wanted, world)
+    };
     let way = out.way.get(service).cloned().unwrap_or_default();
     let placed = world.placed.get(service);
     let mut holders = holders(world, service);
@@ -859,20 +877,34 @@ fn plan_service(
             s.id,
         )
     });
-    let hurry = world.hurry.contains(service);
-    let healing = |server: &Server| {
-        !server.up
-            && (hurry
-                || wanted
-                    .heal_after
-                    .is_some_and(|after| server.offline_for >= after))
-    };
+    // A standby takes over long before this, so its disk only moves when the server stays away.
+    let heal_after = wanted.heal_after.map(|after| match on_disks && wanted.running() > 1 {
+        true => after.max(disks::HEAL),
+        false => after,
+    });
+    let hurry = world.hurry.contains(service) && (!on_disks || !holders.iter().any(|s| s.up));
+    let healing =
+        |server: &Server| !server.up && (hurry || heal_after.is_some_and(|after| server.offline_for >= after));
 
     let mut kept: Vec<&Server> = Vec::new();
     let mut misplaced: Vec<&Server> = Vec::new();
     let mut lost: Vec<&Server> = Vec::new();
+    let mut without_disk: Vec<&Server> = Vec::new();
     for server in &holders {
-        if !eligible(server) {
+        if on_disks {
+            let filled = own_disk(server.id).is_some_and(|d| d.filled);
+            let left_behind = own_disk(server.id).is_none()
+                && installed(world, server.id, service).is_some_and(|here| here.on_disk);
+            if server.up && left_behind {
+                without_disk.push(server);
+            } else if healing(server) {
+                lost.push(server);
+            } else if server.up && !eligible(server) && filled {
+                misplaced.push(server);
+            } else {
+                kept.push(server);
+            }
+        } else if !eligible(server) {
             if server.up {
                 misplaced.push(server);
             }
@@ -897,13 +929,18 @@ fn plan_service(
         false => running(service, wanted, world),
     };
     let first_step = out.steps.len();
+    out.steps.extend(without_disk.iter().map(|server| Step::Remove {
+        service: service.to_owned(),
+        on: server.id,
+    }));
     let mut taken: BTreeSet<u64> = holders.iter().map(|s| s.id).collect();
-    let pick = |taken: &mut BTreeSet<u64>, load: &mut Loads, spread: &mut Vec<u64>| {
+    let pick = |taken: &mut BTreeSet<u64>, load: &mut Loads, spread: &mut Vec<u64>, disk: Option<&Disk>| {
+        let home = disk.and_then(|d| d.server);
         let chosen = world
             .servers
             .iter()
             .filter(|s| s.takes_more() && eligible(s) && !taken.contains(&s.id))
-            .filter(|s| fits(s, needs, load) > 0)
+            .filter(|s| attaches(s, disk) && fits(s, needs, load) > 0)
             .min_by_key(|s| {
                 let here = load.get(&s.id).copied().unwrap_or_default();
                 let share = match s.room {
@@ -912,7 +949,7 @@ fn plan_service(
                     None => 1000,
                 };
                 (
-                    s.disk,
+                    (home != Some(s.id) && (disk.is_some() || own_disk(s.id).is_none()), s.disk),
                     is_database && !s.primary,
                     s.temporary,
                     in_zone(world, spread, s.about.zone.as_ref()),
@@ -927,16 +964,37 @@ fn plan_service(
         load.entry(chosen).or_default().services += 1;
         Some(chosen)
     };
-    let asked = |taken: &BTreeSet<u64>| -> Vec<&Server> {
+    let asked_for = |taken: &BTreeSet<u64>, disk: Option<&Disk>| -> Vec<&Server> {
         let servers = world.servers.iter();
-        servers.filter(|s| s.takes_more() && eligible(s) && !taken.contains(&s.id)).collect()
+        servers
+            .filter(|s| s.takes_more() && eligible(s) && !taken.contains(&s.id) && attaches(s, disk))
+            .collect()
     };
-    let full = |taken: &BTreeSet<u64>, load: &Loads| {
-        let asked = asked(taken);
+    let asked = |taken: &BTreeSet<u64>| asked_for(taken, None);
+    let full_for = |taken: &BTreeSet<u64>, load: &Loads, disk: Option<&Disk>| {
+        let asked = asked_for(taken, disk);
         if asked.is_empty() {
-            return full_disks(world, |s| eligible(s) && !taken.contains(&s.id));
+            return full_disks(world, |s| eligible(s) && !taken.contains(&s.id) && attaches(s, disk));
         }
         (!needs.is_nothing()).then(|| no_room(needs, &asked, load))
+    };
+    let full = |taken: &BTreeSet<u64>, load: &Loads| full_for(taken, load, None);
+    let no_place = |taken: &BTreeSet<u64>, load: &Loads, disk: &Disk| {
+        full_for(taken, load, Some(disk)).unwrap_or_else(|| {
+            format!("Its disk is in {}, and no other server there can take it right now.", disk.zone)
+        })
+    };
+    let onto = |on: u64, disk: &Disk| match disk.server.filter(|from| *from != on) {
+        Some(lost) => Step::Reattach {
+            service: service.to_owned(),
+            on,
+            lost,
+        },
+        None => Step::Install {
+            service: service.to_owned(),
+            on,
+            version: None,
+        },
     };
     let grows = world.grows(service, &wanted.on);
     let per_new_server = world.new_server.map_or(usize::MAX, |room| room.holds(needs));
@@ -974,7 +1032,8 @@ fn plan_service(
             });
             continue;
         }
-        match pick(&mut taken, load, &mut spread) {
+        let disk = own_disk(server.id);
+        match pick(&mut taken, load, &mut spread, disk) {
             Some(to) => {
                 out.steps.push(Step::Move {
                     service: service.to_owned(),
@@ -992,10 +1051,10 @@ fn plan_service(
             }
             None => {
                 stuck.push(server);
-                if make_way(service, wanted, spec, world, &asked(&taken), load, out).is_some() {
+                if make_way(service, wanted, spec, world, &asked_for(&taken, disk), load, out).is_some() {
                     continue;
                 }
-                let text = match full(&taken, load) {
+                let text = match disk.map(|disk| no_place(&taken, load, disk)).or_else(|| full(&taken, load)) {
                     Some(full) => format!("It should move off {}. {full}", server.name),
                     None => format!(
                         "It should move off {}, but no suitable server is online.",
@@ -1008,6 +1067,77 @@ fn plan_service(
     }
 
     let standby = wanted.database.is_some() && copies > 1;
+    let live = |out: &Plan| {
+        let moved = |s: &Step| matches!(s, Step::Move { .. } | Step::Reattach { .. } | Step::Install { .. });
+        kept.iter().any(|s| s.up) || !stuck.is_empty() || out.steps[first_step..].iter().any(moved)
+    };
+    let mut spares: Vec<(&String, &Disk)> = Vec::new();
+    if on_disks {
+        let mine = world.disks.iter().filter(|(_, d)| d.service == service && wanted.disks.contains_key(&d.volume));
+        spares.extend(mine.filter(|(_, d)| {
+            d.filled && !d.server.is_some_and(|on| holders.iter().any(|h| h.id == on) && !lost.iter().any(|l| l.id == on))
+        }));
+        let from = |on: Option<u64>| (on.is_none() || on != writer, !lost.iter().any(|l| Some(l.id) == on));
+        spares.sort_by_key(|(name, d)| (from(d.server), *name));
+    }
+    // An older disk could take over while the newest data is only away for a moment.
+    if on_disks && !live(out) && kept.iter().any(|s| writer.is_none_or(|writer| writer == s.id)) {
+        need = 0;
+    }
+    if need > 0 && !live(out) && !spares.is_empty() {
+        let newest = spares[0].1.server.is_some_and(|on| Some(on) == writer);
+        let sure = if newest { 1 } else { spares.len() };
+        if sure > need {
+            note(
+                out,
+                format!(
+                    "It has {sure} disks, and nothing says which one is the newest. Set copies = {sure} so it can compare them, or delete the ones it doesn't need."
+                ),
+            );
+            need = 0;
+        }
+        let mut found = Vec::new();
+        for (_, disk) in spares.iter().take(if need == 0 { 0 } else { sure }) {
+            match pick(&mut taken, load, &mut spread, Some(disk)) {
+                Some(on) => found.push(onto(on, disk)),
+                None => {
+                    if make_way(service, wanted, spec, world, &asked_for(&taken, Some(disk)), load, out).is_none() {
+                        note(out, no_place(&taken, load, disk));
+                        if world.grows(service, &wanted.on) && world.new_server.is_none_or(|room| room.holds(needs) > 0) {
+                            out.short = out.short.max(1);
+                        }
+                    }
+                    need = 0;
+                    break;
+                }
+            }
+        }
+        if need > 0 {
+            need -= found.len();
+            spares.drain(..sure);
+            out.steps.append(&mut found);
+        }
+    }
+    if need > 0 && live(out) {
+        for (_, disk) in &spares {
+            if need == 0 {
+                break;
+            }
+            if let Some(on) = pick(&mut taken, load, &mut spread, Some(disk)) {
+                out.steps.push(onto(on, disk));
+                need -= 1;
+            }
+        }
+    }
+    if on_disks && need > 0 && !live(out) && !holders.is_empty() {
+        if let Some(server) = lost.first() {
+            note(
+                out,
+                format!("{} is offline, and its data isn't on a cloud disk yet, so it waits for it to come back.", server.name),
+            );
+        }
+        need = 0;
+    }
     for server in &lost {
         if need == 0 || standby {
             break;
@@ -1072,7 +1202,13 @@ fn plan_service(
     }
 
     for server in kept.iter().filter(|s| !s.up) {
-        let text = match wanted.heal_after {
+        let text = match heal_after {
+            Some(after) if own_disk(server.id).is_some() => format!(
+                "{} is offline. {}If it's still offline in {}, its disk moves to another server with everything on it.",
+                server.name,
+                if standby { "The standby takes over writes as soon as that's safe. " } else { "" },
+                minutes(after.saturating_sub(server.offline_for))
+            ),
             Some(after) if standby => format!(
                 "{} is offline. The standby takes over writes as soon as that's safe, and if {} is still offline in {}, a new standby is made.",
                 server.name,
@@ -1092,13 +1228,14 @@ fn plan_service(
     let fresh = holders.is_empty() && !world.placed.contains_key(service);
     if let Some(default) = &world.default_backups
         && fresh
+        && !on_disks
         && let Some(text) = at_risk(wanted, wanted.backups.as_ref().unwrap_or(default))
     {
         note(out, text);
     }
 
     for placed in 0..need {
-        match pick(&mut taken, load, &mut spread) {
+        match pick(&mut taken, load, &mut spread, None) {
             Some(on) => out.steps.push(Step::Install {
                 service: service.to_owned(),
                 on,
@@ -1111,9 +1248,12 @@ fn plan_service(
                 }
                 let full = full(&taken, load);
                 let helps = full.is_none() || per_new_server > 0;
+                let provider = wanted.provider.as_deref();
+                let nowhere = on_disks && !world.servers.iter().any(|s| eligible(s) && s.machine_for(provider).is_some());
+                let no_disks = nowhere.then(|| no_disk_server(provider, world));
                 note(
                     out,
-                    full.or_else(|| nobody(service, wanted, world)).unwrap_or_else(|| {
+                    full.or_else(|| nobody(service, wanted, world)).or(no_disks).unwrap_or_else(|| {
                         "There aren't enough suitable servers online for every copy.".into()
                     }),
                 );
@@ -1146,7 +1286,11 @@ fn plan_service(
         .map(|s| (s.id, s.up))
         .collect();
     for step in &out.steps[first_step..] {
-        if let Step::Install { on, .. } | Step::Move { to: on, .. } | Step::Restore { on, .. } = step {
+        if let Step::Install { on, .. }
+        | Step::Move { to: on, .. }
+        | Step::Restore { on, .. }
+        | Step::Reattach { on, .. } = step
+        {
             hosts.push((*on, true));
         }
     }
@@ -1220,6 +1364,31 @@ fn plan_service(
         };
         let revision = revision_on(base, wanted.numbered, numbers.as_ref(), server.id);
         let stale = revision.is_some() && current.revision != revision;
+        if stale && on_disks && !attaches(server, None) {
+            let why = match wanted.provider.as_deref() {
+                Some(provider) => no_disk_server(Some(provider), world),
+                None => format!("{} can't attach cloud disks.", server.name),
+            };
+            note(out, format!("{why} Its data stays where it is."));
+            continue;
+        }
+        if stale && on_disks && own_disk(server.id).is_none_or(|d| !d.filled) && !current.on_disk {
+            // The copy on the disk would be from the old version, and the new one would start empty next to it.
+            let runs = current.database.as_ref();
+            if runs != wanted.database.as_ref().map(crate::databases::Database::label).as_ref() {
+                match runs {
+                    Some(_) => note(
+                        out,
+                        "Its data can't move to a disk while its version changes. Change the version first, and add disk after that.".into(),
+                    ),
+                    None => out.steps.push(Step::Start {
+                        service: service.to_owned(),
+                        on: server.id,
+                    }),
+                }
+                continue;
+            }
+        }
         if stale && upgrades_later(service, wanted, world, server.id) {
             note(
                 out,
@@ -1250,6 +1419,22 @@ fn plan_service(
                 service: service.to_owned(),
                 on: server.id,
             });
+        }
+        if let Some(disk) = own_disk(server.id)
+            && let Some(size) = wanted.disks.get(&disk.volume)
+        {
+            if *size > disk.fitted.min(disk.size) && !stale {
+                out.steps.push(Step::Grow {
+                    service: service.to_owned(),
+                    on: server.id,
+                    size: *size,
+                });
+            } else if *size < disk.size {
+                note(
+                    out,
+                    format!("Its disk on {} has {} GB. Disks can grow but not shrink.", server.name, disk.size),
+                );
+            }
         }
     }
 
@@ -1328,7 +1513,7 @@ fn can_attach(server: &Server, disk: Option<&Disk>, wanted: &ServiceSpec, world:
     let used = world
         .disks
         .values()
-        .filter(|d| d.server == Some(server.id) && d.cloud == machine.cloud)
+        .filter(|d| d.server == Some(server.id) && d.cloud == machine.cloud && Some(*d) != disk)
         .count();
     disk.is_none_or(|d| d.cloud == machine.cloud && d.zone == machine.zone)
         && used + wanted.disks.len() <= machine.slots.unwrap_or_else(|| disks::slots(&machine.cloud))
@@ -1683,6 +1868,7 @@ mod tests {
             status: "running".into(),
             running: 1,
             database: None,
+            on_disk: false,
         }
     }
 
@@ -2419,6 +2605,176 @@ mod tests {
         let plain = "[services.files]\nimage = \"files\"\nport = 80\nvolumes = { data = \"/data\" }";
         let out = plan(&parse_toml(plain).unwrap(), &world);
         assert!(out.steps.is_empty() && out.notes[0].text.contains("cloud disk"));
+    }
+
+    fn database_on_disks(copies: usize, more: &str) -> Spec {
+        parse_toml(&format!("[databases.main]\nengine = \"postgres\"\ncopies = {copies}\ndisk = \"10g\"\n{more}")).unwrap()
+    }
+
+    fn on_droplets(on: &[u64]) -> World {
+        let mut world = droplets(["nyc3", "nyc3", "nyc3"]);
+        world.secrets.insert("main".into(), ["PASSWORD", "TLS_CERT", "TLS_KEY"].map(str::to_owned).into());
+        world.revisions.insert("main".into(), "r1".into());
+        for server in on {
+            copy_on(&mut world, *server, &format!("innos-{server}"));
+        }
+        world.writers.extend(on.first().map(|on| ("main".to_owned(), *on)));
+        world
+    }
+
+    fn copy_on(world: &mut World, server: u64, disk: &str) {
+        disk_on(world, server);
+        let made = world.disks.remove("innos-d").unwrap();
+        world.disks.insert(disk.into(), Disk { service: "main".into(), ..made });
+        let copy = Installed {
+            revision: Some("r1".into()),
+            database: Some("postgres:18".into()),
+            background: true,
+            on_disk: true,
+            ..service("main", "")
+        };
+        world.services.insert(server, vec![copy]);
+        world.placed.remove("files");
+        world.placed.entry("main".into()).or_default().insert(server);
+    }
+
+    fn reattach(on: u64, lost: u64) -> Step {
+        Step::Reattach { service: "main".into(), on, lost }
+    }
+
+    #[test]
+    fn each_copy_of_a_database_gets_a_disk_and_a_lost_one_moves() {
+        let spec = database_on_disks(2, "");
+        assert_eq!(installs(&plan(&spec, &on_droplets(&[]))).len(), 2);
+        let mut world = on_droplets(&[1, 2]);
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty() && out.notes.is_empty(), "{:?} {:?}", out.steps, out.notes);
+
+        goes_down(&mut world, 1, 40);
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty(), "the standby takes over first");
+        assert!(out.notes[0].text.contains("takes over writes") && out.notes[0].text.contains("its disk moves"));
+        goes_down(&mut world, 1, 121);
+        assert_eq!(plan(&spec, &world).steps, [reattach(3, 1)]);
+        world.writers.insert("main".into(), 2);
+        assert_eq!(plan(&spec, &world).steps, [reattach(3, 1)]);
+
+        copy_on(&mut world, 3, "innos-1");
+        world.listed.insert(3);
+        world.servers[0].up = true;
+        world.listed.insert(1);
+        let old = world.services[&3].clone();
+        world.services.insert(1, old);
+        assert_eq!(plan(&spec, &world).steps, [Step::Remove { service: "main".into(), on: 1 }]);
+    }
+
+    #[test]
+    fn a_database_never_starts_empty_while_a_disk_has_its_data() {
+        let spec = database_on_disks(1, "");
+        let mut world = on_droplets(&[1]);
+        goes_down(&mut world, 1, 30);
+        assert!(plan(&spec, &world).steps.is_empty());
+        goes_down(&mut world, 1, 121);
+        assert!(matches!(plan(&spec, &world).steps[..], [Step::Reattach { lost: 1, .. }]));
+        for server in &mut world.servers {
+            server.machine.as_mut().unwrap().zone = if server.id == 1 { "nyc3" } else { "ams3" }.into();
+        }
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("in nyc3"), "{:?}", out.notes);
+
+        let mut world = on_droplets(&[1]);
+        goes_down(&mut world, 1, 121);
+        world.disks.get_mut("innos-1").unwrap().server = Some(2);
+        assert_eq!(installs(&plan(&spec, &world)), [("main", 2)], "a move that stopped halfway goes on");
+
+        let mut world = on_droplets(&[1]);
+        world.disks.get_mut("innos-1").unwrap().filled = false;
+        goes_down(&mut world, 1, 121);
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("waits for it to come back"));
+        world.disks.clear();
+        world.backups.insert("main".into(), vec![Held { server: 2, id: "1".into(), created_at: 1 }]);
+        assert!(plan(&spec, &world).steps.is_empty(), "adding disk doesn't bring back an old backup");
+    }
+
+    #[test]
+    fn a_disk_that_was_only_half_made_is_tried_again_where_it_is() {
+        for server in [1, 2, 3] {
+            let mut world = on_droplets(&[]);
+            for server in &mut world.servers {
+                server.machine.as_mut().unwrap().slots = Some(1);
+            }
+            let half = Disk {
+                service: "main".into(),
+                volume: "data".into(),
+                cloud: disks::DIGITALOCEAN.into(),
+                zone: "nyc3".into(),
+                size: 10,
+                server: Some(server),
+                ..Disk::default()
+            };
+            world.disks.insert("innos-half".into(), half);
+            assert_eq!(installs(&plan(&database_on_disks(1, ""), &world)), [("main", server)]);
+        }
+    }
+
+    #[test]
+    fn an_older_disk_never_gets_ahead_of_the_newest() {
+        let spec = database_on_disks(2, "");
+        let mut world = on_droplets(&[1, 2]);
+        goes_down(&mut world, 2, 500);
+        goes_down(&mut world, 1, 40);
+        assert!(plan(&spec, &world).steps.is_empty(), "the standby's disk is behind");
+        goes_down(&mut world, 1, 121);
+        assert_eq!(plan(&spec, &world).steps, [reattach(3, 1)]);
+        world.servers[2].machine = None;
+        assert!(plan(&spec, &world).steps.is_empty());
+    }
+
+    #[test]
+    fn disks_that_were_left_are_used_again() {
+        let mut world = on_droplets(&[1, 2]);
+        world.services.clear();
+        world.placed.clear();
+        world.writers.clear();
+        assert_eq!(installs(&plan(&database_on_disks(2, ""), &world)), [("main", 1), ("main", 2)]);
+        let out = plan(&database_on_disks(1, ""), &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("which one is the newest"));
+
+        let mut world = on_droplets(&[1, 2]);
+        world.services.remove(&2);
+        world.placed.insert("main".into(), [1].into());
+        assert!(plan(&database_on_disks(1, ""), &world).steps.is_empty());
+        assert_eq!(installs(&plan(&database_on_disks(2, ""), &world)), [("main", 2)]);
+        world.servers[1].draining = true;
+        assert_eq!(plan(&database_on_disks(2, ""), &world).steps, [reattach(3, 2)]);
+    }
+
+    #[test]
+    fn a_database_moves_onto_disks_and_its_disks_grow() {
+        let mut world = on_droplets(&[1, 2]);
+        let bigger = parse_toml("[databases.main]\nengine = \"postgres\"\ncopies = 2\ndisk = \"20g\"").unwrap();
+        let grow = |on| Step::Grow { service: "main".into(), on, size: 20 };
+        assert_eq!(plan(&bigger, &world).steps, [grow(1), grow(2)]);
+        let plain = parse_toml("[databases.main]\nengine = \"postgres\"\ncopies = 2").unwrap();
+        let out = plan(&plain, &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("Put disk back"));
+        world.servers[1].draining = true;
+        let moved = Step::Move { service: "main".into(), from: 2, to: 3 };
+        assert_eq!(plan(&database_on_disks(2, ""), &world).steps, [moved]);
+
+        let mut world = on_droplets(&[1]);
+        world.disks.clear();
+        let here = &mut world.services.get_mut(&1).unwrap()[0];
+        (here.on_disk, here.revision) = (false, Some("r0".into()));
+        let update = Step::Update { service: "main".into(), on: 1, revision: Some("r1".into()) };
+        assert_eq!(plan(&database_on_disks(1, ""), &world).steps, [update]);
+        world.services.get_mut(&1).unwrap()[0].database = Some("postgres:17".into());
+        let out = plan(&database_on_disks(1, ""), &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("Change the version first"));
+        world.servers[0].machine = None;
+        let out = plan(&database_on_disks(1, ""), &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("stays where it is"));
     }
 
     #[test]

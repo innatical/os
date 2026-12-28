@@ -154,7 +154,7 @@ And the commands you use most:
 ## What works differently
 
 - **You may not need sidecars.** Logs, certificates and database connections are looked after for you. You can still add others [next to each copy](deploy-file.md#several-containers-in-one-service).
-- **Databases are built in.** With `copies = 2`, a [standby](databases.md#a-standby) takes over in about eight seconds if the main server is lost.
+- **Databases are built in.** With `copies = 2`, a [standby](databases.md#a-standby) takes over in about eight seconds if the main server is lost. Each copy can have [its own cloud disk](databases.md#on-cloud-disks).
 - **Ordinary volumes live on one server.** If it's lost, the service comes back from its latest backup. If you can't lose the last few hours, use a [cloud disk](deploy-file.md#cloud-disks) or a database with a standby.
 - **There's no disruption budget to write.** New copies start before old ones stop.
 - **Names work like in a namespace.** Two [projects](projects.md#names) can both have a service called `api`, and each reaches its own.

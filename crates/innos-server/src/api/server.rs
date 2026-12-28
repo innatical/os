@@ -786,9 +786,8 @@ async fn deployed_compose(
             deployed.database_tls,
             &deployed.database_limits,
         );
-        return rendered_inline(state, name, &compose, &deployed.secrets)
-            .await
-            .map(Some);
+        let compose = rendered_inline(state, name, &compose, &deployed.secrets).await?;
+        return with_disks(compose, deployed).map(Some);
     }
     let Some(container) = &deployed.container else {
         return Ok(None);
@@ -831,12 +830,16 @@ async fn deployed_compose(
         )
         .await
         .map_err(crate::failed::git)
-        .and_then(|compose| match &deployed.disks {
-            Some(disks) => crate::deploy::disks::on_disks(&compose, disks)
-                .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_disk")),
-            None => Ok(compose),
-        })
+        .and_then(|compose| with_disks(compose, deployed))
         .map(Some)
+}
+
+fn with_disks(compose: String, deployed: &Deployed) -> Result<String> {
+    match &deployed.disks {
+        Some(disks) => crate::deploy::disks::on_disks(&compose, disks)
+            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_disk")),
+        None => Ok(compose),
+    }
 }
 
 async fn install_service(
@@ -985,18 +988,29 @@ async fn list_disks(
                     "zone": disk.zone,
                     "size": disk.size,
                     "server": servers.iter().find(|s| Some(&s.id) == on.as_ref()).map(|s| s.name.clone()),
-                    "used": disk_used(&used, disk),
+                    "used": disk_used(&used, &deploy.placed, disk),
                 })
             })
             .collect(),
     ))
 }
 
-fn disk_used(spec: &crate::deploy::Spec, disk: &crate::deploy::disks::Disk) -> bool {
-    spec.services
-        .get(&disk.service)
-        .and_then(|service| service.container())
-        .is_some_and(|container| container.volumes.contains_key(&disk.volume))
+fn disk_used(
+    spec: &crate::deploy::Spec,
+    placed: &BTreeMap<String, std::collections::BTreeSet<u64>>,
+    disk: &crate::deploy::disks::Disk,
+) -> bool {
+    let Some(service) = spec.services.get(&disk.service) else {
+        return false;
+    };
+    if service.database.is_some() {
+        let copies = placed.get(&disk.service);
+        let spare = copies.is_some_and(|on| {
+            on.len() >= service.running() && !disk.server.is_some_and(|server| on.contains(&server))
+        });
+        return !spare;
+    }
+    service.container().is_some_and(|container| container.volumes.contains_key(&disk.volume))
 }
 
 #[derive(Deserialize)]
@@ -1038,7 +1052,7 @@ async fn delete_disk(
         .ok_or(AppError::Api(StatusCode::NOT_FOUND, "disk_not_found"))?;
     let reading = state.cluster.read_deploy(&deploy);
     let leaving = deploy.retired.contains(&disk.service);
-    if !reading.is_current() || disk_used(&reading.or_default(), &disk) || leaving {
+    if !reading.is_current() || disk_used(&reading.or_default(), &deploy.placed, &disk) || leaving {
         return Err(AppError::Api(StatusCode::CONFLICT, "disk_in_use"));
     }
     to_completion(async move {

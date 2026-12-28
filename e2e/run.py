@@ -67,6 +67,8 @@ def plan(quick=False):
     every = []
     for suite in SUITES:
         module = importlib.import_module(f"suites.{suite}")
+        if getattr(module, "ON", None) and f"--on={module.ON}" not in sys.argv:
+            continue
         for part in module.scenario.parts or [""]:
             every += [f"{suite}{part and '-'}{part}:{layout}" for layout in module.LAYOUTS if scenarios(suite, part, layout)]
     if not quick:

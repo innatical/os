@@ -91,6 +91,8 @@ pub struct Service {
     revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    on_disk: bool,
     pub domain: Option<String>,
 }
 
@@ -566,11 +568,16 @@ impl Services {
 
     pub async fn list(&self) -> Result<Vec<Service>> {
         let mut names = Vec::new();
+        let mut on_disks = BTreeSet::new();
         match fs::read_dir(&self.dir).await {
             Ok(mut entries) => {
                 while let Some(entry) = entries.next_entry().await? {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if valid_name(&name) && fs::try_exists(entry.path().join(COMPOSE_FILE)).await? {
+                    let compose = entry.path().join(COMPOSE_FILE);
+                    if valid_name(&name) && fs::try_exists(&compose).await? {
+                        if crate::deploy::disks::uses_disks(&fs::read_to_string(&compose).await.unwrap_or_default()) {
+                            on_disks.insert(name.clone());
+                        }
                         names.push(name);
                     }
                 }
@@ -627,6 +634,7 @@ impl Services {
                         .iter()
                         .find_map(|c| c.labels.get(crate::databases::LABEL).cloned()),
                     domain: None,
+                    on_disk: on_disks.contains(&name),
                     name,
                     containers,
                 }

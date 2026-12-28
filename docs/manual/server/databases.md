@@ -51,6 +51,30 @@ The main copy holds a five-second lease and renews it every second. If it loses 
 
 Apps that connect in between wait for up to 30 seconds instead of failing.
 
+## On cloud disks
+
+A database can keep its data on a [cloud disk](deploy-file.md#cloud-disks) that outlives its server:
+
+```toml
+[databases.main]
+engine = "postgres"
+version = "18"
+copies = 2
+disk = "20g"
+```
+
+Every copy gets a disk of its own, so this makes two disks of 20 GB.
+
+- **With a standby**, the standby takes over in seconds as usual. If the lost server stays away for two minutes, its disk moves to another server and becomes the new standby.
+- **With one copy**, the database starts on another server after two minutes with everything it had saved. It's offline until then.
+
+The disk can only move to a server in the same region or zone, so have one more server there than you have copies.
+
+- Make the disk at least twice as big as your data, and at least 10 GB for Postgres. Rebuilding a standby and upgrading Postgres both need room for a second copy.
+- When you add `disk` to a database you already have, it stops while its data is copied over. Don't change `version` in the same deploy.
+- To take the disk from your own [disk provider](disk-providers.md), write `disk = { size = "20g", provider = "acme" }`.
+- When you go back to fewer copies, the disk that's left over stays until you delete it.
+
 ## Limits and tuning
 
 Without `memory` and `cpus`, a database can take the whole server. Set them if it shares one:

@@ -8,6 +8,7 @@ pub mod tls;
 
 pub const LABEL: &str = "innos.database";
 pub const SERVICE: &str = "db";
+pub const DATA: &str = "data";
 pub const SCRATCH: &str = "/innos-backup";
 pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
 pub const ADMIN: &str = "app";

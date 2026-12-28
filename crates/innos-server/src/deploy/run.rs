@@ -1388,7 +1388,10 @@ async fn carry_out(server: &Hosted, now: &Current, step: &Step) -> Result<()> {
             start_on_disk(*on, *lost).await?;
             placed(server, world, service, &[*on], &[*lost]).await
         }
-        Step::Move { from, to, .. } if wanted.is_some_and(|w| !w.disks.is_empty()) => {
+        Step::Move { from, to, .. }
+            if wanted.is_some_and(|w| !w.disks.is_empty())
+                && super::plan::installed(world, *from, service).is_none_or(|here| here.on_disk) =>
+        {
             let running = world
                 .services
                 .get(from)

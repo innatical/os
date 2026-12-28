@@ -723,15 +723,23 @@ impl Services {
         self.whole(&folder).await?;
         let dir = self.service_dir(name)?;
         let installed = fs::try_exists(dir.join(COMPOSE_FILE)).await?;
-        if installed {
-            let current = fs::read_to_string(dir.join(COMPOSE_FILE)).await?;
-            if let Some((compose, names)) = crate::deploy::disks::kept_on(&current, &meta.compose) {
-                meta.compose = compose;
-                for volume in &mut meta.volumes {
-                    if let Some(now) = names.get(&volume.key) {
-                        volume.name.clone_from(now);
-                    }
+        let moved = match installed {
+            true => {
+                let current = fs::read_to_string(dir.join(COMPOSE_FILE)).await?;
+                crate::deploy::disks::kept_on(&current, &meta.compose)
+            }
+            false => crate::deploy::disks::off_disks(&format!("{PREFIX}{name}"), &meta.compose),
+        };
+        if let Some((compose, names)) = moved {
+            meta.compose = compose;
+            for volume in &mut meta.volumes {
+                if let Some(now) = names.get(&volume.key) {
+                    volume.name.clone_from(now);
                 }
+            }
+            // Without a revision it's out of date, so the next deploy puts it on a disk again.
+            if !installed && let Some(deployed) = &mut meta.deployed {
+                deployed.revision = None;
             }
         }
         if installed

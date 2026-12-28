@@ -539,6 +539,23 @@ pub fn kept_on(current: &str, saved: &str) -> Option<(String, BTreeMap<String, S
     Some((serde_json::to_string_pretty(&saved).ok()?, names))
 }
 
+/// A saved compose file with ordinary volumes where it had disks, and what each of those is called.
+pub fn off_disks(project: &str, saved: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let mut saved: Value = serde_json::from_str(saved).ok()?;
+    let mut names = BTreeMap::new();
+    for (key, volume) in saved.get_mut("volumes")?.as_object_mut()? {
+        if volume["name"].as_str().is_some_and(is_disk) {
+            let name = format!("{project}_{key}");
+            *volume = json!({ "name": name });
+            names.insert(key.clone(), name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some((serde_json::to_string_pretty(&saved).ok()?, names))
+}
+
 pub fn is_disk(volume: &str) -> bool {
     volume.starts_with(VOLUME)
 }
@@ -761,6 +778,18 @@ mod tests {
         assert!(kept_on(&compose("innos-disk-new"), &compose("innos-main_data")).is_some());
         assert!(kept_on(&compose("innos-main_data"), &compose("innos-main_data")).is_none());
         assert!(uses_disks(&compose("innos-disk-new")) && !uses_disks(&compose("innos-main_data")));
+    }
+
+    #[test]
+    fn a_backup_from_a_disk_comes_back_on_an_ordinary_volume() {
+        let disk = Mounted { cloud: DIGITALOCEAN.into(), name: "innos-a".into(), device: None };
+        let plain = json!({ "volumes": { "data": { "name": "innos-main_data" }, "backup": { "name": "b" } } }).to_string();
+        let saved = on_disks(&plain, &[("data".to_owned(), disk)].into()).unwrap();
+        assert!(uses_disks(&saved));
+        let (now, names) = off_disks("innos-main", &saved).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&now).unwrap(), serde_json::from_str::<Value>(&plain).unwrap());
+        assert_eq!(names, BTreeMap::from([("data".to_owned(), "innos-main_data".to_owned())]));
+        assert!(off_disks("innos-main", &plain).is_none());
     }
 
     #[tokio::test]

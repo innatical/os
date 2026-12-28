@@ -890,16 +890,19 @@ fn plan_service(
     let mut misplaced: Vec<&Server> = Vec::new();
     let mut lost: Vec<&Server> = Vec::new();
     let mut without_disk: Vec<&Server> = Vec::new();
+    let has_disks = on_disks
+        && world.disks.values().any(|d| d.service == service && d.filled && wanted.disks.contains_key(&d.volume));
     for server in &holders {
         if on_disks {
-            let filled = own_disk(server.id).is_some_and(|d| d.filled);
-            let left_behind = own_disk(server.id).is_none()
-                && installed(world, server.id, service).is_some_and(|here| here.on_disk);
-            if server.up && left_behind {
+            let disk = own_disk(server.id);
+            let on_disk = installed(world, server.id, service).is_some_and(|here| here.on_disk);
+            let left_behind = disk.is_none() && on_disk;
+            let movable = disk.map_or(!on_disk, |d| d.filled);
+            if server.up && left_behind && has_disks {
                 without_disk.push(server);
             } else if healing(server) {
                 lost.push(server);
-            } else if server.up && !eligible(server) && filled {
+            } else if server.up && !eligible(server) && movable {
                 misplaced.push(server);
             } else {
                 kept.push(server);
@@ -1372,7 +1375,11 @@ fn plan_service(
             note(out, format!("{why} Its data stays where it is."));
             continue;
         }
-        if stale && on_disks && own_disk(server.id).is_none_or(|d| !d.filled) && !current.on_disk {
+        if stale && !current.on_disk && own_disk(server.id).is_some_and(|d| d.filled) {
+            note(out, two_copies(server));
+            continue;
+        }
+        if stale && on_disks && !current.on_disk {
             // The copy on the disk would be from the old version, and the new one would start empty next to it.
             let runs = current.database.as_ref();
             if runs != wanted.database.as_ref().map(crate::databases::Database::label).as_ref() {
@@ -1519,6 +1526,13 @@ fn can_attach(server: &Server, disk: Option<&Disk>, wanted: &ServiceSpec, world:
         && used + wanted.disks.len() <= machine.slots.unwrap_or_else(|| disks::slots(&machine.cloud))
 }
 
+fn two_copies(server: &Server) -> String {
+    format!(
+        "{} runs it without its disk, and the disk has data too, so nothing was changed. Delete the disk to keep what's running, or uninstall it there to go back to the disk.",
+        server.name
+    )
+}
+
 fn no_disk_server(provider: Option<&str>, world: &World) -> String {
     let Some(provider) = provider else {
         return "Cloud disks need a server on DigitalOcean, AWS, Google Cloud or Azure, and none it may run on is ready for one.".into();
@@ -1618,7 +1632,8 @@ fn plan_on_disk(
     };
     let server = world.servers.iter().find(|s| s.id == home);
     let up = server.filter(|s| s.up);
-    if let Some(server) = up.filter(|s| eligible(s) || disk.is_none()) {
+    let plain = disk.is_none() && installed(world, home, service).is_some_and(|here| !here.on_disk);
+    if let Some(server) = up.filter(|s| eligible(s) || (disk.is_none() && !plain)) {
         if disk.is_none() && !can_attach(server, None, wanted, world) {
             let why = match wanted.provider.as_deref() {
                 Some(provider) => no_disk_server(Some(provider), world),
@@ -1637,6 +1652,10 @@ fn plan_on_disk(
         };
         let revision = world.revisions.get(service).cloned();
         let stale = revision.is_some() && current.revision != revision;
+        if stale && !current.on_disk && mine.iter().any(|d| d.filled) {
+            note(out, two_copies(server));
+            return vec![(home, 1)];
+        }
         let grown = mine
             .iter()
             .filter_map(|d| Some((*wanted.disks.get(&d.volume)?, d.fitted.min(d.size))))
@@ -2502,6 +2521,7 @@ mod tests {
         world.disks.insert("innos-d".into(), disk);
         let files = Installed {
             revision: Some("r1".into()),
+            on_disk: true,
             ..service("files", "")
         };
         world.services.insert(server, vec![files]);
@@ -2775,6 +2795,59 @@ mod tests {
         world.servers[0].machine = None;
         let out = plan(&database_on_disks(1, ""), &world);
         assert!(out.steps.is_empty() && out.notes[0].text.contains("stays where it is"));
+    }
+
+    #[test]
+    fn data_from_a_bucket_is_carried_onto_disks_and_never_left_behind() {
+        let spec = database_on_disks(2, "");
+        let restored = |on: u64| {
+            let mut world = on_droplets(&[on]);
+            world.disks.clear();
+            world.placed.clear();
+            world.writers.clear();
+            let here = &mut world.services.get_mut(&on).unwrap()[0];
+            (here.on_disk, here.revision) = (false, None);
+            world
+        };
+        for on_a_cloud in [true, false] {
+            let mut world = restored(1);
+            world.servers[0].witness = true;
+            world.servers[0].machine = world.servers[0].machine.take().filter(|_| on_a_cloud);
+            let steps = plan(&spec, &world).steps;
+            assert!(matches!(steps[..], [Step::Move { from: 1, .. }, Step::Install { .. }]), "{steps:?}");
+        }
+        let world = restored(1);
+        let steps = plan(&spec, &world).steps;
+        assert!(steps.iter().any(|s| matches!(s, Step::Update { on: 1, .. })), "{steps:?}");
+        assert!(!steps.iter().any(|s| matches!(s, Step::Remove { .. })), "{steps:?}");
+
+        let mut world = on_droplets(&[1]);
+        world.disks.clear();
+        let steps = plan(&spec, &world).steps;
+        assert!(!steps.iter().any(|s| matches!(s, Step::Remove { .. })), "its only copy stays: {steps:?}");
+
+        let mut world = on_droplets(&[1]);
+        let here = &mut world.services.get_mut(&1).unwrap()[0];
+        (here.on_disk, here.revision) = (false, None);
+        let out = plan(&database_on_disks(1, ""), &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("the disk has data too"), "{:?}", out.steps);
+    }
+
+    #[test]
+    fn volumes_from_a_bucket_are_carried_onto_a_disk() {
+        let spec = parse_toml(ON_DISK).unwrap();
+        let mut world = droplets(["nyc3", "nyc3", "nyc3"]);
+        disk_on(&mut world, 1);
+        let here = &mut world.services.get_mut(&1).unwrap()[0];
+        (here.on_disk, here.revision) = (false, None);
+        let out = plan(&spec, &world);
+        assert!(out.steps.is_empty() && out.notes[0].text.contains("the disk has data too"), "{:?}", out.steps);
+        world.disks.clear();
+        assert!(matches!(plan(&spec, &world).steps[..], [Step::Update { on: 1, .. }]));
+        world.servers[0].witness = true;
+        world.servers[0].machine = None;
+        let steps = plan(&spec, &world).steps;
+        assert!(matches!(steps[..], [Step::Move { from: 1, .. }]), "{steps:?}");
     }
 
     #[test]

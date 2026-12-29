@@ -76,6 +76,24 @@ sleep 1
 until_ok "systemd to start it again" 60 dev "$url/dev/check"
 [ "$(sudo docker ps -q --filter label=com.docker.compose.project=innos-web)" = "$box" ] || fail "a crash restarted the service"
 
+step "overloading the machine"
+pid=$(systemctl show -P MainPID innos)
+grep -q '/innos.slice/' "/proc/$pid/cgroup" || fail "innos shares its share of the machine with everything else"
+[ "$(cat "/proc/$pid/oom_score_adj")" = -900 ] || fail "Linux could stop innos when memory runs out"
+[ "$(cat /sys/fs/cgroup/innos.slice/memory.min)" -gt 0 ] || fail "no memory is kept for innos"
+for slice in system user; do
+    [ "$(cat "/sys/fs/cgroup/$slice.slice/memory.max")" != max ] || fail "$slice programs can use all the memory"
+done
+[ "$(sudo awk '/VmLck/ { print $2 }' "/proc/$pid/status")" -gt 10000 ] || fail "innos can be dropped from memory"
+sudo docker run -d --name hog --network none busybox:1.37 sh -c 'for i in $(seq 64); do while :; do :; done & done; while :; do tail /dev/zero; done' >/dev/null
+sleep 3
+for _ in $(seq 40); do
+    dev -m 1 -o /dev/null "$url/dev/check" || fail "innos took over a second to answer on a busy machine"
+    sleep 0.25
+done
+sudo docker rm -f hog >/dev/null
+[ "$(systemctl show -P MainPID innos)" = "$pid" ] || fail "innos restarted on a busy machine"
+
 step "restarting Docker"
 sudo systemctl restart docker
 until_ok "the service to come back" 120 running

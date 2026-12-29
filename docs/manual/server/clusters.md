@@ -14,6 +14,8 @@ If you only want two servers doing real work, make the third a **witness**. It v
 
 You can add more servers when you need room. We test with 1,000 copies on 50 servers.
 
+A busy service can't stop a server from voting. innaticalOS keeps some memory for itself, which is 192 MB on a server with 1 GB and never more than 1 GB, and it goes first when the processor is busy. If everything else together needs more than what's left, Linux stops one of those programs instead.
+
 ## Starting one
 
 1. On your first server, open **Settings > Servers** and choose **Start a cluster**.

@@ -5,6 +5,7 @@ set -eu
 awk '
     { gsub(/ docker\.service/, "") }
     /^RuntimeDirectory(Mode)?=/ { next }
+    /^(Slice|OOMScoreAdjust|OOMPolicy)=/ { next }
     { print }
     /^\[Service\]$/ { print "Type=notify" }
 ' "$(dirname "$0")/innos.service"

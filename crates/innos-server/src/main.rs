@@ -119,6 +119,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let data_dir = base.data_dir.clone();
     let store = base.store.clone();
     innos_server::store::migrate(&store).await?;
+    if config.desktop_user.is_none() {
+        tokio::spawn(innos_server::reserve::keep_reserved());
+    }
     let applied = data_dir.join("setup-code-from-config");
     if let Some(code) = &config.setup_code
         && fs::read_to_string(&applied).ok().as_deref() != Some(code.trim())

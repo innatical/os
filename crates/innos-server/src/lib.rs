@@ -46,6 +46,7 @@ pub mod provision;
 pub mod public;
 pub mod pull;
 pub mod remote;
+pub mod reserve;
 pub mod roles;
 pub mod server_ui;
 pub mod service_api;

@@ -206,6 +206,12 @@ impl Hosting for Store {
         if pruned.rows_affected() > 0 {
             self.touched_all("visits");
         }
+        sqlx::query(
+            "DELETE FROM service_cookies WHERE expires_at <= unixepoch()
+                OR visit_hash NOT IN (SELECT token_hash FROM visits)",
+        )
+        .execute(&self.pool())
+        .await?;
         Ok(())
     }
 
@@ -215,6 +221,10 @@ impl Hosting for Store {
             .execute(&self.pool())
             .await?;
         self.touched("visits", "token_hash", token_hash);
+        sqlx::query("DELETE FROM service_cookies WHERE visit_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool())
+            .await?;
         Ok(())
     }
 

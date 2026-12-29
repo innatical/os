@@ -12,7 +12,7 @@ use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -84,8 +84,17 @@ async fn echo(headers: HeaderMap) -> Response {
         .iter()
         .map(|(n, v)| (n.to_string(), json!(v.to_str().unwrap())))
         .collect();
-    let cookie = ("set-cookie", "__Host-innos_visit=stolen; Path=/; Secure");
-    ([cookie], Json(Value::Object(seen))).into_response()
+    let mut reply = Json(Value::Object(seen)).into_response();
+    let mut set = vec!["__Host-innos_visit=stolen; Path=/; Secure"];
+    if headers.contains_key("x-set-cookies") {
+        set.extend(["sid=s1; HttpOnly; Path=/", "csrftoken=t1; Max-Age=60"]);
+    }
+    for cookie in set {
+        reply
+            .headers_mut()
+            .append(header::SET_COOKIE, HeaderValue::from_static(cookie));
+    }
+    reply
 }
 
 fn stub_accounts(dir: &Path) -> Accounts {
@@ -627,7 +636,7 @@ async fn confirming_signs_in_again_in_a_small_window() {
 async fn services_see_the_visitor_but_never_our_session() {
     let world = world().await;
     let visit = world.visit().await;
-    let cookie = format!("theme=dark; {visit}");
+    let cookie = format!("theme=planted; __Host-innos_js_theme=dark; {visit}");
     let headers = [
         ("cookie", cookie.as_str()),
         ("x-forwarded-for", "1.2.3.4"),
@@ -650,6 +659,28 @@ async fn services_see_the_visitor_but_never_our_session() {
     for faked in ["cf-connecting-ip", "cf-ipcountry", "true-client-ip"] {
         assert!(seen.get(faked).is_none(), "{faked} reached the service");
     }
+}
+
+#[tokio::test]
+async fn service_cookies_stay_on_the_server_for_their_visit() {
+    let world = world().await;
+    let visit = world.visit().await;
+    let set = world
+        .ask(HOST, "/", &[("cookie", visit.as_str()), ("x-set-cookies", "1")])
+        .await;
+    let shown: Vec<_> = set.headers().get_all(header::SET_COOKIE).iter().collect();
+    assert_eq!(
+        shown,
+        ["__Host-innos_js_csrftoken=t1; Path=/; Secure; SameSite=Lax; Max-Age=60"]
+    );
+
+    let cookie = format!("sid=planted; __Host-innos_js_csrftoken=t1; {visit}");
+    let seen = body(world.ask(HOST, "/", &[("cookie", cookie.as_str())]).await).await;
+    assert_eq!(seen["cookie"], "sid=s1; csrftoken=t1");
+
+    let other = world.visit().await;
+    let seen = body(world.ask(HOST, "/", &[("cookie", other.as_str())]).await).await;
+    assert!(seen.get("cookie").is_none());
 }
 
 #[tokio::test]

@@ -24,6 +24,8 @@ pub mod forward;
 pub mod gate;
 pub mod github;
 pub mod identity;
+pub mod inject;
+pub mod jar;
 pub mod jobs;
 pub mod kept;
 pub mod lease;

@@ -26,7 +26,7 @@ use tower::ServiceExt;
 
 use crate::{
     cluster::Cluster,
-    dav,
+    dav, inject, jar,
     remote::Remote,
     services::{Services, Target},
 };
@@ -121,7 +121,7 @@ fn page(status: StatusCode, text: &'static str) -> Response {
     (status, text).into_response()
 }
 
-fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -347,9 +347,25 @@ impl Gate {
         }
         match port {
             Some((upstream, embed)) => {
+                let visit = cookie(&ask.headers, VISIT).map(|token| visits::sha256(&token));
+                let path = ask.uri.path();
+                let mut request = request;
+                let load = inject::is_load(&request);
+                if load {
+                    inject::ask_plainly(request.headers_mut());
+                }
+                if let Some(visit) = &visit {
+                    jar::send(&self.store, visit, request.headers_mut(), path).await?;
+                }
                 let mut response = self
                     .proxy(request, &upstream, embed, host, client, via, &link)
                     .await?;
+                if let Some(visit) = &visit {
+                    jar::keep(&self.store, visit, response.headers_mut(), path).await?;
+                }
+                if load {
+                    response = jar::shim(response).await;
+                }
                 if !embed {
                     framed_only_by_us(response.headers_mut(), &link.address);
                 }

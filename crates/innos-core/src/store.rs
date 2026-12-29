@@ -56,16 +56,41 @@ pub enum Cell {
 
 mod encoded {
     use base64::{Engine, display::Base64Display, prelude::BASE64_STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use std::fmt;
+
+    use serde::{
+        Deserializer, Serializer,
+        de::{Error, SeqAccess, Visitor},
+    };
 
     pub fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
         to.collect_str(&Base64Display::new(bytes, &BASE64_STANDARD))
     }
 
+    struct Bytes;
+
+    impl<'de> Visitor<'de> for Bytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("base64 text or a list of bytes")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<Vec<u8>, E> {
+            BASE64_STANDARD.decode(text).map_err(E::custom)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(byte) = seq.next_element()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
+
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
-        BASE64_STANDARD
-            .decode(String::deserialize(from)?)
-            .map_err(D::Error::custom)
+        from.deserialize_any(Bytes)
     }
 }
 
@@ -765,5 +790,10 @@ mod tests {
             assert_eq!(serde_json::from_str::<Cell>(&text).unwrap(), cell);
         }
         assert!(serde_json::from_str::<Cell>(r#"{"blob":"not base64!"}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<Cell>(r#"{"blob":[0,1,255]}"#).unwrap(),
+            Cell::Blob(vec![0, 1, 255])
+        );
+        assert!(serde_json::from_str::<Cell>(r#"{"blob":[256]}"#).is_err());
     }
 }

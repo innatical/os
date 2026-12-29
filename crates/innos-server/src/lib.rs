@@ -11,6 +11,7 @@ pub mod copies;
 pub mod databases;
 pub mod dav;
 pub mod deploy;
+pub mod direct;
 pub mod dns;
 pub mod docker;
 pub mod embeds;

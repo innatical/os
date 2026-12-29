@@ -158,7 +158,7 @@ impl ServerUi {
     }
 
     pub fn serve(&self, frames: &str) -> Option<Response> {
-        self.current().map(|_| page("/desktop", "'self'", frames))
+        self.current().map(|_| page("/desktop", "'self'", frames, false))
     }
 
     pub fn file(&self, path: &str, seen: Option<&str>) -> Option<Response> {
@@ -312,7 +312,12 @@ const CANVAS: &str = "html, body { margin: 0; height: 100%; overflow: hidden; ba
     @keyframes spin { to { transform: rotate(360deg); } } \
     @media (prefers-reduced-motion: reduce) { #loading i { animation-duration: 3s; } }";
 
-fn ui_page(title: &str, base: &str, sources: &str, frames: &str) -> Response {
+fn ui_page(title: &str, base: &str, sources: &str, frames: &str, direct: bool) -> Response {
+    let direct = if direct {
+        format!("<script src=\"{}\"></script>\n", crate::direct::SCRIPT)
+    } else {
+        String::new()
+    };
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -322,7 +327,7 @@ fn ui_page(title: &str, base: &str, sources: &str, frames: &str) -> Response {
 <meta name="color-scheme" content="light dark">
 <title>{title}</title>
 <style>{CANVAS}</style>
-<script type="module" src="{base}/{ENTRY}"></script>
+{direct}<script type="module" src="{base}/{ENTRY}"></script>
 </head>
 <body><div id="loading" role="status" aria-label="Loading"><i></i><p>innaticalOS couldn't start. Reload the page to try again.</p></div></body>
 </html>
@@ -357,9 +362,9 @@ fn ui_page(title: &str, base: &str, sources: &str, frames: &str) -> Response {
     (headers, html).into_response()
 }
 
-pub fn page(base: &str, sources: &str, frames: &str) -> Response {
+pub fn page(base: &str, sources: &str, frames: &str, direct: bool) -> Response {
     let title = format!("{} - innaticalOS", crate::dav::escape(&crate::cluster::host_name()));
-    ui_page(&title, base, &format!("{sources} {CDN}"), frames)
+    ui_page(&title, base, &format!("{sources} {CDN}"), frames, direct)
 }
 
 fn check_manifest(manifest: &Manifest) -> Result<(), String> {

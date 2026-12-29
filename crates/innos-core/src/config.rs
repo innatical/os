@@ -21,6 +21,8 @@ pub struct Config {
     pub lan_ip: Option<Ipv4Addr>,
     pub relay_connect: Option<String>,
     pub relay_ca: Option<PathBuf>,
+    pub direct_connections: bool,
+    pub stun: Option<String>,
     pub dev_ca: Option<PathBuf>,
     pub cluster_listen: SocketAddr,
     pub cluster_advertise: Option<String>,
@@ -92,6 +94,8 @@ impl Default for Config {
             lan_ip: None,
             relay_connect: None,
             relay_ca: None,
+            direct_connections: true,
+            stun: None,
             dev_ca: None,
             cluster_listen: ([0, 0, 0, 0], 8091).into(),
             cluster_advertise: None,
@@ -132,6 +136,9 @@ impl Config {
             .filter(|target| !target.is_empty())
         {
             config.relay_connect = Some(target);
+        }
+        if let Some(server) = env::var("INNOS_STUN").ok().filter(|server| !server.is_empty()) {
+            config.stun = Some(server);
         }
         if let Some(path) = env::var_os("INNOS_DEV_CA").filter(|path| !path.is_empty()) {
             config.dev_ca = Some(path.into());

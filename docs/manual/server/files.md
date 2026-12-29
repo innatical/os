@@ -22,4 +22,4 @@ You can put deleted files back for 30 days.
 
 ## Big files over innaticalCloud
 
-innaticalCloud is speed limited and doesn't play videos. At home, `local.<your address>` [skips both limits](reaching.md#full-speed-at-home) once you turn it on. Tailscale skips them from anywhere.
+Big files and videos go at full speed when your browser has a [direct connection](reaching.md#direct-connections) to your server. Without one, downloads are speed limited and videos don't play.

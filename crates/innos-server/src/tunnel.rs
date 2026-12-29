@@ -287,7 +287,7 @@ pub async fn serve_tls(
                 .and_then(|v| v.to_str().ok())
                 .map(|h| h.trim_end_matches(":443").to_ascii_lowercase());
             let reply = if host.as_deref() == Some(&name) {
-                gate.handle(request.map(Body::new), &name, client, via)
+                gate.serve(request.map(Body::new), &name, client, via)
                     .await
             } else {
                 Gate::misdirected()

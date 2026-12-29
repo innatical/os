@@ -13,7 +13,7 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{any, get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -132,15 +132,22 @@ sed -i.bak "s|^$old:\(.*\):{homes}/$old:|$new:\1:$home:|" {etc}/passwd
 }
 
 async fn world() -> World {
+    world_serving(Router::new().fallback(any(echo))).await
+}
+
+async fn world_serving(service: Router) -> World {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, service).await });
+    world_with(port).await
+}
+
+async fn world_with(port: u16) -> World {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let dir = PathBuf::from("/tmp").join(format!("innos-{}", &id[..12]));
     fs::create_dir_all(dir.join("services/web")).unwrap();
     fs::write(dir.join("services/web/compose.yaml"), "services: {}").unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let service = Router::new().fallback(any(echo));
-    tokio::spawn(async move { axum::serve(listener, service).await });
     let containers = json!([{
         "Id": "c", "Names": ["/w"], "Image": "i", "State": "running", "Status": "Up",
         "Labels": { "com.docker.compose.project": "innos-web" },
@@ -184,6 +191,7 @@ async fn world() -> World {
     let services = Services::new(dir.join("services"), docker, store.clone(), "false".into());
     let tailnet = watch::Sender::new(Snapshot::default());
     let gate = Gate {
+        direct: None,
         tailnet: tailnet.subscribe(),
         store: store.clone(),
         accounts: stub_accounts(&dir),
@@ -212,6 +220,23 @@ async fn world() -> World {
 }
 
 impl World {
+    fn with_direct(&self, stun: &str) -> Arc<Gate> {
+        Arc::new(Gate {
+            store: self.store.clone(),
+            accounts: self.gate.accounts.clone(),
+            remote: self.gate.remote.clone(),
+            services: self.gate.services.clone(),
+            cluster: self.gate.cluster.clone(),
+            dashboard: self.gate.dashboard.clone(),
+            desktop_local: false,
+            published: self.gate.published.clone(),
+            data_dir: self.dir.clone(),
+            tickets: Default::default(),
+            tailnet: self.tailnet.subscribe(),
+            direct: Some(innos_server::direct::Direct::new(Some(stun.into()), None)),
+        })
+    }
+
     async fn ask(&self, host: &str, path: &str, headers: &[(&str, &str)]) -> Response {
         let mut request = Request::builder().uri(path).header(header::HOST, host);
         for (name, value) in headers {
@@ -777,6 +802,7 @@ async fn websockets_pass_through() {
         data_dir: world.dir.clone(),
         tickets: Default::default(),
         tailnet: world.tailnet.subscribe(),
+        direct: None,
     });
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = front.local_addr().unwrap();
@@ -850,12 +876,7 @@ async fn video_is_for_home_only() {
     let video = [("x-want-video", "1")];
     let reply = world.ask(HOST, "/", &video).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
-    let text = body(reply).await;
-    assert!(
-        text.as_str()
-            .unwrap()
-            .contains("local.adam.innatical.cloud")
-    );
+    assert!(!reply.headers().contains_key("innos-direct-only"));
     assert_eq!(world.ask(HOST, "/", &[]).await.status(), StatusCode::OK);
     let sneaky = world.ask(AT_HOME, "/", &video).await;
     assert_eq!(sneaky.status(), StatusCode::MISDIRECTED_REQUEST);
@@ -877,6 +898,157 @@ async fn video_is_for_home_only() {
     let visit = world.visit_at(home).await;
     let reply = world.ask(home, "/", &[("cookie", &visit)]).await;
     assert_eq!(body(reply).await, "ada@example.com admin");
+}
+
+async fn relayed(gate: &Arc<Gate>, method: &str, host: &str, path: &str, headers: &[(&str, &str)]) -> Response {
+    let mut request = Request::builder().method(method).uri(path).header("host", host);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::from("not an offer")).unwrap();
+    let client = "203.0.113.5:4000".parse().unwrap();
+    gate.serve(request, host, client, Via::Relay).await
+}
+
+#[tokio::test]
+async fn direct_connections_need_a_sign_in_over_the_relay() {
+    use innos_server::direct::{OFFER, SCRIPT};
+    let world = world().await;
+    let off = Arc::new(Gate { direct: None, ..Arc::into_inner(world.with_direct("")).unwrap() });
+    let on = world.with_direct("127.0.0.1:9");
+    for (host, other) in [(ADDRESS, HOST), (HOST, ADDRESS)] {
+        let visit = world.visit_at(host).await;
+        let elsewhere = world.visit_at(other).await;
+        let signed_in = ("cookie", visit.as_str());
+        let (ours, theirs) = (format!("https://{host}"), format!("https://{other}"));
+        let (ours, theirs) = (("origin", ours.as_str()), ("origin", theirs.as_str()));
+        let status = async |gate, method, path, headers: &[(&str, &str)]| {
+            relayed(gate, method, host, path, headers).await.status()
+        };
+        assert_ne!(status(&off, "POST", OFFER, &[signed_in, ours]).await, StatusCode::BAD_REQUEST);
+
+        assert_eq!(status(&on, "GET", SCRIPT, &[]).await, StatusCode::OK);
+        assert_eq!(status(&on, "GET", OFFER, &[]).await, StatusCode::UNAUTHORIZED);
+        let wrong = ("cookie", elsewhere.as_str());
+        assert_eq!(status(&on, "GET", OFFER, &[wrong]).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(&on, "GET", OFFER, &[signed_in]).await, StatusCode::OK);
+        assert_eq!(status(&on, "POST", OFFER, &[ours]).await, StatusCode::UNAUTHORIZED);
+        for origin in [&[signed_in][..], &[signed_in, theirs]] {
+            assert_eq!(status(&on, "POST", OFFER, origin).await, StatusCode::FORBIDDEN);
+        }
+        let reply = status(&on, "POST", OFFER, &[signed_in, ours]).await;
+        assert_eq!(reply, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn screens_and_video_open_through_cloud_but_never_stream_through_it() {
+    let world = world_serving(
+        Router::new()
+            .route("/", get(async || Html("<html><head><title>Screen</title></head></html>")))
+            .route("/frames", get(async || {
+                let endless = futures_util::stream::pending::<Result<&str, std::io::Error>>();
+                ([(header::CONTENT_TYPE, "multipart/x-mixed-replace")], Body::from_stream(endless))
+            }))
+            .route("/film", get(async || ([(header::CONTENT_TYPE, "video/mp2t")], "film")))
+            .route("/clip", get(async || ([(header::CONTENT_TYPE, "video/mp4")], "clip"))),
+    )
+    .await;
+    let gate = world.with_direct("127.0.0.1:9");
+    let visit = world.visit_at(HOST).await;
+    let signed_in = ("cookie", visit.as_str());
+    let load = [signed_in, ("accept", "text/html")];
+    let only = |reply: &Response| {
+        reply.status() == StatusCode::FORBIDDEN && reply.headers().contains_key("innos-direct-only")
+    };
+    let socket = [
+        signed_in,
+        ("origin", "https://web.adam.innatical.cloud"),
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+    ];
+
+    for kind in [Screen::Page, Screen::Windows] {
+        let screen = ServiceAccess {
+            public: false,
+            screen: Some(kind),
+            ..public("web")
+        };
+        world.store.set_service_access(&screen).await.unwrap();
+        let page = body(relayed(&gate, "GET", HOST, "/", &load).await).await;
+        let page = page.as_str().unwrap();
+        assert!(page.contains("</script><script src=\"/_innos/direct.js?service&amp;screen\"></script>"), "{page}");
+        assert!(only(&relayed(&gate, "GET", HOST, "/frames", &[signed_in]).await));
+        assert!(only(&relayed(&gate, "GET", HOST, "/socket", &socket).await));
+        let stranger = relayed(&gate, "GET", HOST, "/", &load[1..]).await;
+        assert_eq!(stranger.status(), StatusCode::SEE_OTHER);
+    }
+
+    world.store.set_service_access(&public("web")).await.unwrap();
+    assert!(only(&relayed(&gate, "GET", HOST, "/film", &[signed_in]).await));
+    assert!(only(&relayed(&gate, "GET", HOST, "/clip", &[signed_in]).await));
+    let clip = relayed(&gate, "GET", HOST, "/clip", &[]).await;
+    assert_eq!(clip.status(), StatusCode::OK);
+    let page = body(relayed(&gate, "GET", HOST, "/", &load).await).await;
+    assert!(page.as_str().unwrap().contains("/_innos/direct.js?service\""));
+    let page = body(relayed(&gate, "GET", HOST, "/", &load[1..]).await).await;
+    assert!(!page.as_str().unwrap().contains("/_innos/"), "only for people who signed in");
+
+    let entrance = relayed(&gate, "GET", HOST, "/_innos/sign-in", &load[1..]).await;
+    let to = entrance.headers()[header::LOCATION].to_str().unwrap();
+    assert!(to.starts_with("https://cloud.innatical.com/open?"), "{to}");
+    let entrance = relayed(&gate, "GET", HOST, "/_innos/sign-in", &load).await;
+    assert_eq!(entrance.headers()[header::LOCATION], "/");
+}
+
+/// Puts a service on this computer behind the gate for a browser to try. `PORT` is the service's.
+#[tokio::test]
+#[ignore = "runs until it's stopped"]
+async fn serve_for_browsers() {
+    use innos_server::tls::Tls;
+    let port = std::env::var("PORT").unwrap().parse().unwrap();
+    let world = world_with(port).await;
+    let visit = world.visit_at(HOST).await;
+    let access = match std::env::var("KIND").as_deref() {
+        Ok("windows") => ServiceAccess {
+            public: false,
+            screen: Some(Screen::Windows),
+            ..public("web")
+        },
+        Ok("screen") => ServiceAccess {
+            public: false,
+            screen: Some(Screen::Page),
+            ..public("web")
+        },
+        Ok("public") => public("web"),
+        _ => ServiceAccess {
+            public: false,
+            ..public("web")
+        },
+    };
+    world.store.set_service_access(&access).await.unwrap();
+
+    let outward = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    outward.connect("192.0.2.1:9").await.unwrap();
+    let ip = outward.local_addr().unwrap().ip();
+    let names = vec![ADDRESS.to_owned(), format!("*.{ADDRESS}")];
+    let made = rcgen::generate_simple_self_signed(names).unwrap();
+    let tls = Tls::new(&world.dir);
+    let (chain, key) = (made.cert.pem(), made.signing_key.serialize_pem());
+    tls.set_magic(HOST, &chain, &key).unwrap();
+    let gate = world.with_direct(&format!("{ip}:9"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready = json!({
+        "port": listener.local_addr().unwrap().port(),
+        "visit": visit,
+    });
+    println!("READY {ready}");
+    let config = tls.server_config();
+    loop {
+        let (socket, client) = listener.accept().await.unwrap();
+        let (config, gate) = (config.clone(), gate.clone());
+        tokio::spawn(innos_server::tunnel::serve_tls(socket, client, config, gate, Via::Relay));
+    }
 }
 
 #[tokio::test]
@@ -1030,13 +1202,6 @@ async fn screen_services_open_only_at_home_and_windows_by_ticket() {
     world.store.set_service_access(&streamed).await.unwrap();
     let reply = world.ask(HOST, "/", &[]).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
-    assert!(
-        body(reply)
-            .await
-            .as_str()
-            .unwrap()
-            .contains("local.adam.innatical.cloud")
-    );
 
     let desktop = world.visit_at(ADDRESS).await;
     let origin = format!("https://{ADDRESS}");

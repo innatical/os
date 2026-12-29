@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use aws_lc_rs::digest;
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, Response, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Response, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
@@ -191,6 +191,30 @@ pub async fn keep(store: &Store, visit: &[u8], headers: &mut HeaderMap, path: &s
     Ok(())
 }
 
+/// Direct replies can't set cookies, so the page sets these through the shim.
+const FOR_PAGE: HeaderName = HeaderName::from_static("innos-direct-cookies");
+
+/// Cookies a page read through the shim, named as the browser holds them.
+pub fn from_page(headers: &HeaderMap) -> String {
+    gate::cookies(headers)
+        .map(|(name, value)| format!("; {SHOWN}{name}={value}"))
+        .collect()
+}
+
+pub fn for_page(headers: &mut HeaderMap) {
+    let lines: Vec<HeaderValue> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|line| line.as_bytes().strip_prefix(SHOWN.as_bytes()))
+        .filter_map(|line| HeaderValue::from_bytes(line).ok())
+        .collect();
+    headers.remove(header::SET_COOKIE);
+    headers.remove(FOR_PAGE);
+    for line in lines {
+        headers.append(FOR_PAGE, line);
+    }
+}
+
 fn allowing_shim(policy: &str, hash: &str) -> String {
     let mut directives: Vec<&str> = policy
         .split(';')
@@ -325,6 +349,24 @@ mod tests {
         assert!(path_matches("/web/a", "/web/"));
         assert!(!path_matches("/website", "/web"));
         assert!(!path_matches("/", "/web"));
+    }
+
+    #[test]
+    fn pages_carry_cookies_for_direct_connections() {
+        let mut headers = HeaderMap::new();
+        let sent = "theme=dark; csrftoken=t";
+        headers.insert(header::COOKIE, HeaderValue::from_static(sent));
+        assert_eq!(
+            from_page(&headers),
+            "; __Host-innos_js_theme=dark; __Host-innos_js_csrftoken=t"
+        );
+        for line in ["__Host-innos_js_a=1; Max-Age=5", "__Host-innos_js_b=2", "sid=x"] {
+            headers.append(header::SET_COOKIE, HeaderValue::from_static(line));
+        }
+        for_page(&mut headers);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let told: Vec<_> = headers.get_all(FOR_PAGE).iter().collect();
+        assert_eq!(told, ["a=1; Max-Age=5", "b=2"]);
     }
 
     #[test]

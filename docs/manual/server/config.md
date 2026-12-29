@@ -7,6 +7,7 @@ Almost everything is in Settings. What a server has to know before that goes in 
 | `listen` | `"0.0.0.0:8090"` | Where setup is served. `null` stops listening on the network. |
 | `listen_local` | `"0.0.0.0:443"` | Where the control panel is served on your own network |
 | `lan_ip` | `null` | The server's address at home, if it guesses wrong |
+| `direct_connections` | `true` | Lets signed-in browsers [connect straight to this server](reaching.md#direct-connections) |
 | `data_dir` | `"/var/lib/innos"` | Where services and their data are kept |
 | `files_root` | `"/"` | The folder that Files calls Machine |
 | `docker_socket` | `"/var/run/docker.sock"` | How to reach Docker |

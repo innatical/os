@@ -105,7 +105,10 @@ pub struct Ticket {
 struct Place {
     issuer: String,
     cloud_url: String,
+    relay: String,
 }
+
+const STUN_PORT: u16 = 3478;
 
 #[derive(Serialize)]
 pub struct View {
@@ -607,6 +610,15 @@ impl Remote {
         }
     }
 
+    /// Where both ends of a direct connection find out how they look from outside.
+    pub fn stun(&self) -> Option<String> {
+        let host = match self.dev_relay() {
+            Some(relay) => relay.trim_end_matches(":443").to_owned(),
+            None => self.place.lock().unwrap().as_ref()?.relay.clone(),
+        };
+        Some(format!("{host}:{STUN_PORT}"))
+    }
+
     pub fn dev_relay(&self) -> Option<String> {
         let uri: Uri = self.cloud.api_url().parse().ok()?;
         if uri.scheme_str() != Some("http") {
@@ -732,6 +744,7 @@ impl Remote {
         *self.place.lock().unwrap() = Some(Place {
             issuer: ticket.issuer.clone(),
             cloud_url: ticket.cloud_url.clone(),
+            relay: ticket.relay.clone(),
         });
         Ok(ticket)
     }

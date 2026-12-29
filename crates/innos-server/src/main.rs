@@ -373,6 +373,9 @@ fn hosting(
         data_dir: data_dir.to_path_buf(),
         tickets: Default::default(),
         tailnet: node.tailscale.snapshot.subscribe(),
+        direct: config
+            .direct_connections
+            .then(|| innos_server::direct::Direct::new(config.stun.clone(), config.lan_ip)),
     });
     tokio::spawn(innos_server::local::serve_tailnet_services(
         innos_server::local::TailnetServices {

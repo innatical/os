@@ -16,7 +16,16 @@ Your server gets an address like `home.innatical.cloud`, and its services get on
 
 - Traffic is encrypted between the browser and your server, and we don't have the key.
 - Services stay private until you share them.
-- It's speed limited and doesn't carry video.
+- Our relay is speed limited and doesn't carry video or screens. Those go over a direct connection.
+
+### Direct connections
+
+After you sign in, your browser and your server connect straight to each other when they can. Video, screens and big files then go at your home internet's full speed, and nothing is opened on your router. innaticalCloud only introduces the two.
+
+- You have to be signed in with your innaticalID. Services that are open to anyone work without that, but without video. Add `/_innos/sign-in` to the service's address to sign in.
+- It works in browsers. Apps for phones and TVs can't use it.
+- Services opened this way can't work offline or send browser notifications.
+- Some work, school and mobile networks block it. Pages still open there, but video and screens don't play.
 
 ### Full speed at home
 

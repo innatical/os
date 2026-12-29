@@ -37,7 +37,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "app_exists" => "An app with that name is already installed.",
         "app_not_found" => "That app isn't installed.",
         "builtin_app" => "This app comes with innaticalOS, so it can't be removed.",
-        "home_only" => "This app streams its screen, so it only opens on your home network.",
+        "home_only" => "This app streams its screen, so it needs a direct connection to your server.",
         "embed_failed" => "This app couldn't open here. Make sure it's running, then try again.",
         "project_gone" => "Those containers aren't on this server anymore. Reload the page.",
         "innatical_unreachable" => "Couldn't reach innatical. Check this server's internet.",

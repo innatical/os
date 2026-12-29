@@ -1605,7 +1605,7 @@ impl Store {
                     if one { "that port" } else { "those ports" }
                 )))
             })
-            .when(app.screen.is_some(), |el| el.child(notice("Streams its screen from this server, so it only opens when you're on your home network.".into())))
+            .when(app.screen.is_some(), |el| el.child(notice("Streams its screen straight from this server to your browser. Some work and school networks block that.".into())))
             .when(!app.description.is_empty(), |el| el.child(div().text_size(px(18.)).line_height(px(29.)).child(app.description.clone())))
             .child(div().flex().gap_x_12().pt_8().border_t_1().border_color(theme.foreground.alpha(0.1)).child(facts_names).child(facts_values))
             .children(domain)

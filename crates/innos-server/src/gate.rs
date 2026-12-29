@@ -26,7 +26,9 @@ use tower::ServiceExt;
 
 use crate::{
     cluster::Cluster,
-    dav, inject, jar,
+    dav,
+    direct::{self, Direct},
+    inject, jar,
     remote::Remote,
     services::{Services, Target},
 };
@@ -48,6 +50,7 @@ const DASHBOARD_VISIT: Duration = Duration::from_secs(12 * 60 * 60);
 const CONNECT: Duration = Duration::from_secs(10);
 const CALLBACK: &str = "/_innos/callback";
 const LOGOUT: &str = "/_innos/logout";
+const SIGN_IN: &str = "/_innos/sign-in";
 const CONFIRM: &str = "/_innos/confirm";
 const CONFIRMED: &str = "/_innos/confirmed";
 const CLOSE: &str = "/_innos/close.js";
@@ -56,6 +59,7 @@ pub(crate) const ENTER: &str = "/_innos/enter";
 pub(crate) const SOCKET: &str = "/_innos/socket";
 pub(crate) const HOLDER: &str = "/_innos/holder";
 const TICKET: Duration = Duration::from_secs(60);
+const MAX_OFFER: usize = 64 * 1024;
 const CONFIRMED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Confirmed</title>\
 <p>Confirmed. You can close this window.</p><script src=\"/_innos/close.js\"></script>";
 const CLOSE_SCRIPT: &str = "new BroadcastChannel(\"innos-confirm\").postMessage(\"innos-confirmed\");\
@@ -65,6 +69,7 @@ window.close();";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Via {
     Relay,
+    Direct,
     Local,
     Tailnet,
 }
@@ -90,6 +95,7 @@ pub struct Gate {
     pub data_dir: PathBuf,
     pub tickets: Tickets,
     pub tailnet: watch::Receiver<Snapshot>,
+    pub direct: Option<Arc<Direct>>,
 }
 
 struct Ticket {
@@ -219,6 +225,37 @@ fn framed_only_by_us(headers: &mut HeaderMap, address: &str) {
     }
 }
 
+fn answered(result: Result<Response>, host: &str) -> Response {
+    match result {
+        Ok(response) => response,
+        Err(AppError::Api(status, code)) => page(status, code),
+        Err(error) => {
+            tracing::warn!(%error, host, "remote request");
+            page(
+                StatusCode::BAD_GATEWAY,
+                "Something went wrong on the server",
+            )
+        }
+    }
+}
+
+fn direct_script(body: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "text/javascript"),
+        (header::CACHE_CONTROL, "no-store"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'; connect-src 'self'",
+        ),
+        (
+            HeaderName::from_static("cross-origin-embedder-policy"),
+            "require-corp",
+        ),
+        (HeaderName::from_static("service-worker-allowed"), "/"),
+    ];
+    (headers, body).into_response()
+}
+
 impl Gate {
     pub fn misdirected() -> Response {
         page(StatusCode::MISDIRECTED_REQUEST, "Wrong address")
@@ -231,17 +268,106 @@ impl Gate {
         client: SocketAddr,
         via: Via,
     ) -> Response {
-        match self.route(request, host, client, via).await {
-            Ok(response) => response,
-            Err(AppError::Api(status, code)) => page(status, code),
-            Err(error) => {
-                tracing::warn!(%error, host, "remote request");
-                page(
-                    StatusCode::BAD_GATEWAY,
-                    "Something went wrong on the server",
-                )
+        answered(self.route(request, host, client, via).await, host)
+    }
+
+    /// Like `handle`, and also lets browsers on the relay set up a direct connection.
+    pub async fn serve(
+        self: &Arc<Self>,
+        request: Request<Body>,
+        host: &str,
+        client: SocketAddr,
+        via: Via,
+    ) -> Response {
+        match &self.direct {
+            Some(direct)
+                if via == Via::Relay && request.uri().path().starts_with(direct::OFFER) =>
+            {
+                answered(self.connect(direct, request, host, client).await, host)
             }
+            _ => self.handle(request, host, client, via).await,
         }
+    }
+
+    async fn connect(
+        self: &Arc<Self>,
+        direct: &Direct,
+        request: Request<Body>,
+        host: &str,
+        client: SocketAddr,
+    ) -> Result<Response> {
+        let Some(link) = self.remote.accessible().await else {
+            return Ok(Self::misdirected());
+        };
+        let Some((_, service)) = self.place(host, Via::Relay, &link) else {
+            return Ok(Self::misdirected());
+        };
+        let (parts, body) = request.into_parts();
+        match (&parts.method, parts.uri.path()) {
+            (&Method::GET, direct::SCRIPT) => return Ok(direct_script(direct::SCRIPT_BODY)),
+            (&Method::GET, direct::WORKER) => return Ok(direct_script(direct::WORKER_BODY)),
+            (&Method::GET | &Method::POST, direct::OFFER) => {}
+            _ => return Ok(page(StatusCode::NOT_FOUND, "Not found")),
+        }
+        let Some((user, _)) = self.visitor(&parts.headers, host, &link).await? else {
+            return Ok(page(StatusCode::UNAUTHORIZED, "Sign in first"));
+        };
+        if service.is_some() && user.role == LIMITED {
+            return Ok(page(StatusCode::FORBIDDEN, "Limited accounts can't open services"));
+        }
+        let visit = cookie(&parts.headers, VISIT).unwrap_or_default();
+        let Some(stun) = direct.stun.clone().or_else(|| self.remote.stun()) else {
+            return Ok(page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"));
+        };
+        if parts.method == Method::GET {
+            return Ok(Json(json!({ "stun": stun })).into_response());
+        }
+        let origin = HeaderValue::from_str(&format!("https://{host}")).map_err(AppError::internal)?;
+        if parts.headers.get(header::ORIGIN) != Some(&origin) {
+            return Ok(page(StatusCode::FORBIDDEN, "Cross-site request refused"));
+        }
+        let invalid = || AppError::Api(StatusCode::BAD_REQUEST, "invalid_offer");
+        let offer = axum::body::to_bytes(body, MAX_OFFER)
+            .await
+            .map_err(|_| invalid())?;
+        let offer = std::str::from_utf8(&offer).map_err(|_| invalid())?;
+        let named = HeaderValue::from_str(host).map_err(AppError::internal)?;
+        let service = service.is_some();
+        let (gate, host) = (self.clone(), host.to_owned());
+        let handler: direct::Handler = Arc::new(move |mut request: Request<Body>| {
+            let (gate, host) = (gate.clone(), host.clone());
+            let path = request.uri().path();
+            let allowed = match service {
+                true => !path.starts_with("/_innos/"),
+                false => path.starts_with("/api/"),
+            };
+            let changes =
+                !request.method().is_safe() || request.headers().contains_key(header::UPGRADE);
+            let headers = request.headers_mut();
+            let mut cookies = format!("{VISIT}={visit}");
+            if service {
+                cookies.push_str(&jar::from_page(headers));
+            }
+            headers.insert(header::HOST, named.clone());
+            if !service || changes {
+                headers.insert(header::ORIGIN, origin.clone());
+            }
+            let cookies = HeaderValue::from_str(&cookies);
+            Box::pin(async move {
+                let Ok(cookies) = cookies else {
+                    return page(StatusCode::BAD_REQUEST, "Unreadable cookies");
+                };
+                if !allowed {
+                    return page(StatusCode::NOT_FOUND, "Not found");
+                }
+                request.headers_mut().insert(header::COOKIE, cookies);
+                let mut response = gate.handle(request, &host, client, Via::Direct).await;
+                jar::for_page(response.headers_mut());
+                response
+            })
+        });
+        let answer = direct.answer(&stun, offer, handler).await?;
+        Ok(([(header::CONTENT_TYPE, "application/sdp")], answer).into_response())
     }
 
     async fn route(
@@ -283,6 +409,12 @@ impl Gate {
                 _ => {}
             }
         }
+        if service.is_some() && ask.method == Method::GET && ask.uri.path() == SIGN_IN {
+            return match self.visitor(&ask.headers, host, &link).await? {
+                Some(_) => Ok(redirect("/", &[])),
+                None => self.sign_in(&ask, host, &link, service, via),
+            };
+        }
         let port = match service {
             None => None,
             Some(name) => {
@@ -290,18 +422,23 @@ impl Gate {
                 else {
                     return self.unknown(&ask, host, &link, service, via).await;
                 };
-                if target.screen.is_some() && via == Via::Relay {
-                    return Ok(home_only(&link));
+                if target.screen.is_some()
+                    && via == Via::Relay
+                    && (self.direct.is_none() || ask.uri.path() == SOCKET)
+                {
+                    return Ok(self.direct_only(SCREEN));
                 }
                 if ask.uri.path() == SOCKET {
                     return self.socket(request, &target, &upstream, host, client).await;
                 }
-                if target.public {
+                if target.public && target.screen.is_none() {
+                    let visitor = self.visitor(&ask.headers, host, &link).await?;
+                    let known = visitor.is_some_and(|(user, _)| user.role != LIMITED);
                     return self
-                        .proxy(request, &upstream, target.embed, host, client, via, &link)
+                        .proxy(request, &upstream, &target, host, client, via, known)
                         .await;
                 }
-                Some((upstream, target.embed))
+                Some((upstream, target))
             }
         };
         if service.is_none()
@@ -315,7 +452,7 @@ impl Gate {
                 .oneshot(request)
                 .await
                 .map_err(AppError::internal)?;
-            return Ok(no_video(response, via, &link));
+            return Ok(self.no_video(response, via));
         }
         let Some(user) = self.visitor(&ask.headers, host, &link).await? else {
             return self.sign_in(&ask, host, &link, service, via);
@@ -346,27 +483,11 @@ impl Gate {
             return Ok(redirect("/", &[set_cookie(VISIT, "", 0)]));
         }
         match port {
-            Some((upstream, embed)) => {
-                let visit = cookie(&ask.headers, VISIT).map(|token| visits::sha256(&token));
-                let path = ask.uri.path();
-                let mut request = request;
-                let load = inject::is_load(&request);
-                if load {
-                    inject::ask_plainly(request.headers_mut());
-                }
-                if let Some(visit) = &visit {
-                    jar::send(&self.store, visit, request.headers_mut(), path).await?;
-                }
+            Some((upstream, target)) => {
                 let mut response = self
-                    .proxy(request, &upstream, embed, host, client, via, &link)
+                    .proxy(request, &upstream, &target, host, client, via, true)
                     .await?;
-                if let Some(visit) = &visit {
-                    jar::keep(&self.store, visit, response.headers_mut(), path).await?;
-                }
-                if load {
-                    response = jar::shim(response).await;
-                }
-                if !embed {
+                if !target.embed {
                     framed_only_by_us(response.headers_mut(), &link.address);
                 }
                 Ok(response)
@@ -376,16 +497,17 @@ impl Gate {
                 || (self.desktop_local && ask.uri.path().starts_with("/desktop/")) =>
             {
                 let response = self.dashboard(request, client, user).await?;
-                Ok(no_video(response, via, &link))
+                Ok(self.no_video(response, via))
             }
             None if ask.method == Method::GET && ask.uri.path() == "/" => {
                 let frames = format!("https://*.{}", link.address);
+                let direct = self.direct.is_some();
                 if self.desktop_local {
-                    return Ok(crate::server_ui::page("/desktop", "'self'", &frames));
+                    return Ok(crate::server_ui::page("/desktop", "'self'", &frames, direct));
                 }
                 Ok((self.published)().map_or_else(
                     || page(StatusCode::SERVICE_UNAVAILABLE, "Try again soon"),
-                    |base| crate::server_ui::page(&base, "'self'", &frames),
+                    |base| crate::server_ui::page(&base, "'self'", &frames, direct),
                 ))
             }
             None => Ok(page(StatusCode::NOT_FOUND, "Not found")),
@@ -408,7 +530,7 @@ impl Gate {
 
     fn place(&self, host: &str, via: Via, link: &Link) -> Option<(String, Option<String>)> {
         let base = match via {
-            Via::Relay => link.address.clone(),
+            Via::Relay | Via::Direct => link.address.clone(),
             Via::Local if link.local => format!("local.{}", link.address),
             Via::Local => return None,
             Via::Tailnet => {
@@ -429,17 +551,74 @@ impl Gate {
         &self,
         request: Request<Body>,
         upstream: &Upstream,
-        embed: bool,
+        target: &Target,
         host: &str,
         client: SocketAddr,
         via: Via,
-        link: &Link,
+        signed_in: bool,
     ) -> Result<Response> {
-        let mut response = no_video(relay(request, upstream, host, client).await?, via, link);
-        if embed {
+        let screen = target.screen.is_some();
+        if screen && via == Via::Relay && request.headers().contains_key(header::UPGRADE) {
+            return Ok(self.direct_only(SCREEN));
+        }
+        let direct = self.direct.is_some() && signed_in && via == Via::Relay;
+        let load = signed_in && inject::is_load(&request);
+        let visit = cookie(request.headers(), VISIT)
+            .filter(|_| signed_in)
+            .map(|token| visits::sha256(&token));
+        let path = request.uri().path().to_owned();
+        let mut request = request;
+        if load {
+            inject::ask_plainly(request.headers_mut());
+        }
+        if let Some(visit) = &visit {
+            jar::send(&self.store, visit, request.headers_mut(), &path).await?;
+        }
+        let mut response = relay(request, upstream, host, client).await?;
+        if let Some(visit) = &visit {
+            jar::keep(&self.store, visit, response.headers_mut(), &path).await?;
+        }
+        response = self.no_video(response, via);
+        // Players fetch films in pieces small enough to look like short clips.
+        if direct && kind_of(response.headers()).starts_with("video/") {
+            return Ok(self.direct_only("Video"));
+        }
+        let sent = response.status().is_success();
+        if screen && via == Via::Relay && sent && is_stream(response.headers()) {
+            return Ok(self.direct_only(SCREEN));
+        }
+        if load && direct {
+            response = inject::with_scripts(response, &direct::tag(screen)).await;
+        }
+        if load {
+            response = jar::shim(response).await;
+        }
+        if target.embed
+            && let Some(link) = self.remote.accessible().await
+        {
             framed_by(response.headers_mut(), &format!("https://{}", link.address));
         }
         Ok(response)
+    }
+
+    fn direct_only(&self, what: &str) -> Response {
+        if self.direct.is_none() {
+            let text = format!("{what} can't go through innaticalCloud.\n");
+            return (StatusCode::FORBIDDEN, text).into_response();
+        }
+        let text = format!(
+            "{what} needs a direct connection to your server, and this browser doesn't have one.\n\n\
+             Sign in with your innaticalID first. If you already have, this network may be blocking \
+             direct connections, so try another one.\n"
+        );
+        (StatusCode::FORBIDDEN, [(direct::ONLY, "1")], text).into_response()
+    }
+
+    fn no_video(&self, response: Response, via: Via) -> Response {
+        if via == Via::Relay && is_video(response.headers()) {
+            return self.direct_only("Video");
+        }
+        response
     }
 
     async fn embed(
@@ -460,7 +639,8 @@ impl Gate {
                 "That service opens in its own tab",
             ));
         }
-        if target.screen.is_some() && via != Via::Local {
+        let direct = self.direct.is_some() && matches!(via, Via::Relay | Via::Direct);
+        if target.screen.is_some() && via != Via::Local && (windows || !direct) {
             return Ok(page(
                 StatusCode::FORBIDDEN,
                 "That service only opens at home",
@@ -626,7 +806,7 @@ impl Gate {
             url.push_str(service);
         }
         match via {
-            Via::Relay => {}
+            Via::Relay | Via::Direct => {}
             Via::Local => url.push_str("&local=1"),
             Via::Tailnet => {
                 let (at, signature) = self.remote.vouch_for_host(link, host, &nonce)?;
@@ -708,27 +888,6 @@ pub(crate) fn ticket(uri: &Uri) -> Option<&str> {
         .find_map(|p| p.strip_prefix("ticket="))
 }
 
-fn home_only(link: &Link) -> Response {
-    let text = format!(
-        "This service streams its screen, which can't go through innaticalCloud.\n\n\
-         At home, use https://local.{}.\n",
-        link.address
-    );
-    (StatusCode::FORBIDDEN, text).into_response()
-}
-
-fn no_video(response: Response, via: Via, link: &Link) -> Response {
-    if via != Via::Relay || !is_video(response.headers()) {
-        return response;
-    }
-    let text = format!(
-        "Video can't be streamed through innaticalCloud.\n\n\
-         At home, use https://local.{}, or allow this service on your home network.\n",
-        link.address
-    );
-    (StatusCode::FORBIDDEN, text).into_response()
-}
-
 pub(crate) fn framed_by(headers: &mut HeaderMap, parent: &str) {
     headers.remove(header::X_FRAME_OPTIONS);
     let kept: Vec<HeaderValue> = headers
@@ -786,6 +945,20 @@ fn scraper(ask: &Ask) -> bool {
 }
 
 const SHORT_CLIP: u64 = 16 * 1024 * 1024;
+const SCREEN: &str = "This service streams its screen, which";
+
+fn kind_of(headers: &HeaderMap) -> String {
+    let kind = headers.get(header::CONTENT_TYPE);
+    let kind = kind.and_then(|v| v.to_str().ok()).unwrap_or_default();
+    kind.to_ascii_lowercase()
+}
+
+fn is_stream(headers: &HeaderMap) -> bool {
+    let kind = kind_of(headers);
+    let endless = !headers.contains_key(header::CONTENT_LENGTH);
+    kind.starts_with("multipart/")
+        || (endless && (kind.is_empty() || kind.starts_with("application/octet-stream")))
+}
 
 fn is_video(headers: &HeaderMap) -> bool {
     let text = |name: HeaderName| {

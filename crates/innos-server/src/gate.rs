@@ -191,6 +191,34 @@ fn same_origin(request: &Ask, host: &str) -> bool {
     }
 }
 
+fn ours(host: &str, address: &str) -> bool {
+    host == address
+        || host
+            .strip_suffix(address)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+fn from_another_server(headers: &HeaderMap, address: &str) -> bool {
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if site != Some("same-site") {
+        return false;
+    }
+    let host = origin
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(':').next());
+    !host.is_some_and(|host| ours(&host.to_ascii_lowercase(), address))
+}
+
+fn framed_only_by_us(headers: &mut HeaderMap, address: &str) {
+    let policy = format!("frame-ancestors https://{address} https://*.{address}");
+    if let Ok(value) = HeaderValue::from_str(&policy) {
+        headers.append(header::CONTENT_SECURITY_POLICY, value);
+    }
+}
+
 impl Gate {
     pub fn misdirected() -> Response {
         page(StatusCode::MISDIRECTED_REQUEST, "Wrong address")
@@ -293,11 +321,17 @@ impl Gate {
             return self.sign_in(&ask, host, &link, service, via);
         };
         let strict = port.is_none() && !ask.method.is_safe();
-        if !same_origin(&ask, host) || (strict && !ask.headers.contains_key(header::ORIGIN)) {
+        if !same_origin(&ask, host)
+            || (strict && !ask.headers.contains_key(header::ORIGIN))
+            || from_another_server(&ask.headers, &link.address)
+        {
             return Ok(page(StatusCode::FORBIDDEN, "Cross-site request refused"));
         }
         if user.0.role == LIMITED && (service.is_some() || ask.uri.path().starts_with(EMBED)) {
-            return Ok(page(StatusCode::FORBIDDEN, "Limited accounts can't open services"));
+            return Ok(page(
+                StatusCode::FORBIDDEN,
+                "Limited accounts can't open services",
+            ));
         }
         if let Some(name) = ask.uri.path().strip_prefix(EMBED)
             && service.is_none()
@@ -313,8 +347,13 @@ impl Gate {
         }
         match port {
             Some((upstream, embed)) => {
-                self.proxy(request, &upstream, embed, host, client, via, &link)
-                    .await
+                let mut response = self
+                    .proxy(request, &upstream, embed, host, client, via, &link)
+                    .await?;
+                if !embed {
+                    framed_only_by_us(response.headers_mut(), &link.address);
+                }
+                Ok(response)
             }
             None if via != Via::Relay
                 || ask.uri.path().starts_with("/api/")
@@ -949,6 +988,54 @@ mod tests {
         );
         strip_our_cookies(&mut headers);
         assert_eq!(headers[header::COOKIE], "a=1; b=2");
+    }
+
+    #[test]
+    fn refuses_requests_from_other_servers_on_the_same_domain() {
+        let address = "adam.innatical.cloud";
+        let asked = |site: &str, origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            }
+            from_another_server(&headers, address)
+        };
+        assert!(asked("same-site", Some("https://eve.innatical.cloud")));
+        assert!(asked(
+            "same-site",
+            Some("https://evil-adam.innatical.cloud")
+        ));
+        assert!(asked("same-site", Some("null")));
+        assert!(!asked("same-site", Some("https://adam.innatical.cloud")));
+        assert!(!asked(
+            "same-site",
+            Some("https://jellyfin.adam.innatical.cloud")
+        ));
+        assert!(!asked("same-site", None));
+        assert!(!asked("cross-site", Some("https://example.com")));
+        assert!(!asked("same-origin", Some("https://adam.innatical.cloud")));
+    }
+
+    #[test]
+    fn services_are_only_framed_by_their_own_server() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors *"),
+        );
+        framed_only_by_us(&mut headers, "adam.innatical.cloud");
+        let policies: Vec<_> = headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .collect();
+        assert_eq!(
+            policies,
+            [
+                "frame-ancestors *",
+                "frame-ancestors https://adam.innatical.cloud https://*.adam.innatical.cloud"
+            ]
+        );
     }
 
     #[test]

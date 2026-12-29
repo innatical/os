@@ -226,7 +226,6 @@ GET /remote person
 PUT /remote/access admin
 POST /remote/cancel admin
 POST /remote/confirm admin
-PUT /remote/local admin
 POST /remote/pair admin
 GET /roles people
 DELETE /roles/{name} admin

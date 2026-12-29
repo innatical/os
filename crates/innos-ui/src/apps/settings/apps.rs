@@ -586,20 +586,6 @@ impl Render for AppRow {
                         _ => text.to_owned(),
                     })),
             );
-        if let (Some(address), Some(_), true) =
-            (&address, app.port, remote.as_ref().is_some_and(|r| r.local))
-        {
-            let url = format!("https://{}.local.{address}", app.name);
-            meta = meta.child(
-                div()
-                    .id("at-home")
-                    .text_color(theme.primary)
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-                    .child("At home"),
-            );
-        }
         if let Some(version) = &app.version {
             meta = meta.child(format!("Version {version}"));
         }

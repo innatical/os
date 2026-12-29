@@ -433,11 +433,6 @@ impl Api {
         self.get("/remote").await
     }
 
-    pub async fn set_local(&self, on: bool) -> Result<serde_json::Value> {
-        self.put("/remote/local", serde_json::json!({ "on": on }))
-            .await
-    }
-
     pub async fn tailscale(&self) -> Result<Tailscale> {
         self.get("/tailscale").await
     }

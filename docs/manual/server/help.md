@@ -15,6 +15,14 @@ If it is, open the server's own address from the same network. If that works, th
 
 During setup, check for a firewall on port 8090.
 
+## Videos or screens don't open
+
+Over innaticalCloud, these need a [direct connection](reaching.md#direct-connections) between your browser and your server.
+
+- Make sure you're signed in with your innaticalID. For a service that's open to anyone, add `/_innos/sign-in` to its address.
+- Try another network, like your phone's hotspot. Some work and school networks block direct connections.
+- Use a browser instead of the service's own app.
+
 ## A service won't start
 
 Open it and read the end of its log. The usual reasons are a missing secret, a wrong setting or a full disk.

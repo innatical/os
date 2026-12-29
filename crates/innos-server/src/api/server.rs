@@ -33,7 +33,6 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/remote/pair", post(pair))
         .route("/remote/confirm", post(confirm_pairing))
         .route("/remote/access", put(set_remote_access))
-        .route("/remote/local", put(set_local))
         .route("/tailscale", get(tailscale))
         .route("/tailscale/connect", post(connect_tailscale))
         .route("/tailscale/disconnect", post(disconnect_tailscale))
@@ -372,15 +371,6 @@ async fn set_remote_access(
     Json(body): Json<RemoteAccess>,
 ) -> Result<StatusCode> {
     state.remote.set_access(body.on).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn set_local(
-    State(state): State<AppState>,
-    _: Admin,
-    Json(body): Json<RemoteAccess>,
-) -> Result<StatusCode> {
-    state.remote.set_local(body.on).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

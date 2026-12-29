@@ -24,7 +24,6 @@ On a server you run on your own, compare the certificate with `sudo inn os finge
 - Your server's internet address isn't published. Someone you've given access can see it once they sign in, because their browser [connects straight to your server](reaching.md#direct-connections). Turn that off with `direct_connections` in [the config file](config.md).
 - Services are private until you share them, and closed to your own network until you open them.
 - The control panel asks for a recent sign-in, even if your browser remembers you.
-- `local.<your address>` puts your home network address in public DNS. It's off until you turn it on.
 
 ## Tailscale
 

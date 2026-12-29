@@ -168,26 +168,6 @@ pub struct Settings {
     width: Width,
 }
 
-const LOCAL_PROBLEMS: [(&str, &str); 5] = [
-    (
-        "port_in_use",
-        "Something else on the server is using port 443. Stop it, or move it to another port.",
-    ),
-    (
-        "port_denied",
-        "innaticalOS isn't allowed to use port 443 on the server.",
-    ),
-    ("port_failed", "Couldn't open port 443 on the server."),
-    (
-        "no_home_address",
-        "Couldn't find the server's address on your home network.",
-    ),
-    (
-        "publish_failed",
-        "Couldn't reach innaticalCloud to publish the address. It'll try again in a few minutes.",
-    ),
-];
-
 impl Settings {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let areas = &["account", "cloud", "edition", "remote", "people"];
@@ -376,28 +356,6 @@ impl Settings {
             }
         });
         computer.into_any_element()
-    }
-
-    fn run(
-        &mut self,
-        cx: &mut Context<Self>,
-        work: impl AsyncFnOnce(api::Api) -> Result<(), ApiError> + 'static,
-    ) {
-        let api = cx.global::<Session>().api.clone();
-        self.pending = true;
-        self.problem = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = work(api).await;
-            let _ = this.update(cx, |this, cx| {
-                this.pending = false;
-                if let Err(error) = result {
-                    this.problem = Some(error_text(&error).into());
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn sign_out(&mut self, unlink: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -599,59 +557,10 @@ impl Settings {
         .border_1()
         .border_color(theme.border)
         .on_click(cx.listener(|this, _, window, cx| this.sign_out(false, window, cx)));
-        let detail = if link.local {
-            if remote.local {
-                "Direct at home, with no speed limit.".to_owned()
-            } else if let Some(code) = &remote.local_problem {
-                LOCAL_PROBLEMS
-                    .iter()
-                    .find(|(c, _)| c == code)
-                    .map(|(_, t)| (*t).to_owned())
-                    .unwrap_or_default()
-            } else {
-                "Setting it up. This needs port 443 on the server.".to_owned()
-            }
-        } else {
-            "Direct at home, with no speed limit. Puts this server's home network address in public DNS.".to_owned()
-        };
-        let on = link.local;
-        let toggle = button(
-            "local",
-            if on { "Turn off" } else { "Turn on" },
-            Variant::Ghost,
-            Size::Default,
-            theme,
-        )
-        .border_1()
-        .border_color(theme.border)
-        .when(self.pending, |el| el.opacity(0.5))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.run(cx, async move |api| {
-                api.set_local(!on).await?;
-                Ok(())
-            });
-            let api = cx.global::<Session>().api.clone();
-            cx.spawn(async move |this, cx| {
-                let remote = api.remote().await;
-                let _ = this.update(cx, |this, cx| {
-                    this.remote = Some(remote);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }));
         page.child(Self::row(
             link.address.clone(),
             format!("Linked to {} on {linked}", link.account_email),
             div().flex().gap_2().child(unlink).child(out),
-            theme,
-        ))
-        .child(Self::row(
-            div()
-                .when(remote.local, |el| el.text_color(theme.primary))
-                .child(format!("local.{}", link.address)),
-            detail,
-            toggle,
             theme,
         ))
         .into_any_element()

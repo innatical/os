@@ -6,7 +6,7 @@ There are three ways to reach a server, and you can use more than one.
 | --- | --- | --- | --- |
 | Your own network | Home | Nothing | Using it at home |
 | innaticalCloud | Anywhere, in any browser | An innaticalID | Phones and borrowed computers |
-| [Tailscale](tailscale.md) | Anywhere, on your own devices | A Tailscale account | Moving lots of data, or not depending on us |
+| [Tailscale](tailscale.md) | Anywhere, on your own devices | A Tailscale account | Phone and TV apps, or not depending on us |
 
 ![Your own network goes straight to the server, a browser goes through innaticalCloud, and your devices go through Tailscale](../images/reach.webp)
 
@@ -23,15 +23,9 @@ Your server gets an address like `home.innatical.cloud`, and its services get on
 After you sign in, your browser and your server connect straight to each other when they can. Video, screens and big files then go at your home internet's full speed, and nothing is opened on your router. innaticalCloud only introduces the two.
 
 - You have to be signed in with your innaticalID. Services that are open to anyone work without that, but without video. Add `/_innos/sign-in` to the service's address to sign in.
-- It works in browsers. Apps for phones and TVs can't use it.
+- It works in browsers. Apps for phones and TVs can't use it, so [allow the service on your home network](services.md#who-can-open-a-service) for those, or use [Tailscale](tailscale.md) when you're away.
 - Services opened this way can't work offline or send browser notifications.
 - Some work, school and mobile networks block it. Pages still open there, but video and screens don't play.
-
-### Full speed at home
-
-Turn on the local address in **Settings > innaticalCloud**. At home, `local.<your address>` then goes straight to the server with no limits. It needs port 443 on the server.
-
-This puts your server's home network address in public DNS. Nobody can reach that address from outside, but anyone can look it up.
 
 ## Keeping your own accounts
 

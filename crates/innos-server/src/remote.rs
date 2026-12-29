@@ -649,15 +649,6 @@ impl Remote {
         }
     }
 
-    pub async fn set_local(&self, on: bool) -> Result<()> {
-        if self.accessible().await.is_none() {
-            return Err(AppError::Api(StatusCode::CONFLICT, "not_linked"));
-        }
-        self.store.set_local(on).await?;
-        self.local_wanted.send_replace(());
-        Ok(())
-    }
-
     pub async fn set_local_ip(&self, ip: Option<Ipv4Addr>) -> Result<()> {
         let link = self.store.link().await?.ok_or_else(no_pairing)?;
         let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;

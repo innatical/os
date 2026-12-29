@@ -355,7 +355,6 @@ pub struct Link {
     pub account_email: String,
     pub address: String,
     pub linked_at: i64,
-    pub local: bool,
     #[serde(default)]
     pub access: bool,
 }
@@ -394,10 +393,6 @@ pub struct TailnetService {
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Remote {
-    #[serde(default)]
-    pub local: bool,
-    #[serde(default)]
-    pub local_problem: Option<String>,
     #[serde(default)]
     pub tunnel: Option<String>,
     pub link: Option<Link>,

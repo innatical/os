@@ -38,7 +38,7 @@ const RECENT: Duration = Duration::from_secs(30);
 const ROLLOUTS_PER_SERVER: usize = 4;
 const RETRIES_PER_SERVER: usize = 2;
 const STEP_RETRY_CAP: Duration = Duration::from_secs(10 * 60);
-const DISKS_WAIT: u64 = 3 * 60;
+const PLACE_WAIT: u64 = 3 * 60;
 const SECRETS_WAIT: u64 = 10;
 const VAULT_WAIT: u64 = 3 * 60;
 const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -838,6 +838,7 @@ pub async fn preview(
     world.default_backups = Some(server.services.store().backup_policy().await?);
     let found = secrets(server, spec).await;
     found.fill(&mut world);
+    world.expect_database_secrets(spec);
     world.retired = state.retiring(&spec.services.keys().cloned().collect());
     world.revisions = revisions_at(spec, commit, &found);
     let plan = plan(&spec.clone().scaled(&state.scaled), &world);
@@ -2082,8 +2083,8 @@ pub async fn round(server: &Node) -> Result<()> {
     if started || !now.world.rolling.is_empty() {
         return Ok(());
     }
-    let without_disk = without_a_disk(&now);
-    if without_disk.is_some() && innos::now() < live.at + DISKS_WAIT {
+    let nowhere = super::plan::nowhere(&now.spec, &now.world, &now.plan);
+    if nowhere.is_some() && innos::now() < live.at + PLACE_WAIT {
         return Ok(());
     }
     let failures = server.deployer.activity.lock().unwrap().failures.clone();
@@ -2093,7 +2094,7 @@ pub async fn round(server: &Node) -> Result<()> {
         .next()
         .cloned()
         .or_else(|| blocked.first().cloned())
-        .or(without_disk)
+        .or(nowhere)
         .or_else(|| super::rollout::stopped(&now.state));
     let settled = now.plan.steps.is_empty();
     let patience = secrets_wait(now.world.locked);
@@ -2115,18 +2116,6 @@ pub async fn round(server: &Node) -> Result<()> {
 /// A new leader can't open a vault until another server shares its key, so a secret it can't read may well be there.
 fn secrets_wait(locked: bool) -> u64 {
     if locked { VAULT_WAIT } else { SECRETS_WAIT }
-}
-
-fn without_a_disk(now: &Current) -> Option<String> {
-    let nowhere = |service: &String, wanted: &super::ServiceSpec| {
-        wanted.provider.is_some()
-            && wanted.running() > 0
-            && super::plan::holders(&now.world, service).is_empty()
-            && !now.plan.steps.iter().any(|step| step.service() == service)
-    };
-    let (service, _) = now.spec.services.iter().find(|(service, wanted)| nowhere(service, wanted))?;
-    let note = now.plan.notes.iter().find(|note| note.service == *service)?;
-    Some(format!("{service}: {}", note.text))
 }
 
 pub async fn round_to_the_end(server: &Node) -> Result<()> {

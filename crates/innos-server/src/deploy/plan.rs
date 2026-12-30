@@ -533,6 +533,29 @@ pub fn holders<'a>(world: &'a World, service: &str) -> Vec<&'a Server> {
         .collect()
 }
 
+pub fn nowhere(spec: &Spec, world: &World, plan: &Plan) -> Option<String> {
+    spec.services
+        .iter()
+        .filter(|(service, wanted)| {
+            wanted.running() > 0
+                && holders(world, service).is_empty()
+                && !plan.steps.iter().any(|step| step.service() == service.as_str())
+        })
+        .find_map(|(service, _)| {
+            let note = plan.notes.iter().find(|note| note.service == *service)?;
+            Some(format!("{service}: {}", note.text))
+        })
+}
+
+impl World {
+    pub fn expect_database_secrets(&mut self, spec: &Spec) {
+        for (service, wanted) in spec.services.iter().filter(|(_, wanted)| wanted.database.is_some()) {
+            self.secrets.entry(service.clone()).or_default().extend(wanted.secrets.iter().cloned());
+            self.accounts.entry(service.clone()).or_default().extend(spec.logins(service).into_keys());
+        }
+    }
+}
+
 pub fn running(service: &str, wanted: &ServiceSpec, world: &World) -> usize {
     if !wanted.every {
         return wanted.running();
@@ -2237,6 +2260,36 @@ mod tests {
         world.placed.insert("api".into(), [1, 2, 3].into());
         let out = plan(&spec(2), &world);
         assert!(matches!(out.steps[..], [Step::Remove { on: 2, .. }]), "{:?}", out.steps);
+    }
+
+    #[test]
+    fn a_service_too_big_for_every_server_has_nowhere_to_run() {
+        let spec = parse_toml(&needing("api", "cpus = 5")).unwrap();
+        let mut world = with_room([4, 4, 4]);
+        let why = nowhere(&spec, &world, &plan(&spec, &world)).unwrap();
+        assert_eq!(why, "api: It needs 5 cores, and the most any server has free is 4 cores.");
+        world.listed.remove(&1);
+        world.placed.insert("api".into(), [1].into());
+        assert_eq!(nowhere(&spec, &world, &plan(&spec, &world)), None, "it runs already");
+        let spec = parse_toml(&needing("api", "cpus = 5\nneeds = { cpus = 1 }")).unwrap();
+        world.placed.clear();
+        assert_eq!(nowhere(&spec, &world, &plan(&spec, &world)), None);
+    }
+
+    #[test]
+    fn previewing_a_new_database_says_whats_wrong_with_it_not_that_it_has_no_password() {
+        let spec = parse_toml(&format!(
+            "[databases.main]\nengine = \"postgres\"\ncpus = 5\n{}",
+            needing("api", "databases = { main = \"shop\" }")
+        ))
+        .unwrap();
+        let mut world = with_room([4, 4, 4]);
+        world.locked = true;
+        world.expect_database_secrets(&spec);
+        let out = plan(&spec, &world);
+        let said = |service: &str| out.notes.iter().find(|n| n.service == service).map(|n| n.text.as_str());
+        assert_eq!(said("main"), Some("It needs 5 cores, and the most any server has free is 4 cores."));
+        assert!(!said("api").unwrap_or_default().contains("vault"), "{:?}", out.notes);
     }
 
     #[test]

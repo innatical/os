@@ -1,6 +1,6 @@
 [package]
 name = "innos-desktop-ui"
-version = "26.53.0"
+version = "26.53.1"
 workspace = "../innos-ui"
 edition.workspace = true
 publish.workspace = true

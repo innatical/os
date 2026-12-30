@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "innos-compositor"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "base64",
  "image",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "innos-desktop-protocol"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "libc",
  "serde",

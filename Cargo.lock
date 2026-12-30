@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "innos-cli"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "innos-confine"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "base64 0.22.1",
  "innos-desktop-protocol",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "innos-core"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "innos-desktop"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "innos-desktop-protocol"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "libc",
  "serde",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "innos-diskd"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "innos-keyring"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "innos-look"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "image",
  "resvg",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "innos-portal"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "innos-desktop-protocol",
  "libc",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "innos-seal"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "innos-server"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "innos-ui-client"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "innos-unlock"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "innos-look",
  "libc",

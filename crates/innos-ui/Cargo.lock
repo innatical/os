@@ -2973,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "innos-demo"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "innos-desktop-protocol"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "libc",
  "serde",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "innos-desktop-ui"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "innos-installer"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -3053,11 +3053,11 @@ dependencies = [
 
 [[package]]
 name = "innos-look"
-version = "26.53.0"
+version = "26.53.1"
 
 [[package]]
 name = "innos-seal"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "innos-server-ui"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "futures",
  "gpui",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "innos-ui"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "innos-ui-client"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "innos-unlock"
-version = "26.53.0"
+version = "26.53.1"
 dependencies = [
  "innos-look",
  "libc",

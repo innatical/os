@@ -1,6 +1,6 @@
 [package]
 name = "innos-seal"
-version = "26.53.0"
+version = "26.53.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false

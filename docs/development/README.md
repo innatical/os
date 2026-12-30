@@ -250,6 +250,8 @@ just next-version            # only print the tag
 3. publishes it to `cdn.innatical.com/releases/os/<project>`,
 4. bumps the versions on `main`.
 
+Each part waits for your approval before it publishes. The interface comes first, because the server and desktop builds include it.
+
 The projects are `server`, `desktop`, `installer`, `desktop-ui` and `server-ui`. Their settings are in `innship.toml`, and they share the signing key in `packaging/keys/release.pub`.
 
 ### Lines and parts
@@ -269,8 +271,16 @@ A tag like `v26.50.0-beta.1` is built the same way but never becomes the latest.
 
 ### Taking one back
 
+Until you give the first approval, nothing has been published and you can delete the release:
+
 ```sh
-innship --project <project> revoke <version>
+just unrelease v26.50.0-beta.1
 ```
 
-This needs `INNSHIP_SIGNING_KEY` and the CDN's keys. Clients stop offering the release, and channels that were on it go back to the newest one before it.
+This stops the run and deletes the GitHub release and the tag, so the version can be used again. It refuses if any part is already on the CDN. In that case, keep the tag, revoke each published part and release a new version:
+
+```sh
+just revoke 26.50.0-beta.1 desktop-ui server-ui
+```
+
+This runs the **Revoke a release** workflow, which has the signing key. Clients stop offering the release, and channels that were on it go back to the newest one before it.

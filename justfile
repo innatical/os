@@ -58,3 +58,11 @@ next-version *args:
 # Pull main and push the next release tag: [--beta] [server] [desktop] [installer] [ui]
 release *args:
     packaging/tag-release.sh {{args}}
+
+# Stop a release that hasn't published anything, and delete its GitHub release and tag
+unrelease tag:
+    packaging/unrelease.sh "{{tag}}"
+
+# Revoke parts of a published version on GitHub: server, desktop, installer, desktop-ui or server-ui
+revoke version +projects:
+    gh workflow run revoke.yml --ref main -f version="{{version}}" -f projects="{{projects}}"

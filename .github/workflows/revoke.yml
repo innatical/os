@@ -1,0 +1,57 @@
+name: Revoke a release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A published version, such as 26.50.0-beta.1
+        type: string
+        required: true
+      projects:
+        description: "The parts to revoke: server, desktop, installer, desktop-ui or server-ui, separated by spaces"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: revoke-release
+
+jobs:
+  revoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: publish
+    steps:
+      - name: Check the version and parts
+        env:
+          VERSION: ${{ inputs.version }}
+          PROJECTS: ${{ inputs.projects }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "$VERSION isn't a version like 26.50.0-beta.1" >&2; exit 1; }
+          read -ra projects <<< "$PROJECTS"
+          [ "${#projects[@]}" -gt 0 ] || { echo "Name at least one part" >&2; exit 1; }
+          for project in "${projects[@]}"; do
+            case "$project" in
+              server | desktop | installer | desktop-ui | server-ui) ;;
+              *) echo "$project isn't server, desktop, installer, desktop-ui or server-ui" >&2; exit 1 ;;
+            esac
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: innatical/ship/setup@ebc92beabc1c9b89e24efcf76c230a37dc2e619d # v0.5.0
+        with:
+          version: 0.5.0
+      - name: Revoke each part
+        env:
+          VERSION: ${{ inputs.version }}
+          PROJECTS: ${{ inputs.projects }}
+          INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          read -ra projects <<< "$PROJECTS"
+          for project in "${projects[@]}"; do
+            innship --project "$project" revoke "$VERSION"
+          done

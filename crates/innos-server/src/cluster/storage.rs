@@ -395,6 +395,12 @@ impl RaftStateMachine<Types> for StateMachine {
                         let notes = events::of(&shared.deploy, command, owners, &name);
                         happened.extend(events::numbered(entry.log_id.index, notes));
                     }
+                    let own = match command {
+                        Command::RowsFrom { changes, node, .. } if *node == self.me => {
+                            Some(super::rows::over(&inner.shared.rows, changes))
+                        }
+                        _ => None,
+                    };
                     let replaced = inner.shared.apply(command);
                     innos::changes::emit(&command.areas());
                     let own_seed =
@@ -429,18 +435,24 @@ impl RaftStateMachine<Types> for StateMachine {
                         (
                             Command::RowsFrom {
                                 changes,
-                                node,
                                 generation,
+                                ..
                             },
                             Some(mirror),
                         ) => {
-                            let stale = *node == self.me && mirror.now() > *generation;
-                            if !stale {
-                                let replaced = replaced.unwrap_or_default();
-                                mirror
-                                    .apply(&[changes.as_slice(), &replaced].concat())
-                                    .await
-                                    .map_err(io_error)?;
+                            let replaced = replaced.unwrap_or_default();
+                            match own {
+                                Some(_) if mirror.now() > *generation => {}
+                                Some(own) => {
+                                    mirror.mend(own).await.map_err(io_error)?;
+                                    mirror.apply(&replaced).await.map_err(io_error)?;
+                                }
+                                None => {
+                                    mirror
+                                        .apply(&[changes.as_slice(), &replaced].concat())
+                                        .await
+                                        .map_err(io_error)?;
+                                }
                             }
                         }
                         (Command::Restore(shared), Some(mirror)) => {

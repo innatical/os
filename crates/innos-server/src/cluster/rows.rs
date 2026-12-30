@@ -233,6 +233,21 @@ pub struct Drift {
     pub held: Option<Row>,
 }
 
+/// `changes`, with what the cluster held before them.
+pub fn over(rows: &Rows, changes: &[Change]) -> Vec<Drift> {
+    let held = |change: &Change| rows.get(&change.table)?.get(&change.key).map(|row| Row::clone(row));
+    let known = changes.iter().filter(|change| primary(&change.table).is_some());
+    known.map(|change| Drift { held: held(change), change: change.clone() }).collect()
+}
+
+fn agrees(shared: Option<&Row>, local: Option<&Row>) -> bool {
+    match (shared, local) {
+        (Some(shared), Some(local)) => same(shared, local),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn same(shared: &Row, local: &Row) -> bool {
     shared
         .iter()
@@ -373,7 +388,7 @@ impl Mirror {
                 known
             })
             .collect();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut before = Vec::with_capacity(changes.len());
         for change in &changes {
             before.push(previous_account(&mut tx, change).await?);
@@ -416,12 +431,13 @@ impl Mirror {
         self.apply(&changes).await
     }
 
-    /// Puts right the rows that still hold what they did when `drift` was found.
+    /// Puts right the rows that still hold what they did when `drift` was found. Any other was changed here since.
     pub async fn mend(&self, drift: Vec<Drift>) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut done = Vec::with_capacity(drift.len());
         for Drift { change, held } in drift {
-            if one(&mut tx, &change).await? != held {
+            let now = one(&mut tx, &change).await?;
+            if !agrees(held.as_ref(), now.as_ref()) && !agrees(change.row.as_ref(), now.as_ref()) {
                 continue;
             }
             let before = previous_account(&mut tx, &change).await?;

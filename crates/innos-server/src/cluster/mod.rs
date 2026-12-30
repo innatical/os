@@ -1612,7 +1612,11 @@ impl Cluster {
         let metrics = running.raft.metrics().borrow_watched().clone();
         let health = self.health().await.unwrap_or_default();
         let membership = metrics.membership_config.membership();
-        let voters: BTreeSet<u64> = membership.voter_ids().collect();
+        let configs = membership.get_joint_config();
+        let voters: BTreeSet<u64> = membership
+            .voter_ids()
+            .filter(|id| configs.iter().all(|voters| voters.contains(id)))
+            .collect();
         let (primary, witnesses) = {
             let shared = running.shared.borrow();
             (shared.primary, shared.witnesses.clone())

@@ -147,6 +147,13 @@ async fn servers_link_vote_and_carry_on_without_their_leader() {
     })
     .await;
 
+    for node in [&b, &c] {
+        eventually("the others know they vote", || async {
+            node.view().await.servers.iter().filter(|s| s.role == Role::Voter).count() == 3
+        })
+        .await;
+    }
+
     let old = a.view().await;
     let a_id = old.servers.iter().find(|s| s.me).unwrap().id.clone();
     a.cluster.stop().await;
@@ -781,6 +788,30 @@ async fn resetting_to_old_state_leaves_newly_shared_tables_alone() {
         a.store.link().await.unwrap().is_some(),
         "a snapshot that predates the link table must not delete the link"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_coming_back_never_undoes_a_newer_one_made_here() {
+    use innos_server::cluster::rows::{Mirror, everything, everything_as_changes, over};
+    let a = Node::new().await;
+    let mirror = Mirror {
+        pool: a.store.pool(),
+        accounts: None,
+        generation: a.store.generation(),
+    };
+    let empty = everything(&mirror.pool).await.unwrap();
+    link_to_cloud(&a).await;
+    a.store.set_access(false).await.unwrap();
+    let off = everything(&mirror.pool).await.unwrap();
+    let came_back = over(&empty, &everything_as_changes(off.clone()));
+    a.store.set_access(true).await.unwrap();
+    let on = everything(&mirror.pool).await.unwrap();
+
+    mirror.mend(came_back).await.unwrap();
+    assert!(a.store.link().await.unwrap().unwrap().access, "a newer change here is kept");
+
+    mirror.mend(over(&on, &everything_as_changes(off))).await.unwrap();
+    assert!(!a.store.link().await.unwrap().unwrap().access, "a later change still replaces another server's");
 }
 
 #[tokio::test(flavor = "multi_thread")]

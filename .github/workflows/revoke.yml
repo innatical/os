@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       delete:
-        description: Also delete a pre-release's files from the CDN
+        description: Also delete a pre-release's files, so its version can be reused
         type: boolean
         default: false
 
@@ -48,34 +48,17 @@ jobs:
           persist-credentials: false
       - uses: innatical/ship/setup@ebc92beabc1c9b89e24efcf76c230a37dc2e619d # v0.5.0
         with:
-          version: 0.5.0
-      - name: Revoke each part
+          version: 0.6.0
+      - name: Revoke or delete each part
         env:
           VERSION: ${{ inputs.version }}
           PROJECTS: ${{ inputs.projects }}
+          COMMAND: ${{ inputs.delete && 'delete' || 'revoke' }}
           INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           read -ra projects <<< "$PROJECTS"
           for project in "${projects[@]}"; do
-            index=$(curl -fsS --retry 5 "https://cdn.innatical.com/releases/os/$project/index.json?$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
-            if jq -e --arg version "$VERSION" '(.revoked // []) | index($version)' <<< "$index" >/dev/null; then
-              echo "$project $VERSION is already revoked"
-            else
-              innship --project "$project" revoke "$VERSION"
-            fi
-          done
-      - name: Delete each part's files
-        if: inputs.delete
-        env:
-          VERSION: ${{ inputs.version }}
-          PROJECTS: ${{ inputs.projects }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          read -ra projects <<< "$PROJECTS"
-          for project in "${projects[@]}"; do
-            sh scripts/r2.sh delete "innatical-cdn/releases/os/$project/$VERSION/"
+            innship --project "$project" "$COMMAND" "$VERSION"
           done

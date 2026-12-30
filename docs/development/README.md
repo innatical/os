@@ -277,7 +277,9 @@ To delete a pre-release, or any release before you give the first approval:
 just unrelease v26.50.0-beta.1
 ```
 
-This stops the run and deletes the GitHub release and the tag. Parts that were already published are revoked and deleted from the CDN too, and `just release --beta` then skips that version.
+This stops the run and deletes the GitHub release and the tag. Parts that were already published are revoked and deleted from the CDN too. The version can then be released again, and stays revoked until it is.
+
+Machines check for a new interface every 6 hours. **Wait that long before you release the same version again**, or a machine that installed the old one keeps it until the next version.
 
 A full release that's already published can only be revoked:
 

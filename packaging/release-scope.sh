@@ -141,7 +141,9 @@ if [ -n "$claimed" ]; then
         claims=false
         case ".$claimed." in *".$target."*) claims=true ;; esac
         eval "needs=\$$target"
-        if [ "$needs" = true ] && [ "$claims" = false ]; then
+        if [ "$needs" = true ] && [ "$claims" = false ] && [ "$betas" = true ]; then
+            echo "$target changed since its last release, and $tag leaves it for a later one" >&2
+        elif [ "$needs" = true ] && [ "$claims" = false ]; then
             echo "$target changed since its last release, so $tag has to include it (or drop the +)" >&2
             exit 1
         fi

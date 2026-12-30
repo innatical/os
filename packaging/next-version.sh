@@ -29,7 +29,7 @@ newer_week() {
 }
 
 if [ -n "$parts" ]; then
-    [ -n "$line" ] && released "$line.0" || { echo "only a released line can be patched, and $line.0 isn't out yet" >&2; exit 1; }
+    [ -n "$line" ] && { released "$line.0" || { [ "$beta" = true ] && printf '%s\n' "$versions" | grep -q "^$(escape "$line.0")-"; }; } || { echo "only a released line can be patched, and $line.0 isn't out yet" >&2; exit 1; }
     last=$(printf '%s\n' "$versions" | sed -n "s/^$(escape "$line")\.\([0-9]*\)$/\1/p" | sort -n | tail -n 1)
     next=$line.$((last + 1))
 elif newer_week; then

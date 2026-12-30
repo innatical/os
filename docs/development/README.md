@@ -260,7 +260,7 @@ A `.0` tag starts a line and always releases everything. A patch can name parts,
 
 A patch is refused if:
 
-- it leaves out a part that changed since that part's last release, or
+- it leaves out a part that changed since that part's last release, unless it's a pre-release, or
 - `innos-desktop-protocol` or `innos-ui-client` changed since the line's `.0`.
 
 Those two crates are how the interface talks to the desktop and the server. Machines only take interface updates from their own line, so a change there needs a new one. `just release` starts it for you.

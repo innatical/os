@@ -365,23 +365,198 @@
         }
     }
 
-    for (const name of ["open", "message", "error", "close"]) {
-        const held = new WeakMap();
-        Object.defineProperty(DirectSocket.prototype, `on${name}`, {
-            configurable: true,
-            enumerable: true,
-            get() {
-                return held.get(this) ?? null;
-            },
-            set(handler) {
-                const old = held.get(this);
-                if (old) this.removeEventListener(name, old);
-                held.delete(this);
-                if (typeof handler !== "function") return;
-                held.set(this, handler);
-                this.addEventListener(name, handler);
-            },
-        });
+    /** Runs in workers too, so it can't use anything from around it. */
+    function addHandlers(target) {
+        for (const name of ["open", "message", "error", "close"]) {
+            const held = new WeakMap();
+            Object.defineProperty(target, `on${name}`, {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    return held.get(this) ?? null;
+                },
+                set(handler) {
+                    const old = held.get(this);
+                    if (old) this.removeEventListener(name, old);
+                    held.delete(this);
+                    if (typeof handler !== "function") return;
+                    held.set(this, handler);
+                    this.addEventListener(name, handler);
+                },
+            });
+        }
+    }
+    addHandlers(DirectSocket.prototype);
+
+    /** Runs in a service's worker, which has no connection of its own, and asks the page for sockets. */
+    function socketsFromPage(host, key, addHandlers) {
+        const Native = globalThis.WebSocket;
+        const ask = globalThis.postMessage.bind(globalThis);
+        const stop = globalThis.close.bind(globalThis);
+        const all = new Set();
+        const states = ["CONNECTING", "OPEN", "CLOSING", "CLOSED"];
+
+        class PageSocket extends EventTarget {
+            #port;
+            #state = Native.CONNECTING;
+            #sent = 0;
+            #taken = 0;
+            url;
+            protocol = "";
+            extensions = "";
+            binaryType = "blob";
+
+            constructor(url, protocols) {
+                super();
+                this.url = url.href;
+                const { port1, port2 } = new MessageChannel();
+                this.#port = port1;
+                port1.onmessage = ({ data }) => this.#hear(data);
+                ask({ [key]: { url: url.href, protocols } }, [port2]);
+                all.add(this);
+            }
+
+            #hear({ open, message, taken, close, failed }) {
+                if (taken !== undefined) this.#taken = taken;
+                if (failed) this.dispatchEvent(new Event("error"));
+                if (open !== undefined && this.#state === Native.CONNECTING) {
+                    this.protocol = open;
+                    this.#state = Native.OPEN;
+                    this.dispatchEvent(new Event("open"));
+                }
+                if (message !== undefined && this.#state === Native.OPEN) {
+                    const binary = typeof message !== "string";
+                    const data = binary && this.binaryType === "blob" ? new Blob([message]) : message;
+                    this.dispatchEvent(new MessageEvent("message", { data, origin: new URL(this.url).origin }));
+                }
+                if (close) {
+                    this.#state = Native.CLOSED;
+                    all.delete(this);
+                    this.#port.close();
+                    this.dispatchEvent(new CloseEvent("close", close));
+                }
+            }
+
+            send(data) {
+                if (this.#state === Native.CONNECTING) {
+                    throw new DOMException("Still in CONNECTING state", "InvalidStateError");
+                }
+                if (this.#state !== Native.OPEN) return;
+                const raw = data instanceof Blob || data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+                const kept = raw ? data : String(data);
+                this.#sent += kept.byteLength ?? kept.size ?? new TextEncoder().encode(kept).byteLength;
+                this.#port.postMessage({ send: kept, sent: this.#sent });
+            }
+
+            close(code, reason) {
+                if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) {
+                    throw new DOMException("Invalid close code", "InvalidAccessError");
+                }
+                if (this.#state >= Native.CLOSING) return;
+                this.#state = Native.CLOSING;
+                this.#port.postMessage({ close: { code, reason } });
+            }
+
+            get readyState() {
+                return this.#state;
+            }
+            get bufferedAmount() {
+                return this.#sent - this.#taken;
+            }
+        }
+        addHandlers(PageSocket.prototype);
+
+        class WebSocket {
+            constructor(address, protocols = []) {
+                const url = new URL(address, `https://${host}`);
+                url.protocol = url.protocol.replace("http", "ws");
+                return url.host === host
+                    ? new PageSocket(url, [protocols].flat())
+                    : new Native(address, protocols);
+            }
+            static [Symbol.hasInstance](socket) {
+                return socket instanceof Native || socket instanceof PageSocket;
+            }
+        }
+        for (const target of [WebSocket, PageSocket.prototype]) {
+            for (const state of states) {
+                Object.defineProperty(target, state, { value: Native[state], enumerable: true });
+            }
+        }
+        globalThis.WebSocket = WebSocket;
+        globalThis.close = () => {
+            for (const socket of all) socket.close();
+            stop();
+        };
+    }
+
+    function replaceWorkers() {
+        const NativeWorker = globalThis.Worker;
+        const KEY = "innos-direct-socket";
+        const setup = `(${socketsFromPage})(${JSON.stringify(location.host)}, "${KEY}", ${addHandlers});\n`;
+
+        /** Only scripts a page made itself can be added to, which is how players and screens ship theirs. */
+        const withSockets = (address) => {
+            if (!String(address).startsWith("blob:")) return address;
+            try {
+                // The page may let go of its script as soon as the worker exists, so this can't wait.
+                const read = new XMLHttpRequest();
+                read.open("GET", address, false);
+                read.send();
+                const made = URL.createObjectURL(new Blob([setup, read.responseText], { type: "text/javascript" }));
+                setTimeout(() => URL.revokeObjectURL(made), 30000);
+                return made;
+            } catch {
+                return address;
+            }
+        };
+
+        const serve = ({ url, protocols }, port, open) => {
+            const socket = new WebSocket(url, protocols);
+            socket.binaryType = "arraybuffer";
+            open.add(socket);
+            let sent = 0;
+            let told = 0;
+            const tell = () => {
+                const taken = sent - socket.bufferedAmount;
+                if (taken !== told) port.postMessage({ taken });
+                told = taken;
+            };
+            const telling = setInterval(tell, 100);
+            socket.onopen = () => port.postMessage({ open: socket.protocol });
+            socket.onmessage = ({ data }) => port.postMessage({ message: data }, typeof data === "string" ? [] : [data]);
+            socket.onerror = () => port.postMessage({ failed: true });
+            socket.onclose = ({ code, reason, wasClean }) => {
+                clearInterval(telling);
+                open.delete(socket);
+                port.postMessage({ close: { code, reason, wasClean } });
+            };
+            port.onmessage = ({ data }) => {
+                if (data.close) return socket.close(data.close.code, data.close.reason);
+                socket.send(data.send);
+                sent = data.sent;
+                tell();
+            };
+        };
+
+        globalThis.Worker = class Worker extends NativeWorker {
+            #open = new Set();
+
+            constructor(address, options) {
+                super(withSockets(address), options);
+                this.addEventListener("message", (event) => {
+                    const asked = event.data?.[KEY];
+                    if (!asked) return;
+                    event.stopImmediatePropagation();
+                    serve(asked, event.ports[0], this.#open);
+                });
+            }
+
+            terminate() {
+                super.terminate();
+                for (const socket of this.#open) socket.close();
+            }
+        };
     }
 
     function replaceSockets() {
@@ -460,6 +635,7 @@
     if (SERVICE) {
         refuseOtherWorkers();
         replaceSockets();
+        replaceWorkers();
     }
     start().catch((error) => console.debug("direct connection", error));
 })();

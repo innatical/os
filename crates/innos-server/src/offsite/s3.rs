@@ -6,6 +6,7 @@ use hyper::{Method, Request, StatusCode, body::Bytes};
 use crate::autoscale::aws::{Signing, encode, stamp};
 
 const LIMIT: usize = 64 * 1024 * 1024;
+const LOCKED: &str = "ObjectLockedByBucketPolicy";
 const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 #[derive(Clone, Debug)]
@@ -196,10 +197,18 @@ impl Bucket {
         }
     }
 
-    pub async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+    fn locked(status: StatusCode, body: &[u8]) -> bool {
+        status == StatusCode::CONFLICT
+            && between(&String::from_utf8_lossy(body), "Code").contains(&LOCKED)
+    }
+
+    /// Whether it was written. A lock rule on the bucket keeps what's already there.
+    pub async fn put(&self, key: &str, body: Vec<u8>) -> Result<bool, String> {
         let (status, reply) = self.send(Method::PUT, key, &[], body).await?;
         if status.is_success() {
-            Ok(())
+            Ok(true)
+        } else if Self::locked(status, &reply) {
+            Ok(false)
         } else {
             Err(Self::problem(status, &reply))
         }
@@ -223,10 +232,13 @@ impl Bucket {
         }
     }
 
-    pub async fn delete(&self, key: &str) -> Result<(), String> {
+    /// Whether it's gone. A lock rule on the bucket can keep it for longer.
+    pub async fn delete(&self, key: &str) -> Result<bool, String> {
         let (status, reply) = self.send(Method::DELETE, key, &[], Vec::new()).await?;
         if status.is_success() || status == StatusCode::NOT_FOUND {
-            Ok(())
+            Ok(true)
+        } else if Self::locked(status, &reply) {
+            Ok(false)
         } else {
             Err(Self::problem(status, &reply))
         }

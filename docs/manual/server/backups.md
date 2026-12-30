@@ -44,6 +44,12 @@ Redis databases can only go back to a backup.
 
 Backups then go to the bucket as soon as they're made, and databases send their changes every minute. The bucket keeps 30 days, 12 weeks and 12 months, and databases can go back to any point in the last 14 days.
 
+### Locking the bucket
+
+Anyone who takes over the server can also delete what's in the bucket. If your provider has bucket lock rules, like Cloudflare R2, lock `backups/`, `chunks/`, `logs/` and `cluster/` inside your prefix for 30 days. **Don't lock the whole bucket**, because innaticalOS has to delete its own files in `locks/`.
+
+Old backups then stay until their lock ends. Data that hasn't changed for longer than that was only uploaded once, so its lock has already ended.
+
 ## If you lose everything
 
 1. Install innaticalOS on a new server.

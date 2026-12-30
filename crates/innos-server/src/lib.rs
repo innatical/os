@@ -34,6 +34,7 @@ pub mod linked;
 pub mod local;
 pub mod logbook;
 pub mod mesh;
+pub mod metadata;
 pub mod metrics;
 pub mod mux;
 pub mod node;

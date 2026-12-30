@@ -620,15 +620,18 @@ impl Services {
                 }
                 doomed
             };
-            for key in &doomed {
-                remote.bucket.delete(key).await?;
+            // A locked backup stays in the index, so the chunks it needs stay too.
+            let mut gone = HashSet::new();
+            for key in doomed {
+                if remote.bucket.delete(&key).await? {
+                    gone.insert(key);
+                }
             }
             let referenced: HashSet<String> = {
                 let mut state = self.offsite.state.lock().await;
-                for key in &doomed {
+                for key in &gone {
                     state.index.remove(key);
                 }
-                let gone: HashSet<&String> = doomed.iter().collect();
                 state.uploaded.retain(|label| {
                     let (service, id) = label.split_once('/').unwrap_or_default();
                     !gone.contains(&remote.backup(service, id))

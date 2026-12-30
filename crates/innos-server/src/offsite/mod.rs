@@ -109,7 +109,7 @@ impl Remote {
     }
 
     pub async fn put_sealed(&self, key: &str, data: &[u8]) -> Result<(), String> {
-        self.bucket.put(key, self.key.seal(key, data)).await
+        self.bucket.put(key, self.key.seal(key, data)).await.map(|_| ())
     }
 
     pub async fn get_opened(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
@@ -166,9 +166,17 @@ impl Remote {
             at: lock.at,
             server: self.server.clone(),
         };
-        self.bucket
+        let written = self
+            .bucket
             .put(&lock.key, serde_json::to_vec(&file).unwrap_or_default())
-            .await
+            .await?;
+        match written {
+            true => Ok(()),
+            false => Err(
+                "The bucket's lock rule covers the locks/ folder. Limit it to backups/, chunks/, logs/ and cluster/."
+                    .into(),
+            ),
+        }
     }
 
     async fn locks(&self, now: u64) -> Result<Vec<(String, LockFile)>, String> {
@@ -587,6 +595,11 @@ mod tests {
                     Some(found) => found.clone().into_response(),
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
+                Method::PUT | Method::DELETE if path.contains("/logs/") && objects.contains_key(&path) => (
+                    StatusCode::CONFLICT,
+                    "<Error><Code>ObjectLockedByBucketPolicy</Code><Message>Locked</Message></Error>",
+                )
+                    .into_response(),
                 Method::PUT => {
                     objects.insert(path, body.to_vec());
                     StatusCode::OK.into_response()
@@ -640,6 +653,20 @@ mod tests {
         assert_eq!(listed[0].key, key);
         remote.bucket.delete(&key).await.unwrap();
         assert!(!remote.bucket.has(&key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn locked_objects_stay_without_failing() {
+        let (endpoint, objects) = fake_bucket().await;
+        let remote = remote_at(&endpoint, 1);
+        let (locked, free) = (remote.log("db", "a", "f", 1), remote.chunk("abc"));
+        remote.put_sealed(&locked, b"first").await.unwrap();
+        remote.put_sealed(&locked, b"second").await.unwrap();
+        remote.put_sealed(&free, b"data").await.unwrap();
+        assert_eq!(remote.get_opened(&locked).await.unwrap().unwrap(), b"first");
+        assert!(!remote.bucket.delete(&locked).await.unwrap());
+        assert!(remote.bucket.delete(&free).await.unwrap());
+        assert_eq!(objects.lock().unwrap().keys().collect::<Vec<_>>(), [&locked]);
     }
 
     #[tokio::test]

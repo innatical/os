@@ -146,6 +146,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
     if let Err(error) = docker.ping().await {
         tracing::warn!(%error, "services won't work until docker is reachable");
     }
+    if !config.metadata_for_services && config.desktop_user.is_none() {
+        tokio::spawn(innos_server::metadata::keep_closed());
+    }
     let remote = Remote::new(base.cloud.clone(), store.clone(), &data_dir);
     remote.use_accounts(innos::accounts::Accounts::system());
     tokio::spawn(remote.clone().keep_checking());

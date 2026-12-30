@@ -31,6 +31,10 @@ innaticalCloud never learns the server's [tailnet](tailscale.md) address.
 
 Anyone on your tailnet can open the services you've added to it without signing in, so only share it with people you'd let use them. The control panel still asks for a sign-in, which goes through innaticalCloud on a linked server.
 
+## On a cloud server
+
+Services can't reach the cloud's metadata address, because the script that set the server up can be read there, along with any secrets in it. If a service signs in with the machine's cloud role, turn on `metadata_for_services` in [the config file](config.md).
+
 ## Reporting a problem
 
 Please [report security problems privately on GitHub](https://github.com/innatical/os/security/advisories/new), not in a public issue.

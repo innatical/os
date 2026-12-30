@@ -1,6 +1,6 @@
 [package]
 name = "innos-desktop-protocol"
-version = "0.1.0"
+version = "26.53.0"
 edition = "2024"
 license = "MIT"
 publish = false

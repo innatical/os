@@ -1,6 +1,6 @@
 [package]
 name = "innos-server-ui"
-version = "0.1.0"
+version = "26.53.0"
 workspace = "../innos-ui"
 edition.workspace = true
 publish.workspace = true

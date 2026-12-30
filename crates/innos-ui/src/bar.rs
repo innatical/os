@@ -9,6 +9,7 @@ use gpui::{
 use crate::{
     clock::Clock,
     motion::{self, Change},
+    palette::{self, Part},
     screen::Screen,
     theme::Theme,
     wm::TOP,
@@ -79,8 +80,12 @@ impl Render for Bar {
         let under = self.state.under_bar && !filled;
         self.under.track(under);
         self.filled.track(filled);
-        let (text, muted) =
-            if filled { (theme.foreground, theme.mist) } else { (theme.chip_foreground, theme.chip_muted) };
+        let ink = if filled || under { None } else { palette::light_behind(Part::Bar, cx).map(palette::ink) };
+        let (text, muted) = match ink {
+            Some(ink) => (ink, ink.alpha(0.8)),
+            None if filled => (theme.foreground, theme.mist),
+            None => (theme.chip_foreground, theme.chip_muted),
+        };
         let fill = div().absolute().top_0().left_0().right_0().h(px(screen.top + TOP)).bg(theme.panel);
         let band = div()
             .absolute()
@@ -96,7 +101,9 @@ impl Render for Bar {
         let band = fade("bar-band", band, under, &self.under);
         let fill = fade("bar-fill", fill, filled, &self.filled);
 
-        let logo_color = if theme.dark {
+        let logo_color = if let Some(ink) = ink {
+            ink
+        } else if theme.dark {
             theme.primary
         } else {
             theme.chip_foreground
@@ -125,6 +132,7 @@ impl Render for Bar {
         let logo = match self.on_status.clone() {
             Some(open) => div()
                 .id("bar-controls")
+                .occlude()
                 .relative()
                 .flex()
                 .items_center()

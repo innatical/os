@@ -295,6 +295,7 @@ fn choose_local_image(cx: &mut App) {
             custom.source = Some(source.clone());
             custom.asked = custom.screen;
             custom.image = Some(Arc::new(Image::from_bytes(format, bytes.clone())));
+            palette::picked(cx);
             palette::learn(source.clone(), bytes, cx);
             prefs::set_look(
                 |look| {
@@ -354,6 +355,7 @@ pub fn choose_image(cx: &mut App) {
         cx.update(|cx| {
             cx.default_global::<Upload>().busy = false;
             cx.default_global::<Custom>().source = None;
+            palette::picked(cx);
             prefs::set_look(
                 |look| {
                     look.wallpaper = "custom".into();

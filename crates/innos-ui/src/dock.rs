@@ -194,6 +194,7 @@ pub struct Dock {
     focus: Option<FocusHandle>,
     query: String,
     active: usize,
+    stepped: bool,
     was_active: bool,
     opened: Change<bool>,
     search_closed: Option<Instant>,
@@ -343,6 +344,7 @@ impl Dock {
             typing: None,
             query: String::new(),
             active: 0,
+            stepped: false,
             was_active: false,
             opened: Change::default(),
             search_closed: None,
@@ -380,6 +382,7 @@ impl Dock {
             if !state.searching {
                 self.query.clear();
                 self.active = 0;
+                self.stepped = false;
             }
             if !state.clipboard {
                 self.clip.reset();
@@ -431,6 +434,7 @@ impl Dock {
         let count = self.found().len();
         let step: isize = match keystroke.key.as_str() {
             "escape" => return Some(DockEvent::CloseSearch),
+            "enter" if grid && !self.stepped => return None,
             "enter" => {
                 return self.found().get(self.active).map(|item| DockEvent::Open {
                     key: item.key.clone(),
@@ -439,6 +443,7 @@ impl Dock {
             "backspace" => {
                 self.query.pop();
                 self.active = 0;
+                self.stepped = false;
                 cx.notify();
                 return None;
             }
@@ -474,7 +479,9 @@ impl Dock {
         };
         if step != 0 {
             if count > 0 {
+                let step = if grid && !self.stepped { 0 } else { step };
                 self.active = (self.active as isize + step).clamp(0, count as isize - 1) as usize;
+                self.stepped = true;
                 cx.notify();
             }
             return None;
@@ -496,6 +503,7 @@ impl Dock {
         }
         self.query.push_str(text);
         self.active = 0;
+        self.stepped = false;
         cx.notify();
     }
 
@@ -641,11 +649,11 @@ impl Dock {
                 .rounded_2xl()
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .when(n == self.active, |el| el.bg(theme.raised))
+                .when(n == self.active && (!grid || self.stepped), |el| el.bg(theme.raised))
                 .on_hover({
                     let dock = dock.clone();
                     move |hovered, _, cx| {
-                        if *hovered {
+                        if *hovered && !grid {
                             let _ = dock.update(cx, |dock, cx| {
                                 dock.active = this;
                                 cx.notify();
@@ -1119,6 +1127,7 @@ impl Render for Dock {
             .gap(px(GAP))
             .p(px(PAD))
             .relative()
+            .occlude()
             .children(panel)
             .child(
                 div()
@@ -1304,7 +1313,7 @@ pub fn app_art(
 ) -> AnyElement {
     let image = image.filter(|i| i.starts_with("data:image/"));
     let svgs = cx.svg_renderer();
-    let art = cx.global_mut::<Icons>().app(image, glyph, hue, theme, &svgs);
+    let art = cx.global_mut::<Icons>().app(image, glyph, hue, size, theme, &svgs);
     art_tile(name, art, image.is_none(), size, theme)
 }
 

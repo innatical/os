@@ -71,7 +71,7 @@ impl Grid {
 }
 
 pub fn span(size: Option<Size>, grid: Grid) -> (i32, i32) {
-    let wide = grid.band.min((grid.band + 1) / 2);
+    let wide = grid.band.min(2);
     match size {
         Some(Size::Medium) => (wide, 1),
         Some(Size::Large) => (wide, 2),

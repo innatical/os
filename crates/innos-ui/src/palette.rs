@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use api::WallpaperImage;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -32,9 +32,29 @@ fn colors_of(bytes: &[u8]) -> Vec<Color> {
     read(bytes).map(|r| r.colors).unwrap_or_default()
 }
 
+/// What's drawn straight on the wallpaper.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Bar,
+    Greeting,
+    Names,
+}
+
+/// Whether dark text reads better than white over each part of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Light {
+    bar: bool,
+    greeting: bool,
+    names: bool,
+}
+
+pub fn ink(light_behind: bool) -> Color {
+    if light_behind { Color::hex(0x020a1b) } else { Color::WHITE }
+}
+
 struct Read {
     colors: Vec<Color>,
-    luminance: f32,
+    light: Light,
     edge: Color,
     small: Vec<u8>,
 }
@@ -45,7 +65,11 @@ fn read(bytes: &[u8]) -> Option<Read> {
     image::imageops::blur(&small, 1.5).write_to(&mut blurred, image::ImageFormat::Jpeg).ok()?;
     Some(Read {
         colors: colors_in(&small),
-        luminance: top_luminance(&small),
+        light: Light {
+            bar: mostly_light(&small, 0.0..1.0, 0.0..0.1),
+            greeting: mostly_light(&small, 0.2..0.8, 0.05..0.45),
+            names: mostly_light(&small, 0.0..1.0, 0.25..0.95),
+        },
         edge: top_edge(&small),
         small: blurred.into_inner(),
     })
@@ -64,21 +88,29 @@ fn top_edge(small: &image::RgbImage) -> Color {
     Color::rgb8(r, g, b)
 }
 
-fn top_luminance(small: &image::RgbImage) -> f32 {
+fn mostly_light(small: &image::RgbImage, across: Range<f32>, down: Range<f32>) -> bool {
+    // WCAG crossover: above this, dark text out-contrasts white.
+    const CROSSOVER: f32 = 0.18;
+
     let (w, h) = small.dimensions();
+    let pixels = |part: Range<f32>, side: u32| {
+        let start = (part.start * side as f32) as u32;
+        start..((part.end * side as f32) as u32).clamp(start + 1, side.max(start + 1))
+    };
     let lin = |c: u8| {
         let c = f32::from(c) / 255.0;
         if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     };
-    let (mut sum, mut count) = (0.0, 0.0);
-    for y in h / 20..(h * 9 / 20).max(1) {
-        for x in w / 5..(w * 4 / 5).max(1) {
+    let (mut light, mut count) = (0, 0);
+    for y in pixels(down, h) {
+        for x in pixels(across.clone(), w) {
             let p = small.get_pixel(x, y);
-            sum += 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2]);
-            count += 1.0;
+            let luminance = 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2]);
+            light += u32::from(luminance > CROSSOVER);
+            count += 1;
         }
     }
-    if count > 0.0 { sum / count } else { 0.0 }
+    light * 2 >= count
 }
 
 fn colors_in(small: &image::RgbImage) -> Vec<Color> {
@@ -147,21 +179,30 @@ fn colors_in(small: &image::RgbImage) -> Vec<Color> {
 pub struct WallpaperColors {
     pub source: Option<WallpaperImage>,
     pub colors: Vec<Color>,
-    pub top_luminance: Option<f32>,
+    light: Option<Light>,
     edge: Option<Color>,
     /// A small blurred copy from last time, to show until the real one has loaded.
     preview: Option<Arc<Image>>,
-    learned: bool,
 }
 
 impl gpui::Global for WallpaperColors {}
+
+/// Set when someone picks a picture here. Other screens cut it differently, so they'd each pick another accent.
+#[derive(Default)]
+struct Picked(bool);
+
+impl gpui::Global for Picked {}
+
+pub fn picked(cx: &mut App) {
+    cx.set_global(Picked(true));
+}
 
 /// What's kept in the browser about someone's own wallpaper.
 #[derive(Serialize, Deserialize)]
 struct Remembered {
     source: WallpaperImage,
     colors: Vec<String>,
-    luminance: f32,
+    light: Light,
     edge: String,
     small: String,
 }
@@ -172,10 +213,9 @@ pub fn recall(text: &str, cx: &mut App) {
     cx.set_global(WallpaperColors {
         source: Some(known.source),
         colors: known.colors.iter().filter_map(|c| Color::parse(c)).collect(),
-        top_luminance: Some(known.luminance),
+        light: Some(known.light),
         edge: Color::parse(&known.edge),
         preview: Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, small))),
-        learned: false,
     });
 }
 
@@ -202,24 +242,29 @@ pub fn wallpaper_colors(cx: &App) -> &[Color] {
     }
 }
 
-pub fn light_behind_greeting(cx: &App) -> Option<bool> {
-    // WCAG crossover: above this, dark text out-contrasts white.
-    known(cx)?.top_luminance.map(|l| l > 0.18)
+/// Whether someone's own wallpaper is light behind a part of the desktop. The theme suits the built-in ones already.
+pub fn light_behind(part: Part, cx: &App) -> Option<bool> {
+    let light = known(cx)?.light?;
+    Some(match part {
+        Part::Bar => light.bar,
+        Part::Greeting => light.greeting,
+        Part::Names => light.names,
+    })
 }
 
 pub fn learn(source: WallpaperImage, bytes: Vec<u8>, cx: &mut App) {
-    if cx.try_global::<WallpaperColors>().is_some_and(|k| k.learned && k.source.as_ref() == Some(&source)) {
-        return;
-    }
     let reading = cx.background_executor().spawn(async move { read(&bytes) });
     cx.spawn(async move |cx| {
         let read = reading.await;
         cx.update(|cx| {
+            if cx.try_global::<Prefs>().is_some_and(|p| p.look.image.as_ref() != Some(&source)) {
+                return;
+            }
             if let Some(read) = &read {
                 let remembered = Remembered {
                     source: source.clone(),
                     colors: read.colors.iter().map(|c| c.css()).collect(),
-                    luminance: read.luminance,
+                    light: read.light,
                     edge: read.edge.css(),
                     small: BASE64.encode(&read.small),
                 };
@@ -227,13 +272,14 @@ pub fn learn(source: WallpaperImage, bytes: Vec<u8>, cx: &mut App) {
             }
             cx.set_global(WallpaperColors {
                 source: Some(source),
-                top_luminance: read.as_ref().map(|r| r.luminance),
+                light: read.as_ref().map(|r| r.light),
                 edge: read.as_ref().map(|r| r.edge),
                 colors: read.map(|r| r.colors).unwrap_or_default(),
                 preview: None,
-                learned: true,
             });
-            follow(cx);
+            if std::mem::take(&mut cx.default_global::<Picked>().0) {
+                follow(cx);
+            }
             cx.refresh_windows();
         });
     })
@@ -293,11 +339,14 @@ mod tests {
     }
 
     #[test]
-    fn measures_the_top_of_the_image() {
-        let light = image::RgbImage::from_fn(96, 60, |_, y| if y < 30 { image::Rgb([245, 170, 80]) } else { image::Rgb([20, 20, 30]) });
-        assert!(top_luminance(&light) > 0.18);
-        let dark = image::RgbImage::from_fn(96, 60, |_, y| if y < 30 { image::Rgb([30, 40, 60]) } else { image::Rgb([250, 250, 250]) });
-        assert!(top_luminance(&dark) < 0.18);
+    fn each_part_goes_by_what_is_behind_it() {
+        let light = |pixels: fn(u32, u32) -> [u8; 3]| read(&png(pixels)).unwrap().light;
+        let sunset = light(|_, y| if y < 40 { [245, 170, 80] } else { [225, 95, 40] });
+        assert_eq!(sunset, Light { bar: true, greeting: true, names: true });
+        let night = light(|x, y| if x < 8 && y < 30 { [255, 255, 255] } else { [30, 40, 60] });
+        assert_eq!(night, Light { bar: false, greeting: false, names: false });
+        let dark_sky = light(|_, y| if y < 10 { [30, 40, 60] } else { [240, 240, 240] });
+        assert_eq!(dark_sky, Light { bar: false, greeting: true, names: true });
     }
 
     #[test]

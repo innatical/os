@@ -69,7 +69,7 @@ fn runs(app: &LinuxApp, arch: Option<&str>) -> bool {
     arch.is_none_or(|arch| app.arches.is_empty() || app.arches.iter().any(|a| a == arch))
 }
 
-const FEATURE_HEIGHT: f32 = 316.;
+pub const FEATURE_HEIGHT: f32 = 316.;
 const CLUSTER: f32 = 78.;
 const CLUSTER_GAP: f32 = 6.;
 /// How square each icon's squircle is: lower is rounder.
@@ -439,7 +439,7 @@ impl LinuxApps {
         div().grid().grid_cols(self.columns()).gap_3().children(cards).into_any_element()
     }
 
-    fn header(title: impl Into<SharedString>, detail: Option<String>, theme: &Theme) -> AnyElement {
+    pub fn header(title: impl Into<SharedString>, detail: Option<String>, theme: &Theme) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -955,7 +955,7 @@ impl LinuxApps {
             .into_any_element()
     }
 
-    fn rows(rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+    pub fn rows(rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
         let line = theme.foreground.alpha(0.06);
         let mut list = div().flex().flex_col().px_4().py_1().rounded_2xl().bg(card_bg(theme));
         for (i, row) in rows.into_iter().enumerate() {

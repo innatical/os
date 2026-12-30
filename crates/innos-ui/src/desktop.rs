@@ -1102,6 +1102,7 @@ impl Render for Home {
             .child(home)
             .when(!self.on_desktop, |el| {
                 el.child(div().absolute().inset_0().child(self.wm.clone()))
+                    .when(cleared, |el| el.child(div().absolute().inset_0().occlude()))
                     .when(!covered, |el| el.child(inside(window).child(self.dock.clone())))
                     .when(!covered || self.reveal, |el| {
                         let tall = gpui::px(screen.top + 40.);

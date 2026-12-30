@@ -31,6 +31,7 @@ use crate::{
     context_menu::{self, ContextMenuExt},
     menu::{Item, item},
     motion::{self, Tween},
+    palette::{self, Part},
     parts::{meter, tabular},
     screen::Screen,
     session::Session,
@@ -39,7 +40,7 @@ use crate::{
     apps::native::{NativeWindow, WidgetSource},
 };
 
-const ROW: f32 = 136.;
+const LABEL: f32 = 18.;
 const BAND: f32 = 976.;
 pub(crate) const ICON: f32 = 80.;
 const WIDGETS: f32 = 300.;
@@ -494,41 +495,47 @@ impl HomeScreen {
         cx.notify();
     }
 
-    fn gaps(&self) -> (f32, f32) {
-        if self.width.get() < BAND { (12., 12.) } else { (20., 24.) }
+    fn gap(&self) -> f32 {
+        if self.width.get() < BAND { 12. } else { 20. }
     }
 
     fn col(&self, band: i32) -> f32 {
         let width = self.width.get().min(BAND);
         let widest = if band < 6 { 112. } else { BAND };
-        ((width - self.gaps().0 * (band - 1) as f32) / band as f32).clamp(1., widest)
+        ((width - self.gap() * (band - 1) as f32) / band as f32).clamp(1., widest)
     }
 
     fn icon_size(&self, band: i32) -> f32 {
-        (self.col(band) * 0.84).round().clamp(48., ICON)
+        (self.col(band) - LABEL).floor().clamp(48., ICON)
     }
 
     fn grid(&self, window: &Window) -> Grid {
         let band = columns(Screen::of(window).across());
-        let gap = self.gaps().0;
+        let gap = self.gap();
         let fit = ((self.width.get() + gap) / (self.col(band) + gap)).floor() as i32;
         Grid::new(band, fit)
     }
 
     fn pitch(&self, grid: Grid) -> (f32, f32, f32) {
         let col = self.col(grid.band);
-        let (gap_x, gap_y) = self.gaps();
-        (col, col + gap_x, ROW + gap_y)
+        (col, col + self.gap(), self.row(grid) + self.gap())
+    }
+
+    fn row(&self, grid: Grid) -> f32 {
+        self.col(grid.band).max(self.icon_size(grid.band) + LABEL)
+    }
+
+    fn short(&self, grid: Grid) -> bool {
+        self.row(grid) < 120.
     }
 
     fn rect(&self, p: &Placed, grid: Grid) -> (f32, f32, f32, f32) {
         let (col, pitch_x, pitch_y) = self.pitch(grid);
-        let (gap_x, gap_y) = self.gaps();
         (
             p.x as f32 * pitch_x,
             p.y as f32 * pitch_y,
-            p.w as f32 * col + (p.w - 1) as f32 * gap_x,
-            p.h as f32 * ROW + (p.h - 1) as f32 * gap_y,
+            col + (p.w - 1) as f32 * pitch_x,
+            self.row(grid) + (p.h - 1) as f32 * pitch_y,
         )
     }
 
@@ -751,7 +758,7 @@ impl HomeScreen {
             .into_any_element()
     }
 
-    fn launcher(&self, launcher: &Launcher, size: f32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn launcher(&self, launcher: &Launcher, size: f32, short: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let (icons, key) = (self.icons.clone(), launcher.key.to_string());
         let picture = match &launcher.kind {
             launch::Kind::File(file) => self.picture(file, size, theme, cx),
@@ -816,7 +823,7 @@ impl HomeScreen {
             .flex()
             .flex_col()
             .items_center()
-            .gap_2()
+            .gap(px(if short { 3. } else { 8. }))
             .min_w_0()
             .child(tile)
             .child(
@@ -824,9 +831,9 @@ impl HomeScreen {
                     .max_w_full()
                     .truncate()
                     .px(px(if size < ICON { 2. } else { 8. }))
-                    .text_size(px(14.))
+                    .map(|el| if short { el.text_size(px(13.)).line_height(px(15.)) } else { el.text_size(px(14.)) })
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.chip_foreground)
+                    .text_color(palette::light_behind(Part::Names, cx).map_or(theme.chip_foreground, palette::ink))
                     .child(launcher.name.clone()),
             )
             .into_any_element()
@@ -845,7 +852,7 @@ impl HomeScreen {
             .into_any_element()
     }
 
-    fn storage(&self, size: Size, narrow: bool, theme: &Theme, cx: &App) -> AnyElement {
+    fn storage(&self, size: Size, narrow: bool, short: bool, theme: &Theme, cx: &App) -> AnyElement {
         let Some(disk) = data::query_ref::<data::System>(cx).and_then(|s| s.disk) else {
             return div().into_any_element();
         };
@@ -857,11 +864,12 @@ impl HomeScreen {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
-                .child(dial("disk-dial", used, 56., 14., theme))
+                .gap(px(if short { 2. } else { 6. }))
+                .child(dial("disk-dial", used, if short { 40. } else { 56. }, if short { 11. } else { 14. }, theme))
                 .child(
                     div()
                         .text_size(px(12.))
+                        .when(short, |el| el.line_height(px(15.)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.mist)
                         .child("Storage"),
@@ -869,7 +877,9 @@ impl HomeScreen {
                 .into_any_element();
         }
         let large = size == Size::Large;
+        let one_line = short && !large;
         let figure = match (large, narrow) {
+            _ if one_line => 20.,
             (true, false) => 48.,
             (true, true) => 36.,
             (false, false) => 30.,
@@ -879,14 +889,23 @@ impl HomeScreen {
             .flex()
             .size_full()
             .flex_col()
-            .map(|el| if narrow { el.gap(px(6.)) } else { el.gap_3() })
+            .gap(px(if one_line { 3. } else if narrow { 6. } else { 12. }))
+            .when(short, |el| el.line_height(px(if one_line { 16. } else { 18. })))
             .child(Self::label("hard-drive", "Storage", theme))
             .child(
                 div()
                     .flex()
-                    .map(|el| if narrow { el.flex_col() } else { el.flex_wrap().items_baseline() })
-                    .when(narrow, |el| el.text_size(px(13.)).line_height(px(16.)))
-                    .gap_x_2()
+                    .map(|el| {
+                        if one_line {
+                            el.items_baseline().whitespace_nowrap()
+                        } else if narrow {
+                            el.flex_col()
+                        } else {
+                            el.flex_wrap().items_baseline()
+                        }
+                    })
+                    .when(narrow, |el| el.text_size(px(if one_line { 12. } else { 13. })).line_height(px(16.)))
+                    .gap_x(px(if one_line { 5. } else { 8. }))
                     .child(
                         div()
                             .font_family(DISPLAY)
@@ -928,7 +947,7 @@ impl HomeScreen {
             .into_any_element()
     }
 
-    fn system(&self, size: Size, narrow: bool, theme: &Theme, cx: &App) -> AnyElement {
+    fn system(&self, size: Size, narrow: bool, short: bool, theme: &Theme, cx: &App) -> AnyElement {
         let Some(found) = data::query_ref::<data::System>(cx) else {
             return div().into_any_element();
         };
@@ -940,7 +959,23 @@ impl HomeScreen {
             bytes(found.memory.total as f64)
         );
         let cores = format!("{} cores", found.cpu_cores);
-        match if narrow && size == Size::Medium { Size::Small } else { size } {
+        match size {
+            Size::Small if short => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .children([("CPU", "microchip", cpu), ("Memory", "memory", memory)].map(|(name, glyph, value)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(dial(name, value, 28., 9., theme))
+                        .child(icon(glyph).flex_none().size(px(16.)).text_color(theme.mist))
+                }))
+                .into_any_element(),
             Size::Small => div()
                 .flex()
                 .size_full()
@@ -968,33 +1003,64 @@ impl HomeScreen {
                 .size_full()
                 .items_center()
                 .justify_around()
-                .children(
-                    [("CPU", cpu, cores), ("Memory", memory, memory_detail)].map(
-                        |(name, value, detail)| {
+                .children([("CPU", cpu), ("Memory", memory)].map(|(name, value)| {
+                    let (ring, text, label) = if short { (40., 11., 12.) } else { (72., 18., 14.) };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(if short { 2. } else { 6. }))
+                        .child(dial(name, value, ring, text, theme))
+                        .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(dial(name, value, 56., 14., theme))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .text_size(px(14.))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_size(px(16.))
-                                                .child(name),
-                                        )
-                                        .child(
-                                            div().truncate().text_color(theme.mist).child(detail),
-                                        ),
-                                )
-                        },
-                    ),
-                )
+                                .text_size(px(label))
+                                .line_height(px(label + 3.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.mist)
+                                .child(name),
+                        )
+                }))
+                .into_any_element(),
+            Size::Large if narrow => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .gap_2()
+                .line_height(px(18.))
+                .child(Self::label("microchip", "System", theme))
+                .children([("CPU", cpu, self.history.0.clone()), ("Memory", memory, self.history.1.clone())].map(
+                    |(name, value, samples)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.mist)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(DISPLAY)
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_size(px(20.))
+                                            .line_height(px(22.))
+                                            .font_features(tabular())
+                                            .child(format!("{}%", value.round())),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().child(sparkline(samples, theme)))
+                    },
+                ))
                 .into_any_element(),
             Size::Large => {
                 let rows = [
@@ -1013,12 +1079,12 @@ impl HomeScreen {
                             .flex_1()
                             .min_h_0()
                             .items_center()
-                            .map(|el| if narrow { el.gap_2() } else { el.gap_5() })
+                            .gap_5()
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .w(px(if narrow { 72. } else { 120. }))
+                                    .w(px(120.))
                                     .flex_none()
                                     .child(
                                         div()
@@ -1031,7 +1097,7 @@ impl HomeScreen {
                                         div()
                                             .font_family(DISPLAY)
                                             .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_size(px(if narrow { 24. } else { 30. }))
+                                            .text_size(px(30.))
                                             .font_features(tabular())
                                             .child(format!("{}%", value.round())),
                                     )
@@ -1196,13 +1262,12 @@ impl Render for HomeScreen {
         let rows = bottom(&placed) + if self.editing { 1 } else { 0 };
         let editing = self.editing;
         let (col, pitch_x, pitch_y) = self.pitch(grid);
-        let (gap_x, gap_y) = self.gaps();
-        let height = (rows as f32 * pitch_y - gap_y).max(0.);
+        let height = (rows as f32 * pitch_y - self.gap()).max(0.);
         let mut area = div()
             .id("home-grid")
             .relative()
             .mx_auto()
-            .w(px((grid.cols as f32 * pitch_x - gap_x).max(col)))
+            .w(px((grid.cols as f32 * pitch_x - self.gap()).max(col)))
             .h(px(height))
             .child(crate::wm::track_bounds(self.area.clone()));
         if editing {
@@ -1325,7 +1390,7 @@ impl Render for HomeScreen {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.launcher(launcher, self.icon_size(grid.band), &theme, cx));
+                    .child(self.launcher(launcher, self.icon_size(grid.band), self.short(grid), &theme, cx));
                 if !editing {
                     let icons = self.icons.clone();
                     piece = piece.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
@@ -1362,8 +1427,8 @@ impl Render for HomeScreen {
             {
                 let native = matches!(found.widget, Widget::Native { .. });
                 let body = match &found.widget {
-                    Widget::Storage => self.storage(size, w < NARROW, &theme, cx),
-                    Widget::System => self.system(size, w < NARROW, &theme, cx),
+                    Widget::Storage => self.storage(size, w < NARROW, self.short(grid), &theme, cx),
+                    Widget::System => self.system(size, w < NARROW, self.short(grid), &theme, cx),
                     Widget::Native { app, name } => self.native(&p.id, app, name, size, &theme, cx),
                     Widget::Greeting => div().into_any_element(),
                 };
@@ -1378,7 +1443,7 @@ impl Render for HomeScreen {
                     .child(
                         div()
                             .size_full()
-                            .p_4()
+                            .map(|el| if self.short(grid) { el.p_3() } else { el.p_4() })
                             .overflow_hidden()
                             .rounded(px(radius))
                             .bg(theme.card_surface)
@@ -1426,6 +1491,7 @@ impl Render for HomeScreen {
         let covered = screen.bottom + crate::wm::DOCK + if buttons_below { 48. } else { 0. };
         let space = space_below(start + notices + height, screen.height, covered, pitch_y);
         let under = (-f32::from(self.scroll.offset().y) / 24.).clamp(0., 1.);
+        let wall = palette::top_color(cx).unwrap_or(theme.wall);
         let behind_bar = (under > 0.).then(|| {
             let tall = screen.top + crate::wm::TOP + 12.;
             div()
@@ -1437,8 +1503,8 @@ impl Render for HomeScreen {
                 .child(backdrop_blur(16. * under, tall / 2., Default::default()))
                 .child(div().absolute().inset_0().bg(linear_gradient(
                     180.,
-                    linear_color_stop(theme.wall.alpha(0.55 * under), 0.),
-                    linear_color_stop(theme.wall.alpha(0.), 1.),
+                    linear_color_stop(wall.alpha(0.55 * under), 0.),
+                    linear_color_stop(wall.alpha(0.), 1.),
                 )))
         });
         let scroller = div()

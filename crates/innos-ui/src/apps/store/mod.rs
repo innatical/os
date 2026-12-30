@@ -1,5 +1,6 @@
 mod fields;
 mod linux;
+mod services;
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +13,6 @@ use gpui::{
 use serde_json::json;
 
 use crate::{
-    DISPLAY,
     apps::{
         settings::{apps::RemoveApp, backups::AppBackups},
         sidebar::{self, nav_item, sidebar_label},
@@ -22,7 +22,7 @@ use crate::{
     errors::error_text,
     jobs::{job_problem, working},
     measure::Width,
-    parts::problem,
+    parts::{display, link, problem, section},
     select::Select,
     session::Session,
     theme::Theme,
@@ -30,6 +30,7 @@ use crate::{
 };
 
 use fields::{Fields, Setup, Values, all_fit, defaults, to_ask};
+use services::{Page, art, named};
 
 pub fn newest(versions: &[StoreVersion]) -> Option<&StoreVersion> {
     versions
@@ -132,6 +133,29 @@ fn chip(
         .child(label.into())
 }
 
+/// A sidebar item with a number at its right, unless it's zero.
+fn counted(item: AnyElement, count: usize, theme: &Theme) -> AnyElement {
+    if count == 0 {
+        return item;
+    }
+    div()
+        .relative()
+        .child(item)
+        .child(
+            div().absolute().right(px(10.)).top_0().bottom_0().flex().items_center().child(
+                div()
+                    .px(px(7.))
+                    .rounded_full()
+                    .bg(theme.primary)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(crate::color::Color::WHITE)
+                    .child(count.to_string()),
+            ),
+        )
+        .into_any_element()
+}
+
 struct Detail {
     id: String,
     chosen: Option<String>,
@@ -149,18 +173,24 @@ pub fn open(cx: &mut App) -> (AnyView, AnyView) {
     let linux = store.read(cx).linux.clone();
     let search = cx.new(|cx| {
         cx.observe(&linux, |_, _, cx| cx.notify()).detach();
-        SearchBar { linux }
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        SearchBar { store: store.clone(), linux }
     });
     (store.into(), search.into())
 }
 
 struct SearchBar {
+    store: Entity<Store>,
     linux: Entity<linux::LinuxApps>,
 }
 
 impl Render for SearchBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = self.linux.update(cx, |linux, cx| linux.search_bar(window, cx));
+        let bar = if self.store.read(cx).desktop(cx) {
+            self.linux.update(cx, |linux, cx| linux.search_bar(window, cx))
+        } else {
+            self.store.update(cx, |store, cx| store.service_search(window, cx))
+        };
         div().flex_1().min_w_0().child(bar)
     }
 }
@@ -177,6 +207,10 @@ pub struct Store {
     linux: Entity<linux::LinuxApps>,
     linux_status: Entity<Query<data::Linux>>,
     servers_tab: bool,
+    /// The page a server's store is on. A desktop's pages are in `linux`.
+    page: Page,
+    /// The page's width, without the sidebar.
+    content: f32,
     /// Whether an empty row follows the page's apps.
     tail: bool,
 }
@@ -194,12 +228,30 @@ impl Store {
             TextInput::new(cx)
                 .placeholder("Search services")
                 .leading("magnifying-glass")
+                .height(36.)
         });
         let this = cx.entity().downgrade();
         search.update(cx, |field, _| {
+            let (submit, cancel) = (this.clone(), this.clone());
             field.on_change(move |_, cx| {
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
+                let _ = this.update(cx, |this, cx| this.searched(cx));
+            });
+            field.on_submit(move |_, cx| {
+                let _ = submit.update(cx, |this, cx| {
+                    if !this.query(cx).is_empty()
+                        && let Some(first) = this.found(cx).first()
+                    {
+                        this.open(first, cx);
+                    }
+                });
+            });
+            field.on_cancel(move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| {
+                    this.search.update(cx, |field, cx| field.set_value("", cx));
+                    window.blur(cx);
+                    cx.notify();
+                });
+            });
         });
         Self {
             store: data::watch::<data::Store, _>(cx),
@@ -225,8 +277,15 @@ impl Store {
             },
             linux_status: data::watch::<data::Linux, _>(cx),
             servers_tab: false,
+            page: Page::Discover,
+            content: 1024.,
             tail: false,
         }
+    }
+
+    /// Whether this is a desktop, which has its own apps besides the services for servers.
+    fn desktop(&self, cx: &gpui::App) -> bool {
+        self.linux_status.read(cx).data.as_ref().is_some_and(|s| s.available)
     }
 
     /// A page only a little taller than the window would barely scroll, so any that overflows gets an empty row.
@@ -265,33 +324,7 @@ impl Store {
         nav.push(item(linux::Page::Discover, "Discover".into(), "compass", cx));
         let updates = self.linux.read(cx).update_count(cx);
         let library = item(linux::Page::Library, "Library".into(), "grid-2", cx);
-        nav.push(if updates == 0 {
-            library
-        } else {
-            div()
-                .relative()
-                .child(library)
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(10.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .rounded_full()
-                                .bg(theme.primary)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(crate::color::Color::WHITE)
-                                .child(updates.to_string()),
-                        ),
-                )
-                .into_any_element()
-        });
+        nav.push(counted(library, updates, theme));
         let categories = self.linux.read(cx).categories(cx);
         if !categories.is_empty() {
             nav.push(sidebar_label("Categories", theme));
@@ -761,64 +794,83 @@ impl Store {
             fields: None,
             backups,
         });
+        sidebar::to_top(cx.entity_id(), cx);
         cx.notify();
     }
 
     fn action(&self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.installed(&app.id, cx);
-        let busy = self.busy(&app.id, cx);
+        let failed = self.problems.get(&app.id).cloned();
         let id = |what: &str| SharedString::from(format!("{what}-{}", app.id));
-        if busy {
-            let job = self.job(&app.id, cx).filter(|j| !j.done);
-            return button(id("working"), "", Variant::Primary, Size::Default, theme)
-                .disabled(true)
-                .child(working(job.as_ref(), crate::color::Color::WHITE))
-                .into_any_element();
-        }
         let update = installed
             .as_ref()
             .and_then(|i| update_for(&app.versions, i.version.as_deref()).cloned());
         let target = app.clone();
-        if let Some(update) = update {
-            return button(
-                id("update"),
-                "Update",
-                Variant::Primary,
-                Size::Default,
-                theme,
+        let control = if self.busy(&app.id, cx) {
+            let job = self.job(&app.id, cx).filter(|j| !j.done);
+            button(id("working"), "", Variant::Secondary, Size::Small, theme)
+                .disabled(true)
+                .child(working(job.as_ref(), theme.foreground))
+        } else if let Some(update) = update {
+            button(id("update"), "Update", Variant::Primary, Size::Small, theme).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.switch_to(&target, update.version.clone(), None, cx)
+                }),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.switch_to(&target, update.version.clone(), None, cx)
-            }))
-            .into_any_element();
-        }
-        if let Some(installed) = installed {
+        } else if let Some(installed) = installed {
             let url = self.url(app, &installed, cx);
-            return button(id("open"), "Open", Variant::Outline, Size::Default, theme)
+            button(id("open"), "Open", Variant::Secondary, Size::Small, theme)
                 .disabled(url.is_none())
                 .when_some(url, |el, url| {
                     el.on_click(move |_, _, cx| cx.open_url(&url))
                 })
-                .into_any_element();
-        }
-        let loading = self.apps.read(cx).data.is_none();
-        let version = newest(&app.versions)
-            .map(|v| v.version.clone())
-            .unwrap_or_default();
-        button(
-            id("install"),
-            "Install",
-            Variant::Primary,
-            Size::Default,
-            theme,
-        )
-        .disabled(loading)
-        .when(!loading, |el| {
-            el.on_click(
-                cx.listener(move |this, _, _, cx| this.install(&target, version.clone(), None, cx)),
-            )
-        })
-        .into_any_element()
+        } else {
+            let loading = self.apps.read(cx).data.is_none();
+            let version = newest(&app.versions)
+                .map(|v| v.version.clone())
+                .unwrap_or_default();
+            let label = if failed.is_some() { "Try again" } else { "Install" };
+            button(id("install"), label, Variant::Primary, Size::Small, theme)
+                .disabled(loading)
+                .when(!loading, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.install(&target, version.clone(), None, cx)
+                    }))
+                })
+        };
+        div()
+            .id(id("action"))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .child(control)
+            .children(failed.map(|f| {
+                div()
+                    .max_w(px(200.))
+                    .text_right()
+                    .text_size(px(12.))
+                    .text_color(theme.destructive)
+                    .child(f)
+            }))
+            .into_any_element()
+    }
+
+    fn opens(
+        &self,
+        id: String,
+        app: &StoreService,
+        hover: crate::color::Color,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let target = app.clone();
+        div()
+            .id(SharedString::from(id))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.open(&target, cx)))
     }
 
     fn card(&self, app: &StoreService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -826,98 +878,51 @@ impl Store {
         let update = installed
             .as_ref()
             .and_then(|i| update_for(&app.versions, i.version.as_deref()));
-        let line = match (update, installed.as_ref().and_then(|i| i.version.clone())) {
-            (Some(u), _) => format!("Update to {}", u.version),
-            (None, Some(v)) => format!("Version {v}"),
-            _ => app.tagline.clone(),
+        let line = match update {
+            Some(update) => format!("Update to {}", update.version),
+            None => app.tagline.clone(),
         };
-        let line_hover = theme.foreground.alpha(0.2);
-        let target = app.clone();
-        div()
-            .id(SharedString::from(format!("card-{}", app.id)))
+        self.opens(format!("card-{}", app.id), app, theme.card_hover, cx)
             .flex()
             .items_center()
-            .gap_4()
+            .gap_3()
+            .min_w_0()
             .p_4()
-            .rounded(px(24.))
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1))
-            .hover(move |s| s.border_color(line_hover))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open(&target, cx)))
-            .child(crate::dock::app_art(&app.name, Some(&app.icon), app.icon_style.as_deref() == Some("glyph"), app.hue.as_deref(), 64., &theme.with_icons(crate::theme::IconPack::Duo), cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(app.name.clone()),
-                    )
-                    .child(div().truncate().text_color(theme.mist).child(line)),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("action-{}", app.id)))
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(self.action(app, theme, cx)),
-            )
+            .rounded_2xl()
+            .bg(theme.card)
+            .child(art(app, 48., theme, cx))
+            .child(named(app, line, theme))
+            .child(self.action(app, theme, cx))
             .into_any_element()
     }
 
-    fn grid(
-        &self,
-        apps: &[StoreService],
-        width: f32,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let columns = if width >= 768. { 2 } else { 1 };
-        let mut grid = div().grid().grid_cols(columns).gap_4();
-        for app in apps {
-            grid = grid.child(self.card(app, theme, cx));
-        }
-        grid.into_any_element()
+    fn grid(&self, apps: &[StoreService], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let columns = match self.content {
+            w if w >= 1100. => 3,
+            w if w >= 520. => 2,
+            _ => 1,
+        };
+        let cards: Vec<AnyElement> = apps.iter().map(|app| self.card(app, theme, cx)).collect();
+        div().grid().grid_cols(columns).gap_3().children(cards).into_any_element()
     }
 
+    /// The desktop's page for the services of its servers.
     fn list(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let width = self.width.get();
         let store = self.store.read(cx);
         let error = store.error.as_ref().map(error_text);
         let loaded = store.data.is_some();
-        let apps = store
-            .data
-            .as_ref()
-            .map(|s| s.services.clone())
-            .unwrap_or_default();
+        let apps = self.services(cx);
         let mut categories: Vec<String> = apps.iter().map(|a| a.category.clone()).collect();
         categories.sort();
         categories.dedup();
-        let text = self.search.read(cx).value().trim().to_lowercase();
-        let shown: Vec<StoreService> = apps
-            .iter()
+        let shown: Vec<StoreService> = self
+            .found(cx)
+            .into_iter()
             .filter(|a| self.category.as_ref().is_none_or(|c| &a.category == c))
-            .filter(|a| {
-                text.is_empty()
-                    || format!("{} {} {}", a.name, a.tagline, a.category)
-                        .to_lowercase()
-                        .contains(&text)
-            })
-            .cloned()
             .collect();
-        let updates: Vec<(StoreService, StoreVersion)> = apps
-            .iter()
-            .filter_map(|a| {
-                let installed = self.installed(&a.id, cx)?;
-                update_for(&a.versions, installed.version.as_deref())
-                    .map(|u| (a.clone(), u.clone()))
-            })
-            .collect();
+        let updates = self.updates(cx);
 
-        let mut chips = div().flex().gap_2().child(
+        let mut chips = div().flex().flex_wrap().gap_2().child(
             chip("all", "All", self.category.is_none(), theme).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.category = None;
@@ -943,73 +948,13 @@ impl Store {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .child(div().w(px(320.)).child(self.search.clone()))
-                    .child(chips),
-            );
-        if !updates.is_empty() && text.is_empty() && self.category.is_none() {
-            let running = updates.iter().any(|(a, _)| self.busy(&a.id, cx))
-                || self.pending.contains("update-all");
-            let count = if updates.len() == 1 {
-                "1 update".to_owned()
-            } else {
-                format!("{} updates", updates.len())
-            };
-            let all = updates.clone();
-            let update_apps: Vec<StoreService> = updates.iter().map(|(a, _)| a.clone()).collect();
-            page = page.child(
-                div()
-                    .flex()
                     .flex_col()
                     .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(count),
-                            )
-                            .when(updates.len() > 1, |el| {
-                                el.child(
-                                    button(
-                                        "update-all",
-                                        "Update all",
-                                        Variant::Primary,
-                                        Size::Default,
-                                        theme,
-                                    )
-                                    .disabled(running)
-                                    .when(!running, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.update_all(all.clone(), cx)
-                                        }))
-                                    }),
-                                )
-                            }),
-                    )
-                    .children(
-                        self.problems
-                            .get("update-all")
-                            .cloned()
-                            .map(|p| problem(p, theme)),
-                    )
-                    .child(self.grid(&update_apps, width, theme, cx))
-                    .child(
-                        div()
-                            .pt_4()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("All services"),
-                    ),
+                    .child(div().w(px(320.)).max_w_full().child(self.search.clone()))
+                    .child(chips),
             );
+        if !updates.is_empty() && self.query(cx).is_empty() && self.category.is_none() {
+            page = page.child(self.updates_card(updates, theme, cx));
         }
         if loaded && shown.is_empty() {
             page = page.child(div().text_color(theme.mist).child(if apps.is_empty() {
@@ -1018,7 +963,7 @@ impl Store {
                 "No services match."
             }));
         }
-        page.child(self.grid(&shown, width, theme, cx))
+        page.child(self.grid(&shown, theme, cx))
             .into_any_element()
     }
 
@@ -1331,9 +1276,6 @@ impl Store {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .pt_8()
-                .border_t_1()
-                .border_color(theme.foreground.alpha(0.1))
                 .child(
                     div()
                         .text_size(px(18.))
@@ -1410,9 +1352,6 @@ impl Store {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .pt_8()
-                .border_t_1()
-                .border_color(theme.foreground.alpha(0.1))
                 .child(
                     div()
                         .text_size(px(18.))
@@ -1477,46 +1416,26 @@ impl Store {
             }
         }
         let backups = self.detail.as_ref().map(|d| d.backups.clone());
+        let back = link("back", format!("‹ {}", self.list_title(cx)), theme).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.detail = None;
+                sidebar::to_top(cx.entity_id(), cx);
+                cx.notify();
+            },
+        ));
         let header = div()
             .flex()
             .items_center()
             .gap_4()
-            .child(
-                div()
-                    .id("back")
-                    .flex()
-                    .size(px(44.))
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(theme.card)
-                    .hover({
-                        let hover = theme.card_hover;
-                        move |s| s.bg(hover)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.detail = None;
-                        cx.notify();
-                    }))
-                    .child(icon("arrow-left").size_4().text_color(theme.foreground)),
-            )
-            .child(crate::dock::app_art(&app.name, Some(&app.icon), app.icon_style.as_deref() == Some("glyph"), app.hue.as_deref(), 56., &theme.with_icons(crate::theme::IconPack::Duo), cx))
+            .child(art(app, 80., theme, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(DISPLAY)
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_size(px(30.))
-                            .line_height(px(36.))
-                            .child(app.name.clone()),
-                    )
+                    .gap_1()
+                    .child(display(30., 37.5).child(app.name.clone()))
                     .child(
                         div()
                             .truncate()
@@ -1588,6 +1507,7 @@ impl Store {
             .gap_8()
             .pb_10()
             .max_w(px(768.))
+            .child(div().flex().child(back))
             .child(header)
             .child(versions)
             .when(app.home_network, |el| {
@@ -1606,11 +1526,11 @@ impl Store {
                 )))
             })
             .when(app.screen.is_some(), |el| el.child(notice("Streams its screen straight from this server to your browser. Some work and school networks block that.".into())))
-            .when(!app.description.is_empty(), |el| el.child(div().text_size(px(18.)).line_height(px(29.)).child(app.description.clone())))
-            .child(div().flex().gap_x_12().pt_8().border_t_1().border_color(theme.foreground.alpha(0.1)).child(facts_names).child(facts_values))
+            .when(!app.description.is_empty(), |el| el.child(div().max_w(px(680.)).line_height(gpui::relative(1.55)).child(app.description.clone())))
+            .child(section("Details", None, div().flex().gap_x_10().child(facts_names).child(facts_values)))
             .children(domain)
             .children(settings)
-            .when(installed.is_some() || has_backups, |el| el.child(div().pt_8().border_t_1().border_color(theme.foreground.alpha(0.1)).children(backups)))
+            .when(installed.is_some() || has_backups, |el| el.children(backups))
             .when(installed.is_some(), |el| {
                 el.child(
                     div()
@@ -1618,9 +1538,6 @@ impl Store {
                         .flex_wrap()
                         .items_center()
                         .gap_4()
-                        .pt_8()
-                        .border_t_1()
-                        .border_color(theme.foreground.alpha(0.1))
                         .child(
                             div()
                                 .flex()
@@ -1646,44 +1563,39 @@ impl Render for Store {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let open = self.detail.as_ref().and_then(|d| self.find(&d.id, cx));
-        let linux = self.linux_status.read(cx).data.as_ref().is_some_and(|s| s.available);
+        let desktop = self.desktop(cx);
         let width = self.width.get();
-        let measure = self.width.clone();
-        let probe = measure.probe(cx.entity_id());
-        if !linux {
-            let body = match open {
-                Some(app) => self.detail_page(&app, &theme, cx),
-                None => self.list(&theme, cx),
-            };
-            return div().relative().child(probe).child(body).into_any_element();
-        }
+        let probe = self.width.probe(cx.entity_id()).into_any_element();
         let owner = cx.entity_id();
         let page = self.linux.read(cx).page.clone();
-        let title = if self.servers_tab {
-            SharedString::from("Services")
-        } else {
-            self.linux.read(cx).title(cx)
-        };
+        let services = self.servers_tab || !desktop;
+        let title = if services { self.service_title(cx) } else { self.linux.read(cx).title(cx) };
         sidebar::retitle(owner, Some(title), cx);
         let narrow = sidebar::stacked(owner, cx);
         let content = if narrow { width } else { width - sidebar::width(owner, "store", cx) - sidebar::GAP };
-        let bare = !self.servers_tab && matches!(page, linux::Page::Discover | linux::Page::Category(_) | linux::Page::Collection(_));
-        let body = if self.servers_tab {
-            match open {
-                Some(app) => self.detail_page(&app, &theme, cx),
-                None => self.list(&theme, cx),
-            }
+        let (bare, listed) = if services {
+            (open.is_none(), !desktop && open.is_none() && matches!(self.page, Page::Category(_)))
         } else {
-            self.linux.update(cx, |l, _| l.width = match (bare, narrow) {
-                (true, true) => content,
-                (true, false) => content + sidebar::OUTSET,
-                (false, _) => content - 32.,
-            });
-            self.linux.clone().into_any_element()
+            let listed = matches!(page, linux::Page::Category(_) | linux::Page::Collection(_));
+            (listed || page == linux::Page::Discover, listed)
+        };
+        self.content = match (bare, narrow) {
+            (true, true) => content,
+            (true, false) => content + sidebar::OUTSET,
+            (false, _) => content - 32.,
+        };
+        let body = match open {
+            Some(app) if services => self.detail_page(&app, &theme, cx),
+            _ if !desktop => self.services_page(&theme, cx),
+            _ if services => self.list(&theme, cx),
+            _ => {
+                let content = self.content;
+                self.linux.update(cx, |l, _| l.width = content);
+                self.linux.clone().into_any_element()
+            }
         };
         self.linux.update(cx, |l, _| l.window = width + 40.);
-        let nav = self.nav(&theme, cx);
-        let listed = !self.servers_tab && matches!(page, linux::Page::Category(_) | linux::Page::Collection(_));
+        let nav = if desktop { self.nav(&theme, cx) } else { self.service_nav(&theme, cx) };
         let tail = self.measure_tail(listed, window, cx);
         div()
             .relative()

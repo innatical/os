@@ -80,10 +80,6 @@ pub fn shade_of(theme: &Theme) -> Color {
     if theme.dark { Color::BLACK } else { theme.accent.dark }
 }
 
-fn svg(body: String) -> Arc<Image> {
-    svg_at(64.0, body)
-}
-
 /// Drawn for a tile shown at `tile` points: gpui rasterizes at the SVG's own size, and scaling that down breaks up thin borders.
 pub(crate) fn svg_at(tile: f32, body: String) -> Arc<Image> {
     let (min, size) = (-BLEED, 64.0 + BLEED * 2.0);
@@ -367,6 +363,10 @@ pub(crate) fn gradient_across(id: &str, top: Color, bottom: Color, from: f32, to
 }
 
 fn themed(art: &Art, theme: &Theme, pack: IconPack) -> Arc<Image> {
+    themed_at(64.0, art, theme, pack)
+}
+
+fn themed_at(size: f32, art: &Art, theme: &Theme, pack: IconPack) -> Arc<Image> {
     let accent = theme.accent;
     let vivid = pack == IconPack::Duo;
     if theme.dark {
@@ -381,7 +381,7 @@ fn themed(art: &Art, theme: &Theme, pack: IconPack) -> Arc<Image> {
         let fade_to = if vivid { Color::BLACK } else { accent.dark };
         let strength = if vivid { 0.45 } else { 0.3 };
         let body = dark_base(hue.color, fade_to, strength) + &art.draw(theme, pack);
-        return svg(tile(r#"fill="url(#b)""#, shade_of(theme), &body));
+        return svg_at(size, tile(r#"fill="url(#b)""#, shade_of(theme), &body));
     }
     let hue = if vivid { art.hue(false) } else { Hue::ink(theme) };
     let defs = format!(
@@ -396,7 +396,7 @@ fn themed(art: &Art, theme: &Theme, pack: IconPack) -> Arc<Image> {
         (fill, String::new(), rim)
     };
     let art = art.draw(theme, pack);
-    svg(tile(&fill, shade_of(theme), &format!("{defs}{sheen}{art}{rim}")))
+    svg_at(size, tile(&fill, shade_of(theme), &format!("{defs}{sheen}{art}{rim}")))
 }
 
 type Colors = (bool, IconPack, [u32; 3]);
@@ -453,21 +453,22 @@ impl Icons {
         image
     }
 
-    pub fn app(&mut self, image: Option<&str>, glyph: bool, hue: Option<&str>, theme: &Theme, svgs: &SvgRenderer) -> Arc<Image> {
+    pub fn app(&mut self, image: Option<&str>, glyph: bool, hue: Option<&str>, size: f32, theme: &Theme, svgs: &SvgRenderer) -> Arc<Image> {
         use std::hash::{Hash, Hasher};
+        let size = size.max(64.0);
         let c = theme.accent.color;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (image, glyph, hue, theme.dark, theme.icons, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
+        (image, glyph, hue, size.to_bits(), theme.dark, theme.icons, [c.r.to_bits(), c.g.to_bits(), c.b.to_bits()]).hash(&mut hasher);
         self.apps
             .entry(hasher.finish())
             .or_insert_with(|| match image {
                 Some(image) if glyph => {
                     let layered = self.glyphs.get(image, Kind::Ready, || read_picture(image, svgs)?.layered());
-                    let Some(image) = layered.as_deref() else { return plain_tile(theme, None, SQUIRCLE, 64.0) };
-                    themed(&Art::Glyph { image, hue: Hue::of(hue) }, theme, theme.icons)
+                    let Some(image) = layered.as_deref() else { return plain_tile(theme, None, SQUIRCLE, size) };
+                    themed_at(size, &Art::Glyph { image, hue: Hue::of(hue) }, theme, theme.icons)
                 }
-                Some(image) => picture_tile(theme, image, None, SQUIRCLE, 64.0, svgs, &mut self.glyphs),
-                None => plain_tile(theme, None, SQUIRCLE, 64.0),
+                Some(image) => picture_tile(theme, image, None, SQUIRCLE, size, svgs, &mut self.glyphs),
+                None => plain_tile(theme, None, SQUIRCLE, size),
             })
             .clone()
     }

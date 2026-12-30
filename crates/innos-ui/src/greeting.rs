@@ -13,6 +13,7 @@ use crate::{
     color::Color,
     input::TextInput,
     measure::Width,
+    palette::{self, Part},
     prefs::{self, Prefs},
     theme::Theme,
 };
@@ -86,10 +87,6 @@ fn words(prefs: &GreetingPrefs, name: Option<&str>) -> String {
     }
 }
 
-fn ink(light_behind: bool) -> Color {
-    if light_behind { Color::hex(0x020a1b) } else { Color::WHITE }
-}
-
 fn first_name(name: &str) -> &str {
     let local = name.split('@').next().unwrap_or(name);
     local.split(['.', '_', '+']).next().unwrap_or(local)
@@ -141,9 +138,9 @@ fn view(
             if light { Color::from_oklch(0.42, c, h) } else { Color::from_oklch(0.86, c * 0.7, h) }
         }
         ("soft", None) => theme.chip_foreground.alpha(0.6),
-        ("soft", Some(light)) => ink(light).alpha(0.75),
+        ("soft", Some(light)) => palette::ink(light).alpha(0.75),
         (_, None) => theme.chip_foreground,
-        (_, Some(light)) => ink(light),
+        (_, Some(light)) => palette::ink(light),
     };
     let left = chosen(&prefs.align, &ALIGNS) == "left";
     div()
@@ -256,7 +253,7 @@ impl Render for Greeting {
         let theme = *cx.global::<Theme>();
         let prefs = cx.global::<Prefs>().look.greeting.clone();
         let name = username(cx);
-        let light = crate::palette::light_behind_greeting(cx);
+        let light = palette::light_behind(Part::Greeting, cx);
         view(&prefs, name.as_deref(), light, self.room.get(), &theme, window)
             .relative()
             .child(self.room.probe(cx.entity_id()))

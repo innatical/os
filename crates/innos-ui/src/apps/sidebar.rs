@@ -1,8 +1,8 @@
 use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui::{
-    AnyElement, App, BoxShadow, CursorStyle, DispatchPhase, EntityId, FontWeight, Global, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful,
+    AnyElement, App, BoxShadow, CursorStyle, DispatchPhase, Entity, EntityId, FocusHandle, Focusable, FontWeight,
+    Global, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful,
     Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use web_time::Instant;
@@ -12,7 +12,7 @@ use crate::{
     prefs::{self, Prefs},
     sticky::sticky,
     theme::Theme,
-    widgets::icon,
+    widgets::{TextInput, icon},
     wm::BAR,
 };
 
@@ -62,6 +62,7 @@ pub const STACK: f32 = MIN_WIDTH + GAP * 3.0 + PAGE;
 const PAGE: f32 = 380.0;
 
 const LIFT: Duration = Duration::from_millis(700);
+const OPEN: Duration = Duration::from_millis(220);
 const MIN_WIDTH: f32 = 176.0;
 const MAX_WIDTH: f32 = 360.0;
 const WIDTH: f32 = 224.0;
@@ -193,6 +194,114 @@ struct Stack {
     scroll: gpui::ScrollHandle,
     list: Point<Pixels>,
     lift: Cell<Option<(f32, Instant)>>,
+    tools: Tools,
+    search: Option<(FocusHandle, bool)>,
+    opened: Option<(f32, Instant)>,
+}
+
+/// The room a narrow window's header has for its search field.
+#[derive(Clone, Copy, Default)]
+struct Tools {
+    full: f32,
+    end: f32,
+    shut: f32,
+}
+
+const SEARCH: f32 = 36.;
+
+/// Records that a narrow window's search field can be `full` wide, ends `end` from the window's edge and
+/// has shrunk toward its icon by `shrunk`. Returns how much of the title the opened field covers.
+pub(crate) fn fit_search(
+    owner: EntityId,
+    full: f32,
+    end: f32,
+    shrunk: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let still = cx.reduce_motion();
+    let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
+    let target = match stack.search.take() {
+        Some((focus, filtering)) if filtering || focus.is_focused(window) => 1.,
+        _ => 0.,
+    };
+    let now = Instant::now();
+    let at = match stack.opened {
+        Some((at, last)) if !still => eased(at, target, now.saturating_duration_since(last), OPEN),
+        _ => target,
+    };
+    stack.opened = Some((at, now));
+    if at != target {
+        window.request_animation_frame();
+    }
+    let open = at * at * (3. - 2. * at);
+    stack.tools = Tools { full, end, shut: shrunk * (1. - open) };
+    open * shrunk
+}
+
+/// The search field in a window's header.
+pub(crate) struct SearchField {
+    pub width: f32,
+    /// Where the list of results starts from the field's left.
+    pub start: f32,
+    shut: f32,
+}
+
+/// Lays out the search field in the window's header, with `beside` kept free next to it and a list of
+/// results `list` wide. A narrow window keeps it open while it's `filtering` the page.
+pub(crate) fn search_field(
+    owner: EntityId,
+    input: &Entity<TextInput>,
+    filtering: bool,
+    beside: f32,
+    list: f32,
+    cx: &mut App,
+) -> SearchField {
+    let focus = input.focus_handle(cx);
+    let window = window_width(owner, cx);
+    let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
+    stack.search = Some((focus, filtering));
+    if stack.narrow {
+        let Tools { full, end, shut } = stack.tools;
+        let full = (full - beside).max(SEARCH);
+        let width = full + (SEARCH - full) * shut;
+        SearchField { width, start: width + end - GAP - list, shut }
+    } else {
+        let width = (window - 360.).clamp(150., 420.);
+        SearchField { width, start: (width - list) / 2., shut: 0. }
+    }
+}
+
+/// Draws a [`SearchField`], which fades to a bare icon as it shuts.
+pub(crate) fn search_box(
+    owner: EntityId,
+    input: &Entity<TextInput>,
+    field: &SearchField,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let theme = *cx.global::<Theme>();
+    let shut = field.shut;
+    div()
+        .relative()
+        .w_full()
+        .child(search_back(owner, window, cx).opacity(1. - shut))
+        .child(div().opacity(1. - shut).child(input.clone()))
+        .when(shut > 0., |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size(px(SEARCH))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(shut)
+                    .child(icon("magnifying-glass").size(px(16.)).text_color(theme.foreground.alpha(0.75))),
+            )
+        })
+        .into_any_element()
 }
 
 pub fn show(owner: EntityId, title: impl Into<SharedString>, cx: &mut App) {
@@ -236,20 +345,20 @@ pub(crate) fn layout(owner: EntityId, width: f32, scroll: &gpui::ScrollHandle, c
 }
 
 /// Moves `at` toward `target`. A long wait since the last frame counts as one frame, so a fade starts at its beginning.
-fn lifted(at: f32, target: f32, since: Duration) -> f32 {
-    let step = since.min(Duration::from_millis(34)).as_secs_f32() / LIFT.as_secs_f32();
+fn eased(at: f32, target: f32, since: Duration, over: Duration) -> f32 {
+    let step = since.min(Duration::from_millis(34)).as_secs_f32() / over.as_secs_f32();
     if at < target { (at + step).min(target) } else { (at - step).max(target) }
 }
 
 /// The background of a search field in the window's header, which lifts once the page scrolls under it.
-pub(crate) fn search_back(owner: EntityId, window: &mut Window, cx: &App) -> gpui::Div {
+fn search_back(owner: EntityId, window: &mut Window, cx: &App) -> gpui::Div {
     let theme = *cx.global::<Theme>();
     let target = if scrolled(owner, cx) { 1. } else { 0. };
     let mut lift = target;
     if let Some(stack) = cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)) {
         let now = Instant::now();
         if let Some((at, last)) = stack.lift.get().filter(|_| !cx.reduce_motion()) {
-            lift = lifted(at, target, now.saturating_duration_since(last));
+            lift = eased(at, target, now.saturating_duration_since(last), LIFT);
         }
         stack.lift.set(Some((lift, now)));
         if lift != target {
@@ -355,9 +464,9 @@ pub fn nav_item(
     })
 }
 
-/// The sidebar as a narrow window shows it, in place of the page.
+/// The sidebar as a narrow window shows it, in place of the page, with its arrows under the close button.
 pub fn list(sidebar: Vec<AnyElement>) -> gpui::Div {
-    div().flex().flex_col().flex_grow(1.).gap_1().ml(px(-14.)).children(sidebar)
+    div().flex().flex_col().flex_grow(1.).gap_1().ml(px(-14.)).mr(px(-10.)).children(sidebar)
 }
 
 pub fn split(

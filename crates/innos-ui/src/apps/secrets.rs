@@ -753,18 +753,19 @@ impl Secrets {
         let theme = *cx.global::<Theme>();
         let narrow = sidebar::stacked(owner, cx);
         let width = sidebar::window_width(owner, cx);
-        let field = if narrow { (width - 310.).clamp(110., 200.) } else { (width - 470.).clamp(120., 420.) };
+        let filtering = !self.search.read(cx).value().trim().is_empty();
+        let field = sidebar::search_field(owner, &self.search, filtering, 44., 0., cx);
+        let wide = if narrow { field.width } else { (width - 470.).clamp(120., 420.) };
         let search = div()
             .relative()
             .flex_none()
-            .w(px(field))
+            .w(px(wide))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if this.search.focus_handle(cx).is_focused(window) {
                     window.blur(cx);
                 }
             }))
-            .child(sidebar::search_back(owner, window, cx))
-            .child(self.search.clone());
+            .child(sidebar::search_box(owner, &self.search, &field, window, cx));
         let new = button("new-secret", "", Variant::Primary, Size::Default, &theme)
             .when(narrow, |el| el.w(px(36.)).px_0())
             .child(icon("plus").size(px(12.)).text_color(Color::WHITE))

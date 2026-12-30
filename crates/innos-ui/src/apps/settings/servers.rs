@@ -590,14 +590,14 @@ impl Servers {
                     .gap_x_1()
                     .text_size(px(14.))
                     .text_color(theme.mist)
-                    .child("Install innaticalOS on it, then enter its address and the code from")
+                    .child(div().max_w_full().child("Install innaticalOS on it, then run"))
                     .child(
                         div()
                             .font_family(MONO)
                             .text_color(theme.foreground)
                             .child("sudo inn os setup"),
                     )
-                    .child(". The cluster sets it up from here."),
+                    .child(div().max_w_full().child("there and enter its address and code here.")),
             ))
             .child(
                 div()

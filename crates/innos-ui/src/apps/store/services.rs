@@ -194,7 +194,8 @@ impl Store {
     pub(super) fn service_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity_id();
         let narrow = sidebar::stacked(owner, cx);
-        let field = (sidebar::window_width(owner, cx) - 360.).clamp(170., 420.);
+        let filtering = !self.query(cx).is_empty();
+        let field = sidebar::search_field(owner, &self.search, filtering, 0., 0., cx);
         div()
             .flex()
             .w_full()
@@ -203,14 +204,13 @@ impl Store {
                 div()
                     .relative()
                     .flex_none()
-                    .w(px(field))
+                    .w(px(field.width))
                     .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                         if this.search.focus_handle(cx).is_focused(window) {
                             window.blur(cx);
                         }
                     }))
-                    .child(sidebar::search_back(owner, window, cx))
-                    .child(self.search.clone()),
+                    .child(sidebar::search_box(owner, &self.search, &field, window, cx)),
             )
             .into_any_element()
     }

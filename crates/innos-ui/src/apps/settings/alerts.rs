@@ -206,9 +206,10 @@ impl Alerts {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(self.webhook.clone()))
+                    .child(div().flex_1().min_w(px(240.)).child(self.webhook.clone()))
                     .child(test)
                     .child(save),
             )
@@ -288,11 +289,13 @@ impl Alerts {
             .on_click(cx.listener(|this, _, _, cx| this.rotate(cx)));
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(240.))
                     .text_size(px(14.))
                     .text_color(theme.mist)
                     .child("Requests are signed with a secret that was shown once. Rotate it to get a new one; the old one stops working right away."),

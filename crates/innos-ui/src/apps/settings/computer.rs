@@ -352,7 +352,7 @@ impl Computer {
                     )
                     .child(history),
             )
-            .child(div().child(clear));
+            .child(div().flex().child(clear));
         Some(
             div()
                 .flex()
@@ -458,11 +458,11 @@ impl Computer {
             )
             .when(encryption.replaceable, |el| {
                 el.child(
-                    div().child(
+                    div().flex().child(
                         button(
                             "new-recovery-key",
                             if self.replacing { "Making a new key…" } else { "New recovery key" },
-                            Variant::Ghost,
+                            Variant::Secondary,
                             Size::Default,
                             theme,
                         )
@@ -732,7 +732,7 @@ impl Computer {
                     ),
             )
             .when(managed, |el| {
-                el.child(div().w(px(360.)).child(self.zone_search.clone()))
+                el.child(div().w_full().max_w(px(360.)).child(self.zone_search.clone()))
                     .child(list)
             });
 
@@ -808,7 +808,7 @@ impl Computer {
             .child(section(
                 "Try it",
                 None,
-                div().w(px(360.)).child(self.trial.clone()),
+                div().w_full().max_w(px(360.)).child(self.trial.clone()),
             ))
             .into_any_element()
     }

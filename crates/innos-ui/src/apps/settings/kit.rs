@@ -3,12 +3,12 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, ElementId, FontWeight, InteractiveElement,
     IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString,
-    Styled, Window, canvas, div, prelude::FluentBuilder, px, relative,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder, px, relative,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{theme::Theme, widgets::icon};
+use crate::{parts, theme::Theme, widgets::icon};
 
 pub fn ask<T: DeserializeOwned + 'static, V: 'static>(
     body: Value,
@@ -45,6 +45,34 @@ pub fn notice(
         .text_color(theme.mist)
         .child(icon(glyph).size(px(13.)).flex_none().text_color(theme.mist))
         .child(div().min_w_0().child(text.into()))
+}
+
+/// The least width a row's text keeps before the controls beside it move below it.
+pub const TEXT: f32 = 180.;
+
+/// Like [`parts::pills`], but they wrap when there's no room for them in one line.
+pub fn pills<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    value: T,
+    options: &[(T, &'static str)],
+    theme: &Theme,
+    pick: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let buttons: Vec<_> = options
+        .iter()
+        .map(|&(option, text)| {
+            let pick = pick.clone();
+            parts::segment(text, option == value, true, theme)
+                .on_click(move |_, window, cx| pick(option, window, cx))
+                .child(text)
+        })
+        .collect();
+    parts::segments(theme)
+        .id(id)
+        .max_w_full()
+        .flex_wrap()
+        .rounded(px(18.))
+        .children(buttons)
 }
 
 pub fn setting(

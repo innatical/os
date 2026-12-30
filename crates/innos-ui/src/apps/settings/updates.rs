@@ -465,7 +465,7 @@ impl Render for Updates {
                     .gap_3()
                     .child(problem(text, &theme))
                     .child(
-                        div().child(
+                        div().flex().child(
                             button("dismiss", "Dismiss", Variant::Ghost, Size::Default, &theme)
                                 .border_1()
                                 .border_color(theme.border)
@@ -595,14 +595,16 @@ impl Render for Updates {
                 page = page.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_start()
-                        .gap_6()
+                        .gap_x_6()
+                        .gap_y_3()
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(super::kit::TEXT))
                                 .gap_1()
                                 .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Update channel"))
                                 .child(div().text_size(px(14.)).text_color(theme.mist).child(if data.dev {

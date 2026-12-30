@@ -6,10 +6,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use super::kit::{TEXT, pills};
 use crate::{
     errors::error_text,
     format::{day_shift, local_hour, rotate_days, when},
-    parts::{pills, problem},
+    parts::problem,
     select::Select,
     session::Session,
     theme::Theme,
@@ -313,14 +314,16 @@ impl SystemPackages {
         let (a, b, c, d) = (entity.clone(), entity.clone(), entity.clone(), entity);
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_6()
+            .gap_x_6()
+            .gap_y_3()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w_0()
+                    .min_w(px(TEXT))
                     .flex_1()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("When"))
                     .child(hint(
@@ -331,6 +334,7 @@ impl SystemPackages {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(days.render(
                         theme,
@@ -530,7 +534,7 @@ impl Render for SystemPackages {
                         &theme,
                     ))
                     .child(
-                        div().child(
+                        div().flex().child(
                             button(
                                 "resume-updates",
                                 "Carry on",
@@ -571,8 +575,10 @@ impl Render for SystemPackages {
             servers = servers.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_4()
+                    .gap_x_4()
+                    .gap_y_1()
                     .px_4()
                     .py_3()
                     .when(i > 0, |el| el.border_t_1().border_color(theme.border))
@@ -580,7 +586,7 @@ impl Render for SystemPackages {
                         div()
                             .flex()
                             .flex_col()
-                            .min_w_0()
+                            .min_w(px(TEXT))
                             .flex_1()
                             .child(
                                 div()
@@ -599,6 +605,7 @@ impl Render for SystemPackages {
                     )
                     .child(
                         div()
+                            .max_w_full()
                             .text_size(px(14.))
                             .text_color(if bad { theme.destructive } else { theme.mist })
                             .child(status),

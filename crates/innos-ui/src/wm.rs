@@ -982,8 +982,9 @@ impl WindowManager {
         focused: bool,
         theme: &Theme,
         screen: &Screen,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let system = theme;
         let tinted = self.standalone.as_ref().and_then(|s| s.tint).map(|tint| theme.over(tint));
         let theme = tinted.as_ref().unwrap_or(theme);
@@ -1074,6 +1075,22 @@ impl WindowManager {
         let asks = win.key.starts_with("permission#");
         let dialog = asks || win.key.starts_with("picker#");
         let child = self.standalone.as_ref().is_some_and(|s| s.child);
+        let small = self.standalone.is_none() && screen.compact();
+        let end = if dialog {
+            20.0
+        } else if child {
+            60.0
+        } else if small {
+            90.0
+        } else {
+            128.0
+        };
+        let covered = if large {
+            let start = if page.is_some() { BESIDE_BACK } else { 12.0 };
+            sidebar::fit_search(owner, inner - start - end, end, (p * 1.6).min(1.0), window, cx)
+        } else {
+            0.0
+        };
         let buttons = || {
             div()
                 .absolute()
@@ -1093,7 +1110,7 @@ impl WindowManager {
                         let _ = this.update(cx, |wm, cx| wm.minimize(&key, cx));
                     }
                 }))
-                .when(!(self.standalone.is_none() && screen.compact()), |el| {
+                .when(!small, |el| {
                     let open = self.arrange.as_ref() == Some(&win.key);
                     el.child(control("layout", "expand", open).on_click({
                         let (this, key) = (this.clone(), key.clone());
@@ -1128,7 +1145,7 @@ impl WindowManager {
             .child({
                 let (this, key) = (this.clone(), key.clone());
                 canvas(
-                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll),
                     move |_, hitbox, window, _| {
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble
@@ -1169,6 +1186,7 @@ impl WindowManager {
             .whitespace_nowrap()
             .overflow_hidden()
             .text_ellipsis()
+            .opacity(1.0 - covered)
             .child(page.clone().unwrap_or_else(|| win.title.clone()));
         let back = page.is_some().then(|| {
             let this = this.clone();
@@ -1181,15 +1199,15 @@ impl WindowManager {
             Some(chrome) => Some(&chrome.toolbar),
             None => win.tools.as_ref().filter(|_| p >= 1.0),
         };
-        let paged = collapsed && page.is_some();
+        let paged = large || collapsed && page.is_some();
         let header = match bar {
             Some(bar) => header
                 .h(px(BAR))
-                .when(page.is_some(), |el| el.pl(px(BESIDE_BACK)))
-                .pr(px(if dialog { 20. } else if child { 60. } else { 128. }))
+                .pl(px(if page.is_some() { BESIDE_BACK } else { lead + (12.0 - lead) * covered }))
+                .pr(px(end))
                 .flex()
                 .items_center()
-                .gap_4()
+                .gap(px(if small { 8.0 } else { 16.0 } * (1.0 - covered)))
                 .child(
                     title
                         .map(|el| if paged { el.flex_1() } else { el.flex_initial() })
@@ -1208,14 +1226,14 @@ impl WindowManager {
                 title
                     .absolute()
                     .left(px(if page.is_some() { lerp(20.0, BESIDE_BACK) } else { lead }))
-                    .right(px(lerp(20.0, 128.0)))
+                    .right(px(lerp(20.0, end)))
                     .top(px(lerp(58.0, (BAR - 28.0) / 2.0)))
                     .text_size(px(lerp(44.0, 24.0)))
                     .line_height(px(lerp(48.4, 28.0)))
                     .pb(px(lerp(12.0, 4.0))),
             )
             .children(win.tools.clone().map(|tools| {
-                div().absolute().top_0().right(px(128.)).h(px(BAR)).flex().items_center().child(tools)
+                div().absolute().top_0().right(px(end)).h(px(BAR)).flex().items_center().child(tools)
             })),
         };
         // A sidebar scrolls on its own, so windows without a toolbar always blur what passes under the bar.
@@ -1377,6 +1395,7 @@ impl Render for WindowManager {
                     focused.as_ref() == Some(&win.key),
                     &theme,
                     &screen,
+                    window,
                     cx,
                 )
                 .into_any_element()

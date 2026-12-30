@@ -4,11 +4,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use super::kit::{TEXT, pills};
 use crate::{
     data::{self, Query},
     errors::error_text,
     format::{day_shift, local_hour, rotate_days},
-    parts::{day_picker, pills, problem, section},
+    parts::{day_picker, problem, section},
     select::Select,
     session::Session,
     theme::Theme,
@@ -58,14 +59,16 @@ pub fn row(
 ) -> gpui::Div {
     div()
         .flex()
+        .flex_wrap()
         .items_start()
-        .gap_6()
+        .gap_x_6()
+        .gap_y_2()
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .min_w_0()
+                .min_w(px(TEXT))
                 .flex_1()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(hint(about, theme)),

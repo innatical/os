@@ -522,7 +522,18 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     for (id, name, pack) in PACKS {
         let current = IconPack::named(&look.icons) == pack;
         let hover = theme.foreground.alpha(0.3);
-        let mut preview = div().flex().gap_2();
+        let mut preview = div()
+            .flex()
+            .flex_1()
+            .flex_wrap()
+            .justify_end()
+            .min_w_0()
+            .h(px(50.))
+            .m(px(-5.))
+            .p(px(5.))
+            .gap_x_2()
+            .gap_y(px(20.))
+            .overflow_hidden();
         for app in Builtin::ALL {
             let image = cx.global_mut::<Icons>().packed(app, theme, pack);
             preview = preview.child(img(image).size(px(40. + 10.)).m(px(-5.)));

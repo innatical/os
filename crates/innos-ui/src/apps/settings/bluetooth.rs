@@ -4,7 +4,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use super::kit::{notice, setting};
+use super::kit::{TEXT, notice, setting};
 use crate::{
     errors::error_text,
     parts::{pending, problem, section},
@@ -107,7 +107,11 @@ impl Bluetooth {
             _ => None,
         };
         let hover = theme.hover;
-        let mut actions = div().flex().items_center().gap_1();
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(status.map(|s| div().mr_2().text_size(px(14.)).text_color(theme.mist).child(s)));
         if device.paired && !busy {
             let (label, action) = if device.connected { ("Disconnect", "disconnect") } else { ("Connect", "connect") };
             let (toggle, forget) = (address.clone(), address.clone());
@@ -126,8 +130,10 @@ impl Bluetooth {
         div()
             .id(SharedString::from(format!("bt-{address}")))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_3()
+            .gap_x_3()
+            .gap_y_1()
             .px_3()
             .py_2()
             .rounded(px(12.))
@@ -138,8 +144,7 @@ impl Bluetooth {
                     .on_click(cx.listener(move |this, _, _, cx| this.device("pair", pair.clone(), cx)))
             })
             .child(icon(glyph(&device.kind)).size_4().flex_none().text_color(if device.connected { theme.primary } else { theme.foreground }))
-            .child(div().flex_1().min_w_0().truncate().child(device.name.clone()))
-            .children(status.map(|s| div().text_size(px(14.)).text_color(theme.mist).child(s)))
+            .child(div().flex_1().min_w(px(TEXT)).truncate().child(device.name.clone()))
             .child(actions)
             .into_any_element()
     }

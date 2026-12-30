@@ -9,9 +9,9 @@ use innos_desktop_protocol::layout::{Rect, settle, snap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::kit::{ask, setting, slider};
+use super::kit::{ask, pills, setting, slider};
 use crate::{
-    parts::{pending, pills, problem},
+    parts::{pending, problem},
     select::Select,
     theme::Theme,
     widgets::{Size, Variant, button, icon, switch},
@@ -663,7 +663,7 @@ impl Displays {
                     .flex_col()
                     .gap_2()
                     .child(label("Size of text and apps"))
-                    .child(scales),
+                    .child(div().flex().child(scales)),
             )
             .children(self.hdr(index, display, theme, window, cx))
             .into_any_element()

@@ -38,7 +38,7 @@ impl Render for SearchBar {
 }
 
 pub fn field(cx: &mut Context<Manual>) -> Entity<TextInput> {
-    let search = cx.new(|cx| TextInput::new(cx).placeholder("Search the manual").leading("magnifying-glass").height(36.));
+    let search = cx.new(|cx| TextInput::new(cx).placeholder("Search").leading("magnifying-glass").height(36.));
     let this = cx.entity().downgrade();
     search.update(cx, |field, _| {
         let (submit, cancel) = (this.clone(), this.clone());
@@ -202,13 +202,11 @@ impl Manual {
         let theme = *cx.global::<Theme>();
         let width = self.width.get() + 40.;
         let narrow = sidebar::stacked(cx.entity_id(), cx);
-        let back = sidebar::search_back(cx.entity_id(), window, cx);
-        let field = (width - 360.).clamp(150., 420.);
         let list = 500_f32.min(width - 24.);
-        let popover = self.showing(cx).then(|| {
-            let popover = self.popover(window, &theme, cx).top(px(44.)).w(px(list));
-            if narrow { popover.right(px(-116.)) } else { popover.left(px((field - list) / 2.)) }
-        });
+        let showing = self.showing(cx);
+        let field = sidebar::search_field(cx.entity_id(), &self.search, showing, 0., list, cx);
+        let search = sidebar::search_box(cx.entity_id(), &self.search, &field, window, cx);
+        let popover = showing.then(|| self.popover(window, &theme, cx).top(px(44.)).w(px(list)).left(px(field.start)));
         div()
             .flex()
             .w_full()
@@ -217,7 +215,7 @@ impl Manual {
                 div()
                     .relative()
                     .flex_none()
-                    .w(px(field))
+                    .w(px(field.width))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.listing = true;
                         cx.notify();
@@ -233,8 +231,7 @@ impl Manual {
                         this.step(1, cx);
                         cx.stop_propagation();
                     }))
-                    .child(back)
-                    .child(self.search.clone())
+                    .child(search)
                     .children(popover),
             )
             .into_any_element()

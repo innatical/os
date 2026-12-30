@@ -9,14 +9,17 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 
-use super::backup_policy::{hint, keep_row, row, save_policy, stacked};
+use super::{
+    backup_policy::{hint, keep_row, row, save_policy, stacked},
+    kit::{TEXT, pills},
+};
 use crate::{
     MONO,
     data::{self, Query},
     dialog,
     errors::error_text,
     format::{local_moment, parse_moment, when},
-    parts::{facts, pills, problem, section},
+    parts::{facts, problem, section},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, switch},
@@ -698,6 +701,7 @@ impl Bucket {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         button(
@@ -939,14 +943,16 @@ impl Bucket {
             body = body.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_4()
+                    .gap_x_4()
+                    .gap_y_2()
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .min_w_0()
+                            .min_w(px(TEXT))
                             .flex_1()
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(cluster.name.clone()))
                             .child(hint(about, theme)),
@@ -1066,14 +1072,16 @@ impl Bucket {
         });
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_2()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .min_w_0()
+                    .min_w(px(TEXT))
                     .flex_1()
                     .child(
                         div()

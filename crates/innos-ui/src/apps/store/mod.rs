@@ -226,7 +226,7 @@ impl Store {
         data::watch::<data::Status, _>(cx);
         let search = cx.new(|cx| {
             TextInput::new(cx)
-                .placeholder("Search services")
+                .placeholder("Search")
                 .leading("magnifying-glass")
                 .height(36.)
         });

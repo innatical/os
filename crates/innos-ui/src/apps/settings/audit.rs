@@ -4,7 +4,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use super::people::hint;
+use super::{kit::TEXT, people::hint};
 use crate::{
     errors::error_text,
     format::local_moment,
@@ -106,7 +106,7 @@ impl Render for Audit {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .min_w_0()
+                            .min_w(px(TEXT))
                             .flex_1()
                             .child(
                                 div()

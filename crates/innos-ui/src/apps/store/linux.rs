@@ -106,7 +106,7 @@ pub struct LinuxApps {
 
 impl LinuxApps {
     pub fn new(owner: EntityId, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search apps").leading("magnifying-glass").height(36.));
+        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search").leading("magnifying-glass").height(36.));
         let this = cx.entity().downgrade();
         search.update(cx, |field, _| {
             let (submit, cancel) = (this.clone(), this.clone());
@@ -830,14 +830,11 @@ impl LinuxApps {
             return div().into_any_element();
         };
         let narrow = sidebar::stacked(self.owner, cx);
-        let back = sidebar::search_back(self.owner, window, cx);
-        let field = (self.window - 360.).clamp(150., 420.);
         let list = 500_f32.min(self.window - 24.);
-        let popover = self.showing(cx).then(|| {
-            let popover = self.popover(&status, window, &theme, cx).top(px(44.)).w(px(list));
-            // Narrow windows keep the field beside the window's buttons, so the list reaches under them.
-            if narrow { popover.right(px(-116.)) } else { popover.left(px((field - list) / 2.)) }
-        });
+        let showing = self.showing(cx);
+        let field = sidebar::search_field(self.owner, &self.search, showing, 0., list, cx);
+        let search = sidebar::search_box(self.owner, &self.search, &field, window, cx);
+        let popover = showing.then(|| self.popover(&status, window, &theme, cx).top(px(44.)).w(px(list)).left(px(field.start)));
         div()
             .flex()
             .w_full()
@@ -846,7 +843,7 @@ impl LinuxApps {
                 div()
                     .relative()
                     .flex_none()
-                    .w(px(field))
+                    .w(px(field.width))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.listing = true;
                         cx.notify();
@@ -862,8 +859,7 @@ impl LinuxApps {
                         this.step(1, cx);
                         cx.stop_propagation();
                     }))
-                    .child(back)
-                    .child(self.search.clone())
+                    .child(search)
                     .children(popover),
             )
             .into_any_element()

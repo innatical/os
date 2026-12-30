@@ -29,6 +29,7 @@ use crate::{
     menu::{Item, item},
     parts::{meter, problem},
     picker::{Pick, PickMode, to_wire},
+    screen::Screen,
     select::Select,
     session::{Session, ThisMac},
     compositor,
@@ -144,12 +145,13 @@ impl Toolbar {
 impl Render for Toolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        let phone = Screen::of(window).compact() && !compositor::present(cx);
         div()
             .flex_1()
             .min_w_0()
             .child(self.files.update(cx, |files, cx| {
                 files.collapse_search(window, cx);
-                files.toolbar(&theme, cx)
+                files.toolbar(phone, &theme, cx)
             }))
     }
 }
@@ -2187,23 +2189,24 @@ impl Files {
         self.search_shown.track(self.search_open || !self.query.is_empty());
     }
 
-    fn toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn toolbar(&self, phone: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut bright = *theme;
         bright.kit.raised = lit(theme);
         let theme = &bright;
         let stacked = sidebar::stacked(cx.entity_id(), cx);
-        let mut bar = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .child(
-                tool("back", "arrow-left", theme)
-                    .disabled(self.back.is_empty())
-                    .when(!self.back.is_empty(), |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.step(false, cx)))
-                    }),
-            );
+        let shown = self.search_open || !self.query.is_empty();
+        let mut bar = div().flex().min_w_0().items_center().gap_2().when(
+            !stacked || (!self.back.is_empty() && !shown),
+            |el| {
+                el.child(
+                    tool("back", "arrow-left", theme)
+                        .disabled(self.back.is_empty())
+                        .when(!self.back.is_empty(), |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| this.step(false, cx)))
+                        }),
+                )
+            },
+        );
         // A narrow window's title already says which folder this is.
         if !stacked {
             bar = bar
@@ -2294,7 +2297,6 @@ impl Files {
                 }))
         };
         let uploading = self.uploading.is_some();
-        let shown = self.search_open || !self.query.is_empty();
         let open = std::rc::Rc::new(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.search_open = true;
             window.focus(&this.search.focus_handle(cx), cx);
@@ -2302,11 +2304,13 @@ impl Files {
         }));
         let input = self.search.clone();
         let look = *theme;
+        let width = sidebar::window_width(cx.entity_id(), cx);
+        let wide = if phone { width - 156. } else if stacked { (width - 202.).min(224.) } else { 224. };
         // Open is 1, collapsed is 0; the field and its button cross-fade as it widens.
         let field = move |el: gpui::Div, t: f32| {
             let open = open.clone();
-            el.w(px(36. + (224. - 36.) * t))
-                .when(t > 0.0, |el| el.child(div().w(px(224.)).opacity(t).child(input.clone())))
+            el.w(px(36. + (wide - 36.) * t))
+                .when(t > 0.0, |el| el.child(div().w(px(wide)).opacity(t).child(input.clone())))
                 .when(t < 1.0, |el| {
                     el.child(
                         tool("open-search", "magnifying-glass", &look)
@@ -2342,9 +2346,10 @@ impl Files {
                     .child(view("grid-view", "grid-2", View::Grid, theme))
                     .child(view("column-view", "table-columns", View::Columns, theme))
             }))
-            .when(cx.global::<Session>().pick_file.is_some() && !compositor::present(cx), |el| {
+            .when(cx.global::<Session>().pick_file.is_some() && !compositor::present(cx) && !(stacked && shown), |el| {
                 el.child(
-                    button("upload", "", Variant::Primary, Size::Small, theme)
+                    button("upload", "", Variant::Primary, if stacked { Size::Default } else { Size::Small }, theme)
+                        .when(stacked, |el| el.w(px(36.)).px_0())
                         .disabled(uploading)
                         .child(icon("upload").size(px(14.)).text_color(Color::WHITE))
                         .when(!stacked, |el| el.child("Upload"))

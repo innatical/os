@@ -5,7 +5,10 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
-use super::roles::{GiveRoles, Receiver, RoleList};
+use super::{
+    kit::TEXT,
+    roles::{GiveRoles, Receiver, RoleList},
+};
 use crate::{
     place::pick,
     data::{self, Query},
@@ -745,7 +748,7 @@ impl Render for People {
                     .child(icon("user").size_4().flex_none().text_color(theme.mist))
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(TEXT))
                             .flex_1()
                             .child(
                                 div()
@@ -790,9 +793,10 @@ impl Render for People {
                     let pick_this = this.clone();
                     let picked = person.clone();
                     let gone = person.clone();
+                    let mut controls = div().flex().items_center().gap_3();
                     if given.is_some() && person.role != "admin" {
                         let person = person.clone();
-                        row = row.child(
+                        controls = controls.child(
                             button(
                                 SharedString::from(format!("roles-{}", person.id)),
                                 "Roles",
@@ -808,7 +812,7 @@ impl Render for People {
                             }),
                         );
                     }
-                    row = row
+                    controls = controls
                         .child(select.render(
                             &theme,
                             move |open, _, cx| {
@@ -842,6 +846,7 @@ impl Render for People {
                                 dialog::show(view, cx);
                             }),
                         );
+                    row = row.child(controls);
                 }
                 list = list.child(row);
             }

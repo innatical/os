@@ -12,6 +12,8 @@ Almost everything is in Settings. What a server has to know before that goes in 
 | `files_root` | `"/"` | The folder that Files calls Machine |
 | `docker_socket` | `"/var/run/docker.sock"` | How to reach Docker |
 | `witness` | `false` | Makes this server [only vote](clusters.md) |
+| `entry` | `false` | Makes this server an [entry](domains.md) without open ports, for tunnels |
+| `entry_ports` | `false` | Makes it an entry that listens on ports 80, 443 and the services' public ports |
 | `zone` | `null` | The [zone](clusters.md#zones-and-labels) this server is in |
 | `labels` | `{}` | Its [labels](clusters.md#zones-and-labels), like `{ "ssd": "true" }` |
 

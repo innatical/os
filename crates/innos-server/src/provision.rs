@@ -14,7 +14,7 @@ const SECRETS_DONE: &str = "secrets-provisioned";
 
 pub struct Provision {
     pub tailscale_auth_key: Option<String>,
-    pub entry: bool,
+    pub entry: Option<EntryRole>,
     pub backups: Option<BackupSetup>,
     pub alert_webhook: Option<String>,
     pub secrets: BTreeMap<String, String>,
@@ -36,7 +36,7 @@ pub async fn keep_provisioned(server: Node, mut wanted: Provision) {
             tracing::warn!(%error, "saving the secrets from the config");
         }
         if wanted.tailscale_auth_key.is_none()
-            && !wanted.entry
+            && wanted.entry.is_none()
             && wanted.backups.is_none()
             && wanted.alert_webhook.is_none()
             && wanted.secrets.is_empty()
@@ -141,20 +141,17 @@ async fn step(server: &Node, wanted: &mut Provision) -> Result<()> {
     ) else {
         return Ok(());
     };
-    if wanted.entry {
+    if wanted.entry.is_some() {
         if !traffic.entries.contains_key(&me) {
             server
                 .cluster
                 .traffic_change(TrafficChange::Entry {
                     node: me,
-                    entry: Some(EntryRole {
-                        ports: false,
-                        only: false,
-                    }),
+                    entry: wanted.entry,
                 })
                 .await?;
         }
-        wanted.entry = false;
+        wanted.entry = None;
     }
     Ok(())
 }

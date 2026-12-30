@@ -2006,7 +2006,7 @@ async fn the_config_connects_the_backup_bucket_once() {
     let token = server.set_up().await;
     let wanted = |clustered| Provision {
         tailscale_auth_key: None,
-        entry: false,
+        entry: None,
         backups: Some(
             serde_json::from_value(json!({
                 "endpoint": "https://s3.example.com/",
@@ -2055,7 +2055,7 @@ async fn the_config_sets_the_alert_webhook_once() {
     let token = server.set_up().await;
     let wanted = |clustered| Provision {
         tailscale_auth_key: None,
-        entry: false,
+        entry: None,
         backups: None,
         alert_webhook: Some("https://hooks.example.com/innos\n".into()),
         secrets: Default::default(),
@@ -2084,7 +2084,7 @@ async fn the_config_saves_secrets_once_and_keeps_the_ones_there() {
     server.set_up().await;
     let wanted = |clustered| Provision {
         tailscale_auth_key: None,
-        entry: false,
+        entry: None,
         backups: None,
         alert_webhook: None,
         secrets: [("CLOUD_TOKEN", "from the config\n"), ("OTHER", "new")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),

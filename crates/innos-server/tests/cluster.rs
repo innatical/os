@@ -225,6 +225,12 @@ async fn servers_set_up_from_one_secret_form_a_cluster_and_the_witness_marks_its
         a.view().await.servers.iter().any(|s| s.me && s.witness)
     })
     .await;
+    let me = a.cluster.me().await.unwrap();
+    let entry = Some(innos_server::cluster::EntryRole { ports: true, only: false });
+    a.cluster.traffic_change(innos_server::cluster::TrafficChange::Entry { node: me, entry }).await.unwrap();
+    a.cluster.set_witness(me, false).await.unwrap();
+    a.cluster.set_witness(me, true).await.unwrap();
+    assert!(a.cluster.traffic_state().await.unwrap().entries.contains_key(&me), "a witness can be an entry");
     assert_eq!(a.view().await.name, "rack");
     assert!(a.dir.join("bootstrapped").exists() && b.dir.join("bootstrapped").exists());
     tokio::time::sleep(Duration::from_secs(3)).await;

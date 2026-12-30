@@ -2269,6 +2269,7 @@ async fn traffic_json(
                 "ports": deploy.ports.get(&service).cloned().unwrap_or_default(),
                 "certificate": certificate(host),
                 "through": through,
+                "sealed": spec.is_sealed(host),
                 "problem": problem,
             })
         })
@@ -3402,9 +3403,6 @@ async fn set_entry(
         .is_some_and(|view| view.servers.iter().any(|s| s.id == id));
     if !known {
         return Err(AppError::Api(StatusCode::NOT_FOUND, "server_not_found"));
-    }
-    if body.entry && state.cluster.witnesses().await.contains(&node) {
-        return Err(AppError::Api(StatusCode::CONFLICT, "server_witness"));
     }
     let entry = body.entry.then_some(crate::cluster::EntryRole {
         ports: body.ports,

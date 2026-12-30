@@ -10,7 +10,7 @@ You need Pro for this, which you can switch to in **Settings > Updates**.
 
 ![Two servers run services and a witness votes. When one server goes offline, the other takes over because the witness agrees.](../images/cluster.webp)
 
-If you only want two servers doing real work, make the third a **witness**. It votes and does nothing else, so the cheapest machine will do. Choose **Make witness** next to it in **Settings > Servers**, or put `"witness": true` in its [config file](config.md) before you install.
+If you only want two servers doing real work, make the third a **witness**. It votes and doesn't run any services, so the cheapest machine will do. Choose **Make witness** next to it in **Settings > Servers**, or put `"witness": true` in its [config file](config.md) before you install. It can also be the [entry](domains.md) that visitors arrive at, which passes them on to the other two.
 
 You can add more servers when you need room. We test with 1,000 copies on 50 servers.
 

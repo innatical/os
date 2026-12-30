@@ -24,7 +24,7 @@ redirects = { "www.example.com" = "https://example.com" }
 | `sticky` | [Keeps each visitor on one copy](#staying-on-one-copy) |
 | `headers` | Headers to put on every answer from the service. An empty one is taken off |
 | `redirects` | [Sends visitors somewhere else](#redirects) |
-| `proxy` | [Tells the service who connects](#other-ports) to its public ports |
+| `proxy` | [Tells the service who connects](#other-ports) when it isn't over HTTP |
 
 Changes take effect within a few seconds and don't restart the service.
 
@@ -89,4 +89,6 @@ The left side is a path, everything below a path, or one of the service's domain
 
 `allow` and `block` also work for the service's [public ports](domains.md#other-ports).
 
-On those ports, the service sees connections coming from the cluster. With `proxy = true`, each TCP connection starts with a PROXY protocol header that says who is really connecting. Only turn it on if the service expects that header, like HAProxy, nginx and Postfix can.
+On those ports, the service sees connections coming from the cluster. The same goes for a service that [does its own encryption](domains.md#services-with-their-own-encryption). With `proxy = true`, each connection starts with a PROXY protocol header, version 2, that says who is really connecting. On UDP ports, every datagram does.
+
+Only turn it on if the service expects that header, like HAProxy, nginx and Postfix can. Also set `reached_by = []` if no other service needs it, because anything that can connect to it directly could claim to be someone else.

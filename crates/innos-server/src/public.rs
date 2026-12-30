@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    io::ErrorKind,
+    io::{ErrorKind, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
@@ -11,11 +11,12 @@ use std::{
 };
 
 use hyper::body::Bytes;
+use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, UdpSocket},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
     time::sleep,
@@ -190,10 +191,17 @@ async fn note(server: &Node, key: &str, (service, port): &Target, why: ErrorKind
 fn open(server: &Node, (service, port): &Target) -> std::io::Result<JoinHandle<()>> {
     let (server, service, to) = (server.clone(), service.clone(), port.to);
     Ok(if port.udp {
-        let socket = listen_udp(port.port)?;
-        let (door, name) = (server.clone(), service.clone());
-        let lets_in = move |ip| door.deployer.front.door.lets_in(&name, ip);
-        tokio::spawn(datagrams(server, Copies { service, port: to, near: false }, socket, lets_in))
+        let socket = Datagrams::new(listen_udp(port.port)?)?;
+        let (server_too, name) = (server.clone(), service.clone());
+        let meets = move |visitor: SocketAddr, here| {
+            let door = &server_too.deployer.front.door;
+            let told = || match door.sends_proxy(&name) {
+                true => crate::visitors::proxy_header(visitor, here, true),
+                false => Vec::new(),
+            };
+            door.lets_in(&name, visitor.ip()).then(told)
+        };
+        tokio::spawn(datagrams(server, Copies { service, port: to, near: false }, socket, meets))
     } else {
         tokio::spawn(connections(server, service, to, crate::entry::listen(port.port)?))
     })
@@ -233,12 +241,10 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
             continue;
         }
         let first = match (door.sends_proxy(&service), socket.local_addr()) {
-            (true, Ok(here)) => crate::visitors::proxy_header(visitor, here),
+            (true, Ok(here)) => crate::visitors::proxy_header(visitor, here, false),
             _ => Vec::new(),
         };
-        let _ = socket.set_nodelay(true);
-        let alive = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE / 4);
-        let _ = SockRef::from(&socket).set_tcp_keepalive(&alive);
+        keep_open(&socket);
         let (server, service, turn) = (server.clone(), service.clone(), turn.clone());
         tokio::spawn(async move {
             let _space = space;
@@ -249,6 +255,68 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
     }
 }
 
+pub(crate) fn keep_open(socket: &TcpStream) {
+    let _ = socket.set_nodelay(true);
+    let alive = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE / 4);
+    let _ = SockRef::from(socket).set_tcp_keepalive(&alive);
+}
+
+/// A UDP socket that answers from the address a visitor asked. A server can have several.
+pub(crate) struct Datagrams {
+    socket: UdpSocket,
+    state: UdpSocketState,
+    port: u16,
+}
+
+impl Datagrams {
+    pub fn new(socket: UdpSocket) -> std::io::Result<Self> {
+        let state = UdpSocketState::new((&socket).into())?;
+        #[cfg(target_os = "linux")]
+        may_split(&socket)?;
+        let port = socket.local_addr()?.port();
+        Ok(Self { socket, state, port })
+    }
+
+    async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<RecvMeta> {
+        let mut meta = [RecvMeta::default()];
+        let read = || {
+            let mut into = [IoSliceMut::new(buffer)];
+            self.state.recv((&self.socket).into(), &mut into, &mut meta)
+        };
+        self.socket.async_io(Interest::READABLE, read).await?;
+        Ok(meta[0])
+    }
+
+    async fn send(&self, packet: &[u8], to: SocketAddr, from: Option<IpAddr>) -> std::io::Result<()> {
+        let packet = Transmit { destination: to, ecn: None, contents: packet, segment_size: None, src_ip: from };
+        let write = || self.state.try_send((&self.socket).into(), &packet);
+        self.socket.async_io(Interest::WRITABLE, write).await
+    }
+}
+
+/// quinn-udp turns fragmentation off for QUIC, which would lose every answer that's larger than one packet.
+#[cfg(target_os = "linux")]
+fn may_split(socket: &UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let six = socket.local_addr()?.is_ipv6();
+    let options = [
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_WANT),
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_WANT),
+        (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0),
+    ];
+    for (level, name, value) in options {
+        if level == libc::IPPROTO_IPV6 && !six {
+            continue;
+        }
+        let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let set = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), size) };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct Copies {
     pub service: String,
     pub port: u16,
@@ -256,25 +324,43 @@ pub(crate) struct Copies {
     pub near: bool,
 }
 
-pub(crate) async fn datagrams(server: Node, to: Copies, socket: UdpSocket, lets_in: impl Fn(IpAddr) -> bool) {
+/// `meets` turns a visitor away, or says what goes in front of each of their datagrams.
+pub(crate) async fn datagrams(
+    server: Node,
+    to: Copies,
+    socket: Datagrams,
+    meets: impl Fn(SocketAddr, SocketAddr) -> Option<Vec<u8>>,
+) {
     let Copies { service, port, near } = to;
     let socket = Arc::new(socket);
     let turn = Arc::new(AtomicUsize::new(0));
-    let mut visitors: HashMap<SocketAddr, mpsc::Sender<Bytes>> = HashMap::new();
+    let mut visitors: HashMap<(SocketAddr, Option<IpAddr>), mpsc::Sender<Bytes>> = HashMap::new();
     let mut buffer = vec![0; DATAGRAM];
     loop {
-        let Ok((length, visitor)) = socket.recv_from(&mut buffer).await else {
+        let Ok(got) = socket.receive(&mut buffer).await else {
             sleep(Duration::from_millis(50)).await;
             continue;
         };
-        if !lets_in(visitor.ip()) {
+        let (visitor, asked) = (got.addr, got.dst_ip);
+        let here = SocketAddr::new(asked.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), socket.port);
+        let Some(first) = meets(visitor, here) else {
             continue;
+        };
+        let mut together = Vec::new();
+        let mut rest = &buffer[..got.len];
+        loop {
+            let (packet, more) = rest.split_at(got.stride.clamp(1, DATAGRAM).min(rest.len()));
+            together.push(Bytes::from([&first[..], packet].concat()));
+            rest = more;
+            if rest.is_empty() {
+                break;
+            }
         }
-        let packet = Bytes::copy_from_slice(&buffer[..length]);
-        if let Some(known) = visitors.get(&visitor)
-            && !known.is_closed()
-        {
-            let _ = known.try_send(packet);
+        let known = visitors.get(&(visitor, asked)).filter(|known| !known.is_closed());
+        if let Some(known) = known {
+            for packet in together {
+                let _ = known.try_send(packet);
+            }
             continue;
         }
         if visitors.len() >= VISITORS {
@@ -284,19 +370,26 @@ pub(crate) async fn datagrams(server: Node, to: Copies, socket: UdpSocket, lets_
             }
         }
         let (sender, packets) = mpsc::channel(WAITING);
-        let _ = sender.try_send(packet);
-        visitors.insert(visitor, sender);
+        for packet in together {
+            let _ = sender.try_send(packet);
+        }
+        visitors.insert((visitor, asked), sender);
         let (server, service, socket, turn) = (server.clone(), service.clone(), socket.clone(), turn.clone());
         tokio::spawn(async move {
             match mesh::open_datagrams(&server, &service, port, &turn, near).await {
-                Ok(upstream) => talk(upstream, packets, &socket, visitor).await,
+                Ok(upstream) => talk(upstream, packets, &socket, (visitor, asked)).await,
                 Err(error) => tracing::debug!(%error, service, port, "a public visitor"),
             }
         });
     }
 }
 
-async fn talk(upstream: Box<dyn Io>, mut packets: mpsc::Receiver<Bytes>, socket: &UdpSocket, visitor: SocketAddr) {
+async fn talk(
+    upstream: Box<dyn Io>,
+    mut packets: mpsc::Receiver<Bytes>,
+    socket: &Datagrams,
+    (visitor, asked): (SocketAddr, Option<IpAddr>),
+) {
     let (mut from, mut to) = tokio::io::split(upstream);
     let last = std::sync::Mutex::new(Instant::now());
     let answered = AtomicBool::new(false);
@@ -312,7 +405,7 @@ async fn talk(upstream: Box<dyn Io>, mut packets: mpsc::Receiver<Bytes>, socket:
         while let Ok(packet) = read(&mut from).await {
             *last.lock().unwrap() = Instant::now();
             answered.store(true, Ordering::Relaxed);
-            let _ = socket.send_to(&packet, visitor).await;
+            let _ = socket.send(&packet, visitor, asked).await;
         }
     };
     let quiet = async {
@@ -477,14 +570,16 @@ mod tests {
     #[tokio::test]
     async fn a_visitor_gets_the_answers_to_what_they_sent() {
         let visitor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let public = listen_udp(0).unwrap();
+        let public = Datagrams::new(listen_udp(0).unwrap()).unwrap();
+        visitor.connect(("127.0.0.1", public.port)).await.unwrap();
+        visitor.send(b"hello").await.unwrap();
+        let mut buffer = vec![0; DATAGRAM];
+        let got = public.receive(&mut buffer).await.unwrap();
+        assert_eq!((&buffer[..got.len], got.addr.port()), (&b"hello"[..], visitor.local_addr().unwrap().port()));
+        assert_eq!(got.dst_ip.map(|ip| ip.to_canonical()), Some(Ipv4Addr::LOCALHOST.into()));
         let (near, mut far) = tokio::io::duplex(1024);
         let (sender, packets) = mpsc::channel(4);
-        let mut to = visitor.local_addr().unwrap();
-        if public.local_addr().unwrap().is_ipv6() {
-            to.set_ip(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into());
-        }
-        let talking = tokio::spawn(async move { talk(Box::new(near), packets, &public, to).await });
+        let talking = tokio::spawn(async move { talk(Box::new(near), packets, &public, (got.addr, got.dst_ip)).await });
         sender.send(Bytes::from_static(b"ping")).await.unwrap();
         assert_eq!(read(&mut far).await.unwrap(), b"ping");
         write(&mut far, b"pong").await.unwrap();

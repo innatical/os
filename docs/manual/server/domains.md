@@ -14,7 +14,7 @@ To put a service on the internet, you need a domain and an **entry**. An entry i
 
 **Use two entries if you can**, and list both addresses in DNS. Visitors then still get through when one is offline.
 
-An entry can run other services too. Turn on **Entry only** if you'd rather it didn't.
+An entry can run other services too. Turn on **Entry only** if you'd rather it didn't. A [witness](clusters.md#how-many-servers) can also be an entry.
 
 If you can't open ports, [use a tunnel](#without-opening-ports).
 
@@ -149,6 +149,24 @@ domains = ["api.example.com"]
 - The service should answer without TLS, because the entry takes care of encryption.
 - It needs an entry with open ports, because gRPC doesn't work through a tunnel.
 - Use a [command](deploy-file.md#health-checks) for its health check, because HTTP checks use HTTP/1.1.
+
+## Services with their own encryption
+
+Some services need to do the encryption themselves, like a mail server, or one that asks visitors for a certificate. With `protocol = "tls"`, the entry reads which domain a visitor wants and passes the connection on without opening it:
+
+```toml
+[services.vault]
+image = "ghcr.io/acme/vault:1.4"
+port = 8443
+protocol = "tls"
+domains = ["vault.example.com", "*.tenants.example.com"]
+```
+
+- The service brings its own certificate and renews it. innaticalOS doesn't make one.
+- A wildcard also covers deeper names here, like `a.b.tenants.example.com`.
+- Visitors on port 80 are sent to HTTPS.
+- The service gets whole domains, not paths. The entry can't see requests, so of the [visitor settings](visitors.md) only `allow`, `block` and `proxy` work.
+- It needs an entry with open ports.
 
 ## Other ports
 

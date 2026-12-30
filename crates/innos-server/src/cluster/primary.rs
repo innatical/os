@@ -75,9 +75,6 @@ impl Cluster {
             if shared.primary == Some(id) {
                 return Err(AppError::Api(StatusCode::CONFLICT, "server_primary"));
             }
-            if shared.traffic.entries.contains_key(&id) {
-                return Err(AppError::Api(StatusCode::CONFLICT, "server_entry"));
-            }
         }
         self.write(Command::SetWitness { node: id, witness }).await
     }

@@ -58,6 +58,12 @@ pub fn covers(pattern: &str, host: &str) -> bool {
         || (pattern.starts_with("*.") && wildcard_for(host).as_deref() == Some(pattern))
 }
 
+/// Like `covers`, but a wildcard also stands for several parts, as it does for services with their own encryption.
+pub fn covers_below(pattern: &str, host: &str) -> bool {
+    let below = |base: &str| host.strip_suffix(base).is_some_and(|rest| rest.len() > 1 && rest.ends_with('.'));
+    pattern == host || pattern.strip_prefix("*.").is_some_and(below)
+}
+
 /// The path services would see once they decode it, or nothing when they could disagree about it.
 pub fn clean(path: &str) -> Option<String> {
     let mut clean = String::with_capacity(path.len());

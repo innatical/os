@@ -532,13 +532,14 @@ pub async fn send_on(server: &Hosted, user: &User, to: &str) -> Result<Option<St
     Ok(Some(format!("https://{host}{ENTER}?pass={}&to={path}", signed(&key, &proof))))
 }
 
-/// Version 2 of the PROXY protocol: who's connecting, before anything they send.
-pub fn proxy_header(from: SocketAddr, to: SocketAddr) -> Vec<u8> {
+/// Version 2 of the PROXY protocol: who's connecting, before anything they send. Every datagram has its own.
+pub fn proxy_header(from: SocketAddr, to: SocketAddr, udp: bool) -> Vec<u8> {
     let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
     let (source, target) = (from.ip().to_canonical(), to.ip().to_canonical());
+    let kind = if udp { 2 } else { 1 };
     match (source, target) {
         (IpAddr::V4(source), IpAddr::V4(target)) => {
-            header.extend([0x11, 0, 12]);
+            header.extend([0x10 | kind, 0, 12]);
             header.extend(source.octets());
             header.extend(target.octets());
         }
@@ -547,7 +548,7 @@ pub fn proxy_header(from: SocketAddr, to: SocketAddr) -> Vec<u8> {
                 IpAddr::V4(ip) => ip.to_ipv6_mapped(),
                 IpAddr::V6(ip) => ip,
             };
-            header.extend([0x21, 0, 36]);
+            header.extend([0x20 | kind, 0, 36]);
             header.extend(six(source).octets());
             header.extend(six(target).octets());
         }
@@ -656,11 +657,13 @@ mod tests {
 
     #[test]
     fn says_who_connects() {
-        let header = proxy_header("203.0.113.7:4000".parse().unwrap(), "[::ffff:10.0.0.1]:25565".parse().unwrap());
+        let told = |udp| proxy_header("203.0.113.7:4000".parse().unwrap(), "[::ffff:10.0.0.1]:25565".parse().unwrap(), udp);
+        let header = told(false);
+        assert_eq!(told(true)[12..16], [0x21, 0x12, 0, 12]);
         assert_eq!(&header[12..16], [0x21, 0x11, 0, 12]);
         assert_eq!(&header[16..24], [203, 0, 113, 7, 10, 0, 0, 1]);
         assert_eq!(&header[24..], [4000_u16.to_be_bytes(), 25565_u16.to_be_bytes()].concat());
-        assert_eq!(proxy_header("[2001:db8::1]:1".parse().unwrap(), "[2001:db8::2]:2".parse().unwrap()).len(), 52);
+        assert_eq!(proxy_header("[2001:db8::1]:1".parse().unwrap(), "[2001:db8::2]:2".parse().unwrap(), false).len(), 52);
         assert!(sign_in_page("a.com", "/\"><script>", None, None).status() == StatusCode::UNAUTHORIZED);
     }
 }

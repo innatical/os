@@ -44,9 +44,6 @@ pub async fn set_up_entry(server: &Node, on: Option<u64>) -> Result<Entries> {
                 .await
                 .ok_or(AppError::Api(StatusCode::CONFLICT, "no_cluster"))?,
         };
-        if server.cluster.witnesses().await.contains(&node) {
-            return Err(AppError::Api(StatusCode::CONFLICT, "server_witness"));
-        }
         let entry = crate::cluster::EntryRole {
             ports: true,
             only: false,

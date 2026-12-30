@@ -297,9 +297,11 @@ impl Mesh {
                 let socket = listen_datagrams(gateway, had(service, *port, true)).await?;
                 let local = socket.local_addr()?.port();
                 let (stubs, name) = (self.stub_ips.clone(), service.clone());
-                let from_stub = move |ip| stubs.lock().unwrap().get(&name) == Some(&ip);
+                let from_stub = move |from: std::net::SocketAddr, _| {
+                    (stubs.lock().unwrap().get(&name) == Some(&from.ip())).then(Vec::new)
+                };
                 let to = crate::public::Copies { service: service.clone(), port: *port, near: true };
-                let task = tokio::spawn(crate::public::datagrams(server.clone(), to, socket, from_stub));
+                let task = tokio::spawn(crate::public::datagrams(server.clone(), to, crate::public::Datagrams::new(socket)?, from_stub));
                 self.listening.insert(key, Listening { service: service.clone(), gateway, local, task });
             }
         }

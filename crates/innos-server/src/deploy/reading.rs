@@ -49,6 +49,17 @@ pub const FEATURES: &[Feature] = &[
         used: |spec| spec.services.values().any(|s| s.h2c),
     },
     Feature {
+        name: "own-encryption",
+        used: |spec| spec.services.values().any(|s| s.sealed),
+    },
+    Feature {
+        name: "proxy-datagrams",
+        used: |spec| {
+            let mut told = spec.services.values().filter(|s| s.visitors.as_ref().is_some_and(|v| v.proxy));
+            told.any(|s| s.public.iter().any(|port| port.udp))
+        },
+    },
+    Feature {
         name: "paths",
         used: |spec| spec.routes().keys().any(|address| address.contains('/')),
     },

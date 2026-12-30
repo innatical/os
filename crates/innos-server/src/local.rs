@@ -57,6 +57,8 @@ fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
     #[cfg(target_os = "linux")]
     if !listen.ip().is_unspecified() {
         use std::os::fd::AsRawFd;
+        // Lets the entry have the port on every other address. Linux prefers the listener with the exact one.
+        socket.set_reuseport(true)?;
         let on: libc::c_int = 1;
         // Lets us bind the tailnet address before tailscaled puts it on tailscale0.
         let set = unsafe {
@@ -328,5 +330,36 @@ pub async fn serve_tailnet_services(served: TailnetServices) {
                 tracing::debug!(%error, "tailnet service visitor");
             }
         });
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn the_entry_and_the_tailnet_address_share_a_port() {
+        for tailnet_first in [false, true] {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let ours = || bind(SocketAddr::from(([127, 0, 0, 2], port))).unwrap();
+            let entry = || crate::entry::listen_with(port, true).unwrap();
+            let (ours, entry) = if tailnet_first {
+                let ours = ours();
+                (ours, entry())
+            } else {
+                let entry = entry();
+                (ours(), entry)
+            };
+            for _ in 0..20 {
+                for (ip, listener) in [("127.0.0.2", &ours), ("127.0.0.1", &entry)] {
+                    let _visitor = TcpStream::connect((ip, port)).await.unwrap();
+                    let accepted = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+                    let (socket, _) = accepted.expect("the other one got the visitor").unwrap();
+                    assert_eq!(socket.local_addr().unwrap().ip().to_canonical().to_string(), ip);
+                }
+            }
+            assert!(crate::entry::listen(port).is_err(), "nothing else shares it by accident");
+        }
     }
 }

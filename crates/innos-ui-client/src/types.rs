@@ -1710,6 +1710,9 @@ pub struct TrafficDomain {
     pub certificate: Option<Certificate>,
     #[serde(default)]
     pub through: Option<String>,
+    /// Whether the service does its own encryption.
+    #[serde(default)]
+    pub sealed: bool,
     #[serde(default)]
     pub problem: Option<String>,
     #[serde(default)]

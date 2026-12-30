@@ -294,6 +294,9 @@ impl TrafficPage {
         if let Some(problem) = &domain.problem {
             return (problem.clone(), false);
         }
+        if domain.sealed {
+            return ("Encrypted by the service itself".into(), true);
+        }
         if !needed || domain.through.as_deref() == Some("tunnel") {
             return ("Secured by Cloudflare".into(), true);
         }

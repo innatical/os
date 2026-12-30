@@ -351,7 +351,10 @@ fn hosting(
         node.clone(),
         innos_server::provision::Provision {
             tailscale_auth_key: config.tailscale_auth_key.clone(),
-            entry: config.entry && !config.witness,
+            entry: (config.entry || config.entry_ports).then_some(innos_server::cluster::EntryRole {
+                ports: config.entry_ports,
+                only: false,
+            }),
             backups: config.backups.clone(),
             alert_webhook: config.alert_webhook.clone(),
             secrets: config.secrets.clone(),

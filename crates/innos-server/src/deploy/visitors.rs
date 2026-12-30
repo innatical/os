@@ -159,7 +159,8 @@ fn redirect_problem(from: &str, to: &str) -> Option<String> {
 }
 
 impl RawVisitors {
-    pub fn check(self, domains: &[String], public: bool, tcp: bool, problem: &mut impl FnMut(&str)) -> Visitors {
+    /// With `sealed`, the service does its own encryption, so nobody else sees its requests.
+    pub fn check(self, domains: &[String], public: bool, sealed: bool, problem: &mut impl FnMut(&str)) -> Visitors {
         let limit = self.limit.as_deref().and_then(|text| {
             let found = Limit::read(text);
             if found.is_none() {
@@ -211,8 +212,11 @@ impl RawVisitors {
         if web && domains.is_empty() {
             problem("limit, sign_in, sticky, headers and redirects are for people who come in through a domain, so list one in domains.");
         }
-        if self.proxy && !tcp {
-            problem("proxy tells the service who connects to its public ports, so list a TCP port in public.");
+        if web && sealed {
+            problem("With protocol = \"tls\" the entry can't read requests, so limit, sign_in, sticky, headers and redirects don't work.");
+        }
+        if self.proxy && !public && !sealed {
+            problem("proxy tells the service who connects to its public ports, so list one in public. Other services find the visitor's address in X-Forwarded-For.");
         }
         if domains.is_empty() && !public && !(allow.is_empty() && block.is_empty()) {
             problem("allow and block are for people who come in through a domain or a public port. Use reached_by for other services.");

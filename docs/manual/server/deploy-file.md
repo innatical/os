@@ -66,7 +66,7 @@ Services reach each other by name, so another service finds this one at `api.inn
 | `visitors` | [Limits, address lists, sign-in, staying on one copy, headers and redirects](visitors.md) for people who come in from outside |
 | `dns` | [Keeps those domains' DNS records](domains.md#letting-innaticalos-look-after-dns) |
 | `certificate` | [Your own certificate](domains.md#using-your-own-certificate) for those domains |
-| `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc) |
+| `protocol` | Set it to `"h2c"` for [gRPC](domains.md#http2-and-grpc), or to `"tls"` if the service [does its own encryption](domains.md#services-with-their-own-encryption) |
 | `tunnel` | [Publishes those domains through Cloudflare](domains.md#without-opening-ports) |
 | `databases` | The [databases](databases.md) it can use |
 | `reached_by` | The only services that may connect to it |

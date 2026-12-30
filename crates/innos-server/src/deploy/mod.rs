@@ -150,6 +150,9 @@ pub struct ServiceSpec {
     pub provider: Option<String>,
     #[serde(default)]
     pub h2c: bool,
+    /// Whether it does its own encryption, so entries pass its connections on as they are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public: Vec<crate::public::PublicPort>,
     #[serde(default)]
@@ -398,6 +401,10 @@ impl Spec {
         self.on_host(host).any(|(_, service)| service.certificate.is_some())
     }
 
+    pub fn is_sealed(&self, host: &str) -> bool {
+        self.on_host(host).any(|(_, service)| service.sealed)
+    }
+
     pub fn tunnel_for<'a>(&'a self, host: &'a str) -> Option<&'a str> {
         self.on_host(host)
             .find(|(_, service)| service.tunnel.is_some())
@@ -447,9 +454,12 @@ impl Spec {
             let Some(project) = project else {
                 continue;
             };
-            let clash = used.iter().find(|(other, owner, _)| {
-                *owner != Some(*project)
-                    && (address::covers(other, host) || address::covers(host, other))
+            let covers = |name: &str, pattern: &str, host: &str| match self.services[name].sealed {
+                true => address::covers_below(pattern, host),
+                false => address::covers(pattern, host),
+            };
+            let clash = used.iter().find(|(other, owner, by)| {
+                *owner != Some(*project) && (covers(by, other, host) || covers(name, host, other))
             });
             if let Some((other, owner, _)) = clash
                 && !self.may_share(project, host)
@@ -1365,6 +1375,18 @@ pub fn parse_toml(text: &str) -> Result<Spec, Vec<Problem>> {
             }
         }
     }
+    for (name, service) in services.iter().filter(|(_, service)| service.sealed) {
+        for domain in &service.domains {
+            let shares = |other: &&String| address::host(other) == domain && *other != domain;
+            let other = services.iter().find(|(_, other)| other.domains.iter().any(|d| shares(&d)));
+            if let Some((other, _)) = other {
+                problems.push(Problem::service(
+                    name,
+                    format!("{other} has a path on {domain}, but with protocol = \"tls\" one service gets the whole domain."),
+                ));
+            }
+        }
+    }
     let servers = file
         .servers
         .and_then(|raw| match crate::autoscale::check(raw) {
@@ -1827,23 +1849,36 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
     if certificate.is_some() && tunnel.is_some() {
         problem("Cloudflare brings the certificate for a tunnel, so leave out certificate.");
     }
-    let h2c = match raw.protocol.as_deref() {
-        None | Some("http") => false,
-        Some("h2c") => {
+    let (h2c, sealed) = match raw.protocol.as_deref() {
+        None | Some("http") => (false, false),
+        Some(protocol @ ("h2c" | "tls")) => {
             if !matches!(source, Some(Source::Container(_))) {
                 problem("Only your own services can set a protocol.");
             }
-            true
+            (protocol == "h2c", protocol == "tls")
         }
         Some(_) => {
-            problem("Set protocol to \"h2c\" for gRPC and other HTTP/2 services, or leave it out.");
-            false
+            problem("Set protocol to \"h2c\" for gRPC and other HTTP/2 services, \"tls\" for a service that does its own encryption, or leave it out.");
+            (false, false)
         }
     };
-    let public_tcp = public.iter().any(|port| !port.udp);
+    if sealed {
+        if domains.is_empty() {
+            problem("protocol = \"tls\" is for a service with a domain, so list one in domains. Public ports are always passed on as they are.");
+        }
+        if domains.iter().any(|domain| domain.contains('/')) {
+            problem("With protocol = \"tls\" the entry can't see paths, so list whole domains.");
+        }
+        if tunnel.is_some() || certificate.is_some() {
+            problem("With protocol = \"tls\" the service brings its own encryption, so leave out tunnel and certificate.");
+        }
+        if raw.rollout.is_some() {
+            problem("With protocol = \"tls\" the entry can't see how requests go, so leave out rollout.");
+        }
+    }
     let visitors = raw
         .visitors
-        .map(|raw| raw.check(&domains, !public.is_empty(), public_tcp, &mut problem));
+        .map(|raw| raw.check(&domains, !public.is_empty(), sealed, &mut problem));
     if visitors.as_ref().is_some_and(|v| v.sticky) && scale.as_ref().is_some_and(|scale| scale.min == 0) {
         problem("A service with min = 0 can't be sticky, since the copy a visitor had is gone after a quiet spell.");
     }
@@ -1907,6 +1942,7 @@ fn check(name: &str, raw: RawService) -> Result<ServiceSpec, Vec<Problem>> {
             disks,
             provider,
             h2c,
+            sealed,
             public,
             every,
             reaches,
@@ -3150,6 +3186,35 @@ mod tests {
         assert_eq!(read("image = \"web\"\nprotocol = \"h2c\"").ok(), Some(true));
         assert!(read("image = \"web\"\nprotocol = \"grpc\"").is_err());
         assert!(read("from = \"store:wiki\"\nprotocol = \"h2c\"").is_err());
+    }
+
+    #[test]
+    fn services_can_do_their_own_encryption() {
+        let read = |more: &str| {
+            parse_toml(&format!(
+                "[services.mail]\nimage = \"mail\"\nport = 8443\nprotocol = \"tls\"\n{more}\n\
+                 [services.web]\nimage = \"web\"\nport = 80\ndomains = [\"example.com/api\"]"
+            ))
+        };
+        let spec = read("domains = [\"*.mail.example.com\"]\nvisitors = { proxy = true, block = [\"203.0.113.7\"] }").unwrap();
+        assert!(spec.services["mail"].sealed && !spec.services["web"].sealed);
+        assert!(spec.is_sealed("*.mail.example.com") && !spec.is_sealed("example.com"));
+        assert!(reading::needs(&spec).contains("own-encryption"));
+        for (more, says) in [
+            ("", "list one in domains"),
+            ("domains = [\"example.com\"]", "web has a path"),
+            ("domains = [\"a.example.com/x\"]", "can't see paths"),
+            ("domains = [\"a.example.com\"]\ntunnel = \"${TOKEN}\"", "leave out tunnel"),
+            ("domains = [\"a.example.com\"]\ncertificate = \"${CERTIFICATE}\"", "leave out tunnel and certificate"),
+            ("domains = [\"a.example.com\"]\nvisitors = { limit = \"5/s\" }", "can't read requests"),
+        ] {
+            let problems = read(more).unwrap_err();
+            assert!(problems.iter().any(|p| p.message.contains(says)), "{more}: {problems:?}");
+        }
+        assert!(address::covers_below("*.example.com", "a.b.example.com"));
+        assert!(address::covers_below("*.example.com", "a.example.com"));
+        assert!(!address::covers_below("*.example.com", "example.com"));
+        assert!(!address::covers_below("*.example.com", "a.badexample.com"));
     }
 
     #[test]

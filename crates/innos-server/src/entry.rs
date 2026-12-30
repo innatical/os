@@ -29,13 +29,13 @@ use instant_acme::{
 use rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
-    server::{ClientHello, ResolvesServerCert},
+    server::{Acceptor, ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Serialize;
 use socket2::{Domain, Socket, Type};
-use tokio::{net::TcpListener, task::JoinHandle, time::sleep};
+use tokio::{net::{TcpListener, TcpStream}, task::JoinHandle, time::sleep};
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
@@ -67,7 +67,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 const LOOK_FOR: Duration = Duration::from_secs(3);
 const RECORDS_SETTLE: Duration = Duration::from_secs(60);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const FIRST_WORDS: Duration = Duration::from_secs(10);
 const FIRST_REQUEST: Duration = Duration::from_secs(30);
+const MAX_HELLO: usize = 32 * 1024;
 const PING_EVERY: Duration = Duration::from_secs(20);
 const MAX_STREAMS: u32 = 128;
 const MAX_RESETS: usize = 20;
@@ -89,6 +91,7 @@ struct Route {
     port: Option<u16>,
     server: Option<u64>,
     h2c: bool,
+    sealed: bool,
     next: Option<(Split, Option<u16>)>,
 }
 
@@ -260,6 +263,22 @@ impl Front {
             .ok_or(StatusCode::NOT_FOUND)
     }
 
+    /// The service that does the encryption for a host itself. Its wildcards go as deep as they need to.
+    fn sealed(&self, host: &str) -> Option<Route> {
+        let routes = self.routes.read().unwrap();
+        let whole = |paths: &Paths| paths.get("").filter(|route| route.sealed).cloned();
+        if let Some(paths) = by_host(host, |name| routes.get(name)) {
+            return whole(paths);
+        }
+        let above = std::iter::successors(Some(host), |name| name.split_once('.').map(|(_, rest)| rest));
+        above.skip(1).find_map(|name| routes.get(&format!("*.{name}")).and_then(whole))
+    }
+
+    fn seals_any(&self) -> bool {
+        let routes = self.routes.read().unwrap();
+        routes.values().flat_map(BTreeMap::values).any(|route| route.sealed)
+    }
+
     pub(crate) fn point(&self, hosts: &BTreeSet<String>) {
         let mut pointed = self.pointed.lock().unwrap();
         pointed.retain(|host, _| hosts.contains(host));
@@ -429,6 +448,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
             port: Some(site.port),
             server: Some(site.server),
             h2c: false,
+            sealed: false,
             next: None,
         };
         let paths = routes.entry(domain.clone()).or_default();
@@ -440,6 +460,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
             declared.or_else(|| port_for(state.ports.get(service)))
         };
         let h2c = spec.services.get(&service).is_some_and(|a| a.h2c);
+        let sealed = spec.services.get(&service).is_some_and(|a| a.sealed);
         let split = spec.rollouts.splits.get(&service).cloned();
         let route = Route {
             port: port_of(&service),
@@ -447,6 +468,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
             service,
             server: None,
             h2c,
+            sealed,
         };
         let (host, path) = address::split(&domain);
         let paths = routes.entry(host.to_owned()).or_default();
@@ -454,7 +476,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     }
     let domains: Vec<String> = routes
         .keys()
-        .filter(|host| spec.tunnel_for(host).is_none() && !spec.brings_certificate(host))
+        .filter(|host| spec.tunnel_for(host).is_none() && !spec.brings_certificate(host) && !spec.is_sealed(host))
         .chain(&spec.identity)
         .cloned()
         .collect();
@@ -485,7 +507,7 @@ async fn tick(server: &Node, front: &Arc<Front>, listeners: &mut Listeners) -> R
     let public = role.is_some_and(|r| r.ports);
     if public && listeners.public.is_empty() {
         let (http, https) = ports();
-        match (listen(http), listen(https)) {
+        match (listen(http), listen_with(https, true)) {
             (Ok(plain), Ok(secure)) => {
                 listeners.public.push(tokio::spawn(accept(
                     server.clone(),
@@ -643,12 +665,18 @@ enum Kind {
 }
 
 pub(crate) fn listen(port: u16) -> std::io::Result<TcpListener> {
+    listen_with(port, false)
+}
+
+/// With `shared`, the control panel can have the same port on the tailnet address.
+pub(crate) fn listen_with(port: u16, shared: bool) -> std::io::Result<TcpListener> {
     let bind = |domain, address: SocketAddr| {
         let socket = Socket::new(domain, Type::STREAM, None)?;
         if domain == Domain::IPV6 {
             socket.set_only_v6(false)?;
         }
         socket.set_reuse_address(true)?;
+        socket.set_reuse_port(shared)?;
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
         socket.listen(1024)?;
@@ -672,8 +700,17 @@ async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Ki
         let (server, front, acceptor) = (server.clone(), front.clone(), acceptor.clone());
         tokio::spawn(async move {
             if kind == Kind::Secure {
+                if front.seals_any() {
+                    let Ok(name) = tokio::time::timeout(FIRST_WORDS, asked_for(&socket)).await else {
+                        return;
+                    };
+                    if let Some(route) = name.and_then(|name| front.sealed(&name)) {
+                        pass_on(&server, &front, &route, socket, client).await;
+                        return;
+                    }
+                }
                 let Ok(Ok(stream)) =
-                    tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await
+                    tokio::time::timeout(FIRST_WORDS, acceptor.accept(socket)).await
                 else {
                     return;
                 };
@@ -686,6 +723,50 @@ async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Ki
                 serve(server, front, socket, client, kind).await;
             }
         });
+    }
+}
+
+/// The host a visitor names before the encryption starts, without taking anything off the connection.
+async fn asked_for(socket: &TcpStream) -> Option<String> {
+    let mut seen = vec![0; MAX_HELLO];
+    let mut had = 0;
+    loop {
+        let length = socket.peek(&mut seen).await.ok()?;
+        if length == 0 {
+            return None;
+        }
+        if length > had {
+            had = length;
+            let mut acceptor = Acceptor::default();
+            let mut rest = &seen[..length];
+            while !rest.is_empty() {
+                acceptor.read_tls(&mut rest).ok()?;
+                if let Some(accepted) = acceptor.accept().ok()? {
+                    return accepted.client_hello().server_name().map(str::to_ascii_lowercase);
+                }
+            }
+        }
+        if length == seen.len() {
+            return None;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn pass_on(server: &Hosted, front: &Front, route: &Route, mut socket: TcpStream, client: SocketAddr) {
+    let service = &route.service;
+    let (Some(port), true) = (route.port, front.door.lets_in(service, client.ip())) else {
+        return;
+    };
+    let first = match (front.door.sends_proxy(service), socket.local_addr()) {
+        (true, Ok(here)) => visitors::proxy_header(client, here, false),
+        _ => Vec::new(),
+    };
+    crate::public::keep_open(&socket);
+    front.hit(service, Instant::now());
+    let turn = front.turn(service);
+    if let Err(error) = mesh::pass(server, service, port, &mut socket, &turn, &first).await {
+        tracing::debug!(%error, service, "a connection with its own encryption");
     }
 }
 
@@ -832,6 +913,15 @@ fn host_of(request: &Request<Incoming>) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
+fn to_https(host: &str, uri: &Uri) -> Response<Body> {
+    let target = uri.path_and_query().map_or("/", |p| p.as_str());
+    Response::builder()
+        .status(StatusCode::PERMANENT_REDIRECT)
+        .header(header::LOCATION, format!("https://{host}{target}"))
+        .body(Body::empty())
+        .unwrap_or_default()
+}
+
 async fn handle(
     server: &Hosted,
     front: &Front,
@@ -855,14 +945,22 @@ async fn handle(
             return page(StatusCode::OK, &mark);
         }
         let traffic = server.cluster.traffic_state().await.unwrap_or_default();
-        return match traffic.challenges.get(token) {
-            Some(value) => page(StatusCode::OK, value),
-            None => page(StatusCode::NOT_FOUND, "Unknown challenge"),
-        };
+        if let Some(value) = traffic.challenges.get(token) {
+            return page(StatusCode::OK, value);
+        }
+        if host_of(&request).is_none_or(|host| front.sealed(&host).is_none()) {
+            return page(StatusCode::NOT_FOUND, "Unknown challenge");
+        }
     }
     let Some(host) = host_of(&request) else {
         return page(StatusCode::BAD_REQUEST, "No host");
     };
+    if front.sealed(&host).is_some() {
+        return match kind {
+            Kind::Plain => to_https(&host, request.uri()),
+            _ => page(StatusCode::MISDIRECTED_REQUEST, &format!("{host} needs a connection of its own.")),
+        };
+    }
     if kind != Kind::Plain
         && let Some(identity) = front.identity.read().unwrap().as_ref().filter(|identity| identity.domain == host)
     {
@@ -883,16 +981,7 @@ async fn handle(
         Err(status) => return page(status, &format!("There's no service at {host}.")),
     };
     if kind == Kind::Plain && front.has_cert(&host) {
-        let target = request
-            .uri()
-            .path_and_query()
-            .map_or("/", |p| p.as_str())
-            .to_owned();
-        return Response::builder()
-            .status(StatusCode::PERMANENT_REDIRECT)
-            .header(header::LOCATION, format!("https://{host}{target}"))
-            .body(Body::empty())
-            .unwrap_or_default();
+        return to_https(&host, request.uri());
     }
     let peer = client.ip().to_canonical();
     let (visitor, cloudflare) = visitor(kind, &front.cloudflare, peer, request.headers());
@@ -1654,6 +1743,7 @@ mod tests {
             port: Some(80),
             server: None,
             h2c: false,
+            sealed: false,
             next: Some((split, Some(8080))),
         };
         let sent: Vec<Route> = (0..=255u8).map(|n| route.clone().for_visitor([10, 0, 0, n].into())).collect();
@@ -1702,6 +1792,7 @@ mod tests {
             port: Some(80),
             server: None,
             h2c: false,
+            sealed: service == "vault",
             next: None,
         };
         let paths = |services: &[(&str, &str)]| -> Paths {
@@ -1723,6 +1814,56 @@ mod tests {
         assert_eq!(at("app.example.com", "/api").as_deref(), Ok("api"));
         assert_eq!(at("app.example.com", "/"), Err(StatusCode::NOT_FOUND));
         assert_eq!(at("a.b.example.com", "/"), Err(StatusCode::NOT_FOUND));
+
+        let sealed = |host| front.sealed(host).map(|route| route.service);
+        assert!(!front.seals_any() && sealed("example.com").is_none());
+        let vault = [("*.vault.test".to_owned(), paths(&[("", "vault")])), ("web.vault.test".to_owned(), paths(&[("", "web")]))];
+        front.routes.write().unwrap().extend(vault);
+        assert!(front.seals_any());
+        for host in ["a.vault.test", "a.b.vault.test", "a.b.c.vault.test", "x.web.vault.test"] {
+            assert_eq!(sealed(host).as_deref(), Some("vault"), "{host}");
+        }
+        for host in ["vault.test", "web.vault.test", "a.example.com", "a.b.example.com", "badvault.test"] {
+            assert_eq!(sealed(host), None, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_the_host_and_leaves_the_connection_alone() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut hello = Vec::new();
+        let name = "Mail.Example.com".try_into().unwrap();
+        rustls::ClientConnection::new(Arc::new(config), name).unwrap().write_tls(&mut hello).unwrap();
+        let listener = listen(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open = || TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+
+        let mut visitor = open().await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (start, rest) = hello.split_at(60);
+        visitor.write_all(start).await.unwrap();
+        let (found, ()) = tokio::join!(asked_for(&socket), async {
+            sleep(Duration::from_millis(50)).await;
+            visitor.write_all(rest).await.unwrap();
+        });
+        assert_eq!(found.as_deref(), Some("mail.example.com"));
+        let mut left = vec![0; hello.len()];
+        socket.read_exact(&mut left).await.unwrap();
+        assert_eq!(left, hello);
+
+        let mut visitor = open().await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        visitor.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert_eq!(asked_for(&socket).await, None);
+        drop(open().await.unwrap());
+        let (socket, _) = listener.accept().await.unwrap();
+        assert_eq!(asked_for(&socket).await, None);
     }
 
     #[test]

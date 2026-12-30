@@ -110,16 +110,17 @@ scenarios, scenario = suite()
 
 
 def bed(layout):
-    return {"env": {"INNOS_ACME_DIRECTORY": "https://pebble:14000/dir", "SSL_CERT_FILE": "/etc/innos/test-ca.pem",
+    return {"extra": {"witness": {"entry_ports": True}},
+            "env": {"INNOS_ACME_DIRECTORY": "https://pebble:14000/dir", "SSL_CERT_FILE": "/etc/innos/test-ca.pem",
                     "INNOS_CLOUDFLARE_API": "http://cloudflare:8080", "INNOS_PUBLIC_ADDRESS": "203.0.113.7,2001:db8::7"},
             "files": {"etc/innos/test-ca.pem": authority()}}
 
 
 def authority():
     docker("rm", "-f", "innos-e2e-ca", check=False)
-    docker("create", "--name", "innos-e2e-ca", PEBBLE)
-    packed = subprocess.run(["docker", "cp", "innos-e2e-ca:/test/certs/pebble.minica.pem", "-"], capture_output=True, check=True).stdout
-    docker("rm", "-f", "innos-e2e-ca")
+    made = docker("create", PEBBLE).stdout.strip()
+    packed = subprocess.run(["docker", "cp", f"{made}:/test/certs/pebble.minica.pem", "-"], capture_output=True, check=True).stdout
+    docker("rm", "-f", made)
     with tarfile.open(fileobj=io.BytesIO(packed)) as tar:
         return tar.extractfile(tar.getmembers()[0]).read().decode()
 
@@ -789,6 +790,83 @@ def own_certificate(b):
     until("it to be shown", lambda: not shown()["problem"] and shown()["certificate"]["own"], 60)
     put(certificate_from("second", host))
     until("the new certificate", lambda: "issuer: CN=second" in served(), 90)
+
+
+VAULT = '''
+import os, socket, socketserver, ssl, threading
+def told(header):
+    assert header[:12] == b"\\r\\n\\r\\n\\0\\r\\nQUIT\\n", header
+    return socket.inet_ntoa(header[16:20])
+class Vault(socketserver.BaseRequestHandler):
+    def handle(self):
+        who = told(self.request.recv(28, socket.MSG_WAITALL))
+        with context.wrap_socket(self.request, server_side=True) as visitor:
+            visitor.recv(65536)
+            text = f"vault {who}".encode()
+            visitor.sendall(b"HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Length: %d\\r\\n\\r\\n%s" % (len(text), text))
+open("/tmp/pem", "w").write(PEM)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("/tmp/pem")
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+threading.Thread(target=socketserver.ThreadingTCPServer(("", 8443), Vault).serve_forever, daemon=True).start()
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("", 7001))
+while True:
+    data, who = udp.recvfrom(65535)
+    udp.sendto(f"{told(data)} {data[28:].decode()}".encode(), who)
+'''
+KNOCK = '''
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+s.connect((sys.argv[1], 2720))
+for text in ("knock 0", "knock 1", "x" * 4000):
+    s.send(text.encode())
+    print(s.getsockname()[0], s.recv(65535).decode())
+'''
+
+
+@scenario("a service does its own encryption, and hears who's there through a witness")
+def sealed(b):
+    entry = b.witness if b.layout.witness else b.workers[0]
+    certificate = certificate_from("vault", "vault.example.test")
+    source = lambda rules="": web(extra='domains = ["shop.example.test"]') + web("api", text="api", extra='domains = ["api.example.test"]') + f"""
+[services.vault]
+image = "{PYTHON}"
+command = ["python3", "-Iuc", {json.dumps(f"PEM = {certificate!r}" + VAULT)}]
+port = 8443
+background = true
+init = true
+protocol = "tls"
+domains = ["*.vault.example.test"]
+public = ["2720:7001/udp"]
+reached_by = []
+[services.vault.visitors]
+proxy = true
+{rules}
+"""
+    b.deploy(source())
+    for host in ("a.vault.example.test", "a.b.vault.example.test"):
+        shown = until(f"{host} to answer", lambda: "200" in (out := curl(entry, host, "/", "https", "-v")) and out, 90)
+        check(re.search(r"^vault \d+\.\d+\.\d+\.\d+$", shown, re.M) and "issuer: CN=vault" in shown, f"{host} got {shown}")
+        out = curl(entry, host, "/a?b=c", "http").split()
+        check(out[-2:] == ["308", f"https://{host}/a?b=c"], f"plain HTTP got {out}")
+    until("the other sites to answer on the same port", lambda: curl(entry, "shop.example.test").split() == ["hello", "200"], 120)
+    view = next(d for d in b.view()["traffic"]["domains"] if d["service"] == "vault")
+    check(view["sealed"] and not view["certificate"], f"it shows {view}")
+
+    also = address(entry).rpartition(".")[0] + ".250"
+    entry.sh(f"ip address add {also}/32 dev eth0")
+    knock = lambda at: docker("run", "--rm", "--network", b.network, PYTHON, "python3", "-Iuc", KNOCK, at, check=False).stdout.splitlines()
+    for at in (address(entry), also):
+        said = until(f"datagrams to {at} to be answered", lambda: len(out := knock(at)) == 3 and out, 60)
+        for sent, line in zip(("knock 0", "knock 1", "x" * 4000), said):
+            me, told, text = line.split(" ", 2)
+            check(me == told and text == sent, f"the service was told {line[:80]}")
+    if b.layout.witness:
+        check(not entry.containers("vault", all=True), "the witness runs the service")
+    b.deploy(source('block = ["0.0.0.0/0"]'))
+    until("visitors to be turned away", lambda: "200" not in curl(entry, "a.vault.example.test") and not knock(also), 60)
 
 
 def unpacked(part):

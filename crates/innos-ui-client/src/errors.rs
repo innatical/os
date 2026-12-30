@@ -213,7 +213,7 @@ pub fn message(code: &str) -> Option<&'static str> {
             "The cluster made that server to handle extra load and removes it when it's idle, so it can't be the primary or a witness."
         }
         "server_witness" => {
-            "That server is a witness, so it can't be the primary or take public traffic. Let it run services first."
+            "That server is a witness, so it can't be the primary. Let it run services first."
         }
         "invalid_zone" => {
             "A zone is a short name with letters, numbers, dots, dashes and underscores, like home or eu-west-1a."
@@ -222,9 +222,6 @@ pub fn message(code: &str) -> Option<&'static str> {
             "Labels are short names and values with letters, numbers, dots, dashes and underscores, like ssd=true. The zone is set on its own, and the processor can't be changed."
         }
         "server_primary" =>"That's the primary server. Make another server primary first, or unset it.",
-        "server_entry" => {
-            "That server takes the cluster's public traffic. Move that to another server first."
-        }
         "no_one_to_hand_over" => {
             "No other server is online to take over, so this one can't leave yet."
         }

@@ -40,7 +40,7 @@ use innos::{
     store::{Mode, Store, User},
 };
 
-use crate::{people, store::Link, tailscale::Snapshot, visits};
+use crate::{people, store::Link, tailscale::Snapshot, visits, web_app};
 
 const VISIT: &str = "__Host-innos_visit";
 const LOGIN: &str = "__Host-innos_login";
@@ -402,6 +402,9 @@ impl Gate {
             return self.enter(&ask, host).await;
         }
         if service.is_none() && ask.method == Method::GET {
+            if let Some(icon) = web_app::icon(&ask.method, ask.uri.path()) {
+                return Ok(icon);
+            }
             match ask.uri.path() {
                 CONFIRM => return self.sign_in(&ask, host, &link, None, via),
                 CONFIRMED => return Ok(served("text/html; charset=utf-8", CONFIRMED_PAGE)),
@@ -492,6 +495,7 @@ impl Gate {
                 }
                 Ok(response)
             }
+            None if ask.method == Method::GET && ask.uri.path() == web_app::MANIFEST => Ok(web_app::manifest()),
             None if via != Via::Relay
                 || ask.uri.path().starts_with("/api/")
                 || (self.desktop_local && ask.uri.path().starts_with("/desktop/")) =>

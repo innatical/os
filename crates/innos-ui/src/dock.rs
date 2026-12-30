@@ -9,9 +9,9 @@ use web_time::Instant;
 
 use gpui::{
     canvas, div, img, prelude::FluentBuilder, px, relative, AnimationExt, AnyElement, App, AppContext,
-    Bounds, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement,
+    Bounds, Context, ElementId, Entity, FocusHandle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window,
+    StatefulInteractiveElement, Styled, TextInputAction, WeakEntity, Window,
 };
 
 use innos_desktop_protocol::{Backdrop, Pin};
@@ -26,7 +26,9 @@ use crate::{
     loose::Folder,
     menu::{item, Item},
     motion::{self, Change},
+    screen::Screen,
     theme::{IconPack, Theme},
+    typing::Typing,
 };
 
 #[derive(Clone, Debug)]
@@ -174,6 +176,9 @@ type SpotsHandler = Rc<dyn Fn(Vec<(SharedString, Bounds<Pixels>)>, &mut App)>;
 
 pub struct Dock {
     state: DockState,
+    typing: Option<Entity<Typing>>,
+    /// How many apps are in each row of the search panel.
+    columns: usize,
     on: Handler,
     hidden: Change<bool>,
     front: Change<Option<usize>>,
@@ -209,10 +214,15 @@ const LIFT: f32 = 8.0;
 const SEARCH_WIDTH: f32 = 344.0;
 const INSTALL_WIDTH: f32 = 188.0;
 const BLUR: f32 = 40.0;
-const COMPACT: f32 = 640.0;
 const COLUMNS: usize = 5;
 const PANEL_WIDTH: f32 = 544.0;
 const PANEL_HEIGHT: f32 = 480.0;
+
+/// How tall a panel over the dock can be: less than `most` on a short screen, or above a keyboard.
+fn panel_height(most: f32, screen: &Screen) -> f32 {
+    let room = f32::from(screen.open().size.height);
+    most.min(screen.height * 0.7).min(room - HEIGHT - LIFT * 2.0 - crate::wm::TOP).max(0.0)
+}
 
 /// How big each of `count` buttons is, shrinking so a full dock still fits a screen `width` wide.
 fn button_size(width: f32, count: usize, install: bool) -> f32 {
@@ -319,6 +329,7 @@ impl Dock {
     pub fn new(state: DockState, on: impl Fn(DockEvent, &mut Window, &mut App) + 'static) -> Self {
         Self {
             state,
+            columns: COLUMNS,
             on: Rc::new(on),
             hidden: Change::default(),
             front: Change::default(),
@@ -329,6 +340,7 @@ impl Dock {
             bounds: Rc::default(),
             nav_bounds: Rc::default(),
             focus: None,
+            typing: None,
             query: String::new(),
             active: 0,
             was_active: false,
@@ -432,14 +444,14 @@ impl Dock {
             }
             "down" => {
                 if grid {
-                    COLUMNS as isize
+                    self.columns as isize
                 } else {
                     1
                 }
             }
             "up" => {
                 if grid {
-                    -(COLUMNS as isize)
+                    -(self.columns as isize)
                 } else {
                     -1
                 }
@@ -471,12 +483,20 @@ impl Dock {
             keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt;
         if let (false, Some(text)) = (modified, keystroke.key_char.as_ref()) {
             if text.chars().all(|c| !c.is_control()) {
-                self.query.push_str(text);
-                self.active = 0;
-                cx.notify();
+                self.type_text(0, text, cx);
+                cx.stop_propagation();
             }
         }
         None
+    }
+
+    fn type_text(&mut self, deleted: usize, text: &str, cx: &mut Context<Self>) {
+        for _ in 0..deleted {
+            self.query.pop();
+        }
+        self.query.push_str(text);
+        self.active = 0;
+        cx.notify();
     }
 
     fn report_bounds(&self) -> impl Fn(usize, Option<Bounds<Pixels>>, &mut App) + 'static {
@@ -520,9 +540,15 @@ impl Dock {
                 .line_height(px(24.))
                 .text_color(theme.mist)
                 .cursor_text()
+                .relative()
+                .children(
+                    self.typing.as_ref().zip(self.focus.as_ref()).filter(|_| searching).map(|(t, f)| Typing::area(t, f)),
+                )
                 .on_click(move |_, window, cx| {
                     if !searching {
-                        on(DockEvent::Search, window, cx)
+                        on(DockEvent::Search, window, cx);
+                        // A phone only opens its keyboard during the tap, before the search has been drawn.
+                        window.request_virtual_keyboard();
                     }
                 })
                 .child(
@@ -547,7 +573,7 @@ impl Dock {
                             el.child(div().ml(px(1.)).w(px(1.)).h(px(22.)).bg(theme.foreground))
                         }),
                 )
-                .when(width >= SEARCH_WIDTH, |el| {
+                .when(width >= SEARCH_WIDTH && self.columns == COLUMNS, |el| {
                     el.child(
                         div()
                             .flex_none()
@@ -571,9 +597,9 @@ impl Dock {
         window: &Window,
         cx: &mut App,
     ) -> AnyElement {
-        let viewport = window.viewport_size();
-        let width = PANEL_WIDTH.min(f32::from(viewport.width) - 32.0);
-        let height = PANEL_HEIGHT.min(f32::from(viewport.height) * 0.7);
+        let screen = Screen::of(window);
+        let width = PANEL_WIDTH.min(screen.across() - 32.0);
+        let height = panel_height(PANEL_HEIGHT, &screen);
         let found = self.found();
         let grid = self.query.trim().is_empty();
         let mut list = div()
@@ -588,7 +614,7 @@ impl Dock {
         } else {
             list.flex_col()
         };
-        let cell = ((width - 2.0 - 24.0 - 4.0 * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor();
+        let cell = ((width - 2.0 - 24.0 - 4.0 * (self.columns as f32 - 1.0)) / self.columns as f32).floor();
         let size = if grid { GRID_ICON.min(cell - 8.0) } else { ITEM_ICON };
         for (n, item) in found.iter().enumerate() {
             let on = self.on.clone();
@@ -717,9 +743,9 @@ impl Dock {
         window: &Window,
         cx: &mut App,
     ) -> AnyElement {
-        let viewport = window.viewport_size();
-        let width = crate::clipboard::WIDTH.min(f32::from(viewport.width) - 32.0);
-        let height = crate::clipboard::HEIGHT.min(f32::from(viewport.height) * 0.7);
+        let screen = Screen::of(window);
+        let width = crate::clipboard::WIDTH.min(screen.across() - 32.0);
+        let height = panel_height(crate::clipboard::HEIGHT, &screen);
         let content = crate::clipboard::body(
             crate::clipboard::Body {
                 panel: &self.clip,
@@ -1011,6 +1037,16 @@ impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        if self.typing.is_none() {
+            let this = cx.entity().downgrade();
+            self.typing = Some(Typing::new(
+                TextInputAction::Go,
+                move |deleted, text, _, cx| {
+                    let _ = this.update(cx, |dock, cx| dock.type_text(deleted, text, cx));
+                },
+                cx,
+            ));
+        }
         let searching = self.state.searching;
         if self.opened.track(searching) == Some(true) && !searching {
             self.search_closed = Some(Instant::now());
@@ -1054,7 +1090,9 @@ impl Render for Dock {
         }
 
         self.glass.begin();
-        let compact = self.state.front.is_some() && window.viewport_size().width < px(COMPACT);
+        let screen = Screen::of(window);
+        self.columns = if screen.across() < 440. { 4 } else { COLUMNS };
+        let compact = self.state.front.is_some() && screen.compact();
         let hidden = (self.state.hidden || compact) && !searching && !clipboard;
         self.hidden.track(hidden);
         let front = self
@@ -1071,7 +1109,7 @@ impl Render for Dock {
         } else {
             (searching || closing).then(|| self.panel(weak, &theme, window, cx))
         };
-        let across = f32::from(window.viewport_size().width);
+        let across = screen.across();
         let size = button_size(across, self.state.windows.len(), self.state.live);
         let search = SEARCH_WIDTH.min(across - 32.0 - PAD * 2.0);
         let shown = self.shown.clone();

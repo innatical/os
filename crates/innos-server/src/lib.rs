@@ -68,4 +68,5 @@ pub mod vaults;
 pub mod visitors;
 pub mod visits;
 pub mod wake;
+pub mod web_app;
 pub mod zones;

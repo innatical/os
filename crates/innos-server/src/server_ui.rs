@@ -259,6 +259,7 @@ pub fn routes(ui: Arc<ServerUi>) -> Router {
         .route("/welcome", get(welcome))
         .route("/desktop/{*file}", get(file))
         .with_state(ui)
+        .merge(crate::web_app::routes())
 }
 
 async fn home(State(ui): State<Arc<ServerUi>>, headers: HeaderMap) -> Response {
@@ -318,14 +319,16 @@ fn ui_page(title: &str, base: &str, sources: &str, frames: &str, direct: bool) -
     } else {
         String::new()
     };
+    let app = crate::web_app::head();
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>{title}</title>
+{app}
 <style>{CANVAS}</style>
 {direct}<script type="module" src="{base}/{ENTRY}"></script>
 </head>
@@ -341,7 +344,7 @@ fn ui_page(title: &str, base: &str, sources: &str, frames: &str, direct: bool) -
     let policy = format!(
         "default-src 'none'; script-src {sources} 'wasm-unsafe-eval'; style-src 'unsafe-inline'; \
          img-src 'self' data: blob:; media-src 'self' blob:; connect-src {connect}; worker-src {sources} blob:; \
-         frame-src {frames}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+         frame-src {frames}; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     let headers = [
         (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),

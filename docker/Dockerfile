@@ -50,7 +50,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM cross-tools AS cross
 # Zig's libc replaces musl's malloc with one that never gives memory back, so link with Rust's own musl.
-ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+ENV RUSTFLAGS="-C linker=rust-lld"
 ARG ARCH
 ARG INNOS_VERSION
 ARG CARGO_FLAGS

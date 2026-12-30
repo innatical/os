@@ -306,6 +306,28 @@ mod web {
         })
     }
 
+    fn page_color() -> ui::session::PageColor {
+        use wasm_bindgen::JsCast;
+        let document = web_sys::window().and_then(|w| w.document());
+        let page = document
+            .as_ref()
+            .and_then(|d| d.document_element())
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+        let theme = document.and_then(|d| d.query_selector("meta[name=theme-color]").ok().flatten());
+        let shown = std::cell::Cell::new(None);
+        ui::session::PageColor(Rc::new(move |color| {
+            if shown.replace(Some(color)) == Some(color) {
+                return;
+            }
+            if let Some(page) = &page {
+                let _ = page.style().set_property("--page", &color.css());
+            }
+            if let Some(theme) = &theme {
+                let _ = theme.set_attribute("content", &color.css());
+            }
+        }))
+    }
+
     fn watch_visibility(cx: &mut App) {
         use futures::StreamExt;
         use wasm_bindgen::{JsCast, closure::Closure};
@@ -570,6 +592,7 @@ mod web {
             .run(move |cx: &mut App| {
                 ui::init(cx, prefs()).expect("fonts load");
                 watch_visibility(cx);
+                cx.set_global(page_color());
                 let innatical_id = innatical_id_return();
                 let api = api::Api::new(&origin, cx.http_client());
                 api.set_token(storage().and_then(|s| s.get_item(TOKEN).ok().flatten()));

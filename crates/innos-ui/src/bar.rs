@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnimationExt, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnimationExt, AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder, px, svg,
 };
@@ -9,12 +9,16 @@ use gpui::{
 use crate::{
     clock::Clock,
     motion::{self, Change},
+    screen::Screen,
     theme::Theme,
+    wm::TOP,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BarState {
     pub under_bar: bool,
+    /// An app is open, which fills narrow screens, so the bar there takes its background.
+    pub app: bool,
     pub host: Option<SharedString>,
     pub at_home: bool,
     pub control_open: bool,
@@ -26,6 +30,7 @@ pub struct Bar {
     state: BarState,
     clock: Entity<Clock>,
     under: Change<bool>,
+    filled: Change<bool>,
     on_status: Option<Rc<dyn Fn(&mut App)>>,
 }
 
@@ -38,6 +43,7 @@ impl Bar {
             state,
             clock: cx.new(Clock::new),
             under: Change::default(),
+            filled: Change::default(),
             on_status: None,
         }
     }
@@ -55,34 +61,40 @@ impl Bar {
     }
 }
 
+fn fade(id: &'static str, el: Div, on: bool, change: &Change<bool>) -> AnyElement {
+    let (from, to) = if on { (0., 1.) } else { (1., 0.) };
+    if !change.moved() {
+        return el.opacity(to).into_any_element();
+    }
+    el.opacity(from)
+        .with_animation((id, change.generation), motion::ease(), move |el, t| el.opacity(from + (to - from) * t))
+        .into_any_element()
+}
+
 impl Render for Bar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let under = self.state.under_bar;
+        let screen = Screen::of(window);
+        let filled = self.state.app && screen.compact();
+        let under = self.state.under_bar && !filled;
         self.under.track(under);
+        self.filled.track(filled);
+        let (text, muted) =
+            if filled { (theme.foreground, theme.mist) } else { (theme.chip_foreground, theme.chip_muted) };
+        let fill = div().absolute().top_0().left_0().right_0().h(px(screen.top + TOP)).bg(theme.panel);
         let band = div()
             .absolute()
             .top_0()
             .left_0()
             .right_0()
-            .h_10()
+            .h(px(screen.top + 40.))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(theme.wall.alpha(0.5), 0.),
                 linear_color_stop(theme.wall.alpha(0.), 1.),
             ));
-        let band = if self.under.moved() {
-            let (from, to) = if under { (0., 1.) } else { (1., 0.) };
-            band.opacity(from)
-                .with_animation(
-                    ("bar-band", self.under.generation),
-                    motion::ease(),
-                    move |el, t| el.opacity(from + (to - from) * t),
-                )
-                .into_any_element()
-        } else {
-            band.opacity(if under { 1. } else { 0. }).into_any_element()
-        };
+        let band = fade("bar-band", band, under, &self.under);
+        let fill = fade("bar-fill", fill, filled, &self.filled);
 
         let logo_color = if theme.dark {
             theme.primary
@@ -94,12 +106,12 @@ impl Render for Bar {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_color(theme.chip_muted)
+                .text_color(muted)
                 .when(self.state.at_home, |el| {
                     el.child(
                         crate::widgets::icon("house")
                             .size_3()
-                            .text_color(theme.chip_muted),
+                            .text_color(muted),
                     )
                 })
                 .child(name)
@@ -146,12 +158,13 @@ impl Render for Bar {
             .relative()
             .font_family(crate::FONT)
             .child(band)
+            .child(fill)
             .child(
                 div()
                     .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
+                    .top(px(screen.top))
+                    .left(px(screen.left))
+                    .right(px(screen.right))
                     .flex()
                     .h_9()
                     .items_center()
@@ -165,7 +178,7 @@ impl Render for Bar {
                             .px_1()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.chip_foreground)
+                            .text_color(text)
                             .children(host)
                             .items_center()
                             .child(self.clock.clone()),

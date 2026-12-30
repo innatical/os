@@ -19,8 +19,9 @@ use crate::{
     dock::{DockIcon, icon_element},
     menu::item,
     motion::Tween,
+    screen::Screen,
     theme::Theme,
-    widgets::{backdrop_blur, icon, window_clip},
+    widgets::{backdrop_blur, window_clip},
 };
 
 pub const GAP: f32 = 8.0;
@@ -38,6 +39,8 @@ pub fn lit(theme: &Theme) -> Color {
 
 /// How tall a window's buttons are, the same as the controls in its toolbar.
 const CONTROL: f32 = 36.0;
+/// Where a title starts when there's a back button before it.
+const BESIDE_BACK: f32 = 12.0 + CONTROL + 10.0;
 /// How far a large title's content scrolls while the title collapses into the bar. Only
 /// windows narrower than [`sidebar::STACK`] have a large title.
 pub const TRAVEL: f32 = HEADER + 6.0 - BAR;
@@ -225,9 +228,25 @@ impl Win {
         Width::of(&self.key)
     }
 
-    fn frame(&self, vw: f32, vh: f32) -> Rect {
-        if self.fullscreen { rect(0.0, 0.0, vw, vh) } else { frame_for(self.layout, self.free, self.width(), vw, vh) }
+    fn frame(&self, screen: &Screen) -> Rect {
+        if self.fullscreen {
+            rect(0.0, 0.0, screen.width, screen.height)
+        } else {
+            frame_on(screen, self.layout, self.free, self.width())
+        }
     }
+}
+
+/// Where a window goes on a screen with insets. One filling a small screen reaches its edges, and keeps
+/// its content out of the insets itself.
+fn frame_on(screen: &Screen, layout: Layout, free: Option<Rect>, width: Width) -> Rect {
+    if screen.compact() {
+        let top = screen.top + TOP;
+        return rect(0.0, top, screen.width, screen.height - top);
+    }
+    let safe = screen.safe();
+    let free = free.map(|free| free - safe.origin);
+    frame_for(layout, free, width, f32::from(safe.size.width), f32::from(safe.size.height)) + safe.origin
 }
 
 #[derive(Clone)]
@@ -327,8 +346,10 @@ pub struct WindowManager {
     /// Closed windows, fading out.
     closing: Vec<Win>,
     gone: Vec<EntityId>,
-    /// The screen's size when windows were last drawn.
-    viewport: (f32, f32),
+    /// The screen when windows were last drawn.
+    screen: Screen,
+    /// How far down the screen a window was last pressed.
+    pressed: f32,
     pub(crate) arrange: Option<SharedString>,
     dismissed: Option<web_time::Instant>,
 }
@@ -378,7 +399,8 @@ impl WindowManager {
             standalone: None,
             closing: Vec::new(),
             gone: Vec::new(),
-            viewport: (0.0, 0.0),
+            screen: Screen::default(),
+            pressed: 0.0,
             arrange: None,
             dismissed: None,
         }
@@ -448,6 +470,11 @@ impl WindowManager {
 
     pub fn covered(&self) -> bool {
         self.standalone.is_none() && self.windows.iter().rev().find(|w| !w.minimized).is_some_and(|w| w.fullscreen)
+    }
+
+    /// Whether any window is on the screen.
+    pub fn showing(&self) -> bool {
+        self.windows.iter().any(|w| !w.minimized)
     }
 
     pub fn restore(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -588,8 +615,7 @@ impl WindowManager {
             return;
         };
         let layout = self.free_snap();
-        let viewport = window.viewport_size();
-        let frame = frame_for(layout, None, Width::of(key), f32::from(viewport.width), f32::from(viewport.height));
+        let frame = frame_on(&Screen::of(window), layout, None, Width::of(key));
         let [x, y, w, h] = rect_values(frame);
         self.closing.retain(|w| w.key != key);
         let motion = match origin {
@@ -626,8 +652,7 @@ impl WindowManager {
     /// brought back from, as it did when it first opened.
     pub fn bring_back(&mut self, key: &str, origin: Option<Rect>, cx: &mut Context<Self>) {
         if let (Some(from), Some(win)) = (origin, self.windows.iter_mut().find(|w| w.key == key && w.minimized)) {
-            let (vw, vh) = self.viewport;
-            let [x, y, w, h] = rect_values(win.frame(vw, vh));
+            let [x, y, w, h] = rect_values(win.frame(&self.screen));
             let [fx, fy, fw, fh] = rect_values(from);
             let now = Instant::now();
             win.motion = Tween::from([fx, fy, fw, fh, 1.0, 0.0], [x, y, w, h, 1.0, 0.0], now, GROW);
@@ -701,11 +726,11 @@ impl WindowManager {
         }
     }
 
-    pub fn window_at(&self, x: f32, y: f32, viewport: (f32, f32)) -> Option<&Win> {
+    pub fn window_at(&self, x: f32, y: f32) -> Option<&Win> {
         let at = point(px(x), px(y));
         self.windows.iter().rev().filter(|w| !w.minimized).find(|w| match self.standalone {
             Some(_) => true,
-            None => w.frame(viewport.0, viewport.1).contains(&at),
+            None => w.frame(&self.screen).contains(&at),
         })
     }
 
@@ -722,8 +747,6 @@ impl WindowManager {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let viewport = window.viewport_size();
-        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         let Some(win) = self.windows.iter().find(|w| w.key == key) else {
             return;
         };
@@ -744,7 +767,7 @@ impl WindowManager {
         if self.act(serde_json::json!({ "type": "move" }), cx) {
             return;
         }
-        let from = win.frame(vw, vh);
+        let from = win.frame(&Screen::of(window));
         self.drag = Some(Drag {
             key,
             grab: event.position,
@@ -763,8 +786,6 @@ impl WindowManager {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let viewport = window.viewport_size();
-        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         let Some(win) = self.windows.iter().find(|w| w.key == key) else {
             return;
         };
@@ -781,7 +802,7 @@ impl WindowManager {
         if self.act(serde_json::json!({ "type": "resize", "edges": named }), cx) {
             return;
         }
-        let from = win.frame(vw, vh);
+        let from = win.frame(&Screen::of(window));
         self.drag = Some(Drag {
             key: key.clone(),
             grab: event.position,
@@ -806,8 +827,9 @@ impl WindowManager {
             return;
         }
         drag.moved = true;
-        let viewport = window.viewport_size();
-        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let screen = Screen::of(window);
+        let safe = screen.safe();
+        let (vw, vh) = (f32::from(safe.right()), f32::from(safe.bottom()));
         if let Some(edge) = drag.edge {
             let next = resized(
                 edge,
@@ -835,7 +857,7 @@ impl WindowManager {
         let mut free = from;
         if win.fullscreen || (win.layout != Layout::Free && win.layout != Layout::Default) {
             let floating = if win.free.is_some() { Layout::Free } else { Layout::Default };
-            let restored = frame_for(floating, win.free, win.width(), vw, vh).size;
+            let restored = frame_on(&screen, floating, win.free, win.width()).size;
             let ratio = f32::from(drag.grab.x - from.origin.x) / f32::from(from.size.width);
             free = Bounds::new(
                 point(drag.grab.x - restored.width * ratio, drag.grab.y - px(20.)),
@@ -847,10 +869,10 @@ impl WindowManager {
         win.fullscreen = false;
         win.free = Some(Bounds::new(free.origin + delta, free.size));
         self.preview = zone_at(
-            f32::from(event.position.x),
-            f32::from(event.position.y),
-            vw,
-            vh,
+            f32::from(event.position.x - safe.origin.x),
+            f32::from(event.position.y - safe.origin.y),
+            f32::from(safe.size.width),
+            f32::from(safe.size.height),
         );
         cx.notify();
     }
@@ -872,25 +894,39 @@ impl WindowManager {
         }
     }
 
+    /// Scrolls the field that was tapped out from under the keyboard it opened.
+    fn uncover_pressed(&mut self, screen: &Screen) {
+        let under = self.pressed + 40.0 - f32::from(screen.open().bottom());
+        let Some(win) = self.windows.iter().find(|w| self.focused.as_ref() == Some(&w.key)).filter(|_| under > 0.0) else {
+            return;
+        };
+        let at = win.scroll.offset();
+        win.scroll.set_offset(point(at.x, at.y - px(under)));
+        self.pressed -= under;
+    }
+
     /// Moves every window toward where it belongs, returning whether any is still moving.
-    fn animate(&mut self, viewport: (f32, f32), reduce_motion: bool) -> bool {
-        self.viewport = viewport;
+    fn animate(&mut self, screen: Screen, reduce_motion: bool) -> bool {
+        let before = std::mem::replace(&mut self.screen, screen);
+        if screen.keyboard > before.keyboard {
+            self.uncover_pressed(&screen);
+        }
         let now = Instant::now();
         let dragged = self.drag.as_ref().filter(|d| d.moved).map(|d| d.key.clone());
         let standalone = self.standalone.is_some();
         let mut moving = false;
         for win in &mut self.windows {
             let frame = if standalone {
-                rect(0.0, 0.0, viewport.0, viewport.1)
+                rect(0.0, 0.0, screen.width, screen.height)
             } else {
-                win.frame(viewport.0, viewport.1)
+                win.frame(&screen)
             };
             let [x, y, w, h] = rect_values(frame);
             let target = if win.minimized {
                 // Slides most of the way toward the dock, keeping its size so its content doesn't reflow.
                 let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-                let dx = (viewport.0 / 2.0 - cx) * 0.8;
-                let dy = viewport.1 - DOCK / 2.0 - cy;
+                let dx = (screen.width / 2.0 - cx) * 0.8;
+                let dy = screen.height - DOCK / 2.0 - cy;
                 [x + dx, y + dy * 0.8, w, h, 0.0, 0.0]
             } else {
                 [x, y, w, h, 1.0, 0.0]
@@ -921,7 +957,7 @@ impl WindowManager {
         let shown = self.preview.zip(self.drag.as_ref().filter(|d| d.moved).map(|d| Width::of(&d.key)));
         match shown {
             Some((zone, width)) => {
-                let [x, y, w, h] = rect_values(frame_for(zone, None, width, viewport.0, viewport.1));
+                let [x, y, w, h] = rect_values(frame_on(&screen, zone, None, width));
                 if self.preview_motion.target()[4] == 0.0 && !self.preview_motion.moving(now) {
                     self.preview_motion = Tween::from([x, y, w, h, 0.0], [x, y, w, h, 1.0], now, Duration::from_millis(200));
                 } else {
@@ -945,7 +981,7 @@ impl WindowManager {
         win: &Win,
         focused: bool,
         theme: &Theme,
-        viewport: (f32, f32),
+        screen: &Screen,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let system = theme;
@@ -958,12 +994,18 @@ impl WindowManager {
         let (max, square, fullscreen) = match &self.standalone {
             Some(standalone) => (standalone.max, standalone.square, standalone.fullscreen),
             None => {
-                let compact = viewport.0 < COMPACT;
+                let compact = screen.compact();
                 (compact || win.layout == Layout::Max, compact || win.fullscreen, win.fullscreen)
             }
         };
         let owner = win.view.entity_id();
-        let page = sidebar::layout(owner, win.motion.target()[2], &win.scroll, cx);
+        let open = screen.open();
+        let [to_x, to_y, to_w, to_h, ..] = win.motion.target();
+        let inset_left = (f32::from(open.left()) - to_x).max(0.0);
+        let inset_right = (to_x + to_w - f32::from(open.right())).max(0.0);
+        let inset_bottom = (to_y + to_h - f32::from(open.bottom())).max(0.0);
+        let inner = to_w - inset_left - inset_right;
+        let page = sidebar::layout(owner, inner, &win.scroll, cx);
         // While growing out of its icon, the window's corners shrink from the icon's to its own,
         // and the icon covers it until it's nearly full size.
         let launch = win.launch.as_ref().map(|launch| {
@@ -1016,7 +1058,6 @@ impl WindowManager {
                         .group_hover(id, move |s| s.text_color(ink)),
                 )
         };
-        let pill = if theme.dark { fg.alpha(0.12) } else { Color::WHITE.alpha(0.72) };
         let edge = fg.alpha(0.1);
         let quiet = theme.panel.alpha(0.5);
         let chrome = win.chrome.as_ref().filter(|c| !(c.stacks && sidebar::listing(owner, cx)));
@@ -1033,15 +1074,18 @@ impl WindowManager {
         let asks = win.key.starts_with("permission#");
         let dialog = asks || win.key.starts_with("picker#");
         let child = self.standalone.as_ref().is_some_and(|s| s.child);
-        let controls = div()
-            .absolute()
-            .top(px((BAR - CONTROL) / 2.0))
-            .right_3()
-            .flex()
-            .p(px(3.))
-            .rounded_full()
-            .child(div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(CONTROL / 2.0)))))
-            .child(div().absolute().inset_0().rounded_full().bg(quiet).border_1().border_color(edge))
+        let buttons = || {
+            div()
+                .absolute()
+                .top(px((BAR - CONTROL) / 2.0))
+                .flex()
+                .p(px(3.))
+                .rounded_full()
+                .child(div().absolute().inset_0().child(backdrop_blur(12.0, 0.0, Corners::all(px(CONTROL / 2.0)))))
+                .child(div().absolute().inset_0().rounded_full().bg(quiet).border_1().border_color(edge))
+        };
+        let controls = buttons()
+            .right(px(12.0 + inset_right))
             .when(!child && !asks, |el| {
                 el.child(control("minimize", "minimize", false).on_click({
                     let (this, key) = (this.clone(), key.clone());
@@ -1049,7 +1093,7 @@ impl WindowManager {
                         let _ = this.update(cx, |wm, cx| wm.minimize(&key, cx));
                     }
                 }))
-                .when(!(self.standalone.is_none() && viewport.0 < COMPACT), |el| {
+                .when(!(self.standalone.is_none() && screen.compact()), |el| {
                     let open = self.arrange.as_ref() == Some(&win.key);
                     el.child(control("layout", "expand", open).on_click({
                         let (this, key) = (this.clone(), key.clone());
@@ -1078,8 +1122,8 @@ impl WindowManager {
             .id("header")
             .absolute()
             .top_0()
-            .left_0()
-            .right_0()
+            .left(px(inset_left))
+            .right(px(inset_right))
             .pl(px(lead))
             .child({
                 let (this, key) = (this.clone(), key.clone());
@@ -1128,25 +1172,10 @@ impl WindowManager {
             .child(page.clone().unwrap_or_else(|| win.title.clone()));
         let back = page.is_some().then(|| {
             let this = this.clone();
-            let hover = theme.primary.mix_oklch(17.0, theme.panel);
-            div()
-                .id("back")
-                .absolute()
-                .top(px((BAR - 32.0) / 2.0))
-                .left_3()
-                .flex()
-                .size_7()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .cursor_pointer()
-                .bg(pill)
-                .hover(move |s| s.bg(hover))
-                .child(icon("chevron-left").size_3().text_color(fg))
-                .on_click(move |_, _, cx| {
-                    sidebar::back(owner, cx);
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
+            buttons().left(px(12.0 + inset_left)).child(control("back", "chevron-left", false).on_click(move |_, _, cx| {
+                sidebar::back(owner, cx);
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }))
         });
         let bar = match chrome {
             Some(chrome) => Some(&chrome.toolbar),
@@ -1156,7 +1185,7 @@ impl WindowManager {
         let header = match bar {
             Some(bar) => header
                 .h(px(BAR))
-                .when(page.is_some(), |el| el.pl(px(52.)))
+                .when(page.is_some(), |el| el.pl(px(BESIDE_BACK)))
                 .pr(px(if dialog { 20. } else if child { 60. } else { 128. }))
                 .flex()
                 .items_center()
@@ -1178,8 +1207,8 @@ impl WindowManager {
             None => header.h(px(lerp(HEADER, BAR))).child(
                 title
                     .absolute()
-                    .left(px(if page.is_some() { lerp(20.0, 52.0) } else { lead }))
-                    .right(px(lerp(140.0, 128.0)))
+                    .left(px(if page.is_some() { lerp(20.0, BESIDE_BACK) } else { lead }))
+                    .right(px(lerp(20.0, 128.0)))
                     .top(px(lerp(58.0, (BAR - 28.0) / 2.0)))
                     .text_size(px(lerp(44.0, 24.0)))
                     .line_height(px(lerp(48.4, 28.0)))
@@ -1198,6 +1227,7 @@ impl WindowManager {
                         .any(|s| f32::from(s.max_offset().y) > 0.0 && f32::from(s.offset().y) < 0.0)
                 });
         let veil_height = if collapsed { BAR } else { (top - offset).max(BAR) };
+        let under_status = self.standalone.is_none() && screen.compact() && !win.fullscreen;
         let veil = scrolled.then(|| {
             let corner = px(if square { 0.0 } else { RADIUS - 1.0 });
             let corners = Corners {
@@ -1220,18 +1250,17 @@ impl WindowManager {
                         .rounded_t(corner)
                         .bg(linear_gradient(
                             180.,
-                            linear_color_stop(theme.panel.alpha(0.55), 0.),
+                            linear_color_stop(theme.panel.alpha(if under_status { 1. } else { 0.55 }), 0.),
                             linear_color_stop(theme.panel.alpha(0.), 1.),
                         )),
                 )
         });
-        let content = div().id("content").absolute().left_0().px_5().flex().flex_col();
+        // Scrolling content passes under the bottom inset; the rest stops above it.
+        let (short, tail) = if collapsed { (inset_bottom, 0.0) } else { (0.0, inset_bottom) };
+        let content = div().id("content").absolute().left(px(inset_left)).px_5().flex().flex_col();
         let content = match &win.launch {
-            Some(_) => {
-                let [_, _, to_w, to_h, ..] = win.motion.target();
-                content.w(px(to_w)).h(px(to_h))
-            }
-            None => content.right_0().bottom_0(),
+            Some(_) => content.w(px(inner)).h(px(to_h - short)),
+            None => content.right(px(inset_right)).bottom(px(short)),
         };
         let content = if collapsed {
             content
@@ -1252,7 +1281,7 @@ impl WindowManager {
                         .flex_shrink_0()
                         .child(win.view.clone()),
                 )
-                .child(div().h_3().flex_none())
+                .child(div().h(px(12.0 + tail)).flex_none())
         };
         let shadow = Color::BLACK.alpha(0.4);
         let framed_by_compositor = self.standalone.is_some();
@@ -1282,10 +1311,13 @@ impl WindowManager {
             .when(hidden, |el| el.invisible())
             .capture_any_mouse_down({
                 let (this, key) = (this.clone(), key.clone());
-                move |_, _, cx| {
-                    if !focused {
-                        let _ = this.update(cx, |wm, cx| wm.focus(&key, cx));
-                    }
+                move |event, _, cx| {
+                    let _ = this.update(cx, |wm, cx| {
+                        wm.pressed = f32::from(event.position.y);
+                        if !focused {
+                            wm.focus(&key, cx);
+                        }
+                    });
                 }
             })
             .when(!square, |el| el.child(window_clip(radius - 1.0, false)))
@@ -1327,9 +1359,8 @@ impl WindowManager {
 impl Render for WindowManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let viewport = window.viewport_size();
-        let viewport = (f32::from(viewport.width), f32::from(viewport.height));
-        if self.animate(viewport, cx.reduce_motion()) {
+        let screen = Screen::of(window);
+        if self.animate(screen, cx.reduce_motion()) {
             window.request_animation_frame();
         }
         for owner in self.gone.drain(..) {
@@ -1345,7 +1376,7 @@ impl Render for WindowManager {
                     win,
                     focused.as_ref() == Some(&win.key),
                     &theme,
-                    viewport,
+                    &screen,
                     cx,
                 )
                 .into_any_element()

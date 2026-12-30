@@ -228,11 +228,11 @@ impl Render for SignIn {
             .text_color(theme.foreground)
             .child(backdrop(window, cx))
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
+                crate::desktop::inside(window)
+                    .id("sign-in-scroll")
                     .flex()
                     .flex_col()
+                    .overflow_y_scroll()
                     .child(masthead(None, &theme))
                     .child(
                         div()

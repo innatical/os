@@ -27,6 +27,15 @@ After you sign in, your browser and your server connect straight to each other w
 - Services opened this way can't work offline or send browser notifications.
 - Some work, school and mobile networks block it. Pages still open there, but video and screens don't play.
 
+## Adding it to your home screen
+
+You can keep your server on your phone like an app. It gets its own icon and opens without the browser's bars.
+
+- **iPhone and iPad:** Open your server in Safari, tap **Share**, then **Add to Home Screen**. You sign in once more the first time you open it.
+- **Android and computers:** Open your server's innaticalCloud address in Chrome, then choose **Install** from the menu.
+
+It still needs a connection to your server to open.
+
 ## Keeping your own accounts
 
 A server with its own accounts can link to innaticalCloud too, in **Settings > innaticalCloud**. People can then link their innaticalID in **Settings > Account** and sign in either way. Passwords keep working when innaticalCloud can't be reached.

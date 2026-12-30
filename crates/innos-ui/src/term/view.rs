@@ -2,10 +2,10 @@ use std::{cell::RefCell, rc::Rc};
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Styled, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px, size,
+    StrikethroughStyle, Styled, TextAlign, TextInputAction, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px, size,
 };
 use libghostty_vt::{
     Terminal,
@@ -22,7 +22,7 @@ use libghostty_vt::{
 };
 
 use super::{Link, PtyEvent};
-use crate::{MONO, color::Color, theme::Theme};
+use crate::{MONO, color::Color, theme::Theme, typing::Typing};
 
 const FONT_SIZE: f32 = 13.5;
 const LINE: f32 = 1.3;
@@ -83,6 +83,7 @@ struct Selecting {
 
 pub struct TermView {
     focus: FocusHandle,
+    typing: Entity<Typing>,
     terminal: Terminal<'static>,
     render: RenderState<'static>,
     rows_it: RowIterator<'static>,
@@ -140,8 +141,17 @@ impl TermView {
         }
         let mut press = PressEvent::new().expect("selection");
         let _ = press.set_repeat_interval(std::time::Duration::from_millis(500));
+        let this = cx.entity().downgrade();
+        let typing = Typing::new(
+            TextInputAction::Enter,
+            move |deleted, text, _, cx| {
+                let _ = this.update(cx, |this, cx| this.type_text(deleted, text, cx));
+            },
+            cx,
+        );
         Self {
             focus: cx.focus_handle(),
+            typing,
             terminal,
             render: RenderState::new().expect("render state"),
             rows_it: RowIterator::new().expect("rows"),
@@ -518,7 +528,10 @@ impl TermView {
         cx.notify();
     }
 
-    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && self.focus.is_focused(window) {
+            window.request_virtual_keyboard();
+        }
         if self.selecting.held {
             self.selecting.held = false;
             let grid_ref = self.terminal.grid_ref(self.grid_point(event.position)).ok();
@@ -648,6 +661,16 @@ impl TermView {
             cx.notify();
         }
         cx.stop_propagation();
+    }
+
+    /// Sends what a phone's keyboard typed.
+    fn type_text(&mut self, deleted: usize, text: &str, cx: &mut Context<Self>) {
+        let mut out = vec![0x7f; deleted];
+        out.extend(text.replace('\n', "\r").bytes());
+        let _ = self.terminal.set_selection(None);
+        let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.send(&out);
+        cx.notify();
     }
 }
 
@@ -787,6 +810,8 @@ impl Render for TermView {
                 )
                 .size_full(),
             )
+            .relative()
+            .child(Typing::area(&self.typing, &self.focus))
     }
 }
 

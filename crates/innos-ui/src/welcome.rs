@@ -865,10 +865,8 @@ pub(crate) fn page_with(
         .text_color(theme.foreground)
         .child(backdrop(window, cx))
         .child(
-            div()
+            crate::desktop::inside(window)
                 .id("auth-scroll")
-                .absolute()
-                .inset_0()
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()

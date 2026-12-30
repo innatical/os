@@ -16,6 +16,7 @@ use crate::{
     menu::{self, Item},
     motion::{self, Change},
     parts::{display, tabular},
+    screen::Screen,
     session::Session,
     theme::Theme,
     widgets::{icon, icon_button},
@@ -613,8 +614,13 @@ impl Render for ControlCenter {
         if self.opened.moved() {
             window.focus(&focus, cx);
         }
-        let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
+        let screen = Screen::of(window);
+        let width = screen.width;
+        let margin = if screen.across() < WIDTH + LEFT * 2. { 20. } else { LEFT };
+        let (left, top) = (screen.left + margin, screen.top + TOP);
+        let wide = WIDTH.min(screen.across() - margin * 2.);
+        // A screen with no room for the fade is covered all the way across.
+        let fades = width >= BLUR_GONE;
         let tint = theme.background.alpha(if theme.dark { 0.30 } else { 0.26 });
         let reach = TINT_GONE.min(width);
         let veil = div()
@@ -625,10 +631,11 @@ impl Render for ControlCenter {
             .w(px(reach))
             .bg(linear_gradient(
                 270.,
-                linear_color_stop(tint.alpha(0.), 0.),
-                linear_color_stop(tint, (reach - TINT_SOLID) / reach),
+                linear_color_stop(if fades { tint.alpha(0.) } else { tint }, 0.),
+                linear_color_stop(tint, ((reach - TINT_SOLID) / reach).max(0.)),
             ));
-        let pane = Pane { saturate: SATURATE, fade_right: BLUR_GONE - BLUR_SOLID, ..Pane::new(BLUR, 0.) };
+        let fade_right = if fades { BLUR_GONE - BLUR_SOLID } else { 0. };
+        let pane = Pane { saturate: SATURATE, fade_right, ..Pane::new(BLUR, 0.) };
         let backdrop = div()
             .absolute()
             .top_0()
@@ -639,10 +646,10 @@ impl Render for ControlCenter {
         let column = div()
             .id("control-center")
             .absolute()
-            .top(px(TOP))
-            .bottom(px(BOTTOM))
-            .left(px(LEFT))
-            .w(px(WIDTH))
+            .top(px(top))
+            .bottom(px(screen.bottom.max(BOTTOM)))
+            .left(px(left))
+            .w(px(wide))
             .flex()
             .flex_col()
             .gap_4()
@@ -671,7 +678,7 @@ impl Render for ControlCenter {
                     cx.notify();
                 });
             };
-            let at = point(px(LEFT + WIDTH - 224.), px(TOP + 48.));
+            let at = point(px(left + wide - 224.), px(top + 48.));
             div()
                 .absolute()
                 .inset_0()

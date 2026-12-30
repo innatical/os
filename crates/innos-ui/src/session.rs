@@ -107,6 +107,11 @@ pub struct Browser {
     pub innatical_id: Option<Result<(), String>>,
 }
 
+/// Colors the page around the canvas, which phones show behind their own status bar.
+pub struct PageColor(pub std::rc::Rc<dyn Fn(crate::color::Color)>);
+
+impl gpui::Global for PageColor {}
+
 pub fn innatical_id_return(cx: &mut gpui::App) -> Option<Result<(), String>> {
     if !cx.has_global::<Browser>() {
         return None;

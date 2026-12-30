@@ -1079,6 +1079,29 @@ async fn cloud_shows_the_desktop_and_home_shows_the_basic_page() {
 }
 
 #[tokio::test]
+async fn the_desktop_installs_as_an_app_over_cloud() {
+    let world = world().await;
+    let icon = "/_innos/app-icon-180.png";
+    let reply = world.ask(ADDRESS, icon, &[]).await;
+    assert_eq!(reply.status(), StatusCode::OK, "phones fetch icons without signing in");
+    assert_eq!(reply.headers()[header::CONTENT_TYPE], "image/png");
+    assert_ne!(world.ask(HOST, icon, &[]).await.headers()[header::CONTENT_TYPE], "image/png", "services keep their own");
+
+    let manifest = "/_innos/app.webmanifest";
+    assert_ne!(world.ask(ADDRESS, manifest, &[]).await.status(), StatusCode::OK, "it names the server");
+    let visit = world.visit_at(ADDRESS).await;
+    let cookie = [("cookie", visit.as_str())];
+    let reply = body(world.ask(ADDRESS, manifest, &cookie).await).await;
+    assert_eq!(reply["display"], "standalone");
+
+    let reply = world.ask(ADDRESS, "/", &cookie).await;
+    let policy = reply.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
+    assert!(policy.contains("manifest-src 'self';"), "{policy}");
+    let page = body(reply).await;
+    assert!(page.as_str().unwrap().contains("href=\"/_innos/app.webmanifest\" crossorigin=\"use-credentials\""));
+}
+
+#[tokio::test]
 async fn developer_tokens_reach_only_the_developer_api_and_never_as_the_owner() {
     let world = world().await;
     let bearer = ("authorization", "Bearer innd_made-up");

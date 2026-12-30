@@ -12,6 +12,7 @@ mod shot;
 mod stage;
 mod surface;
 mod unlock;
+mod web;
 
 use scene::Scene;
 
@@ -20,6 +21,7 @@ The whole desktop on made-up data, with no server.
 
   just desktop demo [options] [apps]          open it in an app, with controls beside it
   just desktop shot [options] [apps] out.png  save a picture without opening a window
+  just desktop web [options]                  serve the built web interface, for browsers and phones
 
 Apps are files, store, system, deploy, secrets, terminal, settings and manual. Add a place or a
 size after @, like files@left, secrets@right or files@560x700. The last one is in front. An app
@@ -57,6 +59,7 @@ fn main() {
     let (mode, rest) = args.split_first().map_or(("", &[][..]), |(mode, rest)| (mode.as_str(), rest));
     let done = match mode {        "live" => Scene::parse(rest).and_then(|(scene, _)| live::run(scene)),
         "shot" => Scene::parse(rest).and_then(|(scene, out)| shot::run(&scene, &out.unwrap_or_else(|| "desktop.png".into()))),
+        "web" => Scene::parse(rest).and_then(|(scene, _)| web::run(Scene { server: true, ..scene })),
         _ => {
             print!("{HELP}");
             return;

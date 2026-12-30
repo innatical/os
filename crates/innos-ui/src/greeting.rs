@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use api::GreetingPrefs;
 use gpui::{
-    App, AppContext, Context, Div, ElementId, Entity, FontWeight, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
+    App, AppContext, Context, Div, ElementId, Entity, Font, FontWeight, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, TextRun, Window, div, font,
     prelude::FluentBuilder, px,
 };
 
@@ -12,6 +12,7 @@ use crate::{
     apps::settings::appearance::chip,
     color::Color,
     input::TextInput,
+    measure::Width,
     prefs::{self, Prefs},
     theme::Theme,
 };
@@ -38,6 +39,8 @@ pub const COLORS: [(&str, &str); 3] = [("default", "Default"), ("accent", "Accen
 pub const ALIGNS: [(&str, &str); 2] = [("center", "Center"), ("left", "Left")];
 
 pub const CUSTOM_LIMIT: usize = 80;
+
+const SMALLEST: f32 = 28.;
 
 pub fn chosen<'a>(value: &'a str, options: &[(&'a str, &str)]) -> &'a str {
     options
@@ -92,7 +95,32 @@ fn first_name(name: &str) -> &str {
     local.split(['.', '_', '+']).next().unwrap_or(local)
 }
 
-pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool>, theme: &Theme) -> Div {
+/// How wide text is on one line.
+fn measured(text: &str, family: &'static str, weight: FontWeight, size: f32, window: &Window) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: Font { weight, ..font(family) },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(text.to_owned().into(), px(size), &[run], None).width)
+}
+
+/// Shrinks text that's `wide` to fit in `room`, but not so much that it's hard to read.
+fn fitted(size: f32, wide: f32, room: f32) -> f32 {
+    if room <= 0. || wide <= room { size } else { (size * room / wide).floor().max(SMALLEST.min(size)) }
+}
+
+fn view(
+    prefs: &GreetingPrefs,
+    name: Option<&str>,
+    light_behind: Option<bool>,
+    room: f32,
+    theme: &Theme,
+    window: &Window,
+) -> Div {
     let text = words(prefs, name);
     let (family, weight) = match chosen(&prefs.font, &FONTS) {
         "soft" => (DISPLAY, FontWeight::MEDIUM),
@@ -105,6 +133,7 @@ pub fn view(prefs: &GreetingPrefs, name: Option<&str>, light_behind: Option<bool
         "large" => 84.,
         _ => 60.,
     };
+    let size = fitted(size, measured(&text, family, weight, size, window), room);
     let color = match (chosen(&prefs.color, &COLORS), light_behind) {
         ("accent", None) => theme.primary,
         ("accent", Some(light)) => {
@@ -197,7 +226,9 @@ pub fn editor(theme: &Theme, cx: &mut App) -> impl IntoElement {
         .child(option_row("Position", &ALIGNS, &prefs.align, |g, v| g.align = v, theme))
 }
 
-pub struct Greeting;
+pub struct Greeting {
+    room: Width,
+}
 
 impl Greeting {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -210,7 +241,7 @@ impl Greeting {
             }
         })
         .detach();
-        Self
+        Self { room: Width::default() }
     }
 }
 
@@ -221,18 +252,28 @@ pub fn username(cx: &gpui::App) -> Option<String> {
 }
 
 impl Render for Greeting {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let prefs = cx.global::<Prefs>().look.greeting.clone();
         let name = username(cx);
         let light = crate::palette::light_behind_greeting(cx);
-        view(&prefs, name.as_deref(), light, &theme)
+        view(&prefs, name.as_deref(), light, self.room.get(), &theme, window)
+            .relative()
+            .child(self.room.probe(cx.entity_id()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::first_name;
+    use super::{first_name, fitted};
+
+    #[test]
+    fn greetings_shrink_to_fit_a_phone() {
+        assert_eq!(fitted(60., 300., 400.), 60.);
+        assert_eq!(fitted(60., 400., 300.), 45.);
+        assert_eq!(fitted(60., 4000., 300.), 28.);
+        assert_eq!(fitted(60., 400., 0.), 60.);
+    }
 
     #[test]
     fn emails_greet_by_first_name() {

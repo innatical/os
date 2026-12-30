@@ -14,7 +14,7 @@ use crate::{
     dock::{Dock, DockEvent, DockState, DockWindow, SearchItem},
     home::{HomeScreen, editing_buttons},
     launch::{self, Go},
-    session::{Session, View},
+    session::{PageColor, Session, View},
     compositor,
     standalone::{FrameView, StandaloneWindow},
     installer::Installer,
@@ -23,6 +23,7 @@ use crate::{
     signin::SignIn,
     new_key::NewKey,
     welcome::Welcome,
+    screen::Screen,
     theme::Theme,
     wm::{Layout, WindowManager},
 };
@@ -404,6 +405,11 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = cx.try_global::<PageColor>() {
+            let theme = cx.global::<Theme>();
+            let app = matches!(&self.phase, Phase::Home(home) if home.read(cx).wm.read(cx).showing());
+            (page.0)(if app && Screen::of(window).compact() { theme.panel } else { theme.sky().0 });
+        }
         let root = div().size_full().font_family(FONT);
         let (phase, screen): (usize, AnyElement) = match &self.phase {
             Phase::Loading if matches!(self.view, View::Window { .. } | View::Frame) => {
@@ -639,10 +645,8 @@ impl Home {
             home.wm.update(cx, |wm, cx| wm.open(key, window, cx));
         }
         crate::account_prompt::check(cx);
-        listen_drops(cx, |home: &mut Self, x, y, picked, window, cx| {
-            let viewport = window.viewport_size();
-            let viewport = (f32::from(viewport.width), f32::from(viewport.height));
-            let view = home.wm.read(cx).window_at(x, y, viewport).map(|w| w.view.clone());
+        listen_drops(cx, |home: &mut Self, x, y, picked, _, cx| {
+            let view = home.wm.read(cx).window_at(x, y).map(|w| w.view.clone());
             if let Some(view) = view {
                 apps::receive_files(&view, picked, cx);
             }
@@ -996,8 +1000,10 @@ impl Home {
             searching: self.searching,
             ..Default::default()
         };
+        let showing = wm.showing();
         let mut bar_state = self.bar.read(cx).state().clone();
         bar_state.under_bar = covered;
+        bar_state.app = showing;
         if let Some(status) = crate::data::query::<crate::data::Status>(cx).read(cx).data.as_ref() {
             let (host, at_home) = bar_host(&cx.global::<Session>().host, status);
             bar_state.host = (status.server || host != "localhost").then_some(host);
@@ -1071,6 +1077,7 @@ impl Render for Home {
         )
         .absolute()
         .size_0();
+        let screen = Screen::of(window);
         div()
             .size_full()
             .relative()
@@ -1083,29 +1090,38 @@ impl Render for Home {
             .child(div().absolute().inset_0().child(self.screen.clone()))
             .when(!self.on_desktop, |el| {
                 el.child(div().absolute().inset_0().child(self.wm.clone()))
-                    .when(!covered, |el| el.child(div().absolute().inset_0().child(self.dock.clone())))
+                    .when(!covered, |el| el.child(inside(window).child(self.dock.clone())))
                     .when(!covered || self.reveal, |el| {
-                        el.child(div().absolute().top_0().left_0().right_0().h_10().child(self.bar.clone()))
+                        let tall = gpui::px(screen.top + 40.);
+                        el.child(div().absolute().top_0().left_0().right_0().h(tall).child(self.bar.clone()))
                     })
                     .children(self.control.clone().map(|control| div().absolute().inset_0().child(control)))
             })
             .when(self.screen.read(cx).editing(), |el| {
-                let compact = f32::from(window.viewport_size().width) < crate::wm::COMPACT;
+                let compact = screen.compact();
+                let (left, right) = (gpui::px(screen.left), gpui::px(screen.right));
+                let (top, bottom) = (gpui::px(screen.top + 4.), gpui::px(screen.bottom + crate::wm::DOCK + 8.));
                 el.child(
                     div()
                         .absolute()
-                        .left_0()
-                        .right_0()
+                        .left(left)
+                        .right(right)
                         .flex()
                         .justify_center()
-                        .map(|el| if compact { el.bottom(gpui::px(crate::wm::DOCK + 8.)) } else { el.top(gpui::px(4.)) })
+                        .map(|el| if compact { el.bottom(bottom) } else { el.top(top) })
                         .child(editing_buttons(&self.screen, compact, &theme, window, cx)),
                 )
             })
             .child(div().absolute().inset_0().child(self.menus.clone()))
-            .child(div().absolute().inset_0().child(self.dialogs.clone()))
+            .child(div().absolute().inset_0().bottom(gpui::px(screen.keyboard)).child(self.dialogs.clone()))
             .into_any_element()
     }
+}
+
+/// A full-screen page's content, kept clear of the insets and the keyboard.
+pub(crate) fn inside(window: &Window) -> gpui::Div {
+    let open = Screen::of(window).open();
+    div().absolute().left(open.origin.x).top(open.origin.y).w(open.size.width).h(open.size.height)
 }
 
 pub(crate) fn listen_drops<V: 'static>(

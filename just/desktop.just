@@ -33,6 +33,11 @@ shot *args:
     cargo build --quiet --manifest-path crates/innos-ui/Cargo.toml -p innos-demo
     crates/innos-ui/target/debug/innos-demo {{ if args == "" { "help" } else { "shot" } }} {{args}}
 
+# Serve the server's web UI on made-up data, for a browser or a phone simulator. Build it first with: just server ui
+web *args:
+    cargo build --quiet --manifest-path crates/innos-ui/Cargo.toml -p innos-demo
+    crates/innos-ui/target/debug/innos-demo web {{args}}
+
 # Open one app in its own window: files, store, system, secrets, settings, deploy, terminal or displays. On a Mac it shows the Mac's own files unless you give a server
 app name *args: base2histogram
     #!/usr/bin/env bash

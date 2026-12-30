@@ -9,7 +9,7 @@ use gpui::{
     AnimationExt, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
-    prelude::FluentBuilder, px,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
 };
 
 use files::Kept;
@@ -32,9 +32,10 @@ use crate::{
     menu::{Item, item},
     motion::{self, Tween},
     parts::{meter, tabular},
+    screen::Screen,
     session::Session,
     theme::Theme,
-    widgets::{Size as ButtonSize, Variant, button, icon},
+    widgets::{Size as ButtonSize, Variant, backdrop_blur, button, icon},
     apps::native::{NativeWindow, WidgetSource},
 };
 
@@ -42,6 +43,8 @@ const ROW: f32 = 136.;
 const BAND: f32 = 976.;
 pub(crate) const ICON: f32 = 80.;
 const WIDGETS: f32 = 300.;
+/// Medium and large widgets narrower than this, as on a phone, show less.
+const NARROW: f32 = 260.;
 const KEEP: usize = 60;
 const SLOP: f32 = 6.;
 const GREETING: &str = "widget/greeting";
@@ -506,7 +509,7 @@ impl HomeScreen {
     }
 
     fn grid(&self, window: &Window) -> Grid {
-        let band = columns(f32::from(window.viewport_size().width));
+        let band = columns(Screen::of(window).across());
         let gap = self.gaps().0;
         let fit = ((self.width.get() + gap) / (self.col(band) + gap)).floor() as i32;
         Grid::new(band, fit)
@@ -842,7 +845,7 @@ impl HomeScreen {
             .into_any_element()
     }
 
-    fn storage(&self, size: Size, theme: &Theme, cx: &App) -> AnyElement {
+    fn storage(&self, size: Size, narrow: bool, theme: &Theme, cx: &App) -> AnyElement {
         let Some(disk) = data::query_ref::<data::System>(cx).and_then(|s| s.disk) else {
             return div().into_any_element();
         };
@@ -866,23 +869,30 @@ impl HomeScreen {
                 .into_any_element();
         }
         let large = size == Size::Large;
+        let figure = match (large, narrow) {
+            (true, false) => 48.,
+            (true, true) => 36.,
+            (false, false) => 30.,
+            (false, true) => 24.,
+        };
         div()
             .flex()
             .size_full()
             .flex_col()
-            .gap_3()
+            .map(|el| if narrow { el.gap(px(6.)) } else { el.gap_3() })
             .child(Self::label("hard-drive", "Storage", theme))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_baseline()
+                    .map(|el| if narrow { el.flex_col() } else { el.flex_wrap().items_baseline() })
+                    .when(narrow, |el| el.text_size(px(13.)).line_height(px(16.)))
                     .gap_x_2()
                     .child(
                         div()
                             .font_family(DISPLAY)
                             .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_size(px(if large { 48. } else { 30. }))
+                            .text_size(px(figure))
+                            .when(narrow, |el| el.line_height(px(figure * 1.15)))
                             .font_features(tabular())
                             .child(bytes(disk.used as f64)),
                     )
@@ -907,7 +917,7 @@ impl HomeScreen {
                                 .text_size(px(14.))
                                 .text_color(theme.mist)
                                 .font_features(tabular())
-                                .child(format!("{}% used", used.round()))
+                                .when(!narrow, |el| el.child(format!("{}% used", used.round())))
                                 .child(format!(
                                     "{} free",
                                     bytes(disk.total.saturating_sub(disk.used) as f64)
@@ -918,7 +928,7 @@ impl HomeScreen {
             .into_any_element()
     }
 
-    fn system(&self, size: Size, theme: &Theme, cx: &App) -> AnyElement {
+    fn system(&self, size: Size, narrow: bool, theme: &Theme, cx: &App) -> AnyElement {
         let Some(found) = data::query_ref::<data::System>(cx) else {
             return div().into_any_element();
         };
@@ -930,7 +940,7 @@ impl HomeScreen {
             bytes(found.memory.total as f64)
         );
         let cores = format!("{} cores", found.cpu_cores);
-        match size {
+        match if narrow && size == Size::Medium { Size::Small } else { size } {
             Size::Small => div()
                 .flex()
                 .size_full()
@@ -1003,12 +1013,12 @@ impl HomeScreen {
                             .flex_1()
                             .min_h_0()
                             .items_center()
-                            .gap_5()
+                            .map(|el| if narrow { el.gap_2() } else { el.gap_5() })
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .w(px(120.))
+                                    .w(px(if narrow { 72. } else { 120. }))
                                     .flex_none()
                                     .child(
                                         div()
@@ -1021,7 +1031,7 @@ impl HomeScreen {
                                         div()
                                             .font_family(DISPLAY)
                                             .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_size(px(30.))
+                                            .text_size(px(if narrow { 24. } else { 30. }))
                                             .font_features(tabular())
                                             .child(format!("{}%", value.round())),
                                     )
@@ -1290,9 +1300,9 @@ impl Render for HomeScreen {
         }
         let noticed = self.unsealed.is_some() || self.update_didnt_start.is_some() || self.nvidia;
         let notices = if noticed { self.notices.get() + 40. } else { 0. };
-        let start = crate::wm::TOP + 20.;
-        let screen = window.viewport_size();
-        let clear = f32::from(screen.height) - crate::wm::DOCK - start - notices - f32::from(self.scroll.offset().y);
+        let screen = Screen::of(window);
+        let start = screen.top + crate::wm::TOP + 20.;
+        let clear = screen.height - screen.bottom - crate::wm::DOCK - start - notices - f32::from(self.scroll.offset().y);
         for p in &placed {
             let [left, top, w, h] = shown[&p.id];
             let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
@@ -1352,8 +1362,8 @@ impl Render for HomeScreen {
             {
                 let native = matches!(found.widget, Widget::Native { .. });
                 let body = match &found.widget {
-                    Widget::Storage => self.storage(size, &theme, cx),
-                    Widget::System => self.system(size, &theme, cx),
+                    Widget::Storage => self.storage(size, w < NARROW, &theme, cx),
+                    Widget::System => self.system(size, w < NARROW, &theme, cx),
                     Widget::Native { app, name } => self.native(&p.id, app, name, size, &theme, cx),
                     Widget::Greeting => div().into_any_element(),
                 };
@@ -1412,10 +1422,26 @@ impl Render for HomeScreen {
             }
             area = area.child(piece);
         }
-        let buttons_below = editing && f32::from(screen.width) < crate::wm::COMPACT;
-        let covered = crate::wm::DOCK + if buttons_below { 48. } else { 0. };
-        let space = space_below(start + notices + height, f32::from(screen.height), covered, pitch_y);
-        div()
+        let buttons_below = editing && screen.compact();
+        let covered = screen.bottom + crate::wm::DOCK + if buttons_below { 48. } else { 0. };
+        let space = space_below(start + notices + height, screen.height, covered, pitch_y);
+        let under = (-f32::from(self.scroll.offset().y) / 24.).clamp(0., 1.);
+        let behind_bar = (under > 0.).then(|| {
+            let tall = screen.top + crate::wm::TOP + 12.;
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(tall))
+                .child(backdrop_blur(16. * under, tall / 2., Default::default()))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(theme.wall.alpha(0.55 * under), 0.),
+                    linear_color_stop(theme.wall.alpha(0.), 1.),
+                )))
+        });
+        let scroller = div()
             .id("home-screen")
             .size_full()
             .overflow_y_scroll()
@@ -1442,7 +1468,8 @@ impl Render for HomeScreen {
             .child(
                 div()
                     .w_full()
-                    .px_6()
+                    .pl(px(24. + screen.left))
+                    .pr(px(24. + screen.right))
                     .pt(px(start))
                     .pb(px(space))
                     .flex()
@@ -1471,7 +1498,8 @@ impl Render for HomeScreen {
                             .child(self.width.probe(cx.entity_id()))
                             .child(area),
                     ),
-            )
+            );
+        div().size_full().relative().child(scroller).children(behind_bar)
     }
 }
 

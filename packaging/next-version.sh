@@ -46,7 +46,10 @@ else
 fi
 
 if [ "$beta" = true ]; then
-    n=$(printf '%s\n' "$versions" | sed -n "s/^$(escape "$next")-beta\.\([0-9]*\)$/\1/p" | sort -n | tail -n 1)
+    # A deleted beta has no tag, but its version can't be published again
+    published=$(curl -fsS --fail-early --retry 3 "https://cdn.innatical.com/releases/os/{server,desktop,installer,desktop-ui,server-ui}/index.json")
+    published=$(printf '%s' "$published" | jq -r '.releases[].version, (.revoked // [])[]')
+    n=$(printf '%s\n%s\n' "$versions" "$published" | sed -n "s/^$(escape "$next")-beta\.\([0-9]*\)$/\1/p" | sort -n | tail -n 1)
     next="$next-beta.$((${n:-0} + 1))"
 fi
 

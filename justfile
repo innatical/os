@@ -59,7 +59,7 @@ next-version *args:
 release *args:
     packaging/tag-release.sh {{args}}
 
-# Stop a release that hasn't published anything, and delete its GitHub release and tag
+# Stop and delete an unpublished release or a pre-release, on GitHub and the CDN
 unrelease tag:
     packaging/unrelease.sh "{{tag}}"
 

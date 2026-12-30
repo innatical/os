@@ -1392,7 +1392,7 @@ async fn certify(server: &Hosted, front: &Front, spec: &Spec, domains: &[String]
             }
             Err(error) => {
                 tracing::warn!(%error, domain, "getting a certificate");
-                let wait = if asked { RETRY_AFTER } else { RETRY_UNASKED };
+                let wait = retry_in(asked, &error.to_string());
                 front.gave_up(domain, arrived, wait, Instant::now());
                 front.note(domain, "failed", Some(error.to_string()));
             }
@@ -1403,6 +1403,11 @@ async fn certify(server: &Hosted, front: &Front, spec: &Spec, domains: &[String]
         .lock()
         .unwrap()
         .retain(|domain, _| domains.contains(domain));
+}
+
+fn retry_in(asked: bool, error: &str) -> Duration {
+    let refused = asked && !error.contains("urn:ietf:params:acme:error:badNonce");
+    if refused { RETRY_AFTER } else { RETRY_UNASKED }
 }
 
 fn acme(error: instant_acme::Error) -> AppError {
@@ -1812,6 +1817,14 @@ mod tests {
             let (_, client) = listener.accept().await.unwrap();
             assert_eq!(client.ip(), Ipv6Addr::LOCALHOST);
         }
+    }
+
+    #[test]
+    fn only_a_real_refusal_waits_an_hour() {
+        let nonce = "Let's Encrypt: API error: JWS has an invalid anti-replay nonce: x (urn:ietf:params:acme:error:badNonce)";
+        assert_eq!(retry_in(true, nonce), RETRY_UNASKED);
+        assert_eq!(retry_in(false, "no connection"), RETRY_UNASKED);
+        assert_eq!(retry_in(true, "Let's Encrypt: API error: (urn:ietf:params:acme:error:rateLimited)"), RETRY_AFTER);
     }
 
     #[test]

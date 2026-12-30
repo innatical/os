@@ -65,7 +65,7 @@ jobs:
             if [ "$UI" = true ]; then
               found=$version
             else
-              found=$(curl -fsS --retry 5 "https://cdn.innatical.com/releases/os/$project/index.json" | jq -r '.releases[].version' |
+              found=$(curl -fsS --retry 5 "https://cdn.innatical.com/releases/os/$project/index.json" | jq -r '(.releases | map(.version)) - (.revoked // []) | .[]' |
                 grep -E "^$(printf '%s' "$line" | sed 's/\./\\./g')\.[0-9]+(-|$)" | { [ "$PRERELEASE" = true ] && cat || grep -v -- -; } |
                 sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')
               [ -n "$found" ] || { echo "No $project release on the $line line to ship with $TAG" >&2; exit 1; }

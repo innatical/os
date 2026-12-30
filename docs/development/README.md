@@ -271,16 +271,18 @@ A tag like `v26.50.0-beta.1` is built the same way but never becomes the latest.
 
 ### Taking one back
 
-Until you give the first approval, nothing has been published and you can delete the release:
+To delete a pre-release, or any release before you give the first approval:
 
 ```sh
 just unrelease v26.50.0-beta.1
 ```
 
-This stops the run and deletes the GitHub release and the tag, so the version can be used again. It refuses if any part is already on the CDN. In that case, keep the tag, revoke each published part and release a new version:
+This stops the run and deletes the GitHub release and the tag. Parts that were already published are revoked and deleted from the CDN too, and `just release --beta` then skips that version.
+
+A full release that's already published can only be revoked:
 
 ```sh
-just revoke 26.50.0-beta.1 desktop-ui server-ui
+just revoke 26.50.0 desktop-ui server-ui
 ```
 
 This runs the **Revoke a release** workflow, which has the signing key. Clients stop offering the release, and channels that were on it go back to the newest one before it.

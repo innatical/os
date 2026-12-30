@@ -66,7 +66,7 @@ previous() {
 }
 
 previous_ui() {
-    { curl -fs --retry 3 https://cdn.innatical.com/releases/os/desktop-ui/index.json || true; } | jq -r '.releases[].version' |
+    { curl -fs --retry 3 https://cdn.innatical.com/releases/os/desktop-ui/index.json || true; } | jq -r '(.releases | map(.version)) - (.revoked // []) | .[]' |
         while read -r released; do
             case "$released" in *-*) [ "$betas" = true ] || continue ;; esac
             [ "$(printf '%s\n%s\n' "$released" "$version" | sort -V | tail -n 1)" = "$released" ] && continue

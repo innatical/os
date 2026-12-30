@@ -11,6 +11,10 @@ on:
         description: "The parts to revoke: server, desktop, installer, desktop-ui or server-ui, separated by spaces"
         type: string
         required: true
+      delete:
+        description: Also delete a pre-release's files from the CDN
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,8 +31,10 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           PROJECTS: ${{ inputs.projects }}
+          DELETE: ${{ inputs.delete }}
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "$VERSION isn't a version like 26.50.0-beta.1" >&2; exit 1; }
+          [[ "$DELETE" != true || "$VERSION" == *-* ]] || { echo "Only pre-releases can be deleted, and $VERSION isn't one" >&2; exit 1; }
           read -ra projects <<< "$PROJECTS"
           [ "${#projects[@]}" -gt 0 ] || { echo "Name at least one part" >&2; exit 1; }
           for project in "${projects[@]}"; do
@@ -53,5 +59,23 @@ jobs:
         run: |
           read -ra projects <<< "$PROJECTS"
           for project in "${projects[@]}"; do
-            innship --project "$project" revoke "$VERSION"
+            index=$(curl -fsS --retry 5 "https://cdn.innatical.com/releases/os/$project/index.json?$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+            if jq -e --arg version "$VERSION" '(.revoked // []) | index($version)' <<< "$index" >/dev/null; then
+              echo "$project $VERSION is already revoked"
+            else
+              innship --project "$project" revoke "$VERSION"
+            fi
+          done
+      - name: Delete each part's files
+        if: inputs.delete
+        env:
+          VERSION: ${{ inputs.version }}
+          PROJECTS: ${{ inputs.projects }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          read -ra projects <<< "$PROJECTS"
+          for project in "${projects[@]}"; do
+            sh scripts/r2.sh delete "innatical-cdn/releases/os/$project/$VERSION/"
           done

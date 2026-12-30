@@ -95,10 +95,93 @@ pub fn snap(width: f32) -> u32 {
         .unwrap_or(WIDTHS[WIDTHS.len() - 1])
 }
 
-#[cfg(feature = "render")]
-pub fn render(accent: &Accent, dark: bool, kind: Wallpaper, width: u32) -> Result<Vec<u8>, String> {
-    use image::{ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder};
+const STEP: u32 = 240;
+const LARGEST: u32 = 3840;
 
+/// The size in pixels to ask for a wallpaper in, to fill a screen. Few sizes means few to keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    pub across: u32,
+    pub down: u32,
+}
+
+impl Shape {
+    pub fn covering(across: f32, down: f32) -> Self {
+        let up = |side: f32| ((side.max(1.) as u32).div_ceil(STEP) * STEP).min(LARGEST);
+        Self { across: up(across), down: up(down) }
+    }
+
+    pub fn known(self) -> bool {
+        [self.across, self.down]
+            .iter()
+            .all(|side| (STEP..=LARGEST).contains(side) && side % STEP == 0)
+    }
+}
+
+#[cfg(feature = "render")]
+fn jpeg(image: &image::RgbImage, quality: u8) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(image)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Keeps the middle that a screen this shape shows, and never enlarges it.
+#[cfg(feature = "render")]
+fn fill(image: image::RgbImage, shape: Shape) -> image::RgbImage {
+    use image::imageops;
+
+    let (width, height) = image.dimensions();
+    let (across, down) = (f64::from(shape.across), f64::from(shape.down));
+    let scale = (across / f64::from(width)).max(down / f64::from(height));
+    let w = ((across / scale).round() as u32).clamp(1, width);
+    let h = ((down / scale).round() as u32).clamp(1, height);
+    let cut = imageops::crop_imm(&image, (width - w) / 2, (height - h) / 2, w, h);
+    if scale >= 1. {
+        return cut.to_image();
+    }
+    imageops::resize(&*cut, shape.across, shape.down, imageops::FilterType::Triangle)
+}
+
+/// Someone's own picture, made to fill a screen. Animated and see-through ones are left to be shown as they are.
+#[cfg(feature = "render")]
+pub fn picture(bytes: &[u8], shape: Shape) -> Result<Vec<u8>, String> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, codecs::webp::WebPDecoder};
+    use std::io::Cursor;
+
+    const MOST: u64 = 200 * 1024 * 1024;
+
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
+    let still = match reader.format() {
+        Some(ImageFormat::Jpeg | ImageFormat::Png) => true,
+        Some(ImageFormat::WebP) => WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| !d.has_animation()),
+        _ => false,
+    };
+    if !still {
+        return Err("not a still picture".into());
+    }
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    if decoder.total_bytes() > MOST {
+        return Err("too many pixels".into());
+    }
+    let turned = decoder.orientation().map_err(|e| e.to_string())?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    if image.color().has_alpha() && image.to_rgba8().pixels().any(|p| p[3] < 255) {
+        return Err("see-through".into());
+    }
+    image.apply_orientation(turned);
+    jpeg(&fill(image.into_rgb8(), shape), 85)
+}
+
+#[cfg(feature = "render")]
+pub fn render(
+    accent: &Accent,
+    dark: bool,
+    kind: Wallpaper,
+    width: u32,
+    shape: Option<Shape>,
+) -> Result<Vec<u8>, String> {
     if !WIDTHS.contains(&width) || kind == Wallpaper::Custom {
         return Err("no such wallpaper".into());
     }
@@ -121,11 +204,12 @@ pub fn render(accent: &Accent, dark: bool, kind: Wallpaper, width: u32) -> Resul
             [p.red(), p.green(), p.blue()]
         })
         .collect();
-    let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, 90)
-        .write_image(&rgb, size.width(), size.height(), ExtendedColorType::Rgb8)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+    let image = image::RgbImage::from_raw(size.width(), size.height(), rgb).ok_or("the wallpaper has no size")?;
+    let image = match shape {
+        Some(shape) => fill(image, shape),
+        None => image,
+    };
+    jpeg(&image, 90)
 }
 
 #[cfg(test)]
@@ -173,11 +257,68 @@ mod tests {
             Wallpaper::Plain,
         ] {
             for dark in [false, true] {
-                let jpeg = render(&MOSS, dark, kind, 480).unwrap();
+                let jpeg = render(&MOSS, dark, kind, 480, None).unwrap();
                 assert_eq!(&jpeg[..3], [0xff, 0xd8, 0xff], "{kind:?}");
             }
         }
-        assert!(render(&MOSS, true, Wallpaper::Custom, 480).is_err());
-        assert!(render(&MOSS, true, Wallpaper::Lines, 500).is_err());
+        assert!(render(&MOSS, true, Wallpaper::Custom, 480, None).is_err());
+        assert!(render(&MOSS, true, Wallpaper::Lines, 500, None).is_err());
+    }
+
+    #[test]
+    fn shapes_come_in_few_sizes() {
+        assert_eq!(Shape::covering(1005., 2185.), Shape { across: 1200, down: 2400 });
+        assert_eq!(Shape::covering(9000., 0.), Shape { across: 3840, down: 240 });
+        assert!(Shape::covering(1005., 2185.).known());
+        assert!(!Shape { across: 1201, down: 2400 }.known());
+        assert!(!Shape { across: 0, down: 2400 }.known());
+    }
+
+    #[cfg(feature = "render")]
+    fn size(jpeg: &[u8]) -> (u32, u32) {
+        image::load_from_memory(jpeg).unwrap().to_rgb8().dimensions()
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn wallpapers_are_cut_to_the_screen() {
+        let tall = Shape { across: 480, down: 960 };
+        let cut = render(&MOSS, true, Wallpaper::Lines, 960, Some(tall)).unwrap();
+        assert_eq!(size(&cut), (300, 600));
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn pictures_shrink_to_the_screen_but_never_grow() {
+        let image = image::RgbImage::from_fn(1600, 1000, |x, _| match x {
+            600..1000 => image::Rgb([240, 20, 20]),
+            _ => image::Rgb([20, 20, 240]),
+        });
+        let bytes = jpeg(&image, 90).unwrap();
+        let tall = picture(&bytes, Shape { across: 240, down: 720 }).unwrap();
+        assert_eq!(size(&tall), (240, 720));
+        let shown = image::load_from_memory(&tall).unwrap().to_rgb8();
+        assert!([5, 120, 235].iter().all(|x| shown.get_pixel(*x, 360)[0] > 200));
+        assert_eq!(size(&picture(&bytes, Shape { across: 3840, down: 2400 }).unwrap()), (1600, 1000));
+        assert!(picture(b"GIF89a", tall_shape()).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn see_through_pictures_stay_as_they_are() {
+        let png = |alpha| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, alpha]))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        assert!(picture(&png(255), tall_shape()).is_ok());
+        assert!(picture(&png(90), tall_shape()).is_err());
+    }
+
+    #[cfg(feature = "render")]
+    fn tall_shape() -> Shape {
+        Shape { across: 480, down: 960 }
     }
 }

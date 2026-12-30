@@ -941,6 +941,34 @@ impl Files {
         .await
     }
 
+    /// Reads a file along with its tag, or just the tag when it's one of `known`.
+    pub async fn read_tagged(
+        &self,
+        path: String,
+        limit: u64,
+        known: Option<String>,
+    ) -> Result<(String, Option<Vec<u8>>)> {
+        self.run(move |root, _| {
+            let at = locate(root, &path, Access::Read)?;
+            let mut file = fs::File::open(&at).map_err(io_error)?;
+            let meta = file.metadata().map_err(io_error)?;
+            if meta.is_dir() {
+                return Err(is_folder());
+            }
+            if meta.len() > limit {
+                return Err(AppError::Api(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+            }
+            let tag = etag(meta.len(), seconds(meta.modified()));
+            if known.is_some_and(|tags| tags.split(',').any(|t| t.trim() == tag)) {
+                return Ok((tag, None));
+            }
+            let mut bytes = Vec::new();
+            io::Read::by_ref(&mut file).take(limit).read_to_end(&mut bytes)?;
+            Ok((tag, Some(bytes)))
+        })
+        .await
+    }
+
     pub async fn write(
         &self,
         path: String,

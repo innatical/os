@@ -55,7 +55,7 @@ struct Thumbs {
 impl gpui::Global for Thumbs {}
 
 fn thumb(kind: Wallpaper, theme: &Theme, cx: &mut App) -> Option<Arc<Image>> {
-    match wallpaper::served(&theme.with_wallpaper(kind), THUMB_WIDTH * 2.0, cx) {
+    match wallpaper::served(&theme.with_wallpaper(kind), THUMB_WIDTH * 2.0, None, cx) {
         Served::Ready(image) => return Some(image),
         Served::Loading => return None,
         Served::Unavailable => {}

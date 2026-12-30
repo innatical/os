@@ -165,6 +165,12 @@ impl Api {
         .await
     }
 
+    /// A picture cut and shrunk to fill this many pixels across and down.
+    pub async fn picture(&self, at: &FilesAt, path: &str, (across, down): (u32, u32)) -> Result<Vec<u8>> {
+        let query = query(&[("path", path), ("across", &across.to_string()), ("down", &down.to_string())]);
+        self.bytes(&self.files_path(at, &format!("/files/picture?{query}")), None).await
+    }
+
     pub fn file_url(&self, at: &FilesAt, path: &str, download: bool, key: Option<&str>) -> String {
         let mut params = vec![("path", path)];
         if download {

@@ -147,6 +147,7 @@ POST /files/move person
 GET /files/passwords admin
 POST /files/passwords admin
 DELETE /files/passwords/{id} admin
+GET /files/picture person
 GET /files/places person
 GET /files/search person
 DELETE /files/trash person

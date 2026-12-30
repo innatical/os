@@ -1,15 +1,17 @@
 use api::Server;
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, EmptyView, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    AnyElement, AnyView, App, AppContext, Context, EmptyView, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     Focusable, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
     apps::sidebar::{self, heading_button, nav_item, section_heading, sidebar_item},
+    color::Color,
     data,
     errors::error_text,
     parts::problem,
+    screen::Screen,
     session::Session,
     term::{self, Host, TermEvent, TermView},
     theme::Theme,
@@ -330,8 +332,7 @@ impl Terminal {
                         .flex()
                         .items_center()
                         .group(close.clone())
-                        .invisible()
-                        .group_hover(group, |s| s.visible())
+                        .when(!listing, |el| el.invisible().group_hover(group, |s| s.visible()))
                         .child(
                             icon("xmark")
                                 .size_3p5()
@@ -395,6 +396,67 @@ impl Terminal {
             nav.extend(self.section(Some(&server.id), false, theme, cx));
         }
         nav
+    }
+
+    /// The keys a phone's keyboard doesn't have, shown above it.
+    fn keys(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tab = self.current.and_then(|at| self.tabs.get(at))?;
+        let view = &tab.view;
+        let (held, selected) = {
+            let shown = view.read(cx);
+            (shown.holding, shown.selected_text().is_some())
+        };
+        let key = |id: &'static str, face: AnyElement, on: bool, press: fn(&mut TermView, &mut Window, &mut Context<TermView>)| {
+            let view = view.clone();
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(38.))
+                .min_w(px(40.))
+                .px(px(11.))
+                .rounded(px(12.))
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .map(|el| match on {
+                    true => el.bg(theme.primary).text_color(Color::WHITE),
+                    false => el.bg(theme.raised).text_color(theme.foreground),
+                })
+                // Keeps the terminal focused, so the keyboard stays open.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |_, window, cx| view.update(cx, |view, cx| press(view, window, cx)))
+                .child(face)
+        };
+        let word = |text: &'static str| text.into_any_element();
+        let glyph = |glyph: gpui::Svg| glyph.size(px(15.)).text_color(theme.foreground).into_any_element();
+        let row = div()
+            .id("terminal-keys")
+            .flex()
+            .flex_none()
+            .gap(px(6.))
+            .overflow_x_scroll()
+            .when(selected, |el| {
+                el.child(key("key-copy", word("Copy"), false, |view, _, cx| view.copy(cx)))
+            })
+            .child(key("key-escape", word("esc"), false, |view, _, cx| view.tap("escape", cx)))
+            .child(key("key-tab", word("tab"), false, |view, _, cx| view.tap("tab", cx)))
+            .child(key("key-control", word("ctrl"), held.control, |view, _, cx| {
+                view.hold(|held| held.control = !held.control, cx)
+            }))
+            .child(key("key-alt", word("alt"), held.alt, |view, _, cx| view.hold(|held| held.alt = !held.alt, cx)))
+            .child(key("key-up", glyph(icon("arrow-up")), false, |view, _, cx| view.tap("up", cx)))
+            .child(key("key-down", glyph(icon("arrow-down")), false, |view, _, cx| view.tap("down", cx)))
+            .child(key("key-left", glyph(icon("arrow-left")), false, |view, _, cx| view.tap("left", cx)))
+            .child(key("key-right", glyph(icon("arrow-right")), false, |view, _, cx| view.tap("right", cx)))
+            .child(key("key-paste", word("Paste"), false, |view, window, cx| view.paste(window, cx)))
+            .child(key("key-slash", word("/"), false, |view, _, cx| view.tap("/", cx)))
+            .child(key("key-dash", word("-"), false, |view, _, cx| view.tap("-", cx)))
+            .child(key("key-pipe", word("|"), false, |view, _, cx| view.tap("|", cx)))
+            .child(key("key-tilde", word("~"), false, |view, _, cx| view.tap("~", cx)));
+        Some(row.into_any_element())
     }
 
     fn body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -476,6 +538,7 @@ impl Render for Terminal {
                 .child(sidebar::list(nav));
         }
         let body = self.body(&theme, cx);
+        let keys = (Screen::of(window).keyboard > 0.).then(|| self.keys(&theme, cx)).flatten();
         let beside = !sidebar::stacked(owner, cx);
         let width = sidebar::width(owner, "terminal", cx);
         div()
@@ -516,7 +579,8 @@ impl Render for Terminal {
                             .overflow_hidden()
                             .bg(theme.sheet)
                             .child(body),
-                    ),
+                    )
+                    .children(keys),
             )
             .children(beside.then(|| sidebar::grip(owner, "terminal", width - sidebar::OUTSET, cx)))
     }

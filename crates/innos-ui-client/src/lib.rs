@@ -746,8 +746,19 @@ impl Api {
         Ok(token.token)
     }
 
-    pub async fn wallpaper(&self, style: &str, accent: &str, dark: bool, width: u32) -> Result<Vec<u8>> {
-        let path = format!("/wallpaper?style={style}&accent={accent}&dark={dark}&width={width}");
+    /// `shape` is how many pixels across and down to cut it to.
+    pub async fn wallpaper(
+        &self,
+        style: &str,
+        accent: &str,
+        dark: bool,
+        width: u32,
+        shape: Option<(u32, u32)>,
+    ) -> Result<Vec<u8>> {
+        let mut path = format!("/wallpaper?style={style}&accent={accent}&dark={dark}&width={width}");
+        if let Some((across, down)) = shape {
+            path.push_str(&format!("&across={across}&down={down}"));
+        }
         self.bytes(&path, Some(8 * 1024 * 1024)).await
     }
 

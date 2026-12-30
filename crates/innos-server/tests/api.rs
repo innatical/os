@@ -2349,6 +2349,42 @@ async fn tells_open_views_what_changed() {
 }
 
 #[tokio::test]
+async fn sizes_pictures_for_the_screen() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let bearer = format!("Bearer {token}");
+    let auth = [("authorization", bearer.as_str())];
+    let accent = "1f9a5c,7fd9a4,03110a,f2fbf5";
+    let wallpaper = format!("/api/wallpaper?style=lines&accent={accent}&dark=true&width=1440");
+    let (_, _, original) = server.raw("GET", &wallpaper, &auth, b"").await;
+    let tall = format!("{wallpaper}&across=480&down=960");
+    let (status, _, cut) = server.raw("GET", &tall, &auth, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cut.len() < original.len());
+    server.raw("PUT", "/api/files/content?path=sky.jpg", &auth, &original).await;
+
+    let sized = "/api/files/picture?path=sky.jpg&across=480&down=960";
+    let (status, headers, body) = server.raw("GET", sized, &auth, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "image/jpeg");
+    assert!(body.starts_with(&[0xff, 0xd8, 0xff]) && body.len() < original.len());
+    let tag = headers["etag"].to_str().unwrap().to_owned();
+    let again = [auth[0], ("if-none-match", tag.as_str())];
+    let (status, _, body) = server.raw("GET", sized, &again, b"").await;
+    assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0));
+
+    let (status, _, _) = server.raw("GET", sized, &[], b"").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let odd = "/api/files/picture?path=sky.jpg&across=481&down=960";
+    let (status, _, _) = server.raw("GET", odd, &auth, b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    server.raw("PUT", "/api/files/content?path=notes.txt", &auth, b"hello").await;
+    let words = "/api/files/picture?path=notes.txt&across=480&down=960";
+    let (status, _, _) = server.raw("GET", words, &auth, b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn keeps_files_in_folders_with_a_trash() {
     let server = harness().await;
     let token = server.set_up().await;

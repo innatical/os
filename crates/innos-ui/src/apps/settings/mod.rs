@@ -368,6 +368,7 @@ impl Settings {
                 let _ = api.unlink().await;
             }
             api.sign_out().await;
+            let _ = cx.update(|_, cx| crate::prefs::remember_wallpaper(None, cx));
             if let Some(done) = done {
                 let _ = cx.update(|window, cx| done(window, cx));
             }

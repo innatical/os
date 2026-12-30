@@ -10,4 +10,4 @@ render = ["dep:resvg", "dep:image"]
 
 [dependencies]
 resvg = { version = "=0.49.0", default-features = false, optional = true }
-image = { version = "=0.25.10", default-features = false, features = ["jpeg"], optional = true }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"], optional = true }

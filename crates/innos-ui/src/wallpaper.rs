@@ -7,7 +7,7 @@ use gpui::{
 
 use api::{FilesAt, WallpaperImage};
 
-use innos_look::{H, W};
+use innos_look::{H, Shape, W};
 
 use crate::{
     color::Color,
@@ -30,7 +30,15 @@ pub(crate) enum Served {
     Ready(Arc<Image>),
 }
 
-type ServedKey = (String, bool, Wallpaper, u32);
+type ServedKey = (String, bool, Wallpaper, u32, Option<Shape>);
+
+/// Browsers get wallpapers sized for the window. More detail than this isn't seen on a phone, but takes longer to load.
+const DENSEST: f32 = 2.5;
+
+fn shape(window: &Window) -> Shape {
+    let (view, scale) = (window.viewport_size(), window.scale_factor().min(DENSEST));
+    Shape::covering(f32::from(view.width) * scale, f32::from(view.height) * scale)
+}
 
 #[derive(Default)]
 struct Fetched {
@@ -40,15 +48,18 @@ struct Fetched {
 
 impl gpui::Global for Fetched {}
 
-pub(crate) fn served(theme: &Theme, pixels: f32, cx: &mut App) -> Served {
-    if !cfg!(target_family = "wasm") || cx.default_global::<Fetched>().failed {
+pub(crate) fn served(theme: &Theme, pixels: f32, cut: Option<Shape>, cx: &mut App) -> Served {
+    if !cfg!(target_family = "wasm")
+        || theme.wallpaper == Wallpaper::Custom
+        || cx.default_global::<Fetched>().failed
+    {
         return Served::Unavailable;
     }
     let Some(api) = cx.try_global::<Session>().map(|s| s.api.clone()) else {
         return Served::Unavailable;
     };
     let accent = crate::theme::look(&theme.accent).param();
-    let key = (accent.clone(), theme.dark, theme.wallpaper, innos_look::snap(pixels));
+    let key = (accent.clone(), theme.dark, theme.wallpaper, innos_look::snap(pixels), cut);
     if let Some(held) = cx.global::<Fetched>().images.get(&key) {
         return held.clone().map_or(Served::Loading, Served::Ready);
     }
@@ -67,8 +78,9 @@ pub(crate) fn served(theme: &Theme, pixels: f32, cx: &mut App) -> Served {
     }
     cx.global_mut::<Fetched>().images.insert(key.clone(), None);
     cx.spawn(async move |cx| {
-        let (_, dark, kind, width) = &key;
-        let fetched = api.wallpaper(kind.name(), &accent, *dark, *width).await;
+        let (_, dark, kind, width, cut) = &key;
+        let cut = cut.map(|c| (c.across, c.down));
+        let fetched = api.wallpaper(kind.name(), &accent, *dark, *width, cut).await;
         cx.update(|cx| {
             let held = cx.global_mut::<Fetched>();
             match fetched {
@@ -146,6 +158,41 @@ fn format_of(bytes: &[u8]) -> Option<ImageFormat> {
 struct Custom {
     source: Option<WallpaperImage>,
     image: Option<Arc<Image>>,
+    /// What to size it for, in browsers.
+    screen: Option<Shape>,
+    asked: Option<Shape>,
+}
+
+impl Custom {
+    fn fits(&self) -> bool {
+        match (self.asked, self.screen) {
+            (Some(asked), Some(screen)) => asked.across >= screen.across && asked.down >= screen.down,
+            (asked, screen) => asked == screen,
+        }
+    }
+}
+
+/// Lets go of a picture, unless it's still on the screen until the next one is ready.
+fn drop_unshown(image: Option<Arc<Image>>, cx: &mut App) {
+    let shown = cx.default_global::<Wallpapers>().shown.as_ref().map(|shown| shown.id());
+    if let Some(image) = image
+        && Some(image.id()) != shown
+    {
+        image.remove_asset(cx);
+    }
+}
+
+async fn fetch_custom(api: &api::Api, source: &WallpaperImage, shape: Option<Shape>) -> Option<Vec<u8>> {
+    if source.server.is_some() && api.me().is_none() {
+        let _ = api.servers().await;
+    }
+    let at = FilesAt { server: source.server.clone(), system: false };
+    if let Some(shape) = shape
+        && let Ok(bytes) = api.picture(&at, &source.path, (shape.across, shape.down)).await
+    {
+        return Some(bytes);
+    }
+    api.file_bytes(&at, &source.path, None).await.ok()
 }
 
 impl gpui::Global for Custom {}
@@ -161,19 +208,18 @@ impl gpui::Global for Upload {}
 pub fn custom_image(cx: &mut App) -> Option<Arc<Image>> {
     let wanted = cx.try_global::<Prefs>().and_then(|p| p.look.image.clone());
     let custom = cx.default_global::<Custom>();
-    if custom.source != wanted {
-        custom.source = wanted.clone();
-        if let Some(old) = custom.image.take() {
-            old.remove_asset(cx);
+    if custom.source != wanted || !custom.fits() {
+        let asked = custom.screen;
+        custom.asked = asked;
+        if custom.source != wanted {
+            custom.source = wanted.clone();
+            let old = custom.image.take();
+            drop_unshown(old, cx);
         }
         if let (Some(source), Some(session)) = (wanted, cx.try_global::<Session>()) {
             let api = session.api.clone();
             cx.spawn(async move |cx| {
-                if source.server.is_some() && api.me().is_none() {
-                    let _ = api.servers().await;
-                }
-                let at = FilesAt { server: source.server.clone(), system: false };
-                let Ok(bytes) = api.file_bytes(&at, &source.path, None).await else {
+                let Some(bytes) = fetch_custom(&api, &source, asked).await else {
                     return;
                 };
                 let Some(format) = format_of(&bytes) else {
@@ -181,8 +227,10 @@ pub fn custom_image(cx: &mut App) -> Option<Arc<Image>> {
                 };
                 cx.update(|cx| {
                     let custom = cx.default_global::<Custom>();
-                    if custom.source.as_ref() == Some(&source) {
-                        custom.image = Some(Arc::new(Image::from_bytes(format, bytes.clone())));
+                    if custom.source.as_ref() == Some(&source) && custom.asked == asked {
+                        let image = Arc::new(Image::from_bytes(format, bytes.clone()));
+                        let old = custom.image.replace(image.clone()).filter(|old| old.id() != image.id());
+                        drop_unshown(old, cx);
                         palette::learn(source, bytes, cx);
                         cx.refresh_windows();
                     }
@@ -245,6 +293,7 @@ fn choose_local_image(cx: &mut App) {
             }
             let custom = cx.default_global::<Custom>();
             custom.source = Some(source.clone());
+            custom.asked = custom.screen;
             custom.image = Some(Arc::new(Image::from_bytes(format, bytes.clone())));
             palette::learn(source.clone(), bytes, cx);
             prefs::set_look(
@@ -358,7 +407,7 @@ fn share_with_screens(theme: &Theme, cx: &mut App) {
             }
             (_, Some(image)) => image.bytes.clone(),
             (ScreenKey::Builtin(accent, dark, kind), None) => {
-                match api.wallpaper(kind.name(), accent, *dark, SCREEN_WIDTH).await {
+                match api.wallpaper(kind.name(), accent, *dark, SCREEN_WIDTH, None).await {
                     Ok(bytes) => bytes,
                     Err(_) => return,
                 }
@@ -380,21 +429,24 @@ fn share_with_screens(theme: &Theme, cx: &mut App) {
 pub fn wallpaper(window: &mut Window, cx: &mut App) -> impl IntoElement {
     let theme = *cx.global::<Theme>();
     share_with_screens(&theme, cx);
-    if theme.wallpaper == Wallpaper::Custom {
-        if let Some(image) = custom_image(cx) {
-            return div()
-                .absolute()
-                .inset_0()
-                .bg(base_of(&theme))
-                .child(img(image).size_full().object_fit(ObjectFit::Cover));
-        }
+    let shape = shape(window);
+    if cfg!(target_family = "wasm") {
+        cx.default_global::<Custom>().screen = Some(shape);
     }
-    let width = raster_width(window, W, H);
-    let image = match served(&theme, width * 2.0, cx) {
-        Served::Ready(image) => Some(image),
-        Served::Loading => None,
-        Served::Unavailable => Some(rendered(&theme, width, cx)),
+    let own = theme.wallpaper == Wallpaper::Custom
+        && cx.try_global::<Prefs>().is_some_and(|prefs| prefs.look.image.is_some());
+    let image = if own {
+        custom_image(cx)
+    } else {
+        let pixels = (shape.across as f32).max(shape.down as f32 * W / H);
+        let cut = (shape.across < shape.down).then_some(shape);
+        match served(&theme, pixels, cut, cx) {
+            Served::Ready(image) => Some(image),
+            Served::Loading => None,
+            Served::Unavailable => Some(rendered(&theme, raster_width(window, W, H), cx)),
+        }
     };
+    let preview = if own { palette::preview(cx) } else { None };
     let image = match image {
         Some(image) if image.clone().use_render_image(window, cx).is_some() => {
             let old = cx.default_global::<Wallpapers>().shown.replace(image.clone());
@@ -405,7 +457,7 @@ pub fn wallpaper(window: &mut Window, cx: &mut App) -> impl IntoElement {
             }
             Some(image)
         }
-        image => cx.default_global::<Wallpapers>().shown.clone().or(image),
+        image => cx.default_global::<Wallpapers>().shown.clone().or(preview).or(image),
     };
     div()
         .absolute()

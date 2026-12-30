@@ -591,6 +591,8 @@ mod web {
             .with_assets(Assets)
             .run(move |cx: &mut App| {
                 ui::init(cx, prefs()).expect("fonts load");
+                let kept = storage().and_then(|s| s.get_item(ui::prefs::WALLPAPER_KEY).ok().flatten());
+                ui::prefs::recall_wallpaper(kept.as_deref(), cx);
                 watch_visibility(cx);
                 cx.set_global(page_color());
                 let innatical_id = innatical_id_return();

@@ -101,11 +101,15 @@ pub struct TermView {
     pub ended: Option<SharedString>,
     scheme: Option<(Color, Color, Color)>,
     events: Option<gpui::Task<()>>,
+    /// Held down from the row of keys on a phone, until the next key.
+    pub holding: Modifiers,
+    scrolled: f32,
 }
 
 pub enum TermEvent {
     Process,
     Ended,
+    Holding,
 }
 
 impl gpui::EventEmitter<TermEvent> for TermView {}
@@ -176,6 +180,8 @@ impl TermView {
             ended: None,
             scheme: None,
             events: None,
+            holding: Modifiers::default(),
+            scrolled: 0.,
         }
     }
 
@@ -556,23 +562,26 @@ impl TermView {
             ScrollDelta::Lines(lines) => lines.y,
             ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / f32::from(self.cell.height),
         };
-        if lines.abs() < 0.5 {
+        self.scrolled += lines;
+        let lines = self.scrolled.trunc();
+        if lines == 0. {
             return;
         }
+        self.scrolled -= lines;
         if self.tracking(&event.modifiers) {
             self.prepare_mouse(event.position, &event.modifiers, false);
             let button = if lines > 0. { mouse::Button::Four } else { mouse::Button::Five };
-            for _ in 0..(lines.abs().round() as usize).min(10) {
+            for _ in 0..(lines.abs() as usize).min(10) {
                 self.encode_mouse(mouse::Action::Press, Some(button));
                 self.encode_mouse(mouse::Action::Release, Some(button));
             }
             return;
         }
-        let _ = self.terminal.scroll_viewport(ScrollViewport::Delta(-(lines.round() as isize)));
+        let _ = self.terminal.scroll_viewport(ScrollViewport::Delta(-(lines as isize)));
         cx.notify();
     }
 
-    fn selected_text(&self) -> Option<String> {
+    pub fn selected_text(&self) -> Option<String> {
         let selection = self.terminal.selection().ok().flatten()?;
         let mut formatter = Formatter::new(&self.terminal).ok()?;
         formatter
@@ -595,7 +604,7 @@ impl TermView {
         let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
     }
 
-    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.paste_text(&text);
             return;
@@ -615,9 +624,7 @@ impl TermView {
         let name = keystroke.key.as_str();
         let clipboard = (m.platform && !m.control && !m.alt) || (m.control && m.shift && !m.platform);
         if clipboard && name == "c" {
-            if let Some(text) = self.selected_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+            self.copy(cx);
             cx.stop_propagation();
             return;
         }
@@ -629,9 +636,16 @@ impl TermView {
         if m.platform {
             return;
         }
-        let Some((key, unshifted)) = key_of(name) else { return };
+        if self.press(name, m, keystroke.key_char.clone(), event.is_held, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Sends a key press as the shell expects it, if it's a key terminals know.
+    fn press(&mut self, name: &str, m: &Modifiers, typed: Option<String>, held: bool, cx: &mut Context<Self>) -> bool {
+        let Some((key, unshifted)) = key_of(name) else { return false };
         let mut mods = mods(m);
-        let typed = keystroke.key_char.clone().filter(|_| !m.control);
+        let typed = typed.filter(|_| !m.control);
         let mut consumed = key::Mods::empty();
         if typed.is_some() && m.shift {
             consumed |= key::Mods::SHIFT;
@@ -641,7 +655,7 @@ impl TermView {
             mods.remove(key::Mods::ALT);
         }
         self.key
-            .set_action(if event.is_held { key::Action::Repeat } else { key::Action::Press })
+            .set_action(if held { key::Action::Repeat } else { key::Action::Press })
             .set_key(key)
             .set_mods(mods)
             .set_consumed_mods(consumed)
@@ -660,11 +674,60 @@ impl TermView {
             self.send(&out);
             cx.notify();
         }
-        cx.stop_propagation();
+        true
+    }
+
+    /// Presses a key phones don't have, along with any that are being held.
+    pub fn tap(&mut self, name: &str, cx: &mut Context<Self>) {
+        let held = self.let_go(cx);
+        let typed = (name.chars().count() == 1).then(|| name.to_owned());
+        self.press_holding(name, held, typed, cx);
+    }
+
+    fn press_holding(&mut self, name: &str, mut held: Modifiers, typed: Option<String>, cx: &mut Context<Self>) -> bool {
+        if held.alt && typed.is_some() {
+            held.alt = false;
+            self.send(b"\x1b");
+        }
+        self.press(name, &held, typed, false, cx)
+    }
+
+    /// Holds a modifier until the next key, or lets it go again.
+    pub fn hold(&mut self, change: impl FnOnce(&mut Modifiers), cx: &mut Context<Self>) {
+        change(&mut self.holding);
+        cx.emit(TermEvent::Holding);
+    }
+
+    fn let_go(&mut self, cx: &mut Context<Self>) -> Modifiers {
+        let held = std::mem::take(&mut self.holding);
+        if held.modified() {
+            cx.emit(TermEvent::Holding);
+        }
+        held
+    }
+
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 
     /// Sends what a phone's keyboard typed.
     fn type_text(&mut self, deleted: usize, text: &str, cx: &mut Context<Self>) {
+        if self.holding.modified() {
+            let held = self.let_go(cx);
+            let mut typed = text.chars();
+            let (name, character) = match (deleted, typed.next(), typed.next()) {
+                (0, Some('\n'), None) => ("enter", None),
+                (0, Some(' '), None) => ("space", Some(text)),
+                (0, Some(_), None) => (text, Some(text)),
+                (1, None, None) => ("backspace", None),
+                _ => ("", None),
+            };
+            if !name.is_empty() && self.press_holding(name, held, character.map(str::to_owned), cx) {
+                return;
+            }
+        }
         let mut out = vec![0x7f; deleted];
         out.extend(text.replace('\n', "\r").bytes());
         let _ = self.terminal.set_selection(None);
@@ -862,6 +925,41 @@ mod tests {
         let (_view, cx, recorded, _sender) = open(cx);
         cx.simulate_keystrokes("l s space - a enter ctrl-c up tab escape backspace");
         assert_eq!(&*recorded.written.borrow(), b"ls -a\r\x03\x1b[A\t\x1b\x7f");
+    }
+
+    #[gpui::test]
+    fn keys_held_on_a_phone_change_the_next_one(cx: &mut TestAppContext) {
+        let (view, cx, recorded, _sender) = open(cx);
+        view.update(cx, |view, cx| {
+            view.type_text(0, "s", cx);
+            view.hold(|held| held.control = true, cx);
+            view.type_text(0, "c", cx);
+            view.type_text(0, "c", cx);
+            view.hold(|held| held.alt = true, cx);
+            view.type_text(0, "b", cx);
+            view.hold(|held| held.alt = true, cx);
+            view.type_text(1, "", cx);
+            view.hold(|held| held.control = true, cx);
+            view.tap("left", cx);
+            view.tap("escape", cx);
+            view.tap("|", cx);
+            assert!(!view.holding.modified());
+        });
+        assert_eq!(&*recorded.written.borrow(), b"s\x03c\x1bb\x1b\x7f\x1b[1;5D\x1b|");
+    }
+
+    #[gpui::test]
+    fn slow_scrolling_adds_up(cx: &mut TestAppContext) {
+        let (view, cx, _recorded, sender) = open(cx);
+        sender.unbounded_send(PtyEvent::Output(b"line\r\n".repeat(200))).unwrap();
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let slow = ScrollEvent { delta: ScrollDelta::Lines(point(0., 0.25)), ..Default::default() };
+            let moved = |view: &TermView| view.terminal.scrollbar().map(|s| s.offset).unwrap_or_default();
+            let before = moved(view);
+            (0..8).for_each(|_| view.scroll(&slow, window, cx));
+            assert_eq!(before - moved(view), 2);
+        });
     }
 
     #[gpui::test]

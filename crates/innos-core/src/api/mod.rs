@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use innos_look::Shape;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
@@ -272,6 +273,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
                 .put(upload_file)
                 .layer(DefaultBodyLimit::disable()),
         )
+        .route("/files/picture", get(file_picture))
         .route("/files/archive", get(archive_files))
         .route("/files/folder", post(create_folder))
         .route("/files/move", post(move_files))
@@ -1316,6 +1318,7 @@ async fn list_native(State(state): State<AppState>, _: SignedIn) -> Json<Vec<nat
 }
 
 const MAX_HOME: usize = 64 * 1024;
+const MAX_PICTURE: u64 = 25 * 1024 * 1024;
 
 async fn home(State(state): State<AppState>, Anyone(person): Anyone) -> Result<Json<Value>> {
     let saved = state.auth.home(&person.id).await?;
@@ -1373,6 +1376,8 @@ struct WallpaperQuery {
     accent: String,
     dark: bool,
     width: u32,
+    across: Option<u32>,
+    down: Option<u32>,
 }
 
 async fn wallpaper(
@@ -1380,14 +1385,55 @@ async fn wallpaper(
     _: Anyone,
     Query(query): Query<WallpaperQuery>,
 ) -> Result<Response> {
-    let wanted =
-        crate::wallpaper::Wanted::parse(&query.style, &query.accent, query.dark, query.width)
-            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_wallpaper"))?;
+    let shape = query.across.zip(query.down).map(|(across, down)| Shape { across, down });
+    let wanted = crate::wallpaper::Wanted::parse(
+        &query.style,
+        &query.accent,
+        query.dark,
+        query.width,
+        shape,
+    )
+    .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_wallpaper"))?;
     let bytes = crate::wallpaper::image(&state.data_dir, wanted).await?;
     let headers = [
         (header::CONTENT_TYPE, "image/jpeg"),
         (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
     ];
+    Ok((headers, bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct PictureQuery {
+    path: String,
+    across: u32,
+    down: u32,
+}
+
+/// A picture made to fill a screen, for wallpapers. Phones would otherwise download the whole original.
+async fn file_picture(
+    State(state): State<AppState>,
+    Reader(files): Reader,
+    headers: HeaderMap,
+    Query(query): Query<PictureQuery>,
+) -> Result<Response> {
+    let shape = Shape { across: query.across, down: query.down };
+    if !shape.known() {
+        return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_wallpaper"));
+    }
+    let known = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let (tag, original) = files.read_tagged(query.path, MAX_PICTURE, known).await?;
+    let headers = [
+        (header::ETAG, tag),
+        (header::CACHE_CONTROL, "private, no-cache".to_owned()),
+        (header::CONTENT_TYPE, "image/jpeg".to_owned()),
+    ];
+    let Some(original) = original else {
+        return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
+    };
+    let bytes = crate::wallpaper::picture(&state.data_dir, original, shape).await?;
     Ok((headers, bytes).into_response())
 }
 

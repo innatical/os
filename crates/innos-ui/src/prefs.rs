@@ -39,6 +39,7 @@ pub type Store = Rc<dyn Fn(&str, Option<String>)>;
 pub const LOOK_KEY: &str = "innos-desktop-look";
 pub const MODE_KEY: &str = "inn-ui-theme";
 pub const SIDEBAR_KEY: &str = "innos-sidebar-widths";
+pub const WALLPAPER_KEY: &str = "innos-wallpaper";
 
 pub struct Prefs {
     pub look: LookPrefs,
@@ -123,6 +124,22 @@ pub fn install(prefs: Prefs, cx: &mut App) {
     crate::theme::set(theme, cx);
 }
 
+/// Picks up what [`remember_wallpaper`] kept.
+pub fn recall_wallpaper(text: Option<&str>, cx: &mut App) {
+    if let Some(text) = text {
+        crate::palette::recall(text, cx);
+    }
+}
+
+/// Keeps a tiny copy of someone's own wallpaper in the browser, for the moment before it loads. `None` forgets it.
+pub(crate) fn remember_wallpaper(text: Option<String>, cx: &App) {
+    if cfg!(target_family = "wasm")
+        && let Some(prefs) = cx.try_global::<Prefs>()
+    {
+        (prefs.store)(WALLPAPER_KEY, text);
+    }
+}
+
 fn apply(cx: &mut App) {
     let theme = cx.global::<Prefs>().theme();
     if *cx.global::<Theme>() != theme {
@@ -143,7 +160,11 @@ pub fn adopt_look(look: LookPrefs, cx: &mut App) {
         (prefs.store)(MODE_KEY, Some(mode.name().into()));
     }
     let pack = look.icon_pack.clone();
+    let own = look.wallpaper == "custom";
     prefs.look = look;
+    if !own {
+        remember_wallpaper(None, cx);
+    }
     apply(cx);
     crate::icon_pack::show(pack, cx);
     if redraw {

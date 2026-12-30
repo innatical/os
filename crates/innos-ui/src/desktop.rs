@@ -408,7 +408,12 @@ impl Render for Desktop {
         if let Some(page) = cx.try_global::<PageColor>() {
             let theme = cx.global::<Theme>();
             let app = matches!(&self.phase, Phase::Home(home) if home.read(cx).wm.read(cx).showing());
-            (page.0)(if app && Screen::of(window).compact() { theme.panel } else { theme.sky().0 });
+            let picture = matches!(self.phase, Phase::Home(_)).then(|| crate::palette::top_color(cx)).flatten();
+            (page.0)(if app && Screen::of(window).compact() {
+                theme.panel
+            } else {
+                picture.unwrap_or(theme.sky().0)
+            });
         }
         let root = div().size_full().font_family(FONT);
         let (phase, screen): (usize, AnyElement) = match &self.phase {
@@ -452,6 +457,7 @@ pub struct Home {
     control: Option<Entity<ControlCenter>>,
     covered: bool,
     reveal: bool,
+    cleared: crate::motion::Change<bool>,
 }
 
 /// Has dialogs and menus open in the window that was last clicked or typed in. Every window in the process
@@ -624,6 +630,7 @@ impl Home {
             control,
             covered: false,
             reveal: false,
+            cleared: Default::default(),
         };
         if home.control.is_some() {
             let this = cx.entity().downgrade();
@@ -1078,6 +1085,11 @@ impl Render for Home {
         .absolute()
         .size_0();
         let screen = Screen::of(window);
+        // iPhones put a see-through bar over their keyboard, which icons behind it would show through.
+        let cleared = self.searching && screen.compact();
+        self.cleared.track(cleared);
+        let home = div().absolute().inset_0().child(self.screen.clone());
+        let home = crate::bar::fade("home-cleared", home, !cleared, &self.cleared);
         div()
             .size_full()
             .relative()
@@ -1087,7 +1099,7 @@ impl Render for Home {
             .on_key_down(cx.listener(Self::key))
             .text_color(theme.foreground)
             .child(crate::wallpaper::wallpaper(window, cx))
-            .child(div().absolute().inset_0().child(self.screen.clone()))
+            .child(home)
             .when(!self.on_desktop, |el| {
                 el.child(div().absolute().inset_0().child(self.wm.clone()))
                     .when(!covered, |el| el.child(inside(window).child(self.dock.clone())))

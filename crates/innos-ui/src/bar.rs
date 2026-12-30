@@ -61,7 +61,7 @@ impl Bar {
     }
 }
 
-fn fade(id: &'static str, el: Div, on: bool, change: &Change<bool>) -> AnyElement {
+pub(crate) fn fade(id: &'static str, el: Div, on: bool, change: &Change<bool>) -> AnyElement {
     let (from, to) = if on { (0., 1.) } else { (1., 0.) };
     if !change.moved() {
         return el.opacity(to).into_any_element();

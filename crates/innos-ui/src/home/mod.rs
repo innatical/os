@@ -107,10 +107,6 @@ fn kept(id: &str, cx: &App) -> bool {
     def(id, cx).is_some() || (id.starts_with("widget/native/") && data::query_ref::<data::Native>(cx).is_none())
 }
 
-fn extent(id: &str, size: Size, grid: Grid) -> (i32, i32) {
-    if id == GREETING { (grid.cols, 1) } else { span(Some(size), grid) }
-}
-
 fn def_icon(def: &Def, theme: &Theme, cx: &mut App) -> AnyElement {
     match &def.widget {
         Widget::Greeting => icon("sun").size(px(16.)).text_color(theme.primary).into_any_element(),
@@ -387,7 +383,7 @@ impl HomeScreen {
             .chosen(cx)
             .into_iter()
             .map(|c| {
-                let (w, h) = extent(&c.id, c.size, grid);
+                let (w, h) = self.extent(&c.id, c.size, grid);
                 (c.id, w, h)
             })
             .collect();
@@ -529,6 +525,20 @@ impl HomeScreen {
         self.row(grid) < 120.
     }
 
+    fn extent(&self, id: &str, size: Size, grid: Grid) -> (i32, i32) {
+        if id == GREETING {
+            (grid.cols, 1)
+        } else if size == Size::Medium && self.short(grid) {
+            span(Some(Size::Large), grid)
+        } else {
+            span(Some(size), grid)
+        }
+    }
+
+    fn shown(&self, size: Size, allowed: &[Size], grid: Grid) -> Size {
+        if size == Size::Medium && self.short(grid) && allowed.contains(&Size::Large) { Size::Large } else { size }
+    }
+
     fn rect(&self, p: &Placed, grid: Grid) -> (f32, f32, f32, f32) {
         let (col, pitch_x, pitch_y) = self.pitch(grid);
         (
@@ -657,7 +667,7 @@ impl HomeScreen {
         let Some(me) = settled.iter().find(|p| p.id == id).cloned() else {
             return;
         };
-        let (w, h) = extent(id, size, grid);
+        let (w, h) = self.extent(id, size, grid);
         let placed = put(&settled, Placed { w, h, ..me }, grid);
         let widgets = self
             .chosen(cx)
@@ -679,7 +689,7 @@ impl HomeScreen {
         let settled = self.settled(&launchers, grid, cx);
         let sizes = def(widget, cx).map(|d| d.sizes).unwrap_or_default();
         let size = if sizes.contains(&Size::Medium) { Size::Medium } else { sizes.first().copied().unwrap_or(Size::Medium) };
-        let (w, h) = extent(widget, size, grid);
+        let (w, h) = self.extent(widget, size, grid);
         let mut placed = settled;
         if w >= grid.cols {
             for p in &mut placed {
@@ -877,9 +887,7 @@ impl HomeScreen {
                 .into_any_element();
         }
         let large = size == Size::Large;
-        let one_line = short && !large;
         let figure = match (large, narrow) {
-            _ if one_line => 20.,
             (true, false) => 48.,
             (true, true) => 36.,
             (false, false) => 30.,
@@ -889,23 +897,15 @@ impl HomeScreen {
             .flex()
             .size_full()
             .flex_col()
-            .gap(px(if one_line { 3. } else if narrow { 6. } else { 12. }))
-            .when(short, |el| el.line_height(px(if one_line { 16. } else { 18. })))
+            .gap(px(if narrow { 6. } else { 12. }))
+            .when(short, |el| el.line_height(px(18.)))
             .child(Self::label("hard-drive", "Storage", theme))
             .child(
                 div()
                     .flex()
-                    .map(|el| {
-                        if one_line {
-                            el.items_baseline().whitespace_nowrap()
-                        } else if narrow {
-                            el.flex_col()
-                        } else {
-                            el.flex_wrap().items_baseline()
-                        }
-                    })
-                    .when(narrow, |el| el.text_size(px(if one_line { 12. } else { 13. })).line_height(px(16.)))
-                    .gap_x(px(if one_line { 5. } else { 8. }))
+                    .map(|el| if narrow { el.flex_col() } else { el.flex_wrap().items_baseline() })
+                    .when(narrow, |el| el.text_size(px(13.)).line_height(px(16.)))
+                    .gap_x(px(8.))
                     .child(
                         div()
                             .font_family(DISPLAY)
@@ -1004,17 +1004,16 @@ impl HomeScreen {
                 .items_center()
                 .justify_around()
                 .children([("CPU", cpu), ("Memory", memory)].map(|(name, value)| {
-                    let (ring, text, label) = if short { (40., 11., 12.) } else { (72., 18., 14.) };
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(if short { 2. } else { 6. }))
-                        .child(dial(name, value, ring, text, theme))
+                        .gap(px(6.))
+                        .child(dial(name, value, 72., 18., theme))
                         .child(
                             div()
-                                .text_size(px(label))
-                                .line_height(px(label + 3.))
+                                .text_size(px(14.))
+                                .line_height(px(17.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.mist)
                                 .child(name),
@@ -1197,16 +1196,24 @@ impl HomeScreen {
             }));
         }
         let allowed = def(id, cx).map(|d| d.sizes).unwrap_or_else(|| SIZES.to_vec());
-        let allowed = if allowed.len() > 1 { allowed } else { Vec::new() };
+        let size = self.shown(size, &allowed, grid);
+        let mut allowed: Vec<Size> = allowed.iter().copied().filter(|o| self.shown(*o, &allowed, grid) == *o).collect();
+        if allowed.len() < 2 {
+            allowed.clear();
+        }
         for (option, name) in SIZES.into_iter().zip(["Small", "Medium", "Large"]).filter(|(o, _)| allowed.contains(o)) {
+            let current = option == size;
             let (this, id, settled) = (this.clone(), id.to_owned(), settled.clone());
             items.push(
                 item(name, move |_, cx| {
+                    if current {
+                        return;
+                    }
                     let _ = this.update(cx, |this, cx| {
                         this.resize(&id, option, settled.clone(), grid, cx)
                     });
                 })
-                .checked(option == size),
+                .checked(current),
             );
         }
         items.push(Item::Separator);
@@ -1425,6 +1432,7 @@ impl Render for HomeScreen {
             } else if let (Some(found), Some(size)) =
                 (def(&p.id, cx), sizes.get(&p.id).copied())
             {
+                let size = self.shown(size, &found.sizes, grid);
                 let native = matches!(found.widget, Widget::Native { .. });
                 let body = match &found.widget {
                     Widget::Storage => self.storage(size, w < NARROW, self.short(grid), &theme, cx),

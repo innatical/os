@@ -138,6 +138,7 @@ pub struct Services {
     steady_for: Duration,
     settle_within: Duration,
     chunks: chunks::Chunks,
+    measured: Mutex<backups::Measured>,
     pub backed_up: tokio::sync::watch::Sender<u64>,
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
@@ -433,6 +434,7 @@ impl Services {
         let logbook = Arc::new(crate::logbook::Logbook::new(dir.with_file_name("logs")));
         Self {
             chunks: chunks::Chunks::new(chunks::under(&dir.with_file_name("backups"))),
+            measured: Mutex::default(),
             backed_up: tokio::sync::watch::Sender::new(0),
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
@@ -2477,7 +2479,7 @@ impl Services {
         let project = format!("{PREFIX}{name}");
         let mut ports: Vec<u16> = self
             .docker
-            .containers()
+            .known_containers()
             .await?
             .into_iter()
             .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")

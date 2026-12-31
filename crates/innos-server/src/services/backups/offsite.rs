@@ -520,11 +520,12 @@ impl Services {
                 (plain && !file.is_empty()).then_some((file.to_owned(), written.parse().ok()?))
             })
             .collect();
-        let fresh: Vec<(String, u64)> = {
+        let (folder, fresh): (String, Vec<(String, u64)>) = {
             let mut state = self.offsite.state.lock().await;
             self.offsite.fit(&mut state, remote);
+            let folder = state.folder(remote);
             let wanted: HashSet<String> =
-                files.iter().map(|(f, at)| remote.log(service, identity, f, *at)).collect();
+                files.iter().map(|(f, at)| remote.log(&folder, service, identity, f, *at)).collect();
             let prefix = remote.logs(service);
             state
                 .shipped
@@ -534,13 +535,17 @@ impl Services {
                 k.strip_prefix(&sent_prefix)
                     .is_none_or(|file| files.iter().any(|(f, _)| f == file))
             });
-            files
+            let fresh: Vec<(String, u64)> = files
                 .into_iter()
-                .filter(|(f, at)| !state.shipped.contains(&remote.log(service, identity, f, *at)))
-                .collect()
+                .filter(|(f, at)| !state.shipped.contains(&remote.log(&folder, service, identity, f, *at)))
+                .collect();
+            if !fresh.is_empty() {
+                self.offsite.save(&state).await;
+            }
+            (folder, fresh)
         };
         for (file, written) in fresh {
-            let key = remote.log(service, identity, &file, written);
+            let key = remote.log(&folder, service, identity, &file, written);
             let sent = async {
                 let raw = self
                     .database_exec(service, &database.read_log_script(&file))

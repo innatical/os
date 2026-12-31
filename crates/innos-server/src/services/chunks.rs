@@ -96,14 +96,16 @@ impl Chunks {
         Ok(self.path(name))
     }
 
-    pub async fn size(&self, names: &HashSet<&String>) -> u64 {
-        let mut total = 0;
-        for name in names {
-            if let Ok(meta) = fs::metadata(self.path(name)).await {
-                total += meta.len();
-            }
-        }
-        total
+    /// How much room these take, and whether all of them are here.
+    pub async fn size(&self, names: &HashSet<&String>) -> Result<(u64, bool)> {
+        let paths: Vec<PathBuf> = names.iter().map(|name| self.path(name)).collect();
+        let measure = move || {
+            paths.iter().fold((0, true), |(total, all), path| match std::fs::metadata(path) {
+                Ok(meta) => (total + meta.len(), all),
+                Err(_) => (total, false),
+            })
+        };
+        tokio::task::spawn_blocking(measure).await.map_err(AppError::internal)
     }
 
     async fn place(&self, name: &str, packed: &[u8]) -> Result<()> {

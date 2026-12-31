@@ -104,8 +104,8 @@ impl Remote {
         self.path(&format!("logs/{}/", self.service(service)))
     }
 
-    pub fn log(&self, service: &str, identity: &str, file: &str, written: u64) -> String {
-        format!("{}{}.{identity}/{written}-{file}", self.logs(service), self.server)
+    pub fn log(&self, folder: &str, service: &str, identity: &str, file: &str, written: u64) -> String {
+        format!("{}{folder}.{identity}/{written}-{file}", self.logs(service))
     }
 
     pub async fn put_sealed(&self, key: &str, data: &[u8]) -> Result<(), String> {
@@ -227,6 +227,33 @@ pub struct State {
     #[serde(default)]
     pub sent: BTreeSet<String>,
     pub index: BTreeMap<String, Indexed>,
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+impl State {
+    /// Where this server's logs go in the bucket, which stays the same when the server is renamed.
+    pub fn folder(&mut self, remote: &Remote) -> String {
+        if let Some(folder) = &self.folder {
+            return folder.clone();
+        }
+        let logs = remote.path("logs/");
+        let mut used: BTreeMap<&str, usize> = BTreeMap::new();
+        for key in &self.shipped {
+            let place = key.strip_prefix(&logs).and_then(|rest| rest.split('/').nth(1));
+            if let Some((folder, _)) = place.and_then(|place| place.split_once('.')) {
+                *used.entry(folder).or_default() += 1;
+            }
+        }
+        let folder = if used.contains_key(remote.server.as_str()) {
+            remote.server.clone()
+        } else if let Some((folder, _)) = used.into_iter().max_by_key(|(_, count)| *count) {
+            folder.to_owned()
+        } else {
+            remote.key.name("server", &uuid::Uuid::new_v4().to_string())
+        };
+        self.folder.insert(folder).clone()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -548,12 +575,39 @@ mod tests {
         assert!(backup.ends_with("/1700000000000"));
         assert!(
             remote
-                .log("billing", "7", "000000010000000000000003", 1_700_000_000)
+                .log("one", "billing", "7", "000000010000000000000003", 1_700_000_000)
                 .starts_with(&remote.logs("billing"))
         );
         assert_ne!(remote.chunk("aa"), remote.chunk("bb"));
         assert_eq!(prefix(""), "");
         assert_eq!(prefix("x"), "x/");
+    }
+
+    #[test]
+    fn a_renamed_server_keeps_its_folder() {
+        let named = |name: &str| Remote {
+            server: name.into(),
+            ..remote_at("https://s3.example.com", 1)
+        };
+        let (before, after) = (named("before"), named("after"));
+
+        let mut old = State::default();
+        old.shipped.insert(before.log("before", "db", "7", "a", 1));
+        assert_eq!(old.folder(&after), "before", "renamed while updating");
+        let saved = serde_json::to_vec(&old).unwrap();
+        assert_eq!(serde_json::from_slice::<State>(&saved).unwrap().folder(&named("again")), "before");
+
+        let mut resent = State::default();
+        resent.shipped.insert(before.log("before", "other", "8", "a", 1));
+        resent.shipped.insert(before.log("before", "other", "8", "b", 2));
+        resent.shipped.insert(after.log("after", "db", "7", "a", 1));
+        assert_eq!(resent.folder(&after), "after", "already sent again under the new name");
+
+        let (mut one, mut two) = (State::default(), State::default());
+        let folder = one.folder(&before);
+        assert_eq!(folder, one.folder(&after));
+        assert_ne!(folder, two.folder(&before), "a new server can reuse an old name");
+        assert!(!folder.contains('.'));
     }
 
     type Objects = std::sync::Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
@@ -659,7 +713,7 @@ mod tests {
     async fn locked_objects_stay_without_failing() {
         let (endpoint, objects) = fake_bucket().await;
         let remote = remote_at(&endpoint, 1);
-        let (locked, free) = (remote.log("db", "a", "f", 1), remote.chunk("abc"));
+        let (locked, free) = (remote.log("one", "db", "a", "f", 1),remote.chunk("abc"));
         remote.put_sealed(&locked, b"first").await.unwrap();
         remote.put_sealed(&locked, b"second").await.unwrap();
         remote.put_sealed(&free, b"data").await.unwrap();

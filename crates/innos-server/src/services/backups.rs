@@ -95,7 +95,7 @@ struct Meta {
     folder: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Backup {
     id: String,
     service: String,
@@ -104,6 +104,9 @@ pub struct Backup {
     version: Option<String>,
     size: u64,
 }
+
+/// Backups that were already measured, by folder, with when their description was written.
+pub(super) type Measured = HashMap<PathBuf, (std::time::SystemTime, Backup)>;
 
 impl Backup {
     pub fn service(&self) -> &str {
@@ -384,6 +387,8 @@ impl Services {
         let Ok(mut services) = fs::read_dir(self.backups_dir()).await else {
             return Ok(found);
         };
+        let known = self.measured.lock().unwrap().clone();
+        let mut measured = Measured::new();
         while let Some(service) = services.next_entry().await? {
             let name = service.file_name().to_string_lossy().into_owned();
             if !valid_name(&name) {
@@ -391,24 +396,37 @@ impl Services {
             }
             let mut entries = fs::read_dir(service.path()).await?;
             while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let Ok(written) = fs::metadata(path.join(META)).await.and_then(|meta| meta.modified()) else {
+                    continue;
+                };
+                if let Some((at, backup)) = known.get(&path)
+                    && *at == written
+                {
+                    found.push(backup.clone());
+                    measured.insert(path, (written, backup.clone()));
+                    continue;
+                }
                 let id = entry.file_name().to_string_lossy().into_owned();
                 let Ok((dir, meta)) = self.read_meta(&name, &id).await else {
                     continue;
                 };
-                found.push(Backup {
+                let (chunks, all) = self.chunks.size(&meta.chunks.values().flatten().collect()).await?;
+                let backup = Backup {
                     id,
                     service: name.clone(),
                     kind: meta.kind,
                     created_at: meta.created_at,
                     version: meta.install.map(|i| template::tag(&i.version).to_owned()),
-                    size: folder_size(&dir).await
-                        + self
-                            .chunks
-                            .size(&meta.chunks.values().flatten().collect())
-                            .await,
-                });
+                    size: folder_size(&dir).await + chunks,
+                };
+                if all {
+                    measured.insert(path, (written, backup.clone()));
+                }
+                found.push(backup);
             }
         }
+        *self.measured.lock().unwrap() = measured;
         found.sort_by_key(|b| std::cmp::Reverse(b.created_at));
         Ok(found)
     }
@@ -1625,6 +1643,49 @@ mod tests {
         assert!(!covers(100_000, 150, Some(150_400)));
         assert!(!covers(100_000, 151, Some(150_400)));
         assert!(covers(160_000, 161, Some(150_400)));
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_measured_once_all_its_pieces_are_here() {
+        let root = std::env::temp_dir().join(format!("innos-measured-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("innos.db")).await.unwrap();
+        let docker = Arc::new(Docker::new(root.join("docker.sock")));
+        let services = Services::new(root.join("services"), docker, store, "docker".into());
+        let backup = services.backups_dir().join("web/1700000000000");
+        std::fs::create_dir_all(&backup).unwrap();
+        let chunk = "ab".repeat(32);
+        let write = |created_at: u64| {
+            let text = serde_json::json!({
+                "service": "web", "kind": "manual", "created_at": created_at, "compose": "", "install": null,
+                "access": { "port": null, "public": false, "local": false }, "volumes": [],
+                "chunks": { "data": [chunk] },
+            })
+            .to_string();
+            std::fs::write(backup.join(META), &text).unwrap();
+            text.len() as u64
+        };
+        let described = write(1);
+        let size = async || services.backups().await.unwrap()[0].size;
+        assert_eq!(size().await, described);
+
+        let piece = chunks::under(&services.backups_dir()).join("ab").join(&chunk);
+        std::fs::create_dir_all(piece.parent().unwrap()).unwrap();
+        std::fs::write(&piece, [0; 100]).unwrap();
+        assert_eq!(size().await, described + 100, "a piece that arrived later counts");
+        std::fs::remove_file(&piece).unwrap();
+        assert_eq!(size().await, described + 100, "a whole backup isn't measured again");
+
+        write(2);
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options().write(true).open(backup.join(META)).unwrap().set_modified(later).unwrap();
+        let again = services.backups().await.unwrap();
+        assert_eq!((again[0].created_at, again[0].size), (2, described), "a rewritten one is");
+
+        std::fs::remove_dir_all(&backup).unwrap();
+        assert!(services.backups().await.unwrap().is_empty());
+        assert!(services.measured.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -1331,21 +1331,8 @@ async fn tunnel_running(server: &Hosted) -> bool {
 }
 
 async fn tunnel_container(server: &Hosted, name: &str) -> Option<(String, bool)> {
-    let listed = server
-        .services
-        .docker(&[
-            "ps",
-            "--all",
-            "--filter",
-            &format!("name=^{name}$"),
-            "--format",
-            "{{.Label \"innos.tunnel\"}}\t{{.State}}",
-        ])
-        .await
-        .ok()?;
-    let listed = String::from_utf8_lossy(&listed);
-    let (spec, state) = listed.lines().next()?.split_once('\t')?;
-    Some((spec.to_owned(), state == "running"))
+    let mut found = server.services.docker_api().named(name).await.ok()??;
+    Some((found.labels.remove(TUNNEL_LABEL).unwrap_or_default(), found.state == "running"))
 }
 
 fn write_token(file: &std::path::Path, token: &str) -> std::io::Result<()> {

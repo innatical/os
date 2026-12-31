@@ -761,6 +761,10 @@ impl Services {
     }
 
     pub async fn database(&self, name: &str) -> Option<crate::databases::Database> {
+        let compose = fs::read_to_string(self.dir.join(name).join(COMPOSE_FILE)).await.ok()?;
+        if !compose.contains(crate::databases::LABEL) {
+            return None;
+        }
         let config = self.config(name).await.ok()?;
         let label = config["services"][crate::databases::SERVICE]["labels"]
             [crate::databases::LABEL]
@@ -2392,24 +2396,24 @@ impl Services {
     }
 
     pub async fn mesh_network(&self) -> Result<String> {
-        let gateway = |found: Vec<u8>| String::from_utf8_lossy(&found).trim().to_owned();
-        let format = "{{range .IPAM.Config}}{{.Gateway}}{{end}}";
-        if let Ok(found) = self
-            .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
-            .await
-        {
-            return Ok(gateway(found));
+        if let Some(gateway) = self.mesh_gateway().await? {
+            return Ok(gateway);
         }
         let _guard = self.making_mesh.lock().await;
-        if self.docker(&["network", "inspect", MESH_NETWORK]).await.is_err() {
-            let _ = self
-                .docker(&["network", "create", "--driver", "bridge", MESH_NETWORK])
-                .await;
+        if let Some(gateway) = self.mesh_gateway().await? {
+            return Ok(gateway);
         }
-        let found = self
-            .docker(&["network", "inspect", "--format", format, MESH_NETWORK])
-            .await?;
-        Ok(gateway(found))
+        let made = self.docker(&["network", "create", "--driver", "bridge", MESH_NETWORK]).await;
+        match self.mesh_gateway().await? {
+            Some(gateway) => Ok(gateway),
+            None => Err(made.err().unwrap_or_else(|| AppError::internal("the service network has no gateway"))),
+        }
+    }
+
+    async fn mesh_gateway(&self) -> Result<Option<String>> {
+        let networks = self.docker.known_networks().await?;
+        let mesh = networks.iter().find(|network| network.name == MESH_NETWORK);
+        Ok(mesh.and_then(|network| network.gateway()).map(str::to_owned))
     }
 
     pub(crate) async fn command_of(&self, container: &str) -> Result<Vec<String>> {
@@ -2436,15 +2440,8 @@ impl Services {
     }
 
     pub async fn service_networks(&self) -> Result<BTreeSet<String>> {
-        let listed = self
-            .docker(&["network", "ls", "--format", "{{.Name}}"])
-            .await?;
-        Ok(String::from_utf8_lossy(&listed)
-            .lines()
-            .map(str::trim)
-            .filter(|name| network_owner(name).is_some())
-            .map(str::to_owned)
-            .collect())
+        let names = self.docker.known_networks().await?.into_iter().map(|network| network.name);
+        Ok(names.filter(|name| network_owner(name).is_some()).collect())
     }
 
     async fn forget_network(&self, name: &str) {

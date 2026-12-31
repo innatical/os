@@ -553,26 +553,16 @@ impl Tailscale {
     }
 
     async fn clear_devices(&self, devices: &BTreeMap<String, Device>, running: bool) -> bool {
-        let listed = match self
-            .docker(&[
-                "ps",
-                "--all",
-                "--filter",
-                &format!("name=^{PREFIX}"),
-                "--format",
-                "{{.Names}}",
-            ])
-            .await
-        {
-            Ok(listed) => String::from_utf8_lossy(&listed).into_owned(),
+        let known = match self.services.docker_api().known().await {
+            Ok(known) => known,
             Err(error) => {
                 tracing::warn!(%error, "listing tailnet devices");
                 return true;
             }
         };
-        let mut stale: BTreeSet<String> = listed
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix(PREFIX))
+        let names = known.iter().flat_map(|c| &c.names);
+        let mut stale: BTreeSet<String> = names
+            .filter_map(|name| name.strip_prefix('/')?.strip_prefix(PREFIX))
             .map(str::to_owned)
             .collect();
         if let Ok(dirs) = fs::read_dir(self.device_root()) {

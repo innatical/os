@@ -251,6 +251,10 @@ async fn harness_with(api_url: &str) -> Harness {
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let fake = Router::new()
         .route("/containers/json", get(async move || Json(containers)))
+        .route(
+            "/networks",
+            get(async || Json(json!([{ "Name": "innos-mesh", "IPAM": { "Config": [{ "Gateway": "127.0.0.1" }] } }]))),
+        )
         .route("/containers/{id}/exec", post(async || Json(json!({ "Id": "e1" }))))
         .route("/exec/e1/start", post(fake_session))
         .route(

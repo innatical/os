@@ -26,14 +26,49 @@ pub struct Docker {
     pub socket: PathBuf,
     pub probes: crate::probe::Probes,
     leaving: Mutex<HashSet<String>>,
-    listing: tokio::sync::Mutex<Option<Listing>>,
+    listing: Last<Container>,
+    networks: Last<Network>,
     changed: Mutex<Instant>,
     watching: AtomicBool,
 }
 
-struct Listing {
+type Last<T> = tokio::sync::Mutex<Option<Listing<T>>>;
+
+struct Listing<T> {
     began: Instant,
-    found: std::result::Result<Vec<Container>, String>,
+    found: std::result::Result<Vec<T>, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Network {
+    #[serde(rename = "Name")]
+    pub name: String,
+    #[serde(rename = "IPAM", default)]
+    addresses: Addresses,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Addresses {
+    #[serde(rename = "Config", default)]
+    ranges: Option<Vec<Range>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Range {
+    #[serde(rename = "Subnet")]
+    subnet: Option<String>,
+    #[serde(rename = "Gateway")]
+    gateway: Option<String>,
+}
+
+impl Network {
+    fn ranges(&self) -> impl Iterator<Item = &Range> {
+        self.addresses.ranges.iter().flatten()
+    }
+
+    pub fn gateway(&self) -> Option<&str> {
+        self.ranges().find_map(|range| range.gateway.as_deref()).filter(|gateway| !gateway.is_empty())
+    }
 }
 
 /// Containers that get no new connections, because they're about to stop.
@@ -152,6 +187,7 @@ impl Docker {
             probes: Default::default(),
             leaving: Default::default(),
             listing: Default::default(),
+            networks: Default::default(),
             changed: Mutex::new(Instant::now()),
             watching: Default::default(),
         }
@@ -299,16 +335,28 @@ impl Docker {
         self.unchanged(Duration::ZERO).await
     }
 
+    /// The container with this name, whatever state it's in.
+    pub(crate) async fn named(&self, name: &str) -> Result<Option<Container>> {
+        let mut known = self.known().await?.into_iter();
+        Ok(known.find(|c| c.names.iter().any(|n| n.strip_prefix('/') == Some(name))))
+    }
+
+    pub(crate) async fn known_networks(&self) -> Result<Vec<Network>> {
+        let asked = Instant::now();
+        shared(&self.networks, |listing| self.still_true(listing, asked, Duration::ZERO), self.get("/networks")).await
+    }
+
+    fn still_true<T>(&self, listing: &Listing<T>, asked: Instant, unwatched: Duration) -> bool {
+        let keep = if self.watching.load(Ordering::SeqCst) { WATCHED } else { unwatched };
+        listing.began >= asked
+            || listing.found.is_ok()
+                && listing.began.elapsed() < keep
+                && listing.began > *self.changed.lock().unwrap()
+    }
+
     async fn unchanged(&self, unwatched: Duration) -> Result<Vec<Container>> {
         let asked = Instant::now();
-        let fresh = |listing: &Listing| {
-            let keep = if self.watching.load(Ordering::SeqCst) { WATCHED } else { unwatched };
-            listing.began >= asked
-                || listing.found.is_ok()
-                    && listing.began.elapsed() < keep
-                    && listing.began > *self.changed.lock().unwrap()
-        };
-        self.shared_listing(fresh).await
+        self.shared_listing(|listing| self.still_true(listing, asked, unwatched)).await
     }
 
     fn judged(&self, mut containers: Vec<Container>) -> Vec<Container> {
@@ -323,19 +371,8 @@ impl Docker {
         self.shared_listing(|listing| listing.began >= asked).await
     }
 
-    /// Lists once at a time: everyone who asked before a listing began gets its answer.
-    async fn shared_listing(&self, fresh: impl Fn(&Listing) -> bool) -> Result<Vec<Container>> {
-        let mut last = self.listing.lock().await;
-        let listing = match last.take() {
-            Some(listing) if fresh(&listing) => listing,
-            _ => Listing {
-                began: Instant::now(),
-                found: self.get("/containers/json?all=1").await.map_err(|error| error.to_string()),
-            },
-        };
-        let found = listing.found.clone().map_err(crate::failed::docker);
-        *last = Some(listing);
-        found
+    async fn shared_listing(&self, fresh: impl Fn(&Listing<Container>) -> bool) -> Result<Vec<Container>> {
+        shared(&self.listing, fresh, self.get("/containers/json?all=1")).await
     }
 
     pub(crate) async fn images(&self) -> Result<Vec<Image>> {
@@ -344,15 +381,9 @@ impl Docker {
 
     /// Every network's address ranges.
     pub(crate) async fn networks(&self) -> Result<HashMap<String, Vec<Subnet>>> {
-        let networks: Vec<serde_json::Value> = self.get("/networks").await?;
-        let ranges = |network: &serde_json::Value| {
-            let each = network["IPAM"]["Config"].as_array().into_iter().flatten();
-            each.filter_map(|range| Subnet::parse(range["Subnet"].as_str()?)).collect()
-        };
-        Ok(networks
-            .iter()
-            .filter_map(|network| Some((network["Name"].as_str()?.to_owned(), ranges(network))))
-            .collect())
+        let networks: Vec<Network> = self.get("/networks").await?;
+        let ranges = |network: &Network| network.ranges().filter_map(|range| Subnet::parse(range.subnet.as_deref()?)).collect();
+        Ok(networks.iter().map(|network| (network.name.clone(), ranges(network))).collect())
     }
 
     pub async fn stats(&self, id: &str) -> Result<serde_json::Value> {
@@ -363,6 +394,25 @@ impl Docker {
     pub async fn inspect(&self, id: &str) -> Result<serde_json::Value> {
         self.get(&format!("/containers/{id}/json")).await
     }
+}
+
+/// Lists once at a time: everyone who asked before a listing began gets its answer.
+async fn shared<T: Clone>(
+    last: &Last<T>,
+    fresh: impl Fn(&Listing<T>) -> bool,
+    list: impl Future<Output = Result<Vec<T>>>,
+) -> Result<Vec<T>> {
+    let mut last = last.lock().await;
+    let listing = match last.take() {
+        Some(listing) if fresh(&listing) => listing,
+        _ => Listing {
+            began: Instant::now(),
+            found: list.await.map_err(|error| error.to_string()),
+        },
+    };
+    let found = listing.found.clone().map_err(crate::failed::docker);
+    *last = Some(listing);
+    found
 }
 
 #[cfg(test)]
@@ -412,6 +462,21 @@ mod tests {
         assert_eq!(known().await, kept);
         docker.note_change();
         assert_ne!(known().await, kept);
+        assert_eq!(docker.named("web").await.unwrap().unwrap().state, "running");
+        assert!(docker.named("we").await.unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_networks_with_and_without_addresses() {
+        let networks: Vec<Network> = serde_json::from_value(serde_json::json!([
+            { "Name": "host", "IPAM": { "Driver": "default", "Options": null, "Config": null } },
+            { "Name": "bare", "IPAM": { "Config": [] } },
+            { "Name": "odd", "IPAM": { "Config": [{ "Subnet": "10.1.0.0/24" }] } },
+            { "Name": "mesh", "IPAM": { "Config": [{ "Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1" }] } },
+        ]))
+        .unwrap();
+        let gateways: Vec<_> = networks.iter().map(Network::gateway).collect();
+        assert_eq!(gateways, [None, None, None, Some("172.18.0.1")]);
     }
 }

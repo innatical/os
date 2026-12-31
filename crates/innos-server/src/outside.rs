@@ -231,24 +231,13 @@ impl Outside {
     }
 
     async fn stubs(&self, server: &Hosted) -> Result<HashMap<String, (String, bool)>> {
-        let listed = server
-            .services
-            .docker(&[
-                "ps",
-                "--all",
-                "--filter",
-                &format!("label={LABEL}"),
-                "--format",
-                &format!("{{{{.Label \"{LABEL}\"}}}}\t{{{{.Label \"{SPEC_LABEL}\"}}}}\t{{{{.State}}}}"),
-            ])
-            .await?;
-        Ok(String::from_utf8_lossy(&listed)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split('\t');
-                let stub = parts.next()?.to_owned();
-                let spec = parts.next()?.to_owned();
-                Some((stub, (spec, parts.next()? == "running")))
+        let known = server.services.docker_api().known().await?;
+        Ok(known
+            .into_iter()
+            .filter_map(|mut c| {
+                let stub = c.labels.remove(LABEL)?;
+                let spec = c.labels.remove(SPEC_LABEL).unwrap_or_default();
+                Some((stub, (spec, c.state == "running")))
             })
             .collect())
     }

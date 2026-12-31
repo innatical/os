@@ -360,29 +360,14 @@ impl Tailscale {
         let spec = hex(&crate::visits::sha256(&format!(
             "{IMAGE}\n{state}\n{userspace}"
         )));
-        let format = format!("{{{{.Label \"{SPEC_LABEL}\"}}}}\t{{{{.State}}}}");
-        let listed = self
-            .docker(&[
-                "ps",
-                "--all",
-                "--filter",
-                &format!("name=^{name}$"),
-                "--format",
-                &format,
-            ])
-            .await?;
-        let listed = String::from_utf8_lossy(&listed);
-        let mut parts = listed.trim().split('\t');
-        match (parts.next(), parts.next()) {
-            (Some(have), Some("running")) if have == spec => return Ok(()),
-            (Some(have), Some(_)) if have == spec => {
-                self.docker(&["start", name]).await?;
-                return Ok(());
-            }
-            (Some(have), _) if !have.is_empty() => {
+        if let Some(have) = self.services.docker_api().named(name).await? {
+            if have.labels.get(SPEC_LABEL) != Some(&spec) {
                 self.docker(&["rm", "--force", name]).await?;
+            } else if have.state == "running" {
+                return Ok(());
+            } else {
+                return self.docker(&["start", name]).await.map(drop);
             }
-            _ => {}
         }
         let volume = format!("{state}:{STATE}");
         let label = format!("{SPEC_LABEL}={spec}");

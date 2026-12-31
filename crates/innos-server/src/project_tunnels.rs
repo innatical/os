@@ -466,20 +466,9 @@ async fn connect(
             running.insert(name);
         }
     }
-    let listed = server
-        .services
-        .docker(&[
-            "ps",
-            "--all",
-            "--filter",
-            &format!("label={PROJECT_TUNNEL_LABEL}"),
-            "--format",
-            &format!("{{{{.Names}}}}\t{{{{.Label \"{PROJECT_TUNNEL_LABEL}\"}}}}"),
-        ])
-        .await
-        .unwrap_or_default();
-    for line in String::from_utf8_lossy(&listed).lines() {
-        let Some((name, key)) = line.split_once('\t') else {
+    for container in server.services.docker_api().known().await.unwrap_or_default() {
+        let name = container.names.first().and_then(|name| name.strip_prefix('/'));
+        let (Some(name), Some(key)) = (name, container.labels.get(PROJECT_TUNNEL_LABEL)) else {
             continue;
         };
         if running.contains(name) {

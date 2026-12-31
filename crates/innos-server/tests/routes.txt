@@ -308,8 +308,8 @@ PUT /system/updates/schedule servers!
 GET /tailscale deploy
 POST /tailscale/connect admin
 POST /tailscale/disconnect admin
-DELETE /tailscale/panel admin
-PUT /tailscale/panel admin
+DELETE /tailscale/panel deploy
+PUT /tailscale/panel deploy
 DELETE /tailscale/services/{name} deploy
 PUT /tailscale/services/{name} deploy
 GET /terminals person

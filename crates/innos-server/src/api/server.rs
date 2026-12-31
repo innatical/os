@@ -402,13 +402,16 @@ async fn disconnect_tailscale(State(state): State<AppState>, _: Admin) -> Result
 
 async fn add_panel(
     State(state): State<AppState>,
-    _: Admin,
+    _: May<needs::Deploy>,
     Json(body): Json<ConnectTailscale>,
 ) -> Result<Json<crate::tailscale::Snapshot>> {
     Ok(Json(state.tailscale.add_panel(body.auth_key).await?))
 }
 
-async fn remove_panel(State(state): State<AppState>, _: Admin) -> Result<Json<crate::tailscale::Snapshot>> {
+async fn remove_panel(
+    State(state): State<AppState>,
+    _: May<needs::Deploy>,
+) -> Result<Json<crate::tailscale::Snapshot>> {
     Ok(Json(state.tailscale.remove_panel().await?))
 }
 

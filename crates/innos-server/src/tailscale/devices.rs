@@ -628,7 +628,7 @@ impl Tailscale {
 
     pub(super) async fn candidates(&self) -> BTreeMap<String, Reach> {
         let mut found = BTreeMap::new();
-        match self.services.list().await {
+        match self.services.known_list().await {
             Ok(list) => found.extend(
                 list.iter()
                     .filter(|service| !service.background() && service.port().is_some())

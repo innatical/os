@@ -1240,7 +1240,7 @@ impl Services {
         let overrides = self.store.service_backup_policies().await?;
         let backups = self.backups().await?;
         let now = now_ms() / 1000;
-        for service in self.list().await? {
+        for service in self.known_list().await? {
             let policy = overrides.get(&service.name).copied().unwrap_or(fallback);
             if service.is_up()
                 && let Err(error) = self.prune_logs(&service.name, &policy).await

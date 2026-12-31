@@ -429,7 +429,7 @@ impl Services {
             .map_err(|e| e.to_string())?;
         let mut shipped_any = false;
         let mut failed = None;
-        for service in self.list().await.map_err(|e| e.to_string())? {
+        for service in self.known_list().await.map_err(|e| e.to_string())? {
             if !service.is_up() || !overrides.get(&service.name).unwrap_or(&fallback).offsite {
                 continue;
             }

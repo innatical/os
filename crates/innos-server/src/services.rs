@@ -429,6 +429,12 @@ impl Service {
     }
 }
 
+fn only_of(name: &str, mut containers: Vec<Container>) -> Vec<Container> {
+    let project = format!("{PREFIX}{name}");
+    containers.retain(|c| c.labels.get(PROJECT_LABEL) == Some(&project));
+    containers
+}
+
 impl Services {
     pub fn new(dir: PathBuf, docker: Arc<Docker>, store: Store, program: PathBuf) -> Self {
         let logbook = Arc::new(crate::logbook::Logbook::new(dir.with_file_name("logs")));
@@ -701,7 +707,7 @@ impl Services {
 
     pub async fn target(&self, name: &str) -> Result<Option<Target>> {
         let service = self
-            .list()
+            .known_list()
             .await?
             .into_iter()
             .find(|service| service.name == name);
@@ -1724,14 +1730,7 @@ impl Services {
 
     pub async fn stats(&self, name: &str) -> Result<Vec<serde_json::Value>> {
         self.service_dir(name)?;
-        let project = format!("{PREFIX}{name}");
-        let containers: Vec<Container> = self
-            .docker
-            .containers()
-            .await?
-            .into_iter()
-            .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project))
-            .collect();
+        let containers = self.known_containers_of(name).await?;
         let measured = futures_util::future::join_all(containers.iter().map(|container| async {
             let running = container.state == "running";
             let stats = if running {
@@ -1765,7 +1764,7 @@ impl Services {
         name: &str,
         gauge: &crate::deploy::gauge::Gauge,
     ) -> Result<Vec<Option<f64>>> {
-        let mut copies = self.containers_of(name).await?;
+        let mut copies = self.known_containers_of(name).await?;
         copies.retain(|c| c.state == "running" && c.beside.is_none());
         let asked = copies.iter().map(|copy| async {
             let address = std::net::SocketAddr::new(crate::probe::address(copy)?, gauge.port);
@@ -1852,10 +1851,11 @@ impl Services {
     }
 
     async fn containers_of(&self, name: &str) -> Result<Vec<Container>> {
-        let project = format!("{PREFIX}{name}");
-        let mut containers = self.docker.containers().await?;
-        containers.retain(|c| c.labels.get(PROJECT_LABEL) == Some(&project));
-        Ok(containers)
+        Ok(only_of(name, self.docker.containers().await?))
+    }
+
+    async fn known_containers_of(&self, name: &str) -> Result<Vec<Container>> {
+        Ok(only_of(name, self.docker.known_containers().await?))
     }
 
     async fn surge(
@@ -2499,7 +2499,7 @@ impl Services {
             return Ok(copies.clone());
         }
         let copies: Vec<(std::net::IpAddr, bool)> = self
-            .containers_of(name)
+            .known_containers_of(name)
             .await?
             .iter()
             .filter(|c| c.state == "running")
@@ -3039,6 +3039,58 @@ mod tests {
         assert_eq!(same_ports(&containers, 9002), [9002]);
         assert_eq!(same_ports(&containers, 9005), [9005]);
         assert!(same_ports(&containers, 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn visits_only_list_containers_again_after_a_change() {
+        let dir = std::env::temp_dir().join(format!("innos-visits-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("services/web")).unwrap();
+        std::fs::write(dir.join("services/web").join(COMPOSE_FILE), "services: {}").unwrap();
+        let socket = dir.join("docker.sock");
+        let listed = Arc::new(AtomicUsize::new(0));
+        let (changes, _) = tokio::sync::broadcast::channel::<&str>(4);
+        let (count, events) = (listed.clone(), changes.clone());
+        let docker = axum::Router::new().fallback(async move |uri: axum::http::Uri| {
+            if uri.path() == "/events" {
+                let told = futures_util::stream::unfold(events.subscribe(), async |mut events| {
+                    let event = events.recv().await.ok()?;
+                    Some((Ok::<_, std::convert::Infallible>(event), events))
+                });
+                return axum::body::Body::from_stream(told);
+            }
+            let up = count.fetch_add(1, Ordering::SeqCst) == 0;
+            let copy = json!([{
+                "Id": "a1", "Names": ["/a1"], "Image": "i", "State": if up { "running" } else { "exited" }, "Status": "Up",
+                "Labels": { "com.docker.compose.project": "innos-web", "com.docker.compose.service": "web" },
+                "Ports": [{ "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp" }],
+            }]);
+            axum::body::Body::from(copy.to_string())
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, docker).await });
+        let store = crate::store::open(&dir.join("innos.db")).await.unwrap();
+        let api =Arc::new(Docker::new(socket));
+        let services = Services::new(dir.join("services"), api.clone(), store, "docker".into());
+        let (heard, mut hears) = tokio::sync::mpsc::unbounded_channel();
+        let tell = move || {
+            let _ = heard.send(());
+        };
+        tokio::spawn(async move { api.watch_containers(tell).await });
+        while changes.receiver_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for _ in 0..20 {
+            assert!(services.target("web").await.unwrap().unwrap().up);
+            services.copies_here("web").await.unwrap();
+        }
+        assert_eq!(listed.load(Ordering::SeqCst), 1);
+        changes.send("{}\n").unwrap();
+        hears.recv().await.unwrap();
+        assert!(!services.target("web").await.unwrap().is_some_and(|target| target.up));
+        assert_eq!(listed.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

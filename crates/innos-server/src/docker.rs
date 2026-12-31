@@ -20,7 +20,7 @@ use innos::error::Result;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const RECENT: Duration = Duration::from_secs(1);
-const WATCHED: Duration = Duration::from_secs(10);
+const WATCHED: Duration = Duration::from_secs(60);
 
 pub struct Docker {
     pub socket: PathBuf,

@@ -186,7 +186,7 @@ def redirects(b):
         for name in ("stranger.example.test", address(entry)):
             out = docker("run", "--rm", "--network", b.network, CURL, "-skv", "--max-time", "5", "--resolve", f"stranger.example.test:80:{address(entry)}",
                          "--resolve", f"stranger.example.test:443:{address(entry)}", f"{scheme}://{name}/", check=False)
-            check("Connected to" in out.stderr or "Established connection to" in out.stderr,f"{scheme}://{name} wasn't reached: {out.stderr}")
+            check(out.returncode in (35, 52, 56), f"{scheme}://{name} wasn't connected and then cut off: {out.returncode} {out.stderr}")
             check("< HTTP" not in out.stderr and "alert" not in out.stderr, f"{scheme}://{name} got an answer: {out.stderr}")
 
 

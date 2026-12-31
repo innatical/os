@@ -286,6 +286,14 @@ fn broken(what: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
+fn plain(kind: ContentType, text: &[u8]) -> OutboundPlainMessage<'_> {
+    OutboundPlainMessage {
+        typ: kind,
+        version: ProtocolVersion::TLSv1_2,
+        payload: OutboundChunks::Single(text),
+    }
+}
+
 impl Resumed {
     fn new(socket: TcpStream, saved: Saved) -> Option<Self> {
         let suites = aws_lc_rs::ALL_CIPHER_SUITES.iter();
@@ -297,11 +305,16 @@ impl Resumed {
             })?;
         let parts = |keys: &Keys| (AeadKey::from(keys.key), Iv::from(keys.iv));
         let ((open, open_iv), (seal, seal_iv)) = (parts(&saved.opens), parts(&saved.seals));
+        let mut sealer = aead.encrypter(seal, seal_iv);
+        if saved.seals.records > 0 {
+            // AWS-LC takes the first record it seals for number 0 and refuses later ones otherwise. This one isn't sent.
+            sealer.encrypt(plain(ContentType::ApplicationData, &[]), 0).ok()?;
+        }
         Some(Self {
             records: Records { buffer: saved.arrived, ..Records::new(socket) },
             suite: saved.suite,
             opener: aead.decrypter(open, open_iv),
-            sealer: aead.encrypter(seal, seal_iv),
+            sealer,
             opens: saved.opens,
             seals: saved.seals,
             opened: saved.opened,
@@ -332,12 +345,7 @@ impl Resumed {
         if self.seals.records >= MOST_RECORDS {
             return Err(broken("this connection has used its key for as long as it can"));
         }
-        let message = OutboundPlainMessage {
-            typ: kind,
-            version: ProtocolVersion::TLSv1_2,
-            payload: OutboundChunks::Single(text),
-        };
-        let sealed = self.sealer.encrypt(message, self.seals.records).map_err(broken)?;
+        let sealed = self.sealer.encrypt(plain(kind, text), self.seals.records).map_err(broken)?;
         self.seals.records += 1;
         self.sending.extend(sealed.encode());
         Ok(())
@@ -479,15 +487,11 @@ mod tests {
 
     async fn say(from: &mut Link, to: &mut Link, text: &[u8]) {
         let mut heard = vec![0; text.len()];
-        let (said, got) = tokio::join!(
-            async {
-                from.write_all(text).await?;
-                from.flush().await
-            },
-            to.read_exact(&mut heard)
-        );
-        said.unwrap();
-        got.unwrap();
+        let said = async {
+            from.write_all(text).await?;
+            from.flush().await
+        };
+        tokio::try_join!(said, to.read_exact(&mut heard)).unwrap();
         assert!(heard == text);
     }
 
@@ -534,6 +538,7 @@ mod tests {
         let (a, mut b) = pair().await;
         let mut a = moved(a).await;
         a.write_all(b"one").await.unwrap();
+        a.flush().await.unwrap();
         b.read_exact(&mut [0; 3]).await.unwrap();
         b = moved(b).await;
         let Link::Resumed(resumed) = &mut a else { unreachable!() };

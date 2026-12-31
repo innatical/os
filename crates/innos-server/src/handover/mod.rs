@@ -177,7 +177,7 @@ impl Handover {
         *self.stopping.borrow()
     }
 
-    pub async fn hold(&self,service: &str, reads: bool, mut carrying: Carrying) {
+    pub async fn hold(&self, service: &str, reads: bool, mut carrying: Carrying) {
         let flushed = timeout(PAUSES_WITHIN, async {
             carrying.caller.flush().await?;
             carrying.upstream.flush().await
@@ -396,6 +396,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
     async fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (a, b) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
@@ -408,6 +409,7 @@ mod tests {
         (held.fds.into_iter().map(|fd| (inode(&fd).unwrap(), fd)).collect(), all)
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_connection_goes_on_in_the_next_process() {
         let ((mut caller, near), (far, mut service)) = (pair().await, pair().await);

@@ -756,16 +756,10 @@ impl Services {
         name: &str,
     ) -> Result<Option<(crate::databases::Database, crate::databases::Stats)>> {
         self.service_dir(name)?;
-        let Some(database) = self.database(name).await else {
+        let Some(database) = self.running_database(name).await else {
             return Ok(None);
         };
-        let script = database.stats_script();
-        let output = self
-            .compose_output(
-                name,
-                &["exec", "-T", crate::databases::SERVICE, "sh", "-c", &script],
-            )
-            .await?;
+        let output = self.database_exec(name, &database.stats_script()).await?;
         let mut stats = database
             .parse_stats(&String::from_utf8_lossy(&output))
             .ok_or_else(|| crate::failed::compose("the database didn't answer".into()))?;
@@ -773,7 +767,26 @@ impl Services {
         Ok(Some((database, stats)))
     }
 
+    async fn database_container(&self, name: &str) -> Option<Container> {
+        let copies = self.copies().await.ok()?.into_iter();
+        let mut running = copies.filter(|(service, c)| service == name && Self::is_database(c) && c.state == "running");
+        running.next().map(|(_, container)| container)
+    }
+
+    async fn running_database(&self, name: &str) -> Option<crate::databases::Database> {
+        let container = self.database_container(name).await;
+        let label = container.as_ref().and_then(|c| c.labels.get(crate::databases::LABEL));
+        match label.and_then(|label| crate::databases::Database::from_label(label)) {
+            Some(database) => Some(database),
+            None => self.database(name).await,
+        }
+    }
+
+    // `docker compose` takes far more processor time than `docker`, and this runs every second.
     async fn database_exec(&self, name: &str, script: &str) -> Result<Vec<u8>> {
+        if let Some(container) = self.database_container(name).await {
+            return self.docker(&["exec", &container.id, "sh", "-c", script]).await;
+        }
         self.compose_output(
             name,
             &["exec", "-T", crate::databases::SERVICE, "sh", "-c", script],
@@ -1032,7 +1045,7 @@ impl Services {
             return seen.follows;
         }
         let ask = async {
-            let script = self.database(name).await?.follows_script()?;
+            let script = self.running_database(name).await?.follows_script()?;
             self.database_exec(name, &script).await.ok()
         };
         let answer = tokio::time::timeout(FOLLOWS_WITHIN, ask).await.ok().flatten();
@@ -2520,7 +2533,7 @@ impl Services {
         let project = format!("{PREFIX}{name}");
         let offering: Vec<Container> = self
             .docker
-            .containers()
+            .recent_containers()
             .await?
             .into_iter()
             .filter(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && c.state == "running")
@@ -2535,17 +2548,12 @@ impl Services {
         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
         let start = turn % offering.len().max(1);
         for container in offering[start..].iter().chain(&offering[..start]) {
-            let inspected = self.docker.inspect(&container.id).await?;
-            let networks = inspected["NetworkSettings"]["Networks"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
+            let networks = &container.network.networks;
             let address = networks
                 .get(MESH_NETWORK)
                 .into_iter()
                 .chain(networks.values())
-                .filter_map(|n| n["IPAddress"].as_str())
-                .find_map(|ip| ip.parse::<std::net::IpAddr>().ok());
+                .find_map(|n| n.ip.parse::<std::net::IpAddr>().ok());
             if let Some(ip) = address {
                 let id = container.id.chars().take(COPY_ID).collect();
                 return Ok(Some((id, std::net::SocketAddr::new(ip, port))));
@@ -2996,6 +3004,46 @@ mod tests {
         assert_eq!(same_ports(&containers, 9002), [9002]);
         assert_eq!(same_ports(&containers, 9005), [9005]);
         assert!(same_ports(&containers, 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn asks_a_running_database_without_compose() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("innos-asking-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("services/cache")).unwrap();
+        let socket = dir.join("docker.sock");
+        let _ = std::fs::remove_file(&socket);
+        let container = |id: &str, project: &str, state: &str| {
+            json!({
+                "Id": id, "Names": [format!("/{id}")], "Image": "redis", "State": state, "Status": "Up 1 minute",
+                "Labels": {
+                    "com.docker.compose.project": project, "com.docker.compose.service": "db",
+                    crate::databases::LABEL: "redis:8",
+                },
+            })
+        };
+        let listed = json!([
+            container("other", "innos-other", "running"),
+            container("old", "innos-cache", "exited"),
+            container("now", "innos-cache", "running"),
+        ]);
+        let docker = axum::Router::new().fallback(async move || axum::Json(listed.clone()));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, docker).await });
+        let program = dir.join("docker");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nprintf 'role:master\\r\\nused_memory:5\\r\\nconnected_clients:1\\r\\n'\n",
+            dir.join("calls").display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Store::open(&dir.join("innos.db")).await.unwrap();
+        let services = Services::new(dir.join("services"), Arc::new(Docker::new(socket)), store, program);
+        let (database, stats) = services.database_stats("cache").await.unwrap().unwrap();
+        assert_eq!((database.version.as_str(), stats.connections), ("8", 1));
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls, "exec now sh -c redis-cli info\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

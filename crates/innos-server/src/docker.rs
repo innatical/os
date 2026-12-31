@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use http_body_util::{BodyExt, Empty, Limited};
@@ -16,11 +16,19 @@ use innos::error::Result;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 16 * 1024 * 1024;
+const RECENT: Duration = Duration::from_secs(1);
 
 pub struct Docker {
     pub socket: PathBuf,
     pub probes: crate::probe::Probes,
     leaving: Mutex<HashSet<String>>,
+    listing: tokio::sync::Mutex<Option<Listing>>,
+    changed: Mutex<Instant>,
+}
+
+struct Listing {
+    began: Instant,
+    found: std::result::Result<Vec<Container>, String>,
 }
 
 /// Containers that get no new connections, because they're about to stop.
@@ -138,12 +146,19 @@ impl Docker {
             socket,
             probes: Default::default(),
             leaving: Default::default(),
+            listing: Default::default(),
+            changed: Mutex::new(Instant::now()),
         }
     }
 
     pub(crate) fn leave(&self, ids: Vec<String>) -> Leaving<'_> {
         self.leaving.lock().unwrap().extend(ids.iter().cloned());
+        self.note_change();
         Leaving { docker: self, ids }
+    }
+
+    fn note_change(&self) {
+        *self.changed.lock().unwrap() = Instant::now();
     }
 
     fn mark_leaving(&self, containers: &mut [Container]) {
@@ -232,6 +247,7 @@ impl Docker {
         let mut body = response.into_body();
         while let Some(frame) = body.frame().await {
             if frame.map_err(|e| failed(&e))?.is_data() {
+                self.note_change();
                 each();
             }
         }
@@ -252,15 +268,40 @@ impl Docker {
     }
 
     pub async fn containers(&self) -> Result<Vec<Container>> {
-        let mut containers = self.listed().await?;
+        Ok(self.judged(self.listed().await?))
+    }
+
+    /// Like `containers`, up to a second old unless docker has said something changed since.
+    pub(crate) async fn recent_containers(&self) -> Result<Vec<Container>> {
+        let fresh = |began: Instant| began.elapsed() < RECENT && began > *self.changed.lock().unwrap();
+        Ok(self.judged(self.shared_listing(fresh).await?))
+    }
+
+    fn judged(&self, mut containers: Vec<Container>) -> Vec<Container> {
         self.probes.overlay(&mut containers);
         crate::services::together::fold(&mut containers);
         self.mark_leaving(&mut containers);
-        Ok(containers)
+        containers
     }
 
     pub(crate) async fn listed(&self) -> Result<Vec<Container>> {
-        self.get("/containers/json?all=1").await
+        let asked = Instant::now();
+        self.shared_listing(|began| began >= asked).await
+    }
+
+    /// Lists once at a time: everyone who asked before a listing began gets its answer.
+    async fn shared_listing(&self, fresh: impl Fn(Instant) -> bool) -> Result<Vec<Container>> {
+        let mut last = self.listing.lock().await;
+        let listing = match last.take() {
+            Some(listing) if fresh(listing.began) => listing,
+            _ => Listing {
+                began: Instant::now(),
+                found: self.get("/containers/json?all=1").await.map_err(|error| error.to_string()),
+            },
+        };
+        let found = listing.found.clone().map_err(crate::failed::docker);
+        *last = Some(listing);
+        found
     }
 
     pub(crate) async fn images(&self) -> Result<Vec<Image>> {
@@ -287,5 +328,48 @@ impl Docker {
 
     pub async fn inspect(&self, id: &str) -> Result<serde_json::Value> {
         self.get(&format!("/containers/{id}/json")).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_crowd_shares_listings_and_still_sees_changes() {
+        let dir = std::env::temp_dir().join(format!("innos-listing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("docker.sock");
+        let _ = std::fs::remove_file(&socket);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let fake = axum::Router::new().fallback(async move || {
+            let turn = count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            axum::Json(serde_json::json!([{
+                "Id": format!("c{turn}"), "Names": ["/web"], "Image": "web", "State": "running", "Status": "Up",
+            }]))
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, fake).await });
+        let docker = Docker::new(socket);
+        let crowd = futures_util::future::join_all((0..500).map(|_| docker.containers())).await;
+        assert!(crowd.iter().all(|found| found.is_ok()));
+        assert!(asked.load(Ordering::SeqCst) <= 2);
+
+        let latest = async || docker.recent_containers().await.unwrap()[0].id.clone();
+        let before = latest().await;
+        assert_eq!(latest().await, before);
+        let leaving = docker.leave(vec![before.clone()]);
+        assert_ne!(latest().await, before);
+        drop(leaving);
+        let shown = latest().await;
+        assert_ne!(docker.containers().await.unwrap()[0].id, shown);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -96,6 +96,43 @@ def copies(bed):
     ask(bed, "client", "http://web.innos:8080/", want="hello")
 
 
+@scenario("a renamed server is called that everywhere, and keeps running its services", clustered)
+def renamed(bed):
+    server = bed.workers[-1]
+    names = lambda via: sorted(m["name"] for m in bed.members(via))
+    before, old = server.sh("docker ps -q --no-trunc | sort"), names(bed.main)
+    server.sh("hostname innos-renamed")
+    new = sorted("innos-renamed" if name == server.hostname else name for name in old)
+    for one in bed.servers.values():
+        until(f"{one.name} to see the new name", lambda: names(one) == new, 90)
+    check(server.sh("docker ps -q --no-trunc | sort") == before, "the new name replaced its containers")
+    server.sh(f"hostname {server.hostname}")
+    until("the old name to be back", lambda: names(bed.main) == old, 90)
+
+
+@scenario("servers and the control panel ask to join a tailnet, and leave nothing when it's turned off",
+          lambda layout: layout.name in ("standalone", "pair"))
+def tailnet(bed):
+    main = bed.main
+    theirs = lambda server: server.sh("docker ps -a --format '{{.Names}}' | grep -E '^innos-(tailscale|tailnet-)' | sort", check=False).split()
+    asks = lambda url: (url or "").startswith("https://login.tailscale.com/")
+    main.api("POST", "/tailscale/connect", {}, timeout=300)
+    for server in bed.servers.values():
+        until(f"{server.name} to ask for a sign-in", lambda: asks(server.api("GET", "/tailscale")["login_url"]), 180)
+    ran = main.sh("timeout 25 docker events --filter container=innos-tailscale --format '{{.Action}}'", check=False)
+    check("tailscale status" not in ran, f"it starts a program for every look at Tailscale: {ran}")
+    check(main.api("GET", "/tailscale")["phase"] == "needs_login", f"Tailscale is {main.api('GET', '/tailscale')}")
+    if bed.layout.cluster:
+        main.api("PUT", "/tailscale/panel", {}, timeout=300)
+        holders = lambda: [s.name for s in bed.servers.values() if "innos-tailnet-control_panel" in theirs(s)]
+        until("the shared name to ask for a sign-in", lambda: asks((main.api("GET", "/tailscale")["panel"] or {}).get("login_url")), 180)
+        until("only the leader to hold the shared name", lambda: holders() == [bed.leader()], 60)
+        main.api("DELETE", "/tailscale/panel")
+        until("the shared name to go", lambda: not holders(), 90)
+    main.api("POST", "/tailscale/disconnect")
+    until("Tailscale to be gone", lambda: not any(theirs(s) for s in bed.servers.values()), 120)
+
+
 @scenario("more copies than there are servers share them evenly", clustered)
 def too_many(bed):
     copies = bed.layout.workers + 1

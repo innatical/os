@@ -53,6 +53,10 @@ if [ -n "${E2E_DISK:-}" ]; then
 fi
 exec sh /run/start-e2e
 """
+SYSTEMD = {
+    "registry-mirrors": ["http://cache:5000"], "insecure-registries": ["cache:5000"],
+    "bip": "10.200.0.1/24", "default-address-pools": [{"base": "10.201.0.0/16", "size": 24}],
+}
 
 # Asks ext4 to stop at once and forget what it hasn't written (EXT4_IOC_SHUTDOWN, without flushing its log).
 POWER_CUT = """
@@ -322,9 +326,11 @@ def quote(text):
 
 
 class Bed:
-    def __init__(self, name, servers=SERVERS, cluster=True, bucket=None, key=None, extra=None, shared=None, setup=True, env=None, files=None, disk=None, image=IMAGE):
+    def __init__(self, name, servers=SERVERS, cluster=True, bucket=None, key=None, extra=None, shared=None, setup=True, env=None, files=None, disk=None, image=IMAGE, systemd=False):
         """bucket: the S3 bucket to connect from the config. shared: another bed whose S3 server and network to use.
-        disk: the size of a real filesystem to keep each server's data on, so its power can be cut."""
+        disk: the size of a real filesystem to keep each server's data on, so its power can be cut.
+        systemd: the image starts everything itself, like a real server. See systemd.Dockerfile."""
+        self.systemd = systemd
         self.name = f"innos-e2e-{name}"
         self.shared = shared
         self.next = None
@@ -459,18 +465,21 @@ class Bed:
         if self.disk:
             volumes = {"disk": "/disk"}
             env |= {"E2E_DISK": self.disk, "E2E_BED": self.name}
+        first = ["--init", "-e", "DOCKER_TLS_CERTDIR=", "-e", "TINI_SUBREAPER=", "--entrypoint", "sh"]
+        command = ["-c", START]
+        if self.systemd:
+            first, command = ["-e", "container=docker", "--tmpfs", "/run", "--tmpfs", "/tmp"], []
         docker(
-            "create", "--name", server.container, "--hostname", server.hostname, "--privileged", "--init",
+            "create", "--name", server.container, "--hostname", server.hostname, "--privileged", *first,
             "--network", self.network, "--network-alias", server.hostname,
-            "-e", "DOCKER_TLS_CERTDIR=", "-e", "TINI_SUBREAPER=",
             *[part for name, value in env.items() for part in ("-e", f"{name}={value}")],
             "-p", "127.0.0.1::8090",
             *[part for volume, path in volumes.items() for part in ("-v", f"{server.container}-{volume}:{path}")],
-            "--entrypoint", "sh", self.image, "-c", START,
+            self.image, *command,
         )
         server.put({
             "etc/innos/config.json": json.dumps(self.config(name) if config is None else config),
-            "etc/docker/daemon.json": json.dumps({"registry-mirrors": ["http://cache:5000"]}),
+            "etc/docker/daemon.json": json.dumps(SYSTEMD if self.systemd else {"registry-mirrors": ["http://cache:5000"]}),
             **self.files,
         })
         docker("start", server.container)
@@ -586,6 +595,8 @@ class Bed:
         for name, server in self.servers.items():
             with open(LOGS / f"{self.name}-{tag}-{name}.log", "w") as out:
                 subprocess.run(["docker", "logs", "--timestamps", server.container], stdout=out, stderr=out)
+                if self.systemd:
+                    subprocess.run(server.command("journalctl --no-pager -o short-precise -u innos -u docker"), stdout=out, stderr=out)
             inner = server.sh(
                 "docker ps -a; for c in $(docker ps -aq); do echo; docker inspect -f '== {{.Name}} {{.State.Status}}' $c; "
                 "docker logs --tail 60 $c 2>&1; done",

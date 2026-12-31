@@ -46,6 +46,9 @@ def deploys(bed):
     bed.deploy(database(copies(bed)) + app())
     settled(bed, copies=copies(bed))
     reachable(bed)
+    for server in bed.where("main"):
+        every = server.sh(f"docker inspect -f '{{{{.Config.Healthcheck.Interval}}}}' {server.containers('main')[0]}")
+        check(every == "30s", f"a running database is checked every {every} on {server.name}")
     pause(10)
     raised = [a["title"] for a in bed.main.api("GET", "/alerts")["alerts"]]
     check(not raised, f"it raised {raised}")

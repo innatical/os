@@ -16,6 +16,7 @@ RULES = [
     (r"e2e/suites/_shared\.py", BROAD),
     (r"e2e/hooks\.py", "observe"),
     (r"e2e/real\.py|\.github/workflows/real\.yml", ""),
+    (r"e2e/systemd\.Dockerfile|packaging/innos\.service", "restarts"),
     (r"e2e/install\.sh|install\.sh", ""),
     (r"e2e/(run|changed|report)\.py|\.github/(workflows/e2e\.yml|actions/drill-image/.*)", "basics upgrade"),
     (r"e2e/", BROAD),
@@ -29,7 +30,9 @@ RULES = [
     (SERVER + r"src/(identity|traces|deploy/(identity|traces))\.rs", "domains"),
     (SERVER + r"src/deploy/scale\.rs", "apps deploys domains"),
     (SERVER + r"src/(databases|services/(backups|chunks|policy|policies)|offsite/|provision|deploy/backups|api/backups|copies)", STORED),
-    (SERVER + r"src/(lease|fence|cluster/lease)\.rs", "loss databases standbys engines"),
+    (SERVER + r"src/(handover/|fleet\.rs)|crates/innos-core/src/(update|release)\.rs", "restarts"),
+    (SERVER + r"src/services/boot\.rs", "restarts loss databases"),
+    (SERVER + r"src/(lease|fence|cluster/lease)\.rs", "loss databases standbys engines restarts"),
     (SERVER + r"src/(certificates|cloudflare|dns|entry|public|project_tunnels|sites|tls|visitors|zones"
      r"|cluster/traffic|deploy/(address|dns|visitors))\.rs", "domains"),
     (SERVER + r"src/cluster/deploy\.rs", "deploys updates loss databases engines upgrade"),
@@ -46,7 +49,7 @@ RULES = [
     (SERVER + r"src/(alerts|metrics|roles|audit|api/(alerts|metrics|roles|scope))\.rs", "observe"),
     (SERVER + r"src/probe\.rs", "observe updates"),
     (SERVER + r"src/(logbook/|services/logs)", "deploys observe"),
-    (SERVER + r"src/(mesh|gate|mux)\.rs", "deploys updates domains databases loss"),
+    (SERVER + r"src/(mesh|gate|mux)\.rs", "deploys updates domains databases loss restarts"),
     (SERVER + r"src/(autoscale/|tailscale/|packages/|api/packages|api/innatical_id|cloudflare|dav|embeds|linked|project_tunnels"
      r"|remote|server_ui|sync|terminal|tunnel|visits)", "basics"),
     (r"crates/innos-core/src/(app_services|downloads|linux|native|power|seats?|wallpaper)\.rs", "basics"),

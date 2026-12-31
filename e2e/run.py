@@ -37,14 +37,14 @@ SUITES = sorted(p.stem for p in (Path(__file__).parent / "suites").glob("[a-z]*.
 
 # The slowest first, so a long suite doesn't start last on GitHub.
 SLOWEST = ("updates", "deploys-servers", "databases", "deploys-projects", "domains-rules", "jobs", "backups", "engines",
-           "domains-traffic", "deploys-services", "apps", "observe", "recovery", "power", "standbys", "loss", "whole", "growth")
+           "domains-traffic", "deploys-services", "apps", "observe", "restarts", "recovery", "power", "standbys", "loss", "whole", "growth")
 QUICK = {"basics": ("standalone", "single", "pair", "three")}
 # Each is a job in e2e.yml, so it gets its own box on GitHub. A suite that isn't here goes to the cluster's.
 AREAS = {
     "databases": ("databases", "engines", "standbys", "backups"),
     "deploys": ("deploys", "jobs", "apps", "github", "terraform"),
     "network": ("domains",),
-    "outages": ("loss", "power", "recovery", "whole"),
+    "outages": ("loss", "power", "recovery", "restarts", "whole"),
     "upgrades": ("upgrade",),
     "cluster": (),
 }

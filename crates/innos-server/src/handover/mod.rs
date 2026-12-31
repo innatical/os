@@ -349,16 +349,19 @@ async fn go_on(node: Node, back: Back) {
         true => crate::services::reads(&service),
         false => service.clone(),
     };
-    let round = services.round(&key);
     let allowed = timeout(RESUMES_WITHIN, async {
-        while !may_go_on(&node, &service, reads, server).await {
+        loop {
+            let round = services.round(&key);
+            if may_go_on(&node, &service, reads, server, round).await {
+                return round;
+            }
             sleep(ASK_AGAIN).await;
         }
     });
-    if allowed.await.is_err() {
+    let Ok(round) = allowed.await else {
         tracing::info!(service, "closed a connection that may not go on after the restart");
         return;
-    }
+    };
     let carried = match reads && server.is_none() {
         true => crate::mesh::carry_reads(&node.cluster, services, &service, round, carrying).await,
         false => services.carry(&service, reads, round, carrying).await,
@@ -368,7 +371,7 @@ async fn go_on(node: Node, back: Back) {
     }
 }
 
-async fn may_go_on(node: &Node, service: &str, reads: bool, server: Option<u64>) -> bool {
+async fn may_go_on(node: &Node, service: &str, reads: bool, server: Option<u64>, round: Option<u64>) -> bool {
     let leases = &node.services.leases;
     if !node.cluster.in_cluster() {
         return leases.ready().await;
@@ -385,9 +388,13 @@ async fn may_go_on(node: &Node, service: &str, reads: bool, server: Option<u64>)
     if writer.server != server.unwrap_or(me) {
         return false;
     }
+    if server.is_some() {
+        // The first check after a start cuts off every database that is written to on another server.
+        return round.is_some();
+    }
     let shared = state.placed.get(service).is_some_and(|on| on.len() > 1);
     // Right after a start, every database counts as open until the other servers have been heard.
-    server.is_some() || !shared || (leases.leased(service) && leases.open(service))
+    !shared || (leases.leased(service) && leases.open(service))
 }
 
 #[cfg(test)]

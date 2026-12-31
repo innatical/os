@@ -11,6 +11,7 @@ pub const SERVICE: &str = "db";
 pub const DATA: &str = "data";
 pub const SCRATCH: &str = "/innos-backup";
 pub const ARCHIVE: &str = "/var/lib/postgresql/archive";
+const ARCHIVE_PERCENT: u64 = 20;
 pub const ADMIN: &str = "app";
 pub const SLOT_KEEP_MB: u32 = 4096;
 pub const REDIS_FENCE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -455,24 +456,52 @@ volumes:
         }
     }
 
+    pub fn measured_logs_script(&self) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "cd {ARCHIVE} 2>/dev/null || exit 0; df -Pk . | awk 'NR==2 {{ printf \"%.0f\\n\", $2 * 1024 }}'; \
+                 stat -c '%n %Y %s' * 2>/dev/null; true"
+            )
+        })
+    }
+
+    /// Deletes from the oldest on and stops at the first log that has to stay, so what's left has no gaps.
     pub fn prune_archive_script(
         &self,
         keep_days: u8,
-        listing: &str,
+        measured: &str,
         now: u64,
         sent: Option<&dyn Fn(&str) -> bool>,
     ) -> Option<String> {
         if self.engine != Engine::Postgres {
             return None;
         }
-        let keep = (u64::from(keep_days) + 1) * 24 * 60 * 60;
-        let old: Vec<&str> = listing
+        let (disk, listing) = measured.split_once('\n')?;
+        let limit = match sent {
+            Some(_) => disk.trim().parse::<u64>().ok()? / 100 * ARCHIVE_PERCENT,
+            None => u64::MAX,
+        };
+        let days = u64::from(keep_days) + u64::from(sent.is_none());
+        let keep = days * 24 * 60 * 60;
+        let mut logs: Vec<(u64, &str, u64)> = listing
             .lines()
-            .filter_map(|line| line.split_once(' '))
-            .filter(|(_, at)| at.trim().parse::<u64>().is_ok_and(|at| now.saturating_sub(at) > keep))
-            .map(|(file, _)| file)
-            .filter(|file| !file.is_empty() && !file.ends_with(".history") && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
-            .filter(|file| sent.is_none_or(|sent| sent(file)))
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let (file, at, size) = (parts.next()?, parts.next()?, parts.next()?);
+                let plain = file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+                (plain && !file.ends_with(".history")).then_some((at.parse().ok()?, file, size.parse().ok()?))
+            })
+            .collect();
+        logs.sort_unstable();
+        let mut held: u64 = logs.iter().map(|(_, _, size)| size).sum();
+        let old: Vec<&str> = logs
+            .iter()
+            .take_while(|(at, file, size)| {
+                let goes = (now.saturating_sub(*at) > keep || held > limit) && sent.is_none_or(|sent| sent(file));
+                held -= size;
+                goes
+            })
+            .map(|(_, file, _)| *file)
             .collect();
         (!old.is_empty()).then(|| format!("cd {ARCHIVE} && rm -f -- {}", old.join(" ")))
     }
@@ -1824,7 +1853,7 @@ mod tests {
         let day = 24 * 60 * 60;
         let now = 100 * day;
         let listing = format!(
-            "000000010000000000000001 {}\n000000010000000000000002 {}\n000000010000000000000003 {}\n",
+            "1000000\n000000010000000000000001 {} 9\n000000010000000000000002 {} 9\n000000010000000000000003 {} 9\n",
             now - 10 * day,
             now - 10 * day,
             now - day
@@ -1847,6 +1876,33 @@ mod tests {
                 .prune_archive_script(7, &listing, now, Some(&|_: &str| false))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn keeps_a_day_of_logs_in_a_fifth_of_the_disk_without_gaps() {
+        let postgres = Database {
+            engine: Engine::Postgres,
+            version: "17".into(),
+        };
+        let hour = 60 * 60;
+        let now = 1000 * hour;
+        let gone = |hours: [u64; 4], disk: u64, sent: Option<&dyn Fn(&str) -> bool>| {
+            let mut listing = format!("{disk}\n00000002.history {} 50\n", now - 900 * hour);
+            for (n, ago) in hours.iter().enumerate() {
+                listing += &format!("00000001000000000000000{n} {} 100\n", now - ago * hour);
+            }
+            postgres.prune_archive_script(1, &listing, now, sent).map_or(0, |script| {
+                assert!(!script.contains("history"));
+                script.matches("0000000100000000").count()
+            })
+        };
+        let all = |_: &str| true;
+        assert_eq!(gone([30, 25, 23, 1], 10_000, Some(&all)), 2);
+        assert_eq!(gone([30, 25, 23, 1], 10_000, None), 0);
+        assert_eq!(gone([4, 3, 2, 1], 2_000, Some(&all)), 0);
+        assert_eq!(gone([4, 3, 2, 1], 1_000, Some(&all)), 2);
+        assert_eq!(gone([4, 3, 2, 1], 1_000, None), 0);
+        assert_eq!(gone([4, 3, 2, 1], 500, Some(&|file: &str| !file.ends_with('1'))), 1);
     }
 
     #[test]

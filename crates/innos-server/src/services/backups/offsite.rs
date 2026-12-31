@@ -22,6 +22,7 @@ const PARALLEL: usize = 4;
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 const GRACE: u64 = DAY;
+const SENT_BY: u64 = 10 * 60;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RemoteBackup {
@@ -37,6 +38,17 @@ pub struct RemoteLog {
     pub server: String,
     pub file: String,
     pub modified: u64,
+}
+
+fn sent_elsewhere<'a>(
+    logs: &'a [RemoteLog],
+    identity: &'a str,
+    here: impl Fn(&str) -> bool + 'a,
+) -> impl Iterator<Item = &'a str> {
+    logs.iter()
+        .filter(move |log| log.server.rsplit_once('.').is_some_and(|(_, id)| id == identity))
+        .map(|log| log.file.as_str())
+        .filter(move |file| here(file))
 }
 
 fn gz(data: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -425,6 +437,9 @@ impl Services {
                 continue;
             };
             if database.engine == Engine::Postgres && written_elsewhere.contains(&service.name) {
+                if let Err(error) = self.note_sent_elsewhere(remote, &service.name, &database).await {
+                    failed.get_or_insert(error);
+                }
                 continue;
             }
             let Some(identity) = self.database_identity(&service.name, &database).await else {
@@ -449,6 +464,43 @@ impl Services {
             self.offsite.update(|s| s.last_log = Some(innos::now()));
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    async fn note_sent_elsewhere(&self, remote: &Remote, service: &str, database: &Database) -> Result<(), String> {
+        let Ok(listing) = self.database_exec(service, &database.closed_logs_script()).await else {
+            return Ok(());
+        };
+        let listing = String::from_utf8_lossy(&listing);
+        let files: HashMap<&str, u64> = listing
+            .lines()
+            .filter_map(|line| {
+                let (file, at) = line.trim().split_once(' ')?;
+                Some((file, at.parse().ok()?))
+            })
+            .collect();
+        let prefix = format!("{service}/");
+        let now = innos::now();
+        let waiting = {
+            let mut state = self.offsite.state.lock().await;
+            self.offsite.fit(&mut state, remote);
+            state
+                .sent
+                .retain(|k| k.strip_prefix(&prefix).is_none_or(|file| files.contains_key(file)));
+            files
+                .iter()
+                .any(|(file, at)| now.saturating_sub(*at) > SENT_BY && !state.sent.contains(&format!("{prefix}{file}")))
+        };
+        if !waiting {
+            return Ok(());
+        }
+        let Some(identity) = self.database_identity(service, database).await else {
+            return Ok(());
+        };
+        let logs = self.remote_logs(remote, service).await?;
+        let mut state = self.offsite.state.lock().await;
+        state.sent.extend(sent_elsewhere(&logs, &identity, |file| files.contains_key(file)).map(|file| format!("{prefix}{file}")));
+        self.offsite.save(&state).await;
+        Ok(())
     }
 
     async fn ship_files(
@@ -898,6 +950,21 @@ mod tests {
             file: file.into(),
             modified,
         }
+    }
+
+    #[test]
+    fn a_standby_only_counts_its_own_databases_logs_as_sent() {
+        let logs = vec![
+            log("one.42", "000000010000000000000001", 100),
+            log("one.42", "000000010000000000000002", 200),
+            log("two.42", "000000010000000000000003", 300),
+            log("one.7", "000000010000000000000004", 400),
+        ];
+        let here = |file: &str| !file.ends_with('1');
+        assert_eq!(
+            sent_elsewhere(&logs, "42", here).collect::<Vec<_>>(),
+            ["000000010000000000000002", "000000010000000000000003"]
+        );
     }
 
     #[test]

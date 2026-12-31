@@ -241,15 +241,14 @@ mod tests {
         ]);
         let asked = Arc::new(Mutex::new(Vec::new()));
         let opened = asked.clone();
+        let make = async move |Json(wanted): Json<Value>| {
+            opened.lock().unwrap().push(wanted["Cmd"][2].as_str().unwrap().to_owned());
+            (StatusCode::CREATED, Json(json!({ "Id": "one" })))
+        };
+        let (made_at, started_at) = ("/containers/now/exec", "/exec/one/start");
         let docker = Router::new()
-            .route("/exec/one/start", post(session))
-            .route(
-                "/containers/now/exec",
-                post(async move |Json(wanted): Json<Value>| {
-                    opened.lock().unwrap().push(wanted["Cmd"][2].as_str().unwrap().to_owned());
-                    (StatusCode::CREATED, Json(json!({ "Id": "one" })))
-                }),
-            )
+            .route(started_at, post(session))
+            .route(made_at, post(make))
             .fallback(get(async move || Json(listed.clone())))
             .with_state(asked.clone());
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();

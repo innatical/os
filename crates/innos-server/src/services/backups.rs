@@ -1191,17 +1191,13 @@ impl Services {
         if let Some(script) = database.forget_older_script() {
             self.database_exec(name, &script).await?;
         }
-        let listing = self
-            .database_exec(name, &database.closed_logs_script())
-            .await?;
-        let listing = String::from_utf8_lossy(&listing);
-        let standby = self
-            .database_stats(name)
-            .await?
-            .is_some_and(|(_, stats)| stats.standby);
+        let Some(measure) = database.measured_logs_script() else {
+            return Ok(());
+        };
+        let measured = self.database_exec(name, &measure).await?;
+        let measured = String::from_utf8_lossy(&measured);
         let in_bucket = policy.offsite && self.backup_target().await?.is_some();
-        let offsite = !standby && in_bucket;
-        let sent = if offsite {
+        let sent = if in_bucket {
             Some(self.offsite.state.lock().await.sent.clone())
         } else {
             None
@@ -1211,7 +1207,7 @@ impl Services {
             .map(|sent| move |file: &str| sent.contains(&format!("{name}/{file}")));
         let script = database.prune_archive_script(
             policy.server_log_days(in_bucket),
-            &listing,
+            &measured,
             innos::now(),
             check.as_ref().map(|c| c as &dyn Fn(&str) -> bool),
         );

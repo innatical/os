@@ -53,16 +53,23 @@ curl -fsSk -o /dev/null -H 'content-type: application/json' "$url/setup" -d "{\"
 sudo inn os fingerprint | grep -qE '[0-9A-Fa-f]{2}' || fail "inn can't print the fingerprint"
 
 step "deploying"
-dev -X PUT "$url/dev/deploy" -o /dev/null -d '{"source":"[services.web]\nimage = \"busybox:1.37\"\nbackground = true\ninit = true\ncommand = [\"sleep\", \"infinity\"]\nvolumes = { data = \"/data\" }\n"}'
+dev -X PUT "$url/dev/deploy" -o /dev/null -d '{"source":"[services.web]\nimage = \"busybox:1.37\"\nbackground = true\ninit = true\ncommand = [\"sleep\", \"infinity\"]\nvolumes = { data = \"/data\" }\n[services.echo]\nimage = \"busybox:1.37\"\ninit = true\ncommand = [\"nc\", \"-lk\", \"-p\", \"9000\", \"-e\", \"cat\"]\nport = 9000\n"}'
 until_ok "the deploy" 180 deployed
 running || fail "the service isn't running"
 box=$(sudo docker ps -q --filter label=com.docker.compose.project=innos-web)
 sudo docker exec "$box" sh -c 'echo kept > /data/x'
+heard() { sudo docker exec "$box" cat /tmp/heard; }
+hears_more_than() { [ "$(heard | wc -l)" -gt "$1" ]; }
+sudo docker exec -d "$box" sh -c '(n=0; while :; do n=$((n+1)); echo $n; sleep 0.1; done) | nc echo.innos 9000 >/tmp/heard; echo closed >>/tmp/heard'
+until_ok "one service to reach another" 60 hears_more_than 5
 
 step "installing over it, like an update"
 sudo sh install.sh "$work/new/innos"
 until_ok "the second start" 60 dev "$url/dev/check"
 [ "$(sudo docker ps -q --filter label=com.docker.compose.project=innos-web)" = "$box" ] || fail "updating innos restarted the service"
+until_ok "a connection between services to go on" 30 hears_more_than $(($(heard | wc -l) + 5))
+said=$(heard)
+[ "$said" = "$(seq "$(wc -l <<<"$said")")" ] || fail "updating innos cut or changed a connection between services: $(tail -n 3 <<<"$said")"
 
 step "installing a version that doesn't start"
 if sudo sh install.sh "$work/broken/innos" >"$work/broken.log" 2>&1; then fail "a broken version was called fine"; fi

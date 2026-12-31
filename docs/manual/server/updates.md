@@ -33,6 +33,8 @@ A server on its own is away for a few minutes while it restarts.
 
 In a cluster, **Settings > Updates** lists every server with its version and how it's doing. **Update all servers** goes through them one at a time, starting with the witness, and waits for each one to come back before the next. If one can't update, the rest stay as they are until you choose **Carry on**.
 
+Services keep running while innaticalOS updates, and connections between them stay open. They pause for a second or two.
+
 `inn os updates install` does the same from the command line. Add `--on` to update a single server.
 
 ## Systems that look after themselves

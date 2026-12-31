@@ -106,5 +106,5 @@ Whatever you leave out keeps its default. Settings shows these backups but can't
 
 A long `rewind` on a busy Postgres database takes a lot of disk. You can save space in two ways:
 
-- Keep a short `rewind` on the server and a long one in the bucket.
+- Keep a short `rewind` on the server and a long one in the bucket. With a bucket, the changes also never take more than about 20% of the disk they're on. The oldest ones go first, once they're in the bucket, and going back that far takes longer because they're downloaded again.
 - Save changes less often with `settings = { archive_timeout = "5min" }`. If you lose every server, you then lose up to five minutes of changes instead of one.

@@ -274,8 +274,11 @@ def writer_killed(bed):
     writer.start()
     log = lambda: docker("logs", "--since", "10m", writer.container)
     said = lambda: [line for line in (log().stdout + log().stderr).splitlines() if "started after the restart" in line and "main" in line]
-    until("the old writer to start", said, 90)
-    check("read_only=true" in re.sub(r"\x1b\[[0-9;]*m", "", said()[0]), f"the old writer started open for writing: {said()[0]}")
+    until("the old writer to start or be removed", lambda: said() or not writer.containers("main", all=True), 90)
+    if said():
+        check("read_only=true" in re.sub(r"\x1b\[[0-9;]*m", "", said()[0]), f"the old writer started open for writing: {said()[0]}")
+    else:
+        check(writer.started("main") == 0, "the old writer started before it was removed")
     until("every server to be up", lambda: all(m["health"] == "up" for m in bed.members()), 120)
     settled(bed)
     check(bed.writer("main") is standby, "the old writer took over again")

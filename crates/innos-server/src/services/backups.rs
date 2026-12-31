@@ -1548,7 +1548,11 @@ impl Services {
     pub async fn docker(&self, args: &[&str]) -> Result<Vec<u8>> {
         let mut command = Command::new(&self.program);
         command.args(args);
-        output(self.run(command)).await
+        let done = output(self.run(command)).await;
+        if !super::only_reads(args) {
+            self.docker.note_change();
+        }
+        done
     }
 
     pub async fn render(

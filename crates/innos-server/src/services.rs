@@ -510,7 +510,7 @@ impl Services {
         let mut seen = Vec::new();
         loop {
             tokio::time::sleep(HEALTH_EVERY).await;
-            let Ok(containers) = self.docker.containers().await else {
+            let Ok(containers) = self.docker.known_containers().await else {
                 continue;
             };
             let mut states: Vec<_> = containers
@@ -568,6 +568,15 @@ impl Services {
     }
 
     pub async fn list(&self) -> Result<Vec<Service>> {
+        self.list_of(self.docker.containers()).await
+    }
+
+    /// Like `list`, but only asks docker again once something changed.
+    pub async fn known_list(&self) -> Result<Vec<Service>> {
+        self.list_of(self.docker.known_containers()).await
+    }
+
+    async fn list_of(&self, containers: impl Future<Output = Result<Vec<Container>>>) -> Result<Vec<Service>> {
         let mut names = Vec::new();
         let mut on_disks = BTreeSet::new();
         match fs::read_dir(&self.dir).await {
@@ -589,7 +598,7 @@ impl Services {
         names.sort();
 
         let mut projects: HashMap<String, Vec<Container>> = HashMap::new();
-        for container in self.docker.containers().await? {
+        for container in containers.await? {
             if let Some(project) = container.labels.get(PROJECT_LABEL) {
                 projects.entry(project.clone()).or_default().push(container);
             }
@@ -645,16 +654,11 @@ impl Services {
     }
 
     pub async fn copies(&self) -> Result<Vec<(String, Container)>> {
-        Ok(self
-            .docker
-            .containers()
-            .await?
-            .into_iter()
-            .filter_map(|c| {
-                let name = c.labels.get(PROJECT_LABEL)?.strip_prefix(PREFIX)?.to_owned();
-                valid_name(&name).then_some((name, c))
-            })
-            .collect())
+        Ok(copies_in(self.docker.containers().await?))
+    }
+
+    pub(crate) async fn known_copies(&self) -> Result<Vec<(String, Container)>> {
+        Ok(copies_in(self.docker.known_containers().await?))
     }
 
     pub fn is_database(container: &Container) -> bool {
@@ -770,9 +774,9 @@ impl Services {
     }
 
     async fn database_container(&self, name: &str) -> Option<Container> {
-        let copies = self.copies().await.ok()?.into_iter();
-        let mut running = copies.filter(|(service, c)| service == name && Self::is_database(c) && c.state == "running");
-        running.next().map(|(_, container)| container)
+        let project = format!("{PREFIX}{name}");
+        let mut containers = self.docker.known().await.ok()?.into_iter();
+        containers.find(|c| c.labels.get(PROJECT_LABEL) == Some(&project) && Self::is_database(c) && c.state == "running")
     }
 
     async fn running_database(&self, name: &str) -> Option<crate::databases::Database> {
@@ -2058,7 +2062,9 @@ impl Services {
     async fn docker_copy(&self, args: &[&str]) -> Result<()> {
         let mut command = Command::new(&self.program);
         command.args(args);
-        output_within(self.run(command), COPY_TIMEOUT).await.map(drop)
+        let done = output_within(self.run(command), COPY_TIMEOUT).await.map(drop);
+        self.docker.note_change();
+        done
     }
 
     pub async fn update(
@@ -2657,17 +2663,23 @@ impl Services {
             }
             Ok::<_, AppError>(child.wait().await?.success())
         };
-        timeout(TIMEOUT, work)
-            .await
-            .map_err(|_| crate::failed::compose("docker compose timed out".into()))?
+        let done = timeout(TIMEOUT, work).await;
+        self.docker.note_change();
+        done.map_err(|_| crate::failed::compose("docker compose timed out".into()))?
     }
 
     async fn compose_copy(&self, name: &str, args: &[&str]) -> Result<Vec<u8>> {
-        output_within(self.compose_command(name, args).await?, COPY_TIMEOUT).await
+        let done = output_within(self.compose_command(name, args).await?, COPY_TIMEOUT).await;
+        self.docker.note_change();
+        done
     }
 
     async fn compose_output(&self, name: &str, args: &[&str]) -> Result<Vec<u8>> {
-        output(self.compose_command(name, args).await?).await
+        let done = output(self.compose_command(name, args).await?).await;
+        if !only_reads(args) {
+            self.docker.note_change();
+        }
+        done
     }
 
     async fn compose_command(&self, name: &str, args: &[&str]) -> Result<Command> {
@@ -2707,6 +2719,18 @@ impl Services {
     fn run(&self, command: Command) -> Command {
         docker_env(command, &self.docker.socket)
     }
+}
+
+fn copies_in(containers: Vec<Container>) -> Vec<(String, Container)> {
+    let named = containers.into_iter().filter_map(|c| {
+        let name = c.labels.get(PROJECT_LABEL)?.strip_prefix(PREFIX)?.to_owned();
+        valid_name(&name).then_some((name, c))
+    });
+    named.collect()
+}
+
+fn only_reads(args: &[&str]) -> bool {
+    matches!(args.first(), Some(&("exec" | "config" | "logs" | "ps" | "inspect")))
 }
 
 async fn output(command: Command) -> Result<Vec<u8>> {

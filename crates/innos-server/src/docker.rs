@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +20,7 @@ use innos::error::Result;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const RECENT: Duration = Duration::from_secs(1);
+const WATCHED: Duration = Duration::from_secs(10);
 
 pub struct Docker {
     pub socket: PathBuf,
@@ -24,6 +28,7 @@ pub struct Docker {
     leaving: Mutex<HashSet<String>>,
     listing: tokio::sync::Mutex<Option<Listing>>,
     changed: Mutex<Instant>,
+    watching: AtomicBool,
 }
 
 struct Listing {
@@ -148,6 +153,7 @@ impl Docker {
             leaving: Default::default(),
             listing: Default::default(),
             changed: Mutex::new(Instant::now()),
+            watching: Default::default(),
         }
     }
 
@@ -157,7 +163,7 @@ impl Docker {
         Leaving { docker: self, ids }
     }
 
-    fn note_change(&self) {
+    pub(crate) fn note_change(&self) {
         *self.changed.lock().unwrap() = Instant::now();
     }
 
@@ -222,15 +228,21 @@ impl Docker {
     }
 
     /// Follows container lifecycle events, ending when docker closes the stream.
-    pub async fn watch_containers(&self, mut each: impl FnMut()) -> Result<()> {
+    pub async fn watch_containers(&self, each: impl FnMut()) -> Result<()> {
+        let watched = self.follow_events(each).await;
+        self.watching.store(false, Ordering::SeqCst);
+        watched
+    }
+
+    async fn follow_events(&self, mut each: impl FnMut()) -> Result<()> {
         let failed = |e: &dyn std::fmt::Display| crate::failed::docker(e.to_string());
         let stream = UnixStream::connect(&self.socket).await.map_err(|e| failed(&e))?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| failed(&e))?;
         tokio::spawn(connection);
         let filters = serde_json::json!({
-            "type": ["container"],
+            "type": ["container", "network"],
             "event": ["create", "start", "restart", "stop", "die", "kill", "oom", "pause", "unpause",
-                      "destroy", "rename", "update", "health_status"],
+                      "destroy", "rename", "update", "health_status", "connect", "disconnect"],
         });
         let path = format!("/events?filters={}", innos::files::encode(&filters.to_string(), false));
         let request = Request::get(&path)
@@ -244,6 +256,8 @@ impl Docker {
         if !response.status().is_success() {
             return Err(failed(&format!("{path}: {}", response.status())));
         }
+        self.note_change();
+        self.watching.store(true, Ordering::SeqCst);
         let mut body = response.into_body();
         while let Some(frame) = body.frame().await {
             if frame.map_err(|e| failed(&e))?.is_data() {
@@ -271,10 +285,30 @@ impl Docker {
         Ok(self.judged(self.listed().await?))
     }
 
-    /// Like `containers`, up to a second old unless docker has said something changed since.
+    /// Like `containers`, but reuses the last listing while docker's events say nothing changed.
+    pub(crate) async fn known_containers(&self) -> Result<Vec<Container>> {
+        Ok(self.judged(self.known().await?))
+    }
+
+    /// Like `known_containers`, but up to a second old when docker's events can't be followed.
     pub(crate) async fn recent_containers(&self) -> Result<Vec<Container>> {
-        let fresh = |began: Instant| began.elapsed() < RECENT && began > *self.changed.lock().unwrap();
-        Ok(self.judged(self.shared_listing(fresh).await?))
+        Ok(self.judged(self.unchanged(RECENT).await?))
+    }
+
+    pub(crate) async fn known(&self) -> Result<Vec<Container>> {
+        self.unchanged(Duration::ZERO).await
+    }
+
+    async fn unchanged(&self, unwatched: Duration) -> Result<Vec<Container>> {
+        let asked = Instant::now();
+        let fresh = |listing: &Listing| {
+            let keep = if self.watching.load(Ordering::SeqCst) { WATCHED } else { unwatched };
+            listing.began >= asked
+                || listing.found.is_ok()
+                    && listing.began.elapsed() < keep
+                    && listing.began > *self.changed.lock().unwrap()
+        };
+        self.shared_listing(fresh).await
     }
 
     fn judged(&self, mut containers: Vec<Container>) -> Vec<Container> {
@@ -286,14 +320,14 @@ impl Docker {
 
     pub(crate) async fn listed(&self) -> Result<Vec<Container>> {
         let asked = Instant::now();
-        self.shared_listing(|began| began >= asked).await
+        self.shared_listing(|listing| listing.began >= asked).await
     }
 
     /// Lists once at a time: everyone who asked before a listing began gets its answer.
-    async fn shared_listing(&self, fresh: impl Fn(Instant) -> bool) -> Result<Vec<Container>> {
+    async fn shared_listing(&self, fresh: impl Fn(&Listing) -> bool) -> Result<Vec<Container>> {
         let mut last = self.listing.lock().await;
         let listing = match last.take() {
-            Some(listing) if fresh(listing.began) => listing,
+            Some(listing) if fresh(&listing) => listing,
             _ => Listing {
                 began: Instant::now(),
                 found: self.get("/containers/json?all=1").await.map_err(|error| error.to_string()),
@@ -370,6 +404,14 @@ mod tests {
         drop(leaving);
         let shown = latest().await;
         assert_ne!(docker.containers().await.unwrap()[0].id, shown);
+
+        let known = async || docker.known_containers().await.unwrap()[0].id.clone();
+        assert_ne!(known().await, known().await, "reused a listing without following events");
+        docker.watching.store(true, Ordering::SeqCst);
+        let kept = known().await;
+        assert_eq!(known().await, kept);
+        docker.note_change();
+        assert_ne!(known().await, kept);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

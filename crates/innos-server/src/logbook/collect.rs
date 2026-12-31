@@ -156,7 +156,7 @@ pub async fn keep_collecting(node: Node) {
             let logs = reading.spec().and_then(|spec| spec.logs.as_ref());
             book.set_keep(logs.map(|logs| logs.keep).unwrap_or_default()).await;
         }
-        if let Ok(containers) = node.docker.listed().await {
+        if let Ok(containers) = node.docker.known().await {
             following.retain(|_, task| !task.is_finished());
             let live: HashSet<String> = containers.iter().map(|c| c.id.clone()).collect();
             for container in containers.iter().filter(|c| c.state == "running") {

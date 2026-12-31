@@ -536,7 +536,7 @@ async fn list_services(
     who: Caller,
 ) -> Result<Json<Vec<Service>>> {
     let sees = Sees::on_machine(&state, &who).await;
-    let mut services = state.services.list().await?;
+    let mut services = state.services.known_list().await?;
     services.retain(|service| sees.service(service.name()));
     let me = state.cluster.me().await;
     let sites = state

@@ -491,27 +491,13 @@ impl Mesh {
     }
 
     async fn stubs(&self, server: &Hosted) -> Result<HashMap<String, (String, bool)>> {
-        let listed = server
-            .services
-            .docker(&[
-                "ps",
-                "--all",
-                "--filter",
-                &format!("label={SERVICE_LABEL}"),
-                "--format",
-                &format!("{{{{.Label \"{SERVICE_LABEL}\"}}}}\t{{{{.Label \"{SPEC_LABEL}\"}}}}\t{{{{.State}}}}"),
-            ])
-            .await?;
-        Ok(String::from_utf8_lossy(&listed)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split('\t');
-                let service = parts.next()?.to_owned();
-                let spec = parts.next()?.to_owned();
-                let running = parts.next()? == "running";
-                Some((service, (spec, running)))
-            })
-            .collect())
+        let containers = server.docker.known().await?.into_iter();
+        let stubs = containers.filter_map(|mut c| {
+            let service = c.labels.remove(SERVICE_LABEL)?;
+            let spec = c.labels.remove(SPEC_LABEL).unwrap_or_default();
+            Some((service, (spec, c.state == "running")))
+        });
+        Ok(stubs.collect())
     }
 }
 

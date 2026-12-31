@@ -223,7 +223,7 @@ async fn gather(node: &Node) -> Vec<Sample> {
         .map_or_else(crate::cluster::host_name, |s| s.name.clone());
     let mut out = Samples::new(name);
     out.flag("innos_build_info", &[("version", innos::VERSION)], true);
-    let copies = node.services.copies().await.unwrap_or_default();
+    let copies = node.services.known_copies().await.unwrap_or_default();
     services(node, &copies, &mut out).await;
     databases(node, &copies, &mut out).await;
     backups(node, &mut out).await;

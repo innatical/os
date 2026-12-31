@@ -253,7 +253,7 @@ pub async fn keep_probing(docker: Arc<Docker>, program: PathBuf) {
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        let Ok(containers) = docker.listed().await else {
+        let Ok(containers) = docker.known().await else {
             continue;
         };
         for due in docker.probes.due(&containers, Instant::now()) {

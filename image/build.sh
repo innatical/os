@@ -52,6 +52,8 @@ build_base
 rm -rf "$stage"
 mkdir -p "$layer"
 cp -a /os/image/layer/. "$layer/"
+install -d "$layer/etc"
+ln -sfn ../run/systemd/resolve/stub-resolv.conf "$layer/etc/resolv.conf"
 install -D -m 0755 "$bin/innos-desktop" "$layer/usr/local/bin/innos-desktop"
 install -D -m 0755 "$bin/innos-desktop-ui" "$layer/usr/local/bin/innos-desktop-ui"
 install -D -m 0755 "$bin/innos-keyring" "$layer/usr/local/bin/innos-keyring"

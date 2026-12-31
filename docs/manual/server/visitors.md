@@ -20,6 +20,7 @@ redirects = { "www.example.com" = "https://example.com" }
 | `limit` | How many requests one visitor may make, like `"20/s"`, `"300/m"` or `"5000/h"` |
 | `allow` | The only addresses that get in, like `"203.0.113.7"` or `"10.0.0.0/8"` |
 | `block` | Addresses that never get in, even if `allow` has them |
+| `cloudflare` | [Only lets in what comes through Cloudflare](#only-through-cloudflare) |
 | `sign_in` | [Asks people to sign in](#asking-people-to-sign-in) |
 | `sticky` | [Keeps each visitor on one copy](#staying-on-one-copy) |
 | `headers` | Headers to put on every answer from the service. An empty one is taken off |
@@ -36,6 +37,22 @@ A visitor who goes over the limit gets the status 429 and is told how long to wa
 
 - **Leave plenty of room**, because everyone in an office or a school can share one address.
 - Each entry counts for itself, so with two entries a visitor can make up to twice as many requests.
+
+## Only through Cloudflare
+
+If a domain uses Cloudflare's proxy or a [tunnel](domains.md#without-opening-ports), someone who finds the entry's address can still go around Cloudflare and whatever it blocks. This closes that way in:
+
+```toml
+[services.web.visitors]
+cloudflare = true
+```
+
+Requests for the service's domains then have to come from Cloudflare's addresses or through a tunnel. The entry closes every other connection without an answer.
+
+- **Turn on the proxy in Cloudflare first**, or nobody gets in.
+- Certificates still renew, because certificate checks are always answered.
+- It doesn't cover the service's [public ports](domains.md#other-ports).
+- Anyone can send requests through a Cloudflare account of their own, so this doesn't replace signing in.
 
 ## Asking people to sign in
 

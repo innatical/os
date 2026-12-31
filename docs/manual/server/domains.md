@@ -18,6 +18,8 @@ An entry can run other services too. Turn on **Entry only** if you'd rather it d
 
 If you can't open ports, [use a tunnel](#without-opening-ports).
 
+An entry only answers for domains that a service has. If someone opens its IP address or another domain that points at it, it closes the connection without an answer. An uptime check has to use one of your domains too.
+
 ## Giving a service its domain
 
 In the deploy file:

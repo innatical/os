@@ -182,6 +182,47 @@ def redirects(b):
     check("https://shop.example.test/a?b=c" in out, f"plain HTTP answered {out}")
     out = curl(entry, "stranger.example.test")
     check("hello" not in out, f"an unknown domain answered {out}")
+    for scheme in ("http", "https"):
+        for name in ("stranger.example.test", address(entry)):
+            out = docker("run", "--rm", "--network", b.network, CURL, "-skv", "--max-time", "5", "--resolve", f"stranger.example.test:80:{address(entry)}",
+                         "--resolve", f"stranger.example.test:443:{address(entry)}", f"{scheme}://{name}/", check=False)
+            check("Connected to" in out.stderr, f"{scheme}://{name} wasn't reached: {out.stderr}")
+            check("< HTTP" not in out.stderr and "alert" not in out.stderr, f"{scheme}://{name} got an answer: {out.stderr}")
+
+
+@scenario("a service can be kept to visitors who come through Cloudflare")
+def only_cloudflare(b):
+    entry, host = b.workers[0], "shop.example.test"
+    shop = web(extra=f'domains = ["{host}"]')
+    b.deploy(shop + "[services.web.visitors]\ncloudflare = true\n")
+    b.main.api("PUT", "/deploy/tunnel", {"token": "e2e"})
+    try:
+        until("everyone else to be cut off", lambda: curl(entry, host).split() == ["000"], 60)
+        out = curl(entry, host, "/", "http", "-H", "CF-Connecting-IP: 172.68.1.1")
+        check(out.split()[0] == "000", f"plain HTTP with Cloudflare's header answered {out}")
+        until("the tunnel's side to answer", lambda: "hello" in docker(
+            "run", "--rm", "--network", f"container:{entry.container}", CURL, "-s", "--max-time", "5", "-H", f"Host: {host}",
+            "http://127.0.0.1:7180/", check=False).stdout, 60)
+    finally:
+        b.main.api("DELETE", "/deploy/tunnel")
+    b.deploy(shop)
+    until("everyone to get in again", lambda: curl(entry, host).split() == ["hello", "200"], 60)
+
+
+@scenario("services can't reach the servers' own ports, only each other")
+def server_ports(b):
+    b.deploy(web(copies=len(b.workers)) + client(copies=len(b.workers)))
+    ask(b, "client", "http://web:8080", want="hello")
+    opens = lambda ip, port: f"nc -z -w 3 {ip} {port} && echo open || echo closed"
+    for server in b.where("client"):
+        gateway = server.inside("client", "ip route | awk '/default/ { print $3 }'").strip()
+        for port in (8090, 8091):
+            check("open" in server.sh(f"bash -c '</dev/tcp/{gateway}/{port}' && echo open", check=False), f"{port} isn't open on {server.name} to begin with")
+            targets = {gateway, *(address(other) for other in b.workers)}
+            for ip in targets:
+                until(f"{ip}:{port} to be closed to services on {server.name}",
+                      lambda: server.inside("client", opens(ip, port)).split() == ["closed"], 45)
+        check("hello" in server.inside("client", "wget -qO- -T 5 http://web:8080"), f"services on {server.name} can't reach each other")
 
 
 def echo(domain="echo.example.test"):

@@ -9,6 +9,7 @@ Almost everything is in Settings. What a server has to know before that goes in 
 | `lan_ip` | `null` | The server's address at home, if it guesses wrong |
 | `direct_connections` | `true` | Lets signed-in browsers [connect straight to this server](reaching.md#direct-connections) |
 | `metadata_for_services` | `false` | Lets services reach the [cloud's metadata address](security.md#on-a-cloud-server) |
+| `server_ports_for_services` | `false` | Lets services reach the [servers' SSH and cluster ports](security.md#what-services-can-reach) |
 | `data_dir` | `"/var/lib/innos"` | Where services and their data are kept |
 | `files_root` | `"/"` | The folder that Files calls Machine |
 | `docker_socket` | `"/var/run/docker.sock"` | How to reach Docker |

@@ -193,6 +193,15 @@ async fn serve(config: Config) -> Result<(), Failure> {
         config.cluster_listen,
         config.cluster_advertise.clone(),
     );
+    if config.desktop_user.is_none() {
+        match config.server_ports_for_services {
+            true => innos_server::container_ports::open().await,
+            false => {
+                let ports = config.listen.iter().chain([&config.cluster_listen]).map(|at| at.port());
+                tokio::spawn(innos_server::container_ports::keep_closed(cluster.clone(), ports.collect()));
+            }
+        }
+    }
     if config.witness {
         cluster.be_witness();
     }

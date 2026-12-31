@@ -55,6 +55,8 @@ pub struct Hello {
     #[serde(default)]
     pub public: BTreeSet<IpAddr>,
     #[serde(default)]
+    pub addresses: BTreeSet<IpAddr>,
+    #[serde(default)]
     pub hardware: Hardware,
     #[serde(default)]
     pub about: Option<Traits>,
@@ -101,6 +103,7 @@ impl Cluster {
             room: Some(Room::here()),
             machine: disks::machine(),
             public: crate::dns::here(),
+            addresses: crate::container_ports::addresses(),
             hardware: providers::hardware(),
             about: Some(super::about::here()),
             disk: space::here(),
@@ -122,6 +125,29 @@ impl Cluster {
         if let Some(me) = self.me().await {
             found.insert(me, providers::hardware());
         }
+        found
+    }
+
+    /// Everywhere the other servers can be reached, even while they don't answer.
+    pub async fn other_addresses(&self) -> BTreeSet<IpAddr> {
+        let Some(running) = self.running.read().await.clone() else {
+            return BTreeSet::new();
+        };
+        let me = running.identity.node;
+        let members: Vec<String> = {
+            let membership = running.raft.metrics().borrow_watched().membership_config.clone();
+            let nodes = membership.membership().nodes();
+            nodes.filter(|(id, _)| **id != me).map(|(_, member)| member.address.clone()).collect()
+        };
+        let looked_up = members.iter().map(|address| timeout(PATIENCE, tokio::net::lookup_host(address)));
+        let looked_up = join_all(looked_up).await;
+        let mut found: BTreeSet<IpAddr> =
+            looked_up.into_iter().flatten().flatten().flatten().map(|at| at.ip().to_canonical()).collect();
+        let heard = self.heard.0.lock().unwrap();
+        for (hello, _) in heard.iter().filter(|(id, _)| **id != me).filter_map(|(_, peer)| peer.hello.as_ref()) {
+            found.extend(hello.addresses.iter().chain(&hello.public));
+        }
+        found.retain(|ip| !ip.is_loopback() && !ip.is_unspecified());
         found
     }
 

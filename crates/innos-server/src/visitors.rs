@@ -328,6 +328,10 @@ impl Door {
         self.rules(service).is_none_or(|rules| rules.lets_in(ip))
     }
 
+    pub fn only_cloudflare(&self, service: &str) -> bool {
+        self.rules(service).is_some_and(|rules| rules.wanted.cloudflare)
+    }
+
     pub fn sends_proxy(&self, service: &str) -> bool {
         self.rules(service).is_some_and(|rules| rules.wanted.proxy)
     }

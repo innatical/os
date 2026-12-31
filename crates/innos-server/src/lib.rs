@@ -7,6 +7,7 @@ pub mod certificates;
 pub mod cloudflare;
 pub mod cluster;
 pub mod commands;
+pub mod container_ports;
 pub mod copies;
 pub mod databases;
 pub mod dav;

@@ -124,6 +124,10 @@ pub const FEATURES: &[Feature] = &[
         used: |spec| spec.services.values().any(ServiceSpec::sticky),
     },
     Feature {
+        name: "cloudflare-only",
+        used: |spec| spec.services.values().any(ServiceSpec::only_cloudflare),
+    },
+    Feature {
         name: "every-server",
         used: |spec| spec.services.values().any(|s| s.every),
     },

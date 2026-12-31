@@ -30,6 +30,9 @@ pub struct Visitors {
     pub allow: Vec<Net>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub block: Vec<Net>,
+    /// Whether requests have to come through Cloudflare's proxy or a tunnel.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cloudflare: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
     /// Headers on answers. An empty one is taken off.
@@ -67,6 +70,8 @@ pub(super) struct RawVisitors {
     allow: Vec<String>,
     #[serde(default)]
     block: Vec<String>,
+    #[serde(default)]
+    cloudflare: bool,
     sign_in: Option<RawSignIn>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
@@ -215,13 +220,29 @@ impl RawVisitors {
         if web && sealed {
             problem("With protocol = \"tls\" the entry can't read requests, so limit, sign_in, sticky, headers and redirects don't work.");
         }
+        if self.cloudflare && domains.is_empty() {
+            problem("cloudflare is for people who come in through a domain, so list one in domains.");
+        }
+        if self.cloudflare && sealed {
+            problem("Cloudflare's proxy doesn't pass on a service's own encryption, so cloudflare doesn't work with protocol = \"tls\".");
+        }
         if self.proxy && !public && !sealed {
             problem("proxy tells the service who connects to its public ports, so list one in public. Other services find the visitor's address in X-Forwarded-For.");
         }
         if domains.is_empty() && !public && !(allow.is_empty() && block.is_empty()) {
             problem("allow and block are for people who come in through a domain or a public port. Use reached_by for other services.");
         }
-        Visitors { limit, allow, block, sign_in, headers, redirects, proxy: self.proxy, sticky: self.sticky }
+        Visitors {
+            limit,
+            allow,
+            block,
+            cloudflare: self.cloudflare,
+            sign_in,
+            headers,
+            redirects,
+            proxy: self.proxy,
+            sticky: self.sticky,
+        }
     }
 }
 
@@ -239,6 +260,9 @@ impl Visitors {
                 _ => "an hour",
             };
             told.push(format!("{} requests {per} for each visitor", limit.requests));
+        }
+        if self.cloudflare {
+            told.push("Only through Cloudflare".to_owned());
         }
         if !self.allow.is_empty() {
             told.push("Only from listed addresses".to_owned());
@@ -262,6 +286,10 @@ impl Spec {
 impl ServiceSpec {
     pub fn signs_in(&self) -> bool {
         self.visitors.as_ref().is_some_and(|visitors| visitors.sign_in.is_some())
+    }
+
+    pub fn only_cloudflare(&self) -> bool {
+        self.visitors.as_ref().is_some_and(|visitors| visitors.cloudflare)
     }
 
     pub fn sticky(&self) -> bool {
@@ -310,6 +338,16 @@ mod tests {
         assert_eq!(kept, visitors);
         assert_eq!(read("sign_in = true").unwrap().sign_in, Some(SignIn::default()));
         assert_eq!(read("sign_in = false").unwrap().sign_in, None);
+    }
+
+    #[test]
+    fn only_cloudflare_needs_a_domain_the_entry_can_read() {
+        assert!(!read("proxy = true").unwrap().cloudflare);
+        assert_eq!(read("cloudflare = true").unwrap().told(), ["Only through Cloudflare"]);
+        let service = |rest: &str| parse_toml(&format!("[services.web]\nimage = \"web\"\nport = 80\n{rest}\nvisitors = {{ cloudflare = true }}"));
+        assert!(needs(&service("domains = [\"example.com\"]").unwrap()).contains("cloudflare-only"));
+        assert!(service("").is_err());
+        assert!(service("domains = [\"example.com\"]\nprotocol = \"tls\"").is_err());
     }
 
     #[test]

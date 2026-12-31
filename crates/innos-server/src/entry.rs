@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    convert::Infallible,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -274,9 +273,25 @@ impl Front {
         above.skip(1).find_map(|name| routes.get(&format!("*.{name}")).and_then(whole))
     }
 
-    fn seals_any(&self) -> bool {
-        let routes = self.routes.read().unwrap();
-        routes.values().flat_map(BTreeMap::values).any(|route| route.sealed)
+    fn knows(&self, host: &str) -> bool {
+        let routed = by_host(host, |name| self.routes.read().unwrap().contains_key(name).then_some(&())).is_some();
+        routed
+            || self.sealed(host).is_some()
+            || self.identity.read().unwrap().as_ref().is_some_and(|identity| identity.domain == host)
+    }
+
+    /// Whether someone gets an answer at all. Anyone who only has the address of the server doesn't.
+    fn meets(&self, kind: Kind, peer: IpAddr, host: Option<&str>, path: &str) -> bool {
+        if kind == Kind::Tunnel {
+            return true;
+        }
+        let Some(host) = host.filter(|host| self.knows(host)) else {
+            return false;
+        };
+        match self.route(host, path) {
+            Ok(route) => !self.door.only_cloudflare(&route.service) || self.cloudflare.contains(peer),
+            Err(_) => true,
+        }
     }
 
     pub(crate) fn point(&self, hosts: &BTreeSet<String>) {
@@ -700,14 +715,15 @@ async fn accept(server: Node, front: Arc<Front>, listener: TcpListener, kind: Ki
         let (server, front, acceptor) = (server.clone(), front.clone(), acceptor.clone());
         tokio::spawn(async move {
             if kind == Kind::Secure {
-                if front.seals_any() {
-                    let Ok(name) = tokio::time::timeout(FIRST_WORDS, asked_for(&socket)).await else {
-                        return;
-                    };
-                    if let Some(route) = name.and_then(|name| front.sealed(&name)) {
-                        pass_on(&server, &front, &route, socket, client).await;
-                        return;
-                    }
+                let Ok(Some(name)) = tokio::time::timeout(FIRST_WORDS, asked_for(&socket)).await else {
+                    return;
+                };
+                if let Some(route) = front.sealed(&name) {
+                    pass_on(&server, &front, &route, socket, client).await;
+                    return;
+                }
+                if !front.knows(&name) {
+                    return;
                 }
                 let Ok(Ok(stream)) =
                     tokio::time::timeout(FIRST_WORDS, acceptor.accept(socket)).await
@@ -811,9 +827,7 @@ where
     let upstreams: Arc<Upstreams> = Arc::default();
     let service = service_fn(move |request: Request<Incoming>| {
         let (server, front, upstreams) = (server.clone(), front.clone(), upstreams.clone());
-        async move {
-            Ok::<_, Infallible>(handle(&server, &front, request, client, kind, &upstreams).await)
-        }
+        async move { answer(&server, &front, request, client, kind, &upstreams).await }
     });
     let _ = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -833,9 +847,7 @@ where
     let service = service_fn(move |request: Request<Incoming>| {
         first.store(true, Ordering::Relaxed);
         let (server, front, upstreams) = (server.clone(), front.clone(), upstreams.clone());
-        async move {
-            Ok::<_, Infallible>(handle(&server, &front, request, client, kind, &upstreams).await)
-        }
+        async move { answer(&server, &front, request, client, kind, &upstreams).await }
     });
     let connection = http2_server().serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
@@ -922,6 +934,40 @@ fn to_https(host: &str, uri: &Uri) -> Response<Body> {
         .unwrap_or_default()
 }
 
+/// Closes the connection without a word.
+#[derive(Debug)]
+struct HungUp;
+
+impl std::fmt::Display for HungUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nobody here goes by that name")
+    }
+}
+
+impl std::error::Error for HungUp {}
+
+async fn answer(
+    server: &Hosted,
+    front: &Front,
+    mut request: Request<Incoming>,
+    client: SocketAddr,
+    kind: Kind,
+    upstreams: &Upstreams,
+) -> std::result::Result<Response<Body>, HungUp> {
+    as_http1(&mut request);
+    let host = host_of(&request);
+    let path = request.uri().path();
+    let checked = match path.strip_prefix(CHALLENGE).filter(|_| kind == Kind::Plain) {
+        Some(ARRIVED) => host.as_deref().is_some_and(|host| front.knows(host)),
+        Some(token) => server.cluster.traffic_state().await.is_some_and(|traffic| traffic.challenges.contains_key(token)),
+        None => false,
+    };
+    if !checked && !front.meets(kind, client.ip().to_canonical(), host.as_deref(), path) {
+        return Err(HungUp);
+    }
+    Ok(handle(server, front, request, client, kind, upstreams).await)
+}
+
 async fn handle(
     server: &Hosted,
     front: &Front,
@@ -933,7 +979,6 @@ async fn handle(
     if request.method() == Method::CONNECT {
         return page(StatusCode::METHOD_NOT_ALLOWED, "This isn't a proxy.");
     }
-    as_http1(&mut request);
     let path = request.uri().path().to_owned();
     if kind == Kind::Plain
         && let Some(token) = path.strip_prefix(CHALLENGE)
@@ -1771,6 +1816,40 @@ mod tests {
         assert_eq!(visitor(Kind::Secure, &ranges, edge, &bare), (edge, true));
     }
 
+    #[test]
+    fn only_answers_to_names_it_knows() {
+        let front = Front::default();
+        let text = "[services.web]\nimage = \"web\"\nport = 80\ndomains = [\"example.com\"]\n\
+            [services.api]\nimage = \"api\"\nport = 80\ndomains = [\"*.example.net\"]\nvisitors = { cloudflare = true }";
+        let spec = crate::deploy::parse_toml(text).unwrap();
+        front.door.set(&spec, None);
+        let route = |service: &str| Route {
+            service: service.into(),
+            port: Some(80),
+            server: None,
+            h2c: false,
+            sealed: false,
+            next: None,
+        };
+        *front.routes.write().unwrap() = BTreeMap::from([
+            ("example.com".to_owned(), Paths::from([(String::new(), route("web"))])),
+            ("*.example.net".to_owned(), Paths::from([(String::new(), route("api"))])),
+        ]);
+        let edge: IpAddr = "172.68.1.1".parse().unwrap();
+        let stranger: IpAddr = "203.0.113.9".parse().unwrap();
+        for kind in [Kind::Plain, Kind::Secure] {
+            for unknown in [None, Some("203.0.113.1"), Some("[2001:db8::1]"), Some("other.com"), Some("example.net")] {
+                assert!(!front.meets(kind, edge, unknown, "/"), "{unknown:?}");
+            }
+            assert!(front.meets(kind, stranger, Some("example.com"), "/"));
+            assert!(front.meets(kind, edge, Some("api.example.net"), "/"));
+            assert!(!front.meets(kind, stranger, Some("api.example.net"), "/"));
+        }
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(front.meets(Kind::Tunnel, local, Some("api.example.net"), "/"));
+        assert!(front.meets(Kind::Tunnel, local, None, "/"));
+    }
+
     fn self_signed(name: &str) -> Certificate {
         let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
         params.not_after = rcgen::date_time_ymd(2031, 3, 14);
@@ -1816,12 +1895,12 @@ mod tests {
         assert_eq!(at("a.b.example.com", "/"), Err(StatusCode::NOT_FOUND));
 
         let sealed = |host| front.sealed(host).map(|route| route.service);
-        assert!(!front.seals_any() && sealed("example.com").is_none());
+        assert!(sealed("example.com").is_none());
         let vault = [("*.vault.test".to_owned(), paths(&[("", "vault")])), ("web.vault.test".to_owned(), paths(&[("", "web")]))];
         front.routes.write().unwrap().extend(vault);
-        assert!(front.seals_any());
         for host in ["a.vault.test", "a.b.vault.test", "a.b.c.vault.test", "x.web.vault.test"] {
             assert_eq!(sealed(host).as_deref(), Some("vault"), "{host}");
+            assert!(front.knows(host), "{host}");
         }
         for host in ["vault.test", "web.vault.test", "a.example.com", "a.b.example.com", "badvault.test"] {
             assert_eq!(sealed(host), None, "{host}");

@@ -5,13 +5,13 @@ use std::{
 };
 
 use aws_lc_rs::hmac;
-use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, body::Bytes};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Method, Request, StatusCode, body::Bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{sync::Notify, time::sleep};
 
-use crate::node::Node;
+use crate::{discord::Discord, node::Node};
 use innos::{
     error::{AppError, Result},
     store::Store,
@@ -21,6 +21,7 @@ const KEEP_RESOLVED: u64 = 30 * 24 * 3600;
 const KEEP_AT_MOST: i64 = 500;
 const SEND_EVERY: Duration = Duration::from_secs(10);
 const SEND_WAIT: Duration = Duration::from_secs(10);
+const MOST_ANSWER: usize = 256 * 1024;
 const SENT_NONE: i64 = 0;
 const SENT_RAISED: i64 = 1;
 const SENT_ALL: i64 = 2;
@@ -58,6 +59,12 @@ pub struct Alert {
     pub raised_at: i64,
     pub resolved_at: Option<i64>,
     pub dismissed_at: Option<i64>,
+}
+
+struct Unsent {
+    alert: Alert,
+    sent: i64,
+    message: Option<String>,
 }
 
 pub struct Raise<'a> {
@@ -268,9 +275,9 @@ impl Alerts {
         Ok(())
     }
 
-    async fn unsent(&self) -> Result<Vec<(Alert, i64)>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT id, sent FROM alerts WHERE sent = $1 OR (sent = $2 AND resolved_at IS NOT NULL)
+    async fn unsent(&self) -> Result<Vec<Unsent>> {
+        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, sent, message FROM alerts WHERE sent = $1 OR (sent = $2 AND resolved_at IS NOT NULL)
              ORDER BY raised_at LIMIT 50",
         )
         .bind(SENT_NONE)
@@ -280,14 +287,18 @@ impl Alerts {
         let all = self.list().await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, sent)| all.iter().find(|a| a.id == id).map(|a| (a.clone(), sent)))
+            .filter_map(|(id, sent, message)| {
+                let alert = all.iter().find(|a| a.id == id)?.clone();
+                Some(Unsent { alert, sent, message })
+            })
             .collect())
     }
 
-    async fn mark(&self, id: &str, sent: i64) -> Result<()> {
-        sqlx::query("UPDATE alerts SET sent = $2 WHERE id = $1")
+    async fn mark(&self, id: &str, sent: i64, message: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE alerts SET sent = $2, message = COALESCE($3, message) WHERE id = $1")
             .bind(id)
             .bind(sent)
+            .bind(message)
             .execute(&self.store.pool())
             .await?;
         Ok(())
@@ -383,15 +394,16 @@ pub async fn forget_secret(node: &Node) -> Result<()> {
     Ok(())
 }
 
-async fn post(
+pub(crate) async fn send(
     http: &innos::cloud::Http,
+    method: Method,
     url: &str,
     secret: Option<&str>,
     body: &serde_json::Value,
-) -> Result<()> {
+) -> Result<(StatusCode, Bytes)> {
     let body = Bytes::from(body.to_string());
     let mut request = Request::builder()
-        .method(Method::POST)
+        .method(method)
         .uri(url)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .header(hyper::header::USER_AGENT, "innos-alerts");
@@ -409,12 +421,39 @@ async fn post(
         .map_err(|_| AppError::internal("the webhook didn't answer"))?
         .map_err(AppError::internal)?;
     let status = response.status();
-    let _ = tokio::time::timeout(SEND_WAIT, response.into_body().collect()).await;
+    let answer = Limited::new(response.into_body(), MOST_ANSWER).collect();
+    let said = match tokio::time::timeout(SEND_WAIT, answer).await {
+        Ok(Ok(said)) => said.to_bytes(),
+        _ => Bytes::new(),
+    };
+    Ok((status, said))
+}
+
+pub(crate) fn accepted(status: StatusCode) -> Result<()> {
     if status.is_success() {
         Ok(())
     } else {
         Err(AppError::internal(format!("the webhook answered {status}")))
     }
+}
+
+/// Answers with the message's id where it can be changed later.
+async fn deliver(
+    http: &innos::cloud::Http,
+    url: &str,
+    secret: Option<&str>,
+    alert: &Alert,
+    resolved: bool,
+    cluster: &str,
+    earlier: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(discord) = Discord::at(url) {
+        return discord.deliver(http, alert, resolved, cluster, earlier).await;
+    }
+    let body = message(alert, resolved, cluster);
+    let (status, _) = send(http, Method::POST, url, secret, &body).await?;
+    accepted(status)?;
+    Ok(None)
 }
 
 pub async fn test_webhook(node: &Node, url: &str) -> Result<()> {
@@ -434,8 +473,10 @@ pub async fn test_webhook(node: &Node, url: &str) -> Result<()> {
         dismissed_at: None,
     };
     let secret = secret(node).await?;
-    let body = message(&alert, false, &cluster_name(node).await);
-    post(&http, url, secret.as_deref(), &body).await
+    let cluster = cluster_name(node).await;
+    deliver(&http, url, secret.as_deref(), &alert, false, &cluster, None)
+        .await
+        .map(drop)
 }
 
 async fn cluster_name(node: &Node) -> String {
@@ -496,24 +537,29 @@ pub async fn keep_sending(node: Node) {
         };
         let cluster = cluster_name(&node).await;
         let mut failed = false;
-        for (alert, sent) in unsent {
+        for Unsent { alert, sent, message } in unsent {
             let resolved = alert.resolved_at.is_some();
             let event = resolved && alert.resolved_at == Some(alert.raised_at);
-            let (body, next) = match (sent, resolved) {
-                (SENT_NONE, false) => (Some(message(&alert, false, &cluster)), SENT_RAISED),
-                (SENT_NONE, true) if event => (Some(message(&alert, false, &cluster)), SENT_ALL),
+            let (over, next) = match (sent, resolved) {
+                (SENT_NONE, false) => (Some(false), SENT_RAISED),
+                (SENT_NONE, true) if event => (Some(false), SENT_ALL),
                 (SENT_NONE, true) => (None, SENT_ALL),
-                (_, true) => (Some(message(&alert, true, &cluster)), SENT_ALL),
+                (_, true) => (Some(true), SENT_ALL),
                 _ => continue,
             };
-            if let (Some(url), Some(body)) = (&webhook, body)
-                && let Err(error) = post(&http, url, secret.as_deref(), &body).await
-            {
-                tracing::warn!(%error, "sending an alert to the webhook");
-                failed = true;
-                break;
+            let mut posted = None;
+            if let (Some(url), Some(over)) = (&webhook, over) {
+                let earlier = message.as_deref();
+                match deliver(&http, url, secret.as_deref(), &alert, over, &cluster, earlier).await {
+                    Ok(id) => posted = id,
+                    Err(error) => {
+                        tracing::warn!(%error, "sending an alert to the webhook");
+                        failed = true;
+                        break;
+                    }
+                }
             }
-            let _ = alerts.mark(&alert.id, next).await;
+            let _ = alerts.mark(&alert.id, next, posted.as_deref()).await;
         }
         failures = if failed { failures + 1 } else { 0 };
     }
@@ -608,18 +654,20 @@ mod tests {
 
         let unsent = alerts.unsent().await.unwrap();
         assert_eq!(unsent.len(), 2);
-        for (alert, _) in &unsent {
-            alerts.mark(&alert.id, SENT_RAISED).await.unwrap();
+        for Unsent { alert, .. } in &unsent {
+            alerts.mark(&alert.id, SENT_RAISED, Some("m1")).await.unwrap();
         }
         alerts.keep_only("cluster:db:", &BTreeSet::new()).await.unwrap();
         let down = alerts.list().await.unwrap().into_iter().find(|a| a.key == "cluster:db:a:down").unwrap();
         assert!(down.resolved_at.is_some());
-        assert!(alerts.unsent().await.unwrap().iter().any(|(a, _)| a.id == down.id));
+        let unsent = alerts.unsent().await.unwrap();
+        let over = unsent.iter().find(|u| u.alert.id == down.id).unwrap();
+        assert_eq!(over.message.as_deref(), Some("m1"));
 
         alerts.raise(raise("cluster:db:c:down")).await.unwrap();
         alerts.forget("cluster:").await.unwrap();
         let unsent = alerts.unsent().await.unwrap();
-        assert!(unsent.iter().all(|(a, _)| a.key != "cluster:db:c:down"));
+        assert!(unsent.iter().all(|u| u.alert.key !="cluster:db:c:down"));
         assert!(alerts.list().await.unwrap().iter().all(|a| a.resolved_at.is_some()));
         std::fs::remove_dir_all(dir).ok();
     }

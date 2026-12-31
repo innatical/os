@@ -161,7 +161,7 @@ pub fn launchers(cx: &mut App) -> Vec<Launcher> {
         });
     }
     let opens = !limited(cx);
-    for app in apps.into_iter().filter(|a| opens && !a.service) {
+    for app in apps.into_iter().filter(|a| opens && a.on_home()) {
         let job = jobs.iter().find(|j| j.name == app.name && !j.done).cloned();
         let listed = store.iter().find(|s| s.id == app.name);
         let up = app.status == "running" || app.status == "partial";
@@ -239,6 +239,13 @@ pub fn target(launcher: &Launcher, cx: &App) -> Go {
             }
         }
     }
+}
+
+/// Where a deployed service's page opens, while it's running and has one.
+pub fn deployed_url(name: &str, cx: &App) -> Option<String> {
+    let apps = data::query_ref::<data::Apps>(cx)?;
+    let app = apps.iter().find(|a| a.name == name && a.up() && a.port.is_some() && !a.background)?;
+    app_url(app, cx)
 }
 
 pub fn app_url(app: &Installed, cx: &App) -> Option<String> {

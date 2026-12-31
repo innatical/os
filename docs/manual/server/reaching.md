@@ -40,6 +40,8 @@ It still needs a connection to your server to open.
 
 A server with its own accounts can link to innaticalCloud too, in **Settings > innaticalCloud**. People can then link their innaticalID in **Settings > Account** and sign in either way. Passwords keep working when innaticalCloud can't be reached.
 
+If you have a cluster, link it from any of its servers. The whole cluster is linked at once, and shows up in innaticalCloud under its own name.
+
 Linking doesn't put the server on the internet. **Cloud hosting** does that, and it's a separate switch that starts off.
 
 ## Switching over completely

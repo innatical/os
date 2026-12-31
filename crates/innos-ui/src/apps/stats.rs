@@ -1,13 +1,15 @@
 use std::{collections::HashMap, rc::Rc, time::Duration};
 
-use api::{ApiError, Processes, Stats as Reading, StatsRange, StatsSample};
+use api::{ApiError, ProcessInfo, Processes, Server, Stats as Reading, StatsRange, StatsSample};
 use gpui::{
-    AnyElement, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window,
     div, prelude::FluentBuilder, px,
 };
 
 use crate::{
+    data,
+    select::Select,
     apps::sidebar::{self, nav_item, split_with},
     chart::{Chart, OnHover, Series},
     color::Color,
@@ -62,9 +64,57 @@ struct Row {
     disk: f64,
 }
 
+/// One of several servers shown together.
+struct Machine {
+    server: Server,
+    reading: Option<Result<Reading, ApiError>>,
+    processes: Vec<ProcessInfo>,
+}
+
+impl Machine {
+    fn reading(&self) -> Option<&Reading> {
+        self.reading.as_ref()?.as_ref().ok()
+    }
+
+    fn up(&self) -> bool {
+        self.server.health != "down"
+    }
+
+    fn state(&self) -> String {
+        match &self.reading {
+            _ if !self.up() => "Offline".into(),
+            Some(Err(error)) if error.code != "stats_warming_up" => error_text(error),
+            Some(Ok(reading)) => format!("up {}", uptime(reading.uptime)),
+            _ => "Gathering readings…".into(),
+        }
+    }
+}
+
+fn last(reading: Option<&Reading>) -> Option<StatsSample> {
+    reading?.history.last().copied()
+}
+
+fn picked(reading: Option<&Reading>, pick: fn(&StatsSample) -> f64) -> Vec<f64> {
+    reading.map(|r| r.history.iter().map(pick).collect()).unwrap_or_default()
+}
+
+fn times(reading: Option<&Reading>) -> Vec<f64> {
+    picked(reading, |s| s.t)
+}
+
+fn main_disk(reading: &Reading) -> Option<&api::Disk> {
+    reading.disks.iter().find(|d| d.data).or(reading.disks.first())
+}
+
 pub struct Stats {
     page: Page,
     range: StatsRange,
+    /// The one server shown, or none for all of them.
+    server: Option<String>,
+    choosing: bool,
+    asked_all: bool,
+    machines: Vec<Machine>,
+    _poll: Task<()>,
     reading: Option<Result<Reading, ApiError>>,
     processes: Option<Result<Processes, ApiError>>,
     hovers: HashMap<&'static str, usize>,
@@ -72,6 +122,10 @@ pub struct Stats {
     sort: (Column, bool),
     search: Entity<TextInput>,
     width: Width,
+}
+
+fn servers_now(cx: &App) -> Vec<Server> {
+    data::query_ref::<data::Servers>(cx).unwrap_or_default()
 }
 
 fn kib(v: f64) -> String {
@@ -84,38 +138,17 @@ fn card(content: impl IntoElement, theme: &Theme) -> AnyElement {
 
 impl Stats {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        cx.spawn(async move |this, cx| {
-            loop {
-                let Ok((api, range, wants)) = this.update(cx, |this, cx| {
-                    (
-                        cx.global::<Session>().api.clone(),
-                        this.range,
-                        !matches!(this.page, Page::Disk | Page::Network),
-                    )
-                }) else {
-                    break;
-                };
-                let result = api.stats(range).await;
-                let processes = if wants {
-                    Some(api.processes().await)
-                } else {
-                    None
-                };
-                let step = result.as_ref().map(|r| r.step).unwrap_or(2).max(1);
-                let alive = this.update(cx, |this, cx| {
-                    this.reading = Some(result);
-                    if processes.is_some() {
-                        this.processes = processes;
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-                crate::poll::wait(Duration::from_secs(step), cx).await;
+        let servers = data::watch::<data::Servers, _>(cx);
+        cx.observe(&servers, |this, _, cx| {
+            let gone = this.server.as_ref().is_some_and(|id| !servers_now(cx).iter().any(|s| s.id == *id));
+            if gone {
+                this.choose(None, cx);
+            } else if this.together(cx) != this.asked_all {
+                this.restart(cx);
             }
         })
         .detach();
+        let poll = Self::poll(cx);
         let search = cx.new(|cx| {
             TextInput::new(cx)
                 .placeholder("Search")
@@ -131,6 +164,11 @@ impl Stats {
         Self {
             page: Page::Overview,
             range: StatsRange::Hour,
+            server: None,
+            choosing: false,
+            asked_all: servers_now(cx).len() > 1,
+            machines: Vec::new(),
+            _poll: poll,
             reading: None,
             processes: None,
             hovers: HashMap::new(),
@@ -139,6 +177,97 @@ impl Stats {
             search,
             width: Width::default(),
         }
+    }
+
+    fn poll(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((api, range, wants, server, all)) = this.update(cx, |this, cx| {
+                    (
+                        cx.global::<Session>().api.clone(),
+                        this.range,
+                        !matches!(this.page, Page::Disk | Page::Network),
+                        this.server.clone(),
+                        this.together(cx).then(|| servers_now(cx)),
+                    )
+                }) else {
+                    break;
+                };
+                let step = match all {
+                    Some(servers) => {
+                        let asks = servers.into_iter().map(async |server| {
+                            let mut machine = Machine { server, reading: None, processes: Vec::new() };
+                            if machine.up() {
+                                let id = Some(machine.server.id.as_str());
+                                let processes = async { if wants { api.processes(id).await.ok() } else { None } };
+                                let (reading, processes) = futures::future::join(api.stats(id, range), processes).await;
+                                machine.reading = Some(reading);
+                                machine.processes = processes.map(|p| p.processes).unwrap_or_default();
+                            }
+                            machine
+                        });
+                        let machines = futures::future::join_all(asks).await;
+                        let step = machines.iter().filter_map(|m| Some(m.reading()?.step)).min().unwrap_or(5).max(5);
+                        let alive = this.update(cx, |this, cx| {
+                            this.machines = machines;
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                        step
+                    }
+                    None => {
+                        let result = api.stats(server.as_deref(), range).await;
+                        let processes = if wants { Some(api.processes(server.as_deref()).await) } else { None };
+                        let step = result.as_ref().map(|r| r.step).unwrap_or(2).max(1);
+                        let alive = this.update(cx, |this, cx| {
+                            this.reading = Some(result);
+                            if processes.is_some() {
+                                this.processes = processes;
+                            }
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                        step
+                    }
+                };
+                crate::poll::wait(Duration::from_secs(step.min(30)), cx).await;
+            }
+        })
+    }
+
+    /// Whether every server is shown at once.
+    fn together(&self, cx: &App) -> bool {
+        self.server.is_none() && servers_now(cx).len() > 1
+    }
+
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        self.asked_all = self.together(cx);
+        self.machines.clear();
+        (self.reading, self.processes) = (None, None);
+        self.hovers.clear();
+        self._poll = Self::poll(cx);
+        cx.notify();
+    }
+
+    fn choose(&mut self, server: Option<String>, cx: &mut Context<Self>) {
+        self.server = server;
+        self.restart(cx);
+    }
+
+    fn everyone(&self) -> Vec<(Option<&str>, &ProcessInfo)> {
+        if !self.machines.is_empty() {
+            let mut all = Vec::new();
+            for machine in &self.machines {
+                all.extend(machine.processes.iter().map(|p| (Some(machine.server.name.as_str()), p)));
+            }
+            return all;
+        }
+        let one = self.processes.as_ref().and_then(|p| p.as_ref().ok());
+        one.into_iter().flat_map(|p| &p.processes).map(|p| (None, p)).collect()
     }
 
     fn panel(&self) -> f32 {
@@ -150,6 +279,7 @@ impl Stats {
             sidebar::show(cx.entity_id(), *name, cx);
         }
         self.page = page;
+        self._poll = Self::poll(cx);
         self.hovers.clear();
         cx.notify();
     }
@@ -178,8 +308,33 @@ impl Stats {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        let servers = servers_now(cx);
+        let several = servers.len() > 1;
+        let narrow = self.panel() < 672.0;
+        let chooser = several.then(|| {
+            let mut options: Vec<(SharedString, SharedString)> = vec![("".into(), "All servers".into())];
+            options.extend(servers.into_iter().map(|s| (s.id.into(), s.name.into())));
+            let mut select = Select::new("server", options, self.server.clone().unwrap_or_default());
+            (select.open, select.height, select.width) = (self.choosing, 36., 168.);
+            let (toggled, picked) = (this.clone(), this.clone());
+            select.render(
+                theme,
+                move |open, _, cx| {
+                    let _ = toggled.update(cx, |this, cx| {
+                        this.choosing = open;
+                        cx.notify();
+                    });
+                },
+                move |id, _, cx| {
+                    let _ = picked.update(cx, |this, cx| {
+                        this.choose(Some(id.to_string()).filter(|id| !id.is_empty()), cx)
+                    });
+                },
+            )
+        });
         div()
             .flex()
+            .when(narrow && several, |el| el.flex_wrap())
             .items_start()
             .justify_between()
             .gap_4()
@@ -188,6 +343,7 @@ impl Stats {
                     .flex()
                     .flex_col()
                     .min_w_0()
+                    .when(narrow && several, |el| el.w_full())
                     .gap_1()
                     .child(display(30., 37.5).truncate().child(title.into()))
                     .children(detail.map(|d| {
@@ -199,7 +355,7 @@ impl Stats {
                             .child(d)
                     })),
             )
-            .when(range, |el| {
+            .child(div().flex().flex_none().items_center().gap_2().children(chooser).when(range, |el| {
                 el.child(pills(
                     "range",
                     self.range,
@@ -208,11 +364,256 @@ impl Stats {
                     move |range, _, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.range = range;
+                            this._poll = Self::poll(cx);
                             cx.notify();
                         });
                     },
                 ))
-            })
+            }))
+    }
+
+    /// Every server's own numbers for one page, one card each.
+    fn compare(
+        &self,
+        title: &'static str,
+        about: fn(&Reading) -> (String, String),
+        chart: fn(&Self, &Reading, &Theme, &mut Context<Self>) -> AnyElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut grid = div().grid().grid_cols(if self.panel() >= 896.0 { 2 } else { 1 }).gap_3();
+        for machine in &self.machines {
+            let (value, detail) = machine.reading().map(about).unwrap_or(("–".into(), machine.state()));
+            let body = match machine.reading() {
+                Some(reading) => chart(self, reading, theme, cx),
+                None => div().h_20().into_any_element(),
+            };
+            let id = machine.server.id.clone();
+            let hover = theme.card_hover;
+            grid = grid.child(
+                div()
+                    .id(SharedString::from(format!("machine-{id}")))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_3()
+                    .p_4()
+                    .rounded_2xl()
+                    .bg(theme.card)
+                    .hover(move |s| s.bg(hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_4()
+                            .text_size(px(14.))
+                            .text_color(theme.mist)
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(machine.server.name.clone()),
+                            )
+                            .child(div().flex_none().font_features(tabular()).child(detail)),
+                    )
+                    .child(display(36., 36.).font_features(tabular()).child(value))
+                    .child(body),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(self.header(title, None, true, theme, cx))
+            .child(grid)
+            .into_any_element()
+    }
+
+    fn servers(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let down = self.machines.iter().filter(|m| !m.up()).count();
+        let count = self.machines.len();
+        let detail = if down > 0 { format!("{count} servers · {down} offline") } else { format!("{count} servers") };
+        let panel = self.panel();
+        let mut grid = div()
+            .grid()
+            .grid_cols(if panel >= 1024.0 { 3 } else if panel >= 672.0 { 2 } else { 1 })
+            .gap_3();
+        for machine in &self.machines {
+            let reading = machine.reading();
+            let now = last(reading);
+            let bars = [
+                ("CPU", now.map(|n| n.cpu as f64)),
+                ("Memory", reading.map(|r| percent(r.memory.used, r.memory.total))),
+                ("Storage", reading.and_then(main_disk).map(|d| percent(d.used, d.total))),
+            ];
+            let id = machine.server.id.clone();
+            let hover = theme.card_hover;
+            let mut card = div()
+                .id(SharedString::from(format!("machine-{id}")))
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap_3()
+                .p_4()
+                .rounded_2xl()
+                .bg(theme.card)
+                .hover(move |s| s.bg(hover))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap_4()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(machine.server.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(14.))
+                                .text_color(if machine.up() { theme.mist } else { theme.destructive })
+                                .child(machine.state()),
+                        ),
+                );
+            for (name, value) in bars {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_size(px(14.))
+                        .child(div().w(px(60.)).flex_none().text_color(theme.mist).child(name))
+                        .child(div().flex_1().min_w_0().child(meter(name, value.unwrap_or(0.0), 8.0, theme)))
+                        .child(
+                            div()
+                                .w_10()
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .font_features(tabular())
+                                .child(value.map(pct).unwrap_or("–".into())),
+                        ),
+                );
+            }
+            let flow = |value: Option<f64>| value.map(rate).unwrap_or("–".into());
+            grid = grid.child(
+                card.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(12.))
+                        .text_color(theme.mist)
+                        .font_features(tabular())
+                        .child(format!("In {}", flow(now.map(|n| n.rx))))
+                        .child(format!("Out {}", flow(now.map(|n| n.tx)))),
+                ),
+            );
+        }
+        let wide = panel >= 896.0;
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(self.header("All servers", Some(detail), false, theme, cx))
+            .child(
+                div().flex().flex_col().gap_3().child(grid).child(
+                    div()
+                        .when(wide, |el| el.grid().grid_cols(2))
+                        .when(!wide, |el| el.flex().flex_col())
+                        .gap_3()
+                        .child(self.top(true, 6, theme, cx))
+                        .child(self.top(false, 6, theme, cx)),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The page for all servers at once, or none for the pages that look the same either way.
+    fn all(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.together(cx) {
+            return None;
+        }
+        if self.machines.is_empty() {
+            let name = PAGES.iter().find(|p| p.0 == self.page && p.0 != Page::Overview).map_or("All servers", |p| p.1);
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .child(self.header(name, None, false, theme, cx))
+                    .child(crate::parts::pending("loading", "Loading…", theme))
+                    .into_any_element(),
+            );
+        }
+        Some(match self.page {
+            Page::Overview => self.servers(theme, cx),
+            Page::Processes => return None,
+            Page::Cpu => self.compare(
+                "CPU",
+                |r| {
+                    let now = last(Some(r)).map(|n| pct(n.cpu as f64)).unwrap_or("–".into());
+                    (now, format!("{} cores · load {:.2}", r.cpu.cores.len(), r.cpu.load[0]))
+                },
+                |this, r, theme, cx| this.line(Some(r), "cpu", "CPU", |s| s.cpu as f64, Some(100.0), false, pct, theme, cx),
+                theme,
+                cx,
+            ),
+            Page::Memory => self.compare(
+                "Memory",
+                |r| {
+                    let (used, total) = (r.memory.used, r.memory.total);
+                    (pct(percent(used, total)), format!("{} of {}", bytes(used as f64), bytes(total as f64)))
+                },
+                |this, r, theme, cx| {
+                    let total = Some(r.memory.total as f64);
+                    this.line(Some(r), "memory", "Memory", |s| s.mem as f64, total, false, kib, theme, cx)
+                },
+                theme,
+                cx,
+            ),
+            Page::Disk => self.compare(
+                "Storage",
+                |r| match main_disk(r) {
+                    Some(d) => (
+                        pct(percent(d.used, d.total)),
+                        format!("{} free of {}", bytes(d.total.saturating_sub(d.used) as f64), bytes(d.total as f64)),
+                    ),
+                    None => ("–".into(), String::new()),
+                },
+                |this, r, theme, cx| {
+                    let picks: [fn(&StatsSample) -> f64; 2] = [|s| s.read, |s| s.write];
+                    this.pair(Some(r), "disk", ["Read", "Write"], picks, 64.0 * 1024.0, false, theme, cx)
+                },
+                theme,
+                cx,
+            ),
+            Page::Network => self.compare(
+                "Network",
+                |r| match last(Some(r)) {
+                    Some(n) => (rate(n.rx + n.tx), format!("In {} · Out {}", rate(n.rx), rate(n.tx))),
+                    None => ("–".into(), String::new()),
+                },
+                |this, r, theme, cx| {
+                    let picks: [fn(&StatsSample) -> f64; 2] = [|s| s.rx, |s| s.tx];
+                    this.pair(Some(r), "network", ["In", "Out"], picks, 16.0 * 1024.0, false, theme, cx)
+                },
+                theme,
+                cx,
+            ),
+        })
     }
 
     fn page(
@@ -242,28 +643,13 @@ impl Stats {
         self.reading.as_ref().and_then(|r| r.as_ref().ok())
     }
 
-    fn series(&self, pick: fn(&StatsSample) -> f64) -> Vec<f64> {
-        self.reading()
-            .map(|r| r.history.iter().map(pick).collect())
-            .unwrap_or_default()
-    }
-
-    fn times(&self) -> Vec<f64> {
-        self.reading()
-            .map(|r| r.history.iter().map(|s| s.t).collect())
-            .unwrap_or_default()
-    }
-
-    fn step(&self) -> f64 {
-        self.reading().map(|r| r.step as f64).unwrap_or(2.0)
-    }
-
     fn now(&self) -> Option<StatsSample> {
-        self.reading().and_then(|r| r.history.last().copied())
+        last(self.reading())
     }
 
     fn line(
         &self,
+        reading: Option<&Reading>,
         id: &'static str,
         name: &'static str,
         pick: fn(&StatsSample) -> f64,
@@ -275,13 +661,13 @@ impl Stats {
     ) -> AnyElement {
         let chart = Chart {
             id,
-            times: self.times(),
+            times: times(reading),
             series: vec![Series {
                 name,
-                values: self.series(pick),
+                values: picked(reading, pick),
                 color: theme.primary,
             }],
-            step: self.step(),
+            step: reading.map_or(2.0, |r| r.step as f64),
             max,
             floor: 0.0,
             large,
@@ -292,6 +678,7 @@ impl Stats {
 
     fn pair(
         &self,
+        reading: Option<&Reading>,
         id: &'static str,
         names: [&'static str; 2],
         picks: [fn(&StatsSample) -> f64; 2],
@@ -302,20 +689,20 @@ impl Stats {
     ) -> AnyElement {
         let chart = Chart {
             id,
-            times: self.times(),
+            times: times(reading),
             series: vec![
                 Series {
                     name: names[0],
-                    values: self.series(picks[0]),
+                    values: picked(reading, picks[0]),
                     color: theme.primary,
                 },
                 Series {
                     name: names[1],
-                    values: self.series(picks[1]),
+                    values: picked(reading, picks[1]),
                     color: theme.series_2,
                 },
             ],
-            step: self.step(),
+            step: reading.map_or(2.0, |r| r.step as f64),
             max: None,
             floor,
             large,
@@ -424,8 +811,9 @@ impl Stats {
 
     fn tiles(&self, stats: &Reading, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = self.now();
-        let disk = stats.disks.iter().find(|d| d.data).or(stats.disks.first());
+        let disk = main_disk(stats);
         let cpu_chart = self.line(
+            Some(stats),
             "tile-cpu",
             "CPU",
             |s| s.cpu as f64,
@@ -449,6 +837,7 @@ impl Stats {
             cx,
         );
         let memory_chart = self.line(
+            Some(stats),
             "tile-memory",
             "Memory",
             |s| s.mem as f64,
@@ -511,6 +900,7 @@ impl Stats {
             cx,
         );
         let network_chart = self.pair(
+            Some(stats),
             "tile-network",
             ["In", "Out"],
             [|s| s.rx, |s| s.tx],
@@ -557,16 +947,11 @@ impl Stats {
     }
 
     fn top(&self, by_cpu: bool, most: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut list: Vec<_> = self
-            .processes
-            .as_ref()
-            .and_then(|p| p.as_ref().ok())
-            .map(|p| p.processes.clone())
-            .unwrap_or_default();
+        let mut list = self.everyone();
         if by_cpu {
-            list.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+            list.sort_by(|a, b| b.1.cpu.total_cmp(&a.1.cpu));
         } else {
-            list.sort_by(|a, b| b.memory.cmp(&a.memory));
+            list.sort_by(|a, b| b.1.memory.cmp(&a.1.memory));
         }
         list.truncate(most);
         let (id, column) = if by_cpu { ("all-by-cpu", Column::Cpu) } else { ("all-by-memory", Column::Memory) };
@@ -584,7 +969,7 @@ impl Stats {
         } else {
             let count = list.len();
             let mut rows = div().flex().flex_col();
-            for (i, p) in list.into_iter().enumerate() {
+            for (i, (server, p)) in list.into_iter().enumerate() {
                 rows =
                     rows.child(
                         div()
@@ -605,7 +990,7 @@ impl Stats {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(p.name.clone()),
                             )
-                            .children(p.app.clone().map(|app| {
+                            .children(server.map(str::to_owned).or(p.app.clone()).map(|app| {
                                 div().text_size(px(14.)).text_color(theme.mist).child(app)
                             }))
                             .child(
@@ -688,6 +1073,7 @@ impl Stats {
             row.into_any_element()
         });
         let chart = self.line(
+            self.reading(),
             "cpu",
             "CPU",
             |s| s.cpu as f64,
@@ -798,6 +1184,7 @@ impl Stats {
     fn memory(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let memory = self.reading().map(|r| r.memory);
         let chart = self.line(
+            self.reading(),
             "memory",
             "Memory",
             |s| s.mem as f64,
@@ -831,6 +1218,7 @@ impl Stats {
         ];
         if let Some(m) = memory.filter(|m| m.swap_total > 0) {
             let swap = self.line(
+                self.reading(),
                 "swap",
                 "Swap",
                 |s| s.swap as f64,
@@ -906,6 +1294,7 @@ impl Stats {
     fn disk(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = self.now();
         let chart = self.pair(
+            self.reading(),
             "disk",
             ["Read", "Write"],
             [|s| s.read, |s| s.write],
@@ -1030,6 +1419,7 @@ impl Stats {
     fn network(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = self.now();
         let chart = self.pair(
+            self.reading(),
             "network",
             ["In", "Out"],
             [|s| s.rx, |s| s.tx],
@@ -1107,16 +1497,11 @@ impl Stats {
     }
 
     fn rows(&self, cx: &mut Context<Self>) -> (Vec<Row>, usize) {
-        let processes = self
-            .processes
-            .as_ref()
-            .and_then(|p| p.as_ref().ok())
-            .map(|p| p.processes.as_slice())
-            .unwrap_or(&[]);
+        let processes = self.everyone();
         let mut rows: Vec<Row> = match self.group {
             Group::Apps => {
                 let mut groups: Vec<(String, Row, usize)> = Vec::new();
-                for p in processes {
+                for (_, p) in processes {
                     let key = p.app.clone().unwrap_or_default();
                     let index = match groups.iter().position(|(k, ..)| *k == key) {
                         Some(i) => i,
@@ -1156,15 +1541,17 @@ impl Stats {
                     .collect()
             }
             Group::Processes => processes
-                .iter()
-                .map(|p| Row {
-                    key: p.pid.to_string(),
+                .into_iter()
+                .map(|(server, p)| Row {
+                    key: format!("{}/{}", server.unwrap_or_default(), p.pid),
                     name: p.name.clone(),
-                    detail: p
-                        .app
-                        .as_ref()
-                        .map(|app| format!("{app} · {}", p.pid))
-                        .unwrap_or(p.pid.to_string()),
+                    detail: server
+                        .into_iter()
+                        .chain(p.app.as_deref())
+                        .map(str::to_owned)
+                        .chain([p.pid.to_string()])
+                        .collect::<Vec<_>>()
+                        .join(" · "),
                     cpu: p.cpu,
                     memory: p.memory as f64,
                     disk: p.read + p.write,
@@ -1194,8 +1581,11 @@ impl Stats {
 
     fn processes_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let data = self.processes.as_ref().and_then(|p| p.as_ref().ok());
-        let detail = data.map(|d| format!("{} running", d.total));
-        let empty = data.is_some_and(|d| d.processes.is_empty());
+        let detail = data.map(|d| format!("{} running", d.total)).or_else(|| {
+            let count: usize = self.machines.iter().map(|m| m.processes.len()).sum();
+            (count > 0).then(|| format!("{count} running on {} servers", self.machines.iter().filter(|m| m.up()).count()))
+        });
+        let empty = self.everyone().is_empty() && (data.is_some() || !self.machines.is_empty());
         let this = cx.entity().downgrade();
         let wide = self.panel() >= 672.0;
         let controls = div()
@@ -1376,14 +1766,15 @@ impl Render for Stats {
                     .into_any_element(),
             );
         }
-        let body = match self.page {
+        let all = self.all(&theme, cx);
+        let body = all.unwrap_or_else(|| match self.page {
             Page::Overview => self.overview(&theme, cx),
             Page::Cpu => self.cpu(&theme, cx),
             Page::Memory => self.memory(&theme, cx),
             Page::Disk => self.disk(&theme, cx),
             Page::Network => self.network(&theme, cx),
             Page::Processes => self.processes_page(&theme, cx),
-        };
+        });
         div()
             .relative()
             .flex()

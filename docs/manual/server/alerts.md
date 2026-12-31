@@ -8,7 +8,7 @@ To hear about it anywhere else, paste a Slack or Discord webhook on the same pag
 
 ![Alerts in Settings, with a box for the webhook's address and a list of recent alerts](../images/server-alerts.webp)
 
-You get one message when a problem starts and one when it's over.
+You get one message when a problem starts and one when it's over. In Discord it's a single message, which turns from red or amber to green and says how long the problem lasted. Discord doesn't notify you again when that happens.
 
 ## Receiving them yourself
 

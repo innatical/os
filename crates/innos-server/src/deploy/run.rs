@@ -1803,13 +1803,20 @@ async fn note_services(server: &Node, now: Option<&Current>, quiet: &BTreeSet<St
     let mut still = BTreeSet::new();
     let failures = server.deployer.activity().failures;
     for (service, error) in failures.iter().filter(|(service, _)| !quiet.contains(*service)) {
-        let explained = server.deployer.rollouts.lock().unwrap().failing.contains_key(service);
-        let after = if explained { Duration::ZERO } else { UNREACHED_FOR };
+        let (starting, sure) = match server.deployer.rollouts.lock().unwrap().failing.get(service) {
+            Some((Step::Start { .. }, tries, _)) => (true, *tries > 1),
+            Some(_) => (false, true),
+            None => (false, false),
+        };
+        let after = if sure { Duration::ZERO } else { UNREACHED_FOR };
         let raise = Raise {
             key: format!("cluster:service:{service}:deploy"),
             kind: "service",
             severity: Severity::Bad,
-            title: format!("{service} couldn't be deployed"),
+            title: match starting {
+                true => format!("{service} stopped and couldn't be started again"),
+                false => format!("{service} couldn't be deployed"),
+            },
             text: error.chars().take(ALERT_TEXT).collect(),
             service: Some(service),
             server: None,
@@ -2270,7 +2277,7 @@ async fn roll_out(server: Node, now: Arc<Current>, service: String, steps: Vec<S
                     .lock()
                     .unwrap()
                     .failures
-                    .insert(service, format!("{text}: {}", explained(&error)));
+                    .insert(service, format!("{text}:\n{}", explained(&error)));
                 return;
             }
         }

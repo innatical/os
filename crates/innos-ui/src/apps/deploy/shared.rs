@@ -4,11 +4,20 @@ use api::{
     ApiError, ContainerStats, DeployPlan, DeployProblem, DeployedItem, DeployedServer, Deployment,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled,
+    AnyElement, App, Context, ElementId, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled,
     Task, WeakEntity, div, prelude::FluentBuilder, px, relative,
 };
 
-use crate::{MONO, color::Color, errors::error_text, format::when, session::Session, theme::Theme};
+use crate::{
+    MONO,
+    color::Color,
+    errors::error_text,
+    format::when,
+    parts::pending,
+    prefs::{Grouping, Prefs},
+    session::Session,
+    theme::Theme,
+};
 
 pub struct Live {
     pub view: Option<Deployment>,
@@ -141,7 +150,7 @@ pub fn took(seconds: i64) -> String {
     format!("{}h {}m", minutes / 60, minutes % 60)
 }
 
-pub fn group_of(item: &DeployedItem) -> String {
+fn kind_group(item: &DeployedItem) -> String {
     item.group
         .clone()
         .unwrap_or_else(|| match item.kind.as_str() {
@@ -151,25 +160,66 @@ pub fn group_of(item: &DeployedItem) -> String {
         })
 }
 
+const PROJECT: &str = "project:";
+const SERVER: &str = "server:";
+const EVERYTHING: &str = "all:";
+
+pub fn groups_of(item: &DeployedItem, by: Grouping) -> Vec<String> {
+    match (by, &item.project) {
+        (Grouping::Project, Some(project)) => vec![format!("{PROJECT}{project}")],
+        (Grouping::Project | Grouping::Kind, _) => vec![kind_group(item)],
+        (Grouping::Server, _) if item.servers.is_empty() => vec![SERVER.into()],
+        (Grouping::Server, _) => {
+            let mut names: Vec<String> = item.servers.iter().map(|s| format!("{SERVER}{}", s.name)).collect();
+            names.sort();
+            names.dedup();
+            names
+        }
+        (Grouping::Off, _) => vec![EVERYTHING.into()],
+    }
+}
+
+/// Whether `item` is in `group`, whichever way the sidebar was grouped when it was named.
+pub fn in_group(item: &DeployedItem, group: &str) -> bool {
+    let by = match group {
+        EVERYTHING => Grouping::Off,
+        _ if group.starts_with(SERVER) => Grouping::Server,
+        _ if group.starts_with(PROJECT) => Grouping::Project,
+        _ => Grouping::Kind,
+    };
+    groups_of(item, by).iter().any(|g| g == group)
+}
+
 pub fn group_name(group: &str) -> String {
+    if let Some(project) = group.strip_prefix(PROJECT) {
+        return project.to_owned();
+    }
     match group {
         "services" => "Services".into(),
         "background" => "Background".into(),
         "databases" => "Databases".into(),
-        other => other.to_owned(),
+        SERVER => "Not running yet".into(),
+        EVERYTHING => "Everything".into(),
+        other => other.strip_prefix(SERVER).unwrap_or(other).to_owned(),
     }
 }
 
-pub fn grouped(items: &[DeployedItem]) -> Vec<(String, Vec<DeployedItem>)> {
+pub fn grouped<'a>(
+    items: impl IntoIterator<Item = &'a DeployedItem>,
+    by: Grouping,
+) -> Vec<(String, Vec<DeployedItem>)> {
     let mut groups: Vec<(String, Vec<DeployedItem>)> = Vec::new();
     for item in items {
-        let group = group_of(item);
-        match groups.iter_mut().find(|(g, _)| *g == group) {
-            Some((_, members)) => members.push(item.clone()),
-            None => groups.push((group, vec![item.clone()])),
+        for group in groups_of(item, by) {
+            match groups.iter_mut().find(|(g, _)| *g == group) {
+                Some((_, members)) => members.push(item.clone()),
+                None => groups.push((group, vec![item.clone()])),
+            }
         }
     }
     let rank = |g: &str| match g {
+        SERVER => 3,
+        _ if g.starts_with(PROJECT) => -2,
         "databases" => -1,
         "background" => 1,
         "services" => 2,
@@ -177,6 +227,19 @@ pub fn grouped(items: &[DeployedItem]) -> Vec<(String, Vec<DeployedItem>)> {
     };
     groups.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
     groups
+}
+
+/// How the sidebar is grouped: as chosen, or by project once anything belongs to one.
+pub fn grouping(items: &[DeployedItem], cx: &App) -> Grouping {
+    let chosen = cx.try_global::<Prefs>().and_then(|p| p.deploy.group);
+    chosen.unwrap_or(if items.iter().any(|i| i.project.is_some()) { Grouping::Project } else { Grouping::Kind })
+}
+
+/// The item's name without its project, for lists already under the project's name.
+pub fn short_name(item: &DeployedItem) -> String {
+    let label = item.label();
+    let short = item.project.as_ref().and_then(|p| label.strip_prefix(p.as_str())?.strip_prefix('/'));
+    short.unwrap_or(&label).to_owned()
 }
 
 pub fn engine_name(engine: &str) -> &'static str {
@@ -569,6 +632,47 @@ pub async fn gather(api: &api::Api, items: &[DeployedItem]) -> HashMap<String, V
     found
 }
 
+pub fn loading(id: impl Into<ElementId>, theme: &Theme) -> AnyElement {
+    div().text_size(px(14.)).child(pending(id, "Loading…", theme)).into_any_element()
+}
+
+/// A page that only asks the server for things while it's the one on screen.
+pub trait Shown: Sized + 'static {
+    fn show(&mut self, shown: bool, cx: &mut Context<Self>);
+}
+
+/// How often a page looks whether it's on screen again.
+pub const RESTING: Duration = Duration::from_secs(1);
+const KEPT: usize = 12;
+
+/// The pages opened last, with everything they had loaded.
+pub struct Kept<T>(Vec<(String, Entity<T>)>);
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: Shown> Kept<T> {
+    pub fn open(&mut self, name: &str, cx: &mut App, make: impl FnOnce(&mut App) -> Entity<T>) -> Entity<T> {
+        let kept = self.0.iter().position(|(n, _)| n == name).map(|at| self.0.remove(at).1);
+        let page = kept.unwrap_or_else(|| make(cx));
+        self.0.push((name.to_owned(), page.clone()));
+        if self.0.len() > KEPT {
+            self.0.remove(0);
+        }
+        page.update(cx, |page, cx| page.show(true, cx));
+        page
+    }
+
+    pub fn leave(&self, cx: &mut App) {
+        for (_, page) in &self.0 {
+            page.update(cx, |page, cx| page.show(false, cx));
+        }
+    }
+}
+
 pub fn usage_bar(value: Option<f64>, max: f64, theme: &Theme) -> impl IntoElement {
     let share = value.map(|v| (v / max).clamp(0., 1.)).unwrap_or(0.) as f32;
     div()
@@ -584,4 +688,77 @@ pub fn usage_bar(value: Option<f64>, max: f64, theme: &Theme) -> impl IntoElemen
                 .bg(theme.primary)
                 .w(relative(share)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+
+    struct Page {
+        shown: bool,
+    }
+
+    impl Shown for Page {
+        fn show(&mut self, shown: bool, _: &mut Context<Self>) {
+            self.shown = shown;
+        }
+    }
+
+    #[gpui::test]
+    fn a_page_is_kept_and_rests_while_another_is_open(cx: &mut TestAppContext) {
+        let mut kept = Kept::<Page>::default();
+        let mut open = |name: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                kept.leave(cx);
+                kept.open(name, cx, |cx| cx.new(|_| Page { shown: true }))
+            })
+        };
+        let api = open("api", cx);
+        let data = open("data", cx);
+        assert!(!api.read_with(cx, |p, _| p.shown) && data.read_with(cx, |p, _| p.shown));
+        assert_eq!(open("api", cx), api);
+        assert!(api.read_with(cx, |p, _| p.shown) && !data.read_with(cx, |p, _| p.shown));
+        for i in 0..KEPT {
+            open(&i.to_string(), cx);
+        }
+        assert_ne!(open("api", cx), api);
+    }
+
+    fn item(name: &str, project: Option<&str>, kind: &str, servers: &[&str]) -> DeployedItem {
+        let servers: Vec<_> = servers.iter().map(|s| serde_json::json!({ "id": s, "name": s, "up": true })).collect();
+        let short = project.and_then(|p| name.strip_prefix(p)?.strip_prefix('-'));
+        serde_json::from_value(serde_json::json!({
+            "name": name, "project": project, "short": short, "kind": kind, "servers": servers,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn groups_by_project_kind_or_server() {
+        let items = [
+            item("shop-api", Some("shop"), "service", &["north", "south"]),
+            item("shop-data", Some("shop"), "database", &["north"]),
+            item("blog", None, "service", &["south"]),
+            item("jobs", None, "background", &[]),
+        ];
+        let names = |by| {
+            let groups = grouped(&items, by).into_iter();
+            groups.map(|(g, m)| (group_name(&g), m.iter().map(short_name).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>()
+        };
+        let pairs = |list: &[(&str, &str)]| list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(names(Grouping::Project), pairs(&[("shop", "api data"), ("Background", "jobs"), ("Services", "blog")]));
+        assert_eq!(names(Grouping::Kind), pairs(&[("Databases", "data"), ("Background", "jobs"), ("Services", "api blog")]));
+        assert_eq!(
+            names(Grouping::Server),
+            pairs(&[("north", "api data"), ("south", "api blog"), ("Not running yet", "jobs")])
+        );
+        assert_eq!(names(Grouping::Off), pairs(&[("Everything", "api data blog jobs")]));
+        for by in [Grouping::Project, Grouping::Kind, Grouping::Server, Grouping::Off] {
+            for (group, members) in grouped(&items, by) {
+                assert!(members.iter().all(|i| in_group(i, &group)), "{group}");
+            }
+        }
+    }
 }

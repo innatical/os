@@ -448,6 +448,8 @@ pub struct Remote {
     pub pairing: Option<Pairing>,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub cluster: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -614,7 +616,9 @@ pub struct Service {
     #[serde(default)]
     pub settings: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
-    pub service: bool,
+    pub background: bool,
+    #[serde(default)]
+    pub deployed: bool,
     #[serde(default)]
     pub revision: Option<String>,
     #[serde(default)]
@@ -623,6 +627,18 @@ pub struct Service {
     pub server: Option<String>,
     #[serde(skip_deserializing)]
     pub server_name: Option<String>,
+}
+
+impl Service {
+    pub fn up(&self) -> bool {
+        self.status == "running" || self.status == "partial"
+    }
+
+    /// Whether it's something people open, rather than part of a stack that Deploy looks after.
+    /// Only services from the store have a version.
+    pub fn on_home(&self) -> bool {
+        !self.background && (!self.deployed || self.version.is_some())
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]

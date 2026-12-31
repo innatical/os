@@ -1,34 +1,32 @@
 use std::{collections::HashMap, time::Duration};
 
-use api::{DeployPlan, DeployedItem, Deployment, LogLine};
+use api::{DeployPlan, DeployedItem, Deployment};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, AppContext, Context, Entity, EntityId, FontWeight, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
     prelude::FluentBuilder, px,
 };
 
 use super::{
+    logs::Logs,
     secrets::ServiceSecrets,
     shared::{
-        Busy, Container, Done, Live, ago, card, dot, facts, gather, heading, health, hint,
-        kind_badge, level_dot, level_text, red_text, server_state, short, steps, totals,
+        Busy, Container, Done, Live, RESTING, Shown, ago, card, dot, facts, gather, heading, health, hint,
+        kind_badge, level_dot, level_text, loading, red_text, server_state, short, steps, totals,
     },
 };
 use crate::{
     DISPLAY, MONO,
     chart::sparkline,
     color::Color,
-    errors::error_text,
     format::bytes,
     parts::{problem, tabular},
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, TextInput, Variant, button, icon},
+    widgets::{Disable, Size, Variant, button, icon},
 };
 
 const KEEP: usize = 40;
-const LOG_LINES: usize = 2000;
-const TINTS: [u32; 3] = [0, 0x7c3aed, 0x0d9488];
 
 fn priority(item: &DeployedItem) -> Option<String> {
     match item.priority.as_str() {
@@ -152,327 +150,13 @@ pub fn item_facts(item: &DeployedItem, view: &Deployment, theme: &Theme) -> AnyE
         .into_any_element()
 }
 
-type Found = HashMap<String, Result<Vec<LogLine>, api::ApiError>>;
-
-pub struct Logs {
-    item: DeployedItem,
-    live: Entity<Live>,
-    lines: Found,
-    history: Option<Result<Vec<LogLine>, api::ApiError>>,
-    paused: bool,
-    showing_history: bool,
-    filter: Entity<TextInput>,
-    _poll: Task<()>,
-}
-
-fn newest(lines: &[LogLine]) -> Option<String> {
-    lines.iter().map(|l| &l.at).max().cloned()
-}
-
-fn merged(
-    had: Option<Result<Vec<LogLine>, api::ApiError>>,
-    found: Result<Vec<LogLine>, api::ApiError>,
-) -> Result<Vec<LogLine>, api::ApiError> {
-    match (had, found) {
-        (Some(Ok(old)), Ok(new)) => Ok(appended(old, new)),
-        (Some(Ok(old)), Err(_)) if !old.is_empty() => Ok(old),
-        (_, found) => found,
-    }
-}
-
-fn appended(mut old: Vec<LogLine>, new: Vec<LogLine>) -> Vec<LogLine> {
-    let newest = old.iter().map(|l| l.at.clone()).max();
-    for line in new {
-        let fresh = match &newest {
-            Some(newest) => line.at > *newest || (line.at == *newest && !old.contains(&line)),
-            None => true,
-        };
-        if fresh {
-            old.push(line);
-        }
-    }
-    old.sort_by(|a, b| a.at.cmp(&b.at));
-    old.drain(..old.len().saturating_sub(LOG_LINES));
-    old
-}
-
-impl Logs {
-    pub fn new(item: DeployedItem, live: Entity<Live>, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| {
-            TextInput::new(cx)
-                .placeholder("Filter")
-                .leading("magnifying-glass")
-                .height(32.)
-        });
-        let this = cx.entity().downgrade();
-        filter.update(cx, |field, _| {
-            field.on_change(move |_, cx| {
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-        });
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                let Ok((api, item, paused, history, live)) = this.update(cx, |this, cx| {
-                    let history = this.showing_history.then(|| {
-                        this.history
-                            .as_ref()
-                            .and_then(|found| found.as_ref().ok())
-                            .and_then(|lines| newest(lines))
-                    });
-                    let live: HashMap<String, String> = this
-                        .lines
-                        .iter()
-                        .filter_map(|(id, found)| Some((id.clone(), newest(found.as_ref().ok()?)?)))
-                        .collect();
-                    let may = crate::launch::may_in("logs", this.item.project.as_deref(), cx);
-                    (
-                        cx.global::<Session>().api.clone(),
-                        this.item.clone(),
-                        this.paused || !may,
-                        history,
-                        live,
-                    )
-                }) else {
-                    break;
-                };
-                let updated = match (paused, history) {
-                    (true, _) => Ok(()),
-                    (false, Some(since)) => {
-                        let tail = if since.is_some() { 2000 } else { 500 };
-                        let found = api.service_history(&item.name, tail, since.as_deref()).await;
-                        this.update(cx, |this, cx| {
-                            if this.showing_history {
-                                this.history = Some(merged(this.history.take(), found));
-                                cx.notify();
-                            }
-                        })
-                    }
-                    (false, None) => {
-                        let up: Vec<_> = item.servers.iter().filter(|s| s.up).cloned().collect();
-                        let results = futures::future::join_all(up.iter().map(|s| {
-                            let since = live.get(&s.id).map(String::as_str);
-                            let tail = if since.is_some() { 1000 } else { 200 };
-                            api.service_logs(&item.name, &s.id, tail, since)
-                        }))
-                        .await;
-                        this.update(cx, |this, cx| {
-                            let mut had = std::mem::take(&mut this.lines);
-                            this.lines = up
-                                .into_iter()
-                                .zip(results)
-                                .map(|(server, found)| {
-                                    let lines = merged(had.remove(&server.id), found);
-                                    (server.id, lines)
-                                })
-                                .collect();
-                            cx.notify();
-                        })
-                    }
-                };
-                if updated.is_err() {
-                    break;
-                }
-                crate::poll::wait(Duration::from_secs(3), cx).await;
-            }
-        });
-        Self {
-            item,
-            live,
-            lines: HashMap::new(),
-            history: None,
-            paused: false,
-            showing_history: false,
-            filter,
-            _poll: poll,
-        }
-    }
-
-    pub fn set_item(&mut self, item: DeployedItem) {
-        self.item = item;
-    }
-}
-
-impl Render for Logs {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        let history = self.showing_history;
-        let tint = |index: usize| {
-            if TINTS[index % 3] == 0 {
-                theme.primary
-            } else {
-                Color::hex(TINTS[index % 3])
-            }
-        };
-        let up: Vec<_> = self.item.servers.iter().filter(|s| s.up).cloned().collect();
-        let mut lines: Vec<(LogLine, String, Color)> = Vec::new();
-        let mut failed = None;
-        let many = if history {
-            match &self.history {
-                Some(Ok(found)) => {
-                    let mut servers: Vec<&str> = found.iter().map(|l| l.server.as_str()).collect();
-                    servers.sort();
-                    servers.dedup();
-                    lines.extend(found.iter().cloned().map(|l| {
-                        let index = servers.iter().position(|s| *s == l.server).unwrap_or(0);
-                        let name = l.server_name.clone();
-                        (l, name, tint(index))
-                    }));
-                    servers.len() > 1
-                }
-                Some(Err(error)) => {
-                    failed = Some(error_text(error));
-                    false
-                }
-                None => false,
-            }
-        } else {
-            for (index, server) in up.iter().enumerate() {
-                match self.lines.get(&server.id) {
-                    Some(Ok(found)) => lines.extend(
-                        found
-                            .iter()
-                            .cloned()
-                            .map(|l| (l, server.name.clone(), tint(index))),
-                    ),
-                    Some(Err(error)) => failed = Some(error_text(error)),
-                    None => {}
-                }
-            }
-            up.len() > 1
-        };
-        lines.sort_by(|a, b| a.0.at.cmp(&b.0.at));
-        let needle = self.filter.read(cx).value().trim().to_lowercase();
-        let shown: Vec<_> = lines
-            .into_iter()
-            .filter(|(l, ..)| needle.is_empty() || l.text.to_lowercase().contains(&needle))
-            .collect();
-        let shown = &shown[shown.len().saturating_sub(300)..];
-        let paused = self.paused;
-        let kept = self.live.read(cx).view.as_ref().and_then(|v| v.logs.clone());
-        let time = match kept.as_ref().map_or(7 * 24, |k| k.hours) {
-            1 => "hour".to_owned(),
-            hours if hours % 24 != 0 => format!("{hours} hours"),
-            24 => "day".to_owned(),
-            hours => format!("{} days", hours / 24),
-        };
-        let sent = kept.and_then(|k| k.to);
-        let action = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(176.)).child(self.filter.clone()))
-            .child(
-                button("history", "", Variant::Ghost, Size::Small, &theme)
-                    .text_color(if history { theme.primary } else { theme.mist })
-                    .child(
-                        icon("clock-rotate-left")
-                            .size(px(12.))
-                            .text_color(if history { theme.primary } else { theme.mist }),
-                    )
-                    .child("History")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.showing_history = !history;
-                        this.history = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                button("follow", "", Variant::Ghost, Size::Small, &theme)
-                    .text_color(theme.mist)
-                    .child(
-                        icon(if paused { "play" } else { "pause" })
-                            .size(px(12.))
-                            .text_color(theme.mist),
-                    )
-                    .child(if paused { "Follow" } else { "Pause" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.paused = !this.paused;
-                        cx.notify();
-                    })),
-            );
-        let mut body = div()
-            .id("log-lines")
-            .max_h(px(384.))
-            .overflow_y_scroll()
-            .font_family(MONO)
-            .text_size(px(13.))
-            .line_height(px(24.));
-        if shown.is_empty() {
-            let text = failed.unwrap_or_else(|| {
-                if !needle.is_empty() {
-                    "No lines match.".into()
-                } else if history && self.history.is_none() {
-                    "Loading\u{2026}".into()
-                } else if history {
-                    format!("Nothing logged in the last {time}.")
-                } else if up.is_empty() {
-                    "It isn't running anywhere right now.".into()
-                } else {
-                    "Nothing logged yet.".into()
-                }
-            });
-            body = body.child(
-                div()
-                    .font_family(crate::FONT)
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child(text),
-            );
-        } else {
-            let project = format!("innos-{}-", self.item.name);
-            for (line, server, tint) in shown {
-                let at = line.at.get(11..19).unwrap_or("\u{2014}").to_owned();
-                let container = line
-                    .container
-                    .strip_prefix(&project)
-                    .unwrap_or(&line.container);
-                let service = container
-                    .rsplit_once('-')
-                    .filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit()))
-                    .map_or(container, |(s, _)| s)
-                    .to_owned();
-                body = body.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(div().flex_none().text_color(theme.mist).child(at))
-                        .when(many, |el| {
-                            el.child(
-                                div()
-                                    .w_20()
-                                    .flex_none()
-                                    .truncate()
-                                    .text_color(*tint)
-                                    .child(server.clone()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .w_20()
-                                .flex_none()
-                                .truncate()
-                                .text_color(theme.mist)
-                                .child(service),
-                        )
-                        .child(div().min_w_0().flex_1().child(line.text.clone())),
-                );
-            }
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Logs", Some(action.into_any_element())))
-            .children(sent.map(|to| hint(format!("New lines are also sent to {to}."), &theme)))
-            .child(card(&theme).child(body))
-    }
-}
-
 pub struct ItemPage {
     pub name: String,
     live: Entity<Live>,
     containers: Vec<Container>,
     samples: HashMap<String, Vec<f64>>,
+    loaded: bool,
+    shown: bool,
     logs: Entity<Logs>,
     secrets: Entity<ServiceSecrets>,
     pending: bool,
@@ -490,8 +174,20 @@ impl Busy for ItemPage {
     }
 }
 
+impl Shown for ItemPage {
+    fn show(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        self.problem = None;
+        self.logs.update(cx, |logs, _| logs.rest(!shown));
+    }
+}
+
 impl ItemPage {
-    pub fn new(item: DeployedItem, live: Entity<Live>, cx: &mut Context<Self>) -> Self {
+    pub fn new(item: DeployedItem, live: Entity<Live>, owner: EntityId, cx: &mut Context<Self>) -> Self {
+        crate::data::watch::<crate::data::Apps, _>(cx);
         cx.observe(&live, |this, live, cx| {
             if let Some(item) = live
                 .read(cx)
@@ -506,15 +202,19 @@ impl ItemPage {
         })
         .detach();
         let name = item.name.clone();
-        let logs = cx.new(|cx| Logs::new(item.clone(), live.clone(), cx));
+        let logs = cx.new(|cx| Logs::new(item.clone(), live.clone(), owner, cx));
         let secrets = cx.new(|cx| ServiceSecrets::new(name.clone(), live.clone(), cx));
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((api, item)) = this.update(cx, |this, cx| {
-                    (cx.global::<Session>().api.clone(), this.item(cx))
+                let Ok((shown, api, item)) = this.update(cx, |this, cx| {
+                    (this.shown, cx.global::<Session>().api.clone(), this.item(cx))
                 }) else {
                     break;
                 };
+                if !shown {
+                    crate::poll::wait(RESTING, cx).await;
+                    continue;
+                }
                 if let Some(item) = item {
                     let found = gather(&api, std::slice::from_ref(&item))
                         .await
@@ -535,6 +235,8 @@ impl ItemPage {
             live,
             containers: Vec::new(),
             samples: HashMap::new(),
+            loaded: false,
+            shown: true,
             logs,
             secrets,
             pending: false,
@@ -573,6 +275,7 @@ impl ItemPage {
             }
         }
         self.containers = found;
+        self.loaded = true;
         cx.notify();
     }
 
@@ -662,6 +365,12 @@ impl ItemPage {
                             })),
                     ),
             )
+            .children(crate::launch::deployed_url(&item.name, cx).map(|url| {
+                button("open-page", "", Variant::Outline, Size::Small, theme)
+                    .child(icon("arrow-up-right-from-square").size(px(12.)).text_color(theme.foreground))
+                    .child("Open")
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            }))
             .children(crate::launch::may_in("operate", item.project.as_deref(), cx).then(|| {
                 div()
                     .flex()
@@ -815,7 +524,10 @@ impl ItemPage {
                         values.iter().map(|v| v / scale * 100.).collect(),
                         theme,
                     )))
-                    .child(
+                    .children((!self.loaded).then(|| {
+                        loading(SharedString::from(format!("usage-{}", server.id)), theme)
+                    }))
+                    .children(self.loaded.then(|| {
                         div()
                             .flex()
                             .flex_wrap()
@@ -846,8 +558,8 @@ impl ItemPage {
                                 } else {
                                     "containers"
                                 }
-                            )),
-                    ),
+                            ))
+                    })),
             );
         }
         Some(grid.into_any_element())
@@ -859,6 +571,9 @@ impl ItemPage {
             .flex_col()
             .gap_3()
             .child(heading("Containers", None));
+        if !self.loaded {
+            return section.child(loading("containers-loading", theme)).into_any_element();
+        }
         if self.containers.is_empty() {
             return section
                 .child(hint("No containers are running for it right now.", theme))
@@ -957,6 +672,10 @@ impl Render for ItemPage {
         let Some(item) = view.items.iter().find(|i| i.name == self.name).cloned() else {
             return div().into_any_element();
         };
+        let reads = crate::launch::may_in("logs", item.project.as_deref(), cx);
+        if reads && self.logs.read(cx).full {
+            return self.logs.clone().into_any_element();
+        }
         let failure = view
             .activity
             .as_ref()
@@ -1012,10 +731,7 @@ impl Render for ItemPage {
             })
             .children(self.rollout(&item, &theme, cx))
             .children(self.servers(&item, &theme))
-            .children(
-                crate::launch::may_in("logs", item.project.as_deref(), cx)
-                    .then(|| self.logs.clone()),
-            )
+            .children(reads.then(|| self.logs.clone()))
             .child(self.containers(&theme))
             .child(self.secrets.clone())
             .child(item_facts(&item, &view, &theme))

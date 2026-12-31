@@ -8,8 +8,8 @@ use gpui::{
 use super::{
     Act, Go, Route,
     shared::{
-        Busy, Done, Level, Live, ago, card, dot, facts, group_name, grouped, heading, health, hint,
-        level_dot, level_text, list, red_text, row, short, steps, tag, took,
+        Busy, Done, Level, Live, ago, card, dot, facts, group_name, grouped, grouping, heading,
+        health, hint, level_dot, level_text, list, red_text, row, short, steps, tag, took,
     },
 };
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
     dialog,
     jobs::spinner,
     parts::problem,
+    prefs::Grouping,
     theme::Theme,
     widgets::{Disable, Size, Variant, button, icon, switch},
 };
@@ -713,7 +714,11 @@ impl Pages {
         } else {
             let mut rows = list(theme);
             let hover = theme.hover;
-            for (i, (group, members)) in grouped(&view.items).into_iter().enumerate() {
+            let by = match grouping(&view.items, cx) {
+                Grouping::Off => Grouping::Kind,
+                by => by,
+            };
+            for (i, (group, members)) in grouped(&view.items, by).into_iter().enumerate() {
                 let ok = members
                     .iter()
                     .filter(|m| health(m, view).0 == Level::Ok)

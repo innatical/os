@@ -88,6 +88,7 @@ pub struct Service {
     version: Option<String>,
     settings: Option<BTreeMap<String, String>>,
     background: bool,
+    deployed: bool,
     revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
@@ -620,6 +621,7 @@ impl Services {
                 let deploy = deployed.iter().find(|d| d.name == name);
                 Service {
                     background: deploy.is_some_and(|d| d.background),
+                    deployed: deploy.is_some(),
                     revision: deploy.and_then(|d| d.revision.clone()),
                     port,
                     public: chosen.is_some_and(|a| a.public),
@@ -2248,6 +2250,7 @@ impl Services {
             let dir = self.installed(name).await?;
             if action == "start" {
                 self.match_mode(name, &dir).await?;
+                self.unpause(name).await?;
             }
             job.step(if action == "stop" {
                 "stopping"
@@ -2265,6 +2268,19 @@ impl Services {
         .await;
         job.finish(&result);
         result
+    }
+
+    /// Docker can't start a paused container. A paused database is fenced, so it stays paused.
+    async fn unpause(&self, name: &str) -> Result<()> {
+        let paused = self
+            .containers_of(name)
+            .await?
+            .iter()
+            .any(|c| c.state == "paused");
+        if paused && self.database(name).await.is_none() {
+            self.compose(name, &["unpause"]).await?;
+        }
+        Ok(())
     }
 
     /// Starts a service whose containers couldn't start with the server.

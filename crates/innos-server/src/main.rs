@@ -210,6 +210,8 @@ async fn serve(config: Config) -> Result<(), Failure> {
     }
     cluster.serve_services(services.clone());
     cluster.watch_cloud(remote.clone());
+    remote.use_cluster(&cluster);
+    tokio::spawn(remote.clone().keep_named());
     let embeds = Arc::new(innos_server::embeds::Embeds::new(
         services.clone(),
         cluster.clone(),

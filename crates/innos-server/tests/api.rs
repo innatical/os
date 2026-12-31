@@ -287,7 +287,8 @@ async fn harness_with(api_url: &str) -> Harness {
         Some(format!("127.0.0.1:{cluster_port}")),
     );
     cluster.serve_services(services.clone());
-    let embeds = Arc::new(innos_server::embeds::Embeds::new(
+    remote.use_cluster(&cluster);
+    let embeds =Arc::new(innos_server::embeds::Embeds::new(
         services.clone(),
         cluster.clone(),
         store.clone(),
@@ -786,7 +787,7 @@ async fn installs_runs_and_removes_services() {
 }
 
 #[derive(Clone, Default)]
-struct Innatical(Arc<std::sync::Mutex<(Vec<String>, &'static str, bool)>>);
+struct Innatical(Arc<std::sync::Mutex<(Vec<String>, &'static str, bool, Value)>>);
 
 async fn fake_innatical(state: Innatical) -> String {
     use axum::{extract::Path as Segment, extract::State, routing::post};
@@ -794,7 +795,11 @@ async fn fake_innatical(state: Innatical) -> String {
     type Handler = State<Innatical>;
 
     async fn start(State(s): Handler, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
-        s.0.lock().unwrap().0.push("start".into());
+        {
+            let mut state = s.0.lock().unwrap();
+            state.0.push("start".into());
+            state.3 = body.clone();
+        }
         use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let decode = |name: &str| {
@@ -940,6 +945,55 @@ async fn links_only_to_the_account_the_admin_confirmed() {
     let (_, view) = server.get("/api/remote", &token).await;
     assert!(view["link"].is_null() && view["fingerprint"].is_null());
     assert_eq!(innatical.0.lock().unwrap().0.last().unwrap(), "unlink");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_server_links_the_whole_cluster() {
+    let innatical = Innatical::default();
+    innatical.0.lock().unwrap().1 = "approved";
+    let url = fake_innatical(innatical.clone()).await;
+    let a = harness_with(&url).await;
+    let token = a.set_up().await;
+    a.call("PUT", "/api/edition", &token, json!({ "edition": "pro" })).await;
+    a.call("POST", "/api/cluster", &token, json!({ "name": "Lab" })).await;
+    let (_, join) = a.get("/api/cluster/token", &token).await;
+    let b = harness_with(&url).await;
+    fs::write(b.dir.join("edition"), "pro").unwrap();
+    b.cluster.join(join["token"].as_str().unwrap()).await.unwrap();
+    for _ in 0..100 {
+        if b.store.has_users().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let login = json!({ "username": "ada", "password": PASSWORD });
+    let (_, reply) = b.call("POST", "/api/login", "", login).await;
+    let there = reply["token"].as_str().unwrap().to_owned();
+    let (_, view) = b.call("POST", "/api/remote/pair", &there, Value::Null).await;
+    assert_eq!(view["pairing"]["code"], "ABCD-1234", "{view}");
+    assert_eq!(view["cluster"], "Lab");
+    assert!(!b.dir.join("device.key").exists(), "the leader pairs for everyone");
+    wait_for(&a, &token, "approved").await;
+    let (_, view) = b.get("/api/remote", &there).await;
+    assert_eq!(view["pairing"]["status"], "approved");
+    let (status, _) = b
+        .call("POST", "/api/remote/confirm", &there, json!({ "account_id": "u1" }))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for _ in 0..100 {
+        if b.dir.join("device.key").exists() && b.store.link().await.unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(b.store.link().await.unwrap().unwrap().address, "adam.innatical.cloud");
+    assert_eq!(
+        fs::read_to_string(a.dir.join("device.key")).unwrap(),
+        fs::read_to_string(b.dir.join("device.key")).unwrap(),
+    );
+    let started = innatical.0.lock().unwrap().3.clone();
+    assert_eq!((&started["name"], &started["servers"]), (&json!("Lab"), &json!(2)));
 }
 
 #[tokio::test]
@@ -4296,6 +4350,7 @@ async fn deploys_services_across_the_cluster_from_a_file() {
     let on_b = format!("/api/servers/{b_id}/services");
     let (_, services) = a.get(&on_b, &token).await;
     assert!(services[0]["revision"].is_string(), "{services}");
+    assert_eq!((&services[0]["deployed"], &services[0]["background"]), (&json!(true), &json!(false)));
 
     let background = format!("[services.web]\nbackground = true\nimage = \"y\"\non = \"{b_id}\"\n");
     a.call(

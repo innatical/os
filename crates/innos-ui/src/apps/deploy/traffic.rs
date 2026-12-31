@@ -10,7 +10,7 @@ use gpui::{
 use super::{
     Go, Route,
     shared::{
-        Busy, Done, GREEN, Live, RED, ago, amber_text, code, dot, heading, hint, list, red_text,
+        Busy, Done, GREEN, Live, RED, RESTING, Shown, ago, amber_text, code, dot, heading, hint, list, red_text,
     },
 };
 use crate::{
@@ -46,6 +46,7 @@ pub struct TrafficPage {
     live: Entity<Live>,
     go: Go,
     statuses: HashMap<String, EntryStatus>,
+    shown: bool,
     token: Entity<TextInput>,
     pending: bool,
     problem: Option<SharedString>,
@@ -59,6 +60,12 @@ impl Busy for TrafficPage {
 
     fn live(&self) -> Entity<Live> {
         self.live.clone()
+    }
+}
+
+impl Shown for TrafficPage {
+    fn show(&mut self, shown: bool, _: &mut Context<Self>) {
+        self.shown = shown;
     }
 }
 
@@ -93,9 +100,13 @@ impl TrafficPage {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    (cx.global::<Session>().api.clone(), entries)
+                    (cx.global::<Session>().api.clone(), this.shown.then_some(entries))
                 }) else {
                     break;
+                };
+                let Some(entries) = entries else {
+                    crate::poll::wait(RESTING, cx).await;
+                    continue;
                 };
                 let results =
                     futures::future::join_all(entries.iter().map(|id| api.entry_status(id))).await;
@@ -120,6 +131,7 @@ impl TrafficPage {
             live,
             go,
             statuses: HashMap::new(),
+            shown: true,
             token,
             pending: false,
             problem: None,
@@ -157,8 +169,8 @@ impl TrafficPage {
         if entry.entry && entry.ports && status.is_some_and(|s| s.listening) {
             notes.push("Listening on 80 and 443");
         }
-        if entry.entry && view.traffic.tunnel.is_some() {
-            notes.push(if status.is_some_and(|s| s.tunnel) {
+        if let Some(status) = status.filter(|_| entry.entry && view.traffic.tunnel.is_some()) {
+            notes.push(if status.tunnel {
                 "Tunnel connected"
             } else {
                 "Tunnel starting"

@@ -201,7 +201,7 @@ impl Alerts {
                 div()
                     .text_size(px(14.))
                     .text_color(theme.mist)
-                    .child("When something needs attention, innaticalOS posts it to this address as JSON. Slack and Discord webhooks accept it as is."),
+                    .child("When something needs attention, innaticalOS posts it to this address. Slack and Discord webhooks work, and anything else gets JSON."),
             )
             .child(
                 div()

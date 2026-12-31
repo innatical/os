@@ -153,6 +153,12 @@ impl TermView {
             },
             cx,
         );
+        let this = cx.entity().downgrade();
+        typing.update(cx, |typing, _| {
+            typing.on_paste(move |text, _, cx| {
+                let _ = this.update(cx, |this, _| this.paste_text(text));
+            })
+        });
         Self {
             focus: cx.focus_handle(),
             typing,
@@ -629,6 +635,10 @@ impl TermView {
             return;
         }
         if clipboard && name == "v" {
+            // Browsers send what's pasted to `typing`, as long as they get the shortcut.
+            if cfg!(target_family = "wasm") {
+                return;
+            }
             self.paste(window, cx);
             cx.stop_propagation();
             return;

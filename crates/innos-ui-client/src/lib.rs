@@ -803,11 +803,11 @@ impl Api {
         self.get("/system").await
     }
 
-    pub async fn processes(&self) -> Result<Processes> {
-        self.get("/stats/processes").await
+    pub async fn processes(&self, server: Option<&str>) -> Result<Processes> {
+        self.get(&self.on(server, "/stats/processes")).await
     }
 
-    pub async fn stats(&self, range: StatsRange) -> Result<Stats> {
-        self.get(&format!("/stats?range={}", range.as_str())).await
+    pub async fn stats(&self, server: Option<&str>, range: StatsRange) -> Result<Stats> {
+        self.get(&self.on(server, &format!("/stats?range={}", range.as_str()))).await
     }
 }

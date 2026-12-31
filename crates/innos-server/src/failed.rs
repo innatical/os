@@ -8,12 +8,64 @@ pub fn told(error: &AppError) -> String {
     }
 }
 
+const PROGRESS: [&str; 24] = [
+    "Building", "Built", "Created", "Creating", "Exited", "Healthy", "Killed", "Killing",
+    "Paused", "Pausing", "Pulled", "Pulling", "Recreate", "Recreated", "Removed", "Removing",
+    "Restarting", "Running", "Started", "Starting", "Stopped", "Stopping", "Unpaused", "Waiting",
+];
+
+/// What docker compose said went wrong, without its progress and without saying it twice.
+fn plain(output: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in output.lines() {
+        let mut said = line.trim_end();
+        let told = said
+            .trim_start()
+            .split_once(' ')
+            .filter(|(what, _)| matches!(*what, "Container" | "Network" | "Volume" | "Image"))
+            .and_then(|(_, rest)| rest.trim_start().split_once(' '))
+            .map(|(_, rest)| rest.trim_start());
+        if let Some(told) = told {
+            if told == "Error" || PROGRESS.contains(&told) {
+                continue;
+            }
+            if told.starts_with("Error ") {
+                said = told;
+            }
+        }
+        if said.starts_with("Error ") && kept.contains(&said) {
+            continue;
+        }
+        kept.push(said);
+    }
+    let kept = kept.join("\n").trim().to_owned();
+    if kept.is_empty() {
+        output.trim().to_owned()
+    } else {
+        kept
+    }
+}
+
 pub fn compose(detail: String) -> AppError {
     AppError::Failed {
         status: StatusCode::BAD_GATEWAY,
         code: "compose_failed",
-        detail,
+        detail: plain(&detail),
         shown: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_errors_leave_out_progress_and_repeats() {
+        let said = " Container innos-api-api-2-1  Starting \n Container innos-api-api-1-1  Started \n Container innos-api-api-2-1  Error response from daemon: no space left\nError response from daemon: no space left";
+        assert_eq!(plain(said), "Error response from daemon: no space left");
+        assert_eq!(plain("  line one\nline two\n"), "line one\nline two");
+        assert_eq!(plain(" Container a  Starting"), "Container a  Starting");
+        assert_eq!(plain("Container for api is broken"), "Container for api is broken");
     }
 }
 

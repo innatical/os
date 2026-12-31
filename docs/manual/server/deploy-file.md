@@ -23,8 +23,10 @@ Every service needs exactly one of `image`, `build` or `from`.
 | `version`, `settings` | The version and settings of a store service |
 | `command`, `entrypoint` | What to start, as a line of text or a list of arguments |
 | `workdir`, `user` | The folder it starts in and who it runs as |
-| `background` | Set it to `true` for services without a page, so they stay off the home screen |
+| `background` | Set it to `true` for services without a page to open |
 | `group` | Keeps related services together in the sidebar |
+
+Your own services stay off the home screen. Open one with **Open** on its page in Deploy. Services from the store are on the home screen as usual.
 
 ### Private images
 
@@ -380,6 +382,8 @@ Read them under Logs on a service's page in Deploy, or from your computer:
 inn os logs api -f
 inn os logs api --since 1h
 ```
+
+In Deploy, new lines appear as they're written. Scroll up to stop following them, and choose **Jump to latest** to start again. You can search the lines that have loaded, and put `-` before a word to hide the lines that have it.
 
 The cluster keeps seven days of logs, up to 4 GB on each server. Other servers have copies, so you can read them even when a server is down. You can change both limits in the cluster's file:
 

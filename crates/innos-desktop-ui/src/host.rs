@@ -268,7 +268,8 @@ pub fn run(url: String) -> Result<()> {
             .and_then(|l| serde_json::from_str(l).ok())
             .unwrap_or_default();
         let prefs = ui::prefs::Prefs::new(look, mode, mode != ui::prefs::Mode::Light, true, Rc::new(save_pref))
-            .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str));
+            .with_sidebar(saved.get(ui::prefs::SIDEBAR_KEY).map(String::as_str))
+            .with_deploy(saved.get(ui::prefs::DEPLOY_KEY).map(String::as_str));
         match ui::init(cx, prefs) {
             Ok(()) => keep_icons(cx),
             Err(error) => log::error!("fonts didn't load: {error}"),

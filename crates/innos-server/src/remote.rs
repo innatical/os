@@ -4,7 +4,7 @@ use std::{
     net::Ipv4Addr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +34,7 @@ use innos::{
 };
 
 use crate::{
+    cluster::Cluster,
     orgs::{self, Organization},
     store::Link,
     visits::{Keys, Visitor},
@@ -55,6 +56,9 @@ struct SavedPairing {
 }
 const MAX_BODY: usize = 1024 * 1024;
 const CHECK_AGAIN: Duration = Duration::from_secs(10);
+const TELL_EVERY: Duration = Duration::from_secs(15);
+const TELL_AGAIN: Duration = Duration::from_secs(10 * 60);
+const NAME_MAX: usize = 64;
 
 pub struct Remote {
     cloud: Arc<Cloud>,
@@ -73,6 +77,14 @@ pub struct Remote {
     accounts: OnceLock<Accounts>,
     check_now: Notify,
     asked: Mutex<Option<Instant>>,
+    cluster: OnceLock<Weak<Cluster>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct About {
+    name: String,
+    servers: usize,
+    clustered: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -118,6 +130,7 @@ pub struct View {
     link: Option<Link>,
     pairing: Option<Pairing>,
     fingerprint: Option<String>,
+    cluster: Option<String>,
 }
 
 pub use innos::cloud::{AccountKey, GrantedKeys, VaultGrant, VaultWrap};
@@ -221,7 +234,70 @@ impl Remote {
             accounts: OnceLock::new(),
             check_now: Notify::new(),
             asked: Mutex::default(),
+            cluster: OnceLock::new(),
         })
+    }
+
+    pub fn use_cluster(&self, cluster: &Arc<Cluster>) {
+        let _ = self.cluster.set(Arc::downgrade(cluster));
+    }
+
+    async fn about(&self) -> About {
+        let view = match self.cluster.get().and_then(Weak::upgrade) {
+            Some(cluster) => cluster.view().await.ok().flatten(),
+            None => None,
+        };
+        let Some(view) = view else {
+            return About {
+                name: innos::cloud::host_name("Server"),
+                servers: 1,
+                clustered: false,
+            };
+        };
+        let name: String = view.name.chars().filter(|c| !c.is_control()).take(NAME_MAX).collect();
+        let name = match name.trim() {
+            "" => innos::cloud::host_name("Cluster"),
+            name => name.to_owned(),
+        };
+        About { name, servers: view.servers.len().max(1), clustered: true }
+    }
+
+    pub async fn keep_named(self: Arc<Self>) {
+        let mut told = None;
+        loop {
+            sleep(TELL_EVERY).await;
+            let leads = match self.cluster.get().and_then(Weak::upgrade) {
+                Some(cluster) => cluster.leading().await,
+                None => return,
+            };
+            let link = match self.store.link().await {
+                Ok(Some(link)) if leads => link,
+                _ => {
+                    told = None;
+                    continue;
+                }
+            };
+            let about = (link.server_id.clone(), self.about().await);
+            if told.as_ref() == Some(&about) {
+                continue;
+            }
+            match self.tell(&link, &about.1).await {
+                Ok(()) => told = Some(about),
+                Err(error) => {
+                    tracing::warn!(%error, "telling innaticalCloud what the cluster is called");
+                    sleep(TELL_AGAIN).await;
+                }
+            }
+        }
+    }
+
+    async fn tell(&self, link: &Link, about: &About) -> Result<()> {
+        let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;
+        let id = &link.server_id;
+        let mut body = key.proof("about", &format!("{id}\n{}\n{}", about.name, about.servers))?;
+        body["name"] = json!(about.name);
+        body["servers"] = json!(about.servers);
+        self.post(&format!("/servers/{id}/about"), &body).await.map(drop)
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<Bytes> {
@@ -307,6 +383,7 @@ impl Remote {
             link: self.store.link().await?,
             pairing,
             fingerprint: Key::load(&self.key_path)?.map(|key| key.fingerprint()),
+            cluster: Some(self.about().await).filter(|a| a.clustered).map(|a| a.name),
         })
     }
 
@@ -408,10 +485,11 @@ impl Remote {
         }
 
         let key = Key::load_or_create(&self.key_path)?;
-        let (public, name) = (key.public(), innos::cloud::host_name("Server"));
+        let (public, About { name, servers, .. }) = (key.public(), self.about().await);
         let mut body = key.proof("pair", &format!("{public}\n{name}"))?;
         body["public_key"] = json!(public);
         body["name"] = json!(name);
+        body["servers"] = json!(servers);
         if let Some((email, address)) = owner {
             body["owner_email"] = json!(email);
             if let Some(address) = address {

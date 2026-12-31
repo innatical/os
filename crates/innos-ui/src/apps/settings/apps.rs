@@ -1133,7 +1133,7 @@ impl Render for Apps {
         let apps: Option<Vec<Service>> = query
             .data
             .as_ref()
-            .map(|all| all.iter().filter(|a| !a.service).cloned().collect());
+            .map(|all| all.iter().filter(|a| !a.background).cloned().collect());
         let mut page = div()
             .flex()
             .flex_col()

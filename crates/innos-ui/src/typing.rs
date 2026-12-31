@@ -1,7 +1,7 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AppContext, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, IntoElement,
+    App, AppContext, Bounds, ClipboardItem, Context,ElementInputHandler, Entity, EntityInputHandler, FocusHandle, IntoElement,
     Pixels, Point, Styled, TextInputAction, TextInputConfiguration, UTF16Selection, Window, canvas,
 };
 
@@ -10,6 +10,7 @@ const PADDING: &str = "        ";
 const LONGEST: usize = 256;
 
 type OnType = Rc<dyn Fn(usize, &str, &mut Window, &mut App)>;
+type OnPaste = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 /// Brings up a phone's keyboard for something that takes keys but isn't a text field, like the terminal.
 /// Each edit arrives as how many characters to delete from the end, then what to type.
@@ -19,6 +20,7 @@ pub struct Typing {
     action: TextInputAction,
     bounds: Bounds<Pixels>,
     on: OnType,
+    on_paste: Option<OnPaste>,
 }
 
 impl Typing {
@@ -33,7 +35,14 @@ impl Typing {
             action,
             bounds: Bounds::default(),
             on: Rc::new(on),
+            on_paste: None,
         })
+    }
+
+    /// Handles pasted text apart from typed text.
+    #[cfg(feature = "terminal")]
+    pub fn on_paste(&mut self, paste: impl Fn(&str, &mut Window, &mut App) + 'static) {
+        self.on_paste = Some(Rc::new(paste));
     }
 
     /// Takes typing over its parent while `focus` is focused. Only browsers need it: elsewhere, keys arrive as key presses.
@@ -102,6 +111,14 @@ impl EntityInputHandler for Typing {
         self.marked.clear();
     }
 
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = item.text() else { return };
+        match self.on_paste.clone() {
+            Some(paste) => window.defer(cx, move |window, cx| paste(&text, window, cx)),
+            None => self.replace_text_in_range(None, &text, window, cx),
+        }
+    }
+
     fn replace_text_in_range(
         &mut self,
         range: Option<Range<usize>>,
@@ -161,6 +178,7 @@ mod tests {
             action: TextInputAction::Unspecified,
             bounds: Bounds::default(),
             on: Rc::new(|_, _, _, _| {}),
+            on_paste: None,
         }
     }
 

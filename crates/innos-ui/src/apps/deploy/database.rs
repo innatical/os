@@ -5,17 +5,17 @@ use api::{
     Deployment, RewindWindow,
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
+    AnyElement, AppContext, ClipboardItem, Context, Entity, EntityId, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
     Window, div, prelude::FluentBuilder, px,
 };
 
 use super::{
     Go, Route,
-    item::Logs,
+    logs::Logs,
     shared::{
-        AMBER, Busy, Container, Done, GREEN, Level, Live, RED, ago, amber_text, card, dot,
-        engine_name, facts, gather, heading, health, hint, level_dot, level_text, list, red_text,
+        AMBER, Busy, Container, Done, GREEN, Level, Live, RED, RESTING, Shown, ago, amber_text, card, dot,
+        engine_name, facts, gather, heading, health, hint, level_dot, level_text, list, loading, red_text,
         row, server_state, steps, totals,
     },
 };
@@ -26,7 +26,7 @@ use crate::{
     data, dialog,
     errors::error_text,
     format::{bytes, local_moment as local, parse_moment as parse_local, when},
-    parts::{problem, tabular},
+    parts::{pending, problem, tabular},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon, switch},
@@ -133,6 +133,9 @@ struct Answer {
     place: String,
 }
 
+const TABLES_FIT: usize = 15;
+const REWIND_FOR: f64 = 60.;
+
 pub struct DatabasePage {
     pub name: String,
     live: Entity<Live>,
@@ -142,6 +145,8 @@ pub struct DatabasePage {
     containers: Vec<Container>,
     rates: Vec<f64>,
     last: Option<(f64, u64)>,
+    loaded: bool,
+    shown: bool,
     logs: Entity<Logs>,
     copied: bool,
     inside: Entity<TextInput>,
@@ -153,6 +158,7 @@ pub struct DatabasePage {
     running: bool,
     answer: Option<Answer>,
     rewind: Option<Option<RewindWindow>>,
+    rewind_at: f64,
     moment: Entity<TextInput>,
     rewinding: bool,
     done: Option<String>,
@@ -171,12 +177,24 @@ impl Busy for DatabasePage {
     }
 }
 
+impl Shown for DatabasePage {
+    fn show(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        self.copied = false;
+        (self.done, self.problem) = (None, None);
+        self.rest_logs(cx);
+    }
+}
+
 fn now() -> f64 {
     jiff::Timestamp::now().as_millisecond() as f64 / 1000.
 }
 
 impl DatabasePage {
-    pub fn new(item: DeployedItem, live: Entity<Live>, go: Go, cx: &mut Context<Self>) -> Self {
+    pub fn new(item: DeployedItem, live: Entity<Live>, owner: EntityId, go: Go, cx: &mut Context<Self>) -> Self {
         cx.observe(&live, |this, live, cx| {
             if let Some(item) = live
                 .read(cx)
@@ -243,14 +261,18 @@ impl DatabasePage {
             })
         });
         let name = item.name.clone();
-        let logs = cx.new(|cx| Logs::new(item.clone(), live.clone(), cx));
+        let logs = cx.new(|cx| Logs::new(item.clone(), live.clone(), owner, cx));
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((api, item)) = this.update(cx, |this, cx| {
-                    (cx.global::<Session>().api.clone(), this.item(cx))
+                let Ok((shown, api, item)) = this.update(cx, |this, cx| {
+                    (this.shown, cx.global::<Session>().api.clone(), this.item(cx))
                 }) else {
                     break;
                 };
+                if !shown {
+                    crate::poll::wait(RESTING, cx).await;
+                    continue;
+                }
                 if let Some(item) = item {
                     let reachable: Vec<DeployedServer> = item
                         .servers
@@ -292,6 +314,8 @@ impl DatabasePage {
             containers: Vec::new(),
             rates: Vec::new(),
             last: None,
+            loaded: false,
+            shown: true,
             logs,
             copied: false,
             inside,
@@ -303,6 +327,7 @@ impl DatabasePage {
             running: false,
             answer: None,
             rewind: None,
+            rewind_at: 0.,
             moment,
             rewinding: false,
             done: None,
@@ -310,6 +335,29 @@ impl DatabasePage {
             problem: None,
             _poll: poll,
         }
+    }
+
+    fn rest_logs(&self, cx: &mut Context<Self>) {
+        let resting = !self.shown || self.tab != Tab::Overview;
+        self.logs.update(cx, |logs, _| logs.rest(resting));
+    }
+
+    fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.rest_logs(cx);
+        match tab {
+            Tab::Overview => {}
+            Tab::Data => self.load_tables(cx),
+            Tab::Backups => {
+                if !matches!(self.rewind, Some(Some(_))) || now() - self.rewind_at > REWIND_FOR {
+                    self.load_rewind(cx);
+                }
+                if data::query::<data::Backups>(cx).read(cx).error.is_some() {
+                    data::refresh::<data::Backups>(cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn item(&self, cx: &gpui::App) -> Option<DeployedItem> {
@@ -357,6 +405,7 @@ impl DatabasePage {
     ) {
         self.readings = found;
         self.containers = containers;
+        self.loaded = true;
         if let Some(item) = self.item(cx) {
             if let Some(Ok(stats)) = self.writer(&item).and_then(|w| self.readings.get(&w)) {
                 let at = now();
@@ -505,17 +554,7 @@ impl DatabasePage {
                     .text_color(if on { theme.foreground } else { theme.mist })
                     .cursor_pointer()
                     .hover(move |s| s.text_color(foreground))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tab = tab;
-                        if tab == Tab::Data {
-                            this.load_tables(cx);
-                        }
-                        if tab == Tab::Backups {
-                            this.load_rewind(cx);
-                            crate::data::refresh::<data::Backups>(cx);
-                        }
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_tab(tab, cx)))
                     .child(label),
             );
         }
@@ -631,9 +670,14 @@ impl DatabasePage {
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_features(tabular())
-                            .child(value),
+                            .child(if self.loaded {
+                                value.into_any_element()
+                            } else {
+                                pending(("number", i), "\u{2014}", theme)
+                            }),
                     )
                     .child(match spark {
+                        _ if !self.loaded => loading(("number-detail", i), theme),
                         Some(values) => div()
                             .h_8()
                             .child(sparkline(values, theme))
@@ -698,6 +742,8 @@ impl DatabasePage {
                             Some("Copying everything from the main copy".into()),
                         )
                     }
+                } else if !self.loaded {
+                    ("checking", 0, Some("Loading…".into()))
                 } else {
                     ("starting", 0, Some("Waiting for it to answer".into()))
                 };
@@ -1329,7 +1375,9 @@ impl DatabasePage {
                     .flex_col()
                     .max_h(px(512.))
                     .overflow_y_scroll();
-                for table in tables.iter().filter(|t| t.name.contains(&needle)) {
+                let found: Vec<_> = tables.iter().filter(|t| t.name.contains(&needle)).collect();
+                let scrolls = found.len() > TABLES_FIT;
+                for table in found {
                     let text = format!("select * from {} limit 100;", quoted(&table.name, mysql));
                     list = list.child(
                         div()
@@ -1365,9 +1413,11 @@ impl DatabasePage {
                             })),
                     );
                 }
-                side = side.child(list);
+                side = side.child(div().id("tables-box").child(list).when(scrolls, |el| {
+                    el.on_scroll(|_, _, cx| cx.stop_propagation())
+                }));
             }
-            None => {}
+            None => side = side.child(div().px_1().child(loading("tables-loading", theme))),
         }
         let ready = !self.running && !self.query.read(cx).value().trim().is_empty();
         let editor = div()
@@ -1502,7 +1552,7 @@ impl DatabasePage {
                     ));
                 }
             }
-            None => {}
+            None => section = section.child(loading("keys-loading", theme)),
         }
         let ready = !self.running && !self.query.read(cx).value().trim().is_empty();
         let console = div()
@@ -1568,6 +1618,7 @@ impl DatabasePage {
                     this.moment.update(cx, |f, cx| f.set_value(start, cx));
                 }
                 this.rewind = Some(found);
+                this.rewind_at = now();
                 cx.notify();
             });
         })
@@ -1582,12 +1633,17 @@ impl DatabasePage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let range = self.rewind.as_ref()?;
+        if item.database.as_ref().is_none_or(|d| d.engine != "postgres") {
+            return None;
+        }
         let mut section = div()
             .flex()
             .flex_col()
             .gap_4()
             .child(heading("Go back to a moment", None));
+        let Some(range) = &self.rewind else {
+            return Some(section.child(loading("rewind-loading", theme)).into_any_element());
+        };
         let Some(range) = range else {
             return Some(section.child(hint(format!("Every change is kept from the first backup on. Once {} has one, you can go back to any second since.", item.name), theme)).into_any_element());
         };
@@ -1794,7 +1850,8 @@ impl DatabasePage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let backups = data::query::<data::Backups>(cx).read(cx).data.clone();
+        let query = data::query::<data::Backups>(cx).read(cx);
+        let (backups, failed) = (query.data.clone(), query.error.as_ref().map(error_text));
         let mine: Vec<Backup> = backups
             .iter()
             .flatten()
@@ -1937,6 +1994,11 @@ impl DatabasePage {
                 "No backups yet. One is taken every night, or back it up now.",
                 theme,
             ));
+        } else {
+            section = section.child(match failed {
+                Some(failed) => hint(failed, theme).into_any_element(),
+                None => loading("backups-loading", theme),
+            });
         }
         let tool = if item.database.as_ref().is_some_and(|d| d.engine == "redis") {
             "a Redis snapshot"
@@ -1966,9 +2028,13 @@ impl Render for DatabasePage {
         let Some(db) = item.database.clone() else {
             return div().into_any_element();
         };
+        if crate::launch::may_in("logs", item.project.as_deref(), cx) && self.logs.read(cx).full {
+            return self.logs.clone().into_any_element();
+        }
         let writer = self.writer(&item);
         let wants_standby = item.copies > 1;
         let standby = self.reader(&item, writer.as_deref()).is_some();
+        let unread = self.readings.iter().any(|(server, reading)| Some(server) != writer.as_ref() && reading.is_err());
         let (level, text) = health(&item, &view);
         let (level, text) = if level != Level::Ok {
             (level, text)
@@ -1978,6 +2044,10 @@ impl Render for DatabasePage {
             .is_some_and(|a| a.databases.get(&item.name).is_some_and(|w| !w.is_empty()))
         {
             (Level::Warn, "Needs attention".to_owned())
+        } else if wants_standby && !standby && !self.loaded {
+            (Level::Ok, "Running".to_owned())
+        } else if wants_standby && !standby && unread {
+            (Level::Warn, "Couldn't check the standby".to_owned())
         } else if wants_standby && !standby {
             (Level::Warn, "Running without a standby".to_owned())
         } else {

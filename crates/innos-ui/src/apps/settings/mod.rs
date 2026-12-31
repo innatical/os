@@ -540,7 +540,7 @@ impl Settings {
         let unlink = button("unlink", "Unlink", Variant::Ghost, Size::Small, theme).text_color(theme.mist).on_click(move |_, _, cx| {
             let this = this.clone();
             dialog::confirm(
-                "Unlink this server?",
+                "Unlink from innaticalCloud?",
                 "You'll lose this page and have to set up the server again on its own network. Your apps keep running.",
                 "Unlink",
                 move |window, cx| {

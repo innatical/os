@@ -141,10 +141,11 @@ impl CloudLink {
             })
             .unwrap_or_default();
         let this = cx.entity().downgrade();
+        let thing = thing(remote);
         let unlink = self.outline("cloud-unlink", "Unlink", theme).on_click(move |_, _, cx| {
             let this = this.clone();
             dialog::confirm(
-                "Unlink this server?",
+                format!("Unlink {thing}?"),
                 "Cloud hosting stops, and people can't sign in here with innaticalID anymore. Accounts and passwords stay.",
                 "Unlink",
                 move |_, cx| {
@@ -158,9 +159,9 @@ impl CloudLink {
             move |this, _, _, cx| this.run(cx, async move |api| api.set_cloud_hosting(!on).await),
         ));
         let detail = if on {
-            format!("Reach this server from anywhere at {}.", link.address)
+            format!("Reach {thing} from anywhere at {}.", link.address)
         } else {
-            "Gives this server an innatical.cloud address you can reach from anywhere.".to_owned()
+            format!("Gives {thing} an innatical.cloud address you can reach from anywhere.")
         };
         div()
             .flex()
@@ -197,7 +198,7 @@ impl CloudLink {
             }));
             return Settings::row(
                 "Is this you?",
-                format!("{} will link this server to innaticalCloud.", account.email),
+                format!("{} will link {} to innaticalCloud.", account.email, thing(remote)),
                 div()
                     .flex()
                     .gap_2()
@@ -251,6 +252,9 @@ impl CloudLink {
         let detail = match pairing.map(|p| p.status.as_str()) {
             Some("denied") => "The code was refused. Get a new one to try again.",
             Some("expired") => "The code expired. Get a new one to try again.",
+            _ if remote.cluster.is_some() => {
+                "Links the whole cluster, so people can sign in on every server with their innaticalID. Cloud hosting stays off until you turn it on."
+            }
             _ => {
                 "Let people sign in here with their innaticalID. Cloud hosting stays off until you turn it on."
             }
@@ -268,6 +272,10 @@ impl CloudLink {
         );
         Settings::row("innaticalCloud", detail, start, theme).into_any_element()
     }
+}
+
+fn thing(remote: &Remote) -> &'static str {
+    if remote.cluster.is_some() { "this cluster" } else { "this server" }
 }
 
 impl EventEmitter<Confirmed> for CloudLink {}

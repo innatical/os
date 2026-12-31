@@ -10,7 +10,7 @@ use gpui::{
 use super::{
     Go, Route,
     shared::{
-        Busy, Container, Done, Level, Live, card, dot, gather, group_name, group_of, health,
+        Busy, Container, Done, Level, Live, RESTING, Shown, card, dot, gather, group_name, health, in_group,
         kind_badge, level_dot, level_text, totals, usage_bar,
     },
 };
@@ -30,6 +30,7 @@ pub struct GroupPage {
     stats: HashMap<String, Vec<Container>>,
     filter: Entity<TextInput>,
     only: String,
+    shown: bool,
     pending: bool,
     problem: Option<SharedString>,
     _poll: Task<()>,
@@ -42,6 +43,12 @@ impl Busy for GroupPage {
 
     fn live(&self) -> Entity<Live> {
         self.live.clone()
+    }
+}
+
+impl Shown for GroupPage {
+    fn show(&mut self, shown: bool, _: &mut Context<Self>) {
+        self.shown = shown;
     }
 }
 
@@ -62,11 +69,15 @@ impl GroupPage {
         });
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((api, items)) = this.update(cx, |this, cx| {
-                    (cx.global::<Session>().api.clone(), this.items(cx))
+                let Ok((shown, api, items)) = this.update(cx, |this, cx| {
+                    (this.shown, cx.global::<Session>().api.clone(), this.items(cx))
                 }) else {
                     break;
                 };
+                if !shown {
+                    crate::poll::wait(RESTING, cx).await;
+                    continue;
+                }
                 let found = gather(&api, &items).await;
                 if this
                     .update(cx, |this, cx| {
@@ -87,6 +98,7 @@ impl GroupPage {
             stats: HashMap::new(),
             filter,
             only: "all".into(),
+            shown: true,
             pending: false,
             problem: None,
             _poll: poll,
@@ -101,7 +113,7 @@ impl GroupPage {
             .map(|v| {
                 v.items
                     .iter()
-                    .filter(|i| group_of(i) == self.name)
+                    .filter(|i| in_group(i, &self.name))
                     .cloned()
                     .collect()
             })

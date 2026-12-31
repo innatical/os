@@ -1,6 +1,8 @@
 mod database;
 mod group;
 mod item;
+mod log_text;
+mod logs;
 mod pages;
 mod secrets;
 mod shared;
@@ -19,9 +21,11 @@ use crate::{
     MONO,
     apps::sidebar::{self, nav_item, sidebar_label, split},
     color::Color,
-    dialog,
+    context_menu, dialog,
     errors::error_text,
-    parts::problem,
+    menu,
+    parts::{pending, problem},
+    prefs::{self, DeployList, Grouping, Prefs},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon, icon_button},
@@ -32,7 +36,9 @@ use group::GroupPage;
 use item::ItemPage;
 use pages::{Page, Pages};
 use secrets::SecretsPage;
-use shared::{AMBER, Level, Live, group_name, grouped, health, hint, level_dot, problems, steps};
+use shared::{
+    AMBER, Kept, Level, Live, Shown, group_name, grouped, grouping, health, hint, level_dot, problems, short_name, steps,
+};
 use traffic::TrafficPage;
 
 const FOLD_OVER: usize = 12;
@@ -406,9 +412,9 @@ pub struct Deploy {
     pages: Entity<Pages>,
     traffic: Option<Entity<TrafficPage>>,
     secrets: Option<Entity<SecretsPage>>,
-    item: Option<Entity<ItemPage>>,
-    database: Option<Entity<DatabasePage>>,
-    group: Option<Entity<GroupPage>>,
+    items: Kept<ItemPage>,
+    databases: Kept<DatabasePage>,
+    groups: Kept<GroupPage>,
     find: Entity<TextInput>,
     folded: HashMap<String, bool>,
     expanded: HashMap<String, bool>,
@@ -432,7 +438,7 @@ impl Deploy {
         let pages = cx.new(|cx| Pages::new(live.clone(), go, on_git, on_upload, cx));
         let find = cx.new(|cx| {
             TextInput::new(cx)
-                .placeholder("Find a service")
+                .placeholder("Find")
                 .leading("magnifying-glass")
                 .height(32.)
         });
@@ -448,9 +454,9 @@ impl Deploy {
             pages,
             traffic: None,
             secrets: None,
-            item: None,
-            database: None,
-            group: None,
+            items: Kept::default(),
+            databases: Kept::default(),
+            groups: Kept::default(),
             find,
             folded: HashMap::new(),
             expanded: HashMap::new(),
@@ -476,6 +482,14 @@ impl Deploy {
             Route::Group(group) => group_name(group),
         };
         sidebar::show(cx.entity_id(), title, cx);
+        if self.route != route {
+            self.items.leave(cx);
+            self.databases.leave(cx);
+            self.groups.leave(cx);
+            if let Some(traffic) = &self.traffic {
+                traffic.update(cx, |page, cx| page.show(false, cx));
+            }
+        }
         self.route = route;
         cx.notify();
     }
@@ -539,7 +553,7 @@ impl Deploy {
                     .gap_2()
                     .max_w(px(576.))
                     .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Run your stack across the cluster"))
-                    .child(div().text_color(theme.mist).child("A deploy file lists your services and where they run. The cluster keeps it that way, moves them when a server goes down, and shows everything here. Background services stay off the desktop.")),
+                    .child(div().text_color(theme.mist).child("A deploy file lists your services and where they run. The cluster keeps it that way, moves them when a server goes down, and shows everything here.")),
             )
             .child(if !crate::launch::may("deploy", cx) {
                 hint("Nothing is deployed yet. An admin can start here.", theme).into_any_element()
@@ -556,9 +570,122 @@ impl Deploy {
             .into_any_element()
     }
 
+    fn finder(
+        &self,
+        view: &Deployment,
+        list: &DeployList,
+        only: Option<&str>,
+        by: Grouping,
+        theme: &Theme,
+    ) -> AnyElement {
+        let projects = projects(view);
+        let loose = view.items.iter().any(|i| i.project.is_none());
+        let changed = list.only_problems || only.is_some();
+        let (list, only) = (list.clone(), only.map(str::to_owned));
+        let set = |label: String, on: bool, change: Rc<dyn Fn(&mut DeployList)>| {
+            menu::item(label, move |window, cx| {
+                prefs::set_deploy(|list| change(list), cx);
+                window.refresh();
+            })
+            .checked(on)
+        };
+        let options = move || {
+            let mut items = Vec::new();
+            if !projects.is_empty() {
+                items.push(set("Group by project".into(), by == Grouping::Project, Rc::new(|l| l.group = Some(Grouping::Project))));
+            }
+            items.extend([
+                set("Group by type".into(), by == Grouping::Kind, Rc::new(|l| l.group = Some(Grouping::Kind))),
+                set("Group by server".into(), by == Grouping::Server, Rc::new(|l| l.group = Some(Grouping::Server))),
+                set("Don't group".into(), by == Grouping::Off, Rc::new(|l| l.group = Some(Grouping::Off))),
+                menu::Item::Separator,
+                set("Sort by name".into(), !list.worst_first, Rc::new(|l| l.worst_first = false)),
+                set("Problems first".into(), list.worst_first, Rc::new(|l| l.worst_first = true)),
+                menu::Item::Separator,
+                set("Only show problems".into(), list.only_problems, Rc::new(|l| l.only_problems = !l.only_problems)),
+            ]);
+            if projects.len() + usize::from(loose) > 1 && !projects.is_empty() {
+                items.push(menu::Item::Separator);
+                items.push(set("All projects".into(), only.is_none(), Rc::new(|l| l.project = None)));
+                let loose = loose.then(|| ("Without a project".to_owned(), String::new()));
+                for (label, project) in projects.iter().map(|p| (p.clone(), p.clone())).chain(loose) {
+                    let on = only.as_ref() == Some(&project);
+                    items.push(set(label, on, Rc::new(move |l| l.project = Some(project.clone()))));
+                }
+            }
+            items
+        };
+        let (lit, ink) = (theme.hover, if changed { theme.primary } else { theme.mist });
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .mx_1()
+            .mt_3()
+            .child(div().flex_1().min_w_0().child(self.find.clone()))
+            .child(
+                div()
+                    .id("deploy-view")
+                    .flex()
+                    .flex_none()
+                    .size_8()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(lit))
+                    .on_click(move |event, _, cx| context_menu::show(event.position(), options(), cx))
+                    .child(icon("sliders").size(px(14.)).text_color(ink)),
+            )
+            .into_any_element()
+    }
+
+    /// What the list is narrowed to, each with a way to undo it.
+    fn narrowed(
+        &self,
+        list: &DeployList,
+        only: Option<&str>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let project = only.map(|p| if p.is_empty() { "Without a project".to_owned() } else { p.to_owned() });
+        let problems = list.only_problems.then(|| "Problems".to_owned());
+        if project.is_none() && problems.is_none() {
+            return None;
+        }
+        let raised = theme.raised;
+        let chip = |id: &'static str, label: String, clear: fn(&mut DeployList), cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded_full()
+                .bg(theme.primary.mix_oklab(12., theme.panel))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(move |s| s.bg(raised))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    prefs::set_deploy(clear, cx);
+                    cx.notify();
+                }))
+                .child(div().truncate().child(label))
+                .child(icon("xmark").size(px(9.)).flex_none().text_color(theme.mist))
+        };
+        let project = project.map(|label| chip("clear-project", label, |l| l.project = None, cx));
+        let problems = problems.map(|label| chip("clear-problems", label, |l| l.only_problems = false, cx));
+        Some(div().flex().flex_wrap().gap_1().mx_1().mt_1().children(project).children(problems).into_any_element())
+    }
+
     fn entry(
         &self,
+        group: &str,
         item: &DeployedItem,
+        label: String,
         view: &Deployment,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -575,12 +702,12 @@ impl Deploy {
         let level = health(item, view).0;
         let current = self.route == Route::Item(item.name.clone());
         let name = item.name.clone();
-        let mut el = nav_item(cx.entity_id(), item.label(), glyph, current, theme, cx);
+        let mut el = nav_item(cx.entity_id(), label, glyph, current, theme, cx);
         if level != Level::Ok {
             el = el.child(div().ml_auto().child(shared::dot(level_dot(level, theme))));
         }
-        el.on_click(cx.listener(move |this, _, _, cx| this.go(Route::Item(name.clone()), cx)))
-            .into_any_element()
+        let el = el.on_click(cx.listener(move |this, _, _, cx| this.go(Route::Item(name.clone()), cx)));
+        entry_in(group, &item.name, el)
     }
 
     fn sidebar(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -650,48 +777,49 @@ impl Deploy {
                 .border_color(theme.foreground.alpha(0.1))
                 .into_any_element(),
         );
-        let big = view.items.len() > FOLD_OVER;
-        if big {
-            nav.push(
-                div()
-                    .mx_1()
-                    .mt_3()
-                    .mb_1()
-                    .child(self.find.clone())
-                    .into_any_element(),
-            );
+        let list = cx.try_global::<Prefs>().map(|p| p.deploy.clone()).unwrap_or_default();
+        let projects = projects(view);
+        let only = list.project.clone().filter(|p| p.is_empty() || projects.contains(p));
+        let by = grouping(&view.items, cx);
+        nav.push(self.finder(view, &list, only.as_deref(), by, theme));
+        nav.extend(self.narrowed(&list, only.as_deref(), theme, cx));
+
+        let mut items: Vec<&DeployedItem> = view
+            .items
+            .iter()
+            .filter(|i| only.as_deref().is_none_or(|p| i.project.as_deref().unwrap_or_default() == p))
+            .filter(|i| !list.only_problems || health(i, view).0 != Level::Ok)
+            .collect();
+        if list.worst_first {
+            items.sort_by_cached_key(|i| (trouble(health(i, view).0), i.label().to_lowercase()));
+        } else {
+            items.sort_by_cached_key(|i| i.label().to_lowercase());
         }
+
         let needle = self.find.read(cx).value().trim().to_lowercase();
         if !needle.is_empty() {
-            let found: Vec<&DeployedItem> = view
-                .items
-                .iter()
-                .filter(|i| i.name.contains(&needle))
-                .collect();
-            nav.push(sidebar_label(
-                if found.is_empty() {
-                    "Nothing found"
-                } else {
-                    "Found"
-                },
-                theme,
-            ));
-            for item in found {
-                nav.push(self.entry(item, view, theme, cx));
+            items.retain(|i| {
+                [&i.name, &i.label()].into_iter().chain(&i.group).any(|text| text.to_lowercase().contains(&needle))
+            });
+            nav.push(sidebar_label(if items.is_empty() { "Nothing found" } else { "Found" }, theme));
+            for item in items {
+                nav.push(self.entry("found", item, item.label(), view, theme, cx));
             }
             return nav;
         }
-        let groups = grouped(&view.items);
-        if big {
-            let attention: Vec<&DeployedItem> = view
-                .items
-                .iter()
-                .filter(|i| health(i, view).0 != Level::Ok)
-                .collect();
+        if items.is_empty() {
+            let text = if list.only_problems { "No problems." } else { "Nothing here." };
+            nav.push(hint(text, theme).px(px(14.)).pt_3().into_any_element());
+            return nav;
+        }
+        let big = items.len() > FOLD_OVER;
+        let groups = grouped(items.iter().copied(), by);
+        if big && !list.only_problems {
+            let attention: Vec<_> = items.iter().filter(|i| health(i, view).0 != Level::Ok).collect();
             if !attention.is_empty() {
                 nav.push(sidebar_label("Needs attention", theme));
                 for item in attention {
-                    nav.push(self.entry(item, view, theme, cx));
+                    nav.push(self.entry("attention", item, item.label(), view, theme, cx));
                 }
             }
         }
@@ -712,75 +840,65 @@ impl Deploy {
             let show_all = self.expanded.get(group).copied().unwrap_or(false)
                 || !big
                 || members.len() <= PEEK + 2;
-            if big {
-                let warn = members.iter().any(|m| health(m, view).0 != Level::Ok);
-                let key = group.clone();
-                nav.push(
-                    div()
-                        .id(SharedString::from(format!("fold-{group}")))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(14.))
-                        .pt(px(14.))
-                        .pb_1()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.mist)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.folded.insert(key.clone(), !open);
-                            cx.notify();
-                        }))
-                        .child(
-                            icon(if open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            })
+            let warn = !open && members.iter().any(|m| health(m, view).0 != Level::Ok);
+            let key = group.clone();
+            nav.push(
+                div()
+                    .id(SharedString::from(format!("fold-{group}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .pt(px(14.))
+                    .pb_1()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.mist)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.folded.insert(key.clone(), !open);
+                        cx.notify();
+                    }))
+                    .child(
+                        icon(if open { "chevron-down" } else { "chevron-right" })
                             .size(px(10.))
+                            .flex_none()
                             .text_color(theme.mist),
-                        )
-                        .child(div().truncate().child(group_name(group).to_uppercase()))
-                        .when(warn, |el| {
-                            el.child(div().size(px(6.)).rounded_full().bg(Color::hex(AMBER)))
-                        })
-                        .child(
-                            div()
-                                .ml_auto()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(members.len().to_string()),
-                        )
-                        .into_any_element(),
-                );
-            } else {
-                nav.push(sidebar_label_owned(group_name(group), theme));
-            }
+                    )
+                    .child(div().truncate().child(group_name(group).to_uppercase()))
+                    .when(warn, |el| {
+                        el.child(div().size(px(6.)).flex_none().rounded_full().bg(Color::hex(AMBER)))
+                    })
+                    .child(
+                        div()
+                            .ml_auto()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(members.len().to_string()),
+                    )
+                    .into_any_element(),
+            );
             if !open {
                 continue;
             }
             if big {
                 let target = group.clone();
-                nav.push(
-                    nav_item(
-                        cx.entity_id(),
-                        format!("All {}", members.len()),
-                        "grid-2",
-                        self.route == Route::Group(group.clone()),
-                        theme,
-                        cx,
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.go(Route::Group(target.clone()), cx)
-                        }),
-                    )
-                    .into_any_element(),
-                );
+                let all = nav_item(
+                    cx.entity_id(),
+                    format!("All {}", members.len()),
+                    "grid-2",
+                    self.route == Route::Group(group.clone()),
+                    theme,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.go(Route::Group(target.clone()), cx)));
+                nav.push(entry_in(group, "all", all));
             }
             let visible = if show_all { members.len() } else { PEEK };
-            for item in members.iter().take(visible) {
-                nav.push(self.entry(item, view, theme, cx));
+            let current = |i: &DeployedItem| self.route == Route::Item(i.name.clone());
+            let members_shown = members.iter().enumerate().filter(|(n, i)| *n < visible || current(i));
+            for (_, item) in members_shown {
+                let name = if by == Grouping::Project { short_name(item) } else { item.label() };
+                nav.push(self.entry(group, item, name, view, theme, cx));
             }
             if visible < members.len() {
                 let key = group.clone();
@@ -821,42 +939,24 @@ impl Deploy {
                 let Some(item) = view.items.iter().find(|i| i.name == name).cloned() else {
                     return page(self, Page::Overview, cx);
                 };
+                let owner = cx.entity_id();
                 if item.database.is_some() {
-                    if self
-                        .database
-                        .as_ref()
-                        .is_none_or(|d| d.read(cx).name != name)
-                    {
-                        self.database = Some(cx.new(|cx| DatabasePage::new(item, live, go, cx)));
-                    }
-                    self.database
-                        .clone()
-                        .map(AnyView::from)
-                        .unwrap_or_else(|| page(self, Page::Overview, cx))
+                    let make = |cx: &mut App| cx.new(|cx| DatabasePage::new(item, live, owner, go, cx));
+                    self.databases.open(&name, cx, make).into()
                 } else {
-                    if self.item.as_ref().is_none_or(|d| d.read(cx).name != name) {
-                        self.item = Some(cx.new(|cx| ItemPage::new(item, live, cx)));
-                    }
-                    self.item
-                        .clone()
-                        .map(AnyView::from)
-                        .unwrap_or_else(|| page(self, Page::Overview, cx))
+                    let make = |cx: &mut App| cx.new(|cx| ItemPage::new(item, live, owner, cx));
+                    self.items.open(&name, cx, make).into()
                 }
             }
             Route::Group(name) => {
-                if self.group.as_ref().is_none_or(|g| g.read(cx).name != name) {
-                    self.group = Some(cx.new(|cx| GroupPage::new(name, live, go, cx)));
-                }
-                self.group
-                    .clone()
-                    .map(AnyView::from)
-                    .unwrap_or_else(|| page(self, Page::Overview, cx))
+                let make = |cx: &mut App| cx.new(|cx| GroupPage::new(name.clone(), live, go, cx));
+                self.groups.open(&name, cx, make).into()
             }
-            Route::Traffic => self
-                .traffic
-                .get_or_insert_with(|| cx.new(|cx| TrafficPage::new(live, go, cx)))
-                .clone()
-                .into(),
+            Route::Traffic => {
+                let page = self.traffic.get_or_insert_with(|| cx.new(|cx| TrafficPage::new(live, go, cx))).clone();
+                page.update(cx, |page, cx| page.show(true, cx));
+                page.into()
+            }
             Route::Secrets => self
                 .secrets
                 .get_or_insert_with(|| cx.new(|cx| SecretsPage::new(live, go, cx)))
@@ -870,16 +970,30 @@ impl Deploy {
     }
 }
 
-fn sidebar_label_owned(text: String, theme: &Theme) -> AnyElement {
+/// One item can be listed under several groups, so each needs its own id.
+fn entry_in(group: &str, name: &str, el: impl IntoElement) -> AnyElement {
     div()
-        .px(px(14.))
-        .pt(px(14.))
-        .pb_1()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.mist)
-        .child(text.to_uppercase())
+        .id(SharedString::from(format!("{group}/{name}")))
+        .flex()
+        .flex_col()
+        .child(el)
         .into_any_element()
+}
+
+fn projects(view: &Deployment) -> Vec<String> {
+    let mut names: Vec<String> = view.items.iter().filter_map(|i| i.project.clone()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn trouble(level: Level) -> u8 {
+    match level {
+        Level::Bad => 0,
+        Level::Warn => 1,
+        Level::Off => 2,
+        Level::Ok => 3,
+    }
 }
 
 impl Render for Deploy {
@@ -891,9 +1005,10 @@ impl Render for Deploy {
             return div().text_color(theme.mist).child("Start a cluster in Settings › Servers first. Deploy runs your stack across it.").into_any_element();
         }
         let Some(view) = view else {
-            return div()
-                .children(error.map(|e| problem(error_text(&e), &theme)))
-                .into_any_element();
+            return match error {
+                Some(error) => problem(error_text(&error), &theme).into_any_element(),
+                None => pending("loading", "Loading your services…", &theme),
+            };
         };
         if view.source.is_none() {
             return self.start(&theme, cx);

@@ -320,19 +320,58 @@ async fn store(State(state): State<AppState>, _: Anyone) -> Result<Response> {
     Ok((headers, services).into_response())
 }
 
-async fn remote(State(state): State<AppState>, _: SignedIn) -> Result<Json<View>> {
-    Ok(Json(state.remote.view().await?))
+struct ByLeader {
+    person: User,
+    client: SocketAddr,
+    leader: Option<u64>,
 }
 
-async fn pair(State(state): State<AppState>, _: Admin) -> Result<Json<View>> {
+impl FromRequestParts<AppState> for ByLeader {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        let person = current_user(parts, &state.core).await?;
+        let client = match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+            Some(ConnectInfo(client)) => *client,
+            None => SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
+        let relayed = parts.extensions.get::<Forwarded>().is_some();
+        let me = state.cluster.me().await;
+        let leader = state.cluster.leader_id().await;
+        Ok(Self { person, client, leader: leader.filter(|id| !relayed && Some(*id) != me) })
+    }
+}
+
+impl ByLeader {
+    async fn ask(&self, state: &AppState, method: &str, path: &str, body: Option<Value>) -> Result<Option<Response>> {
+        let Some(leader) = self.leader else {
+            return Ok(None);
+        };
+        relayed(state, leader, &self.person, self.client, method, path.to_owned(), body)
+            .await
+            .map(Some)
+    }
+}
+
+async fn remote(State(state): State<AppState>, _: SignedIn, leader: ByLeader) -> Result<Response> {
+    if let Ok(Some(answer)) = leader.ask(&state, "GET", "/api/remote", None).await {
+        return Ok(answer);
+    }
+    Ok(Json(state.remote.view().await?).into_response())
+}
+
+async fn pair(State(state): State<AppState>, _: Admin, leader: ByLeader) -> Result<Response> {
+    if let Some(answer) = leader.ask(&state, "POST", "/api/remote/pair", None).await? {
+        return Ok(answer);
+    }
     to_completion(async move {
         state.remote.start().await?;
-        Ok(Json(state.remote.view().await?))
+        Ok(Json(state.remote.view().await?).into_response())
     })
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ConfirmPairing {
     account_id: String,
 }
@@ -341,8 +380,12 @@ async fn confirm_pairing(
     State(state): State<AppState>,
     _: Admin,
     Person(user): Person,
+    leader: ByLeader,
     Json(body): Json<ConfirmPairing>,
 ) -> Result<StatusCode> {
+    if leader.ask(&state, "POST", "/api/remote/confirm", Some(json!(body))).await?.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let account = body.account_id.clone();
     let remote = state.remote.clone();
     to_completion(async move { remote.confirm(&body.account_id).await }).await?;
@@ -356,12 +399,15 @@ async fn confirm_pairing(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn cancel_pairing(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn cancel_pairing(State(state): State<AppState>, _: Admin, leader: ByLeader) -> Result<StatusCode> {
+    if leader.ask(&state, "POST", "/api/remote/cancel", None).await?.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     to_completion(async move { state.remote.cancel().await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RemoteAccess {
     on: bool,
 }
@@ -369,8 +415,12 @@ struct RemoteAccess {
 async fn set_remote_access(
     State(state): State<AppState>,
     _: Admin,
+    leader: ByLeader,
     Json(body): Json<RemoteAccess>,
 ) -> Result<StatusCode> {
+    if leader.ask(&state, "PUT", "/api/remote/access", Some(json!(body))).await?.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     state.remote.set_access(body.on).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -472,7 +522,10 @@ async fn embed_service(
     Ok(Json(json!({ "url": url })))
 }
 
-async fn unlink(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+async fn unlink(State(state): State<AppState>, _: Admin, leader: ByLeader) -> Result<StatusCode> {
+    if leader.ask(&state, "DELETE", "/api/remote", None).await?.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     to_completion(async move { state.remote.unlink().await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }

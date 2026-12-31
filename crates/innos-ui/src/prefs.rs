@@ -2,6 +2,7 @@ use std::{collections::HashMap, rc::Rc};
 
 use api::LookPrefs;
 use gpui::App;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     session::Session,
@@ -41,7 +42,30 @@ pub const MODE_KEY: &str = "inn-ui-theme";
 pub const SIDEBAR_KEY: &str = "innos-sidebar-widths";
 pub const WALLPAPER_KEY: &str = "innos-wallpaper";
 
+pub const DEPLOY_KEY: &str = "innos-deploy-sidebar";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grouping {
+    Project,
+    Kind,
+    Server,
+    Off,
+}
+
+/// How Deploy's sidebar lists what's deployed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeployList {
+    pub group: Option<Grouping>,
+    pub worst_first: bool,
+    pub only_problems: bool,
+    /// The one project shown, or an empty name for everything without a project.
+    pub project: Option<String>,
+}
+
 pub struct Prefs {
+    pub deploy: DeployList,
     pub look: LookPrefs,
     pub mode: Mode,
     pub system_dark: bool,
@@ -57,6 +81,7 @@ impl gpui::Global for Prefs {}
 impl Prefs {
     pub fn new(look: LookPrefs, mode: Mode, system_dark: bool, on_desktop: bool, store: Store) -> Self {
         Self {
+            deploy: DeployList::default(),
             look,
             mode,
             system_dark,
@@ -75,6 +100,11 @@ impl Prefs {
 
     pub fn with_sidebar(mut self, saved: Option<&str>) -> Self {
         self.sidebars = saved.and_then(|w| serde_json::from_str(w).ok()).unwrap_or_default();
+        self
+    }
+
+    pub fn with_deploy(mut self, saved: Option<&str>) -> Self {
+        self.deploy = saved.and_then(|list| serde_json::from_str(list).ok()).unwrap_or_default();
         self
     }
 
@@ -194,6 +224,17 @@ pub fn set_sidebar(app: &str, width: f32, save: bool, cx: &mut App) {
     prefs.sidebars.insert(app.to_owned(), width);
     if save && let Ok(text) = serde_json::to_string(&prefs.sidebars) {
         (prefs.store)(SIDEBAR_KEY, Some(text));
+    }
+}
+
+pub fn set_deploy(change: impl FnOnce(&mut DeployList), cx: &mut App) {
+    if !cx.has_global::<Prefs>() {
+        return;
+    }
+    let prefs = cx.global_mut::<Prefs>();
+    change(&mut prefs.deploy);
+    if let Ok(text) = serde_json::to_string(&prefs.deploy) {
+        (prefs.store)(DEPLOY_KEY, Some(text));
     }
 }
 

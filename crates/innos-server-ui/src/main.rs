@@ -43,6 +43,7 @@ mod web {
         )
         .with_default_accent("graphite")
         .with_sidebar(read(ui::prefs::SIDEBAR_KEY).as_deref())
+        .with_deploy(read(ui::prefs::DEPLOY_KEY).as_deref())
     }
 
     struct Socket {

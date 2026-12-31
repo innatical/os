@@ -394,7 +394,7 @@ async fn may_go_on(node: &Node, service: &str, reads: bool, server: Option<u64>,
     }
     let shared = state.placed.get(service).is_some_and(|on| on.len() > 1);
     // Right after a start, every database counts as open until the other servers have been heard.
-    !shared || (leases.leased(service) && leases.open(service))
+    leases.open(service) && (!shared || leases.leased(service))
 }
 
 #[cfg(test)]

@@ -367,11 +367,7 @@ impl Render for MoveDialog {
                 .map(|s| {
                     (
                         SharedString::from(s.id.clone()),
-                        SharedString::from(if s.primary {
-                            format!("{} · Primary", s.name)
-                        } else {
-                            s.name.clone()
-                        }),
+                        SharedString::from(s.label()),
                     )
                 })
                 .collect(),
@@ -480,7 +476,7 @@ impl AppRow {
         };
         let mut choices: Vec<Server> = servers
             .into_iter()
-            .filter(|s| s.id != from && s.health != "down")
+            .filter(|s| s.id != from && s.health != "down" && !s.witness)
             .collect();
         choices.sort_by_key(|s| !s.primary);
         let to = choices.first().map(|s| s.id.clone());

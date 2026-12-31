@@ -466,9 +466,9 @@ pub(super) async fn keep_listening(cluster: Weak<Cluster>) {
         }
         refused_since = None;
         if ticks.is_multiple_of(10)
-            && let Err(error) = cluster.keep_address().await
+            && let Err(error) = cluster.keep_details().await
         {
-            tracing::warn!(%error, "checking this server's address");
+            tracing::warn!(%error, "checking this server's address and name");
         }
     }
 }

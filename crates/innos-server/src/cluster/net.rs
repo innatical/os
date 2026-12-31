@@ -713,7 +713,7 @@ async fn handle(
         },
         "/forward/address" => match parse(&body) {
             Ok(update) => cluster
-                .set_address(&peer, update)
+                .set_details(&peer, update)
                 .await
                 .map(|()| json(StatusCode::OK, &())),
             Err(response) => return *response,

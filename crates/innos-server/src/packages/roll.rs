@@ -563,6 +563,7 @@ pub async fn overview(server: &Hosted) -> Result<Value> {
                 "name": s.name,
                 "me": s.me,
                 "up": s.health == Health::Up,
+                "witness": s.witness,
                 "report": id.and_then(|id| reports.get(&id)),
                 "outcome": id.and_then(|id| state.outcomes.get(&id)),
             })

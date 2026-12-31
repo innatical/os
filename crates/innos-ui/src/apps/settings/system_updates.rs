@@ -594,7 +594,7 @@ impl Render for SystemPackages {
                                     .child(server.name.clone()),
                             )
                             .child(hint(
-                                [Some(distro), last]
+                                [Some(distro), server.witness.then(|| "Witness".to_owned()), last]
                                     .into_iter()
                                     .flatten()
                                     .filter(|t| !t.is_empty())

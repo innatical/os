@@ -39,7 +39,7 @@ fn heading(title: impl Into<SharedString>, note: impl IntoElement) -> gpui::Div 
         .child(note)
 }
 
-fn tag(text: &'static str, theme: &Theme) -> impl IntoElement {
+pub(crate) fn tag(text: &'static str, theme: &Theme) -> impl IntoElement {
     div()
         .flex_none()
         .px_2()

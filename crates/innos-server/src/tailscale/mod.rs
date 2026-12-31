@@ -183,6 +183,7 @@ struct Loop {
     joined: Option<Instant>,
     join_problem: Option<&'static str>,
     cert: Option<(String, Instant)>,
+    named: Option<String>,
     https: bool,
 }
 
@@ -584,6 +585,9 @@ impl Tailscale {
             status = self.status_in(CONTAINER).await?;
         }
         let mut snapshot = self.read(&status, settings);
+        if snapshot.connected() {
+            self.rename(CONTAINER, &host_label(), &status, &mut state.named).await;
+        }
         if snapshot.connected()
             && let Some(name) = &snapshot.name
         {

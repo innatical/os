@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use openraft::{ChangeMembers, async_runtime::WatchReceiver};
 use serde::{Deserialize, Serialize};
 
-use super::{Cluster, Health, Member, cloud, net::Link, write_error};
+use super::{Cluster, Health, Member, cloud, host_name, net::Link, write_error};
 use crate::store::Hosting as _;
 use innos::{
     error::{AppError, Result},
@@ -34,9 +34,11 @@ pub(super) struct Refusal {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct NewAddress {
+pub(super) struct NewDetails {
     pub id: u64,
     pub address: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 impl Cluster {
@@ -244,7 +246,7 @@ impl Cluster {
         Some(running.shared.borrow().epoch.clone())
     }
 
-    pub(super) async fn keep_address(&self) -> Result<()> {
+    pub(super) async fn keep_details(&self) -> Result<()> {
         let running = self.current().await?;
         let me = running.identity.node;
         let metrics = running.raft.metrics().borrow_watched().clone();
@@ -258,29 +260,28 @@ impl Cluster {
             .or_else(|| membership.nodes().map(|(id, _)| *id).find(|id| *id != me))
             .and_then(|id| membership.get_node(&id))
             .map(|member| member.address.clone());
-        let Some(toward) = toward else {
-            return Ok(());
+        let address = match (&self.advertise, toward) {
+            (_, None) => mine.address.clone(),
+            (Some(address), _) => address.clone(),
+            (None, Some(toward)) => match route_to(&toward).await {
+                Some(ip) => SocketAddr::new(ip, self.listen.port()).to_string(),
+                None => mine.address.clone(),
+            },
         };
-        let address = match &self.advertise {
-            Some(address) => address.clone(),
-            None => {
-                let Some(ip) = route_to(&toward).await else {
-                    return Ok(());
-                };
-                SocketAddr::new(ip, self.listen.port()).to_string()
-            }
-        };
-        if address == mine.address {
+        let name = host_name();
+        if address == mine.address && name == mine.name {
             return Ok(());
         }
         tracing::info!(
             from = mine.address,
             to = address,
-            "this server's address changed"
+            was = mine.name,
+            name,
+            "this server's address or name changed"
         );
-        let update = NewAddress { id: me, address };
+        let update = NewDetails { id: me, address, name: Some(name) };
         if Self::is_leader(&running) {
-            return self.set_address(&mine.fingerprint, update).await;
+            return self.set_details(&mine.fingerprint, update).await;
         }
         if metrics.current_leader.is_some()
             && self
@@ -306,7 +307,7 @@ impl Cluster {
         Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"))
     }
 
-    pub(super) async fn set_address(&self, peer: &str, update: NewAddress) -> Result<()> {
+    pub(super) async fn set_details(&self, peer: &str, update: NewDetails) -> Result<()> {
         let running = self.current().await?;
         if !Self::is_leader(&running) {
             return Err(AppError::Api(StatusCode::SERVICE_UNAVAILABLE, "no_leader"));
@@ -325,7 +326,12 @@ impl Cluster {
         if member.fingerprint != peer || update.address.len() > 255 {
             return Err(AppError::Api(StatusCode::FORBIDDEN, "not_a_member"));
         }
+        let name = update.name.unwrap_or_else(|| member.name.clone());
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_name"));
+        }
         let changed = Member {
+            name,
             address: update.address,
             ..member
         };
@@ -352,4 +358,44 @@ async fn route_to(address: &str) -> Option<std::net::IpAddr> {
     socket.connect(target).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified()).then_some(ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_renamed_server_tells_the_cluster_its_new_name() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::path::PathBuf::from("/tmp").join(format!("innos-rename-{}", &id[..12]));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("edition"), "pro").unwrap();
+        let store = crate::store::open(&dir.join("innos.db")).await.unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = format!("127.0.0.1:{port}");
+        let cluster = Cluster::new(&dir, address.parse().unwrap(), Some(address.clone()));
+        cluster.replicate(&store, None);
+        cluster.create("Docky").await.unwrap();
+
+        let me = cluster.me().await.unwrap();
+        let running = cluster.current().await.unwrap();
+        let fingerprint = running.identity.own_fingerprint().unwrap();
+        let named = async || cluster.view().await.unwrap().unwrap().servers[0].name.clone();
+        let update = |name: Option<&str>| NewDetails {
+            id: me,
+            address: address.clone(),
+            name: name.map(str::to_owned),
+        };
+        cluster.set_details(&fingerprint, update(Some("before"))).await.unwrap();
+        assert_eq!(named().await, "before");
+        cluster.set_details(&fingerprint, update(None)).await.unwrap();
+        assert_eq!(named().await, "before", "older servers don't send a name");
+        assert!(cluster.set_details(&fingerprint, update(Some(""))).await.is_err());
+        assert!(cluster.set_details("someone else", update(Some("after"))).await.is_err());
+
+        cluster.keep_details().await.unwrap();
+        assert_eq!(named().await, host_name());
+        cluster.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

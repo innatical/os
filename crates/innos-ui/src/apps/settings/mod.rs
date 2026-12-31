@@ -56,6 +56,7 @@ use permissions::Permissions;
 use pointer::Pointer;
 use power::Power;
 use servers::Servers;
+pub(crate) use servers::tag;
 use sound::Sound;
 use updates::Updates;
 

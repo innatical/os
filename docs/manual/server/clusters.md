@@ -28,6 +28,16 @@ If the first server can't reach the new one, the same dialog has a command to ru
 
 Servers talk to each other on port 8091, so keep them on the same network or join them with a VPN.
 
+## Renaming a server
+
+A server is called by its hostname. Change it on that server, and the cluster and [Tailscale](tailscale.md) use the new name within a minute:
+
+```sh
+sudo hostnamectl set-hostname tower
+```
+
+Its tailnet address changes too, so update anything that connects to the old one. If a [deploy file](deploy-file.md#choosing-a-server) puts services on it by name, change the name there as well.
+
 ## The primary
 
 If one server is much better than the others, make it the **primary**. The cluster prefers it as its leader and for database writes. You don't need one if they're all alike.

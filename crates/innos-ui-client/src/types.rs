@@ -546,6 +546,18 @@ pub struct Server {
     pub host: Option<String>,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default)]
+    pub witness: bool,
+}
+
+impl Server {
+    pub fn label(&self) -> String {
+        match (self.primary, self.witness) {
+            (true, _) => format!("{} · Primary", self.name),
+            (_, true) => format!("{} · Witness", self.name),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -714,6 +726,8 @@ pub struct SystemServer {
     pub me: bool,
     #[serde(default)]
     pub up: bool,
+    #[serde(default)]
+    pub witness: bool,
     pub report: Option<PackagesReport>,
     #[serde(default)]
     pub outcome: Option<PackagesOutcome>,

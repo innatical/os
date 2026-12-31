@@ -368,11 +368,7 @@ impl Terminal {
         }
         let mut nav = Vec::new();
         for (index, server) in servers.iter().enumerate() {
-            let label: SharedString = if server.primary {
-                format!("{} · Primary", server.name).into()
-            } else {
-                server.name.clone().into()
-            };
+            let label = SharedString::from(server.label());
             let down = server.health == "down" && !server.me;
             let add = (!down).then(|| {
                 let node = Some(server.id.clone());

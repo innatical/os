@@ -10,7 +10,7 @@ use gpui::{
 use crate::{
     data,
     select::Select,
-    apps::sidebar::{self, nav_item, split_with},
+    apps::{settings::tag, sidebar::{self, nav_item, split_with}},
     chart::{Chart, OnHover, Series},
     color::Color,
     errors::error_text,
@@ -474,11 +474,19 @@ impl Stats {
                         .whitespace_nowrap()
                         .child(
                             div()
+                                .flex()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(machine.server.name.clone()),
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(machine.server.name.clone()),
+                                )
+                                .children(machine.server.witness.then(|| tag("Witness", theme))),
                         )
                         .child(
                             div()

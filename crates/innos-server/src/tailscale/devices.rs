@@ -415,7 +415,7 @@ impl Tailscale {
                 });
             }
         }
-        self.rename(&container, hostname, &status, held).await;
+        self.rename(&container, hostname, &status, &mut held.named).await;
         self.persist(service, &dir, held).await;
         let Some(host) = status.dns_name() else {
             return Ok(Device::default());
@@ -431,11 +431,11 @@ impl Tailscale {
         })
     }
 
-    async fn rename(&self, container: &str, hostname: &str, status: &Status, held: &mut Held) {
-        if held.named.as_deref() == Some(hostname) {
+    pub(super) async fn rename(&self, container: &str, hostname: &str, status: &Status, named: &mut Option<String>) {
+        if named.as_deref() == Some(hostname) {
             return;
         }
-        held.named = Some(hostname.to_owned());
+        *named = Some(hostname.to_owned());
         if status
             .me
             .as_ref()

@@ -13,7 +13,7 @@ from pathlib import Path
 from shlex import quote
 
 from bed import PASSWORD, PYTHON, check, docker, until
-from suites._shared import client, suite, web
+from suites._shared import ask, client, suite, web
 
 CURL = "curlimages/curl:8.16.0"
 PEBBLE = "ghcr.io/letsencrypt/pebble:2.8.0"
@@ -186,7 +186,7 @@ def redirects(b):
         for name in ("stranger.example.test", address(entry)):
             out = docker("run", "--rm", "--network", b.network, CURL, "-skv", "--max-time", "5", "--resolve", f"stranger.example.test:80:{address(entry)}",
                          "--resolve", f"stranger.example.test:443:{address(entry)}", f"{scheme}://{name}/", check=False)
-            check("Connected to" in out.stderr, f"{scheme}://{name} wasn't reached: {out.stderr}")
+            check("Connected to" in out.stderr or "Established connection to" in out.stderr,f"{scheme}://{name} wasn't reached: {out.stderr}")
             check("< HTTP" not in out.stderr and "alert" not in out.stderr, f"{scheme}://{name} got an answer: {out.stderr}")
 
 
@@ -212,7 +212,7 @@ def only_cloudflare(b):
 @scenario("services can't reach the servers' own ports, only each other")
 def server_ports(b):
     b.deploy(web(copies=len(b.workers)) + client(copies=len(b.workers)))
-    ask(b, "client", "http://web:8080", want="hello")
+    ask(b, "client", "http://web.innos:8080/", want="hello")
     opens = lambda ip, port: f"nc -z -w 3 {ip} {port} && echo open || echo closed"
     for server in b.where("client"):
         gateway = server.inside("client", "ip route | awk '/default/ { print $3 }'").strip()
@@ -222,7 +222,7 @@ def server_ports(b):
             for ip in targets:
                 until(f"{ip}:{port} to be closed to services on {server.name}",
                       lambda: server.inside("client", opens(ip, port)).split() == ["closed"], 45)
-        check("hello" in server.inside("client", "wget -qO- -T 5 http://web:8080"), f"services on {server.name} can't reach each other")
+        check("hello" in server.inside("client", "wget -qO- -T 5 http://web.innos:8080/"), f"services on {server.name} can't reach each other")
 
 
 def echo(domain="echo.example.test"):

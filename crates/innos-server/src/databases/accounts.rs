@@ -279,9 +279,10 @@ fn postgres(wanted: &Wanted, found: &Inventory) -> String {
                  ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET default_transaction_read_only;\n"
             )),
             Access::Read => sql.push_str(&format!(
-                "REVOKE \"{d}\" FROM \"{l}\";\n\
+                "{revoke}\
                  ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET role;\n\
-                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" SET default_transaction_read_only = on;\n"
+                 ALTER ROLE \"{l}\" IN DATABASE \"{d}\" SET default_transaction_read_only = on;\n",
+                revoke = revoke_membership(&d, &l)
             )),
         }
     }
@@ -317,6 +318,14 @@ fn postgres(wanted: &Wanted, found: &Inventory) -> String {
         sql.push_str("\\connect app\n");
     }
     sql
+}
+
+fn revoke_membership(d: &str, l: &str) -> String {
+    format!(
+        "SELECT format('REVOKE %I FROM %I', '{d}', '{l}') WHERE EXISTS (SELECT FROM pg_auth_members m \
+         JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
+         WHERE r.rolname = '{d}' AND u.rolname = '{l}')\\gexec\n"
+    )
 }
 
 fn hidden_grants(d: &str, l: &str, rules: &Rules) -> String {
@@ -380,7 +389,8 @@ fn leave(name: &str, database: &str, found: &Inventory, gone: bool) -> String {
              \\connect app\n\
              ALTER ROLE \"{l}\" IN DATABASE \"{d}\" RESET ALL;\n\
              REVOKE ALL ON DATABASE \"{d}\" FROM \"{l}\";\n\
-             REVOKE \"{d}\" FROM \"{l}\";\n"
+             {revoke}",
+            revoke = revoke_membership(&d, &l)
         ));
     }
     if !gone {
@@ -550,6 +560,8 @@ mod tests {
         assert!(sql.contains("ALTER ROLE \"shop\" WITH NOLOGIN"));
         assert!(!sql.contains("ALTER ROLE \"billing\" WITH NOLOGIN"));
         assert!(sql.contains("GRANT \"shop\" TO \"api\""));
+        assert!(sql.contains("SELECT format('REVOKE %I FROM %I', 'shop', 'reports') WHERE EXISTS"));
+        assert!(!sql.contains("REVOKE \"shop\" FROM"));
         assert!(sql.contains("ALTER ROLE \"api\" IN DATABASE \"shop\" SET role = 'shop'"));
         assert!(sql.contains("COMMENT ON ROLE \"reports\" IS 'innos login shop read'"));
         assert!(

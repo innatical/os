@@ -1506,21 +1506,39 @@ impl Database {
         match self.engine {
             Engine::Mysql => format!(
                 "cur=$({MYSQL} -e 'SHOW BINARY LOG STATUS' | awk '{{print $1}}'); [ -n \"$cur\" ] || exit 0; \
-                 cd {MYSQL_DATA} && for f in $(sed 's|^\\./||' binlog.index); do \
-                 [ \"$f\" = \"$cur\" ] && continue; [ -f \"$f\" ] && echo \"$f $(stat -c %Y \"$f\")\"; done; true"
+                 cd {MYSQL_DATA} && stat -c '%n %Y' $(sed 's|^\\./||' binlog.index) 2>/dev/null \
+                 | awk -v cur=\"$cur\" '$1 != cur'; true"
             ),
             _ => format!(
-                "cd {ARCHIVE} 2>/dev/null || exit 0; now=$(date +%s); for f in *; do [ -s \"$f\" ] || continue; \
-                 m=$(stat -c %Y \"$f\"); [ $((now - m)) -ge 10 ] && echo \"$f $m\"; done; true"
+                "cd {ARCHIVE} 2>/dev/null || exit 0; stat -c '%s %n %Y' * 2>/dev/null \
+                 | awk -v now=\"$(date +%s)\" '$1 > 0 && now - $3 >= 10 {{ print $2, $3 }}'; true"
             ),
         }
     }
 
-    pub fn read_log_script(&self, file: &str) -> String {
-        match self.engine {
-            Engine::Mysql => format!("cat '{MYSQL_DATA}/{file}'"),
-            _ => format!("{UNPACK} '{ARCHIVE}/{file}'"),
+    /// The database's identity on the first line, then its closed logs.
+    pub fn identified_logs_script(&self) -> Option<String> {
+        (self.engine == Engine::Postgres).then(|| {
+            format!(
+                "id=$({}) && [ -n \"$id\" ] || exit 1; echo \"$id\"; {}",
+                self.identity_script().unwrap_or_default(),
+                self.closed_logs_script()
+            )
+        })
+    }
+
+    /// Postgres logs come out as they were archived, after checking that they unpack to `size` bytes.
+    pub fn read_log_script(&self, file: &str, size: Option<usize>) -> String {
+        if self.engine == Engine::Mysql {
+            return format!("cat '{MYSQL_DATA}/{file}'");
         }
+        let whole = match size {
+            Some(size) => format!("[ \"$({{ {UNPACK} \"$f\" || echo damaged; }} | wc -c)\" -eq {size} ]"),
+            None => format!("{UNPACK} \"$f\" >/dev/null"),
+        };
+        format!(
+            "f='{ARCHIVE}/{file}'; {whole} || {{ echo 'the saved change log {file} is damaged' >&2; exit 1; }}; cat \"$f\""
+        )
     }
 
     pub fn keep_archive_script(&self) -> String {
@@ -2198,7 +2216,11 @@ mod tests {
         assert!(pg.rewind_script(0, None).contains("zstd -dqcf /var/lib/postgresql/archive/%f > %p"));
         assert!(pg.rewind_script(0, Some((3, true))).contains("recovery_target_time ="));
         assert!(!pg.rewind_script(0, Some((3, false))).contains("recovery_target_time ="));
-        assert_eq!(pg.read_log_script("a"), "zstd -dqcf '/var/lib/postgresql/archive/a'");
+        let segment = pg.read_log_script("a", Some(WAL_SEGMENT));
+        assert!(segment.starts_with("f='/var/lib/postgresql/archive/a'; "));
+        assert!(segment.contains("wc -c)\" -eq 16777216 ]") && segment.ends_with("cat \"$f\""));
+        assert!(!pg.read_log_script("a.history", None).contains("wc -c"));
+        assert!(!pg.closed_logs_script().contains("for f in"));
         let crate::databases::Seed::Stopped(seed) = pg.follow_script("main.innos", 7) else {
             panic!("postgres seeds while stopped");
         };

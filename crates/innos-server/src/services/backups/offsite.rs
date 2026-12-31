@@ -23,6 +23,7 @@ const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 const GRACE: u64 = DAY;
 const SENT_BY: u64 = 10 * 60;
+const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RemoteBackup {
@@ -61,6 +62,25 @@ fn gunzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
     GzDecoder::new(data).read_to_end(&mut raw)?;
     Ok(raw)
+}
+
+fn pack_log(log: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if log.starts_with(&ZSTD) { Ok(log) } else { gz(&log) }
+}
+
+/// Leaves zstd as it is, because the restore script unpacks it.
+fn unpack_log(packed: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if packed.starts_with(&ZSTD) { Ok(packed) } else { gunzip(&packed) }
+}
+
+fn plain_identity(out: &[u8]) -> Option<String> {
+    let identity = String::from_utf8_lossy(out).trim().to_owned();
+    (!identity.is_empty() && identity.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(identity)
+}
+
+fn identified(out: &[u8]) -> Option<(String, Vec<u8>)> {
+    let end = out.iter().position(|b| *b == b'\n')?;
+    Some((plain_identity(&out[..end])?, out[end + 1..].to_vec()))
 }
 
 fn offsite_kind(kind: Kind) -> bool {
@@ -442,16 +462,27 @@ impl Services {
                 }
                 continue;
             }
-            let Some(identity) = self.database_identity(&service.name, &database).await else {
-                continue;
-            };
-            self.flush_when_written(&service.name, &database, positions)
-                .await;
-            let Ok(listing) = self
-                .database_exec(&service.name, &database.closed_logs_script())
-                .await
-            else {
-                continue;
+            let (identity, listing) = if let Some(script) = database.identified_logs_script() {
+                let Ok(out) = self.database_exec(&service.name, &script).await else {
+                    continue;
+                };
+                let Some(found) = identified(&out) else {
+                    continue;
+                };
+                found
+            } else {
+                let Some(identity) = self.database_identity(&service.name, &database).await else {
+                    continue;
+                };
+                self.flush_when_written(&service.name, &database, positions)
+                    .await;
+                let Ok(listing) = self
+                    .database_exec(&service.name, &database.closed_logs_script())
+                    .await
+                else {
+                    continue;
+                };
+                (identity, listing)
             };
             match self.ship_files(remote, &service.name, &database, &identity, &listing).await {
                 Ok(any) => shipped_any |= any,
@@ -547,14 +578,15 @@ impl Services {
         for (file, written) in fresh {
             let key = remote.log(&folder, service, identity, &file, written);
             let sent = async {
-                let raw = self
-                    .database_exec(service, &database.read_log_script(&file))
+                let size = segment(&file).map(|_| crate::databases::WAL_SEGMENT);
+                let read = self
+                    .database_exec(service, &database.read_log_script(&file, size))
                     .await
                     .map_err(|e| e.to_string())?;
-                if segment(&file).is_some() && raw.len() != crate::databases::WAL_SEGMENT {
-                    return Err(format!("the saved change log {file} is damaged"));
-                }
-                let packed = gz(&raw).map_err(|e| e.to_string())?;
+                let packed = tokio::task::spawn_blocking(move || pack_log(read))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
                 remote.put_sealed(&key, &packed).await
             }
             .await;
@@ -588,8 +620,7 @@ impl Services {
 
     pub(super) async fn database_identity(&self, service: &str, database: &Database) -> Option<String> {
         let out = self.database_exec(service, &database.identity_script()?).await.ok()?;
-        let identity = String::from_utf8_lossy(&out).trim().to_owned();
-        (!identity.is_empty() && identity.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(identity)
+        plain_identity(&out)
     }
 
     async fn flush_when_written(
@@ -903,9 +934,8 @@ impl Services {
                             .ok_or_else(|| {
                                 crate::failed::compose("a log went missing from the bucket".into())
                             })?;
-                        let raw = gunzip(&packed)?;
                         let path = dir.join(&log.file);
-                        fs::write(&path, raw).await?;
+                        fs::write(&path, unpack_log(packed)?).await?;
                         let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(log.modified);
                         std::fs::File::options().write(true).open(&path)?.set_modified(when)?;
                         Ok::<_, AppError>(())
@@ -941,6 +971,26 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_logs_travel_as_they_are_and_older_uploads_still_open() {
+        let archived = [&ZSTD[..], b"frame"].concat();
+        assert_eq!(pack_log(archived.clone()).unwrap(), archived);
+        assert_eq!(unpack_log(archived.clone()).unwrap(), archived);
+        let plain = b"\xfebin events".to_vec();
+        let packed = pack_log(plain.clone()).unwrap();
+        assert_ne!(packed, plain);
+        assert_eq!(unpack_log(packed).unwrap(), plain);
+    }
+
+    #[test]
+    fn reads_the_identity_before_the_logs() {
+        assert_eq!(identified(b"74123\na 1\nb 2\n"), Some(("74123".into(), b"a 1\nb 2\n".to_vec())));
+        assert_eq!(identified(b"74123\n"), Some(("74123".into(), Vec::new())));
+        assert_eq!(identified(b"\na 1\n"), None);
+        assert_eq!(identified(b"a 1\nb 2\n"), None);
+        assert_eq!(identified(b""), None);
+    }
 
     #[test]
     fn a_log_keeps_the_time_it_was_written() {

@@ -1206,13 +1206,12 @@ impl Services {
         if database.engine != crate::databases::Engine::Postgres {
             return Ok(());
         }
-        if let Some(script) = database.forget_older_script() {
-            self.database_exec(name, &script).await?;
-        }
-        let Some(measure) = database.measured_logs_script() else {
+        let (Some(forget), Some(measure)) = (database.forget_older_script(), database.measured_logs_script()) else {
             return Ok(());
         };
-        let measured = self.database_exec(name, &measure).await?;
+        let measured = self
+            .database_exec(name, &format!("{forget} || exit 1; {measure}"))
+            .await?;
         let measured = String::from_utf8_lossy(&measured);
         let in_bucket = policy.offsite && self.backup_target().await?.is_some();
         let sent = if in_bucket {

@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       suites:
-        description: '"changed" for what changed or failed since it last passed, "all", or suites like "loss:five databases"'
+        description: '"changed" for what changed or failed since it last passed, "all", or suites like "install loss:five databases"'
         required: false
         default: changed
 
@@ -65,7 +65,7 @@ jobs:
 
   image:
     needs: plan
-    if: needs.plan.outputs.areas != '{}'
+    if: needs.plan.outputs.areas != '{}' || contains(inputs.suites, 'install')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -244,7 +244,7 @@ jobs:
 
   install:
     needs: image
-    if: inputs.suites == '' || inputs.suites == 'all'
+    if: inputs.suites == '' || inputs.suites == 'all' || contains(inputs.suites, 'install')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

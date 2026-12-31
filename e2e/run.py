@@ -85,6 +85,8 @@ def choose(wanted, quick=False):
     for want in wanted or ["all"]:
         if want == "all":
             found = every
+        elif want == "install":
+            continue
         elif want.split("=")[0] == "changed":
             found = affected(every, plan(quick=True), want.partition("=")[2])
         else:

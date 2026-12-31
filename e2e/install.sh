@@ -60,6 +60,8 @@ box=$(sudo docker ps -q --filter label=com.docker.compose.project=innos-web)
 sudo docker exec "$box" sh -c 'echo kept > /data/x'
 heard() { sudo docker exec "$box" cat /tmp/heard; }
 hears_more_than() { [ "$(heard | wc -l)" -gt "$1" ]; }
+answers() { sudo docker exec "$box" sh -c 'echo hello | timeout 5 nc echo.innos 9000' | grep -q hello; }
+until_ok "one service to find another" 60 answers
 sudo docker exec -d "$box" sh -c '(n=0; while :; do n=$((n+1)); echo $n; sleep 0.1; done) | nc echo.innos 9000 >/tmp/heard; echo closed >>/tmp/heard'
 until_ok "one service to reach another" 60 hears_more_than 5
 

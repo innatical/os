@@ -769,7 +769,7 @@ async fn asked_for(socket: &TcpStream) -> Option<String> {
     }
 }
 
-async fn pass_on(server: &Hosted, front: &Front, route: &Route, mut socket: TcpStream, client: SocketAddr) {
+async fn pass_on(server: &Hosted, front: &Front, route: &Route, socket: TcpStream, client: SocketAddr) {
     let service = &route.service;
     let (Some(port), true) = (route.port, front.door.lets_in(service, client.ip())) else {
         return;
@@ -781,7 +781,7 @@ async fn pass_on(server: &Hosted, front: &Front, route: &Route, mut socket: TcpS
     crate::public::keep_open(&socket);
     front.hit(service, Instant::now());
     let turn = front.turn(service);
-    if let Err(error) = mesh::pass(server, service, port, &mut socket, &turn, &first).await {
+    if let Err(error) = mesh::pass(server, service, port, socket, &turn, &first).await {
         tracing::debug!(%error, service, "a connection with its own encryption");
     }
 }

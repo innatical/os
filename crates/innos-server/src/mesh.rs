@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
     sync::{
@@ -12,6 +13,7 @@ use crate::{
     alerts::{Raise, Severity},
     databases::{Engine, READS, read_name},
     deploy::Reading,
+    handover::{Carrying, Link, Local},
     node::{Hosted, Node},
 };
 use hyper_util::rt::TokioIo;
@@ -36,6 +38,7 @@ const UNREADABLE: &str = "deploy-file";
 const UNREADABLE_FOR: Duration = Duration::from_secs(30);
 const UDP_QUIET: u64 = 60;
 const UDP_CALLERS: usize = 512;
+const STUB_KNOWN: Duration = Duration::from_secs(10);
 const STUB: &str = "innos-mesh-";
 const API: &str = crate::deploy::api::HOST;
 const API_PORT: u16 = 80;
@@ -150,8 +153,9 @@ fn same_names(have: &BTreeSet<String>, wanted: &BTreeSet<String>) -> bool {
 pub async fn keep_meshed(server: Node) {
     let mut mesh = Mesh::default();
     loop {
-        if let Err(error) = mesh.tick(&server).await {
-            tracing::warn!(%error, "keeping the service network");
+        match mesh.tick(&server).await {
+            Ok(()) => server.services.handover.forget_listeners(),
+            Err(error) => tracing::warn!(%error, "keeping the service network"),
         }
         server.services.meshed.send_modify(|rounds| *rounds += 1);
         sleep(EVERY).await;
@@ -281,6 +285,9 @@ impl Mesh {
                 && !listening.task.is_finished()
                 && ports.is_some_and(|ports| ports.contains(port))
         });
+        if server.services.handover.is_stopping() {
+            return Ok(());
+        }
         let mut before = HashMap::new();
         for service in wanted.keys().filter(|service| stubs.contains_key(*service)) {
             if !self.listening.keys().any(|(listening, ..)| listening == service) {
@@ -311,7 +318,11 @@ impl Mesh {
                 if self.listening.contains_key(&key) {
                     continue;
                 }
-                let listener = listen(gateway, had(service, *port, false)).await?;
+                let had = had(service, *port, false);
+                let listener = match had.and_then(|had| server.services.handover.listener((gateway, *had).into())) {
+                    Some(listener) => listener,
+                    None => listen(gateway, had).await?,
+                };
                 let local = listener.local_addr()?.port();
                 let task = tokio::spawn(accept(
                     server.clone(),
@@ -505,6 +516,20 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Right after a start, the stubs' addresses aren't known yet.
+async fn from_stub(stubs: &Stubs, service: &str, from: IpAddr) -> bool {
+    let known = async {
+        loop {
+            let stub = stubs.lock().unwrap().get(service).copied();
+            match stub {
+                Some(stub) => return stub == from,
+                None => sleep(HELD_RETRY).await,
+            }
+        }
+    };
+    timeout(STUB_KNOWN, known).await.unwrap_or(false)
+}
+
 async fn accept(
     server: Node,
     listener: TcpListener,
@@ -513,19 +538,27 @@ async fn accept(
     turn: Arc<AtomicUsize>,
     stubs: Stubs,
 ) {
-    let service = route.name.clone();
+    let mut stopping = server.services.handover.stopping();
     loop {
-        let Ok((socket, peer)) = listener.accept().await else {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = stopping.wait() => {
+                server.services.handover.hold_listener(listener);
+                return;
+            }
+        };
+        let Ok((socket, peer)) = accepted else {
             continue;
         };
-        if stubs.lock().unwrap().get(&service) != Some(&peer.ip()) {
-            tracing::debug!(service, %peer, "refused a connection that didn't come from the service's stub");
-            continue;
-        }
         let server = server.clone();
         let route = route.clone();
         let turn = turn.clone();
+        let stubs = stubs.clone();
         tokio::spawn(async move {
+            if !from_stub(&stubs, &route.name, peer.ip()).await {
+                tracing::debug!(service = route.name, %peer, "refused a connection that didn't come from the service's stub");
+                return;
+            }
             let carried = match route.api {
                 true => crate::service_api::serve(&server, peer, socket).await,
                 false => carry(&server, &route, port, socket, &turn).await,
@@ -537,8 +570,15 @@ async fn accept(
     }
 }
 
-pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
 
 pub async fn open(
     server: &Hosted,
@@ -592,7 +632,7 @@ async fn open_any(
             continue;
         }
         match cluster.mesh_dial(server_id, service, port).await {
-            Ok(upgraded) => return Ok(Box::new(TokioIo::new(upgraded))),
+            Ok(upgraded) => return Ok(Link::over(upgraded, Some(server_id))),
             Err(error) => tracing::debug!(%error, service, server = server_id, "trying another copy"),
         }
     }
@@ -699,14 +739,14 @@ pub async fn pass(
     server: &Hosted,
     service: &str,
     port: u16,
-    socket: &mut TcpStream,
+    socket: TcpStream,
     turn: &AtomicUsize,
     first: &[u8],
 ) -> Result<()> {
     let round = server.services.round(service);
     let mut upstream = open(server, service, port, turn, false).await?;
     upstream.write_all(first).await?;
-    server.services.carry(service, round, socket, &mut upstream).await
+    server.services.carry(service, false, round, Carrying::new(Box::new(socket), upstream)).await
 }
 
 fn in_turn(
@@ -785,7 +825,7 @@ async fn open_on(
         return local(services, service, port).await;
     }
     let upgraded = cluster.mesh_dial(server_id, service, port).await?;
-    Ok(Box::new(TokioIo::new(upgraded)))
+    Ok(Link::over(upgraded, Some(server_id)))
 }
 
 async fn local(
@@ -800,7 +840,7 @@ async fn local(
         )));
     }
     let local = connect(services, service, port).await?;
-    Ok(Box::new(services.leases.guard(service, local)))
+    Ok(Box::new(Local::new(&services.leases, service, local)?))
 }
 
 async fn connect(
@@ -831,18 +871,13 @@ pub(crate) async fn may_read(
     writer != me && !cluster.unreachable(writer) && services.follows(service).await
 }
 
-pub(crate) async fn carry_reads<A, B>(
+pub(crate) async fn carry_reads(
     cluster: &crate::cluster::Cluster,
     services: &crate::services::Services,
     service: &str,
     round: Option<u64>,
-    a: &mut A,
-    b: &mut B,
-) -> Result<()>
-where
-    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
-    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
-{
+    carrying: Carrying,
+) -> Result<()> {
     let stopped = async {
         loop {
             sleep(READS_CHECKED).await;
@@ -851,9 +886,8 @@ where
             }
         }
     };
-    let key = crate::services::reads(service);
     tokio::select! {
-        done = services.carry(&key, round, a, b) => done,
+        done = services.carry(service, true, round, carrying) => done,
         () = stopped => Ok(()),
     }
 }
@@ -890,7 +924,7 @@ async fn open_standby(server: &Hosted, service: &str, port: u16, turn: &AtomicUs
         let dialed = server.cluster.mesh_dial_reads(id, service, port);
         match timeout(READS_OPEN, dialed).await {
             Ok(Ok(upgraded)) => {
-                return Some(Standby::Elsewhere(Box::new(TokioIo::new(upgraded))));
+                return Some(Standby::Elsewhere(Link::over(upgraded, Some(id))));
             }
             Ok(Err(error)) => tracing::debug!(%error, service, server = id, "reading from the writer"),
             Err(_) => tracing::debug!(service, server = id, "the standby didn't answer in time"),
@@ -903,27 +937,26 @@ async fn carry(
     server: &Hosted,
     route: &Route,
     port: u16,
-    mut socket: TcpStream,
+    socket: TcpStream,
     turn: &AtomicUsize,
 ) -> Result<()> {
     let service = route.service.as_str();
     if route.reads() {
-        let key = crate::services::reads(service);
-        let round = server.services.round(&key);
+        let round = server.services.round(&crate::services::reads(service));
         match open_standby(server, service, port, turn).await {
-            Some(Standby::Here(mut upstream)) => {
-                let (cluster, services) = (&server.cluster, &server.services);
-                return carry_reads(cluster, services, service, round, &mut socket, &mut upstream).await;
+            Some(Standby::Here(upstream)) => {
+                let carrying = Carrying::new(Box::new(socket), Box::new(upstream));
+                return carry_reads(&server.cluster, &server.services, service, round, carrying).await;
             }
-            Some(Standby::Elsewhere(mut upstream)) => {
-                return server.services.carry(&key, round, &mut socket, &mut upstream).await;
+            Some(Standby::Elsewhere(upstream)) => {
+                return server.services.carry(service, true, round, Carrying::new(Box::new(socket), upstream)).await;
             }
             None => {}
         }
     }
     let round = server.services.round(service);
     let held = std::time::Instant::now() + crate::lease::HOLD;
-    let mut upstream = loop {
+    let upstream = loop {
         match open(server, service, port, turn, true).await {
             Ok(upstream) => break upstream,
             Err(error) => {
@@ -941,7 +974,7 @@ async fn carry(
     };
     server
         .services
-        .carry(service, round, &mut socket, &mut upstream)
+        .carry(service, false, round, Carrying::new(Box::new(socket), upstream))
         .await
 }
 

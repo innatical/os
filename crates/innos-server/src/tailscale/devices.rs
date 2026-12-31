@@ -684,7 +684,7 @@ impl Tailscale {
         let task = tokio::spawn(async move {
             let turn = Arc::new(AtomicUsize::new(0));
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
+                let Ok((socket, _)) = listener.accept().await else {
                     sleep(Duration::from_millis(50)).await;
                     continue;
                 };
@@ -697,12 +697,11 @@ impl Tailscale {
                 tokio::spawn(async move {
                     let round = services.round(&name);
                     let carried = async {
-                        let mut upstream =
+                        let upstream =
                             crate::mesh::open_with(&cluster, &services, &name, port, &turn, false)
                                 .await?;
-                        services
-                            .carry(&name, round, &mut socket, &mut upstream)
-                            .await
+                        let carrying = crate::handover::Carrying::new(Box::new(socket), upstream);
+                        services.carry(&name, false, round, carrying).await
                     };
                     if let Err(error) = carried.await {
                         tracing::debug!(%error, service = name, "a tailnet connection");

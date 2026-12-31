@@ -38,9 +38,9 @@ pub(crate) const EOF: &str = r#"{"eof":true}"#;
 const HANG_UP: Duration = Duration::from_secs(5);
 const CHUNK: usize = 32 * 1024;
 const STDOUT: u8 = 1;
-const STDERR: u8 = 2;
+pub(crate) const STDERR: u8 = 2;
 
-type Attached = TokioIo<hyper::upgrade::Upgraded>;
+pub(crate) type Attached = TokioIo<hyper::upgrade::Upgraded>;
 
 /// Someone's one-time ticket. A cookie alone would let another website open a session.
 pub struct Operator(pub(crate) Caller);
@@ -159,24 +159,7 @@ async fn begin(
     let terminal = wanted.terminal.is_some();
     let env: Vec<String> = wanted.terminal.iter().map(|t| format!("TERM={t}")).collect();
     let socket = &state.docker.socket;
-    let made = call(
-        socket,
-        Method::POST,
-        &format!("/containers/{}/exec", wanted.container),
-        Some(json!({
-            "AttachStdin": true,
-            "AttachStdout": true,
-            "AttachStderr": true,
-            "Tty": terminal,
-            "Env": env,
-            "Cmd": wanted.command,
-        })),
-    )
-    .await?;
-    let id = made["Id"]
-        .as_str()
-        .ok_or_else(|| crate::failed::docker("no session was made".into()))?
-        .to_owned();
+    let id = make(socket, &wanted.container, &wanted.command, &env, terminal).await?;
     tracing::info!(
         person = who.user.username,
         service = wanted.service,
@@ -316,7 +299,7 @@ impl Session {
 }
 
 /// The next output, after a byte for which stream it's from. Without a terminal, Docker puts a header on each piece.
-async fn next_chunk(output: &mut (impl AsyncRead + Unpin), terminal: bool) -> Option<Vec<u8>> {
+pub(crate) async fn next_chunk(output: &mut (impl AsyncRead + Unpin), terminal: bool) -> Option<Vec<u8>> {
     if terminal {
         let mut chunk = vec![STDOUT; CHUNK];
         let read = output.read(&mut chunk[1..]).await.ok().filter(|n| *n > 0)?;
@@ -378,7 +361,27 @@ async fn call(socket: &Path, method: Method, path: &str, body: Option<Value>) ->
     Ok(serde_json::from_slice(&body).unwrap_or_default())
 }
 
-async fn attach(socket: &Path, id: &str, terminal: bool) -> Result<Attached> {
+pub(crate) async fn make(
+    socket: &Path,
+    container: &str,
+    command: &[String],
+    env: &[String],
+    terminal: bool,
+) -> Result<String> {
+    let wanted = json!({
+        "AttachStdin": true,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": terminal,
+        "Env": env,
+        "Cmd": command,
+    });
+    let made = call(socket, Method::POST, &format!("/containers/{container}/exec"), Some(wanted)).await?;
+    let id = made["Id"].as_str().ok_or_else(|| failed("no session was made"))?;
+    Ok(id.to_owned())
+}
+
+pub(crate) async fn attach(socket: &Path, id: &str, terminal: bool) -> Result<Attached> {
     let body = json!({ "Detach": false, "Tty": terminal }).to_string();
     let path = format!("/exec/{id}/start");
     let request = ask(Method::POST, &path)

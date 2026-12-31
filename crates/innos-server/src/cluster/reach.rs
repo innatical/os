@@ -16,7 +16,10 @@ use openraft::async_runtime::WatchReceiver;
 use rustls::ClientConfig;
 
 use super::{Cluster, identity, net};
-use crate::{services::{Services, Target}};
+use crate::{
+    handover::{Carrying, Link, Local},
+    services::{Services, Target},
+};
 use innos::error::{AppError, Result};
 
 const FRESH: Duration = Duration::from_secs(5);
@@ -268,13 +271,15 @@ impl Cluster {
             let Ok(upgraded) = upgrade.await else {
                 return;
             };
-            let mut upgraded = hyper_util::rt::TokioIo::new(upgraded);
+            let caller = Link::over(upgraded, None);
             let _ = if reads {
-                let mut socket = socket;
-                crate::mesh::carry_reads(&cluster, &services, &service, round, &mut upgraded, &mut socket).await
+                let carrying = Carrying::new(caller, Box::new(socket));
+                crate::mesh::carry_reads(&cluster, &services, &service, round, carrying).await
             } else {
-                let mut socket = services.leases.guard(&service, socket);
-                services.carry(&service, round, &mut upgraded, &mut socket).await
+                let Ok(upstream) = Local::new(&services.leases, &service, socket) else {
+                    return;
+                };
+                services.carry(&service, false, round, Carrying::new(caller, Box::new(upstream))).await
             };
         });
         let mut response = switching();

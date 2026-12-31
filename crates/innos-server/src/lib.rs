@@ -27,6 +27,7 @@ pub mod fence;
 pub mod forward;
 pub mod gate;
 pub mod github;
+pub mod handover;
 pub mod identity;
 pub mod inject;
 pub mod jar;

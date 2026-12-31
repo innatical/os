@@ -599,60 +599,96 @@ const MYSQL_ROOT: &str = r#"root=$(printf '%s' "$MYSQL_ROOT_PASSWORD" | sed 's/\
 const PSQL: &str = "psql -U app -d app -h /var/run/postgresql -AtX -F '|'";
 
 impl Database {
-    pub fn stats_script(&self) -> String {
+    /// Starts a session that answers questions from its input until that closes.
+    pub fn session(&self) -> Vec<String> {
+        let command = match self.engine {
+            Engine::Postgres => format!("exec {PSQL} -q -v ON_ERROR_STOP=1"),
+            Engine::Mysql => format!("exec {MYSQL} --unbuffered"),
+            Engine::Redis => "exec redis-cli".into(),
+        };
+        vec!["sh".into(), "-c".into(), command]
+    }
+
+    /// What to say after a question, and what comes back once it's answered.
+    pub fn end_of_answer(&self, turn: u64) -> (String, String) {
+        let end = format!("innos-end-{turn}");
+        let say = match self.engine {
+            Engine::Postgres | Engine::Mysql => format!("select '{end}';"),
+            Engine::Redis => format!("echo {end}"),
+        };
+        (say, format!("{end}\n"))
+    }
+
+    pub fn measures(&self) -> bool {
+        self.engine != Engine::Redis
+    }
+
+    /// Without `sizes` they're all 0. Measuring looks at every file the database has.
+    pub fn stats_question(&self, sizes: bool) -> String {
         match self.engine {
-            Engine::Postgres => format!(
-                "{PSQL} -c \"select (select sum(pg_database_size(datname)) from pg_database), \
-                 (select count(*) from pg_stat_activity where backend_type = 'client backend'), \
-                 current_setting('max_connections'), \
-                 (select sum(xact_commit + xact_rollback) from pg_stat_database), \
-                 (select sum(blks_hit) from pg_stat_database), (select sum(blks_read) from pg_stat_database)\" \
-                 -c \"select datname, pg_database_size(datname), pg_get_userbyid(datdba) from pg_database \
-                 where not datistemplate order by 1\" \
-                 -c \"select pg_is_in_recovery(), coalesce((select status from pg_stat_wal_receiver limit 1), ''), \
-                 case when not pg_is_in_recovery() or pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() then 0 \
-                 else coalesce(extract(epoch from now() - pg_last_xact_replay_timestamp()), 0) end, \
-                 (select count(*) from pg_stat_replication), \
-                 pg_wal_lsn_diff(case when pg_is_in_recovery() then greatest(coalesce(pg_last_wal_receive_lsn(), '0/0'), \
-                 coalesce(pg_last_wal_replay_lsn(), '0/0')) else pg_current_wal_lsn() end, '0/0')::bigint, \
-                 not pg_is_in_recovery() and current_setting('default_transaction_read_only') = 'on', \
-                 (select coalesce(last_failed_time > coalesce(last_archived_time, 'epoch'), false) from pg_stat_archiver), \
-                 current_setting('primary_slot_name'), \
-                 current_setting('synchronous_standby_names') <> ''\""
-            ),
+            Engine::Postgres => {
+                let (total, each) = match sizes {
+                    true => ("(select sum(pg_database_size(datname)) from pg_database)", "pg_database_size(datname)"),
+                    false => ("0", "0"),
+                };
+                format!(
+                    "select {total}, \
+                     (select count(*) from pg_stat_activity where backend_type = 'client backend'), \
+                     current_setting('max_connections'), \
+                     (select sum(xact_commit + xact_rollback) from pg_stat_database), \
+                     (select sum(blks_hit) from pg_stat_database), (select sum(blks_read) from pg_stat_database); \
+                     select datname, {each}, pg_get_userbyid(datdba) from pg_database \
+                     where not datistemplate order by 1; \
+                     select pg_is_in_recovery(), coalesce((select status from pg_stat_wal_receiver limit 1), ''), \
+                     case when not pg_is_in_recovery() or pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() then 0 \
+                     else coalesce(extract(epoch from now() - pg_last_xact_replay_timestamp()), 0) end, \
+                     (select count(*) from pg_stat_replication), \
+                     pg_wal_lsn_diff(case when pg_is_in_recovery() then greatest(coalesce(pg_last_wal_receive_lsn(), '0/0'), \
+                     coalesce(pg_last_wal_replay_lsn(), '0/0')) else pg_current_wal_lsn() end, '0/0')::bigint, \
+                     not pg_is_in_recovery() and current_setting('default_transaction_read_only') = 'on', \
+                     (select coalesce(last_failed_time > coalesce(last_archived_time, 'epoch'), false) from pg_stat_archiver), \
+                     current_setting('primary_slot_name'), \
+                     current_setting('synchronous_standby_names') <> '';"
+                )
+            }
             Engine::Mysql => {
+                let (total, each) = match sizes {
+                    true => (
+                        "select ifnull(sum(data_length + index_length), 0) from information_schema.tables;",
+                        "select s.schema_name, ifnull(sum(t.data_length + t.index_length), 0) \
+                         from information_schema.schemata s left join information_schema.tables t on t.table_schema = s.schema_name",
+                    ),
+                    false => ("select 0;", "select s.schema_name, 0 from information_schema.schemata s"),
+                };
                 let status = |name: &str| {
                     format!(
                         "select variable_value from performance_schema.global_status where variable_name = '{name}';"
                     )
                 };
                 format!(
-                    "{MYSQL} -e \"select ifnull(sum(data_length + index_length), 0) from information_schema.tables; \
-                     {} select @@max_connections; {} {} {} \
-                     select s.schema_name, ifnull(sum(t.data_length + t.index_length), 0) \
-                     from information_schema.schemata s left join information_schema.tables t on t.table_schema = s.schema_name \
+                    "{total} {} select @@max_connections; {} {} {} {each} \
                      where s.schema_name not in ('mysql', 'sys', 'performance_schema', 'information_schema') \
                      group by s.schema_name order by 1; \
                      select concat('role|', @@super_read_only, '|', \
                      ifnull((select service_state from performance_schema.replication_connection_status limit 1), ''), '|', \
-                     (select count(*) from information_schema.processlist where command like 'Binlog Dump%'));\"",
+                     (select count(*) from information_schema.processlist where command like 'Binlog Dump%'));",
                     status("Threads_connected"),
                     status("Questions"),
                     status("Innodb_buffer_pool_read_requests"),
                     status("Innodb_buffer_pool_reads"),
                 )
             }
-            Engine::Redis => "redis-cli info".into(),
+            Engine::Redis => "info".into(),
         }
     }
 
-    pub fn follows_script(&self) -> Option<String> {
+    pub fn follows_question(&self) -> Option<String> {
         (self.engine == Engine::Postgres).then(|| {
             format!(
-                "{PSQL} -c \"select pg_is_in_recovery() \
+                "select pg_is_in_recovery() \
                  and exists (select from pg_stat_wal_receiver where status = 'streaming') \
                  and (pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() \
-                 or coalesce(now() - pg_last_xact_replay_timestamp() < interval '{READS_BEHIND} seconds', false))\""
+                 or coalesce(now() - pg_last_xact_replay_timestamp() < interval '{READS_BEHIND} seconds', false));"
             )
         })
     }

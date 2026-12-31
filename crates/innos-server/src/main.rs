@@ -114,6 +114,8 @@ fn nudge(data_dir: &Path) {
 }
 
 async fn serve(config: Config) -> Result<(), Failure> {
+    let handover = innos_server::handover::Handover::default();
+    handover.take_over();
     let mut base = Base::start(config).await?;
     let config = &base.config;
     let data_dir = base.data_dir.clone();
@@ -176,12 +178,13 @@ async fn serve(config: Config) -> Result<(), Failure> {
             }
         }
     });
-    let services = Arc::new(Services::new(
+    let services = Services::new(
         data_dir.join("services"),
         docker.clone(),
         store.clone(),
         "docker".into(),
-    ));
+    );
+    let services = Arc::new(services.taking_over(handover));
     if let Err(error) = services.recover().await {
         tracing::warn!(%error, "finishing interrupted updates");
     }
@@ -294,7 +297,9 @@ async fn serve(config: Config) -> Result<(), Failure> {
             listen(config, &data_dir, &store, setup, service)
         },
     )
-    .await
+    .await?;
+    node.services.handover.hand_over().await;
+    Ok(())
 }
 
 fn listen(
@@ -334,6 +339,7 @@ fn hosting(
     tokio::spawn(innos_server::copies::keep_copies(node.clone()));
     tokio::spawn(innos_server::fence::keep_fenced(node.clone()));
     tokio::spawn(innos_server::lease::keep_leases(node.clone()));
+    innos_server::handover::resume(node);
     tokio::spawn(node.services.clone().keep_healthy());
     tokio::spawn(node.services.clone().keep_watching());
     tokio::spawn({

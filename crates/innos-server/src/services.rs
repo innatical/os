@@ -22,6 +22,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod asking;
 mod backups;
 pub mod chunks;
 pub(crate) mod contain;
@@ -42,6 +43,7 @@ pub use runs::valid_run;
 
 use crate::{
     docker::{Container, Docker},
+    handover::{Carrying, Handover},
     jobs::{Jobs, Running},
     pull::{self, Pull},
     space::MIN_FREE,
@@ -139,6 +141,7 @@ pub struct Services {
     pub offsite: crate::offsite::Tracker,
     pub alerts: Arc<crate::alerts::Alerts>,
     cuts: tokio::sync::watch::Sender<BTreeMap<String, Cut>>,
+    askers: asking::Askers,
     follows: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Followed>>>>>,
     copied: Mutex<HashMap<String, Copied>>,
     reserved: Mutex<HashMap<u16, (String, Instant)>>,
@@ -152,6 +155,7 @@ pub struct Services {
     turns: AtomicUsize,
     seen: Mutex<HashMap<String, (Instant, Vec<(std::net::IpAddr, bool)>)>>,
     pub leases: crate::lease::Leases,
+    pub handover: Handover,
     runs: runs::Runs,
     used: images::Used,
     pub logbook: Arc<crate::logbook::Logbook>,
@@ -431,6 +435,7 @@ impl Services {
             offsite: crate::offsite::Tracker::new(dir.parent().unwrap_or(&dir)),
             alerts: Arc::new(crate::alerts::Alerts::new(store.clone())),
             cuts: tokio::sync::watch::Sender::default(),
+            askers: asking::Askers::default(),
             follows: Mutex::default(),
             reserved: Mutex::default(),
             making_mesh: tokio::sync::Mutex::default(),
@@ -442,6 +447,7 @@ impl Services {
             uses: crate::wake::Uses::default(),
             seen: Mutex::default(),
             leases: crate::lease::Leases::default(),
+            handover: Handover::default(),
             dir,
             docker,
             store,
@@ -457,7 +463,12 @@ impl Services {
         }
     }
 
-    pub fn settle_after(mut self, steady_for: Duration, within: Duration) -> Self {
+    pub fn taking_over(mut self, handover: Handover) -> Self {
+        self.handover = handover;
+        self
+    }
+
+    pub fn settle_after(mut self,steady_for: Duration, within: Duration) -> Self {
         self.steady_for = steady_for;
         self.settle_within = within;
         self
@@ -765,10 +776,7 @@ impl Services {
         let Some(database) = self.running_database(name).await else {
             return Ok(None);
         };
-        let output = self.database_exec(name, &database.stats_script()).await?;
-        let mut stats = database
-            .parse_stats(&String::from_utf8_lossy(&output))
-            .ok_or_else(|| crate::failed::compose("the database didn't answer".into()))?;
+        let mut stats = self.ask_stats(name, &database).await?;
         stats.generation = self.generation(name).await;
         Ok(Some((database, stats)))
     }
@@ -788,7 +796,6 @@ impl Services {
         }
     }
 
-    // `docker compose` takes far more processor time than `docker`, and this runs every second.
     async fn database_exec(&self, name: &str, script: &str) -> Result<Vec<u8>> {
         if let Some(container) = self.database_container(name).await {
             return self.docker(&["exec", &container.id, "sh", "-c", script]).await;
@@ -1051,11 +1058,12 @@ impl Services {
             return seen.follows;
         }
         let ask = async {
-            let script = self.running_database(name).await?.follows_script()?;
-            self.database_exec(name, &script).await.ok()
+            let database = self.running_database(name).await?;
+            let read = |answer: &str| Some(answer.trim() == "t");
+            self.ask_database(name, &database, &database.follows_question()?, read).await.ok()
         };
         let answer = tokio::time::timeout(FOLLOWS_WITHIN, ask).await.ok().flatten();
-        let follows = answer.is_some_and(|out| out.trim_ascii() == b"t");
+        let follows = answer.unwrap_or(false);
         *last = Some(Followed {
             at: Instant::now(),
             round,
@@ -1079,36 +1087,21 @@ impl Services {
         self.cuts.borrow().get(name).map(|cut| cut.round)
     }
 
-    pub async fn carry<A, B>(
-        &self,
-        name: &str,
-        round: Option<u64>,
-        a: &mut A,
-        b: &mut B,
-    ) -> Result<()>
-    where
-        A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
-        B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
-    {
+    pub async fn carry(&self, service: &str, to_reads: bool, round: Option<u64>, mut carrying: Carrying) -> Result<()> {
+        let key = if to_reads { reads(service) } else { service.to_owned() };
+        let mut stopping = self.handover.stopping();
         let mut cuts = self.cuts.subscribe();
-        if cuts.borrow_and_update().get(name).map(|cut| cut.round) != round {
+        let still = |cuts: &BTreeMap<String, Cut>| cuts.get(&key).map(|cut| cut.round) == round;
+        if !still(&cuts.borrow_and_update()) {
             return Ok(());
         }
-        let carried = tokio::io::copy_bidirectional(a, b);
-        tokio::pin!(carried);
-        loop {
-            tokio::select! {
-                done = &mut carried => return done.map(drop).map_err(Into::into),
-                changed = cuts.changed() => {
-                    if changed.is_err() {
-                        return carried.await.map(drop).map_err(Into::into);
-                    }
-                    if cuts.borrow_and_update().get(name).map(|cut| cut.round) != round {
-                        return Ok(());
-                    }
-                }
-            }
+        tokio::select! {
+            done = carrying.carry() => return done.map_err(Into::into),
+            _ = cuts.wait_for(|cuts| !still(cuts)) => return Ok(()),
+            () = stopping.wait() => {}
         }
+        self.handover.hold(service, to_reads, carrying).await;
+        Ok(())
     }
 
     async fn database_feed(
@@ -1299,12 +1292,9 @@ impl Services {
     }
 
     async fn writing(&self, name: &str, database: &crate::databases::Database) -> bool {
-        let Ok(output) = self.database_exec(name, &database.stats_script()).await else {
-            return !self.saved_lately(name).await;
-        };
-        match database.parse_stats(&String::from_utf8_lossy(&output)) {
-            Some(stats) => !stats.standby || stats.fenced,
-            None => !self.saved_lately(name).await,
+        match self.ask_stats(name, database).await {
+            Ok(stats) => !stats.standby || stats.fenced,
+            Err(_) => !self.saved_lately(name).await,
         }
     }
 
@@ -3044,46 +3034,6 @@ mod tests {
         assert_eq!(same_ports(&containers, 9002), [9002]);
         assert_eq!(same_ports(&containers, 9005), [9005]);
         assert!(same_ports(&containers, 1).is_empty());
-    }
-
-    #[tokio::test]
-    async fn asks_a_running_database_without_compose() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("innos-asking-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("services/cache")).unwrap();
-        let socket = dir.join("docker.sock");
-        let _ = std::fs::remove_file(&socket);
-        let container = |id: &str, project: &str, state: &str| {
-            json!({
-                "Id": id, "Names": [format!("/{id}")], "Image": "redis", "State": state, "Status": "Up 1 minute",
-                "Labels": {
-                    "com.docker.compose.project": project, "com.docker.compose.service": "db",
-                    crate::databases::LABEL: "redis:8",
-                },
-            })
-        };
-        let listed = json!([
-            container("other", "innos-other", "running"),
-            container("old", "innos-cache", "exited"),
-            container("now", "innos-cache", "running"),
-        ]);
-        let docker = axum::Router::new().fallback(async move || axum::Json(listed.clone()));
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(async move { axum::serve(listener, docker).await });
-        let program = dir.join("docker");
-        let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {}\nprintf 'role:master\\r\\nused_memory:5\\r\\nconnected_clients:1\\r\\n'\n",
-            dir.join("calls").display()
-        );
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let store = Store::open(&dir.join("innos.db")).await.unwrap();
-        let services = Services::new(dir.join("services"), Arc::new(Docker::new(socket)), store, program);
-        let (database, stats) = services.database_stats("cache").await.unwrap().unwrap();
-        assert_eq!((database.version.as_str(), stats.connections), ("8", 1));
-        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-        assert_eq!(calls, "exec now sh -c redis-cli info\n");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

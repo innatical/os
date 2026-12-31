@@ -159,6 +159,7 @@ impl Identity {
             .with_client_cert_verifier(clients)
             .with_single_cert(chain, key)
             .map_err(AppError::internal)?;
+        config.enable_secret_extraction = true;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }
@@ -171,6 +172,7 @@ impl Identity {
             .with_root_certificates(self.roots()?)
             .with_client_auth_cert(chain, key)
             .map_err(AppError::internal)?;
+        config.enable_secret_extraction = true;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }

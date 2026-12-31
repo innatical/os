@@ -232,7 +232,7 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
         let Ok(space) = room.clone().acquire_owned().await else {
             return;
         };
-        let Ok((mut socket, visitor)) = listener.accept().await else {
+        let Ok((socket, visitor)) = listener.accept().await else {
             sleep(Duration::from_millis(50)).await;
             continue;
         };
@@ -248,7 +248,7 @@ async fn connections(server: Node, service: String, port: u16, listener: TcpList
         let (server, service, turn) = (server.clone(), service.clone(), turn.clone());
         tokio::spawn(async move {
             let _space = space;
-            if let Err(error) = mesh::pass(&server, &service, port, &mut socket, &turn, &first).await {
+            if let Err(error) = mesh::pass(&server, &service, port, socket, &turn, &first).await {
                 tracing::debug!(%error, service, port, "a public connection");
             }
         });

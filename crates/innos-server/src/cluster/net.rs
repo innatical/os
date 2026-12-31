@@ -32,6 +32,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::{Cluster, Member, Types, identity};
+use crate::handover::Records;
 use innos::error::{AppError, Result};
 
 pub(super) const CONNECT: Duration = Duration::from_secs(3);
@@ -423,7 +424,7 @@ pub async fn serve(cluster: Weak<Cluster>, listener: TcpListener, tls: Arc<Serve
         let acceptor = acceptor.clone();
         let cluster = cluster.clone();
         tokio::spawn(async move {
-            let Ok(Ok(stream)) = timeout(CONNECT, acceptor.accept(socket)).await else {
+            let Ok(Ok(stream)) = timeout(CONNECT, acceptor.accept(Records::new(socket))).await else {
                 return;
             };
             let peer = stream
@@ -590,7 +591,7 @@ pub(super) async fn connect(
     notice_silence(&tcp);
     let server =
         ServerName::try_from(name.to_owned()).map_err(|e| CallError::Failed(e.to_string()))?;
-    let stream = timeout(CONNECT, TlsConnector::from(tls).connect(server, tcp))
+    let stream = timeout(CONNECT, TlsConnector::from(tls).connect(server, Records::new(tcp)))
         .await
         .map_err(|_| unreachable())?
         .map_err(|e| CallError::Failed(format!("{address}: {e}")))?;

@@ -637,6 +637,19 @@ impl Cluster {
         matches!(confirmed, Ok(Ok(_)))
     }
 
+    /// Whether everything the cluster had decided by now has reached this server. A lease on nothing changes nothing.
+    pub async fn confirm_fresh(&self) -> bool {
+        let Some(running) = self.running.read().await.clone() else {
+            return false;
+        };
+        let nothing = Command::Lease { service: String::new(), server: running.identity.node };
+        let Ok(Ok(Some(index))) = tokio::time::timeout(QUORUM_FRESH, self.write_once(nothing)).await else {
+            return false;
+        };
+        let applied = running.raft.metrics().borrow_watched().last_applied;
+        applied.is_some_and(|applied| applied.index >= index)
+    }
+
     pub async fn leader_id(&self) -> Option<u64> {
         let running = self.running.read().await.clone()?;
         running.raft.metrics().borrow_watched().current_leader

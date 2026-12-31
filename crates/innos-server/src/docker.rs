@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -211,32 +211,7 @@ impl Docker {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let failed = |e: &dyn std::fmt::Display| crate::failed::docker(e.to_string());
-        let request = async {
-            let stream = UnixStream::connect(&self.socket)
-                .await
-                .map_err(|e| failed(&e))?;
-            let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|e| failed(&e))?;
-            tokio::spawn(connection);
-            let request = Request::get(path)
-                .header("host", "docker")
-                .body(Empty::<Bytes>::new())
-                .map_err(|e| failed(&e))?;
-            let response = sender.send_request(request).await.map_err(|e| failed(&e))?;
-            let status = response.status();
-            let body = Limited::new(response.into_body(), MAX_BODY)
-                .collect()
-                .await
-                .map_err(|e| failed(&e))?
-                .to_bytes();
-            if !status.is_success() {
-                return Err(failed(&format!("{path}: {status}")));
-            }
-            serde_json::from_slice(&body).map_err(|e| failed(&e))
-        };
-        timeout(TIMEOUT, request).await.map_err(|e| failed(&e))?
+        ask(&self.socket, "docker", path, TIMEOUT).await.map_err(crate::failed::docker)
     }
 
     pub async fn log_stream(&self, id: &str, query: &str) -> Result<hyper::body::Incoming> {
@@ -315,6 +290,16 @@ impl Docker {
             arch: String,
         }
         Ok(self.get::<Version>("/version").await?.arch)
+    }
+
+    /// Whether health checks can run more often while a container starts, which Docker 25 added.
+    pub(crate) async fn checks_starts(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Version {
+            #[serde(rename = "ApiVersion")]
+            api: String,
+        }
+        self.get::<Version>("/version").await.is_ok_and(|version| at_least(&version.api, (1, 44)))
     }
 
     pub async fn containers(&self) -> Result<Vec<Container>> {
@@ -396,6 +381,41 @@ impl Docker {
     }
 }
 
+fn at_least(version: &str, wanted: (u32, u32)) -> bool {
+    let parts = version.split_once('.').and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
+    parts.is_some_and(|have: (u32, u32)| have >= wanted)
+}
+
+pub(crate) async fn ask<T: DeserializeOwned>(
+    socket: &Path,
+    host: &str,
+    path: &str,
+    within: Duration,
+) -> std::result::Result<T, String> {
+    let failed = |e: &dyn std::fmt::Display| e.to_string();
+    let request = async {
+        let stream = UnixStream::connect(socket).await.map_err(|e| failed(&e))?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| failed(&e))?;
+        tokio::spawn(connection);
+        let request = Request::get(path)
+            .header("host", host)
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| failed(&e))?;
+        let response = sender.send_request(request).await.map_err(|e| failed(&e))?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), MAX_BODY)
+            .collect()
+            .await
+            .map_err(|e| failed(&e))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(format!("{path}: {status}"));
+        }
+        serde_json::from_slice(&body).map_err(|e| failed(&e))
+    };
+    timeout(within, request).await.map_err(|e| failed(&e))?
+}
+
 /// Lists once at a time: everyone who asked before a listing began gets its answer.
 async fn shared<T: Clone>(
     last: &Last<T>,
@@ -423,6 +443,12 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn compares_api_versions_as_numbers() {
+        assert!(at_least("1.44", (1, 44)) && at_least("1.100", (1, 44)) && at_least("2.0", (1, 44)));
+        assert!(!at_least("1.41", (1, 44)) && !at_least("", (1, 44)));
+    }
 
     #[tokio::test]
     async fn a_crowd_shares_listings_and_still_sees_changes() {

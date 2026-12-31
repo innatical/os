@@ -27,6 +27,8 @@ pub const IMAGE: &str = "tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b85
 const CONTAINER: &str = "innos-tailscale";
 pub(crate) const SPEC_LABEL: &str = "innos.tailscale";
 const STATE: &str = "/var/lib/tailscale";
+const SOCKET: &str = "/run/tailscale/tailscaled.sock";
+const STATUS_WAIT: Duration = Duration::from_secs(5);
 const KEY_FILE: &str = "auth-key";
 const EVERY: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(60);
@@ -412,8 +414,19 @@ impl Tailscale {
     }
 
     async fn status_in(&self, container: &str) -> Result<Status> {
+        if let Some(status) = self.status_over_socket(container).await {
+            return Ok(status);
+        }
         let out = self.cli_in(container, &["status", "--json"]).await?;
         serde_json::from_slice(&out).map_err(AppError::internal)
+    }
+
+    async fn status_over_socket(&self, container: &str) -> Option<Status> {
+        let about = self.services.docker_api().inspect(container).await.ok()?;
+        let pid = about["State"]["Pid"].as_u64().filter(|pid| *pid > 0)?;
+        let socket = PathBuf::from(format!("/proc/{pid}/root{SOCKET}"));
+        let asked = crate::docker::ask(&socket, "local-tailscaled.sock", "/localapi/v0/status?peers=false", STATUS_WAIT).await;
+        asked.inspect_err(|error| tracing::debug!(error, container, "asking tailscaled for its status")).ok()
     }
 
     fn show(&self, snapshot: Snapshot) {

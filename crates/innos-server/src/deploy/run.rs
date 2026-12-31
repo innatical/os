@@ -1934,6 +1934,9 @@ pub async fn round(server: &Node) -> Result<()> {
             }
             still.insert(*id);
         }
+        if let Some(wanted) = now.spec.services.get(&service) {
+            super::plan::forget_replaced(&mut still, &service, wanted, &now.world);
+        }
         let placed = if still.is_empty() { seen } else { still };
         if placed != before {
             server.cluster.note_placed(&service, placed.clone()).await?;

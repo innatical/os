@@ -31,6 +31,11 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Failure> {
+    if let [command, data_dir] = &args[..]
+        && command == "hold"
+    {
+        return Ok(innos_server::services::boot::hold(Path::new(data_dir))?);
+    }
     match commands::parse(args)? {
         (Command::Serve, config) => serve(config).await,
         (Command::Run(command), config) if command == "use-cloud" => use_cloud(&config).await,
@@ -340,6 +345,7 @@ fn hosting(
     tokio::spawn(innos_server::fence::keep_fenced(node.clone()));
     tokio::spawn(innos_server::lease::keep_leases(node.clone()));
     innos_server::handover::resume(node);
+    tokio::spawn(innos_server::services::boot::keep_released(node.clone()));
     tokio::spawn(node.services.clone().keep_healthy());
     tokio::spawn(node.services.clone().keep_watching());
     tokio::spawn({

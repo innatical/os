@@ -185,7 +185,7 @@ systemctl disable --now innos docker docker.socket containerd >/dev/null 2>&1
 awk -F: '$3 >= 1000 && $3 < 60000 {print $1}' /etc/passwd | xargs -rn1 userdel -rf 2>/dev/null
 umount -q $(awk '$2 ~ "^/var/lib/(docker|containerd)/" {print $2}' /proc/mounts) 2>/dev/null
 rm -rf /var/lib/innos* /var/lib/docker /var/lib/containerd /etc/innos /etc/docker /usr/local/bin/innos /usr/local/bin/inn \
-    /usr/local/share/innos /etc/systemd/system/innos.service*
+    /usr/local/share/innos /etc/systemd/system/innos.service* /etc/systemd/system/docker.service.d/innos.conf
 sync; systemctl reboot""", check=False, timeout=180)
         self.hang_up()
         until(f"{self.public} to restart", lambda: self.sh("cat /proc/sys/kernel/random/boot_id", timeout=20) not in ("", boot), 240)

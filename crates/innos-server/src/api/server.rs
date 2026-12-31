@@ -840,11 +840,14 @@ async fn deployed_compose(
         {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_database"));
         }
-        let compose = database.compose_with(
+        let mut compose = database.compose_with(
             &deployed.database_settings,
             deployed.database_tls,
             &deployed.database_limits,
         );
+        if state.services.docker_api().checks_starts().await {
+            compose = crate::databases::Database::check_less(&compose);
+        }
         let compose = rendered_inline(state, name, &compose, &deployed.secrets).await?;
         return with_disks(compose, deployed).map(Some);
     }

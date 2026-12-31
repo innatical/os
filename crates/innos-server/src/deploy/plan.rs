@@ -566,6 +566,20 @@ pub fn running(service: &str, wanted: &ServiceSpec, world: &World) -> usize {
     servers.filter(|s| s.up || holders.contains(&s.id)).count()
 }
 
+/// Once enough copies run elsewhere, a lost server's copy no longer counts, so it doesn't start again with its server.
+/// A database's does, because it may have changes that have to be backed up first.
+pub(super) fn forget_replaced(placed: &mut BTreeSet<u64>, service: &str, wanted: &ServiceSpec, world: &World) {
+    if wanted.every || wanted.database.is_some() {
+        return;
+    }
+    let up = |id: &u64| world.servers.iter().any(|s| s.id == *id && s.up);
+    let here = placed.iter().filter(|id| up(id)).filter_map(|id| installed(world, *id, service));
+    let running: usize = here.filter(|here| here.status == "running").map(|here| here.running).sum();
+    if running >= wanted.running().max(1) {
+        placed.retain(up);
+    }
+}
+
 pub(super) fn installed<'a>(world: &'a World, server: u64, service: &str) -> Option<&'a Installed> {
     world.services.get(&server)?.iter().find(|a| a.name == service)
 }
@@ -2042,6 +2056,29 @@ mod tests {
         world.listed.insert(1);
         let steps = plan(&read(1), &world).steps;
         assert!(!steps.iter().any(|s| matches!(s, Step::Remove { .. } | Step::Move { .. })), "{steps:?}");
+    }
+
+    #[test]
+    fn a_replaced_copy_doesnt_count_when_its_server_comes_back() {
+        let left = |source: &str, world: &World| {
+            let spec = parse_toml(source).unwrap();
+            let (name, wanted) = spec.services.first_key_value().unwrap();
+            let mut placed = BTreeSet::from([1, 2]);
+            forget_replaced(&mut placed, name, wanted, world);
+            placed
+        };
+        let one = "[services.web]\nimage = \"a\"";
+        let mut world = world();
+        world.listed.remove(&1);
+        world.servers[0].up = false;
+        world.services.insert(2, vec![Installed { status: "starting".into(), ..service("web", "") }]);
+        assert_eq!(left(one, &world), [1, 2].into(), "the new copy doesn't run yet");
+        world.services.insert(2, vec![service("web", ""), service("main", "")]);
+        assert_eq!(left(one, &world), [2].into());
+        assert_eq!(left("[services.web]\nimage = \"a\"\ncopies = 2", &world), [1, 2].into());
+        assert_eq!(left("[databases.main]\nengine = \"postgres\"\nversion = \"18\"", &world), [1, 2].into());
+        world.servers[0].up = true;
+        assert_eq!(left(one, &world), [1, 2].into());
     }
 
     #[test]

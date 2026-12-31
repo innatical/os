@@ -252,7 +252,7 @@ class Server:
         docker("pause", self.container)
         docker("run", "--rm", "--privileged", f"--pid=container:{self.container}", PYTHON, "python3", "-Ic", POWER_CUT)
         docker("kill", self.container)
-        disk = f"{self.hostname}-{self.bed.name}.img"
+        disk =f"{self.hostname}-{self.bed.name}.img"
         until(f"{self.name}'s disk to let go", lambda: docker(
             "run", "--rm", "--privileged", BUSYBOX, "sh", "-c", f"! cat /sys/block/loop*/loop/backing_file 2>/dev/null | grep -q {disk}",
             check=False).returncode == 0, 60)
@@ -292,6 +292,14 @@ class Server:
             check=False,
         )
         return out.split()
+
+    def started(self, service):
+        """How often a container of the service started since this server did."""
+        out = self.sh(
+            f"docker events --since 0 --until $(date +%s) --filter event=start --filter label=com.docker.compose.project=innos-{service} "
+            "--format '{{.Actor.ID}} {{index .Actor.Attributes \"com.docker.compose.oneoff\"}}'"
+        )
+        return sum(not line.endswith("True") for line in out.splitlines())
 
     def inside(self, service, script, timeout=60, check=True, env=None):
         names = self.containers(service)

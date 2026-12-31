@@ -81,8 +81,14 @@ def heal(bed):
     home = bed.where("lonely")[0]
     alive, _ = lose(bed, home.name)
     until("a new copy on another server", lambda: any(s.containers("lonely") for s in bed.workers if s is not home), 180)
+    until("the move to be finished", lambda: home.hostname not in [s["name"] for s in bed.item("lonely", alive)["servers"]], 60)
     back(bed, home.name)
     until("only one copy to be left", lambda: len(bed.where("lonely")) == 1, 120)
+    until("the old copy to be gone", lambda: not home.containers("lonely", all=True), 120)
+    check(home.started("lonely") == 0, "the copy that had moved away started again")
+    until("what stayed to run again", lambda: home.containers(f"client-{home.name}"), 60)
+    policies = home.sh("docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' " + " ".join(home.containers(f"client-{home.name}")))
+    check(set(policies.split()) == {"unless-stopped"}, f"Docker won't restart it after a crash: {policies}")
 
 
 @scenario("a server cut off from the network rejoins", lambda layout: layout.fails_over)
@@ -95,6 +101,20 @@ def partition(bed):
     victim.join()
     victim.find_port()
     until("it to be up again", lambda: bed.member(victim.name, alive)["health"] == "up", 90)
+
+
+@scenario("a server that comes back alone waits a minute for the other, then starts its services", lambda layout: layout.name == "two")
+def alone(bed):
+    server = next(s for s in bed.workers if s.name not in bed.voters())
+    other = next(s for s in bed.workers if s is not server)
+    for one in (server, other):
+        one.stop(kill=True)
+    server.start()
+    pause(20)
+    check(server.started("web") == 0, "it started before the cluster could confirm it")
+    until("its services to run", lambda: server.containers("web"), 90)
+    back(bed, other.name)
+    ask(bed, f"client-{server.name}", "http://web.innos:8080/", want="hello")
 
 
 @scenario("only innos crashes, and running services don't notice")

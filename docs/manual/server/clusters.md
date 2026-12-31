@@ -71,6 +71,8 @@ You can also put `zone` and `labels` in the [config file](config.md) before you 
 
 **A service with volumes loses what it saved since its last backup**, which can be a whole day. To lose less, [back it up more often](deploy-file.md#keeping-data).
 
+When the server is back, nothing on it starts until the cluster confirms it still belongs there. What moved away stays stopped, and a database that was taken over starts read-only. If the server can't reach the others for a minute, its services start anyway, but a database that has a copy elsewhere stays read-only.
+
 Services only move where there's enough room, so leave some spare. You can change the times with `heal_after` in the [deploy file](deploy-file.md#where-it-runs).
 
 ![Deploy while a server is offline, listing which services are missing a copy and what happens next](../images/server-offline.webp)

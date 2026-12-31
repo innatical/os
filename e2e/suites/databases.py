@@ -1,5 +1,7 @@
 """Postgres in the deploy file: access, settings, replication and takeovers."""
 
+import re
+
 from bed import check, docker, until
 from suites._shared import POSTGRES, client, pause, psql, reachable, settled, suite, watch
 
@@ -267,6 +269,10 @@ def writer_killed(bed):
     none_lost(bed, seen, 45, via=standby)
     check(standby.sql("main", NEAREST, inside="shop") == "near", "vectors can't be searched after the takeover")
     writer.start()
+    log = lambda: docker("logs", "--since", "10m", writer.container)
+    said = lambda: [line for line in (log().stdout + log().stderr).splitlines() if "started after the restart" in line and "main" in line]
+    until("the old writer to start", said, 90)
+    check("read_only=true" in re.sub(r"\x1b\[[0-9;]*m", "", said()[0]), f"the old writer started open for writing: {said()[0]}")
     until("every server to be up", lambda: all(m["health"] == "up" for m in bed.members()), 120)
     settled(bed)
     check(bed.writer("main") is standby, "the old writer took over again")

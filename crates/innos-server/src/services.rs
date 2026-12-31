@@ -24,6 +24,7 @@ use tokio::{
 
 mod asking;
 mod backups;
+pub mod boot;
 pub mod chunks;
 pub(crate) mod contain;
 pub mod disks;
@@ -156,6 +157,7 @@ pub struct Services {
     seen: Mutex<HashMap<String, (Instant, Vec<(std::net::IpAddr, bool)>)>>,
     pub leases: crate::lease::Leases,
     pub handover: Handover,
+    held: Mutex<BTreeSet<String>>,
     runs: runs::Runs,
     used: images::Used,
     pub logbook: Arc<crate::logbook::Logbook>,
@@ -448,6 +450,7 @@ impl Services {
             seen: Mutex::default(),
             leases: crate::lease::Leases::default(),
             handover: Handover::default(),
+            held: Mutex::new(Self::held_in(&dir)),
             dir,
             docker,
             store,
@@ -2286,7 +2289,7 @@ impl Services {
     /// Starts a service whose containers couldn't start with the server.
     pub async fn start_stopped(&self, name: &str) -> Result<()> {
         let found = self.containers_of(name).await?;
-        if found.is_empty() || found.iter().any(|c| c.state == "running") {
+        if found.is_empty() || self.is_held(name) || found.iter().any(|c| c.state == "running") {
             return Ok(());
         }
         let job = self.begin(name, "start")?;
@@ -2612,6 +2615,9 @@ impl Services {
     }
 
     async fn compose(&self, name: &str, args: &[&str]) -> Result<()> {
+        if matches!(args.first(), Some(&("up" | "start" | "restart"))) && self.is_held(name) {
+            self.start_read_only(name).await?;
+        }
         let run = async {
             match self.compose_output(name, args).await {
                 Err(error) if error.to_string().contains("didn't complete successfully") => {

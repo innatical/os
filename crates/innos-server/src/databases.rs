@@ -305,6 +305,14 @@ impl Database {
         self.compose_with(&BTreeMap::new(), false, &Limits::default())
     }
 
+    /// Checks a running database less often. Not in `compose_with`: revisions come from its text, so every database would restart.
+    pub fn check_less(compose: &str) -> String {
+        compose.replace(
+            "      interval: 5s\n      timeout: 3s\n      retries: 20\n",
+            "      interval: 30s\n      start_interval: 2s\n      timeout: 3s\n      retries: 4\n",
+        )
+    }
+
     pub fn compose_with(
         &self,
         settings: &BTreeMap<String, String>,
@@ -1903,6 +1911,16 @@ mod tests {
         assert_eq!(gone([4, 3, 2, 1], 1_000, Some(&all)), 2);
         assert_eq!(gone([4, 3, 2, 1], 1_000, None), 0);
         assert_eq!(gone([4, 3, 2, 1], 500, Some(&|file: &str| !file.ends_with('1'))), 1);
+    }
+
+    #[test]
+    fn checks_every_database_less_often_once_it_runs() {
+        for engine in [Engine::Postgres, Engine::Mysql, Engine::Redis] {
+            let db = Database { engine, version: engine.default_version().into() };
+            let less = Database::check_less(&db.compose());
+            assert!(less.contains("\n      interval: 30s\n      start_interval: 2s\n"));
+            assert_ne!(less, db.compose());
+        }
     }
 
     #[test]

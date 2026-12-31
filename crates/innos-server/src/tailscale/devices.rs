@@ -20,7 +20,7 @@ use innos::{
 
 use super::{
     Device, JOIN_RETRY, LOGIN_WAIT, Named, Naming, Settings, Snapshot, Status, Tailscale,
-    host_label, label,
+    host_label, label, refused,
 };
 use crate::{
     databases::Engine,
@@ -29,6 +29,12 @@ use crate::{
 
 const PREFIX: &str = "innos-tailnet-";
 const SECRET: &str = "INNOS_TAILNET_STATE:";
+const CERTS: &str = "INNOS_TAILNET_CERTS:";
+const KEY: &str = "INNOS_TAILNET_KEY:";
+const CERTS_LIMIT: usize = 48 * 1024;
+const KEY_WAIT: Duration = Duration::from_secs(90);
+/// Not a name a service can have.
+pub(super) const PANEL: &str = "control_panel";
 const STATE_FILE: &str = "tailscaled.state";
 const CLI_WAIT: Duration = Duration::from_secs(30);
 const SERVE_RETRY: Duration = Duration::from_secs(60);
@@ -47,6 +53,29 @@ pub(super) struct Held {
     served: Option<String>,
     failed: Option<(Instant, String)>,
     saved: Option<String>,
+    certs: Option<String>,
+    refused: bool,
+}
+
+fn read_certs(dir: &Path) -> Option<String> {
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for entry in fs::read_dir(dir.join("certs")).ok()?.flatten() {
+        if let (Ok(name), Ok(text)) = (entry.file_name().into_string(), fs::read_to_string(entry.path())) {
+            found.insert(name, text);
+        }
+    }
+    let text = serde_json::to_string(&found).ok()?;
+    (!found.is_empty() && text.len() <= CERTS_LIMIT).then_some(text)
+}
+
+fn write_certs(dir: &Path, text: &str) -> io::Result<()> {
+    let found: BTreeMap<String, String> = serde_json::from_str(text)?;
+    let certs = dir.join("certs");
+    fs::create_dir_all(&certs)?;
+    for (name, text) in found.iter().filter(|(name, _)| !name.contains('/') && !name.starts_with('.')) {
+        innos::write_private(&certs.join(name), text)?;
+    }
+    Ok(())
 }
 
 pub(super) struct Forward {
@@ -115,6 +144,11 @@ fn named(devices: &BTreeMap<String, Device>, candidates: &BTreeMap<String, Reach
         .collect()
 }
 
+pub(super) fn split(mut all: Vec<Named>) -> (Option<Named>, Vec<Named>) {
+    let panel = all.iter().position(|n| n.service == PANEL).map(|at| all.remove(at));
+    (panel, all)
+}
+
 fn serve_problem(error: &AppError) -> String {
     match error.to_string().to_ascii_lowercase().contains("https") {
         true => "https_off".into(),
@@ -131,7 +165,54 @@ impl Tailscale {
         self.device_root().join(service)
     }
 
+    fn listed(&self, devices: &BTreeMap<String, Device>, candidates: &BTreeMap<String, Reach>) -> Snapshot {
+        let (panel, services) = split(named(devices, candidates));
+        Snapshot { panel, services, ..self.view() }
+    }
+
     pub async fn add(&self, service: &str) -> Result<Snapshot> {
+        if service == PANEL {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "service_not_found"));
+        }
+        self.join_device(service, LOGIN_WAIT).await
+    }
+
+    pub async fn add_panel(&self, key: Option<String>) -> Result<Snapshot> {
+        let key = key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty());
+        let Some(key) = key else {
+            return self.join_device(PANEL, LOGIN_WAIT).await;
+        };
+        if !key.starts_with("tskey-") {
+            return Err(refused());
+        }
+        if !self.cluster.in_cluster() {
+            return Err(AppError::Api(StatusCode::CONFLICT, "not_clustered"));
+        }
+        self.vaults
+            .set_secret_in(SERVER, "", &format!("{KEY}{PANEL}"), &key)
+            .await?;
+        let deadline = Instant::now() + KEY_WAIT;
+        let mut shown = self.join_device(PANEL, Duration::ZERO).await?;
+        loop {
+            match &shown.panel {
+                Some(panel) if panel.problem.as_deref() == Some("key_refused") => {
+                    self.leave(PANEL).await?;
+                    return Err(refused());
+                }
+                Some(panel) if matches!(panel.state, Naming::Ready | Naming::Failed) => return Ok(shown),
+                _ if Instant::now() > deadline => return Ok(shown),
+                _ => {}
+            }
+            sleep(Duration::from_millis(500)).await;
+            shown = self.listed(&self.settings().await.devices, &self.candidates().await);
+        }
+    }
+
+    pub async fn remove_panel(&self) -> Result<Snapshot> {
+        self.leave(PANEL).await
+    }
+
+    async fn join_device(&self, service: &str, patience: Duration) -> Result<Snapshot> {
         let candidates = self.candidates().await;
         if !candidates.contains_key(service) {
             return Err(AppError::Api(StatusCode::NOT_FOUND, "service_not_found"));
@@ -147,7 +228,7 @@ impl Tailscale {
             }
         }
         self.wake.send_replace(());
-        let deadline = Instant::now() + LOGIN_WAIT;
+        let deadline = Instant::now() + patience;
         loop {
             let settings = self.settings().await;
             let settled = settings
@@ -155,16 +236,20 @@ impl Tailscale {
                 .get(service)
                 .is_some_and(|device| naming(device) != Naming::Starting);
             if settled || Instant::now() > deadline {
-                return Ok(Snapshot {
-                    services: named(&settings.devices, &candidates),
-                    ..self.view()
-                });
+                return Ok(self.listed(&settings.devices, &candidates));
             }
             sleep(Duration::from_millis(500)).await;
         }
     }
 
     pub async fn remove(&self, service: &str) -> Result<Snapshot> {
+        if service == PANEL {
+            return Err(AppError::Api(StatusCode::NOT_FOUND, "service_not_found"));
+        }
+        self.leave(service).await
+    }
+
+    async fn leave(&self, service: &str) -> Result<Snapshot> {
         let settings = {
             let _acting = self.acting.lock().await;
             let mut settings = self.settings().await;
@@ -175,10 +260,7 @@ impl Tailscale {
             }
         };
         self.wake.send_replace(());
-        Ok(Snapshot {
-            services: named(&settings.devices, &self.candidates().await),
-            ..self.view()
-        })
+        Ok(self.listed(&settings.devices, &self.candidates().await))
     }
 
     async fn role(&self) -> Role {
@@ -204,7 +286,10 @@ impl Tailscale {
                 None => host_label(),
             };
             for (service, device) in devices.iter_mut() {
-                let hostname = label(&format!("{cluster}-{service}"));
+                let hostname = match service == PANEL {
+                    true => cluster.clone(),
+                    false => label(&format!("{cluster}-{service}")),
+                };
                 let reach = candidates.get(service).copied();
                 *device = match self.keep_device(service, &hostname, reach).await {
                     Ok(device) => device,
@@ -257,6 +342,37 @@ impl Tailscale {
         }
         self.ensure_container(&container, &dir, true).await?;
         let mut status = self.status_in(&container).await?;
+        let waiting = matches!(
+            status.backend_state.as_str(),
+            "NeedsLogin" | "Stopped" | "NoState"
+        );
+        let key = match waiting {
+            true => self.vaults.server_secret(&format!("{KEY}{service}")).await.ok().flatten(),
+            false => None,
+        };
+        if let Some(key) = key {
+            held.joined = Some(Instant::now());
+            held.named = Some(hostname.to_owned());
+            let flag = format!("--hostname={hostname}");
+            let joined = self
+                .up_with_key(&container, &dir, &["up", &flag, "--accept-dns=false"], &key)
+                .await;
+            held.refused = joined.is_err();
+            if let Err(error) = self
+                .vaults
+                .delete_secret_in(SERVER, "", &format!("{KEY}{service}"))
+                .await
+            {
+                tracing::debug!(%error, service, "forgetting a used auth key");
+            }
+            status = self.status_in(&container).await?;
+        }
+        if held.refused && waiting {
+            return Ok(Device {
+                problem: Some("key_refused".into()),
+                ..Device::default()
+            });
+        }
         if matches!(
             status.backend_state.as_str(),
             "NeedsLogin" | "Stopped" | "NoState"
@@ -397,6 +513,12 @@ impl Tailscale {
                     Ok(()) => held.saved = Some(text),
                     Err(error) => tracing::warn!(%error, service, "restoring a tailnet device"),
                 }
+                if let Ok(Some(certs)) = self.vaults.server_secret(&format!("{CERTS}{service}")).await {
+                    match write_certs(dir, &certs) {
+                        Ok(()) => held.certs = Some(certs),
+                        Err(error) => tracing::warn!(%error, service, "restoring tailnet certificates"),
+                    }
+                }
             }
             Ok(None) => {}
             Err(error) => tracing::debug!(%error, service, "no saved tailnet device"),
@@ -404,6 +526,16 @@ impl Tailscale {
     }
 
     async fn persist(&self, service: &str, dir: &Path, held: &mut Held) {
+        if let Some(certs) = read_certs(dir).filter(|certs| held.certs.as_ref() != Some(certs)) {
+            match self
+                .vaults
+                .set_secret_in(SERVER, "", &format!("{CERTS}{service}"), &certs)
+                .await
+            {
+                Ok(()) => held.certs = Some(certs),
+                Err(error) => tracing::debug!(%error, service, "saving tailnet certificates"),
+            }
+        }
         let Ok(text) = fs::read_to_string(dir.join(STATE_FILE)) else {
             return;
         };
@@ -463,13 +595,11 @@ impl Tailscale {
             }
             self.devices.lock().await.remove(service);
             self.forwards.lock().unwrap().remove(service);
-            if running
-                && let Err(error) = self
-                    .vaults
-                    .delete_secret_in(SERVER, "", &secret(service))
-                    .await
-            {
-                tracing::debug!(%error, service, "forgetting a tailnet device");
+            for kind in [SECRET, CERTS, KEY].into_iter().filter(|_| running) {
+                let name = format!("{kind}{service}");
+                if let Err(error) = self.vaults.delete_secret_in(SERVER, "", &name).await {
+                    tracing::debug!(%error, service, "forgetting a tailnet device");
+                }
             }
         }
         if running {
@@ -492,7 +622,10 @@ impl Tailscale {
             return;
         };
         for named in names {
-            let Some(service) = named.name.strip_prefix(SECRET) else {
+            let Some(service) = [SECRET, CERTS, KEY]
+                .iter()
+                .find_map(|kind| named.name.strip_prefix(kind))
+            else {
                 continue;
             };
             if !devices.contains_key(service)
@@ -531,6 +664,9 @@ impl Tailscale {
                 Some(reach) => found.insert(name.clone(), reach),
                 None => found.remove(name),
             };
+        }
+        if self.cluster.in_cluster() {
+            found.insert(PANEL.to_owned(), Reach::Web);
         }
         found
     }
@@ -624,6 +760,29 @@ mod tests {
         assert_eq!(state("main").port, Some(5432));
         assert_eq!(state("gone").state, Naming::Failed);
         assert_eq!(state("wiki").state, Naming::Off);
+    }
+
+    #[test]
+    fn the_control_panel_is_listed_apart_from_services() {
+        let candidates = BTreeMap::from([(PANEL.to_owned(), Reach::Web), ("web".to_owned(), Reach::Web)]);
+        let (panel, services) = split(named(&BTreeMap::new(), &candidates));
+        assert_eq!(panel.map(|p| p.state), Some(Naming::Off));
+        assert_eq!(services.len(), 1);
+    }
+
+    #[test]
+    fn certificates_move_with_the_device() {
+        let root = std::env::temp_dir().join(format!("innos-tailnet-certs-{}", std::process::id()));
+        let (from, to) = (root.join("from"), root.join("to"));
+        assert_eq!(read_certs(&from), None);
+        fs::create_dir_all(from.join("certs")).unwrap();
+        fs::write(from.join("certs/lab.tail1.ts.net.crt"), "chain").unwrap();
+        let text = read_certs(&from).unwrap();
+        write_certs(&to, &text).unwrap();
+        assert_eq!(read_certs(&to), Some(text));
+        write_certs(&to, r#"{"../escape":"x"}"#).unwrap();
+        assert!(!to.join("escape").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

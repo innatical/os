@@ -207,7 +207,7 @@ fn client() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-async fn ask(
+pub async fn ask(
     server: &Hosted,
     on: u64,
     method: &str,
@@ -318,7 +318,7 @@ async fn cluster_round(server: &Hosted, schedule: &UpdateSchedule) -> Result<(),
         )
         .await;
     }
-    if state.paused.is_some() {
+    if state.paused.is_some() || state.release.as_ref().is_some_and(|r| r.moving()) {
         return Ok(());
     }
 

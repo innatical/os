@@ -283,6 +283,20 @@ impl Updater {
         })
     }
 
+    /// The version as it's listed, even if this server already has it.
+    pub async fn offered(&self, wanted: &str) -> Result<String> {
+        let listing = self.releases(false).await.map_err(|error| {
+            tracing::warn!(%error, "looking up a version");
+            AppError::Api(StatusCode::BAD_GATEWAY, "releases_unavailable")
+        })?;
+        listing
+            .versions(true)
+            .into_iter()
+            .find(|version| Version::parse(wanted).as_ref() == Some(version))
+            .map(|version| version.to_string())
+            .ok_or(AppError::Api(StatusCode::BAD_REQUEST, "invalid_version"))
+    }
+
     pub fn dismiss(&self) -> Result<()> {
         if self.state()?.0 == State::Failed {
             self.clear()?;

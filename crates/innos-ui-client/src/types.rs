@@ -246,6 +246,52 @@ pub struct Update {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct FleetUpdate {
+    pub version: String,
+    pub supported: bool,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub dev: bool,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub unreachable: bool,
+    #[serde(default)]
+    pub available: Option<String>,
+    pub servers: Vec<FleetServer>,
+    #[serde(default)]
+    pub update: Option<FleetProgress>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct FleetServer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub me: bool,
+    #[serde(default)]
+    pub witness: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct FleetProgress {
+    pub version: String,
+    pub started: u64,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub finished: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct EditionState {
     pub edition: String,
 }
@@ -378,6 +424,8 @@ pub struct Tailscale {
     pub https: bool,
     #[serde(default)]
     pub services: Vec<TailnetService>,
+    #[serde(default)]
+    pub panel: Option<TailnetService>,
     pub problem: Option<String>,
 }
 

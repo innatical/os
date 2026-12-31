@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::{AppState, May, needs};
 use crate::{
     cluster::MaintenanceChange,
+    fleet,
     packages::{Choice, View, overview, set_schedule},
 };
 use innos::error::{AppError, Result};
@@ -27,6 +28,62 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/system/updates/schedule", put(schedule))
         .route("/system/updates/now", post(now))
         .route("/system/updates/resume", post(resume))
+        .route("/cluster/update", get(fleet_view).post(fleet_start).delete(fleet_cancel))
+        .route("/cluster/update/resume", post(fleet_resume))
+        .route("/cluster/update/channel", put(fleet_channel))
+}
+
+#[derive(Deserialize)]
+struct FleetQuery {
+    #[serde(default)]
+    check: bool,
+}
+
+async fn fleet_view(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Query(query): Query<FleetQuery>,
+) -> Result<Json<Value>> {
+    Ok(Json(fleet::overview(&state, query.check).await?))
+}
+
+#[derive(Deserialize)]
+struct FleetStart {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+async fn fleet_start(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Json(body): Json<FleetStart>,
+) -> Result<Json<Value>> {
+    fleet::start(&state, body.version).await?;
+    Ok(Json(fleet::overview(&state, false).await?))
+}
+
+async fn fleet_cancel(State(state): State<AppState>, _: May<needs::Servers>) -> Result<Json<Value>> {
+    fleet::cancel(&state).await?;
+    Ok(Json(fleet::overview(&state, false).await?))
+}
+
+async fn fleet_resume(State(state): State<AppState>, _: May<needs::Servers>) -> Result<Json<Value>> {
+    fleet::resume(&state).await?;
+    Ok(Json(fleet::overview(&state, false).await?))
+}
+
+#[derive(Deserialize)]
+struct FleetChannel {
+    channel: String,
+}
+
+async fn fleet_channel(
+    State(state): State<AppState>,
+    _: May<needs::Servers>,
+    Json(body): Json<FleetChannel>,
+) -> Result<Json<Value>> {
+    fleet::set_channel(&state, &body.channel).await?;
+    Ok(Json(fleet::overview(&state, true).await?))
 }
 
 fn failed(error: String) -> AppError {

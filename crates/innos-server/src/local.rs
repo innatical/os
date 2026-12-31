@@ -237,6 +237,9 @@ pub struct TailnetServices {
     pub services: Arc<Services>,
     pub cluster: Arc<Cluster>,
     pub tailnet: watch::Receiver<Snapshot>,
+    pub gate: Arc<Gate>,
+    pub port: Arc<Port>,
+    pub store: Store,
 }
 
 async fn open_service(
@@ -273,6 +276,9 @@ pub async fn serve_tailnet_services(served: TailnetServices) {
         services,
         cluster,
         tailnet,
+        gate,
+        port,
+        store,
     } = served;
     let listener = loop {
         match TcpListener::bind(listen).await {
@@ -292,9 +298,11 @@ pub async fn serve_tailnet_services(served: TailnetServices) {
             continue;
         }
         let (services, cluster, tailnet) = (services.clone(), cluster.clone(), tailnet.clone());
+        let (gate, port, store) = (gate.clone(), port.clone(), store.clone());
         tokio::spawn(async move {
             let service = service_fn(move |request: hyper::Request<Incoming>| {
                 let (services, cluster) = (services.clone(), cluster.clone());
+                let (gate, port, store) = (gate.clone(), port.clone(), store.clone());
                 let snapshot = tailnet.borrow().clone();
                 async move {
                     let header = |name| {
@@ -311,6 +319,13 @@ pub async fn serve_tailnet_services(served: TailnetServices) {
                         .map_or(peer, |ip| SocketAddr::new(ip, 0));
                     let name = host.as_deref().and_then(|host| snapshot.service_at(host));
                     let reply = match (name, &host) {
+                        (_, Some(host)) if snapshot.shared_panel() == Some(host) => {
+                            let request = request.map(Body::new);
+                            match store.mode().await {
+                                Ok(Mode::Cloud) => gate.serve(request, host, client, Via::Tailnet).await,
+                                _ => port.answer(request, client, true).await,
+                            }
+                        }
                         (Some(name), Some(host)) => {
                             let request = request.map(Body::new);
                             open_service(&services, &cluster, name, request, host, client).await

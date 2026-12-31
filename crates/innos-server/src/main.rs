@@ -345,6 +345,7 @@ fn hosting(
     if config.desktop_user.is_none() {
         tokio::spawn(innos_server::packages::keep_checked(node.clone()));
         tokio::spawn(innos_server::packages::keep_updated(node.clone()));
+        tokio::spawn(innos_server::fleet::keep_updated(node.clone()));
     }
     tokio::spawn(innos_server::mesh::keep_meshed(node.clone()));
     tokio::spawn(innos_server::outside::keep_outside(node.clone()));
@@ -383,8 +384,17 @@ fn hosting(
             .direct_connections
             .then(|| innos_server::direct::Direct::new(config.stun.clone(), config.lan_ip)),
     });
+    let port = Arc::new(Port {
+        store: store.clone(),
+        setup,
+        dashboard: service.clone(),
+        tls: port::local_tls(data_dir)?,
+    });
     tokio::spawn(innos_server::local::serve_tailnet_services(
         innos_server::local::TailnetServices {
+            gate: gate.clone(),
+            port: port.clone(),
+            store: store.clone(),
             listen: config.listen_tailnet,
             services: node.services.clone(),
             cluster: node.cluster.clone(),
@@ -395,12 +405,7 @@ fn hosting(
         remote: remote.clone(),
         tls: tls.clone(),
         gate: gate.clone(),
-        port: Arc::new(Port {
-            store: store.clone(),
-            setup,
-            dashboard: service.clone(),
-            tls: port::local_tls(data_dir)?,
-        }),
+        port,
         store: store.clone(),
         listen: config.listen_local,
         lan_ip: config.lan_ip,

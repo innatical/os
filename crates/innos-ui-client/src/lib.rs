@@ -291,6 +291,34 @@ impl Api {
             .await
     }
 
+    pub async fn fleet_update(&self, check: bool) -> Result<FleetUpdate> {
+        self.get(if check {
+            "/cluster/update?check=true"
+        } else {
+            "/cluster/update"
+        })
+        .await
+    }
+
+    pub async fn start_fleet_update(&self, version: &str) -> Result<FleetUpdate> {
+        self.post("/cluster/update", serde_json::json!({ "version": version }))
+            .await
+    }
+
+    pub async fn resume_fleet_update(&self) -> Result<FleetUpdate> {
+        self.post("/cluster/update/resume", serde_json::json!({}))
+            .await
+    }
+
+    pub async fn cancel_fleet_update(&self) -> Result<FleetUpdate> {
+        self.delete("/cluster/update").await
+    }
+
+    pub async fn set_fleet_channel(&self, channel: &str) -> Result<FleetUpdate> {
+        self.put("/cluster/update/channel", serde_json::json!({ "channel": channel }))
+            .await
+    }
+
     pub async fn system_updates(&self) -> Result<SystemUpdates> {
         self.get("/system/updates").await
     }
@@ -444,6 +472,15 @@ impl Api {
 
     pub async fn disconnect_tailscale(&self) -> Result<serde_json::Value> {
         self.post("/tailscale/disconnect", serde_json::json!({})).await
+    }
+
+    pub async fn add_panel_to_tailnet(&self, auth_key: Option<String>) -> Result<Tailscale> {
+        self.put("/tailscale/panel", serde_json::json!({ "auth_key": auth_key }))
+            .await
+    }
+
+    pub async fn remove_panel_from_tailnet(&self) -> Result<Tailscale> {
+        self.delete("/tailscale/panel").await
     }
 
     pub async fn add_to_tailnet(&self, service: &str) -> Result<Tailscale> {

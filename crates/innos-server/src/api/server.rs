@@ -36,6 +36,7 @@ pub(super) fn routes(api: Router<AppState>) -> Router<AppState> {
         .route("/tailscale", get(tailscale))
         .route("/tailscale/connect", post(connect_tailscale))
         .route("/tailscale/disconnect", post(disconnect_tailscale))
+        .route("/tailscale/panel", put(add_panel).delete(remove_panel))
         .route(
             "/tailscale/services/{name}",
             put(add_to_tailnet).delete(remove_from_tailnet),
@@ -397,6 +398,18 @@ async fn connect_tailscale(
 async fn disconnect_tailscale(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
     state.tailscale.disconnect().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_panel(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(body): Json<ConnectTailscale>,
+) -> Result<Json<crate::tailscale::Snapshot>> {
+    Ok(Json(state.tailscale.add_panel(body.auth_key).await?))
+}
+
+async fn remove_panel(State(state): State<AppState>, _: Admin) -> Result<Json<crate::tailscale::Snapshot>> {
+    Ok(Json(state.tailscale.remove_panel().await?))
 }
 
 async fn add_to_tailnet(

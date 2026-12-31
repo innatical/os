@@ -64,6 +64,7 @@ pub fn message(code: &str) -> Option<&'static str> {
         "stats_warming_up" => "Still gathering readings. Give it a few seconds.",
         "store_unavailable" => "Apps isn't available right now. Try again later.",
         "update_running" => "An update is already running.",
+        "not_clustered" => "This server isn't in a cluster.",
         "not_a_dev_build" => "Dev is only for servers running a build deployed from a checkout.",
         "releases_unavailable" => "Couldn't reach GitHub to download the update. Try again later.",
         "update_unsupported" => {

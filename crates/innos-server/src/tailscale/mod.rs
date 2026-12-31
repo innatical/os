@@ -100,6 +100,8 @@ pub struct Snapshot {
     pub name: Option<String>,
     pub https: bool,
     pub services: Vec<Named>,
+    /// One name for the control panel that follows the cluster's lead.
+    pub panel: Option<Named>,
     pub problem: Option<&'static str>,
 }
 
@@ -112,6 +114,17 @@ impl Snapshot {
         self.name
             .as_deref()
             .filter(|_| self.https && self.connected())
+    }
+
+    pub fn shared_panel(&self) -> Option<&str> {
+        self.panel
+            .as_ref()
+            .filter(|named| named.state == Naming::Ready)
+            .and_then(|named| named.host.as_deref())
+    }
+
+    pub fn is_panel(&self, host: &str) -> bool {
+        self.magic() == Some(host) || self.shared_panel() == Some(host)
     }
 
     pub fn service_at(&self, host: &str) -> Option<&str> {
@@ -454,12 +467,16 @@ impl Tailscale {
             detached.extend_from_slice(&args);
             return self.docker(&detached).await.map(drop);
         };
-        let file = self.state_dir().join(KEY_FILE);
+        self.up_with_key(CONTAINER, &self.state_dir(), &args, key).await
+    }
+
+    async fn up_with_key(&self, container: &str, dir: &Path, args: &[&str], key: &str) -> Result<()> {
+        let file = dir.join(KEY_FILE);
         innos::write_private(&file, key)?;
         let pointer = format!("--auth-key=file:{STATE}/{KEY_FILE}");
         let mut keyed = args.to_vec();
         keyed.extend([pointer.as_str(), "--timeout=60s"]);
-        let result = timeout(Duration::from_secs(75), self.cli(&keyed)).await;
+        let result = timeout(Duration::from_secs(75), self.cli_in(container, &keyed)).await;
         if let Err(error) = fs::remove_file(&file)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -502,6 +519,7 @@ impl Tailscale {
                 return Ok(Snapshot {
                     https: held.https,
                     services: held.services,
+                    panel: held.panel,
                     ..snapshot
                 });
             }
@@ -560,7 +578,7 @@ impl Tailscale {
             }
         };
         let (services, busy) = self.keep_devices(&settings).await;
-        snapshot.services = services;
+        (snapshot.panel, snapshot.services) = devices::split(services);
         self.show(snapshot);
         settings.on || busy
     }
@@ -679,6 +697,7 @@ mod tests {
             name: Some("docky.tail1.ts.net".into()),
             https: true,
             services: vec![named("web", Naming::Ready), named("wiki", Naming::Failed)],
+            panel: Some(named("panel", Naming::Ready)),
             ..Snapshot::default()
         };
         assert_eq!(snapshot.magic(), Some("docky.tail1.ts.net"));
@@ -686,6 +705,8 @@ mod tests {
         assert_eq!(snapshot.service_at("lab-wiki.tail1.ts.net"), None);
         assert_eq!(snapshot.host_of("web"), Some("lab-web.tail1.ts.net"));
         assert_eq!(snapshot.host_of("wiki"), None);
+        assert!(snapshot.is_panel("lab-panel.tail1.ts.net") && snapshot.is_panel("docky.tail1.ts.net"));
+        assert!(!snapshot.is_panel("lab-web.tail1.ts.net"));
         let offline = Snapshot {
             phase: Phase::NeedsLogin,
             ..snapshot

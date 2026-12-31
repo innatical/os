@@ -3,7 +3,7 @@ use std::time::Duration;
 use api::{ApiError, Tailscale as State};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
@@ -40,6 +40,7 @@ pub struct Tailscale {
     problem: Option<SharedString>,
     pending: bool,
     keyed: bool,
+    panel_keyed: bool,
     key: Entity<TextInput>,
 }
 
@@ -60,6 +61,7 @@ impl Tailscale {
             problem: None,
             pending: false,
             keyed: false,
+            panel_keyed: false,
             key: cx.new(|cx| TextInput::new(cx).placeholder("tskey-auth-…").secret()),
         };
         this.refresh(cx);
@@ -107,6 +109,7 @@ impl Tailscale {
                             Some(service) => state
                                 .services
                                 .iter()
+                                .chain(&state.panel)
                                 .find(|named| &named.service == service)
                                 .and_then(|named| named.login_url.as_ref()),
                             None => state.login_url.as_ref(),
@@ -301,6 +304,95 @@ impl Tailscale {
         Self::row(title, detail, self.stop(theme, cx), theme).into_any_element()
     }
 
+    fn add_panel(&mut self, cx: &mut Context<Self>) {
+        let key = Some(self.key.read(cx).value().trim().to_owned()).filter(|k| !k.is_empty());
+        if key.is_some() {
+            self.key.update(cx, |input, cx| input.set_value("", cx));
+        }
+        self.panel_keyed = false;
+        self.run(
+            cx,
+            async move |api| Ok(Some(api.add_panel_to_tailnet(key).await?)),
+            Some("control_panel".into()),
+        );
+    }
+
+    fn panel(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(panel) = state.panel.clone() else {
+            return div().into_any_element();
+        };
+        let detail = match (panel.state.as_str(), panel.problem.as_deref()) {
+            ("off", _) => "Open the control panel at one name that always reaches a server that's running.",
+            ("starting", _) => "Joining your tailnet…",
+            ("needs_login", _) => "Open Tailscale and approve it to add it to your tailnet.",
+            ("ready", _) => "This name keeps working when a server restarts or goes offline.",
+            (_, Some("https_off")) => {
+                "Turn on HTTPS certificates in your tailnet's DNS settings so it can open."
+            }
+            (_, Some("needs_approval")) => "An admin needs to approve it in the Tailscale admin console.",
+            (_, Some("key_refused")) => "Tailscale didn't accept that key. Remove it and try again.",
+            _ => "Couldn't put the control panel on your tailnet. Trying again.",
+        };
+        let title = match (panel.state.as_str(), panel.host.clone()) {
+            ("ready", Some(host)) => div().text_color(theme.primary).child(host),
+            (_, Some(host)) => div().child(host),
+            _ => div().child("One address for every server"),
+        };
+        let mut actions = div().flex().gap_2();
+        if panel.state == "off" {
+            actions = actions
+                .child(self.outline("ts-panel-key", "Use an auth key", theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.panel_keyed = !this.panel_keyed;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    button("ts-panel-add", "Add to tailnet", Variant::Primary, Size::Default, theme)
+                        .disabled(self.pending)
+                        .on_click(cx.listener(|this, _, _, cx| this.add_panel(cx))),
+                );
+        } else {
+            let this = cx.entity().downgrade();
+            actions = actions.child(self.outline("ts-panel-remove", "Remove", theme).on_click(move |_, _, cx| {
+                let this = this.clone();
+                dialog::confirm(
+                    "Remove the control panel's shared name?",
+                    "The name stops working. Each server's own name still opens the control panel.",
+                    "Remove",
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.run(cx, async move |api| Ok(Some(api.remove_panel_from_tailnet().await?)), None);
+                        });
+                    },
+                    cx,
+                );
+            }));
+        }
+        if let Some(url) = panel.login_url.clone().filter(|_| panel.state == "needs_login") {
+            actions = actions.child(
+                button("ts-panel-open", "Open Tailscale", Variant::Primary, Size::Default, theme)
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        let mut body = div().flex().flex_col().gap_4().child(Self::row(title, detail, actions, theme));
+        if self.panel_keyed && panel.state == "off" {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(self.key.clone()))
+                    .child(
+                        button("ts-panel-join", "Join", Variant::Primary, Size::Default, theme)
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.add_panel(cx))),
+                    ),
+            );
+        }
+        section("Control panel", None, body).into_any_element()
+    }
+
     fn services(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().flex().flex_col().gap_3();
         if state.services.is_empty() {
@@ -466,6 +558,7 @@ impl Render for Tailscale {
                     .flex_col()
                     .gap_6()
                     .child(machine)
+                    .when(state.panel.is_some(), |el| el.child(self.panel(&state, &theme, cx)))
                     .child(self.services(&state, &theme, cx))
                     .into_any_element()
             }

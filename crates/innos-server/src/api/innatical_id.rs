@@ -80,7 +80,7 @@ fn host(headers: &HeaderMap) -> Option<String> {
 
 fn on_tailnet(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let host = host(headers)?;
-    (state.tailscale.view().magic() == Some(host.as_str())).then_some(host)
+    state.tailscale.view().is_panel(&host).then_some(host)
 }
 
 async fn availability(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {

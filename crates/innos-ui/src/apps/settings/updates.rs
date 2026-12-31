@@ -27,11 +27,12 @@ pub struct Updates {
     pending: bool,
     problem: Option<SharedString>,
     channels_open: bool,
+    fleet: Option<Entity<super::fleet_updates::FleetUpdates>>,
     system: Option<Entity<super::system_updates::SystemPackages>>,
     poll: Option<gpui::Task<()>>,
 }
 
-const CHANNELS: [(&str, &str); 3] = [("ga", "Stable"), ("beta", "Beta"), ("dev", "Dev")];
+pub(super) const CHANNELS: [(&str, &str); 3] = [("ga", "Stable"), ("beta", "Beta"), ("dev", "Dev")];
 
 fn sentence(text: &str) -> String {
     let mut chars = text.chars();
@@ -165,7 +166,10 @@ impl Updates {
             let _ = this.update(cx, |this, cx| {
                 this.edition = edition;
                 this.cluster = cluster;
-                this.follow(cx);
+                match cluster {
+                    true => this.fleet = Some(cx.new(super::fleet_updates::FleetUpdates::new)),
+                    false => this.follow(cx),
+                }
                 cx.notify();
             });
         })
@@ -180,6 +184,7 @@ impl Updates {
             pending: false,
             problem: None,
             channels_open: false,
+            fleet: None,
             system: (!crate::place::desktop())
                 .then(|| cx.new(super::system_updates::SystemPackages::new)),
             poll: None,
@@ -187,6 +192,9 @@ impl Updates {
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) {
+        if self.fleet.is_some() {
+            return;
+        }
         let api = cx.global::<Session>().api.clone();
         self.poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -436,6 +444,16 @@ impl Updates {
 impl Render for Updates {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        if let Some(fleet) = self.fleet.clone() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_10()
+                .children(self.problem.clone().map(|p| problem(p, &theme)))
+                .child(fleet)
+                .children(self.system.clone())
+                .child(self.editions(&theme, cx));
+        }
         let data = self.data.as_ref().and_then(|d| d.as_ref().ok()).cloned();
         let updating =
             self.waiting.is_some() || data.as_ref().is_some_and(|d| d.state == "updating");

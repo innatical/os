@@ -538,8 +538,8 @@ impl Gate {
             Via::Local if link.local => format!("local.{}", link.address),
             Via::Local => return None,
             Via::Tailnet => {
-                let magic = self.tailnet.borrow().magic() == Some(host);
-                return magic.then(|| (host.to_owned(), None));
+                let panel = self.tailnet.borrow().is_panel(host);
+                return panel.then(|| (host.to_owned(), None));
             }
         };
         if host == base {
@@ -863,7 +863,7 @@ impl Gate {
         let visit = visits::random()?;
         let dashboard = host == link.address
             || host == format!("local.{}", link.address)
-            || self.tailnet.borrow().magic() == Some(host);
+            || self.tailnet.borrow().is_panel(host);
         let ttl = if dashboard {
             DASHBOARD_VISIT
         } else {

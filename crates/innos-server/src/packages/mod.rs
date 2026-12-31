@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 pub use blocklist::{Blocklist, Entry, Flag, List as BlockedPackages};
-pub use roll::{keep_checked, keep_updated, overview, set_schedule};
+pub use roll::{ask, keep_checked, keep_updated, overview, set_schedule};
 
 use innos::store::Store;
 

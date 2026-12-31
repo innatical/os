@@ -26,7 +26,7 @@ pub use deploy::{
     Repository, Waiting, Writer,
 };
 pub use lease::{LEASE, LEASE_MARGIN};
-pub use maintenance::{MaintenanceChange, MaintenanceState, Rollout, Stage};
+pub use maintenance::{MaintenanceChange, MaintenanceState, ReleaseChange, ReleaseUpdate, Rollout, Stage};
 #[cfg(test)]
 pub(crate) use peers::ALIVE as PEER_SILENCE;
 pub use logbook::LogMember;

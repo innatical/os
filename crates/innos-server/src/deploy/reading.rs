@@ -256,9 +256,14 @@ pub const FEATURES: &[Feature] = &[
         name: EMPTYING,
         used: |_| false,
     },
+    Feature {
+        name: FLEET_UPDATES,
+        used: |_| false,
+    },
 ];
 
 pub const EMPTYING: &str = "empty-servers";
+pub const FLEET_UPDATES: &str = "fleet-updates";
 
 pub const JOB_RUNS: &str = "job-runs";
 pub const RECOVERY: &str = "recovery";

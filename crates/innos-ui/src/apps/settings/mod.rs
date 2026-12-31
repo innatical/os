@@ -17,6 +17,7 @@ mod pointer;
 mod power;
 mod servers;
 mod sound;
+mod fleet_updates;
 mod system_updates;
 mod tailscale;
 mod alerts;

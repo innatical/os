@@ -20,6 +20,7 @@ pub mod entry;
 pub mod events;
 pub mod exec;
 pub mod failed;
+pub mod fleet;
 pub mod fence;
 pub mod forward;
 pub mod gate;

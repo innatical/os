@@ -408,10 +408,10 @@ pub async fn alerts(server: &Server, command: Option<Alerts>, json: bool) -> Res
 pub enum Updates {
     /// Shows updates to innaticalOS and to Linux packages
     Status,
-    /// Installs the newest innaticalOS, or a version
+    /// Installs the newest innaticalOS, or a version, on every server
     Install {
         version: Option<String>,
-        /// The server in the cluster to update
+        /// Only updates this server in the cluster
         #[arg(long)]
         on: Option<String>,
         #[arg(long, short)]
@@ -422,7 +422,7 @@ pub enum Updates {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Goes on with package updates that stopped after a problem
+    /// Goes on with updates that stopped after a problem
     Resume,
     /// Shows or changes the edition. Clusters and deploys need Pro
     Edition { edition: Option<Edition> },
@@ -505,13 +505,83 @@ async fn install(
     bail!("{name} hasn't come back on {version}. See how it's doing with: inn os status")
 }
 
+fn fleet_status(status: &str) -> &'static str {
+    match status {
+        "available" => "update available",
+        "waiting" => "waiting for its turn",
+        "updating" => "updating",
+        "restarting" => "restarting",
+        "failed" => "couldn't update",
+        "offline" => "offline",
+        "unreachable" => "couldn't reach it",
+        "manual" => "updates with the installer",
+        _ => "up to date",
+    }
+}
+
+fn fleet_table(fleet: &innos_ui_client::FleetUpdate) {
+    let mut table = Table::new(["Server", "innaticalOS", "Status"]);
+    for found in &fleet.servers {
+        let version = found.version.clone().unwrap_or_default();
+        table.row([&accent(&found.name), &version, &fleet_status(&found.status).to_owned()]);
+    }
+    table.print();
+}
+
+async fn install_everywhere(server: &Server, version: Option<String>, yes: bool) -> Result<()> {
+    let now = server.fleet_update(true).await?;
+    let Some(version) = version.or(now.available) else {
+        if now.unreachable {
+            bail!("{} couldn't check for updates", server.name);
+        }
+        done(format!("Every server is already on the newest version, {}", now.version));
+        return Ok(());
+    };
+    confirm(
+        yes,
+        &format!("Update {} servers to {version}, one at a time?", now.servers.len()),
+    )?;
+    server.start_fleet_update(&version).await?;
+    let updating = Progress::start(format!("Updating every server to {version}"));
+    let mut heard = Instant::now();
+    while heard.elapsed() < RESTART {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // The server we're asking restarts too.
+        let Ok(now) = server.fleet_update(false).await else {
+            continue;
+        };
+        heard = Instant::now();
+        let Some(update) = now.update else {
+            bail!("the update was stopped");
+        };
+        if let Some(problem) = update.problem {
+            bail!("{problem} Go on with: inn os updates resume");
+        }
+        if update.finished.is_some() {
+            updating.done(format!("Every server is on {version}"));
+            return Ok(());
+        }
+    }
+    bail!("{} hasn't answered for a while. See how it's doing with: inn os updates", server.name)
+}
+
 pub async fn updates(server: &Server, command: Option<Updates>, json: bool) -> Result<()> {
     match command.unwrap_or(Updates::Status) {
         Updates::Status => {
+            let fleet = match server.cluster().await?.cluster {
+                Some(_) => server.fleet_update(true).await.ok(),
+                None => None,
+            };
             let os = server.update(true).await?;
             let packages = server.system_updates().await?;
             if json {
-                return show::json(&json!({ "os": os, "packages": packages }));
+                return show::json(&json!({ "os": os, "servers": fleet, "packages": packages }));
+            }
+            if let Some(fleet) = &fleet {
+                fleet_table(fleet);
+                if let Some(problem) = fleet.update.as_ref().and_then(|u| u.problem.as_ref()) {
+                    warn(problem);
+                }
             }
             match &os.available {
                 Some(version) => {
@@ -556,6 +626,9 @@ pub async fn updates(server: &Server, command: Option<Updates>, json: bool) -> R
                 next(format!("Go on with {}", accent("inn os updates resume")));
             }
         }
+        Updates::Install { version, on: None, yes } if server.cluster().await?.cluster.is_some() => {
+            install_everywhere(server, version, yes).await?
+        }
         Updates::Install { version, on, yes } => install(server, version, on, yes).await?,
         Updates::Packages { yes } => {
             confirm(
@@ -567,8 +640,19 @@ pub async fn updates(server: &Server, command: Option<Updates>, json: bool) -> R
             next(format!("Follow it with {}", accent("inn os updates")));
         }
         Updates::Resume => {
-            server.resume_system_updates().await?;
-            done("Package updates go on");
+            let stopped = server.cluster().await?.cluster.is_some()
+                && server
+                    .fleet_update(false)
+                    .await?
+                    .update
+                    .is_some_and(|u| u.finished.is_none() && u.problem.is_some());
+            if stopped {
+                server.resume_fleet_update().await?;
+                done("The innaticalOS update goes on");
+            } else {
+                server.resume_system_updates().await?;
+                done("Package updates go on");
+            }
         }
         Updates::Edition { edition: None } => {
             let found = server.edition().await?;

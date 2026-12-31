@@ -34,5 +34,6 @@ An admin can get the password and a ready-made URL from `GET /api/deploy/databas
 ## In a cluster
 
 - Services you add belong to the whole cluster. If a server goes offline, another takes over without a new approval.
+- Under **Control panel**, add one name for the whole cluster, like `homelab.your-tailnet.ts.net`. It always reaches a server that's running, so use it for bookmarks, the command line and deploys. It can be away for up to a minute when another server takes over.
 - Each server signs in to Tailscale separately, so do that on every one you want to open directly.
 - The control panel can't open at the tailnet name of an [entry](domains.md), because your public sites already use port 443 there. Services aren't affected.

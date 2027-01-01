@@ -10,7 +10,7 @@ ADD --checksum=sha256:a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3
 FROM zig-$TARGETARCH AS zig
 
 FROM $BASE
-ARG SNAPSHOT=20261225T143819Z
+ARG SNAPSHOT=20270101T082749Z
 RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: sid\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "$SNAPSHOT" > /etc/apt/sources.list.d/debian.sources && \
     echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

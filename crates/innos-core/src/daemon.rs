@@ -83,7 +83,7 @@ pub fn config(args: Vec<String>) -> Result<Config, Failure> {
     Ok(Config::load(&config_path)?)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -172,6 +172,7 @@ impl Base {
             limiter: Default::default(),
             cloud: self.cloud.clone(),
             files: self.files.clone(),
+            search: crate::search::Search::new(&self.data_dir),
             updater: crate::update::Updater::new(&self.data_dir, flavor),
             data_dir: self.data_dir.clone(),
         })

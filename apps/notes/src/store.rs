@@ -189,13 +189,20 @@ pub fn preview_of(text: &str) -> String {
     rest.join(" ").chars().take(MAX_PREVIEW).collect()
 }
 
-pub fn notes(folder: Option<&str>) -> Result<Vec<Note>, String> {
-    let mut found = entries(folder)?;
-    if folder.is_none() {
-        for name in folders()? {
-            found.extend(entries(Some(&name))?);
-        }
+/// Every note's path, folder and modified time.
+pub fn paths() -> Result<Vec<(String, Option<String>, i64)>, String> {
+    let mut found = entries(None)?;
+    for name in folders()? {
+        found.extend(entries(Some(&name))?);
     }
+    Ok(found)
+}
+
+pub fn notes(folder: Option<&str>) -> Result<Vec<Note>, String> {
+    let found = match folder {
+        None => paths()?,
+        folder => entries(folder)?,
+    };
     let pins = pins()?;
     let mut cache = cached_previews()?;
     let mut notes = Vec::with_capacity(found.len());

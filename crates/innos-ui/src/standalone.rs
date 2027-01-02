@@ -18,6 +18,8 @@ fn standalone(view: Option<u32>) -> Standalone {
     Standalone { max: false, square: false, fullscreen: false, child: false, mac: false, tint: None, act: Rc::new(move |body, cx| compositor::send_as(view, body, cx)) }
 }
 
+const REPORTING: [&str; 3] = ["files", "settings", "manual"];
+
 pub struct StandaloneWindow {
     wm: Entity<WindowManager>,
     dialogs: Entity<Dialogs>,
@@ -55,8 +57,8 @@ impl StandaloneWindow {
             }
             Some("route") => {
                 let route = event["route"].as_str().unwrap_or("/").to_owned();
-                // Files reports where it is, so opening it plainly just brings it forward.
-                if this.key == "files" && route == "/" {
+                // These report where they are, so opening one plainly just brings it forward.
+                if REPORTING.contains(&this.key.as_str()) && route == "/" {
                     return;
                 }
                 this.route = route;
@@ -89,7 +91,7 @@ impl StandaloneWindow {
         if self.key == "picker" || self.key == "permission" {
             return format!("{}#{}", self.key, self.route);
         }
-        if (self.key.starts_with("app/") || self.key == "files") && self.route != "/" {
+        if (self.key.starts_with("app/") || REPORTING.contains(&self.key.as_str())) && self.route != "/" {
             format!("{}#{}", self.key, self.route)
         } else {
             self.key.clone()

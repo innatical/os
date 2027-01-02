@@ -281,7 +281,15 @@
           "id": { "type": "integer" },
           "at": { "type": "integer" },
           "by": { "type": "string" },
-          "title": { "type": "string" },
+          "title": { "type": "string", "description": "The first line of the commit's message, if it came from GitHub Actions" },
+          "author": { "type": ["string", "null"], "description": "Who made the commit" },
+          "commit": {
+            "type": ["object", "null"],
+            "properties": {
+              "id": { "type": "string" },
+              "repository": { "type": "string", "description": "Where it is on GitHub, like acme/shop" }
+            }
+          },
           "project": { "type": ["string", "null"] },
           "changes": { "type": "array", "items": { "type": "string" } },
           "status": { "enum": ["deploying", "done", "failed", "replaced"] },

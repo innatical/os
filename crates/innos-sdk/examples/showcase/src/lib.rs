@@ -5,12 +5,15 @@ wit_bindgen::generate!({
 
 use exports::innos::os::{
     app::{self, Context, Screen},
-    events, search,
+    events,
     widgets::{self, Size, Widget},
 };
-use innos::os::ui::{
-    Button, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Icon, Image, Layout, MenuItem,
-    Node, NodeId, Row, SidebarItem, Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
+use innos::os::{
+    search,
+    ui::{
+        Button, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Icon, Image, Layout, MenuItem, Node, NodeId,
+        Row, SidebarItem, Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
+    },
 };
 
 struct Showcase;
@@ -586,24 +589,27 @@ impl widgets::Guest for Showcase {
     }
 }
 
-impl search::Guest for Showcase {
-    fn find(query: String) -> Vec<search::Found> {
-        let query = query.to_lowercase();
-        PAGES
-            .iter()
-            .filter(|(_, label)| label.to_lowercase().contains(&query))
-            .map(|(path, label)| search::Found {
-                title: format!("Showcase: {label}"),
-                detail: None,
-                route: (*path).into(),
-            })
-            .collect()
-    }
-}
-
 impl events::Guest for Showcase {
     fn on_timer(_name: String) {}
     fn on_daemon(_topic: String, _body: Vec<u8>) {}
+    fn on_search() -> Result<(), String> {
+        if !search::added()?.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<search::Item> = PAGES
+            .iter()
+            .map(|(path, label)| search::Item {
+                id: (*path).into(),
+                title: (*label).into(),
+                detail: None,
+                text: None,
+                route: (*path).into(),
+                file: None,
+                modified: 0,
+            })
+            .collect();
+        search::add(&items)
+    }
 }
 
 export!(Showcase);

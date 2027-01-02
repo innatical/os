@@ -5,7 +5,7 @@ wit_bindgen::generate!({
 
 use exports::innos::os::{
     app::{self, Context, Screen},
-    events, search,
+    events,
     widgets::{self, Size, Widget},
 };
 use innos::os::{
@@ -126,15 +126,12 @@ impl widgets::Guest for Counter {
     }
 }
 
-impl search::Guest for Counter {
-    fn find(_query: String) -> Vec<search::Found> {
-        Vec::new()
-    }
-}
-
 impl events::Guest for Counter {
     fn on_timer(_name: String) {}
     fn on_daemon(_topic: String, _body: Vec<u8>) {}
+    fn on_search() -> Result<(), String> {
+        Ok(())
+    }
 }
 
 export!(Counter);

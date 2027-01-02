@@ -92,6 +92,15 @@ pub struct Release {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<Commit>,
+}
+
+/// The commit in a project's own repository that a deploy came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub id: String,
+    pub repository: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +121,8 @@ pub struct About {
     pub hold: bool,
     #[serde(default)]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<Commit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -392,6 +403,7 @@ impl DeployState {
                         None => deployed.cluster_file().to_owned(),
                     },
                     project: about.project.clone(),
+                    commit: about.commit.clone(),
                 });
                 let extra = self.history.len().saturating_sub(HISTORY);
                 self.history.drain(..extra);
@@ -689,6 +701,7 @@ mod tests {
             rollback_of: None,
             hold: false,
             project: None,
+            commit: None,
         }
     }
 

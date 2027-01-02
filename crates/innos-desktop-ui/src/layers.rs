@@ -615,6 +615,11 @@ impl Views {
                     let from = launch_origin(cx);
                     l.open(&key, from);
                 }
+                DockEvent::OpenAt { key, route } => {
+                    l.set_searching(false);
+                    let from = launch_origin(cx);
+                    l.open_at(&key, Some(route), from);
+                }
                 DockEvent::CloseClipboard => l.set_clipboard(false),
                 DockEvent::UseClip { id } => {
                     l.bridge.send(None, Request::ClipboardUse { id });
@@ -645,10 +650,14 @@ impl Views {
                     l.bridge.send(None, Request::RemovePin { pin });
                 }
                 DockEvent::OpenFile { path } => {
+                    l.set_searching(false);
                     let from = launch_origin(cx);
                     l.ask(Request::OpenFile { path: path.clone() }, Waiting::OpenFile { path, from });
                 }
-                DockEvent::ShowInFiles { path } => l.open_in_files("reveal", &path, None),
+                DockEvent::ShowInFiles { path } => {
+                    l.set_searching(false);
+                    l.open_in_files("reveal", &path, None);
+                }
                 DockEvent::Menu { open } => {
                     let take = open || l.searching || l.clipboard;
                     let view = l.layer("dock");

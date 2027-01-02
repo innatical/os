@@ -17,7 +17,7 @@ You run this server from a desktop in your browser. It works like the desktop on
 | Settings | Everything else |
 | Manual | What you're reading |
 
-- Press <kbd>Ctrl</kbd> <kbd>K</kbd>, or <kbd>Command</kbd> <kbd>K</kbd> on a Mac, to search.
+- Press <kbd>Ctrl</kbd> <kbd>K</kbd>, or <kbd>Command</kbd> <kbd>K</kbd> on a Mac, to search your apps, your notes, the files in your home folder, Settings and this manual.
 - Click the logo in the top left corner to open control center, which shows when something needs attention.
 - Pick another color in **Settings > Appearance**. Servers start in graphite and desktops in blue, so you can tell them apart.
 

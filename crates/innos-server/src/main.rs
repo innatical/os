@@ -52,7 +52,8 @@ async fn cloud_on(config: &Config) -> Result<(), Failure> {
         commands::confirm(
             "This changes how the server is set up. People will sign in with their innaticalID, \
              and passwords on this server stop working.\n\
-             To only add access from innaticalCloud, use Settings > innaticalCloud.",
+             To only add access from innaticalCloud, use Settings > Cloud, or Set up in \
+             Settings > Account if the server isn't linked yet.",
         )?;
     }
     if let Some(link) = store.link().await? {

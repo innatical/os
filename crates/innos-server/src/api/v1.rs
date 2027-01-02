@@ -27,7 +27,7 @@ use super::{
     server::{HistoryQuery, ProjectDeveloper, ProjectSource, dev_apply_project, service_history},
 };
 use crate::{
-    cluster::{DeployState, Health, Release, ReleaseStatus},
+    cluster::{Commit, DeployState, Health, Release, ReleaseStatus},
     deploy::{
         Kind, Source, Spec,
         jobs::{self, Status},
@@ -146,6 +146,8 @@ struct Deploy {
     at: u64,
     by: String,
     title: String,
+    author: Option<String>,
+    commit: Option<Commit>,
     project: Option<String>,
     changes: Vec<String>,
     status: ReleaseStatus,
@@ -416,6 +418,8 @@ fn release(release: &Release) -> Deploy {
         at: release.at,
         by: release.by.clone(),
         title: release.title.clone(),
+        author: release.author.clone(),
+        commit: release.commit.clone(),
         project: release.project.clone(),
         changes: release.changes.clone(),
         status: release.status,
@@ -616,6 +620,7 @@ mod tests {
             rollback_of: None,
             source: String::new(),
             project: None,
+            commit: None,
         }));
         same(&all, "Events", Events { events: Vec::new(), next: 0, missed: false });
         same(&all, "Event", Event {

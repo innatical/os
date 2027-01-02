@@ -1,6 +1,12 @@
-use gpui::{Bounds, Pixels, Window, point, px, size};
+use gpui::{Bounds, Pixels, ScrollHandle, Window, point, px, size};
 
 use crate::wm::COMPACT;
+
+/// How far down an area is scrolled. GPUI only limits the offset after a view has rendered, so until
+/// then it can be past either end.
+pub fn scrolled(scroll: &ScrollHandle) -> f32 {
+    (-f32::from(scroll.offset().y)).min(scroll.max_offset().y.into()).max(0.)
+}
 
 /// A window's size, and how much of each edge is behind a notch, the browser's controls or the keyboard.
 /// Backgrounds fill the whole window; everything else stays inside.
@@ -63,7 +69,50 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollDelta, ScrollEvent,
+        StatefulInteractiveElement, Styled, TestAppContext, div,
+    };
+
     use super::*;
+
+    struct Page {
+        scroll: ScrollHandle,
+        tall: f32,
+        furthest: Rc<Cell<f32>>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.furthest.set(self.furthest.get().max(scrolled(&self.scroll)));
+            div()
+                .id("page")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(div().flex_none().h(px(self.tall)))
+        }
+    }
+
+    #[gpui::test]
+    fn a_page_never_renders_scrolled_past_its_end(cx: &mut TestAppContext) {
+        for (tall, most) in [(200., 0.), (450., 50.)] {
+            let furthest = Rc::new(Cell::new(0.));
+            let page = Page { scroll: ScrollHandle::new(), tall, furthest: furthest.clone() };
+            let (_, cx) = cx.add_window_view(|_, _| page);
+            cx.simulate_resize(size(px(400.), px(400.)));
+            cx.run_until_parked();
+            cx.simulate_event(ScrollEvent {
+                position: point(px(100.), px(100.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert_eq!(furthest.get(), most);
+        }
+    }
 
     #[test]
     fn the_keyboard_covers_the_bottom_safe_area() {

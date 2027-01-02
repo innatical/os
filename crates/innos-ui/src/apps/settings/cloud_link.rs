@@ -3,18 +3,25 @@ use std::{rc::Rc, time::Duration};
 use api::{ApiError, Link, Remote};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
 };
 
-use super::kit::{action, badge, card, copy, hero, item, line};
+use super::{
+    account::{INNDIGO, brand_card, main_button, side_button},
+    kit::{action, card, copy_button, item, line},
+};
 use crate::{
-    MONO, dialog,
+    MONO,
+    color::Color,
+    dialog,
     errors::error_text,
     parts::{pending, problem},
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, Variant, button, switch},
+    widgets::{Disable, icon, switch},
 };
+
+const NODE: f32 = 64.;
 
 pub struct Confirmed;
 
@@ -114,7 +121,7 @@ impl CloudLink {
     }
 
     fn cancel(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        button("cloud-cancel", "Cancel", Variant::Outline, Size::Default, theme)
+        side_button("cloud-cancel", "Cancel", theme)
             .disabled(self.pending)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.run(cx, async move |api| api.cancel_pairing().await.map(drop))
@@ -157,12 +164,13 @@ impl CloudLink {
             );
         });
         let state = if link.access { "Open from anywhere" } else { "Access is off" };
-        let address = copy("cloud-address", "Copy address", format!("https://{}", link.address), theme, cx);
+        let address = format!("https://{}", link.address);
+        let copy = copy_button("cloud-address", "Copy", address, cx, |id, label| main_button(id, label, theme));
         div()
             .flex()
             .flex_col()
-            .gap_8()
-            .child(hero(badge("cloud", 64., theme), link.address.clone(), state, theme).child(address))
+            .gap_3()
+            .child(stage(remote, link.address.clone(), state, vec![copy.into_any_element()], cx))
             .child(card(
                 vec![
                     self.access(&link, theme, cx),
@@ -206,13 +214,7 @@ impl CloudLink {
             && let Some(account) = pairing.account.clone()
         {
             let email = account.email.clone();
-            let confirm = button(
-                "cloud-confirm",
-                "Yes, that's me",
-                Variant::Primary,
-                Size::Default,
-                theme,
-            )
+            let confirm = main_button("cloud-confirm", "Yes, that's me", theme)
             .disabled(self.pending)
             .on_click(cx.listener(move |this, _, _, cx| {
                 let id = account.id.clone();
@@ -220,34 +222,20 @@ impl CloudLink {
                     api.confirm_pairing(&id).await.map(drop)
                 })
             }));
-            return hero(badge("circle-user", 64., theme), "Is this you?", email, theme)
-                .child(div().flex().gap_2().child(self.cancel(theme, cx)).child(confirm))
-                .into_any_element();
+            let actions = vec![self.cancel(theme, cx), confirm.into_any_element()];
+            return stage(remote, "Is this you?", email, actions, cx).into_any_element();
         }
         if let Some(pairing) = pairing.filter(|p| p.status == "pending") {
             let url = pairing.url.clone();
             let fingerprint = remote.fingerprint.clone().unwrap_or_default();
-            let open = button(
-                "cloud-open",
-                "Open innaticalCloud",
-                Variant::Primary,
-                Size::Default,
-                theme,
-            )
-            .on_click(move |_, _, cx| cx.open_url(&url));
+            let open = main_button("cloud-open", "Open innaticalCloud", theme).on_click(move |_, _, cx| cx.open_url(&url));
+            let actions = vec![self.cancel(theme, cx), open.into_any_element()];
+            let about = "Check the fingerprint first";
             return div()
                 .flex()
                 .flex_col()
-                .gap_8()
-                .child(
-                    hero(
-                        badge("cloud", 64., theme),
-                        pairing.code.clone(),
-                        "Approve this code in innaticalCloud if the fingerprint matches",
-                        theme,
-                    )
-                    .child(div().flex().gap_2().child(self.cancel(theme, cx)).child(open)),
-                )
+                .gap_3()
+                .child(stage(remote, pairing.code.clone(), about, actions, cx))
                 .child(card(
                     vec![
                         line()
@@ -264,7 +252,7 @@ impl CloudLink {
             Some("expired") => Some("The code expired."),
             _ => None,
         };
-        let start = button("cloud-link", "Link", Variant::Primary, Size::Default, theme)
+        let start = main_button("cloud-link", "Link", theme)
             .disabled(self.pending)
             .on_click(cx.listener(|this, _, _, cx| this.run(cx, async move |api| api.pair().await.map(drop))));
         div()
@@ -272,9 +260,65 @@ impl CloudLink {
             .flex_col()
             .gap_5()
             .children(ended.map(|text| problem(text, theme)))
-            .child(hero(badge("cloud", 64., theme), "innaticalCloud", "Sign in here with an innaticalID", theme).child(start))
+            .child(stage(
+                remote,
+                format!("Link {}", thing(remote)),
+                "Outside access stays off until you turn it on",
+                vec![start.into_any_element()],
+                cx,
+            ))
             .into_any_element()
     }
+}
+
+/// What linking connects. Its lines are solid where something can get through.
+fn stage(
+    remote: &Remote,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    actions: Vec<AnyElement>,
+    cx: &App,
+) -> gpui::Div {
+    let tile = |color: Color| {
+        div().flex().items_center().justify_center().size(px(NODE)).rounded(px(NODE * 0.28)).bg(color)
+    };
+    let node = |picture: gpui::Div, name: SharedString| {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .w(px(112.))
+            .child(picture)
+            .child(div().max_w_full().truncate().text_size(px(14.)).text_color(Color::WHITE.alpha(0.8)).child(name))
+    };
+    let plain = |glyph: &'static str| {
+        tile(INNDIGO.mix_oklch(80.0, Color::WHITE)).child(icon(glyph).size(px(NODE * 0.42)).text_color(Color::WHITE))
+    };
+    let logo = svg().path("icons/logo.svg").w(px(NODE * 0.45 * 511. / 649.)).h(px(NODE * 0.45)).text_color(INNDIGO);
+    let wire = |solid: bool| {
+        div().flex().flex_1().items_center().h(px(NODE)).child(
+            div()
+                .w_full()
+                .border_t_2()
+                .when(!solid, |el| el.border_dashed())
+                .border_color(Color::WHITE.alpha(if solid { 1.0 } else { 0.5 })),
+        )
+    };
+    let (linked, access) = remote.link.as_ref().map_or((false, false), |link| (true, link.access));
+    let here = remote.cluster.clone().map_or_else(|| cx.global::<Session>().host.clone(), Into::into);
+    let picture = div()
+        .flex()
+        .w_full()
+        .max_w(px(480.))
+        .mx_auto()
+        .child(node(plain("laptop"), "Your devices".into()))
+        .child(wire(access))
+        .child(tile(Color::WHITE).flex_none().mx_6().child(logo))
+        .child(wire(linked))
+        .child(node(plain("server"), here));
+    brand_card("Cloud", Some(picture.into_any_element()), title.into(), Some(detail.into()), actions)
 }
 
 fn thing(remote: &Remote) -> &'static str {

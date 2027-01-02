@@ -22,7 +22,7 @@ pub use about::{
 pub use autoscale::{AutoscaleChange, AutoscaleState, Made};
 pub use deploy::{
     ProjectFile,
-    About, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus,
+    About, Commit, DeployChange, DeployKey, DeployState, Deployed, Origin, Release, ReleaseStatus,
     Repository, Waiting, Writer,
 };
 pub use lease::{LEASE, LEASE_MARGIN};

@@ -26,6 +26,8 @@ pub struct Launcher {
 
 pub enum Go {
     Window(SharedString),
+    /// An app at a place in it, like a page of Settings.
+    At { key: SharedString, route: String },
     Url(String),
     Launch(String),
     /// Opens with its default app, or in Files without one.
@@ -89,10 +91,11 @@ pub fn builtins(cx: &App) -> Vec<Builtin> {
     Builtin::ALL.into_iter().filter(|b| allowed(*b, cx)).collect()
 }
 
-/// Keeps who's signed in and the edition fresh for a process with no view to watch them from.
+/// Keeps who's signed in, the edition and our own apps fresh for a process with no view to watch them from.
 pub fn keep_builtins(cx: &mut App, changed: impl Fn(&mut App) + Clone + 'static) {
     let status = data::keep::<data::Status>(cx);
     let edition = data::keep::<data::Edition>(cx);
+    data::keep::<data::Native>(cx);
     let also = changed.clone();
     cx.observe(&status, move |_, cx| also(cx)).detach();
     cx.observe(&edition, move |_, cx| changed(cx)).detach();

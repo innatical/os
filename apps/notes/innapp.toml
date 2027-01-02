@@ -1,12 +1,13 @@
 id = "notes"
 name = "Notes"
-version = "0.2.0"
+version = "0.3.0"
 icon = "icon.png"
 icon_style = "glyph"
 hue = "#f5b40b"
 
 [permissions]
 files = "Notes"
+search = true
 
 [[widgets]]
 name = "recent"

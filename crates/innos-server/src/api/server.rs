@@ -2494,6 +2494,7 @@ async fn deploy_view(state: &Hosted, who: &Caller) -> Result<Value> {
                 "error": release.error,
                 "rollback_of": release.rollback_of,
                 "project": release.project,
+                "commit": release.commit,
             })
         })
         .collect();
@@ -2644,6 +2645,7 @@ async fn apply_deploy_for(
             rollback_of: None,
             hold: false,
             project: None,
+            commit: None,
         },
         unchecked,
     )
@@ -3669,6 +3671,13 @@ impl ProjectDeveloper {
         }
     }
 
+    fn reason(&self, described: Option<crate::github::Described>) -> crate::deploy::run::Reason {
+        match self {
+            Self::Caller(_) => crate::deploy::run::Reason::default(),
+            Self::Workflow(workflow) => workflow.reason(described),
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Self::Caller(who) => who.by.clone(),
@@ -3929,6 +3938,8 @@ pub(super) struct ProjectSource {
     environment: Option<String>,
     #[serde(default)]
     skip_checks: bool,
+    #[serde(default)]
+    commit: Option<crate::github::Described>,
 }
 
 impl ProjectSource {
@@ -3999,9 +4010,10 @@ pub(super) async fn dev_apply_project(
     State(state): State<AppState>,
     who: ProjectDeveloper,
     Path(name): Path<String>,
-    Json(body): Json<ProjectSource>,
+    Json(mut body): Json<ProjectSource>,
 ) -> Result<Response> {
     let repository = who.may(&name, Permission::Deploy)?;
+    let reason = who.reason(body.commit.take());
     let unchecked = match &who {
         ProjectDeveloper::Caller(who) => skips_checks(who, body.skip_checks)?,
         ProjectDeveloper::Workflow(_) if body.skip_checks => {
@@ -4021,7 +4033,7 @@ pub(super) async fn dev_apply_project(
         &name,
         Some(source),
         who.describe(),
-        None,
+        reason,
         repository.as_ref(),
         unchecked,
     )
@@ -4041,8 +4053,8 @@ async fn dev_remove_project(
         return Err(refused(who, Permission::Deploy));
     }
     let repository = who.may(&name, Permission::Deploy)?;
-    crate::deploy::run::release_project(&state, &name, None, who.describe(), None, repository.as_ref(), false)
-        .await?;
+    let (by, reason) = (who.describe(), who.reason(None));
+    crate::deploy::run::release_project(&state, &name, None, by, reason, repository.as_ref(), false).await?;
     let current = state.cluster.deploy_state().await.unwrap_or_default();
     Ok(Json(project_json(&current, &name)).into_response())
 }

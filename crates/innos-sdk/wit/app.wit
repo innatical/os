@@ -49,20 +49,14 @@ interface widgets {
     handle: func(name: string, event: event) -> result<option<string>, string>;
 }
 
-interface search {
-    record found {
-        title: string,
-        detail: option<string>,
-        route: string,
-    }
-
-    find: func(query: string) -> list<found>;
-}
-
 interface events {
     on-timer: func(name: string);
     /// The daemon sent the app a message through the OS.
     on-daemon: func(topic: string, body: list<u8>);
+    /// The person opened the desktop's search, so the app can catch up on what
+    /// it adds to it. It never gets what they type. Only apps with
+    /// `permissions.search` are called.
+    on-search: func() -> result<_, string>;
 }
 
 world native-app {
@@ -73,11 +67,11 @@ world native-app {
     import schedule;
     import daemon;
     import files;
+    import search;
     import locale;
     import log;
 
     export app;
     export widgets;
-    export search;
     export events;
 }

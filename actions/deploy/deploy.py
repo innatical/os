@@ -98,16 +98,48 @@ def pin(source, spec):
     return source
 
 
-def pull_request():
-    """The number of the pull request this runs for, and whether it was just closed."""
+def event():
     try:
         with open(os.environ["GITHUB_EVENT_PATH"]) as file:
-            event = json.load(file)
+            return json.load(file)
     except (KeyError, OSError, ValueError):
+        return {}
+
+
+def pull_request():
+    """The number of the pull request this runs for, and whether it was just closed."""
+    found = event()
+    if "pull_request" not in found:
         return None, False
-    if "pull_request" not in event:
-        return None, False
-    return event.get("number"), event.get("action") == "closed"
+    return found.get("number"), found.get("action") == "closed"
+
+
+def commit():
+    """What this deploys: the pull request, or the commit the workflow runs for."""
+    found = event()
+    pull = found.get("pull_request")
+    if pull:
+        return {
+            "id": pull["head"]["sha"],
+            "message": f"{pull['title']} (#{pull['number']})",
+            "author": pull["user"]["login"],
+        }
+    sha = os.environ.get("GITHUB_SHA")
+    head = found.get("head_commit") or {}
+    if head.get("id") == sha and head.get("message"):
+        return {"id": sha, "message": head["message"], "author": (head.get("author") or {}).get("name") or ""}
+    try:
+        log = subprocess.run(
+            ["git", "-c", "safe.directory=*", "log", "-1", "--format=%an%n%s", sha or "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if log.returncode != 0 or not sha:
+        return None
+    author, _, message = log.stdout.partition("\n")
+    return {"id": sha, "message": message, "author": author}
 
 
 def filled(value, number):
@@ -178,7 +210,9 @@ def main():
     if os.environ["INNOS_PIN"] == "true":
         source = pin(source, spec)
 
-    body = {"source": source, "environment": environment} if environment else {"source": source}
+    body = {"source": source, "commit": commit()}
+    if environment:
+        body["environment"] = environment
     status, reply = cluster.call("PUT", f"/dev/projects/{project}", body)
     if status != 200:
         fail(f"The cluster refused the deploy ({status}): {reply.get('detail') or json.dumps(reply)}")

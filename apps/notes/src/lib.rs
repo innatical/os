@@ -3,13 +3,13 @@ wit_bindgen::generate!({
     world: "native-app",
 });
 
+mod finding;
 mod store;
 mod time;
 
 use exports::innos::os::{
     app::{self, Context, Screen},
     events,
-    search::{self, Found},
     widgets::{self, Size, Widget},
 };
 use innos::os::ui::{
@@ -159,11 +159,11 @@ impl View {
     }
 }
 
-fn display_title(note: &Note) -> String {
-    if note.title == UNTITLED || note.title.starts_with(&format!("{UNTITLED} ")) {
+fn display_title(title: &str) -> String {
+    if title == UNTITLED || title.starts_with(&format!("{UNTITLED} ")) {
         NEW_NOTE.into()
     } else {
-        note.title.clone()
+        title.to_owned()
     }
 }
 
@@ -194,7 +194,7 @@ fn row(
         ("Pin", "pin", "pin:")
     };
     b.add(Node::Row(Row {
-        title: display_title(note),
+        title: display_title(&note.title),
         detail: Some(format!("{}  {preview}", time::short(note.modified, today))),
         icon: note.pinned.then(|| Icon::Symbol("pin".into())),
         action: Some(format!("open:{}", note.path)),
@@ -565,7 +565,7 @@ impl widgets::Guest for Notes {
             }
             (Size::Small, Some(note)) => {
                 let title = b.add(Node::Text(Text {
-                    value: display_title(note),
+                    value: display_title(&note.title),
                     tone: Tone::Normal,
                     size: Gap::Medium,
                     strong: true,
@@ -594,7 +594,7 @@ impl widgets::Guest for Notes {
                     .take(3)
                     .map(|note| {
                         b.add(Node::Row(Row {
-                            title: display_title(note),
+                            title: display_title(&note.title),
                             detail: Some(time::short(note.modified, &today)),
                             icon: note.pinned.then(|| Icon::Symbol("pin".into())),
                             action: Some(format!("open:{}", note.path)),
@@ -632,39 +632,12 @@ impl widgets::Guest for Notes {
     }
 }
 
-impl search::Guest for Notes {
-    fn find(query: String) -> Vec<Found> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let Ok(found) = store::notes(None) else {
-            return Vec::new();
-        };
-        found
-            .into_iter()
-            .take(MAX_SEARCHED)
-            .filter_map(|note| {
-                let in_title = note.title.to_lowercase().contains(&query);
-                let line = store::read(&note.path).ok().and_then(|text| {
-                    text.lines()
-                        .find(|l| l.to_lowercase().contains(&query))
-                        .map(|l| l.trim().chars().take(120).collect::<String>())
-                });
-                (in_title || line.is_some()).then(|| Found {
-                    detail: line.or(note.folder.clone()),
-                    route: format!("/note/{}", encode(&note.path)),
-                    title: display_title(&note),
-                })
-            })
-            .take(20)
-            .collect()
-    }
-}
-
 impl events::Guest for Notes {
     fn on_timer(_name: String) {}
     fn on_daemon(_topic: String, _body: Vec<u8>) {}
+    fn on_search() -> Result<(), String> {
+        finding::catch_up()
+    }
 }
 
 export!(Notes);

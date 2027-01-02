@@ -15,8 +15,8 @@ use super::{
     secrets::{self, Target},
     shared::{
         AMBER, Busy, Container, Done, GREEN, Level, Live, RESTING, Shown, ago, amber_text, dot, families, fitted, gather,
-        glyph, health, heading, hint, last_good, level_dot, level_text, list, members, red_text, release_mark,
-        releases, short_name, since, tag, ticks, took, touches, totals, trouble, version, worst,
+        glyph, health, heading, hint, last_good, level_dot, level_text, list, members, red_text, release_author,
+        release_mark, releases, short_name, since, tag, ticks, took, touches, totals, trouble, version, worst,
     },
 };
 use crate::{
@@ -552,7 +552,14 @@ impl ProjectPage {
         table.into_any_element()
     }
 
-    fn deploys(&self, view: &Deployment, history: &[&DeployRelease], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn deploys(
+        &self,
+        view: &Deployment,
+        history: &[&DeployRelease],
+        wide: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let section = div().flex().flex_col().gap_3().child(heading("Deploys", None));
         if history.is_empty() {
             return section.child(hint("None yet", theme)).into_any_element();
@@ -578,7 +585,7 @@ impl ProjectPage {
                     this.open = (this.open != Some(id)).then_some(id);
                     cx.notify();
                 }))
-                .children(release_line(release, live == Some(id), theme));
+                .children(release_line(release, live == Some(id), open, wide, theme));
             rows = rows.child(head);
             if open {
                 rows = rows.child(self.opened(release, view, live == Some(id), theme, cx));
@@ -602,7 +609,7 @@ impl ProjectPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let by = release.author.clone().unwrap_or_else(|| release.by.clone());
+        let by = release_author(release).unwrap_or(&release.by);
         let mut about = format!("{by}, {}", ago(Some(release.at)));
         if let Some(finished) = release.finished_at {
             about.push_str(&format!(", took {}", took(finished - release.at)));
@@ -612,6 +619,19 @@ impl ProjectPage {
         }
         let id = release.id;
         let goes_back = !live && release.status != "deploying" && self.returns(release, view) && may("deploy", cx);
+        let roll_back = goes_back.then(|| {
+            button(SharedString::from(format!("rollback-{id}")), "", Variant::Outline, Size::Small, theme)
+                .disabled(self.pending)
+                .child(icon("arrow-rotate-left").size(px(12.)).text_color(theme.foreground))
+                .child("Roll back to this")
+                .when(!self.pending, |el| el.on_click(cx.listener(move |this, _, _, cx| this.roll_back(id, cx))))
+        });
+        let commit = release.commit.as_ref().map(|commit| {
+            let url = format!("https://github.com/{}/commit/{}", commit.repository, commit.id);
+            button(SharedString::from(format!("commit-{id}")), "View", Variant::Outline, Size::Small, theme)
+                .child(div().font_family(MONO).child(release_mark(release)))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        });
         div()
             .flex()
             .flex_col()
@@ -626,17 +646,8 @@ impl ProjectPage {
                 div().flex().flex_col().gap_1().children(release.changes.iter().cloned().map(|c| div().child(c)))
             }))
             .child(hint(about, theme))
-            .when(goes_back, |el| {
-                el.child(
-                    button(SharedString::from(format!("rollback-{id}")), "", Variant::Outline, Size::Small, theme)
-                        .mt_1()
-                        .disabled(self.pending)
-                        .child(icon("arrow-rotate-left").size(px(12.)).text_color(theme.foreground))
-                        .child("Roll back to this")
-                        .when(!self.pending, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| this.roll_back(id, cx)))
-                        }),
-                )
+            .when(commit.is_some() || roll_back.is_some(), |el| {
+                el.child(div().flex().flex_wrap().gap_2().mt_1().children(commit).children(roll_back))
             })
             .into_any_element()
     }
@@ -790,8 +801,8 @@ fn now() -> i64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// One deploy on one line, for lists of them.
-pub fn release_line(release: &DeployRelease, live: bool, theme: &Theme) -> Vec<AnyElement> {
+/// One deploy on one line, for lists of them. Unless it's `wide`, there's only room for its author or its commit.
+pub fn release_line(release: &DeployRelease, live: bool, open: bool, wide: bool, theme: &Theme) -> Vec<AnyElement> {
     let green = if theme.dark { Color::hex(0x34d399) } else { Color::hex(0x047857) };
     let failed = release.status == "failed";
     let mark = match release.status.as_str() {
@@ -812,15 +823,20 @@ pub fn release_line(release: &DeployRelease, live: bool, theme: &Theme) -> Vec<A
         div()
             .flex_1()
             .min_w_0()
-            .truncate()
+            .when(!open, |el| el.truncate())
             .font_weight(FontWeight::MEDIUM)
             .when(old, |el| el.text_color(theme.mist))
             .child(release.title.clone())
             .into_any_element(),
     ];
     line.extend(state);
+    let author = release_author(release);
+    if let Some(author) = author {
+        let name = div().flex_none().max_w(px(120.)).truncate().text_color(theme.mist).child(author.to_owned());
+        line.push(name.into_any_element());
+    }
     let commit = release_mark(release);
-    if !commit.is_empty() {
+    if !commit.is_empty() && (wide || author.is_none()) {
         line.push(
             div().flex_none().font_family(MONO).text_size(px(13.)).text_color(theme.mist).child(commit).into_any_element(),
         );
@@ -856,7 +872,8 @@ impl Render for ProjectPage {
         .collect();
         let room = sidebar::window_width(self.owner, cx) - sidebar::width(self.owner, "deploy", cx);
         let beside = room > 720. && !sidebar::stacked(self.owner, cx);
-        let deploys = self.deploys(&view, &history, &theme, cx);
+        let column = if beside && !side.is_empty() { room * 0.6 } else { room };
+        let deploys = self.deploys(&view, &history, column > 640., &theme, cx);
         let lower = if side.is_empty() {
             deploys
         } else {

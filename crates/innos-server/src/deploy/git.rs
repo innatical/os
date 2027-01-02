@@ -70,7 +70,7 @@ pub fn valid_path(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
 }
 
-fn valid_commit(commit: &str) -> bool {
+pub fn valid_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

@@ -222,7 +222,6 @@ POST /metrics/token admin
 GET /native person
 POST /native admin
 DELETE /native/{id} admin
-POST /native/{id}/search person
 POST /native/{id}/view person
 POST /native/{id}/widgets/{name} person
 POST /native/{id}/widgets/{name}/event person
@@ -241,6 +240,12 @@ GET /roles people
 DELETE /roles/{name} admin
 PUT /roles/{name} admin
 PUT /roles/organization/{id} people
+GET /search person
+POST /search/open person
+DELETE /search/picks person
+POST /search/picks person
+GET /search/settings person
+PUT /search/settings person
 GET /secrets person
 GET /secrets/{vault} person
 POST /secrets/{vault} person

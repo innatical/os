@@ -113,6 +113,40 @@ interface files {
     trash: func(path: string) -> result<_, string>;
 }
 
+/// What the person can find from the desktop's search. Apps add items ahead of
+/// time, and only for the person using them. It needs `permissions.search`.
+/// The items are cleared when the app's version changes, so the new one can
+/// add them again in its own form.
+interface search {
+    record item {
+        /// The app's own name for it. Adding it again replaces it.
+        id: string,
+        title: string,
+        detail: option<string>,
+        /// More to find it by, of which the first 32 KB is used. When this is
+        /// what matches, the line that does is shown instead of `detail`.
+        text: option<string>,
+        /// Where the app opens.
+        route: string,
+        /// The file it's about, in the app's folder, so it isn't listed twice.
+        file: option<string>,
+        /// When it last changed, in seconds since 1970. Newer items come first.
+        modified: s64,
+    }
+
+    record known {
+        id: string,
+        modified: s64,
+    }
+
+    /// What's there already, to work out what changed.
+    added: func() -> result<list<known>, string>;
+    /// Up to 10,000 in all. Add many in batches, so the earlier ones are kept
+    /// if the app runs out of time.
+    add: func(items: list<item>) -> result<_, string>;
+    remove: func(ids: list<string>) -> result<_, string>;
+}
+
 /// The time zone and clock of the person using the app, from their device
 /// when it's known and otherwise the server's, so apps can show local times.
 interface locale {

@@ -12,7 +12,7 @@ mod traffic;
 
 use std::rc::Rc;
 
-use api::{DeployOrigin, DeployPlan, DeployRelease, DeployedItem, Deployment};
+use api::{DeployPlan, DeployRelease, DeployedItem, Deployment};
 use gpui::{
     AnyElement, AnyView, App, AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
@@ -689,7 +689,7 @@ impl Deploy {
             .collect()
     }
 
-    /// Everything the search finds: services by name, and deploys by title or commit.
+    /// Everything the search finds: services by name, and deploys by title, commit or author.
     fn found(&self, needle: &str, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let services: Vec<&DeployedItem> = view
             .items
@@ -701,14 +701,16 @@ impl Deploy {
             .history
             .iter()
             .filter(|r| {
-                let commit = matches!(&r.origin, DeployOrigin::Git { commit } if commit.starts_with(needle));
-                commit || r.title.to_lowercase().contains(needle)
+                shared::release_commit(r).is_some_and(|commit| commit.starts_with(needle))
+                    || r.title.to_lowercase().contains(needle)
+                    || shared::release_author(r).is_some_and(|who| who.to_lowercase().contains(needle))
             })
             .take(FOUND)
             .collect();
         if services.is_empty() && deploys.is_empty() {
             return hint("Nothing found", theme).into_any_element();
         }
+        let wide = sidebar::window_width(cx.entity_id(), cx) > pages::WIDE;
         let hover = theme.hover;
         let rows = services.iter().enumerate().map(|(index, item)| {
             let level = health(item, view).0;
@@ -740,7 +742,7 @@ impl Deploy {
                 el.child(div().flex().flex_col().gap_3().child(heading("Services", None)).child(list))
             })
             .when(!deploys.is_empty(), |el| {
-                let list = pages::recent(view, deploys, &go, theme);
+                let list = pages::recent(view, deploys, &go, wide, theme);
                 el.child(div().flex().flex_col().gap_3().child(heading("Deploys", None)).child(list))
             })
             .into_any_element()

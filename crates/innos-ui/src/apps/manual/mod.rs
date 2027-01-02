@@ -3,7 +3,7 @@ mod pictures;
 mod search;
 mod text;
 
-use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::OnceLock, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext, ClipboardItem, Context, Entity, EntityId, FontStyle, FontWeight, HighlightStyle, ImageSource,
@@ -29,7 +29,9 @@ use crate::{
 const MEASURE: f32 = 700.0;
 
 pub struct Manual {
-    status: Entity<data::Query<data::Status>>,
+    /// The compositor's window it's in, if it's in one.
+    window: Option<u32>,
+    status:Entity<data::Query<data::Status>>,
     page: &'static str,
     route: Option<String>,
     shown: Option<(Edition, &'static str, Rc<Document>)>,
@@ -43,9 +45,26 @@ pub struct Manual {
     copied: Option<usize>,
 }
 
+/// What's in the manual about `query`, as titles with what they say and where they are.
+pub fn find(query: &str, most: usize, cx: &App) -> Vec<(String, String, String)> {
+    static DESKTOP: OnceLock<Vec<Passage>> = OnceLock::new();
+    static SERVER: OnceLock<Vec<Passage>> = OnceLock::new();
+    let Some(status) = data::query_ref::<data::Status>(cx) else { return Vec::new() };
+    let (edition, index) = if status.server { (Edition::Server, &SERVER) } else { (Edition::Desktop, &DESKTOP) };
+    let index = index.get_or_init(|| edition.pages().flat_map(|p| text::passages(p.slug, p.source)).collect());
+    text::search(index, query)
+        .into_iter()
+        .take(most)
+        .map(|(passage, excerpt)| match &passage.heading {
+            Some((name, slug)) => (name.clone(), excerpt, format!("{}#{slug}", passage.page)),
+            None => (passage.title.clone(), excerpt, passage.page.to_owned()),
+        })
+        .collect()
+}
+
 /// The manual, and the search field for its window's bar.
-pub fn open(route: &str, cx: &mut App) -> (AnyView, AnyView) {
-    let manual = cx.new(|cx| Manual::new(route, cx));
+pub fn open(window: Option<u32>, route: &str, cx: &mut App) -> (AnyView, AnyView) {
+    let manual = cx.new(|cx| Manual { window, ..Manual::new(route, cx) });
     sidebar::searches(manual.entity_id(), cx);
     let bar = cx.new(|cx| search::SearchBar::new(manual.clone(), cx));
     (manual.into(), bar.into())
@@ -56,6 +75,7 @@ impl Manual {
         let status = data::watch::<data::Status, _>(cx);
         let search = search::field(cx);
         Self {
+            window: None,
             status,
             page: "welcome",
             route: Some(route.to_owned()).filter(|r| !r.is_empty()),
@@ -83,11 +103,20 @@ impl Manual {
     }
 
     fn go(&mut self, page: &'static Page, heading: Option<String>, cx: &mut Context<Self>) {
+        if self.window.is_some() {
+            crate::compositor::send_as(self.window, serde_json::json!({ "type": "route", "route": page.slug }), cx);
+        }
         self.page = page.slug;
         self.copied = None;
         self.jump.set(heading);
         sidebar::show(cx.entity_id(), page.title(), cx);
         sidebar::to_top(cx.entity_id(), cx);
+        cx.notify();
+    }
+
+    pub fn show(&mut self, route: &str, cx: &mut Context<Self>) {
+        self.listing = false;
+        self.route = Some(route.to_owned());
         cx.notify();
     }
 

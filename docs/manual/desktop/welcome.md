@@ -17,7 +17,9 @@ The dock along the bottom shows your open and pinned apps.
 
 ## Search
 
-Press <kbd>Super</kbd> <kbd>Space</kbd>, type the name of an app or file, and press <kbd>Enter</kbd>. Super is the key with the Windows logo, or Command on an Apple keyboard.
+Press <kbd>Super</kbd> <kbd>Space</kbd>, type what you're looking for, and press <kbd>Enter</kbd>. Super is the key with the Windows logo, or Command on an Apple keyboard.
+
+Search finds your apps, your notes, the files in your home folder by name, pages of Settings and this manual. What you've opened before comes first the next time you type the same thing. That's only remembered on this computer. In **Settings > Search** you can clear it, or choose what search looks through.
 
 ![Typing "set" in the search box, with Settings as the first result](../images/desktop-search.webp)
 

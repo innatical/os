@@ -532,6 +532,15 @@ impl Files {
         .map_err(AppError::internal)?
     }
 
+    /// For looking through someone's home as them, without the trash folder that [`Self::scoped`] makes.
+    pub fn looking(home: PathBuf, uid: u32, gid: u32) -> Self {
+        Self {
+            trash: Arc::new(home.join(format!("{HIDDEN}trash"))),
+            root: Arc::new(Root { path: home, fence: None }),
+            owner: Some((uid, gid)),
+        }
+    }
+
     pub fn whole_machine(&self) -> bool {
         self.owner.is_none()
     }

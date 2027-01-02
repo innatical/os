@@ -33,7 +33,7 @@ use crate::{
     motion::{self, Tween},
     palette::{self, Part},
     parts::{meter, tabular},
-    screen::Screen,
+    screen::{Screen, scrolled},
     session::Session,
     theme::Theme,
     widgets::{Size as ButtonSize, Variant, backdrop_blur, button, icon},
@@ -1374,7 +1374,7 @@ impl Render for HomeScreen {
         let notices = if noticed { self.notices.get() + 40. } else { 0. };
         let screen = Screen::of(window);
         let start = screen.top + crate::wm::TOP + 20.;
-        let clear = screen.height - screen.bottom - crate::wm::DOCK - start - notices - f32::from(self.scroll.offset().y);
+        let clear = screen.height - screen.bottom - crate::wm::DOCK - start - notices + scrolled(&self.scroll);
         for p in &placed {
             let [left, top, w, h] = shown[&p.id];
             let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
@@ -1498,7 +1498,7 @@ impl Render for HomeScreen {
         let buttons_below = editing && screen.compact();
         let covered = screen.bottom + crate::wm::DOCK + if buttons_below { 48. } else { 0. };
         let space = space_below(start + notices + height, screen.height, covered, pitch_y);
-        let under = (-f32::from(self.scroll.offset().y) / 24.).clamp(0., 1.);
+        let under = (scrolled(&self.scroll) / 24.).min(1.);
         let wall = palette::top_color(cx).unwrap_or(theme.wall);
         let behind_bar = (under > 0.).then(|| {
             let tall = screen.top + crate::wm::TOP + 12.;

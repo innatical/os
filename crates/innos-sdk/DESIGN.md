@@ -10,7 +10,7 @@ This is the plan the SDK follows, and it changes as apps find gaps in it.
 | Manifest | `innapp.toml`, with its name, permissions, settings, widgets and actions |
 | Daemon | An optional container, for work a component can't do, like heavy processing or existing Linux software |
 
-The OS calls into the component to draw screens and widgets, handle input, answer searches and run timers.
+The OS calls into the component to draw screens and widgets, handle input, keep search up to date and run timers.
 
 The interface is written in WIT (`wit/`), so any language with component tooling works. Rust gets the `innos-sdk` crate on top. Store apps that are plain Docker apps keep working as they are.
 
@@ -29,6 +29,7 @@ component = "notes.wasm"
 notifications = true
 http = ["api.github.com"]
 files = "Notes"
+search = true
 
 [[settings]]
 id = "SORT"
@@ -73,6 +74,7 @@ network = []
 | `log` | Lines in the app's log |
 | `locale` | The person's time zone and clock format |
 | `files` | One folder in the person's home, like `~/Notes`, with writes that can check the version they expect |
+| `search` | Items the person can find from the desktop's search, with `permissions.search` |
 | `wasi:http` outgoing | Web requests to the sites listed under `permissions.http` |
 
 ## What an app gives the OS
@@ -82,8 +84,13 @@ network = []
 | `app.view`, `app.handle` | Draw a screen for a route and answer input with the next one |
 | `app.upgrade` | Create or migrate tables after install and updates |
 | `widgets` | Draw home screen widgets and answer presses |
-| `search` | Results for the desktop search |
-| `events` | Timers and messages from the daemon |
+| `events` | Timers, messages from the daemon, and catching up when search opens |
+
+## Search
+
+Apps add items to search ahead of time, so they never see what someone types. When search opens, the OS calls `events.on-search`, and the app compares `search.added` with what it has now, then adds and removes what changed. Each item has a title, a route to open, and optionally text to find it by.
+
+Items belong to the person using the app. They're cleared when the app's version changes or it's uninstalled, and people can turn an app off in **Settings > Search**. `apps/notes/src/finding.rs` is a complete example.
 
 ## UI
 

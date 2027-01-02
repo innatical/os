@@ -2,6 +2,9 @@ id = "showcase"
 name = "Showcase"
 version = "0.1.0"
 
+[permissions]
+search = true
+
 [[widgets]]
 name = "status"
 title = "Showcase"

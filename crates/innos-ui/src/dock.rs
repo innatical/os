@@ -10,8 +10,8 @@ use web_time::Instant;
 use gpui::{
     canvas, div, img, prelude::FluentBuilder, px, relative, AnimationExt, AnyElement, App, AppContext,
     Bounds, Context, ElementId, Entity, FocusHandle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, TextInputAction, WeakEntity, Window,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Task, TextInputAction, WeakEntity, Window,
 };
 
 use innos_desktop_protocol::{Backdrop, Pin};
@@ -20,6 +20,7 @@ use crate::{
     app_icon::{self, Shipped},
     apps::files::looks::{self, Look},
     color::Color,
+    finder::{self, Hit, Target},
     glass::{Glass, Pane},
     icon::{Builtin, Icons, BLEED},
     icon_set,
@@ -27,6 +28,7 @@ use crate::{
     menu::{item, Item},
     motion::{self, Change},
     screen::Screen,
+    session::Session,
     theme::{IconPack, Theme},
     typing::Typing,
 };
@@ -130,6 +132,31 @@ pub struct SearchItem {
     pub linux: Option<crate::linux::LinuxApp>,
 }
 
+/// Something in the search panel.
+struct Row {
+    title: SharedString,
+    detail: Option<SharedString>,
+    icon: DockIcon,
+    linux: Option<crate::linux::LinuxApp>,
+    pin: Option<Pin>,
+}
+
+impl Row {
+    fn app(item: SearchItem) -> Self {
+        let pin = Some(Pin::App { key: item.key.to_string() });
+        Self { title: item.name, detail: None, icon: item.icon, linux: item.linux, pin }
+    }
+
+    fn hit(hit: Hit) -> Self {
+        let (linux, pin) = match hit.target {
+            Target::App(item) => (item.linux, Some(Pin::App { key: item.key.to_string() })),
+            Target::File { path, mime } => (None, Some(Pin::File { path, mime })),
+            Target::Place { .. } => (None, None),
+        };
+        Self { title: hit.title, detail: hit.detail, icon: hit.icon, linux, pin }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DockState {
     pub windows: Vec<DockWindow>,
@@ -153,6 +180,8 @@ pub enum DockEvent {
     Search,
     CloseSearch,
     Open { key: SharedString },
+    /// Opens an app at a place in it, like a page of Settings.
+    OpenAt { key: SharedString, route: String },
     Install,
     CloseClipboard,
     UseClip { id: u64 },
@@ -193,6 +222,15 @@ pub struct Dock {
     nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: Option<FocusHandle>,
     query: String,
+    /// What's found for what's typed.
+    hits: Vec<Hit>,
+    /// The files and what apps added, which come later than the rest.
+    found: api::SearchAnswer,
+    picks: Vec<api::Pick>,
+    looking: Option<Task<()>>,
+    /// Whether more may still come.
+    waiting: bool,
+    results: ScrollHandle,
     active: usize,
     stepped: bool,
     was_active: bool,
@@ -215,6 +253,10 @@ const LIFT: f32 = 8.0;
 const SEARCH_WIDTH: f32 = 344.0;
 const INSTALL_WIDTH: f32 = 188.0;
 const BLUR: f32 = 40.0;
+const HIT_ICON: f32 = 36.0;
+/// How long typing pauses before files are looked for, and how long until asking again while they're still being read.
+const PAUSE: Duration = Duration::from_millis(40);
+const AGAIN: Duration = Duration::from_millis(700);
 const COLUMNS: usize = 5;
 const PANEL_WIDTH: f32 = 544.0;
 const PANEL_HEIGHT: f32 = 480.0;
@@ -343,6 +385,12 @@ impl Dock {
             focus: None,
             typing: None,
             query: String::new(),
+            hits: Vec::new(),
+            found: Default::default(),
+            picks: Vec::new(),
+            looking: None,
+            waiting: false,
+            results: ScrollHandle::new(),
             active: 0,
             stepped: false,
             was_active: false,
@@ -379,28 +427,132 @@ impl Dock {
 
     pub fn set_state(&mut self, state: DockState, cx: &mut Context<Self>) {
         if state != self.state {
-            if !state.searching {
+            if !state.searching && self.state.searching {
                 self.query.clear();
-                self.active = 0;
-                self.stepped = false;
+                self.typed(cx);
+            }
+            if state.searching && !self.state.searching {
+                self.get_picks(cx);
             }
             if !state.clipboard {
                 self.clip.reset();
             }
             let count = self.clip.found(&state.clips).len();
             self.clip.active = self.clip.active.min(count.saturating_sub(1));
+            let items = state.items != self.state.items;
             self.state = state;
+            if items {
+                self.find(cx);
+            }
             cx.notify();
         }
     }
 
-    fn found(&self) -> Vec<&SearchItem> {
-        let text = self.query.trim().to_lowercase();
-        self.state
-            .items
-            .iter()
-            .filter(|item| text.is_empty() || item.name.to_lowercase().contains(&text))
-            .collect()
+    /// Whether every app is shown, since nothing's been typed.
+    fn grid(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+
+    fn count(&self) -> usize {
+        if self.grid() { self.state.items.len() } else { self.hits.len() }
+    }
+
+    fn typed(&mut self, cx: &mut Context<Self>) {
+        self.active = 0;
+        self.stepped = false;
+        self.results.set_offset(Default::default());
+        finder::keep_fitting(&mut self.found, &self.query);
+        self.find(cx);
+        self.look_further(cx);
+        cx.notify();
+    }
+
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let was = self.hits.get(self.active).filter(|_| self.stepped).map(|hit| hit.key.clone());
+        self.hits = finder::find(&self.state.items, &self.found, &self.picks, &self.query, cx);
+        if let Some(at) = was.and_then(|was| self.hits.iter().position(|hit| hit.key == was)) {
+            self.active = at;
+        }
+        self.active = self.active.min(self.count().saturating_sub(1));
+    }
+
+    fn look_further(&mut self, cx: &mut Context<Self>) {
+        self.looking = None;
+        self.waiting = false;
+        let query = self.query.trim().to_owned();
+        let Some(api) = cx.try_global::<Session>().map(|session| session.api.clone()).filter(|_| !query.is_empty()) else {
+            return;
+        };
+        self.waiting = true;
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            crate::poll::wait(PAUSE, cx).await;
+            loop {
+                let found = api.search(&query).await;
+                let more = found.as_ref().is_ok_and(|found| !found.ready);
+                let updated = this.update(cx, |dock, cx| {
+                    dock.waiting = more;
+                    dock.found = found.unwrap_or_default();
+                    dock.find(cx);
+                    cx.notify();
+                });
+                if updated.is_err() || !more {
+                    return;
+                }
+                crate::poll::wait(AGAIN, cx).await;
+            }
+        }));
+    }
+
+    /// Gets what's been chosen before, which also has the person's files and apps checked for changes.
+    fn get_picks(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = cx.try_global::<Session>().map(|session| session.api.clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            if let Ok(opened) = api.open_search().await {
+                let _ = this.update(cx, |dock, cx| {
+                    dock.picks = opened.picks;
+                    dock.find(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens what's at `n`, remembering that it was chosen for what's typed.
+    fn choose(&mut self, n: usize, cx: &mut Context<Self>) -> Option<DockEvent> {
+        if self.grid() {
+            return self.state.items.get(n).map(|item| DockEvent::Open { key: item.key.clone() });
+        }
+        let hit = self.hits.get(n)?;
+        let pick = api::Pick { query: self.query.trim().to_lowercase(), key: hit.key.to_string() };
+        if let Some(api) = cx.try_global::<Session>().map(|session| session.api.clone()) {
+            cx.spawn(async move |_, _| {
+                let _ = api.pick(&pick).await;
+            })
+            .detach();
+        }
+        Some(match &hit.target {
+            Target::App(item) => DockEvent::Open { key: item.key.clone() },
+            Target::Place { key, route } => DockEvent::OpenAt { key: key.clone(), route: route.clone() },
+            Target::File { path, mime } if mime == Pin::FOLDER => {
+                DockEvent::OpenAt { key: Builtin::Files.key().into(), route: format!("folder:{path}") }
+            }
+            Target::File { path, .. } => DockEvent::OpenFile { path: path.clone() },
+        })
+    }
+
+    /// Scrolls to what's chosen, which has a heading above it for each group so far.
+    fn reveal(&self) {
+        if self.grid() {
+            return self.results.scroll_to_item(self.active);
+        }
+        let headings = (0..=self.active).filter(|&n| self.heads(n)).count();
+        self.results.scroll_to_item(if self.active == 0 { 0 } else { self.active + headings });
+    }
+
+    fn heads(&self, n: usize) -> bool {
+        let group = |n: usize| self.hits.get(n).map(|hit| &hit.group);
+        group(n).is_some() && (n == 0 || group(n) != group(n - 1))
     }
 
     fn dock_menu(&self) -> bool {
@@ -430,21 +582,16 @@ impl Dock {
             return None;
         }
         let keystroke = &event.keystroke;
-        let grid = self.query.trim().is_empty();
-        let count = self.found().len();
+        let grid = self.grid();
+        let count = self.count();
         let step: isize = match keystroke.key.as_str() {
             "escape" => return Some(DockEvent::CloseSearch),
             "enter" if grid && !self.stepped => return None,
-            "enter" => {
-                return self.found().get(self.active).map(|item| DockEvent::Open {
-                    key: item.key.clone(),
-                });
-            }
+            "enter" => return self.choose(self.active, cx),
             "backspace" => {
-                self.query.pop();
-                self.active = 0;
-                self.stepped = false;
-                cx.notify();
+                if self.query.pop().is_some() {
+                    self.typed(cx);
+                }
                 return None;
             }
             "down" => {
@@ -482,6 +629,7 @@ impl Dock {
                 let step = if grid && !self.stepped { 0 } else { step };
                 self.active = (self.active as isize + step).clamp(0, count as isize - 1) as usize;
                 self.stepped = true;
+                self.reveal();
                 cx.notify();
             }
             return None;
@@ -502,9 +650,7 @@ impl Dock {
             self.query.pop();
         }
         self.query.push_str(text);
-        self.active = 0;
-        self.stepped = false;
-        cx.notify();
+        self.typed(cx);
     }
 
     fn report_bounds(&self) -> impl Fn(usize, Option<Bounds<Pixels>>, &mut App) + 'static {
@@ -608,25 +754,42 @@ impl Dock {
         let screen = Screen::of(window);
         let width = PANEL_WIDTH.min(screen.across() - 32.0);
         let height = panel_height(PANEL_HEIGHT, &screen);
-        let found = self.found();
-        let grid = self.query.trim().is_empty();
+        let grid = self.grid();
+        let found: Vec<Row> = if grid {
+            self.state.items.iter().cloned().map(Row::app).collect()
+        } else {
+            self.hits.iter().cloned().map(Row::hit).collect()
+        };
         let mut list = div()
             .id("results")
             .flex()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.results)
             .px_3()
             .pb_3();
         list = if grid {
             list.flex_wrap().gap_1()
         } else {
-            list.flex_col()
+            list.flex_col().pt_3()
         };
         let cell = ((width - 2.0 - 24.0 - 4.0 * (self.columns as f32 - 1.0)) / self.columns as f32).floor();
-        let size = if grid { GRID_ICON.min(cell - 8.0) } else { ITEM_ICON };
+        let size = if grid { GRID_ICON.min(cell - 8.0) } else { HIT_ICON };
         for (n, item) in found.iter().enumerate() {
+            if !grid && self.heads(n) {
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .pt_2()
+                        .pb_1()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.mist)
+                        .child(self.hits[n].group.name()),
+                );
+            }
             let on = self.on.clone();
-            let key = item.key.clone();
             let this = n;
             let bounds = Rc::new(Cell::new(None));
             let icon = div()
@@ -639,13 +802,12 @@ impl Dock {
                         .and_then(|app| crate::linux::overlay(app, size)),
                 )
                 .child(crate::wm::track_bounds(bounds.clone()));
-            let linux = item.linux.clone();
-            let pin = Pin::App { key: item.key.to_string() };
-            let pin_item = self.pin_item(&pin);
-            let drag = DockDrag { pin, icon: item.icon.clone() };
+            let menu = self.row_menu(item);
+            let drag = item.pin.clone().filter(|_| self.state.pinning).map(|pin| DockDrag { pin, icon: item.icon.clone() });
             let row = div()
                 .id(ElementId::NamedInteger("result".into(), n as u64))
                 .flex()
+                .flex_none()
                 .rounded_2xl()
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
@@ -656,6 +818,7 @@ impl Dock {
                         if *hovered && !grid {
                             let _ = dock.update(cx, |dock, cx| {
                                 dock.active = this;
+                                dock.stepped = true;
                                 cx.notify();
                             });
                         }
@@ -664,10 +827,7 @@ impl Dock {
                 .on_mouse_down(gpui::MouseButton::Right, {
                     let dock = dock.clone();
                     move |event, _, cx| {
-                        let mut items = linux.as_ref().map(crate::linux::menu).unwrap_or_default();
-                        if let Some(pin_item) = pin_item.clone() {
-                            items.insert(items.len().min(1), pin_item);
-                        }
+                        let items = menu.clone();
                         if items.is_empty() {
                             return;
                         }
@@ -678,14 +838,19 @@ impl Dock {
                         });
                     }
                 })
-                .when(self.state.pinning, |el| {
+                .when_some(drag, |el, drag| {
                     el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 })
-                .on_click(move |_, window, cx| {
-                    if let Some(bounds) = bounds.get() {
-                        crate::wm::launch_from(bounds, cx);
+                .on_click({
+                    let dock = dock.clone();
+                    move |_, window, cx| {
+                        if let Some(bounds) = bounds.get() {
+                            crate::wm::launch_from(bounds, cx);
+                        }
+                        if let Ok(Some(event)) = dock.update(cx, |dock, cx| dock.choose(this, cx)) {
+                            on(event, window, cx);
+                        }
                     }
-                    on(DockEvent::Open { key: key.clone() }, window, cx)
                 });
             let row = if grid {
                 row.w(px(cell))
@@ -696,14 +861,28 @@ impl Dock {
                     .py_3()
                     .text_size(px(14.))
                     .child(icon)
-                    .child(div().max_w_full().truncate().child(item.name.clone()))
+                    .child(div().max_w_full().truncate().child(item.title.clone()))
             } else {
                 row.items_center()
                     .gap_4()
                     .px_3()
-                    .py_2()
+                    .h(px(52.))
                     .child(icon)
-                    .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().line_height(px(20.)).child(item.title.clone()))
+                            .children(item.detail.clone().map(|detail| {
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .line_height(px(17.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(theme.mist)
+                                    .child(detail)
+                            })),
+                    )
             };
             list = list.child(row);
         }
@@ -713,23 +892,25 @@ impl Dock {
                     .px_3()
                     .py_2()
                     .text_color(theme.mist)
-                    .child("Nothing matches."),
+                    .child(if self.waiting { "Searching…" } else { "Nothing matches." }),
             );
         }
         let content = div()
             .flex()
             .flex_col()
             .min_h_0()
-            .child(
-                div()
-                    .px_6()
-                    .pt_5()
-                    .pb_2()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.mist)
-                    .child(if grid { "Apps" } else { "Results" }),
-            )
+            .when(grid, |el| {
+                el.child(
+                    div()
+                        .px_6()
+                        .pt_5()
+                        .pb_2()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.mist)
+                        .child("Apps"),
+                )
+            })
             .child(list);
         let open = self.state.searching;
         self.sheet(
@@ -894,13 +1075,35 @@ impl Dock {
         })
     }
 
-    fn button_menu(&self, win: &DockWindow) -> Vec<Item> {
-        let mut items = Vec::new();
-        if let Some(Pin::File { path, .. }) = &win.pin {
-            let (open, show) = (path.clone(), path.clone());
-            items.push(self.act("Open", move || DockEvent::OpenFile { path: open.clone() }));
-            items.push(self.act("Show in Files", move || DockEvent::ShowInFiles { path: show.clone() }));
+    fn file_menu(&self, path: &str) -> Vec<Item> {
+        let (open, show) = (path.to_owned(), path.to_owned());
+        vec![
+            self.act("Open", move || DockEvent::OpenFile { path: open.clone() }),
+            self.act("Show in Files", move || DockEvent::ShowInFiles { path: show.clone() }),
+        ]
+    }
+
+    fn row_menu(&self, row: &Row) -> Vec<Item> {
+        let pin_item = row.pin.as_ref().and_then(|pin| self.pin_item(pin));
+        if let Some(Pin::File { path, .. }) = &row.pin {
+            let mut items = self.file_menu(path);
+            if let Some(pin_item) = pin_item {
+                items.extend([Item::Separator, pin_item]);
+            }
+            return items;
         }
+        let mut items = row.linux.as_ref().map(crate::linux::menu).unwrap_or_default();
+        if let Some(pin_item) = pin_item {
+            items.insert(items.len().min(1), pin_item);
+        }
+        items
+    }
+
+    fn button_menu(&self, win: &DockWindow) -> Vec<Item> {
+        let mut items = match &win.pin {
+            Some(Pin::File { path, .. }) => self.file_menu(path),
+            _ => Vec::new(),
+        };
         if let Some(pin_item) = win.pin.as_ref().and_then(|pin| self.pin_item(pin)) {
             if !items.is_empty() {
                 items.push(Item::Separator);

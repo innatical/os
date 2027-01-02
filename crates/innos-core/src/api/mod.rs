@@ -48,6 +48,7 @@ pub struct Server {
     pub vaults: Arc<crate::vault::Vaults>,
     pub linux: crate::linux::Linux,
     pub seats: Arc<crate::seats::Seats>,
+    pub search: crate::search::Search,
 }
 
 pub type AppState = Arc<Server>;
@@ -264,7 +265,6 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/people", get(people).post(add_person))
         .route("/people/{id}", put(change_person).delete(remove_person))
         .route("/native/{id}/view", post(native_view))
-        .route("/native/{id}/search", post(native_search))
         .route("/native/{id}/widgets/{name}", post(native_widget))
         .route(
             "/native/{id}/widgets/{name}/event",
@@ -313,7 +313,8 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route(
             "/secrets/{vault}/{id}",
             get(read_secret).put(change_secret).delete(delete_secret),
-        );
+        )
+        .merge(crate::search::routes());
     finish(api, server.clone(), extra.api, extra.root)
         .layer(from_fn_with_state(server, seat_guard))
 }
@@ -1555,6 +1556,9 @@ async fn uninstall_native(
     Json(body): Json<RemoveNative>,
 ) -> Result<StatusCode> {
     state.native.uninstall(&id, body.delete_data).await?;
+    if let Err(error) = state.search.forget_app(&id).await {
+        tracing::warn!(%error, "removing an uninstalled app from search");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1595,26 +1599,6 @@ async fn native_view(
         crate::changes::emit(&["native"]);
     }
     Ok(Json(view))
-}
-
-#[derive(Deserialize)]
-struct NativeSearch {
-    query: String,
-    locale: Option<native::Viewer>,
-}
-
-async fn native_search(
-    State(state): State<AppState>,
-    Person(person): Person,
-    Path(id): Path<String>,
-    Json(body): Json<NativeSearch>,
-) -> Result<Json<Value>> {
-    let query: String = body.query.chars().take(200).collect();
-    let work = async move {
-        let caller = native_caller(&state, person, body.locale).await;
-        state.native.search(&id, caller, &query).await
-    };
-    to_completion(work).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -1795,9 +1779,10 @@ async fn files_usage(Drive(files, _): Drive, Query(at): Query<At>) -> Result<Jso
     Ok(Json(json!(files.usage(at.path).await?)))
 }
 
-async fn native_caller(state: &Server, person: User, viewer: Option<native::Viewer>) -> native::Caller {
+pub(crate) async fn native_caller(state: &Server, person: User, viewer: Option<native::Viewer>) -> native::Caller {
     native::Caller {
         home: native_home(state, &person).await,
+        search: state.search.of(&person.id).await.ok(),
         person,
         viewer,
     }
@@ -1810,7 +1795,7 @@ async fn native_home(state: &Server, user: &User) -> Option<native::Home> {
     Some(native::Home { files, base })
 }
 
-async fn linux_account(state: &Server, user: &User) -> Result<Option<Account>> {
+pub(crate) async fn linux_account(state: &Server, user: &User) -> Result<Option<Account>> {
     Ok(state
         .linux_name(user)
         .await?
@@ -2276,6 +2261,9 @@ async fn remove_person(
         state.role.person_removed(&state, &subject).await?;
     }
     state.auth.accounts().revoke_admin(&name)?;
+    if let Err(error) = state.search.forget(&id).await {
+        tracing::warn!(%error, "deleting a removed person's search index");
+    }
     state.vaults.nudge();
     Ok(StatusCode::NO_CONTENT)
 }

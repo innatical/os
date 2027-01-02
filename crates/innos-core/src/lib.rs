@@ -53,6 +53,8 @@ pub mod release;
 #[cfg(feature = "daemon")]
 pub mod roles;
 #[cfg(feature = "daemon")]
+pub mod search;
+#[cfg(feature = "daemon")]
 pub mod seat;
 #[cfg(feature = "daemon")]
 pub mod seats;

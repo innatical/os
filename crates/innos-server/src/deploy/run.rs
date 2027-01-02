@@ -19,7 +19,7 @@ use super::{
     plan::{Held, Installed, Plan, Server as Member, Step, World, plan},
 };
 use crate::{
-    cluster::{About, DeployChange, DeployState, Health, Origin, ReleaseStatus, Repository, Waiting},
+    cluster::{About, Commit, DeployChange, DeployState, Health, Origin, ReleaseStatus, Repository, Waiting},
     copies::robot,
 };
 use innos::{
@@ -932,12 +932,21 @@ fn refused(problems: Vec<super::Problem>) -> AppError {
     }
 }
 
+/// What a project's deploy is about, as far as anyone said.
+#[derive(Debug, Default, PartialEq)]
+pub struct Reason {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub commit: Option<Commit>,
+    pub rollback_of: Option<u64>,
+}
+
 pub async fn release_project(
     server: &Hosted,
     project: &str,
     source: Option<String>,
     by: String,
-    rollback_of: Option<u64>,
+    reason: Reason,
     repository: Option<&Repository>,
     unchecked: bool,
 ) -> Result<()> {
@@ -995,12 +1004,13 @@ pub async fn release_project(
         }
     };
     let about = About {
-        title,
-        author: None,
+        title: reason.title.unwrap_or(title),
+        author: reason.author,
         changes: Vec::new(),
-        rollback_of,
+        rollback_of: reason.rollback_of,
         hold: false,
         project: Some(project.to_owned()),
+        commit: reason.commit,
     };
     publish(server, &state, root, files, by, origin, about, unchecked).await?;
     if let Some(removed) = removed {
@@ -1029,7 +1039,7 @@ async fn remove_quiet_preview(server: &Hosted, spec: &Spec) -> Result<()> {
     match quiet {
         Some((name, _)) => {
             tracing::info!(project = name, "removing a preview that's been quiet");
-            release_project(server, name, None, "innaticalOS".into(), None, None, true).await
+            release_project(server, name, None, "innaticalOS".into(), Reason::default(), None, true).await
         }
         None => Ok(()),
     }
@@ -1603,6 +1613,7 @@ pub async fn pull(server: &Hosted, force: bool) -> Result<Option<String>> {
                 rollback_of: None,
                 hold: false,
                 project: None,
+                commit: None,
             },
             false,
         )
@@ -1642,6 +1653,7 @@ pub async fn approve(server: &Hosted, by: String) -> Result<()> {
             rollback_of: None,
             hold: false,
             project: None,
+            commit: None,
         },
         false,
     )
@@ -1660,7 +1672,13 @@ pub async fn rollback(server: &Hosted, id: u64, by: String, unchecked: bool) -> 
             "release_not_found",
         ))?;
     if let Some(project) = &target.project {
-        return release_project(server, project, Some(target.source), by, Some(id), None, unchecked).await;
+        let reason = Reason {
+            title: Some(target.title),
+            author: target.author,
+            commit: target.commit,
+            rollback_of: Some(id),
+        };
+        return release_project(server, project, Some(target.source), by, reason, None, unchecked).await;
     }
     let from_git = matches!(target.origin, Origin::Git { .. });
     if from_git != state.git.is_some() {
@@ -1684,6 +1702,7 @@ pub async fn rollback(server: &Hosted, id: u64, by: String, unchecked: bool) -> 
             rollback_of: Some(id),
             hold: from_git,
             project: None,
+            commit: None,
         },
         unchecked,
     )

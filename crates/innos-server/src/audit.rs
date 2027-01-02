@@ -82,7 +82,7 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
             _,
             [
                 "windows" | "home" | "look" | "wallpaper" | "keyring" | "locked" | "desktop" | "logout"
-                | "status",
+                | "status" | "search",
                 ..,
             ]
             | ["terminals", "ticket" | "exec"]

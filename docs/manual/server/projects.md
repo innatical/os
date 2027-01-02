@@ -28,7 +28,7 @@ A **project** is a deploy file of its own that lives next to the code it deploys
 
 Every repository in that account can now deploy the project with its own name, so `acme/shop` deploys `shop`. There's no token to store, because GitHub vouches for the workflow.
 
-The action sends `innos.toml` and waits for the deploy to finish.
+The action sends `innos.toml` and waits for the deploy to finish. In **Deploy**, it's listed by its commit message, with who wrote it and a link to the commit. A pull request's preview is listed by the pull request's title.
 
 - **Secrets** that the file lists are set too, if the workflow has an environment variable with the same name.
 - **Images** are pinned to what their tag points at right now, so a new `latest` deploys even if the file is the same. Set `pin-images: false` to turn that off.

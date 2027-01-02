@@ -834,12 +834,13 @@ pub async fn run(server: &Server, command: Option<Deploy>, json: bool) -> Result
             }
             let mut table = Table::new(["#", "When", "Status", "What", "By"]);
             for release in &now.history {
+                let author = release.author.as_ref().filter(|_| release.rollback_of.is_none());
                 table.row([
                     &release.id,
                     &date(release.at),
                     &release_status(release),
                     &accent(&release.title),
-                    &release.by,
+                    author.unwrap_or(&release.by),
                 ]);
             }
             table.print();

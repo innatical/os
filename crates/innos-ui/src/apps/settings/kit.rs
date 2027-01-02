@@ -290,9 +290,20 @@ pub fn copy(
     theme: &Theme,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
+    copy_button(id, label, text, cx, |id, label| action(id, label, theme))
+}
+
+/// Like [`copy`], for a button that `draw` makes.
+pub fn copy_button(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    text: impl Into<String>,
+    cx: &App,
+    draw: impl FnOnce(ElementId, &'static str) -> gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
     let (id, text): (SharedString, String) = (id.into(), text.into());
     let done = cx.try_global::<Copied>().is_some_and(|c| c.0.as_ref() == Some(&id));
-    action(ElementId::Name(id.clone()), if done { "Copied" } else { label }, theme).on_click(move |_, _, cx| {
+    draw(ElementId::Name(id.clone()), if done { "Copied" } else { label }).on_click(move |_, _, cx| {
         cx.stop_propagation();
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         cx.set_global(Copied(Some(id.clone())));

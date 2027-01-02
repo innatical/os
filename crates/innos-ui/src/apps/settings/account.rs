@@ -2,7 +2,7 @@ use std::sync::{Arc, LazyLock};
 
 use api::{Api, ApiError, SignedInDevice};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, Image, ImageFormat, IntoElement, ObjectFit, ParentElement,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FontWeight, Image, ImageFormat, IntoElement, ObjectFit, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder,
     px, svg,
 };
@@ -22,30 +22,33 @@ use crate::{
     widgets::{Disable, Size, TextInput, Variant, button, icon},
 };
 
-const INNDIGO: Color = Color::hex(0x1e6feb);
+pub const INNDIGO: Color = Color::hex(0x1e6feb);
 const CORNER: f32 = 20.;
 const SHOWN: usize = 5;
 
-static SLOPES: LazyLock<Arc<Image>> = LazyLock::new(|| {
+static SLOPES: LazyLock<Arc<Image>> = LazyLock::new(|| slopes(200., "translate(330 -15) scale(0.8)", 1.9, 0.55));
+static TALL_SLOPES: LazyLock<Arc<Image>> = LazyLock::new(|| slopes(360., "translate(360 -30) scale(1.35)", 1.15, 0.32));
+
+fn slopes(height: f32, place: &str, stroke: f32, strongest: f32) -> Arc<Image> {
     let lines: String = (0..14)
         .map(|index| {
             let (x, y) = (index as f32 * 24.8, index * 9);
-            let strength = 0.55 * (1.0 - index as f32 * 0.068);
+            let strength = strongest *(1.0 - index as f32 * 0.068);
             format!(r#"<path d="{}" transform="translate({x} {y})" stroke-opacity="{strength}"/>"#, backdrop::SLOPE)
         })
         .collect();
     let blue = INNDIGO.css();
     let text = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" width="880" height="200">
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 {height}" width="880" height="{height}">
         <defs><linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0.45" stop-color="{blue}" stop-opacity="0"/><stop offset="1" stop-color="{blue}"/></linearGradient></defs>
-        <rect width="880" height="200" fill="{blue}"/>
-        <g transform="translate(330 -15) scale(0.8)" fill="none" stroke="white" stroke-width="1.9">{lines}</g>
-        <rect width="880" height="200" fill="url(#fade)"/></svg>"#
+        <rect width="880" height="{height}" fill="{blue}"/>
+        <g transform="{place}" fill="none" stroke="white" stroke-width="{stroke}">{lines}</g>
+        <rect width="880" height="{height}" fill="url(#fade)"/></svg>"#
     );
     Arc::new(Image::from_bytes(ImageFormat::Svg, text.into_bytes()))
-});
+}
 
-fn wordmark() -> gpui::Div {
+fn wordmark(product: &'static str) -> gpui::Div {
     const SIZE: f32 = 22.;
     const MARK: f32 = SIZE * 0.86;
     display(SIZE, SIZE)
@@ -62,18 +65,30 @@ fn wordmark() -> gpui::Div {
                 .text_color(gpui::white()),
         )
         .child(div().font_weight(FontWeight::MEDIUM).child("innatical"))
-        .child("ID")
+        .child(product)
 }
 
 /// Someone's innaticalID, drawn as a card.
 pub fn id_card(title: impl Into<SharedString>, detail: Option<&'static str>, actions: Vec<AnyElement>) -> gpui::Div {
+    brand_card("ID", None, title.into(), detail.map(Into::into), actions)
+}
+
+/// A card for one of innatical's own products, with an optional picture in its middle.
+pub fn brand_card(
+    product: &'static str,
+    picture: Option<AnyElement>,
+    title: SharedString,
+    detail: Option<SharedString>,
+    actions: Vec<AnyElement>,
+) -> gpui::Div {
+    let slopes = if picture.is_some() { &TALL_SLOPES } else { &SLOPES };
     div()
         .relative()
         .rounded(px(CORNER))
         .bg(INNDIGO)
         .text_color(gpui::white())
         .child(
-            img(SLOPES.clone())
+            img((*slopes).clone())
                 .absolute()
                 .inset_0()
                 .size_full()
@@ -89,7 +104,8 @@ pub fn id_card(title: impl Into<SharedString>, detail: Option<&'static str>, act
                 .gap_8()
                 .min_h(px(176.))
                 .p_5()
-                .child(wordmark())
+                .child(wordmark(product))
+                .children(picture)
                 .child(
                     div()
                         .flex()
@@ -101,7 +117,7 @@ pub fn id_card(title: impl Into<SharedString>, detail: Option<&'static str>, act
                             div()
                                 .flex_1()
                                 .min_w(px(200.))
-                                .child(display(24., 30.).truncate().child(title.into()))
+                                .child(display(24., 30.).truncate().child(title))
                                 .children(detail.map(|d| div().text_size(px(14.)).text_color(Color::WHITE.alpha(0.8)).child(d))),
                         )
                         .child(div().flex().flex_none().gap_2().children(actions)),
@@ -110,7 +126,7 @@ pub fn id_card(title: impl Into<SharedString>, detail: Option<&'static str>, act
 }
 
 /// The button that matters most on an [`id_card`].
-pub fn main_button(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+pub fn main_button(id: impl Into<ElementId>, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     button(id, label, Variant::Tinted(Color::WHITE.alpha(0.92)), Size::Default, theme).text_color(INNDIGO)
 }
 

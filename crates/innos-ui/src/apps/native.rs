@@ -340,6 +340,8 @@ pub struct NativeWindow {
     busy: bool,
     error: Option<SharedString>,
     queue: Vec<(serde_json::Value, bool)>,
+    /// Where to go once what's queued for the current place is done.
+    next: Option<String>,
     running: bool,
     forms: HashMap<usize, HashMap<String, String>>,
     inputs: HashMap<String, Entity<TextInput>>,
@@ -365,6 +367,14 @@ impl NativeWindow {
         window
     }
 
+    pub fn show(&mut self, route: &str, cx: &mut Context<Self>) {
+        self.flush_editors(cx);
+        self.next = Some(route.to_owned());
+        if !self.running {
+            self.pump(cx);
+        }
+    }
+
     fn follow(&self, cx: &mut Context<Self>) {
         crate::sync::on(&["native"], cx, |this, cx| {
             if !this.queue.iter().any(|(event, _)| event.is_null()) {
@@ -385,6 +395,7 @@ impl NativeWindow {
             busy: true,
             error: None,
             queue: Vec::new(),
+            next: None,
             running: false,
             forms: HashMap::new(),
             inputs: HashMap::new(),
@@ -425,6 +436,14 @@ impl NativeWindow {
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty()
+            && let Some(route) = self.next.take()
+        {
+            self.route = route;
+            self.state = None;
+            self.scrolls.to_top();
+            self.queue.push((serde_json::Value::Null, false));
+        }
         if self.queue.is_empty() {
             self.running = false;
             return;

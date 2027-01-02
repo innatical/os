@@ -92,10 +92,11 @@ It's sent who's deploying, what changes, and the whole file as it would be:
 ```json
 {
   "deploy": {
-    "by": "ada",
-    "title": "Deployed shop",
+    "by": "GitHub Actions in the shop repository",
+    "title": "Fix the cart total",
+    "author": "Ada",
     "project": "shop",
-    "commit": null,
+    "commit": "9f2c1ab04d7e6b1f0c3a58d2e7714b9c6a05f3de",
     "rollback_of": null,
     "changes": ["Update shop-api"]
   },

@@ -24,6 +24,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use crate::{
     error::{AppError, Result},
     files::{self, Files, Kind, Replace},
+    search::{Index, Item},
     store::User,
 };
 
@@ -35,7 +36,7 @@ wasmtime::component::bindgen!({
 });
 
 use self::innos::os::{
-    daemon, files as folder, identity, locale, log, notify, schedule, settings, storage, ui,
+    daemon, files as folder, identity, locale, log, notify, schedule, search, settings, storage, ui,
 };
 use exports::innos::os::{app, widgets};
 
@@ -50,6 +51,7 @@ pub const COMPILE: &str = "compile-app";
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(100);
 const CALL_TICKS: u64 = 50;
+const SEARCH_TICKS: u64 = 600;
 const MAX_ROWS: usize = 10_000;
 pub const MAX_BUNDLE: usize = 64 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 128 * 1024 * 1024;
@@ -57,7 +59,6 @@ const MAX_FILES: usize = 32;
 const INCOMING: &str = ".incoming-";
 const PREVIOUS: &str = ".previous-";
 const MAX_READ: u64 = 8 * 1024 * 1024;
-const MAX_FOUND: usize = 20;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WidgetSpec {
@@ -99,6 +100,8 @@ enum IconStyle {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Permissions {
     files: Option<String>,
+    #[serde(default)]
+    search: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -183,12 +186,20 @@ pub struct Caller {
     pub person: User,
     pub home: Option<Home>,
     pub viewer: Option<Viewer>,
+    pub search: Option<Arc<Index>>,
 }
 
 struct Folder {
     files: Files,
+    name: String,
     base: String,
     ready: bool,
+}
+
+/// An app that adds to search.
+pub struct Searchable {
+    pub id: String,
+    pub name: String,
 }
 
 struct Loaded {
@@ -208,6 +219,7 @@ pub struct Host {
     viewer: Option<Viewer>,
     settings: BTreeMap<String, String>,
     folder: Option<Folder>,
+    search: Option<Arc<Index>>,
 }
 
 impl WasiView for Host {
@@ -629,10 +641,11 @@ impl Native {
         loaded: &Loaded,
         caller: Option<Caller>,
     ) -> Result<(Store<Host>, NativeApp)> {
-        let (person, home, viewer) = match caller {
-            Some(c) => (Some(c.person), c.home, c.viewer),
-            None => (None, None, None),
+        let (person, home, viewer, search) = match caller {
+            Some(c) => (Some(c.person), c.home, c.viewer, c.search),
+            None => (None, None, None, None),
         };
+        let search = search.filter(|_| loaded.manifest.permissions.search);
         let folder = loaded
             .manifest
             .permissions
@@ -646,6 +659,7 @@ impl Native {
                     .collect::<Vec<_>>()
                     .join("/"),
                 files: home.files,
+                name: name.clone(),
                 ready: false,
             });
         let settings = loaded
@@ -664,6 +678,7 @@ impl Native {
             viewer,
             settings,
             folder,
+            search,
         };
         let mut store = Store::new(&self.engine, host);
         store.limiter(|host| &mut host.limits);
@@ -703,20 +718,35 @@ impl Native {
         }))
     }
 
-    pub async fn search(&self, id: &str, caller: Caller, query: &str) -> Result<Json> {
+    pub fn searchable(&self) -> Vec<Searchable> {
+        let apps = self.apps.read().unwrap();
+        let mut found: Vec<_> = apps
+            .values()
+            .filter(|app| app.manifest.permissions.search)
+            .map(|app| Searchable { id: app.manifest.id.clone(), name: app.manifest.name.clone() })
+            .collect();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found
+    }
+
+    /// Has an app catch up on what it adds to the caller's search.
+    pub async fn update_search(&self, id: &str, caller: Caller) -> Result<()> {
         let loaded = self.get(id)?;
+        if let Some(index) = &caller.search {
+            index.app_version(id, &loaded.manifest.version).await?;
+        }
         let (mut store, bindings) = self.instance(&loaded, Some(caller)).await?;
-        let found = bindings
-            .innos_os_search()
-            .call_find(&mut store, query)
+        store.set_epoch_deadline(SEARCH_TICKS);
+        // Opening search shouldn't leave an empty folder in the home of someone who never used the app.
+        if let Some(folder) = &mut store.data_mut().folder {
+            folder.ready = true;
+        }
+        bindings
+            .innos_os_events()
+            .call_on_search(&mut store)
             .await
-            .map_err(failed)?;
-        Ok(found
-            .into_iter()
-            .take(MAX_FOUND)
-            .filter(|f| f.route.starts_with('/'))
-            .map(|f| json!({ "title": f.title, "detail": f.detail, "route": f.route }))
-            .collect())
+            .map_err(failed)?
+            .map_err(failed)
     }
 
     pub async fn widget(&self, id: &str, caller: Caller, name: &str, size: &str) -> Result<Json> {
@@ -1179,6 +1209,40 @@ impl folder::Host for Host {
     }
 }
 
+impl Host {
+    fn index(&self) -> std::result::Result<Arc<Index>, String> {
+        self.search.clone().ok_or_else(|| "this app can't add to search".into())
+    }
+}
+
+impl search::Host for Host {
+    async fn added(&mut self) -> std::result::Result<Vec<search::Known>, String> {
+        let added = self.index()?.added(&self.app).await.map_err(|e| e.to_string())?;
+        Ok(added.into_iter().map(|a| search::Known { id: a.id, modified: a.modified }).collect())
+    }
+
+    async fn add(&mut self, items: Vec<search::Item>) -> std::result::Result<(), String> {
+        let folder = self.folder.as_ref().map(|folder| folder.name.as_str());
+        let items = items
+            .into_iter()
+            .map(|item| Item {
+                file: item.file.zip(folder).map(|(file, folder)| format!("~/{folder}/{file}")),
+                id: item.id,
+                title: item.title,
+                detail: item.detail,
+                text: item.text,
+                route: item.route,
+                modified: item.modified,
+            })
+            .collect();
+        self.index()?.add(&self.app, items).await.map_err(|e| e.to_string())
+    }
+
+    async fn remove(&mut self, ids: Vec<String>) -> std::result::Result<(), String> {
+        self.index()?.remove(&self.app, &ids).await.map_err(|e| e.to_string())
+    }
+}
+
 impl locale::Host for Host {
     async fn utc_offset(&mut self, at: i64) -> i32 {
         if let Some(viewer) = self.viewer {
@@ -1282,6 +1346,7 @@ mod tests {
                     offset: 60,
                     hour12: false,
                 }),
+                search: None,
             };
             let screen = native
                 .view("notes", caller, route.clone(), state.clone(), Some(event))
@@ -1346,6 +1411,55 @@ mod tests {
         act("trash", &[]).await;
         assert!(!home.join("Notes/Work/Groceries 2.md").exists());
         assert!(original.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn notes_can_be_found_from_search() {
+        if Builtin::get("notes/app.wasm").is_none() {
+            eprintln!("skipped: run apps/build.sh first");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("innos-notes-{}", uuid::Uuid::new_v4()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let native = Native::new(dir.join("native"), dir.join("native-data")).unwrap();
+        native.install_builtin().await;
+        assert!(native.searchable().iter().any(|app| app.id == "notes" && app.name == "Notes"));
+        // SAFETY: these only read the process credentials.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let files = Files::scoped(home.clone(), uid, gid).await.unwrap();
+        let index = crate::search::Search::new(&dir).of("1").await.unwrap();
+        let catch_up = async || {
+            let caller = Caller {
+                person: User { id: "1".into(), username: "sam".into(), role: "member".into() },
+                home: Some(Home { files: files.clone(), base: String::new() }),
+                viewer: None,
+                search: Some(index.clone()),
+            };
+            native.update_search("notes", caller).await.unwrap();
+        };
+        let find = async |query: &str| {
+            let found = index.find_items("notes", query, 10).await.unwrap();
+            found.into_iter().map(|f| (f.route, f.detail.unwrap_or_default(), f.file.unwrap_or_default())).collect::<Vec<_>>()
+        };
+
+        catch_up().await;
+        assert!(!home.join("Notes").exists());
+
+        std::fs::create_dir_all(home.join("Notes/Work")).unwrap();
+        std::fs::write(home.join("Notes/Groceries.md"), "# Groceries\n- bread\n- oat milk\n").unwrap();
+        std::fs::write(home.join("Notes/Work/Q4 plan.md"), "Hire two people\n").unwrap();
+        catch_up().await;
+        let groceries = ("/note/Groceries.md".to_owned(), "oat milk".to_owned(), "~/Notes/Groceries.md".to_owned());
+        assert_eq!(find("milk").await, [groceries]);
+        assert_eq!(find("plan").await[0].0, "/note/Work/Q4%20plan.md");
+
+        std::fs::rename(home.join("Notes/Groceries.md"), home.join("Notes/Shopping.md")).unwrap();
+        std::fs::remove_file(home.join("Notes/Work/Q4 plan.md")).unwrap();
+        catch_up().await;
+        assert_eq!(find("milk").await[0].0, "/note/Shopping.md");
+        assert!(find("plan").await.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

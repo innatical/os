@@ -798,6 +798,11 @@ impl Home {
                 open_window(&key, "/", from, cx);
             }
             Go::Window(key) => self.wm.update(cx, |wm, cx| wm.open(&key, window, cx)),
+            Go::At { key, route } if self.on_desktop => {
+                let from = launch_area(cx);
+                open_window(&key, &route, from, cx);
+            }
+            Go::At { key, route } => self.show_at(&key, &route, window, cx),
             Go::File(file) if self.on_desktop => {
                 let from = launch_area(cx);
                 let opened = compositor::request(serde_json::json!({ "type": "open_file", "path": file.path }), cx);
@@ -819,12 +824,20 @@ impl Home {
     }
 
     fn show_in_files(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let key = crate::icon::Builtin::Files.key();
+        self.show_at(crate::icon::Builtin::Files.key(), route, window, cx);
+    }
+
+    fn show_at(&mut self, key: &str, route: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.wm.update(cx, |wm, cx| wm.open(key, window, cx));
         let view = self.wm.read(cx).windows.iter().find(|w| w.key == key).map(|w| w.view.clone());
         if let Some(view) = view {
-            apps::files::show(&view, route, cx);
+            apps::show(&view, route, cx);
         }
+    }
+
+    fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        window.focus(&self.focus, cx);
     }
 
     fn on_dock(&mut self, event: DockEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -838,13 +851,21 @@ impl Home {
                 }
             }),
             DockEvent::Search => self.searching = true,
-            DockEvent::CloseSearch => {
-                self.searching = false;
-                window.focus(&self.focus, cx);
+            DockEvent::CloseSearch => self.leave_search(window, cx),
+            DockEvent::OpenAt { key, route } => {
+                self.leave_search(window, cx);
+                self.go(Go::At { key, route }, window, cx);
+            }
+            DockEvent::OpenFile { path } => {
+                self.leave_search(window, cx);
+                self.go(Go::File(crate::home::files::Kept::new(path, false, "")), window, cx);
+            }
+            DockEvent::ShowInFiles { path } => {
+                self.leave_search(window, cx);
+                self.go(Go::Files(format!("reveal:{path}")), window, cx);
             }
             DockEvent::Open { key } => {
-                self.searching = false;
-                window.focus(&self.focus, cx);
+                self.leave_search(window, cx);
                 let target = launch::launchers(cx)
                     .into_iter()
                     .find(|l| l.key == key)
@@ -860,8 +881,6 @@ impl Home {
             | DockEvent::ClearClips
             | DockEvent::Pin { .. }
             | DockEvent::Unpin { .. }
-            | DockEvent::OpenFile { .. }
-            | DockEvent::ShowInFiles { .. }
             | DockEvent::Close { .. }
             | DockEvent::Menu { .. } => {}
         }

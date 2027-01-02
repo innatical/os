@@ -1,7 +1,7 @@
 mod deploy;
 pub(crate) mod gallery;
 pub(crate) mod files;
-mod manual;
+pub(crate) mod manual;
 pub(crate) mod native;
 pub(crate) mod passwords;
 mod permission;
@@ -21,6 +21,19 @@ use crate::{dock::DockIcon, icon::Builtin, wm::Opened};
 
 pub fn receive_files(view: &AnyView, picked: crate::session::Picked, cx: &mut App) -> bool {
     files::receive(view, picked, cx)
+}
+
+/// Takes an app that's already open to a place in it.
+pub fn show(view: &AnyView, route: &str, cx: &mut App) {
+    if let Ok(settings) = view.clone().downcast::<settings::Settings>() {
+        settings.update(cx, |settings, cx| settings.show(route, cx));
+    } else if let Ok(manual) = view.clone().downcast::<manual::Manual>() {
+        manual.update(cx, |manual, cx| manual.show(route, cx));
+    } else if let Ok(app) = view.clone().downcast::<native::NativeWindow>() {
+        app.update(cx, |app, cx| app.show(route, cx));
+    } else {
+        files::show(view, route, cx);
+    }
 }
 
 pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
@@ -98,11 +111,11 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
     }
     let (view, tools) = match app {
         Builtin::System => stats::open(cx),
-        Builtin::Settings => settings::open(route, cx),
+        Builtin::Settings => settings::open(crate::compositor::view_of(window, cx), route, cx),
         Builtin::Store => store::open(cx),
         Builtin::Deploy => deploy::open(cx),
         Builtin::Secrets => secrets::open(cx),
-        Builtin::Manual => manual::open(route, cx),
+        Builtin::Manual => manual::open(crate::compositor::view_of(window, cx), route, cx),
         Builtin::Files | Builtin::Terminal => return None,
     };
     Some(Opened {

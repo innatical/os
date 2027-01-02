@@ -325,6 +325,7 @@ async fn harness_with(api_url: &str) -> Harness {
         updater: innos::update::Updater::new(&dir, innos::release::Flavor::Server),
         data_dir: dir.clone(),
         seats: seats.clone(),
+        search: innos::search::Search::new(&dir),
     });
     let tailscale = Arc::new(
         innos_server::tailscale::Tailscale::new(
@@ -540,6 +541,33 @@ fn opens(local: bool) -> Opens {
         embed: false,
         screen: None,
     }
+}
+
+#[tokio::test]
+async fn search_needs_a_sign_in_and_remembers_what_was_chosen() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    for (method, path) in [("GET", "/api/search?q=notes"), ("POST", "/api/search/open"), ("GET", "/api/search/settings")] {
+        let (status, _) = server.call(method, path, "", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    let (status, found) = server.get("/api/search?q=notes", &token).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert!(found["files"].is_array());
+    let pick = json!({ "query": "no", "key": "app/notes" });
+    let (status, _) = server.call("POST", "/api/search/picks", &token, pick.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, opened) = server.call("POST", "/api/search/open", &token, json!({})).await;
+    assert_eq!(opened["picks"], json!([pick]));
+    let (status, _) = server.call("PUT", "/api/search/settings", &token, json!({ "files": false, "apps": { "gone": false } })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, settings) = server.get("/api/search/settings", &token).await;
+    assert_eq!(settings["files"], false);
+    assert!(settings["apps"].is_array());
+    let (status, _) = server.call("DELETE", "/api/search/picks", &token, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, opened) = server.call("POST", "/api/search/open", &token, json!({})).await;
+    assert_eq!(opened["picks"], json!([]));
 }
 
 #[tokio::test]
@@ -6299,6 +6327,7 @@ fn every_route_says_who_may_use_it() {
     let mut found = Default::default();
     declared_in(&root.join("src"), &mut found);
     declared_in(&root.join("../innos-core/src/api"), &mut found);
+    declared_in(&root.join("../innos-core/src/search"), &mut found);
     let listed: std::collections::BTreeSet<String> = routes()
         .into_iter()
         .map(|(method, path, ..)| format!("{method} {path}"))

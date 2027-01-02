@@ -13,8 +13,8 @@ use serde::Deserialize;
 use tokio::time::timeout;
 
 use crate::{
-    cluster::Repository,
-    deploy::{GithubTrust, environments, previews},
+    cluster::{Commit, Repository},
+    deploy::{GithubTrust, environments, git::valid_commit, previews, run::Reason},
     node::Node,
 };
 use innos::error::{AppError, Result};
@@ -67,6 +67,32 @@ struct Claims {
     repository_owner_id: String,
     #[serde(rename = "ref", default)]
     git_ref: String,
+    #[serde(default)]
+    sha: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+/// Which commit GitHub says a workflow runs for, and who started it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Push {
+    commit: Option<String>,
+    actor: Option<String>,
+}
+
+/// What a workflow says about the commit it deploys.
+#[derive(Deserialize)]
+pub struct Described {
+    id: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    author: String,
+}
+
+fn one_line(text: &str, most: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().filter(|c| !c.is_control()).take(most).collect())
 }
 
 static CACHE: Mutex<Option<(Instant, Vec<Key>)>> = Mutex::new(None);
@@ -139,11 +165,31 @@ pub struct Workflow {
     pub project: String,
     pub repository: Repository,
     from: From,
+    push: Push,
     trust: GithubTrust,
     repositories: BTreeMap<String, Repository>,
 }
 
 impl Workflow {
+    /// What its deploy is about. GitHub vouches for a branch's commit, so words about any other one don't count.
+    pub fn reason(&self, described: Option<Described>) -> Reason {
+        let pull = matches!(self.from, From::Pull(_));
+        let described = described
+            .filter(|told| valid_commit(&told.id) && (pull || self.push.commit.as_ref() == Some(&told.id)));
+        let id = match &described {
+            Some(told) => Some(told.id.clone()),
+            None => self.push.commit.clone().filter(|_| !pull),
+        };
+        // Anyone can open a pull request in someone else's name, so its author is whoever GitHub says it is.
+        let author = described.as_ref().filter(|_| !pull).and_then(|told| one_line(&told.author, 100));
+        Reason {
+            title: described.and_then(|told| one_line(&told.message, 200)),
+            author: author.or_else(|| self.push.actor.clone()),
+            commit: id.map(|id| Commit { id, repository: self.repository.name.clone() }),
+            rollback_of: None,
+        }
+    }
+
     pub fn may(&self, project: &str) -> Result<Repository> {
         let environment = match project.strip_prefix(&self.project) {
             Some("") => None,
@@ -184,7 +230,7 @@ pub async fn workflow(server: &Node, token: &str) -> Result<Workflow> {
     let trust = crate::deploy::github_trust(deployed.cluster_file()).ok_or_else(untrusted)?;
     let kid = header(token)?.kid;
     let keys = keys(server, &kid).await?;
-    let (project, repository, from) = verify(token, &keys, &trust, innos::now())?;
+    let (project, repository, from, push) = verify(token, &keys, &trust, innos::now())?;
     let previews = previews::rules(deployed.cluster_file());
     if matches!(from, From::Pull(_)) && previews.is_none_or(|rules| !rules.projects.contains(&project)) {
         return Err(untrusted());
@@ -193,6 +239,7 @@ pub async fn workflow(server: &Node, token: &str) -> Result<Workflow> {
         project,
         repository,
         from,
+        push,
         trust,
         repositories: deployed.repositories,
     })
@@ -259,7 +306,7 @@ pub fn verify(
     keys: &[Key],
     trust: &GithubTrust,
     now: u64,
-) -> Result<(String, Repository, From)> {
+) -> Result<(String, Repository, From, Push)> {
     let header = header(token)?;
     let (signed, signature) = token.rsplit_once('.').ok_or_else(refused)?;
     let key = keys
@@ -312,7 +359,11 @@ pub fn verify(
         name: claims.repository,
         environment: None,
     };
-    Ok((project, repository, from))
+    let push = Push {
+        commit: claims.sha.filter(|sha| valid_commit(sha)),
+        actor: claims.actor.as_deref().and_then(|actor| one_line(actor, 100)),
+    };
+    Ok((project, repository, from, push))
 }
 
 #[cfg(test)]
@@ -408,6 +459,7 @@ mod tests {
                 environment: None,
             },
             from: From::read(branch).unwrap_or_else(|| From::Branch(branch.into())),
+            push: Push::default(),
             trust: trust(),
             repositories: owned
                 .iter()
@@ -452,6 +504,38 @@ mod tests {
     }
 
     #[test]
+    fn a_deploy_is_described_by_the_commit_github_vouches_for() {
+        let (ours, other) = ("9f".repeat(20), "ab".repeat(20));
+        let workflow = |git_ref: &str| Workflow {
+            project: "shop".into(),
+            repository: Repository { id: 42, name: "acme/shop".into(), environment: None },
+            from: From::read(git_ref).unwrap(),
+            push: Push { commit: Some(ours.clone()), actor: Some("ada".into()) },
+            trust: trust(),
+            repositories: BTreeMap::new(),
+        };
+        let described = |id: &str, message: &str| {
+            Some(Described { id: id.into(), message: message.into(), author: "Grace".into() })
+        };
+        let commit = |id: &str| Some(Commit { id: id.into(), repository: "acme/shop".into() });
+
+        let main = workflow("refs/heads/main");
+        let told = main.reason(described(&ours, "\nFix the cart total\n\nIt was wrong."));
+        assert_eq!(told.title.as_deref(), Some("Fix the cart total"));
+        assert_eq!((told.author.as_deref(), told.commit), (Some("Grace"), commit(&ours)));
+        for unknown in [None, described(&other, "Something else"), described("main", "Something else")] {
+            let told = main.reason(unknown);
+            assert_eq!((told.title, told.author.as_deref(), told.commit), (None, Some("ada"), commit(&ours)));
+        }
+
+        let pull = workflow("refs/pull/8/merge");
+        let told = pull.reason(described(&other, "Try a new cart (#8)"));
+        assert_eq!(told.title.as_deref(), Some("Try a new cart (#8)"));
+        assert_eq!((told.author.as_deref(), told.commit), (Some("ada"), commit(&other)));
+        assert_eq!(pull.reason(None).commit, None);
+    }
+
+    #[test]
     fn a_trusted_repository_deploys_the_project_named_after_it() {
         let (pair, key) = signer();
         let keys = [key];
@@ -463,8 +547,11 @@ mod tests {
         };
         assert_eq!(
             ok(json!({})).unwrap(),
-            ("shop".to_owned(), shop, From::Branch("main".to_owned()))
+            ("shop".to_owned(), shop, From::Branch("main".to_owned()), Push::default())
         );
+        let sha = "9f".repeat(20);
+        let push = ok(json!({ "sha": sha, "actor": "ada" })).unwrap().3;
+        assert_eq!(push, Push { commit: Some(sha), actor: Some("ada".into()) });
         assert_eq!(ok(json!({ "ref": "refs/heads/develop" })).unwrap().2, From::Branch("develop".to_owned()));
         assert_eq!(ok(json!({ "ref": "refs/pull/8/merge" })).unwrap().2, From::Pull(8));
         assert!(matches!(

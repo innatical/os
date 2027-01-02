@@ -10,6 +10,7 @@ mod data;
 mod desktop;
 mod dock;
 mod errors;
+mod finder;
 pub mod glass;
 mod glyphs;
 mod home;

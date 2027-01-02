@@ -307,7 +307,8 @@ impl Fake {
     fn write(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
         let mut reply = json!({});
         match (method, path) {
-            ("PUT", "/look" | "/home" | "/edition") => {
+            ("POST", "/search/open") => reply = json!({ "picks": [] }),
+            ("PUT", "/look" | "/home" | "/edition" | "/search/settings") => {
                 self.state.lock().unwrap().saved.insert(path.to_owned(), body);
             }
             ("PUT", "/network/wifi") => self.change("/network", |network| {
@@ -367,6 +368,19 @@ impl Fake {
         self.state.lock().unwrap().saved.insert(path.to_owned(), value);
     }
 
+    fn files_named(&self, wanted: &str) -> Vec<Value> {
+        let wanted = wanted.to_lowercase();
+        let folders = self.data("folders").unwrap_or_default();
+        let found = folders.as_object().into_iter().flatten().flat_map(|(folder, entries)| {
+            entries.as_array().into_iter().flatten().map(move |entry| {
+                let mut entry = entry.clone();
+                entry["path"] = format!("{folder}/{}", entry["name"].as_str().unwrap_or_default()).into();
+                entry
+            })
+        });
+        found.filter(|e| e["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&wanted))).collect()
+    }
+
     fn read(&self, path: &str, query: &str) -> Option<Value> {
         let field = |name: &str| {
             query.split('&').find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| decode(value)))
@@ -418,19 +432,23 @@ impl Fake {
                 let entries = self.data("folders")?.get(&folder).cloned().unwrap_or_else(|| json!([]));
                 Some(json!({ "path": folder, "entries": entries }))
             }
-            "/files/search" => {
+            "/files/search" => Some(self.files_named(&field("q").unwrap_or_default()).into()),
+            "/search" => {
                 let wanted = field("q").unwrap_or_default().to_lowercase();
-                let folders = self.data("folders")?;
-                let folders = folders.as_object()?;
-                let found = folders.iter().flat_map(|(folder, entries)| {
-                    entries.as_array().into_iter().flatten().map(move |entry| {
-                        let mut entry = entry.clone();
-                        entry["path"] = format!("{folder}/{}", entry["name"].as_str().unwrap_or_default()).into();
-                        entry
-                    })
+                let notes = [("Packing list", "Charger, rain jacket, book"), ("Tomato soup", "Roast the tomatoes first")];
+                let items = notes.iter().filter(|(title, text)| format!("{title} {text}").to_lowercase().contains(&wanted));
+                let items = items.map(|(title, text)| {
+                    json!({ "app": "notes", "title": title, "detail": text, "route": format!("/note/{title}.md") })
                 });
-                Some(found.filter(|e| e["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&wanted))).collect())
+                let found = self.files_named(&wanted);
+                let files = found.iter().filter_map(|entry| {
+                    let path = entry["path"].as_str()?.strip_prefix("home/sam/")?;
+                    let (folder, kind) = (entry["kind"] == "folder", entry["type"].as_str().unwrap_or_default());
+                    Some(json!({ "path": format!("~/{path}"), "name": entry["name"], "folder": folder, "type": kind }))
+                });
+                Some(json!({ "ready": true, "files": files.collect::<Vec<_>>(), "items": items.collect::<Vec<_>>() }))
             }
+            "/search/settings" => Some(json!({ "files": true, "apps": [{ "id": "notes", "name": "Notes", "on": true }] })),
             path => match path.strip_prefix("/linux/app/") {
                 Some(id) => self.store["linux"].as_array()?.iter().find(|app| app["id"] == decode(id)).cloned(),
                 None => self.data(path),
@@ -556,6 +574,8 @@ mod tests {
             check::<api::Places>(&fake, "/files/places");
             check::<Option<api::FilesUsage>>(&fake, "/files/usage");
             check::<api::Listing>(&fake, "/files?path=home%2Fsam");
+            check::<api::SearchAnswer>(&fake, "/search?q=a");
+            check::<api::SearchSettings>(&fake, "/search/settings");
         }
         let desktop = Fake::new(&Scene::default(), true).unwrap();
         check::<api::LinuxDetail>(&desktop, "/linux/app/org.blender.Blender");

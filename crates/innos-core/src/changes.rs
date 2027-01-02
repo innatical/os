@@ -13,6 +13,7 @@ const QUIET: &[&str] = &[
     "desktop",
     "login",
     "logout",
+    "search",
     "setup",
 ];
 

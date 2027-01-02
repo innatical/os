@@ -38,7 +38,7 @@ It still needs a connection to your server to open.
 
 ## Keeping your own accounts
 
-A server with its own accounts can link to innaticalCloud too, in **Settings > innaticalCloud**. People can then link their innaticalID in **Settings > Account** and sign in either way. Passwords keep working when innaticalCloud can't be reached.
+A server with its own accounts can link to innaticalCloud too. An admin chooses **Set up** in **Settings > Account**, and **Cloud** then stays in the sidebar. People can link their innaticalID in **Settings > Account** and sign in either way. Passwords keep working when innaticalCloud can't be reached.
 
 If you have a cluster, link it from any of its servers. The whole cluster is linked at once, and shows up in innaticalCloud under its own name.
 
@@ -46,6 +46,6 @@ Linking doesn't put the server on the internet. **Access from innaticalCloud** d
 
 ## Turning off access from innaticalCloud
 
-Every linked server has the **Access from innaticalCloud** switch in **Settings > innaticalCloud**, however it was set up. When it's off, the `innatical.cloud` address stops working.
+Every linked server has the **Access from innaticalCloud** switch in **Settings > Cloud**, however it was set up. When it's off, the `innatical.cloud` address stops working.
 
 If you set the server up with innaticalCloud, add it to [Tailscale](tailscale.md) before you turn this off. You then open it at its Tailscale name and still sign in with your innaticalID. Tailscale has to stay on until you turn access back on.

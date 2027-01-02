@@ -80,7 +80,7 @@ pub async fn cloud_off(config: &Config) -> Result<(), Failure> {
         confirm(
             "This changes how the server is set up. People will sign in with accounts on this \
              server instead of their innaticalID.\n\
-             To only stop access from innaticalCloud, use Settings > innaticalCloud.",
+             To only stop access from innaticalCloud, use Settings > Cloud.",
         )?;
     }
     if !store.has_users().await? {

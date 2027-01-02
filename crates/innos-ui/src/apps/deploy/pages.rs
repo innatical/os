@@ -513,13 +513,14 @@ impl Pages {
         }
         page = page.children(self.made_servers(view, theme));
         if !view.history.is_empty() {
+            let wide = sidebar::window_width(self.owner, cx) > WIDE;
             page = page.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(heading("Recent deploys", None))
-                    .child(recent(view, view.history.iter().take(RECENT), &self.go, theme)),
+                    .child(recent(view, view.history.iter().take(RECENT), &self.go, wide, theme)),
             );
         }
         page.into_any_element()
@@ -718,11 +719,15 @@ impl Pages {
     }
 }
 
+/// The least width of a window with room for each deploy's author and commit.
+pub const WIDE: f32 = 900.;
+
 /// Deploys from any project, each opening in its own.
 pub fn recent<'a>(
     view: &Deployment,
     history: impl IntoIterator<Item = &'a api::DeployRelease>,
     go: &Go,
+    wide: bool,
     theme: &Theme,
 ) -> AnyElement {
     let hover = theme.card_hover;
@@ -732,7 +737,7 @@ pub fn recent<'a>(
         let project = release.project.clone().unwrap_or_default();
         let live = releases(view, &project).into_iter().find(|r| r.status == "done").is_some_and(|r| r.id == release.id);
         let (go, id, target) = (go.clone(), release.id, project.clone());
-        let mut line = release_line(release, live, theme);
+        let mut line = release_line(release, live, false, wide, theme);
         line.insert(
             1,
             div()

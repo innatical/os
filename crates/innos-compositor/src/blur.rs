@@ -112,7 +112,9 @@ float edge(vec2 at) {
 
 vec4 shaped(vec4 color, vec2 at, float keep) {
     float grey = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
-    vec3 rgb = max(mix(vec3(grey), color.rgb, saturate), 0.0);
+    // Dithers by up to half a step, so dark blurs don't show bands.
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    vec3 rgb = max(mix(vec3(grey), color.rgb, saturate) + noise / 255.0, 0.0);
     return vec4(rgb, 1.0) * clamp(0.5 - edge(at), 0.0, 1.0) * keep * alpha;
 }
 "#;
@@ -150,9 +152,26 @@ vec4 tap(vec2 uv) {
     vec2 at = clamp(uv * place.zw, vec2(0.5), max(place.zw - 0.5, vec2(0.5)));
     return texture2D(tex, (place.xy + at) / sheet);
 }
-//_TENT_
 //_SHAPE_
 
+// A cubic B-spline, as linear sampling shows a level's pixels when stretched this far.
+vec4 cubic(vec2 uv) {
+    vec2 at = uv * place.zw - 0.5;
+    vec2 texel = floor(at);
+    vec2 f = at - texel;
+    vec2 g = 1.0 - f;
+    vec2 w0 = g * g * g / 6.0;
+    vec2 w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    vec2 w3 = f * f * f / 6.0;
+    vec2 near = w0 + w1;
+    vec2 far = 1.0 - near;
+    vec2 a = (texel - 0.5 + w1 / near) / place.zw;
+    vec2 b = (texel + 1.5 + w3 / far) / place.zw;
+    return (tap(a) * near.x + tap(vec2(b.x, a.y)) * far.x) * near.y
+        + (tap(vec2(a.x, b.y)) * near.x + tap(b) * far.x) * far.y;
+}
+
+// Spread as far as the tent the other blurs end with.
 vec4 level(float n, vec2 uv) {
     if (n < 1.5) place = level1;
     else if (n < 2.5) place = level2;
@@ -160,7 +179,8 @@ vec4 level(float n, vec2 uv) {
     else if (n < 4.5) place = level4;
     else if (n < 5.5) place = level5;
     else place = level6;
-    return tent(uv, 0.5 / place.zw * spread);
+    vec2 h = sqrt(max(spread * spread / 3.0 - 1.0 / 6.0, 0.0)) / place.zw;
+    return (cubic(uv - h) + cubic(uv + h) + cubic(uv + vec2(h.x, -h.y)) + cubic(uv - vec2(h.x, -h.y))) * 0.25;
 }
 
 void main() {

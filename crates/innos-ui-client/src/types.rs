@@ -1736,6 +1736,15 @@ pub struct DeployRelease {
     pub finished_at: Option<i64>,
     pub error: Option<String>,
     pub rollback_of: Option<i64>,
+    #[serde(default)]
+    pub commit: Option<DeployCommit>,
+}
+
+/// The commit in a project's own repository on GitHub that a deploy came from.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct DeployCommit {
+    pub id: String,
+    pub repository: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]

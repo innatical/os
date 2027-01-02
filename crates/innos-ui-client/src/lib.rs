@@ -3,6 +3,7 @@ mod errors;
 mod files;
 mod ops;
 pub mod passwords;
+mod search;
 mod transport;
 mod types;
 
@@ -17,6 +18,7 @@ use serde::{Serialize, de::DeserializeOwned};
 pub use errors::message;
 pub use files::FilesAt;
 pub use innos_seal as seal;
+pub use search::{FoundFile, FoundItem, Pick, SearchAnswer, SearchApp, SearchOpened, SearchSettings};
 pub use transport::{Reply, Transport};
 pub use types::*;
 

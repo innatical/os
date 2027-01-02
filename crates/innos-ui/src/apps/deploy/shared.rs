@@ -269,10 +269,24 @@ pub fn last_good<'a>(releases: &[&'a DeployRelease]) -> Option<&'a DeployRelease
     earlier.iter().copied().find(|r| r.error.is_none() && matches!(r.status.as_str(), "done" | "replaced"))
 }
 
+pub fn release_commit(release: &DeployRelease) -> Option<&str> {
+    match (&release.commit, &release.origin) {
+        (Some(commit), _) => Some(&commit.id),
+        // A project's deploy also names the commit of the cluster's file, which isn't what it's about.
+        (None, DeployOrigin::Git { commit }) if release.project.is_none() => Some(commit),
+        _ => None,
+    }
+}
+
 pub fn release_mark(release: &DeployRelease) -> String {
-    match &release.origin {
-        DeployOrigin::Git { commit } => short(commit),
-        _ => String::new(),
+    release_commit(release).map(short).unwrap_or_default()
+}
+
+/// The person behind a deploy, if it's known to be one.
+pub fn release_author(release: &DeployRelease) -> Option<&str> {
+    match release.rollback_of {
+        Some(_) => Some(&release.by),
+        None => release.author.as_deref(),
     }
 }
 
@@ -929,6 +943,19 @@ mod tests {
             "author": null, "changes": changes, "status": status, "finished_at": 1, "error": null, "rollback_of": null,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_projects_deploy_names_its_own_commit_and_author() {
+        let mut shop = release("done", &[]);
+        assert_eq!(release_mark(&shop), "4e81d70");
+        shop.project = Some("shop".into());
+        assert_eq!((release_mark(&shop).as_str(), release_author(&shop)), ("", None));
+        shop.commit = Some(api::DeployCommit { id: "9f2c1ab04d7e".into(), repository: "acme/shop".into() });
+        shop.author = Some("Ada".into());
+        assert_eq!((release_mark(&shop).as_str(), release_author(&shop)), ("9f2c1ab", Some("Ada")));
+        shop.rollback_of = Some(1);
+        assert_eq!(release_author(&shop), Some("sam"), "whoever rolled back");
     }
 
     #[test]

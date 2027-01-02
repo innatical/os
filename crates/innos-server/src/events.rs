@@ -706,6 +706,7 @@ mod tests {
             rollback_of: None,
             hold: false,
             project: None,
+            commit: None,
         };
         let next = told(&state, DeployChange::Release(deployed("", &["web"]), about));
         let kinds: Vec<_> = next.iter().map(|n| (n.kind.as_str(), n.project.as_deref())).collect();

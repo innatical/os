@@ -106,6 +106,7 @@ impl Preview {
                         DockEvent::ClearClips => state.clips.retain(|c| c.pinned),
                         DockEvent::Pin { .. }
                         | DockEvent::Unpin { .. }
+                        | DockEvent::OpenAt { .. }
                         | DockEvent::OpenFile { .. }
                         | DockEvent::ShowInFiles { .. }
                         | DockEvent::Close { .. }

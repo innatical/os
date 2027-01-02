@@ -33,6 +33,7 @@ These are the same pages as in the **Manual** app. The desktop manual is for a c
 - [Developing innaticalOS](development/README.md) covers building, testing and releasing.
 - [How the desktop fits together](development/architecture.md) covers its programs and how they talk to each other.
 - [App permissions](development/permissions.md) and [services in apps](development/app-services.md) cover how apps are confined.
+- [Search](development/search.md) covers what it finds and how the index works.
 - [Building images](development/image.md) covers testing the desktop in a VM and on a PC.
 - [Installing, updating and repairing](development/installer.md) covers the disk layout and how versions replace each other.
 - [Disk encryption](development/encryption.md) covers how the disk unlocks and how the boot is signed.

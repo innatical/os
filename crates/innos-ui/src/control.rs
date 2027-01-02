@@ -1,9 +1,9 @@
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
     AnimationExt, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient, point,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder, px,
 };
 use innos_desktop_protocol::Backdrop;
@@ -16,7 +16,7 @@ use crate::{
     menu::{self, Item},
     motion::{self, Change},
     parts::{display, tabular},
-    screen::Screen,
+    screen::{self, Screen},
     session::Session,
     theme::Theme,
     widgets::{icon, icon_button},
@@ -33,6 +33,112 @@ const TINT_SOLID: f32 = 400.;
 const TINT_GONE: f32 = 540.;
 const TOP: f32 = 52.;
 const BOTTOM: f32 = 24.;
+/// Room beside the cards for their shadows.
+const SIDE: f32 = 16.;
+const GAP: f32 = 12.;
+const TILE: f32 = 70.;
+const SMALL_TILE: f32 = 36.;
+const SMALL_GAP: f32 = 8.;
+const SLIDER: f32 = 32.;
+/// How far below the controls the blur on passing notifications clears up.
+const UNDER_FADE: f32 = 32.;
+
+fn mix(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+/// The space under notifications that end at `end`. There's none when they fit, so nothing scrolls,
+/// and otherwise at least enough to scroll the controls all the way closed.
+fn space_below(end: f32, height: f32, bottom: f32, travel: f32) -> f32 {
+    if end <= height - 1. { 0. } else { bottom.max(height + travel - end) }
+}
+
+/// How the controls fold up as the notifications scroll: first the sliders go, then the rest shrinks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fold {
+    rows: f32,
+    sliders: f32,
+    /// How much of the sliders is gone, and how far the rest has shrunk, from 0 to 1.
+    hidden: f32,
+    small: f32,
+}
+
+impl Fold {
+    fn new(tiles: usize, sliders: usize, scrolled: f32) -> Self {
+        let rows = tiles.div_ceil(2) as f32;
+        let sliders = match sliders as f32 {
+            0. => 0.,
+            n => GAP + 4. + n * SLIDER + (n - 1.) * GAP + 34.,
+        };
+        let open = Self { rows, sliders, hidden: 0., small: 0. };
+        let shrink = open.height() - Self { hidden: 1., small: 1., ..open }.height() - sliders;
+        Self {
+            hidden: if sliders > 0. { (scrolled / sliders).clamp(0., 1.) } else { 1. },
+            small: ((scrolled - sliders) / shrink).clamp(0., 1.),
+            ..open
+        }
+    }
+
+    fn header(&self) -> f32 {
+        mix(70., 44., self.small)
+    }
+
+    fn tiles_top(&self) -> f32 {
+        self.header() + mix(24., 14., self.small)
+    }
+
+    fn tiles(&self) -> f32 {
+        mix(self.rows * (TILE + GAP) - GAP, SMALL_TILE, self.small)
+    }
+
+    fn sliders(&self) -> f32 {
+        self.sliders * (1. - self.hidden)
+    }
+
+    fn heading_top(&self) -> f32 {
+        self.tiles_top() + self.tiles() + self.sliders() + mix(24., 14., self.small)
+    }
+
+    fn height(&self) -> f32 {
+        self.heading_top() + 28. + mix(12., 8., self.small)
+    }
+
+    /// Where a tile goes: two columns when open, one row of circles when small. The row takes the
+    /// left column first, so no tiles cross on the way.
+    fn tile(&self, index: usize, count: usize, wide: f32) -> Spot {
+        let (column, row) = (index % 2, index / 2);
+        let place = if column == 0 { row } else { count.div_ceil(2) + row };
+        let full = (wide - GAP) / 2.;
+        let shrink = (self.small * 2.).min(1.);
+        Spot {
+            x: mix(column as f32 * (full + GAP), place as f32 * (SMALL_TILE + SMALL_GAP), self.small),
+            y: mix(row as f32 * (TILE + GAP), 0., self.small),
+            w: mix(full, SMALL_TILE, shrink),
+            h: mix(TILE, SMALL_TILE, shrink),
+            full,
+            shrink,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Spot {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    full: f32,
+    shrink: f32,
+}
+
+struct Toggle {
+    id: &'static str,
+    glyph: &'static str,
+    title: &'static str,
+    detail: SharedString,
+    on: bool,
+    event: ControlEvent,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -106,6 +212,9 @@ pub struct ControlCenter {
     menu: bool,
     windows: Option<bool>,
     dialogs: Option<Entity<Dialogs>>,
+    scroll: ScrollHandle,
+    /// The space under the last notification.
+    below: Rc<Cell<f32>>,
 }
 
 impl ControlCenter {
@@ -122,6 +231,8 @@ impl ControlCenter {
             menu: false,
             windows: None,
             dialogs: None,
+            scroll: ScrollHandle::new(),
+            below: Rc::default(),
         }
     }
 
@@ -132,6 +243,9 @@ impl ControlCenter {
 
     pub fn set_state(&mut self, state: ControlState, cx: &mut Context<Self>) {
         if state != self.state {
+            if state.open && !self.state.open {
+                self.scroll.set_offset(point(px(0.), px(0.)));
+            }
             if !state.open {
                 self.menu = false;
                 if self.dialog_open(cx) {
@@ -282,6 +396,23 @@ fn card(theme: &Theme) -> gpui::Div {
         .shadow_md()
 }
 
+/// The same circle a toggle folds into.
+fn round_button(id: &'static str, glyph: &str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let raised = theme.raised;
+    card(theme)
+        .id(id)
+        .size(px(SMALL_TILE))
+        .flex_none()
+        .p_0()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |el| el.bg(raised))
+        .child(icon(glyph).size(px(14.)).text_color(theme.foreground))
+}
+
 fn badge(glyph: &str, on: bool, theme: &Theme) -> gpui::Div {
     let (fill, ink) = if on {
         (theme.primary, Color::WHITE)
@@ -300,31 +431,28 @@ fn badge(glyph: &str, on: bool, theme: &Theme) -> gpui::Div {
 }
 
 impl ControlCenter {
-    #[allow(clippy::too_many_arguments)]
-    fn tile(
-        &self,
-        id: &'static str,
-        glyph: &str,
-        title: &'static str,
-        detail: SharedString,
-        on: bool,
-        event: ControlEvent,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    fn tile(&self, toggle: Toggle, spot: Spot, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Toggle { id, glyph, title, detail, on, event } = toggle;
         let (glyph_fill, glyph_ink, detail_ink) = if on {
-            (Color::WHITE.alpha(0.22), Color::WHITE, Color::WHITE.alpha(0.8))
+            (Color::WHITE.alpha(0.22 * (1. - spot.shrink)), Color::WHITE, Color::WHITE.alpha(0.8))
         } else {
-            (theme.foreground.alpha(if theme.dark { 0.1 } else { 0.07 }), theme.mist, theme.mist)
+            let fill = if theme.dark { 0.1 } else { 0.07 };
+            (theme.foreground.alpha(fill * (1. - spot.shrink)), theme.mist, theme.mist)
         };
         let tile = card(theme)
             .id(id)
-            .p_3()
-            .rounded(px(20.))
+            .absolute()
+            .left(px(spot.x))
+            .top(px(spot.y))
+            .w(px(spot.w))
+            .h(px(spot.h))
+            .p_0()
+            .pl(px(mix(12., 1., spot.shrink)))
+            .rounded(px(mix(20., SMALL_TILE / 2., spot.shrink)))
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap_3()
-            .min_w_0()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.emit(event.clone(), window, cx)))
             .child(
@@ -338,13 +466,16 @@ impl ControlCenter {
                     .bg(glyph_fill)
                     .child(icon(glyph).size(px(14.)).text_color(glyph_ink)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().font_weight(FontWeight::MEDIUM).truncate().child(title))
-                    .child(div().text_size(px(13.)).text_color(detail_ink).truncate().child(detail)),
-            );
+            .when(spot.shrink < 1., |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(px(spot.full - 70.))
+                        .opacity((1. - spot.shrink * 2.).max(0.))
+                        .child(div().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                        .child(div().text_size(px(13.)).text_color(detail_ink).truncate().child(detail)),
+                )
+            });
         if on {
             tile.bg(theme.primary).border_color(theme.primary).text_color(Color::WHITE).into_any_element()
         } else {
@@ -352,7 +483,7 @@ impl ControlCenter {
         }
     }
 
-    fn toggles(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toggles(&self) -> Vec<Toggle> {
         let on_off = |on: bool| -> SharedString { if on { "On".into() } else { "Off".into() } };
         let mut tiles = Vec::new();
         if let Some((on, name)) = self.state.wifi.clone() {
@@ -362,7 +493,7 @@ impl ControlCenter {
                 (false, _) => "Off".into(),
             };
             let glyph = if on { "wifi" } else { "wifi-slash" };
-            tiles.push(self.tile("cc-wifi", glyph, "Wi-Fi", detail, on, ControlEvent::Wifi(!on), theme, cx));
+            tiles.push(Toggle { id: "cc-wifi", glyph, title: "Wi-Fi", detail, on, event: ControlEvent::Wifi(!on) });
         }
         if let Some((on, device)) = self.state.bluetooth.clone() {
             let detail = match (on, device) {
@@ -370,12 +501,12 @@ impl ControlCenter {
                 (true, None) => "On".into(),
                 (false, _) => "Off".into(),
             };
-            tiles.push(self.tile("cc-bluetooth", "bluetooth", "Bluetooth", detail, on, ControlEvent::Bluetooth(!on), theme, cx));
+            tiles.push(Toggle { id: "cc-bluetooth", glyph: "bluetooth", title: "Bluetooth", detail, on, event: ControlEvent::Bluetooth(!on) });
         }
         if let Some(on) = self.state.microphone {
             let glyph = if on { "microphone" } else { "microphone-slash" };
             let detail: SharedString = if on { "On".into() } else { "Muted".into() };
-            tiles.push(self.tile("cc-microphone", glyph, "Microphone", detail, on, ControlEvent::Microphone(!on), theme, cx));
+            tiles.push(Toggle { id: "cc-microphone", glyph, title: "Microphone", detail, on, event: ControlEvent::Microphone(!on) });
         }
         if let Some((on, name)) = self.state.tailscale.clone() {
             let detail = match (on, name) {
@@ -383,11 +514,11 @@ impl ControlCenter {
                 (true, None) => "Connected".into(),
                 (false, _) => "Off".into(),
             };
-            tiles.push(self.tile("cc-tailscale", "globe", "Tailscale", detail, on, ControlEvent::Tailscale(!on), theme, cx));
+            tiles.push(Toggle { id: "cc-tailscale", glyph: "globe", title: "Tailscale", detail, on, event: ControlEvent::Tailscale(!on) });
         }
         let dark = self.state.dark;
-        tiles.push(self.tile("cc-dark", "moon", "Dark mode", on_off(dark), dark, ControlEvent::Dark(!dark), theme, cx));
-        div().grid().grid_cols(2).gap_3().children(tiles)
+        tiles.push(Toggle { id: "cc-dark", glyph: "moon", title: "Dark mode", detail: on_off(dark), on: dark, event: ControlEvent::Dark(!dark) });
+        tiles
     }
 
     fn sliders(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -469,7 +600,7 @@ impl ControlCenter {
             .into_any_element()
     }
 
-    fn notifications(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn heading(&self, small: f32, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let notices = &self.state.notices;
         let clear = (!notices.is_empty() && dismisses(cx)).then(|| {
             div()
@@ -482,9 +613,25 @@ impl ControlCenter {
                 .on_click(cx.listener(|this, _, window, cx| this.emit(ControlEvent::ClearAll, window, cx)))
                 .child("Clear all")
         });
-        let list: Vec<gpui::AnyElement> = if notices.is_empty() {
+        div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_size(px(mix(18., 16., small))).font_weight(FontWeight::SEMIBOLD).child("Notifications"))
+            .children(clear)
+    }
+
+    /// The notifications, over the whole height of the screen. `top` is where they start, and `edge`
+    /// where the controls end now.
+    fn list(&self, top: f32, edge: f32, bottom: f32, travel: f32, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let notices = &self.state.notices;
+        let first = self.scroll.bounds_for_item(0).map(|b| b.top());
+        let scrolled = screen::scrolled(&self.scroll);
+        let cards: Vec<gpui::AnyElement> = if notices.is_empty() {
             vec![
                 card(theme)
+                    .flex_none()
                     .py_6()
                     .flex()
                     .justify_center()
@@ -494,36 +641,58 @@ impl ControlCenter {
                     .into_any_element(),
             ]
         } else {
-            notices.iter().map(|notice| self.notice(notice, theme, cx)).collect()
+            let shown = |index: usize| {
+                let (Some(first), Some(card)) = (first, self.scroll.bounds_for_item(index)) else { return 1. };
+                let end = top + f32::from(card.bottom() - first) - scrolled;
+                ((end - edge + 16.) / 56.).clamp(0., 1.)
+            };
+            notices
+                .iter()
+                .enumerate()
+                .map(|(index, notice)| div().flex_none().opacity(shown(index)).child(self.notice(notice, theme, cx)).into_any_element())
+                .collect()
         };
+        let (scroll, below, owner) = (self.scroll.clone(), self.below.clone(), cx.entity_id());
+        let fit = canvas(
+            move |_, _, cx| {
+                let first = scroll.bounds_for_item(0);
+                let last = scroll.bounds_for_item(scroll.children_count().saturating_sub(1));
+                let (Some(first), Some(last)) = (first, last) else { return };
+                let end = top + f32::from(last.bottom() - first.top());
+                let now = space_below(end, scroll.bounds().size.height.into(), bottom, travel);
+                let resized = (now - below.get()).abs() > 0.5;
+                // Scrolling is limited to what fits only after the controls were laid out.
+                let moved = (screen::scrolled(&scroll) - scrolled).abs() > 0.5;
+                below.set(now);
+                if resized || moved {
+                    cx.defer(move |cx| cx.notify(owner));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Notifications"))
-                    .children(clear),
-            )
+            .absolute()
+            .inset_0()
             .child(
                 div()
                     .id("cc-notices")
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px(px(SIDE))
+                    .pt(px(top))
+                    .pb(px(self.below.get()))
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(list),
+                    .children(cards),
             )
+            .child(fit)
     }
 
-    fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, small: f32, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let now = jiff::Zoned::now();
         let battery = self.state.battery.map(|(percent, charging)| {
             let glyph = match percent {
@@ -551,13 +720,14 @@ impl ControlCenter {
             .child(
                 div()
                     .min_w_0()
-                    .child(display(40., 46.).font_features(tabular()).child(now.strftime(crate::format::time()).to_string()))
+                    .child(display((mix(40., 22., small) * 2.).round() / 2., mix(46., 26., small)).font_features(tabular()).child(now.strftime(crate::format::time()).to_string()))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .text_size(px(15.))
+                            .text_size(px((mix(15., 13., small) * 2.).round() / 2.))
+                            .line_height(px(mix(24., 18., small)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.mist)
                             .child(now.strftime("%A, %B %-d").to_string())
@@ -568,15 +738,15 @@ impl ControlCenter {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .mt_1()
-                    .child(icon_button("cc-settings", "gear", theme).on_click(cx.listener(|this, _, window, cx| this.emit(ControlEvent::Settings, window, cx))))
+                    .child(round_button("cc-settings", "gear", theme).on_click(cx.listener(|this, _, window, cx| this.emit(ControlEvent::Settings, window, cx))))
                     .when(self.state.can_lock, |el| {
-                        el.child(icon_button("cc-lock", "lock", theme).on_click(cx.listener(|this, _, window, cx| this.emit(ControlEvent::Lock, window, cx))))
+                        el.child(round_button("cc-lock", "lock", theme).on_click(cx.listener(|this, _, window, cx| this.emit(ControlEvent::Lock, window, cx))))
                     })
                     .when(self.state.power, |el| {
                         el.child(
-                            icon_button("cc-power", "power-off", theme)
+                            round_button("cc-power", "power-off", theme)
                                 .when(menu_open, |el| el.bg(theme.raised))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.menu = !this.menu;
@@ -643,25 +813,75 @@ impl Render for ControlCenter {
             .left_0()
             .w(px(BLUR_GONE.min(width)))
             .child(self.glass.pane(pane, || 1.));
+        let toggles = self.toggles();
+        let count = toggles.len();
+        let sliders = usize::from(self.state.brightness.is_some()) + usize::from(self.state.sound.is_some());
+        let scrolled = screen::scrolled(&self.scroll);
+        let fold = Fold::new(count, sliders, scrolled);
+        let full = Fold::new(count, sliders, 0.).height();
+        let travel = full - Fold::new(count, sliders, f32::MAX).height();
+        let edge = top + fold.height();
+        let under = ((scrolled - travel) / 24.).clamp(0., 1.);
+        let tiles: Vec<_> = toggles
+            .into_iter()
+            .enumerate()
+            .map(|(index, toggle)| self.tile(toggle, fold.tile(index, count, wide), &theme, cx))
+            .collect();
+        let sliders = (fold.hidden < 1.).then(|| self.sliders(&theme, window, cx)).flatten().map(|sliders| {
+            div()
+                .absolute()
+                .top(px(fold.tiles_top() + fold.tiles()))
+                .left(px(-SIDE))
+                .right(px(-SIDE))
+                .h(px(fold.sliders()))
+                .px(px(SIDE))
+                .pt(px(GAP + 4.))
+                .when(fold.hidden > 0., |el| el.overflow_hidden())
+                .opacity((1. - fold.hidden * 1.5).max(0.))
+                .child(sliders)
+        });
+        let controls = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(edge))
+            .block_mouse_except_scroll()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(px(SIDE))
+                    .w(px(wide))
+                    .child(self.header(fold.small, &theme, cx))
+                    .child(div().absolute().top(px(fold.tiles_top())).left_0().right_0().children(tiles))
+                    .children(sliders)
+                    .child(div().absolute().top(px(fold.heading_top())).left_0().right_0().child(self.heading(fold.small, &theme, cx))),
+            );
         let column = div()
             .id("control-center")
             .absolute()
-            .top(px(top))
-            .bottom(px(screen.bottom.max(BOTTOM)))
-            .left(px(left))
-            .w(px(wide))
-            .flex()
-            .flex_col()
-            .gap_4()
+            .top_0()
+            .bottom_0()
+            .left(px(left - SIDE))
+            .w(px(wide + SIDE * 2.))
             .text_color(theme.foreground)
             .font_family(crate::FONT)
             .text_size(px(14.))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().mb_2().child(self.header(&theme, cx)))
-            .child(self.toggles(&theme, cx))
-            .children(self.sliders(&theme, window, cx))
-            .child(div().mt_2().flex_1().min_h_0().flex().flex_col().child(self.notifications(&theme, cx)));
+            .child(self.list(top + full, edge, screen.bottom.max(BOTTOM), travel, &theme, cx))
+            .when(under > 0., |el| {
+                let blur = canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let (radius, fade) = (px(18. * under), px(UNDER_FADE));
+                        window.paint_backdrop_blur_faded(bounds, Default::default(), radius, fade, px(-SIDE));
+                    },
+                );
+                el.child(blur.absolute().top_0().left(px(SIDE - left)).right_0().h(px(edge + UNDER_FADE - 8.)))
+            })
+            .child(controls);
         let slide = |el: gpui::Stateful<gpui::Div>, t: f32| el.opacity(t).ml(px(-24. * (1. - t)));
         let column = if self.opened.moved() {
             slide(column, 0.)
@@ -707,5 +927,51 @@ impl Render for ControlCenter {
             .children(menu)
             .children(asking)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_controls_fold_as_far_as_the_list_scrolls() {
+        for (tiles, sliders) in [(1, 0), (2, 1), (5, 2)] {
+            let full = Fold::new(tiles, sliders, 0.).height();
+            let least = Fold::new(tiles, sliders, f32::MAX).height();
+            for scrolled in 0..600 {
+                let scrolled = scrolled as f32;
+                let now = Fold::new(tiles, sliders, scrolled).height();
+                assert!((now - (full - scrolled).max(least)).abs() < 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_notifications_past_the_screen_scroll() {
+        let scrolls = |end: f32| (end + space_below(end, 800., 24., 100.) - 800.).max(0.);
+        assert_eq!(scrolls(500.), 0.);
+        assert_eq!(scrolls(790.), 0.);
+        assert_eq!(scrolls(810.), 100.);
+        assert_eq!(scrolls(1000.), 224.);
+    }
+
+    #[test]
+    fn tiles_never_overlap_while_folding() {
+        for scrolled in 0..600 {
+            let fold = Fold::new(5, 2, scrolled as f32);
+            let spots: Vec<Spot> = (0..5).map(|i| fold.tile(i, 5, WIDTH)).collect();
+            for (i, a) in spots.iter().enumerate() {
+                assert!(a.y + a.h <= fold.tiles() + 0.1);
+                for b in &spots[i + 1..] {
+                    let apart = if a.shrink < 1. {
+                        a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+                    } else {
+                        (a.x - b.x).hypot(a.y - b.y) >= SMALL_TILE
+                    };
+                    assert!(apart, "{a:?} {b:?} at {scrolled}");
+                }
+            }
+        }
     }
 }

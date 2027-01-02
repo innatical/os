@@ -287,12 +287,6 @@ key!(
     areas = ["backups", "services"]
 );
 key!(
-    Schedule,
-    api::Schedule,
-    |api| api.schedule(),
-    areas = ["system", "update"]
-);
-key!(
     Copies,
     api::Copies,
     |api| api.backup_copies(),

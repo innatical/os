@@ -11,7 +11,7 @@ use exports::innos::os::{
 use innos::os::{
     identity,
     storage::{self, Value},
-    ui::{Button, Chrome, Event, Node, Size as Gap, Stack, Stat, Tone, Tree},
+    ui::{Button, Chrome, Event, Layout, Node, Size as Gap, Stack, Stat, Tone, Tree},
 };
 
 struct Counter;
@@ -65,6 +65,7 @@ fn screen() -> Result<Screen, String> {
             nodes,
         },
         chrome: Chrome {
+            layout: Layout::Page,
             title_style: None,
             tint: Some("#10b981".into()),
             accent: None,

@@ -23,8 +23,12 @@ Press <kbd>Super</kbd> <kbd>L</kbd> or use the lock button in control center. Yo
 
 The computer doesn't lock by itself, so lock it when you step away.
 
+## Changing your password
+
+Open **Settings > Account** and choose **Change** next to **Password**. If your password also unlocks the disk, the new one does from then on.
+
 ## Your innaticalID
 
 An innaticalID is optional. It can get you back into your saved passwords if this computer can't open them, for example after a firmware update.
 
-Connect one in **Settings > innaticalID**. You approve it on your phone or another computer, so you never type that password here.
+Connect one in **Settings > Account**. You approve it on your phone or another computer, so you never type that password here.

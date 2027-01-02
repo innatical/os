@@ -240,10 +240,7 @@ impl MockWindow {
         if let Some(section) = section
             && let Some(settings) = wm.read(cx).windows.first().and_then(|w| w.view.clone().downcast::<apps::settings::Settings>().ok())
         {
-            settings.update(cx, |settings, cx| {
-                settings.show(section);
-                cx.notify();
-            });
+            settings.update(cx, |settings, cx| settings.show(section, cx));
         }
         let dialogs = cx.new(|_| Dialogs::default());
         crate::dialog::register(&dialogs, cx);

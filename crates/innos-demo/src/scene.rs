@@ -250,7 +250,7 @@ fn app_at(text: &str) -> Result<(String, String)> {
         _ => (text, "default"),
     };
     let key = app_of(app);
-    if !ui::Builtin::ALL.iter().any(|b| b.key() == key) {
+    if !key.starts_with("app/") && !ui::Builtin::ALL.iter().any(|b| b.key() == key) {
         bail!("there's no app called {key}");
     }
     Ok((app.to_owned(), place.to_owned()))

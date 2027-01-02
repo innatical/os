@@ -9,15 +9,16 @@ use exports::innos::os::{
     widgets::{self, Size, Widget},
 };
 use innos::os::ui::{
-    Button, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Icon, Image, MenuItem, Node,
-    NodeId, Row, SidebarItem, Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
+    Button, Chrome, Empty, Event, Field, FieldKind, Form, Gauge, Icon, Image, Layout, MenuItem,
+    Node, NodeId, Row, SidebarItem, Size as Gap, Sparkline, Stack, Stat, Text, TitleStyle, Tone, Tree,
 };
 
 struct Showcase;
 
-const PAGES: [(&str, &str); 8] = [
+const PAGES: [(&str, &str); 9] = [
     ("/", "Overview"),
     ("/rows", "Rows"),
+    ("/fixed", "Fixed"),
     ("/toolbar", "Toolbar"),
     ("/large-toolbar", "Large + toolbar"),
     ("/forms", "Forms"),
@@ -95,6 +96,7 @@ impl Ui {
             nodes: vec![Node::Divider],
             body: Vec::new(),
             chrome: Chrome {
+                layout: Layout::Page,
                 title_style: None,
                 tint: None,
                 accent: None,
@@ -318,6 +320,13 @@ fn rows(ui: &mut Ui, state: &State) {
     }));
 }
 
+fn fixed(ui: &mut Ui, state: &State) {
+    ui.chrome.layout = Layout::Fixed;
+    ui.heading("Scrolls inside its card");
+    ui.note(state);
+    ui.rows(30, "Item");
+}
+
 fn toolbar(ui: &mut Ui, state: &State, large: bool) {
     let refresh = ui.button("Refresh", "press:Refresh", Tone::Muted);
     let filter = ui.button("Filter", "press:Filter", Tone::Muted);
@@ -485,6 +494,7 @@ fn page(route: &str, state: &State, moved: Option<String>) -> Screen {
     let mut ui = Ui::new(route, route != "/plain");
     match route {
         "/rows" => rows(&mut ui, state),
+        "/fixed" => fixed(&mut ui, state),
         "/toolbar" => toolbar(&mut ui, state, false),
         "/large-toolbar" => toolbar(&mut ui, state, true),
         "/forms" => forms(&mut ui, state),

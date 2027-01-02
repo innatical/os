@@ -3022,6 +3022,90 @@ async fn a_local_owner_without_a_linux_account_confirms_their_password() {
     assert_eq!(status, StatusCode::OK);
 }
 
+async fn sign_in_from(server: &Harness, username: &str, password: &str, agent: &str) -> Option<String> {
+    let body = json!({ "username": username, "password": password }).to_string();
+    let headers = [("content-type", "application/json"), ("user-agent", agent)];
+    let (status, _, reply) = server.raw("POST", "/api/login", &headers, body.as_bytes()).await;
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    (status == StatusCode::OK).then(|| reply["token"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn people_see_their_devices_and_sign_them_out() {
+    let server = harness().await;
+    let token = server.set_up().await;
+    let body = json!({ "username": "bob", "password": PASSWORD, "role": "standard", "confirm": PASSWORD });
+    assert_eq!(server.call("POST", "/api/people", &token, body).await.0, StatusCode::CREATED);
+    let bob = sign_in_from(&server, "bob", PASSWORD, "").await.unwrap();
+    let phone = sign_in_from(&server, "ada", PASSWORD, "innatical-ios (iPhone; iOS 27.0)").await.unwrap();
+    let tablet = sign_in_from(&server, "ada", PASSWORD, "innatical-ios (iPad; iOS 27.0)").await.unwrap();
+
+    let (status, devices) = server.get("/api/account/sessions", &phone).await;
+    assert_eq!(status, StatusCode::OK);
+    let devices = devices.as_array().unwrap();
+    assert_eq!(devices.len(), 3);
+    assert_eq!((&devices[0]["device"], &devices[0]["current"]), (&json!("innatical app on iPhone"), &json!(true)));
+    assert!(devices[1..].iter().all(|device| device["current"] == false));
+    assert!(devices.iter().all(|device| device["created_at"].is_i64() && device["seen_at"].is_i64()));
+    let id = devices.iter().find(|device| device["device"] == "innatical app on iPad").unwrap()["id"].as_str().unwrap();
+
+    let path = format!("/api/account/sessions/{id}");
+    assert_eq!(server.call("DELETE", &path, &bob, Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(server.get("/api/account", &tablet).await.0, StatusCode::OK);
+    assert_eq!(server.call("DELETE", &path, &phone, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(server.get("/api/account", &tablet).await.0, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(server.call("DELETE", "/api/account/sessions", &phone, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(server.get("/api/account", &token).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(server.get("/api/account", &phone).await.0, StatusCode::OK);
+    assert_eq!(server.get("/api/account", &bob).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn changing_a_password_signs_out_everything_else() {
+    const NEXT: &str = "a whole new password";
+    let server = harness().await;
+    let token = server.set_up().await;
+    let other = sign_in_from(&server, "ada", PASSWORD, "").await.unwrap();
+    let shadow = || fs::read_to_string(server.dir.join("etc/shadow")).unwrap();
+    let before = shadow();
+
+    let change = |current: &str, password: &str| json!({ "current": current, "password": password });
+    let (status, reply) = server.call("PUT", "/api/account/password", &token, change("not my password", NEXT)).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::FORBIDDEN, &json!("wrong_password")));
+    let (_, reply) = server.call("PUT", "/api/account/password", &token, change(PASSWORD, "short")).await;
+    assert_eq!(reply["error"], "invalid_password");
+    assert_eq!(server.get("/api/account", &other).await.0, StatusCode::OK);
+    assert_eq!(shadow(), before);
+
+    let (status, reply) = server.call("PUT", "/api/account/password", &token, change(PASSWORD, NEXT)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert_eq!(server.get("/api/account", &token).await.0, StatusCode::OK);
+    assert_eq!(server.get("/api/account", &other).await.0, StatusCode::UNAUTHORIZED);
+    assert!(sign_in_from(&server, "ada", PASSWORD, "").await.is_none());
+    assert!(sign_in_from(&server, "ada", NEXT, "").await.is_some());
+    let changed = shadow();
+    assert_ne!(changed, before, "the account on the server gets it too");
+
+    let ada = server.store.user_named("ada").await.unwrap().unwrap();
+    server.store.set_password(&ada.id, "changed on another server").await.unwrap();
+    assert_eq!(server.get("/api/account", &token).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_linux_account_with_its_own_password_keeps_it() {
+    let server = harness().await;
+    add_linux_user(&server.dir, "grace", "!");
+    server.go_local().await;
+    let body = json!({ "code": server.code(), "username": "grace", "password": PASSWORD });
+    let (_, reply) = server.call("POST", "/api/setup", "", body).await;
+    let token = reply["token"].as_str().unwrap();
+    let body = json!({ "current": PASSWORD, "password": "a whole new password" });
+    assert_eq!(server.call("PUT", "/api/account/password", token, body).await.0, StatusCode::NO_CONTENT);
+    let shadow = fs::read_to_string(server.dir.join("etc/shadow")).unwrap();
+    assert!(shadow.lines().any(|line| line.starts_with("grace:!")), "{shadow}");
+}
+
 #[tokio::test]
 async fn local_setup_uses_an_existing_linux_account_of_that_name() {
     let server = harness().await;
@@ -6093,7 +6177,7 @@ async fn accounts_link_an_innatical_id_and_keep_a_way_in() {
     let token = server.set_up().await;
     let (status, reply) = server.get("/api/account/innatical-id", &token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(reply, json!({ "linked": false, "cloud": false }));
+    assert_eq!(reply, json!({ "linked": false, "cloud": false, "email": null }));
     let (status, reply) = server
         .call("POST", "/api/account/innatical-id", &token, Value::Null)
         .await;
@@ -6104,7 +6188,8 @@ async fn accounts_link_an_innatical_id_and_keep_a_way_in() {
 
     let ada = server.store.user_named("ada").await.unwrap().unwrap();
     server.store.set_cloud_id(&ada.id, Some("cloud-ada")).await.unwrap();
-    assert_eq!(server.get("/api/account/innatical-id", &token).await.1["linked"], true);
+    let (_, reply) = server.get("/api/account/innatical-id", &token).await;
+    assert_eq!(reply, json!({ "linked": true, "cloud": false, "email": null }));
     let found = server.store.user_by_cloud_id("cloud-ada").await.unwrap().unwrap();
     assert_eq!(found.id, ada.id);
 
@@ -6119,7 +6204,7 @@ async fn accounts_link_an_innatical_id_and_keep_a_way_in() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(reply["error"], "invalid_credentials");
-    let session = server.server.core.auth.session_for(&grace.id).await.unwrap();
+    let session = server.server.core.auth.session_for(&grace.id, None).await.unwrap();
     let (status, reply) = server
         .call("DELETE", "/api/account/innatical-id", &session, Value::Null)
         .await;

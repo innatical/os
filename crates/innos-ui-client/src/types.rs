@@ -63,6 +63,23 @@ pub struct System {
     pub disk: Option<Usage>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct SpikeCause {
+    pub name: String,
+    pub cpu: f32,
+    pub app: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct Spike {
+    pub at: i64,
+    pub seconds: u64,
+    pub peak: f32,
+    pub average: f32,
+    pub stolen: f32,
+    pub causes: Vec<SpikeCause>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StatsRange {
     #[default]
@@ -405,10 +422,21 @@ pub struct Link {
     pub access: bool,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct InnaticalIdLink {
     pub linked: bool,
     pub cloud: bool,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct SignedInDevice {
+    pub id: String,
+    pub device: Option<String>,
+    pub created_at: Option<i64>,
+    pub seen_at: Option<i64>,
+    pub current: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
@@ -2176,8 +2204,18 @@ pub struct SidebarEntry {
     pub count: Option<u64>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLayout {
+    #[default]
+    Page,
+    Fixed,
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 pub struct UiChrome {
+    #[serde(default)]
+    pub layout: UiLayout,
     pub title_style: Option<String>,
     pub tint: Option<String>,
     pub accent: Option<String>,

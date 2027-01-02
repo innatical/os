@@ -464,6 +464,25 @@ impl Vaults {
         Ok(ring)
     }
 
+    /// Keeps the keyring opening with someone's sign-in password when they change it.
+    pub async fn change_password(&self, user: &User, current: &str, password: &str) -> Result<()> {
+        if !self.people_sealed() {
+            return Ok(());
+        }
+        let Some(KeyringRow { password_salt: Some(salt), password_ring: Some(sealed), .. }) = self.keyring_row(&user.id).await? else {
+            return Ok(());
+        };
+        let key = self.lock_key(current, &salt)?;
+        let ring = innos_seal::open_box(&key, &sealed, &innos_seal::context::password(&user.id))
+            .ok()
+            .and_then(|ring| <[u8; 32]>::try_from(ring).ok());
+        let Some(ring) = ring else {
+            return Ok(());
+        };
+        let lock = self.password_lock(&user.id, password, &ring)?;
+        self.set_keyring_password(user, Some(lock)).await
+    }
+
     pub fn session_ring(&self, user: &User) -> Option<[u8; 32]> {
         self.rings.lock().unwrap().get(&user.id).copied()
     }

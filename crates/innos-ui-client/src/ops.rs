@@ -313,6 +313,22 @@ impl Api {
         self.get("/account").await
     }
 
+    pub async fn change_password(&self, current: &str, password: &str) -> Result<Value> {
+        self.put("/account/password", json!({ "current": current, "password": password })).await
+    }
+
+    pub async fn signed_in_devices(&self) -> Result<Vec<crate::SignedInDevice>> {
+        self.get("/account/sessions").await
+    }
+
+    pub async fn sign_out_device(&self, id: &str) -> Result<Value> {
+        self.delete(&format!("/account/sessions/{id}")).await
+    }
+
+    pub async fn sign_out_other_devices(&self) -> Result<Value> {
+        self.delete("/account/sessions").await
+    }
+
     pub async fn set_account(
         &self,
         name: &str,

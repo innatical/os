@@ -91,12 +91,12 @@ pub fn named(service: &StoreService, line: String, theme: &Theme) -> gpui::Div {
         .child(div().truncate().text_size(px(14.)).text_color(theme.mist).child(line))
 }
 
-fn listed(title: &str, detail: String, feature: Option<AnyElement>, rest: AnyElement, theme: &Theme) -> AnyElement {
+fn listed(title: &str, detail: String, feature: Option<AnyElement>, rest: AnyElement, theme: &Theme, cx: &Context<Store>) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .gap_5()
-        .child(LinuxApps::header(title.to_owned(), Some(detail), theme))
+        .children(LinuxApps::header(cx.entity_id(), title.to_owned(), Some(detail), theme, cx))
         .child(div().flex().flex_col().gap_3().children(feature).child(rest))
         .into_any_element()
 }
@@ -199,7 +199,7 @@ impl Store {
         div()
             .flex()
             .w_full()
-            .map(|el| if narrow { el.justify_end() } else { el.justify_center().pl(px(30.)) })
+            .when(narrow, |el| el.justify_end())
             .child(
                 div()
                     .relative()
@@ -223,7 +223,7 @@ impl Store {
         let body = if !self.query(cx).is_empty() {
             let found = self.found(cx);
             let results = if found.is_empty() { note("No services match.") } else { self.grid(&found, theme, cx) };
-            listed("Search", count(found.len()), None, results, theme)
+            listed("Search", count(found.len()), None, results, theme, cx)
         } else {
             match &self.page {
                 Page::Library => self.library(theme, cx),
@@ -233,7 +233,7 @@ impl Store {
                     let services: Vec<_> = self.services(cx).into_iter().filter(|s| &s.category == name).collect();
                     let feature = services.first().map(|s| self.feature(s, theme, cx));
                     let rest = self.grid(services.get(1..).unwrap_or_default(), theme, cx);
-                    listed(name, count(services.len()), feature, rest, theme)
+                    listed(name, count(services.len()), feature, rest, theme, cx)
                 }
             }
         };
@@ -369,7 +369,7 @@ impl Store {
         }
         let updates = self.updates(cx);
         let detail = (!installed.is_empty()).then(|| count(installed.len()));
-        let mut page = div().flex().flex_col().gap_10().child(LinuxApps::header("Library", detail, theme));
+        let mut page = div().flex().flex_col().gap_10().children(LinuxApps::header(cx.entity_id(), "Library", detail, theme, cx));
         if installing.is_empty() && installed.is_empty() {
             let loaded = self.apps.read(cx).data.is_some();
             return page

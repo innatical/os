@@ -469,7 +469,7 @@ impl Door {
             return Ok(again("That's too many tries. Wait a few minutes.").await);
         }
         let session = match username.chars().count() <= 64 && password.chars().count() <= 256 {
-            true => server.core.auth.login(&username, password).await.ok(),
+            true => server.core.auth.login(&username, password, None).await.ok(),
             false => None,
         };
         let user = match session {

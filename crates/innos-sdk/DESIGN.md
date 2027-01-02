@@ -104,6 +104,7 @@ Each screen also returns `chrome` for its window:
 
 | Field | What it does |
 | --- | --- |
+| `layout` | `page` puts the screen straight on the window, which scrolls as a whole. `fixed` puts it on a card that keeps to the window's height and scrolls inside, which suits lists and editors |
 | `title-style` | Picks a large title that shrinks on scroll, or a small one |
 | `tint` | Colors the area behind the large title |
 | `accent` | Colors buttons, selection and focus rings |

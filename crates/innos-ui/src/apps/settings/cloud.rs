@@ -3,17 +3,17 @@ use std::time::Duration;
 use api::{Api, ApiError, CloudAccount, CloudSignIn};
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
-use super::Settings;
+use super::account::{id_card, main_button, manage, side_button};
 use crate::{
     DISPLAY, dialog,
     errors::error_text,
     parts::{pending, problem, qr},
     session::Session,
     theme::Theme,
-    widgets::{Size, Variant, button},
+    widgets::{Disable, Size, Variant, button},
 };
 
 pub struct Account {
@@ -135,16 +135,9 @@ impl Account {
         });
     }
 
-    fn outline(&self, id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-        button(id, label, Variant::Ghost, Size::Default, theme)
-            .border_1()
-            .border_color(theme.border)
-            .when(self.pending, |el| el.opacity(0.5))
-    }
-
     fn signing_in(&self, sign_in: &CloudSignIn, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let cancel = self
-            .outline("cloud-cancel", "Cancel", theme)
+        let cancel = button("cloud-cancel", "Cancel", Variant::Outline, Size::Default, theme)
+            .disabled(self.pending)
             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)));
         let ended = match sign_in.status.as_str() {
             "pending" => None,
@@ -154,7 +147,7 @@ impl Account {
         };
         if let Some(ended) = ended {
             let again = button("cloud-again", "Try again", Variant::Primary, Size::Default, theme)
-                .when(self.pending, |el| el.opacity(0.5))
+                .disabled(self.pending)
                 .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)));
             return div()
                 .flex()
@@ -197,7 +190,6 @@ impl Account {
                             ),
                     ),
             )
-            .child(label("Enter the code on that page, or scan the QR code with your phone."))
             .child(div().flex().child(cancel))
             .into_any_element()
     }
@@ -218,7 +210,7 @@ impl Render for Account {
         };
         if let Some(account) = view.account {
             let this = cx.entity().downgrade();
-            let out = self.outline("cloud-sign-out", "Sign out", &theme).on_click(move |_, _, cx| {
+            let out = side_button("cloud-sign-out", "Sign out", &theme).disabled(self.pending).on_click(move |_, _, cx| {
                 let this = this.clone();
                 dialog::confirm(
                     "Sign out of innaticalID?",
@@ -230,27 +222,20 @@ impl Render for Account {
                     cx,
                 );
             });
-            let (title, detail) = if account.name.is_empty() || account.name == account.email {
-                (account.email, "Signed in to innaticalID".to_owned())
-            } else {
-                (account.name, account.email)
-            };
             return page
-                .child(Settings::row(title, detail, out, &theme))
+                .child(id_card(account.email, None, vec![manage(&theme), out.into_any_element()]))
                 .into_any_element();
         }
         if let Some(sign_in) = &view.sign_in {
-            return page.child(self.signing_in(sign_in, &theme, cx)).into_any_element();
+            return page
+                .child(id_card("Approve on your phone", None, Vec::new()))
+                .child(self.signing_in(sign_in, &theme, cx))
+                .into_any_element();
         }
-        let start = button("cloud-sign-in", "Sign in", Variant::Primary, Size::Default, &theme)
-            .when(self.pending, |el| el.opacity(0.5))
+        let start = main_button("cloud-sign-in", "Sign in", &theme)
+            .disabled(self.pending)
             .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)));
-        page.child(Settings::row(
-            "innaticalID",
-            "Sign in to connect this computer to your innaticalID.",
-            start,
-            &theme,
-        ))
-        .into_any_element()
+        page.child(id_card("Not signed in", Some("A way back into your saved passwords"), vec![start.into_any_element()]))
+            .into_any_element()
     }
 }

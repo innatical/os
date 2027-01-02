@@ -346,6 +346,10 @@ impl Fake {
             ("POST", "/desktop/disk-password") => return (404, json!({ "error": "not_found" })),
             ("POST", "/desktop/session") => self.state.lock().unwrap().session = Some(Screen::Home),
             ("DELETE", "/desktop/session") => self.state.lock().unwrap().session = Some(Screen::SignIn),
+            ("POST", path) if path.starts_with("/native/") => match self.given.get(path) {
+                Some(screen) => reply = screen.clone(),
+                None => return (404, json!({ "error": "not_found" })),
+            },
             ("POST" | "DELETE", path) => {
                 if let Some(id) = path.strip_prefix("/linux/").map(decode).filter(|id| self.apps.iter().any(|app| app.id == *id)) {
                     self.install(&id, method == "POST");
@@ -544,6 +548,8 @@ mod tests {
             check::<api::People>(&fake, "/people");
             check::<api::Remote>(&fake, "/remote");
             check::<api::AccountView>(&fake, "/account");
+            check::<api::InnaticalIdLink>(&fake, "/account/innatical-id");
+            check::<Vec<api::SignedInDevice>>(&fake, "/account/sessions");
             check::<api::CloudAccount>(&fake, "/cloud/account");
             check::<api::Alerts>(&fake, "/alerts");
             check::<api::Update>(&fake, "/update");

@@ -516,7 +516,8 @@ impl Logs {
             return (self.shown.len() as f32 * ROW + PAD * 2.).clamp(160., 440.);
         }
         let page = sidebar::scroll(self.owner, cx).map_or(0., |s| f32::from(s.bounds().size.height));
-        (page - crate::wm::BAR - if self.width.get() < 780. { 176. } else { 132. }).max(320.)
+        let above = if sidebar::stacked(self.owner, cx) { crate::wm::BAR + 132. } else { 168. };
+        (page - above - if self.width.get() < 780. { 44. } else { 0. }).max(320.)
     }
 }
 

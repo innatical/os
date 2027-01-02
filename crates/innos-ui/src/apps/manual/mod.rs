@@ -17,10 +17,10 @@ use self::{
 };
 use crate::{
     MONO,
-    apps::sidebar::{self, nav_item, sidebar_heading, split},
+    apps::sidebar::{self, nav_item, sidebar_heading, split_with},
     data,
     measure::Width,
-    parts::{display, tabular},
+    parts::tabular,
     theme::Theme,
     widgets::{TextInput, icon, icon_button},
     wm::BAR,
@@ -46,6 +46,7 @@ pub struct Manual {
 /// The manual, and the search field for its window's bar.
 pub fn open(route: &str, cx: &mut App) -> (AnyView, AnyView) {
     let manual = cx.new(|cx| Manual::new(route, cx));
+    sidebar::searches(manual.entity_id(), cx);
     let bar = cx.new(|cx| search::SearchBar::new(manual.clone(), cx));
     (manual.into(), bar.into())
 }
@@ -165,14 +166,11 @@ impl Render for Manual {
             .flex_col()
             .w_full()
             .max_w(px(MEASURE))
-            .mx_auto()
+            .when(sidebar::stacked(cx.entity_id(), cx), |el| el.mx_auto())
             .pb_4()
-            .when(sidebar::beside(cx.entity_id(), cx), |el| {
-                el.child(display(30., 37.5).pb_1().child(document.title.clone()))
-            })
             .children(document.blocks.iter().map(|b| pen.block(b)).collect::<Vec<_>>())
             .children(edition.after(self.page).map(|next| {
-                let hover = theme.hover;
+                let hover = theme.card_hover;
                 div()
                     .id("next")
                     .flex()
@@ -181,8 +179,7 @@ impl Render for Manual {
                     .mt_10()
                     .p_4()
                     .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.border)
+                    .bg(theme.card)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .child(icon(next.glyph).size_4().flex_none().text_color(theme.primary))
@@ -205,7 +202,7 @@ impl Render for Manual {
             .flex_grow(1.)
             .relative()
             .child(self.width.probe(cx.entity_id()))
-            .child(split(cx.entity_id(), "manual", nav, body, &theme, cx))
+            .child(split_with(cx.entity_id(), "manual", nav, body, false, &theme, cx))
     }
 }
 
@@ -422,8 +419,7 @@ impl Pen {
                     .mt_4()
                     .mb_1()
                     .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.border)
+                    .bg(theme.card)
                     .child(
                         div()
                             .id(SharedString::from(format!("{}-code-{id}", self.page)))
@@ -462,8 +458,7 @@ impl Pen {
                     .px_4()
                     .py_1()
                     .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.border)
+                    .bg(theme.card)
                     .text_size(px(15.))
                     .line_height(px(23.));
                 let head = Some(head).filter(|cells| cells.iter().any(|c| !c.text.is_empty()));

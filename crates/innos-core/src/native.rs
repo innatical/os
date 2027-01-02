@@ -956,6 +956,10 @@ fn chrome(chrome: &ui::Chrome, nodes: usize) -> Result<Json> {
         )));
     }
     Ok(json!({
+        "layout": match chrome.layout {
+            ui::Layout::Page => "page",
+            ui::Layout::Fixed => "fixed",
+        },
         "title_style": chrome.title_style.map(|style| match style {
             ui::TitleStyle::Large => "large",
             ui::TitleStyle::Collapsed => "collapsed",
@@ -1357,6 +1361,7 @@ mod tests {
 
     fn plain() -> ui::Chrome {
         ui::Chrome {
+            layout: ui::Layout::Page,
             title_style: None,
             tint: None,
             accent: None,
@@ -1398,6 +1403,13 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn chrome_keeps_the_screens_layout() {
+        let layout = |layout| chrome(&ui::Chrome { layout, ..plain() }, 0).unwrap()["layout"].clone();
+        assert_eq!(layout(ui::Layout::Page), "page");
+        assert_eq!(layout(ui::Layout::Fixed), "fixed");
     }
 
     #[test]

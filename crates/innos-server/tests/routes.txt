@@ -19,6 +19,10 @@ PUT /account person
 DELETE /account/innatical-id anyone
 GET /account/innatical-id anyone
 POST /account/innatical-id anyone
+PUT /account/password anyone
+DELETE /account/sessions anyone
+GET /account/sessions anyone
+DELETE /account/sessions/{id} anyone
 GET /alerts see
 GET /alerts/local see
 POST /alerts/local/{id}/dismiss operate
@@ -293,6 +297,7 @@ GET /sites/entry admin
 POST /sites/entry admin
 GET /stats see
 GET /stats/processes see
+GET /stats/spikes see
 GET /status open
 GET /store/desktop person
 GET /store/services anyone!

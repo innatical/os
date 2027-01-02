@@ -38,7 +38,7 @@ pub fn lit(theme: &Theme) -> Color {
 }
 
 /// How tall a window's buttons are, the same as the controls in its toolbar.
-const CONTROL: f32 = 36.0;
+pub const CONTROL: f32 = 36.0;
 /// Where a title starts when there's a back button before it.
 const BESIDE_BACK: f32 = 12.0 + CONTROL + 10.0;
 /// How far a large title's content scrolls while the title collapses into the bar. Only
@@ -1200,6 +1200,7 @@ impl WindowManager {
             None => win.tools.as_ref().filter(|_| p >= 1.0),
         };
         let paged = large || collapsed && page.is_some();
+        let line = sidebar::line(owner, cx).filter(|_| !collapsed);
         let header = match bar {
             Some(bar) => header
                 .h(px(BAR))
@@ -1207,10 +1208,14 @@ impl WindowManager {
                 .pr(px(end))
                 .flex()
                 .items_center()
-                .gap(px(if small { 8.0 } else { 16.0 } * (1.0 - covered)))
+                .gap(px(if line.is_some() { sidebar::APART - sidebar::GAP } else if small { 8.0 } else { 16.0 } * (1.0 - covered)))
                 .child(
                     title
-                        .map(|el| if paged { el.flex_1() } else { el.flex_initial() })
+                        .map(|el| match line {
+                            Some(line) => el.flex_none().w(px(line - lead)),
+                            None if paged => el.flex_1(),
+                            None => el.flex_initial(),
+                        })
                         .min_w_0()
                         .text_size(px(24.))
                         .line_height(px(28.)),
@@ -1246,33 +1251,43 @@ impl WindowManager {
                 });
         let veil_height = if collapsed { BAR } else { (top - offset).max(BAR) };
         let under_status = self.standalone.is_none() && screen.compact() && !win.fullscreen;
-        let veil = scrolled.then(|| {
-            let corner = px(if square { 0.0 } else { RADIUS - 1.0 });
-            let corners = Corners {
-                top_left: corner,
-                top_right: corner,
-                bottom_right: px(0.),
-                bottom_left: px(0.),
-            };
+        let corner = px(if square { 0.0 } else { RADIUS - 1.0 });
+        let (solid, from) = match line {
+            _ if under_status => (1., 0.),
+            Some(_) => (0.85, 0.5),
+            None => (0.55, 0.),
+        };
+        let veil = |left: gpui::Pixels, right: gpui::Pixels, more: f32| {
+            let height = veil_height + more;
+            let from = if more > 0.0 { 0.75 } else { from };
+            let corners = Corners { top_left: left, top_right: right, bottom_right: px(0.), bottom_left: px(0.) };
             div()
                 .absolute()
                 .top_0()
-                .left_0()
-                .right_0()
-                .h(px(veil_height))
-                .child(backdrop_blur(16.0, veil_height, corners))
+                .h(px(height))
+                .child(backdrop_blur(16.0, height, corners))
                 .child(
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded_t(corner)
+                        .rounded_tl(left)
+                        .rounded_tr(right)
                         .bg(linear_gradient(
                             180.,
-                            linear_color_stop(theme.panel.alpha(if under_status { 1. } else { 0.55 }), 0.),
+                            linear_color_stop(theme.panel.alpha(solid), from),
                             linear_color_stop(theme.panel.alpha(0.), 1.),
                         )),
                 )
-        });
+        };
+        let veils = match line.map(|line| px(inset_left + line)) {
+            _ if !scrolled => Vec::new(),
+            None => vec![veil(corner, corner, 0.0).left_0().right_0()],
+            Some(line) => vec![
+                veil(corner, px(0.), sidebar::search_room(owner, cx)).left_0().w(line),
+                veil(px(0.), corner, 0.0).left(line + px(1.)).right_0(),
+                div().absolute().top_0().bottom_0().left(line).w(px(1.)).bg(fg.alpha(0.08)),
+            ],
+        };
         // Scrolling content passes under the bottom inset; the rest stops above it.
         let (short, tail) = if collapsed { (inset_bottom, 0.0) } else { (0.0, inset_bottom) };
         let content = div().id("content").absolute().left(px(inset_left)).px_5().flex().flex_col();
@@ -1341,7 +1356,7 @@ impl WindowManager {
             .when(!square, |el| el.child(window_clip(radius - 1.0, false)))
             .when(!collapsed, |el| el.child(crate::sticky::scroll_area(win.key.clone(), win.scroll.clone())))
             .child(content)
-            .children(veil)
+            .children(veils)
             .child(header)
             .children(back)
             .when(!dialog, |el| el.child(controls))

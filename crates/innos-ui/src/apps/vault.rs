@@ -58,8 +58,8 @@ pub enum Content {
     List(gpui::Div, Option<AnyElement>),
 }
 
-/// What's on the sheet. The sheet keeps to the window's height and scrolls inside, except in a narrow
-/// window, where it scrolls along with the large title.
+/// What's on the sheet, which keeps to the window's height and scrolls inside. A narrow window has no
+/// sheet, and this scrolls along with the large title.
 pub fn page(
     owner: EntityId,
     header: Option<Header>,

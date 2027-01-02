@@ -219,6 +219,14 @@ interface ui {
         collapsed,
     }
 
+    enum layout {
+        /// The screen sits straight on the window and scrolls with it.
+        page,
+        /// The screen sits on a card as tall as the window and scrolls inside
+        /// it. Narrow windows show it as a page.
+        fixed,
+    }
+
     record sidebar-item {
         label: string,
         icon: option<icon>,
@@ -231,6 +239,7 @@ interface ui {
     /// How the window around a screen looks. Each screen picks its own, so a
     /// landing page can have a large title and the pages under it a toolbar.
     record chrome {
+        layout: layout,
         /// Defaults to large, or collapsed when the screen has a toolbar.
         title-style: option<title-style>,
         /// A color like "#3b82f6", washed behind the large title.

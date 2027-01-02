@@ -17,6 +17,15 @@ pub struct User {
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct SignedInDevice {
+    pub id: String,
+    pub device: Option<String>,
+    pub created_at: Option<i64>,
+    pub seen_at: Option<i64>,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct Local {
     pub id: String,
     pub username: String,
@@ -472,20 +481,47 @@ impl Store {
         Ok(())
     }
 
+    /// Changes a password and ends every session but the one with the token `keep`.
+    pub async fn change_password(&self, id: &str, password_hash: &str, keep: Option<&[u8]>) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            .bind(id)
+            .bind(password_hash)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND token_hash IS NOT $2")
+            .bind(id)
+            .bind(keep)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE sessions SET password_hash = $2 WHERE user_id = $1")
+            .bind(id)
+            .bind(password_hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.touched("users", "id", id);
+        Ok(())
+    }
+
+    /// Remembers the password it was made with, so changing that on another server ends it too.
     pub async fn create_session(
         &self,
         token_hash: &[u8],
         media_hash: &[u8],
         user: &str,
+        device: Option<&str>,
         ttl: Duration,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO sessions (token_hash, media_hash, user_id, expires_at)
-             VALUES ($1, $2, $3, unixepoch() + $4)",
+            "INSERT INTO sessions (token_hash, media_hash, user_id, device, expires_at, created_at, seen_at, password_hash)
+             VALUES ($1, $2, $3, $4, unixepoch() + $5, unixepoch(), unixepoch(),
+                     (SELECT NULLIF(password_hash, '') FROM users WHERE id = $3))",
         )
         .bind(token_hash)
         .bind(media_hash)
         .bind(user)
+        .bind(device)
         .bind(ttl.as_secs().cast_signed())
         .execute(&self.0)
         .await?;
@@ -493,19 +529,66 @@ impl Store {
     }
 
     pub async fn session_user(&self, token_hash: &[u8]) -> Result<Option<User>> {
-        Ok(sqlx::query_as(
-            "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = $1 AND s.expires_at > unixepoch()",
+        let found: Option<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT u.id, u.username, u.role, COALESCE(s.seen_at, 0) < unixepoch() - 600
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = $1 AND s.expires_at > unixepoch()
+               AND (s.password_hash IS NULL OR s.password_hash IS u.password_hash)",
         )
         .bind(token_hash)
         .fetch_optional(&self.0)
+        .await?;
+        let Some((id, username, role, stale)) = found else {
+            return Ok(None);
+        };
+        if stale
+            && let Err(error) = sqlx::query("UPDATE sessions SET seen_at = unixepoch() WHERE token_hash = $1")
+                .bind(token_hash)
+                .execute(&self.0)
+                .await
+        {
+            tracing::warn!(%error, "noting when a session was last used");
+        }
+        Ok(Some(User { id, username, role }))
+    }
+
+    pub async fn sessions(&self, user: &str, current: Option<&[u8]>) -> Result<Vec<SignedInDevice>> {
+        Ok(sqlx::query_as(
+            "SELECT lower(hex(s.token_hash)) AS id, s.device, s.created_at, s.seen_at, s.token_hash IS $2 AS current
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.user_id = $1 AND s.expires_at > unixepoch()
+               AND (s.password_hash IS NULL OR s.password_hash IS u.password_hash)
+             ORDER BY current DESC, s.seen_at DESC, s.expires_at DESC",
+        )
+        .bind(user)
+        .bind(current)
+        .fetch_all(&self.0)
         .await?)
+    }
+
+    pub async fn end_session(&self, user: &str, id: &str) -> Result<bool> {
+        let ended = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND lower(hex(token_hash)) = $2")
+            .bind(user)
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(ended.rows_affected() > 0)
+    }
+
+    pub async fn end_other_sessions(&self, user: &str, keep: Option<&[u8]>) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND token_hash IS NOT $2")
+            .bind(user)
+            .bind(keep)
+            .execute(&self.0)
+            .await?;
+        Ok(())
     }
 
     pub async fn media_user(&self, media_hash: &[u8]) -> Result<Option<User>> {
         Ok(sqlx::query_as(
             "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.media_hash = $1 AND s.expires_at > unixepoch()",
+             WHERE s.media_hash = $1 AND s.expires_at > unixepoch()
+               AND (s.password_hash IS NULL OR s.password_hash IS u.password_hash)",
         )
         .bind(media_hash)
         .fetch_optional(&self.0)

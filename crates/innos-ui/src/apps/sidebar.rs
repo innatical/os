@@ -3,17 +3,18 @@ use std::{cell::Cell, collections::HashMap, time::Duration};
 use gpui::{
     AnyElement, App, BoxShadow, CursorStyle, DispatchPhase, Entity, EntityId, FocusHandle, Focusable, FontWeight,
     Global, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful,
-    Styled, Window, canvas, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use web_time::Instant;
 
 use crate::{
+    DISPLAY,
     color::Color,
     prefs::{self, Prefs},
     sticky::sticky,
     theme::Theme,
     widgets::{TextInput, icon},
-    wm::BAR,
+    wm::{BAR, CONTROL, lit},
 };
 
 pub fn sidebar_item(
@@ -68,8 +69,11 @@ const MAX_WIDTH: f32 = 360.0;
 const WIDTH: f32 = 224.0;
 /// The space on each side of the sidebar, the same as around the sheet.
 pub const GAP: f32 = 12.0;
-/// How far the sidebar reaches into the window's 20px padding, leaving [`GAP`].
+/// The space between the sidebar and a page without a sheet, wider on the page's side of the line so it looks even.
+pub const APART: f32 = GAP + 21.0;/// How far the sidebar reaches into the window's 20px padding, leaving [`GAP`].
 pub const OUTSET: f32 = 20.0 - GAP;
+/// Room for a field's focus ring at the edges of a sidebar that scrolls.
+const RING: f32 = 4.0;
 /// Where a window's title starts beside a sidebar, in line with its icons.
 pub const TITLE: f32 = GAP + 14.0;
 
@@ -189,9 +193,13 @@ struct Stack {
     window: Option<f32>,
     narrow: bool,
     beside: bool,
+    /// The app, when a line sets its sidebar apart from the page.
+    lined: Option<SharedString>,
+    searches: bool,
     page: Option<SharedString>,
     shown: bool,
     scroll: gpui::ScrollHandle,
+    sheet: Option<gpui::ScrollHandle>,
     list: Point<Pixels>,
     lift: Cell<Option<(f32, Instant)>>,
     tools: Tools,
@@ -259,6 +267,7 @@ pub(crate) fn search_field(
 ) -> SearchField {
     let focus = input.focus_handle(cx);
     let window = window_width(owner, cx);
+    let line = line(owner, cx);
     let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
     stack.search = Some((focus, filtering));
     if stack.narrow {
@@ -266,6 +275,8 @@ pub(crate) fn search_field(
         let full = (full - beside).max(SEARCH);
         let width = full + (SEARCH - full) * shut;
         SearchField { width, start: width + end - GAP - list, shut }
+    } else if let Some(line) = line {
+        SearchField { width: line - GAP * 2., start: 0., shut: 0. }
     } else {
         let width = (window - 360.).clamp(150., 420.);
         SearchField { width, start: (width - list) / 2., shut: 0. }
@@ -353,7 +364,7 @@ fn eased(at: f32, target: f32, since: Duration, over: Duration) -> f32 {
 /// The background of a search field in the window's header, which lifts once the page scrolls under it.
 fn search_back(owner: EntityId, window: &mut Window, cx: &App) -> gpui::Div {
     let theme = *cx.global::<Theme>();
-    let target = if scrolled(owner, cx) { 1. } else { 0. };
+    let target = if scrolled(owner, cx) && line(owner, cx).is_none() { 1. } else { 0. };
     let mut lift = target;
     if let Some(stack) = cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)) {
         let now = Instant::now();
@@ -397,9 +408,15 @@ pub(crate) fn to_top(owner: EntityId, cx: &App) {
     }
 }
 
-/// How the window's content scrolls.
+/// Has [`scroll`] give how the app's sheet scrolls, in windows where it scrolls on its own.
+pub(crate) fn scrolls_in(owner: EntityId, sheet: &gpui::ScrollHandle, cx: &mut App) {
+    cx.default_global::<Stacks>().0.entry(owner).or_default().sheet = Some(sheet.clone());
+}
+
+/// How the window's page scrolls.
 pub(crate) fn scroll(owner: EntityId, cx: &App) -> Option<gpui::ScrollHandle> {
-    cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).map(|s| s.scroll.clone())
+    let stack = cx.try_global::<Stacks>()?.0.get(&owner)?;
+    Some(stack.sheet.as_ref().filter(|_| !stack.narrow).unwrap_or(&stack.scroll).clone())
 }
 
 pub(crate) fn forget(owner: EntityId, cx: &mut App) {
@@ -415,11 +432,29 @@ pub(crate) fn beside(owner: EntityId, cx: &App) -> bool {
     cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).is_some_and(|s| s.beside && !s.narrow)
 }
 
-fn mark(owner: EntityId) -> impl IntoElement {
+/// Where the line between the window's sidebar and a page without a sheet is, from the window's left.
+pub(crate) fn line(owner: EntityId, cx: &App) -> Option<f32> {
+    let stack = cx.try_global::<Stacks>()?.0.get(&owner).filter(|s| s.beside && !s.narrow)?;
+    Some(GAP * 2. + width(owner, stack.lined.as_ref()?, cx))
+}
+
+/// Keeps room for the app's search field at the top of its sidebar. See [`search_bar`].
+pub(crate) fn searches(owner: EntityId, cx: &mut App) {
+    cx.default_global::<Stacks>().0.entry(owner).or_default().searches = true;
+}
+
+/// How much of the sidebar's top its search field takes.
+pub(crate) fn search_room(owner: EntityId, cx: &App) -> f32 {
+    let searches = cx.try_global::<Stacks>().and_then(|s| s.0.get(&owner)).is_some_and(|s| s.searches && !s.narrow);
+    if searches { SEARCH + GAP } else { 0. }
+}
+
+fn mark(owner: EntityId, lined: Option<SharedString>) -> impl IntoElement {
     canvas(
         move |_, window, cx| {
             let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
-            if !std::mem::replace(&mut stack.beside, true) {
+            let same = std::mem::replace(&mut stack.lined, lined.clone()) == lined;
+            if !std::mem::replace(&mut stack.beside, true) || !same {
                 window.on_next_frame(|window, _| window.refresh());
             }
         },
@@ -469,6 +504,7 @@ pub fn list(sidebar: Vec<AnyElement>) -> gpui::Div {
     div().flex().flex_col().flex_grow(1.).gap_1().ml(px(-14.)).mr(px(-10.)).children(sidebar)
 }
 
+/// A sidebar beside a sheet. Both keep to the window's height and scroll on their own. A narrow window has no sheet.
 pub fn split(
     owner: EntityId,
     app: &str,
@@ -480,7 +516,7 @@ pub fn split(
     split_with(owner, app, sidebar, body, true, theme, cx)
 }
 
-/// Like [`split`], but the body sits straight on the window instead of on a sheet when `sheet` is false.
+/// Like [`split`], but without `sheet` the body sits straight on the window and scrolls with it.
 pub fn split_with(
     owner: EntityId,
     app: &str,
@@ -497,6 +533,7 @@ pub fn split_with(
     if narrow && !open {
         return list(sidebar).into_any_element();
     }
+    let sheet = sheet && !narrow;
     let panel = div()
         .flex()
         .flex_col()
@@ -506,25 +543,127 @@ pub fn split_with(
         .when(!sheet, |el| el.pb_4().when(!narrow, |el| el.mr(px(-OUTSET))))
         .child(body);
     if narrow {
-        return div().flex().flex_grow(1.).when(sheet, |el| el.ml(px(-8.))).child(panel).into_any_element();
+        return div().flex().flex_grow(1.).child(panel).into_any_element();
     }
     let width = width(owner, app, cx);
+    let list = div().flex().flex_col().gap_1().w(px(width)).children(sidebar);
+    if sheet {
+        return div()
+            .relative()
+            .flex_grow(1.)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .gap_x(px(GAP))
+                    .child(mark(owner, None))
+                    .child(
+                        div()
+                            .id("sidebar-list")
+                            .flex_none()
+                            .ml(px(-OUTSET - RING))
+                            .mr(px(-RING))
+                            .my(px(-RING))
+                            .p(px(RING))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(panel)
+                    .child(grip(owner, app.to_owned(), width - OUTSET, cx)),
+            )
+            .into_any_element();
+    }
+    let head = search_room(owner, cx);
     div()
         .relative()
         .flex()
         .flex_grow(1.)
-        .gap_x(px(GAP))
-        .child(mark(owner))
+        .gap_x(px(APART))
+        .child(mark(owner, Some(app.to_owned().into())))
         .child(
-            div().flex_none().self_start().ml(px(-OUTSET)).child(sticky(
-                "sidebar",
-                div().flex().flex_col().gap_1().w(px(width)).pb_4().children(sidebar),
-                BAR,
-                0.0,
-            )),
+            div()
+                .flex_none()
+                .self_start()
+                .mt(px(head))
+                .ml(px(-OUTSET))
+                .child(sticky("sidebar", list.pb_4(), BAR + head, 0.0)),
         )
         .child(panel)
-        .child(grip(owner, app.to_owned(), width - OUTSET, cx))
+        .child(grip(owner, app.to_owned(), width - OUTSET + GAP / 2., cx))
+        .into_any_element()
+}
+
+/// What an app with a search field puts in the window's bar: its page's heading, with the field hanging
+/// over the top of the sidebar. A narrow window has only the field.
+pub(crate) fn search_bar(owner: EntityId, heading: impl FnOnce() -> AnyElement, search: AnyElement, cx: &App) -> gpui::Div {
+    let bar = div().flex_1().min_w_0();
+    let Some(line) = line(owner, cx) else { return bar.child(search) };
+    let width = line - GAP * 2.;
+    bar.relative().flex().h(px(BAR)).items_center().child(heading()).child(
+        div().absolute().top(px(BAR)).left(px(-width - APART)).w(px(width)).occlude().child(search),
+    )
+}
+
+/// The button before a page's title for going back, outlined like the window's own controls.
+pub(crate) fn back_button(theme: &Theme) -> Stateful<gpui::Div> {
+    let (fill, ink) = (lit(theme), theme.foreground);
+    div()
+        .id("back")
+        .group("back")
+        .flex()
+        .flex_none()
+        .size(px(CONTROL))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(ink.alpha(0.1))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .size(px(CONTROL - 6.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .group_hover("back", move |s| s.bg(fill))
+                .child(
+                    icon("chevron-left")
+                        .size(px(13.5))
+                        .text_color(ink.alpha(0.75))
+                        .group_hover("back", move |s| s.text_color(ink)),
+                ),
+        )
+}
+
+/// A page's title and controls, for the part of the window's bar that's over the page.
+pub(crate) fn heading(title: impl Into<SharedString>, about: Option<SharedString>, tools: Option<AnyElement>, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(DISPLAY)
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_size(px(24.))
+                .line_height(px(28.))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(14.))
+                .text_color(theme.mist)
+                .children(about),
+        )
+        .children(tools.map(|tools| div().flex_none().child(tools)))
         .into_any_element()
 }
 

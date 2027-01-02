@@ -1,13 +1,14 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use api::{ApiError, Link, Remote};
 use gpui::{
-    AnyElement, Context, EventEmitter, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::kit::{action, badge, card, copy, hero, item, line};
 use crate::{
-    DISPLAY, MONO, dialog,
+    MONO, dialog,
     errors::error_text,
     parts::{pending, problem},
     session::Session,
@@ -15,19 +16,20 @@ use crate::{
     widgets::{Disable, Size, Variant, button, switch},
 };
 
-use super::Settings;
-
 pub struct Confirmed;
+
+/// Unlinks a server that was set up with innaticalCloud, which signs the person out.
+pub type Leave = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct CloudLink {
     remote: Option<Result<Remote, ApiError>>,
     problem: Option<SharedString>,
     pending: bool,
-    set_up_with_cloud: bool,
+    leave: Option<Leave>,
 }
 
 impl CloudLink {
-    pub fn new(set_up_with_cloud: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(leave: Option<Leave>, cx: &mut Context<Self>) -> Self {
         crate::sync::on(&["remote"], cx, |this, cx| this.refresh(cx));
         cx.spawn(async move |this, cx| {
             loop {
@@ -45,7 +47,7 @@ impl CloudLink {
             remote: None,
             problem: None,
             pending: false,
-            set_up_with_cloud,
+            leave,
         };
         this.refresh(cx);
         this
@@ -111,20 +113,9 @@ impl CloudLink {
         .detach();
     }
 
-    fn outline(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        theme: &Theme,
-    ) -> gpui::Stateful<gpui::Div> {
-        button(id, label, Variant::Ghost, Size::Default, theme)
-            .border_1()
-            .border_color(theme.border)
-            .disabled(self.pending)
-    }
-
     fn cancel(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        self.outline("cloud-cancel", "Cancel", theme)
+        button("cloud-cancel", "Cancel", Variant::Outline, Size::Default, theme)
+            .disabled(self.pending)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.run(cx, async move |api| api.cancel_pairing().await.map(drop))
             }))
@@ -144,39 +135,47 @@ impl CloudLink {
             .unwrap_or_default();
         let this = cx.entity().downgrade();
         let thing = thing(remote);
-        let unlink = self.outline("cloud-unlink", "Unlink", theme).on_click(move |_, _, cx| {
-            let this = this.clone();
+        let leave = self.leave.clone();
+        let unlink = action("cloud-unlink", "Unlink", theme).disabled(self.pending).on_click(move |_, _, cx| {
+            let (this, leave) = (this.clone(), leave.clone());
+            let text = if leave.is_some() {
+                "You'll lose this page and have to set up the server again on its own network. Your apps keep running."
+            } else {
+                "Access from innaticalCloud stops, and people can't sign in here with innaticalID anymore. Accounts and passwords stay."
+            };
             dialog::confirm(
                 format!("Unlink {thing}?"),
-                "Access from innaticalCloud stops, and people can't sign in here with innaticalID anymore. Accounts and passwords stay.",
+                text,
                 "Unlink",
-                move |_, cx| {
-                    let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.unlink().await.map(drop)));
+                move |window, cx| match &leave {
+                    Some(leave) => leave(window, cx),
+                    None => {
+                        let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.unlink().await.map(drop)));
+                    }
                 },
                 cx,
             );
         });
-        let access = self.access(&link, thing, theme, cx);
-        if self.set_up_with_cloud {
-            return access;
-        }
+        let state = if link.access { "Open from anywhere" } else { "Access is off" };
+        let address = copy("cloud-address", "Copy address", format!("https://{}", link.address), theme, cx);
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .child(Settings::row(
-                format!("Linked to {}", link.account_email),
-                format!("People with an innaticalID can sign in here once they link it. Linked on {since}."),
-                unlink,
+            .gap_8()
+            .child(hero(badge("cloud", 64., theme), link.address.clone(), state, theme).child(address))
+            .child(card(
+                vec![
+                    self.access(&link, theme, cx),
+                    item("Account", Some(format!("{}, since {since}", link.account_email).into()), unlink, theme),
+                ],
                 theme,
             ))
-            .child(access)
             .into_any_element()
     }
 
-    fn access(&self, link: &Link, thing: &'static str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn access(&self, link: &Link, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let on = link.access;
-        let instead = if self.set_up_with_cloud {
+        let instead = if self.leave.is_some() {
             "You can still open it at its Tailscale name."
         } else {
             "You can still use your network or Tailscale."
@@ -198,12 +197,7 @@ impl CloudLink {
                 cx,
             );
         }));
-        let detail = if on {
-            format!("Reach {thing} from anywhere at {}.", link.address)
-        } else {
-            format!("Lets you reach {thing} from anywhere at {}.", link.address)
-        };
-        Settings::row("Access from innaticalCloud", detail, toggle, theme).into_any_element()
+        item("Access from innaticalCloud", None, toggle, theme)
     }
 
     fn unlinked(&self, remote: &Remote, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -211,6 +205,7 @@ impl CloudLink {
         if let Some(pairing) = pairing.filter(|p| p.status == "approved")
             && let Some(account) = pairing.account.clone()
         {
+            let email = account.email.clone();
             let confirm = button(
                 "cloud-confirm",
                 "Yes, that's me",
@@ -225,21 +220,11 @@ impl CloudLink {
                     api.confirm_pairing(&id).await.map(drop)
                 })
             }));
-            return Settings::row(
-                "Is this you?",
-                format!("{} will link {} to innaticalCloud.", account.email, thing(remote)),
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.cancel(theme, cx))
-                    .child(confirm),
-                theme,
-            )
-            .into_any_element();
+            return hero(badge("circle-user", 64., theme), "Is this you?", email, theme)
+                .child(div().flex().gap_2().child(self.cancel(theme, cx)).child(confirm))
+                .into_any_element();
         }
         if let Some(pairing) = pairing.filter(|p| p.status == "pending") {
-            let label =
-                |text: &'static str| div().text_size(px(14.)).text_color(theme.mist).child(text);
             let url = pairing.url.clone();
             let fingerprint = remote.fingerprint.clone().unwrap_or_default();
             let open = button(
@@ -253,53 +238,42 @@ impl CloudLink {
             return div()
                 .flex()
                 .flex_col()
-                .gap_5()
-                .child(Settings::row(
-                    "Link to innaticalCloud",
-                    "Open innaticalCloud and approve this code. Check that the fingerprint matches.",
-                    div().flex().gap_2().child(self.cancel(theme, cx)).child(open),
+                .gap_8()
+                .child(
+                    hero(
+                        badge("cloud", 64., theme),
+                        pairing.code.clone(),
+                        "Approve this code in innaticalCloud if the fingerprint matches",
+                        theme,
+                    )
+                    .child(div().flex().gap_2().child(self.cancel(theme, cx)).child(open)),
+                )
+                .child(card(
+                    vec![
+                        line()
+                            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child("Fingerprint"))
+                            .child(div().font_family(MONO).text_size(px(14.)).child(fingerprint))
+                            .into_any_element(),
+                    ],
                     theme,
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(label("Code"))
-                        .child(div().font_family(DISPLAY).text_size(px(36.)).child(pairing.code.clone())),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(label("Fingerprint"))
-                        .child(div().font_family(MONO).text_size(px(14.)).child(fingerprint)),
-                )
                 .into_any_element();
         }
-        let detail = match pairing.map(|p| p.status.as_str()) {
-            Some("denied") => "The code was refused. Get a new one to try again.",
-            Some("expired") => "The code expired. Get a new one to try again.",
-            _ if remote.cluster.is_some() => {
-                "Links the whole cluster, so people can sign in on every server with their innaticalID. Access from innaticalCloud stays off until you turn it on."
-            }
-            _ => {
-                "Let people sign in here with their innaticalID. Access from innaticalCloud stays off until you turn it on."
-            }
+        let ended = match pairing.map(|p| p.status.as_str()) {
+            Some("denied") => Some("The code was refused."),
+            Some("expired") => Some("The code expired."),
+            _ => None,
         };
-        let start = button(
-            "cloud-link",
-            "Link to innaticalCloud",
-            Variant::Primary,
-            Size::Default,
-            theme,
-        )
-        .disabled(self.pending)
-        .on_click(
-            cx.listener(|this, _, _, cx| this.run(cx, async move |api| api.pair().await.map(drop))),
-        );
-        Settings::row("innaticalCloud", detail, start, theme).into_any_element()
+        let start = button("cloud-link", "Link", Variant::Primary, Size::Default, theme)
+            .disabled(self.pending)
+            .on_click(cx.listener(|this, _, _, cx| this.run(cx, async move |api| api.pair().await.map(drop))));
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .children(ended.map(|text| problem(text, theme)))
+            .child(hero(badge("cloud", 64., theme), "innaticalCloud", "Sign in here with an innaticalID", theme).child(start))
+            .into_any_element()
     }
 }
 

@@ -181,9 +181,10 @@ async fn back(
 async fn signed_in(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Device(device): Device,
     Query(query): Query<Back>,
 ) -> Result<Response> {
-    let (link, visitor, _) = match back(&state, &headers, &query.token, false).await? {
+    let (link, visitor, _) =match back(&state, &headers, &query.token, false).await? {
         Ok(found) => found,
         Err(refused) => return Ok(refused),
     };
@@ -193,7 +194,7 @@ async fn signed_in(
         return Ok(say("no_account"));
     };
     state.remote.learn_roles(&visitor).await?;
-    let session = auth.session_for(&user.id).await?;
+    let session = auth.session_for(&user.id, device.as_deref()).await?;
     Ok(redirect(
         &format!("/#innos-token={session}"),
         &[set_cookie(STATE, "", 0)],
@@ -236,9 +237,16 @@ async fn linked_back(
 
 async fn linked(State(state): State<AppState>, Anyone(user): Anyone) -> Result<Json<Value>> {
     let store = state.core.auth.store();
+    let (id, link) = (store.cloud_id_of(&user.id).await?, store.link().await?);
+    let email = match (&id, &link) {
+        (Some(id), Some(link)) if *id == link.account_id => Some(link.account_email.clone()),
+        (Some(id), _) => store.member(id).await?.map(|member| member.email),
+        (None, _) => None,
+    };
     Ok(Json(json!({
-        "linked": store.cloud_id_of(&user.id).await?.is_some(),
-        "cloud": store.link().await?.is_some(),
+        "linked": id.is_some(),
+        "cloud": link.is_some(),
+        "email": email,
     })))
 }
 

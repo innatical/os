@@ -86,9 +86,102 @@ fn thumb(kind: Wallpaper, theme: &Theme, cx: &mut App) -> Option<Arc<Image>> {
 
 fn heading(text: &'static str) -> impl IntoElement {
     div()
-        .text_size(px(16.))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(18.))
+        .font_weight(FontWeight::SEMIBOLD)
         .child(text)
+}
+
+/// A small picture of the desktop with a window open, in the light or the dark look.
+fn mode_picture(theme: &Theme, dark: bool, cx: &mut App) -> gpui::Div {
+    let look = Theme::new(theme.accent, dark).with_wallpaper(theme.wallpaper).with_icons(theme.icons);
+    let wall = look.wall;
+    let bar = |width: f32, color: Color| div().h(px(5.)).w(relative(width)).rounded_full().bg(color);
+    let image = (theme.dark == dark).then(|| thumb(theme.wallpaper, &look, cx)).flatten();
+    let (ink, faint) = (look.foreground.alpha(0.5), look.foreground.alpha(0.18));
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .rounded(px(12.))
+        .bg(wall)
+        .children(image.map(|image| {
+            img(image).absolute().inset_0().size_full().rounded(px(12.)).object_fit(ObjectFit::Cover)
+        }))
+        .child(
+            div()
+                .absolute()
+                .left(relative(0.14))
+                .right(relative(0.14))
+                .top(relative(0.2))
+                .bottom(relative(0.14))
+                .p_2()
+                .flex()
+                .gap_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(look.border)
+                .bg(look.panel)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .w(relative(0.28))
+                        .child(bar(0.8, look.primary))
+                        .child(bar(0.9, faint))
+                        .child(bar(0.6, faint)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap(px(6.))
+                        .p_2()
+                        .rounded(px(5.))
+                        .bg(look.sheet)
+                        .child(bar(0.5, ink))
+                        .child(bar(0.9, faint))
+                        .child(bar(0.7, faint)),
+                ),
+        )
+}
+
+fn mode_card(mode: Mode, name: &'static str, current: bool, theme: &Theme, cx: &mut App) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.foreground.alpha(0.3);
+    let picture = match mode {
+        Mode::Light => mode_picture(theme, false, cx).into_any_element(),
+        Mode::Dark => mode_picture(theme, true, cx).into_any_element(),
+        Mode::System => div()
+            .flex()
+            .gap_1()
+            .size_full()
+            .child(div().flex_1().h_full().child(mode_picture(theme, false, cx)))
+            .child(div().flex_1().h_full().child(mode_picture(theme, true, cx)))
+            .into_any_element(),
+    };
+    div()
+        .id(name)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(130.))
+        .max_w(px(260.))
+        .gap_2()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .on_click(move |_, _, cx| prefs::set_mode(mode, cx))
+        .child(
+            div()
+                .p(px(3.))
+                .rounded_2xl()
+                .border_2()
+                .border_color(if current { theme.primary } else { theme.foreground.alpha(0.1) })
+                .when(!current, |el| el.hover(move |s| s.border_color(hover)))
+                .child(div().w_full().h(px(118.)).child(picture)),
+        )
+        .child(name)
 }
 
 pub(crate) fn chip(id: impl Into<ElementId>, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
@@ -300,15 +393,14 @@ fn interface_icons(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::
         .gap_5()
         .p_5()
         .rounded_2xl()
-        .border_1()
-        .border_color(theme.foreground.alpha(0.1))
+        .bg(theme.card)
         .child(row(false))
         .child(row(true));
     let pack = icon_set::pack();
     let detail = match &pack {
         Some(pack) if pack.author.is_empty() => pack.name.clone(),
         Some(pack) => format!("{} by {}", pack.name, pack.author),
-        None => "innatical's own. You can use a pack somebody else has made.".into(),
+        None => "Default".into(),
     };
     let can_choose = icon_pack::can_choose(cx);
     let buttons = div()
@@ -317,13 +409,13 @@ fn interface_icons(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::
         .gap_2()
         .when(look.icon_pack.is_some(), |el| {
             el.child(
-                button("remove-pack", "Remove", Variant::Ghost, Size::Small, theme)
+                button("remove-pack", "Remove", Variant::Outline, Size::Small, theme)
                     .on_click(|_, _, cx| icon_pack::forget(cx)),
             )
         })
         .when(can_choose, |el| {
             el.child(
-                button("choose-pack", "Choose…", Variant::Secondary, Size::Small, theme)
+                button("choose-pack", "Choose…", Variant::Outline, Size::Small, theme)
                     .on_click(|_, _, cx| icon_pack::choose(cx)),
             )
         });
@@ -364,22 +456,12 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
         prefs.mode
     };
 
-    let mut modes = div().flex().flex_wrap().gap_2();
-    for (mode, name, glyph) in [
-        (Mode::System, "System", "display"),
-        (Mode::Light, "Light", "sun"),
-        (Mode::Dark, "Dark", "moon"),
-    ] {
+    let mut modes = div().flex().flex_wrap().gap_4();
+    for (mode, name) in [(Mode::Light, "Light"), (Mode::Dark, "Dark"), (Mode::System, "Match this device")] {
         if on_desktop && mode == Mode::System {
             continue;
         }
-        modes = modes.child(
-            chip(name, selected == mode, theme)
-                .px_4()
-                .on_click(move |_, _, cx| prefs::set_mode(mode, cx))
-                .child(icon(glyph).size_4().text_color(theme.foreground))
-                .child(name),
-        );
+        modes = modes.child(mode_card(mode, name, selected == mode, theme, cx));
     }
 
     let colors = color_section(&look, theme, cx);
@@ -521,7 +603,7 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     let mut packs = div().flex().flex_col().gap_2();
     for (id, name, pack) in PACKS {
         let current = IconPack::named(&look.icons) == pack;
-        let hover = theme.foreground.alpha(0.3);
+        let hover = theme.card_hover;
         let mut preview = div()
             .flex()
             .flex_1()
@@ -551,12 +633,10 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                 .text_size(px(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .when(current, |el| el.border_2().border_color(theme.primary).p(px(11.)).pl(px(15.)))
-                .when(!current, |el| {
-                    el.border_1()
-                        .border_color(theme.foreground.alpha(0.1))
-                        .hover(move |s| s.border_color(hover))
-                })
+                .bg(theme.card)
+                .border_2()
+                .border_color(theme.primary.alpha(if current { 1. } else { 0. }))
+                .when(!current, |el| el.hover(move |s| s.bg(hover)))
                 .on_click(move |_, _, cx| prefs::set_look(|look| look.icons = id.into(), cx))
                 .child(name)
                 .child(preview),

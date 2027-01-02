@@ -45,6 +45,8 @@ enum Command {
     Forget { name: String },
     /// Shows how a server is doing
     Status,
+    /// Shows when the servers' processors were busy, and what with
+    Spikes,
     /// Manages services
     Services {
         #[command(subcommand)]
@@ -143,6 +145,7 @@ const GROUPS: [(&str, Lines); 6] = [
                 "Sign out of a server and take it off the list",
             ),
             ("status", "Show how a server is doing"),
+            ("spikes", "Show when the processors were busy, and what with"),
         ],
     ),
     (
@@ -335,6 +338,7 @@ async fn go(args: Vec<String>) -> Result<()> {
         Command::Use { name } => server::select_named(name.as_deref()).await,
         Command::Forget { name } => server::forget(&name).await,
         Command::Status => overview::run(&open().await?, json).await,
+        Command::Spikes => overview::spikes(&open().await?, json).await,
         Command::Services { command } => services::run(&open().await?, command, json).await,
         Command::Logs(args) => logs::run(&open().await?, args, json).await,
         Command::Exec(args) => exec::run(&open().await?, args).await,

@@ -7,7 +7,7 @@ use std::{
 
 use aws_lc_rs::rand;
 use axum::http::StatusCode;
-use password_hash::PasswordHasher;
+use password_hash::{PasswordHasher, PasswordVerifier};
 use serde::Serialize;
 use sha_crypt::ShaCrypt;
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -94,6 +94,17 @@ fn hashed(password: &str, method: Method) -> Result<String> {
         Method::Sha512 => ShaCrypt::SHA512.hash_password_with_salt(password.as_bytes(), &salt),
     };
     Ok(hash.map_err(AppError::internal)?.to_string())
+}
+
+fn matches(password: &str, hash: &str) -> bool {
+    let password = password.as_bytes();
+    if hash.starts_with("$y$") {
+        Yescrypt::default().verify_password(password, hash).is_ok()
+    } else if hash.starts_with("$6$") {
+        ShaCrypt::SHA512.verify_password(password, hash).is_ok()
+    } else {
+        false
+    }
 }
 
 /// Macs don't keep people in /etc/passwd.
@@ -287,6 +298,30 @@ impl Accounts {
             .ok_or_else(|| AppError::internal(format!("{name} was not created")))
     }
 
+    /// Changes the account's own password, unless it was given a different one from `current`.
+    pub async fn change_password(&self, name: &str, current: &str, password: &str) -> Result<()> {
+        let shadow = fs::read_to_string(self.etc.join("shadow")).unwrap_or_default();
+        let Some(saved) = shadow
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(user, _)| *user == name)
+            .and_then(|(_, rest)| rest.split(':').next())
+            .map(str::to_owned)
+        else {
+            return Ok(());
+        };
+        let (current, password, method) = (current.to_owned(), password.to_owned(), self.method());
+        let hash = tokio::task::spawn_blocking(move || {
+            matches(&current, &saved).then(|| hashed(&password, method)).transpose()
+        })
+        .await
+        .map_err(AppError::internal)??;
+        match hash {
+            Some(hash) => self.run("chpasswd", &["-e"], Some(format!("{name}:{hash}\n"))).await,
+            None => Ok(()),
+        }
+    }
+
     pub fn allow_admin(&self, name: &str, nopass: bool) -> Result<()> {
         if !valid_name(name) {
             return Err(AppError::Api(StatusCode::BAD_REQUEST, "invalid_username"));
@@ -399,18 +434,6 @@ mod tests {
         assert!(!valid_name(""));
         assert_eq!(suggest("Ada.Lovelace@example.com"), "ada-lovelace");
         assert_eq!(suggest("42@example.com"), "owner");
-    }
-
-    fn matches(password: &str, hash: &str) -> bool {
-        use password_hash::PasswordVerifier;
-        let password = password.as_bytes();
-        if hash.starts_with("$y$") {
-            Yescrypt::default().verify_password(password, hash).is_ok()
-        } else if hash.starts_with("$6$") {
-            ShaCrypt::SHA512.verify_password(password, hash).is_ok()
-        } else {
-            false
-        }
     }
 
     fn scratch() -> PathBuf {

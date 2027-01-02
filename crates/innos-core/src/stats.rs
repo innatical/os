@@ -12,7 +12,13 @@ use sysinfo::{
     ProcessRefreshKind, ProcessesToUpdate, System,
 };
 
+mod spikes;
+
+pub use spikes::Spike;
+
 const TICK: Duration = Duration::from_secs(2);
+const STEADY: usize = 5;
+const SPIKES: usize = 200;
 const RECENT: usize = 1800;
 const DAY: usize = 1440;
 const WATCHED: Duration = Duration::from_secs(20);
@@ -150,6 +156,7 @@ struct Shared {
     recent: VecDeque<Sample>,
     day: VecDeque<Sample>,
     watched: Instant,
+    spikes: VecDeque<Spike>,
 }
 
 pub struct Sampler {
@@ -167,6 +174,7 @@ pub fn start(data_dir: &Path) -> Arc<Sampler> {
                     recent: VecDeque::with_capacity(RECENT),
                     day: VecDeque::with_capacity(DAY),
                     watched: Instant::now() - WATCHED,
+                    spikes: VecDeque::new(),
                 }),
             });
             let running = sampler.clone();
@@ -240,6 +248,7 @@ impl Sampler {
         let mut containers: HashMap<Pid, Option<String>> = HashMap::new();
         let mut watching = false;
         let mut bucket: Vec<Sample> = Vec::new();
+        let mut watch = spikes::Watch::default();
         system.refresh_cpu_all();
         thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
         let mut last = Instant::now();
@@ -392,9 +401,19 @@ impl Sampler {
                 bucket.clear();
             }
             bucket.push(sample);
+            let spike = watch.look(sample.t);
+            if let Some(spike) = &spike {
+                tracing::info!(seconds = spike.seconds, peak = spike.peak, causes = spike.summary(), "the processor was busy");
+            }
 
             {
                 let mut shared = self.shared.lock().unwrap();
+                if let Some(spike) = spike {
+                    if shared.spikes.len() == SPIKES {
+                        shared.spikes.pop_back();
+                    }
+                    shared.spikes.push_front(spike);
+                }
                 if shared.recent.len() == RECENT {
                     shared.recent.pop_front();
                 }
@@ -438,6 +457,18 @@ impl Sampler {
             networks: latest.networks.clone(),
             history,
         })
+    }
+
+    /// The processor's average over the last few seconds.
+    pub fn cpu(&self) -> Option<f32> {
+        let shared = self.shared.lock().unwrap();
+        let recent: Vec<Sample> = shared.recent.iter().rev().take(STEADY).copied().collect();
+        (!recent.is_empty()).then(|| average(&recent).cpu)
+    }
+
+    /// The last times the processor was busy, newest first.
+    pub fn spikes(&self) -> Vec<Spike> {
+        self.shared.lock().unwrap().spikes.iter().cloned().collect()
     }
 
     pub fn host(&self) -> Option<Host> {

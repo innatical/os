@@ -10,16 +10,17 @@ use gpui::{
 };
 
 use super::{
-    backup_policy::{hint, keep_row, row, save_policy, stacked},
-    kit::{TEXT, pills},
+    backup_policy::{keep_row, save_policy},
+    kit::{AMBER, GREEN, RED, action, card, dot, fact, item, line, moment, named, nothing, pills},
 };
 use crate::{
     MONO,
+    color::Color,
     data::{self, Query},
     dialog,
     errors::error_text,
     format::{local_moment, parse_moment, when},
-    parts::{facts, problem, section},
+    parts::{problem, section},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, switch},
@@ -278,6 +279,7 @@ pub struct Bucket {
     restoring: HashSet<String>,
     everything: bool,
     clusters: Vec<SavedCluster>,
+    setting_up: bool,
 }
 
 impl Bucket {
@@ -329,6 +331,7 @@ impl Bucket {
             restoring: HashSet::new(),
             everything: false,
             clusters: Vec::new(),
+            setting_up: false,
         };
         if this.connected(cx) {
             this.load(cx);
@@ -419,6 +422,7 @@ impl Bucket {
                             RecoveryKey::show(key, cx);
                         }
                         this.remote = None;
+                        this.setting_up = false;
                         data::refresh::<data::Offsite>(cx);
                         data::refresh::<data::BackupPolicies>(cx);
                     }
@@ -579,75 +583,59 @@ impl Bucket {
         );
         let other = self.provider == Provider::Other;
         let pending = self.pending;
+        let set_up = action("set-up-bucket", if self.setting_up { "Cancel" } else { "Set up" }, theme).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.setting_up = !this.setting_up;
+                this.problem = None;
+                cx.notify();
+            }),
+        );
+        let about = "Encrypted, in your own S3 bucket";
+        let mut rows = vec![item("Copies outside your servers", Some(about.into()), set_up, theme)];
+        if self.setting_up {
+            let ask = |label: &'static str, detail: Option<&'static str>, input: &Entity<TextInput>| {
+                item(label, detail.map(SharedString::from), div().w(px(300.)).child(input.clone()), theme)
+            };
+            rows.push(line().child(provider).into_any_element());
+            match self.provider {
+                Provider::R2 => rows.push(ask("Account ID", None, &self.account)),
+                Provider::Other => {
+                    rows.push(ask("Endpoint", None, &self.endpoint));
+                    rows.push(ask("Region", None, &self.region));
+                }
+                _ => rows.push(ask("Region", None, &self.region)),
+            }
+            rows.push(ask("Bucket", None, &self.bucket));
+            rows.push(ask("Folder", None, &self.prefix));
+            rows.push(ask("Access key ID", None, &self.access));
+            rows.push(ask("Secret access key", None, &self.secret));
+            rows.push(ask("Recovery key", Some("If it already has backups"), &self.recovery));
+            if other {
+                let path = switch("bucket-path-style", self.path_style, false, theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.path_style = !this.path_style;
+                        cx.notify();
+                    },
+                ));
+                rows.push(item("Path-style addresses", None, path, theme));
+            }
+            let connect = button(
+                "connect-bucket",
+                if pending { "Connecting…" } else { "Connect" },
+                Variant::Primary,
+                Size::Default,
+                theme,
+            )
+            .disabled(pending)
+            .when(!pending, |el| el.on_click(cx.listener(|this, _, _, cx| this.connect(cx))));
+            rows.push(line().justify_end().child(connect).into_any_element());
+        }
         div()
             .flex()
             .flex_col()
-            .gap_6()
-            .child(hint(
-                "Send backups to an S3 bucket so services can come back even if every server is lost. They're encrypted before they leave the server.",
-                theme,
-            ))
-            .child(div().flex().child(provider))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .max_w(px(480.))
-                    .when(self.provider == Provider::R2, |el| {
-                        el.child(field("Account ID", self.account.clone(), theme))
-                    })
-                    .when(other, |el| {
-                        el.child(field("Endpoint", self.endpoint.clone(), theme))
-                    })
-                    .when(self.provider != Provider::R2, |el| {
-                        el.child(field("Region", self.region.clone(), theme))
-                    })
-                    .child(field("Bucket", self.bucket.clone(), theme))
-                    .child(field("Folder", self.prefix.clone(), theme))
-                    .child(field("Access key ID", self.access.clone(), theme))
-                    .child(field("Secret access key", self.secret.clone(), theme))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(field("Recovery key", self.recovery.clone(), theme))
-                            .child(hint(
-                                "Only if this bucket already has innaticalOS backups.",
-                                theme,
-                            )),
-                    )
-                    .when(other, |el| {
-                        el.child(row(
-                            "Path-style addresses",
-                            "Turn this on if your provider doesn't support bucket subdomains.",
-                            switch("bucket-path-style", self.path_style, false, theme).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.path_style = !this.path_style;
-                                    cx.notify();
-                                }),
-                            ),
-                            theme,
-                        ))
-                    }),
-            )
+            .gap_3()
+            .child(card(rows, theme))
             .children(self.problem.clone().map(|p| problem(p, theme)))
-            .child(
-                div().flex().child(
-                    button(
-                        "connect-bucket",
-                        if pending { "Connecting…" } else { "Connect" },
-                        Variant::Primary,
-                        Size::Default,
-                        theme,
-                    )
-                    .disabled(pending)
-                    .when(!pending, |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.connect(cx)))
-                    }),
-                ),
-            )
             .into_any_element()
     }
 
@@ -661,87 +649,51 @@ impl Bucket {
             return div().into_any_element();
         };
         let status = &offsite.status;
-        let line = if status.uploading {
-            "Sending backups now.".to_string()
+        let (state, light) = if status.problem.is_some() {
+            ("Not sending".to_owned(), RED)
+        } else if status.uploading {
+            ("Sending now".to_owned(), GREEN)
         } else if status.waiting > 0 {
-            format!(
-                "{} {} waiting to be sent.",
-                status.waiting,
-                if status.waiting == 1 {
-                    "backup is"
-                } else {
-                    "backups are"
-                }
-            )
+            (format!("{} waiting to be sent", status.waiting), AMBER)
         } else if let Some(last) = status.last_upload {
-            format!(
-                "Up to date. Last sent {}.",
-                when(last * 1000).to_lowercase()
-            )
+            (format!("Up to date, last sent {}", moment(last * 1000)), GREEN)
         } else {
-            "Nothing has been sent yet.".to_string()
+            ("Nothing sent yet".to_owned(), AMBER)
         };
-        let mut rows = vec![
-            ("Endpoint", target.endpoint.clone()),
-            ("Bucket", target.bucket.clone()),
-        ];
-        if !target.prefix.is_empty() {
-            rows.push(("Folder", target.prefix.clone()));
-        }
+        let place = match target.prefix.is_empty() {
+            true => target.bucket.clone(),
+            false => format!("{}/{}", target.bucket, target.prefix),
+        };
         let pending = self.pending;
-        let policy = self.policies.read(cx).data.as_ref().map(|p| p.policy);
+        let key = action("show-recovery-key", "Recovery key", theme)
+            .on_click(cx.listener(|this, _, _, cx| this.show_key(cx)));
+        let disconnect = action("disconnect-bucket", if pending { "Disconnecting…" } else { "Disconnect" }, theme)
+            .disabled(pending)
+            .when(!pending, |el| el.on_click(cx.listener(|this, _, _, cx| this.ask_disconnect(cx))));
+        let mut rows = vec![
+            line()
+                .gap_x_3()
+                .child(dot(Color::hex(light)))
+                .child(named(place, Some(state.into()), theme))
+                .child(key)
+                .child(disconnect)
+                .into_any_element(),
+            fact("Endpoint", target.endpoint.clone(), theme),
+        ];
+        if let Some(policy) = self.policies.read(cx).data.as_ref().map(|p| p.policy) {
+            rows.extend(self.offsite_policy(policy, theme, cx));
+        }
         div()
             .flex()
             .flex_col()
-            .gap_6()
-            .child(facts(rows, theme))
-            .child(div().text_color(theme.mist).child(line))
+            .gap_3()
             .children(status.problem.clone().map(|p| problem(p, theme)))
             .children(self.problem.clone().map(|p| problem(p, theme)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button(
-                            "show-recovery-key",
-                            "Show recovery key",
-                            Variant::Secondary,
-                            Size::Small,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.show_key(cx))),
-                    )
-                    .child(
-                        button(
-                            "disconnect-bucket",
-                            if pending {
-                                "Disconnecting…"
-                            } else {
-                                "Disconnect"
-                            },
-                            Variant::Ghost,
-                            Size::Small,
-                            theme,
-                        )
-                        .text_color(theme.mist)
-                        .disabled(pending)
-                        .when(!pending, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| this.ask_disconnect(cx)))
-                        }),
-                    ),
-            )
-            .children(policy.map(|policy| self.offsite_policy(policy, theme, cx)))
+            .child(card(rows, theme))
             .into_any_element()
     }
 
-    fn offsite_policy(
-        &self,
-        policy: BackupPolicy,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn offsite_policy(&self, policy: BackupPolicy, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let entity = cx.entity().downgrade();
         let pick = {
             let entity = entity.clone();
@@ -779,86 +731,41 @@ impl Bucket {
                 });
             },
         );
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(row(
-                "Send backups to the bucket",
-                "Every service's backups are copied to the bucket after they're made.",
-                switch("offsite-enabled", policy.offsite, false, theme).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.set_policy(
-                            BackupPolicy {
-                                offsite: !policy.offsite,
-                                ..policy
-                            },
-                            cx,
-                        )
-                    },
-                )),
-                theme,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .when(!policy.offsite, |el| el.opacity(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Keep in the bucket"),
-                            )
-                            .child(hint(
-                                "The bucket can keep backups for longer than your servers do.",
-                                theme,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .mt_2()
-                                    .child(keep_row(
-                                        "offsite-daily",
-                                        "Daily",
-                                        keep.daily,
-                                        &OFFSITE_DAILY,
-                                        theme,
-                                        pick(|k, daily| BackupKeep { daily, ..k }),
-                                    ))
-                                    .child(keep_row(
-                                        "offsite-weekly",
-                                        "Weekly",
-                                        keep.weekly,
-                                        &OFFSITE_WEEKLY,
-                                        theme,
-                                        pick(|k, weekly| BackupKeep { weekly, ..k }),
-                                    ))
-                                    .child(keep_row(
-                                        "offsite-monthly",
-                                        "Monthly",
-                                        keep.monthly,
-                                        &OFFSITE_MONTHLY,
-                                        theme,
-                                        pick(|k, monthly| BackupKeep { monthly, ..k }),
-                                    )),
-                            ),
-                    )
-                    .child(stacked(
-                        "Rewind window in the bucket",
-                        "How far back databases can go when restoring from the bucket.",
-                        rewind,
-                        theme,
-                    )),
-            )
-            .into_any_element()
+        let send = switch("offsite-enabled", policy.offsite, false, theme).on_click(cx.listener(move |this, _, _, cx| {
+            let offsite = !policy.offsite;
+            this.set_policy(BackupPolicy { offsite, ..policy }, cx)
+        }));
+        let mut rows = vec![item("Send new backups", None, send, theme)];
+        if policy.offsite {
+            rows.extend([
+                keep_row(
+                    "offsite-daily",
+                    "Keep daily",
+                    keep.daily,
+                    &OFFSITE_DAILY,
+                    theme,
+                    pick(|k, daily| BackupKeep { daily, ..k }),
+                ),
+                keep_row(
+                    "offsite-weekly",
+                    "Keep weekly",
+                    keep.weekly,
+                    &OFFSITE_WEEKLY,
+                    theme,
+                    pick(|k, weekly| BackupKeep { weekly, ..k }),
+                ),
+                keep_row(
+                    "offsite-monthly",
+                    "Keep monthly",
+                    keep.monthly,
+                    &OFFSITE_MONTHLY,
+                    theme,
+                    pick(|k, monthly| BackupKeep { monthly, ..k }),
+                ),
+                item("Rewind databases up to", None, rewind, theme),
+            ]);
+        }
+        rows
     }
 
     fn ask_bring(&mut self, cluster: &SavedCluster, anyway: bool, cx: &mut Context<Self>) {
@@ -901,10 +808,8 @@ impl Bucket {
         let going = recovery.is_some_and(Recovery::going);
         let stopped = recovery.is_some_and(|now| now.step == "stopped");
         let anyway = stopped && recovery.is_some_and(|now| !now.failed.is_empty());
-        let mut body = div().flex().flex_col().gap_4().child(hint(
-            "The bucket also has copies of whole clusters, with their people, roles, secrets and deploy file.",
-            theme,
-        ));
+        let mut body = div().flex().flex_col().gap_3();
+        let mut rows = Vec::new();
         if let Some(now) = recovery {
             body = body.child(div().text_color(theme.mist).child(now.about()));
             for (service, error) in &now.failed {
@@ -915,11 +820,11 @@ impl Bucket {
         for cluster in others {
             let count = |number: usize, one: &str, more: &str| format!("{number} {}", if number == 1 { one } else { more });
             let about = format!(
-                "{} and {} on {}. Saved {}.",
+                "{}, {}, {}, saved {}",
                 count(cluster.services.len(), "service", "services"),
                 count(cluster.people, "person", "people"),
                 count(cluster.servers.len(), "server", "servers"),
-                when(cluster.at * 1000).to_lowercase()
+                moment(cluster.at * 1000)
             );
             let label = match (going, anyway) {
                 (true, _) => "Bringing back…",
@@ -928,170 +833,74 @@ impl Bucket {
             };
             let bring = {
                 let cluster = cluster.clone();
-                button(
-                    SharedString::from(format!("bring-back-{}", cluster.id)),
-                    label,
-                    Variant::Secondary,
-                    Size::Small,
-                    theme,
-                )
-                .disabled(going)
-                .when(!going, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| this.ask_bring(&cluster, anyway, cx)))
-                })
+                action(SharedString::from(format!("bring-back-{}", cluster.id)), label, theme)
+                    .disabled(going)
+                    .when(!going, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| this.ask_bring(&cluster, anyway, cx)))
+                    })
             };
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x_4()
-                    .gap_y_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w(px(TEXT))
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(cluster.name.clone()))
-                            .child(hint(about, theme)),
-                    )
-                    .child(bring),
-            );
+            rows.push(item(cluster.name.clone(), Some(about.into()), bring, theme));
+        }
+        if !rows.is_empty() {
+            body = body.child(card(rows, theme));
         }
         Some(section("Bring back a cluster", None, body.into_any_element()).into_any_element())
     }
 
     fn remote_view(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let refresh = button(
-            "refresh-remote",
-            if self.loading {
-                "Loading…"
-            } else {
-                "Refresh"
-            },
-            Variant::Ghost,
-            Size::Small,
-            theme,
-        )
-        .text_color(theme.mist)
-        .disabled(self.loading)
-        .when(!self.loading, |el| {
-            el.on_click(cx.listener(|this, _, _, cx| this.load(cx)))
-        })
-        .into_any_element();
+        let refresh = action("refresh-remote", if self.loading { "Loading…" } else { "Refresh" }, theme)
+            .disabled(self.loading)
+            .when(!self.loading, |el| el.on_click(cx.listener(|this, _, _, cx| this.load(cx))));
+        let found = self.remote.as_ref().and_then(|remote| remote.as_ref().ok());
+        let missing = found.is_some_and(|remote| remote.services.iter().any(|a| !a.installed));
+        let everything = missing.then(|| {
+            let label = if self.everything { "Restoring…" } else { "Restore all missing" };
+            button("restore-everything", label, Variant::Primary, Size::Small, theme)
+                .disabled(self.everything)
+                .when(!self.everything, |el| el.on_click(cx.listener(|this, _, _, cx| this.restore_everything(cx))))
+        });
+        let actions = div().flex().gap_2().child(refresh).children(everything).into_any_element();
         let body: AnyElement = match &self.remote {
-            None => hint("Looking in the bucket…", theme).into_any_element(),
+            None => nothing("cloud", "Looking in the bucket…", theme).into_any_element(),
             Some(Err(error)) => problem(error.clone(), theme).into_any_element(),
             Some(Ok(remote)) if remote.services.is_empty() => {
-                hint("There are no backups in the bucket yet.", theme).into_any_element()
+                nothing("cloud", "No backups in the bucket yet", theme).into_any_element()
             }
             Some(Ok(remote)) => {
-                let missing = remote.services.iter().any(|a| !a.installed);
-                let mut list = div().flex().flex_col().gap_4();
-                for app in &remote.services {
-                    list = list.child(self.remote_app(app, theme, cx));
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .child(hint(
-                        "Restores run in the background. You can follow them in your jobs.",
-                        theme,
-                    ))
-                    .when(missing, |el| {
-                        let everything = self.everything;
-                        el.child(
-                            div().flex().child(
-                                button(
-                                    "restore-everything",
-                                    if everything {
-                                        "Restoring…"
-                                    } else {
-                                        "Restore everything missing"
-                                    },
-                                    Variant::Primary,
-                                    Size::Default,
-                                    theme,
-                                )
-                                .disabled(everything)
-                                .when(!everything, |el| {
-                                    el.on_click(
-                                        cx.listener(|this, _, _, cx| this.restore_everything(cx)),
-                                    )
-                                }),
-                            ),
-                        )
-                    })
-                    .child(list)
-                    .into_any_element()
+                let rows = remote.services.iter().map(|app| self.remote_app(app, theme, cx)).collect();
+                card(rows, theme).into_any_element()
             }
         };
-        section("Restore from the bucket", Some(refresh), body).into_any_element()
+        section("Restore from the bucket", Some(actions), body).into_any_element()
     }
 
     fn remote_app(&self, app: &RemoteService, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let newest = app.backups.iter().map(|b| b.created_at).max();
         let started = self.restoring.contains(&app.service) || (self.everything && !app.installed);
         let mut about = match newest {
-            Some(ms) => format!("Newest backup {}.", when(ms).to_lowercase()),
-            None => "Only database changes are in the bucket.".to_string(),
+            Some(ms) => when(ms),
+            None => "Only database changes".to_string(),
         };
         if !app.installed {
-            about.push_str(" Not installed.");
+            about.push_str(", not installed");
         }
         let restore = {
             let app = app.clone();
-            button(
-                SharedString::from(format!("restore-remote-{}", app.service)),
-                if started { "Restoring…" } else { "Restore" },
-                Variant::Secondary,
-                Size::Small,
-                theme,
-            )
-            .disabled(started || newest.is_none())
-            .when(!started && newest.is_some(), |el| {
-                el.on_click(cx.listener(move |this, _, _, cx| this.restore(&app, cx)))
-            })
+            let label = if started { "Restoring…" } else { "Restore" };
+            action(SharedString::from(format!("restore-remote-{}", app.service)), label, theme)
+                .disabled(started || newest.is_none())
+                .when(!started && newest.is_some(), |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| this.restore(&app, cx)))
+                })
         };
         let at = app.rewind.is_some().then(|| {
             let app = app.clone();
-            button(
-                SharedString::from(format!("restore-at-{}", app.service)),
-                "Restore to a time…",
-                Variant::Ghost,
-                Size::Small,
-                theme,
-            )
-            .disabled(started)
-            .when(!started, |el| {
-                el.on_click(cx.listener(move |this, _, _, cx| this.restore_at(&app, cx)))
-            })
+            action(SharedString::from(format!("restore-at-{}", app.service)), "Restore to a time…", theme)
+                .disabled(started)
+                .when(!started, |el| el.on_click(cx.listener(move |this, _, _, cx| this.restore_at(&app, cx))))
         });
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x_4()
-            .gap_y_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .min_w(px(TEXT))
-                    .flex_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(app.service.clone()),
-                    )
-                    .child(hint(about, theme)),
-            )
-            .child(div().flex().gap_2().children(at).child(restore))
-            .into_any_element()
+        let actions = div().flex().gap_2().children(at).child(restore);
+        item(app.service.clone(), Some(about.into()), actions, theme)
     }
 }
 
@@ -1113,7 +922,7 @@ impl Render for Bucket {
             .flex()
             .flex_col()
             .gap_8()
-            .child(section("Offsite backups", None, body))
+            .child(section("Offsite", None, body))
             .children(connected.then(|| self.clusters_view(offsite.status.recovery.as_ref(), &theme, cx)).flatten())
             .when(connected, |el| el.child(self.remote_view(&theme, cx)))
             .children(error.map(|e| problem(e, &theme)))

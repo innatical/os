@@ -2,19 +2,20 @@ use std::time::Duration;
 
 use api::{ApiError, SystemServer, SystemUpdates, UpdateSchedule};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder,
 };
 
-use super::kit::{TEXT, pills};
+use super::kit::{AMBER, GREEN, RED, action, card, dot, item, line, moment, named, pills, quiet};
 use crate::{
+    color::Color,
     errors::error_text,
-    format::{day_shift, local_hour, rotate_days, when},
-    parts::problem,
+    format::{day_shift, local_hour, rotate_days},
+    parts::{problem, section},
     select::Select,
     session::Session,
     theme::Theme,
-    widgets::{Size, Variant, button, icon, switch},
+    widgets::{Disable, Size, Variant, button, switch},
 };
 
 pub struct SystemPackages {
@@ -22,15 +23,7 @@ pub struct SystemPackages {
     pending: bool,
     problem: Option<SharedString>,
     menu: Option<&'static str>,
-    more: bool,
     poll: Option<gpui::Task<()>>,
-}
-
-fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
-    div()
-        .text_size(px(14.))
-        .text_color(theme.mist)
-        .child(text.into())
 }
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -171,7 +164,7 @@ fn server_status(server: &SystemServer, data: &SystemUpdates) -> (String, bool) 
     };
     if pending.reboot {
         text = if count == 0 {
-            "Needs a restart to finish updating".into()
+            "Needs a restart".into()
         } else {
             format!("{text}, and needs a restart")
         };
@@ -190,7 +183,6 @@ impl SystemPackages {
             pending: false,
             problem: None,
             menu: None,
-            more: false,
             poll: None,
         };
         this.follow(cx);
@@ -249,33 +241,18 @@ impl SystemPackages {
         &self,
         id: &'static str,
         title: &'static str,
-        about: &'static str,
+        about: Option<&'static str>,
         on: bool,
         flip: impl Fn(UpdateSchedule) -> UpdateSchedule + 'static,
         schedule: UpdateSchedule,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let pending = self.pending;
-        div()
-            .flex()
-            .items_start()
-            .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .min_w_0()
-                    .flex_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(hint(about, theme)),
-            )
-            .child(switch(id, on, pending, theme).mt_1().when(!pending, |el| {
-                el.on_click(
-                    cx.listener(move |this, _, _, cx| this.set_schedule(flip(schedule), cx)),
-                )
-            }))
+        let control = switch(id, on, pending, theme).when(!pending, |el| {
+            el.on_click(cx.listener(move |this, _, _, cx| this.set_schedule(flip(schedule), cx)))
+        });
+        item(title, about.map(SharedString::from), control, theme)
     }
 
     fn toggle_menu(&mut self, menu: &'static str, open: bool, cx: &mut Context<Self>) {
@@ -288,7 +265,7 @@ impl SystemPackages {
         schedule: UpdateSchedule,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let local = local_days(schedule);
         let mut days = Select::new("update-days", day_options(local), local.to_string());
         days.open = self.menu == Some("days");
@@ -312,83 +289,39 @@ impl SystemPackages {
         hour.disabled = self.pending;
         let entity = cx.entity().downgrade();
         let (a, b, c, d) = (entity.clone(), entity.clone(), entity.clone(), entity);
-        div()
+        let control = div()
             .flex()
             .flex_wrap()
-            .items_center()
-            .gap_x_6()
-            .gap_y_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .min_w(px(TEXT))
-                    .flex_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("When"))
-                    .child(hint(
-                        "Updates start within three hours of this time.",
-                        theme,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(days.render(
-                        theme,
-                        move |open, _, cx| {
-                            let _ = a.update(cx, |this, cx| this.toggle_menu("days", open, cx));
-                        },
-                        move |value, _, cx| {
-                            let local = value.parse().unwrap_or(local);
-                            let days = utc_days(local, schedule.hour);
-                            let _ = b.update(cx, |this, cx| {
-                                this.menu = None;
-                                this.set_schedule(UpdateSchedule { days, ..schedule }, cx);
-                            });
-                        },
-                    ))
-                    .child(hour.render(
-                        theme,
-                        move |open, _, cx| {
-                            let _ = c.update(cx, |this, cx| this.toggle_menu("hour", open, cx));
-                        },
-                        move |value, _, cx| {
-                            let hour = value.parse().unwrap_or(schedule.hour);
-                            let days = utc_days(local, hour);
-                            let _ = d.update(cx, |this, cx| {
-                                this.menu = None;
-                                this.set_schedule(
-                                    UpdateSchedule {
-                                        hour,
-                                        days,
-                                        ..schedule
-                                    },
-                                    cx,
-                                );
-                            });
-                        },
-                    )),
-            )
-    }
-
-    fn stacked(
-        title: &'static str,
-        about: &'static str,
-        control: impl IntoElement,
-        dim: bool,
-        theme: &Theme,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(dim, |el| el.opacity(0.5))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(hint(about, theme))
-            .child(div().flex().mt_2().child(control))
+            .gap_2()
+            .child(days.render(
+                theme,
+                move |open, _, cx| {
+                    let _ = a.update(cx, |this, cx| this.toggle_menu("days", open, cx));
+                },
+                move |value, _, cx| {
+                    let local = value.parse().unwrap_or(local);
+                    let days = utc_days(local, schedule.hour);
+                    let _ = b.update(cx, |this, cx| {
+                        this.menu = None;
+                        this.set_schedule(UpdateSchedule { days, ..schedule }, cx);
+                    });
+                },
+            ))
+            .child(hour.render(
+                theme,
+                move |open, _, cx| {
+                    let _ = c.update(cx, |this, cx| this.toggle_menu("hour", open, cx));
+                },
+                move |value, _, cx| {
+                    let hour = value.parse().unwrap_or(schedule.hour);
+                    let days = utc_days(local, hour);
+                    let _ = d.update(cx, |this, cx| {
+                        this.menu = None;
+                        this.set_schedule(UpdateSchedule { hour, days, ..schedule }, cx);
+                    });
+                },
+            ));
+        item("When", Some("Starts within three hours".into()), control, theme)
     }
 
     fn wait(
@@ -396,7 +329,7 @@ impl SystemPackages {
         schedule: UpdateSchedule,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let pending = self.pending;
         let control = pills(
@@ -419,23 +352,15 @@ impl SystemPackages {
                 });
             },
         );
-        Self::stacked(
-            "Wait before installing",
-            "New versions wait this long, so a bad release can be pulled first.",
-            control,
-            !schedule.enabled,
-            theme,
-        )
+        item("Wait before installing", None, control, theme)
     }
-}
 
-impl SystemPackages {
     fn rolling_wait(
         &self,
         schedule: UpdateSchedule,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let pending = self.pending;
         let control = pills(
@@ -458,46 +383,21 @@ impl SystemPackages {
                 });
             },
         );
-        Self::stacked(
-            "Wait on Arch Linux and Tumbleweed",
-            "These update everything at once, so they wait longer.",
-            control,
-            !schedule.enabled,
-            theme,
-        )
+        item("Wait on Arch Linux and Tumbleweed", None, control, theme)
     }
 }
 
 impl Render for SystemPackages {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .border_t_1()
-            .border_color(theme.border)
-            .pt_8()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("System updates"),
-                    )
-                    .child(hint(
-                        "Security fixes and other updates for the system underneath innaticalOS.",
-                        &theme,
-                    )),
-            )
-            .children(self.problem.clone().map(|p| problem(p, &theme)));
+        let mut page =
+            div().flex().flex_col().gap_3().children(self.problem.clone().map(|p| problem(p, &theme)));
         let data = match &self.data {
-            None => return page,
-            Some(Err(error)) => return page.child(problem(error_text(error), &theme)),
+            None => return page.into_any_element(),
+            Some(Err(error)) => {
+                let text = problem(error_text(error), &theme);
+                return section("System updates", None, page.child(text)).into_any_element();
+            }
             Some(Ok(data)) => data.clone(),
         };
         let flagged: Vec<api::FlaggedPackage> = data
@@ -514,7 +414,7 @@ impl Render for SystemPackages {
         for flag in &flagged {
             page = page.child(problem(
                 format!(
-                    "{} {} is on innatical's list of unsafe packages. {} innaticalOS installs a fix as soon as one is available.",
+                    "{} {} is unsafe. {} The fix installs as soon as it's out.",
                     flag.name, flag.version, flag.about
                 ),
                 &theme,
@@ -535,16 +435,7 @@ impl Render for SystemPackages {
                     ))
                     .child(
                         div().flex().child(
-                            button(
-                                "resume-updates",
-                                "Carry on",
-                                Variant::Ghost,
-                                Size::Default,
-                                &theme,
-                            )
-                            .border_1()
-                            .border_color(theme.border)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            action("resume-updates", "Carry on", &theme).on_click(cx.listener(|this, _, _, cx| {
                                 this.act(cx, async move |api| {
                                     api.resume_system_updates().await.map(drop)
                                 })
@@ -553,13 +444,8 @@ impl Render for SystemPackages {
                     ),
             );
         }
-        let mut servers = div()
-            .flex()
-            .flex_col()
-            .rounded(px(16.))
-            .border_1()
-            .border_color(theme.border);
-        for (i, server) in data.servers.iter().enumerate() {
+        let mut servers = Vec::new();
+        for server in &data.servers {
             let (status, bad) = server_status(server, &data);
             let distro = server
                 .report
@@ -571,45 +457,21 @@ impl Render for SystemPackages {
                 .as_ref()
                 .or_else(|| server.report.as_ref().and_then(|r| r.result.as_ref()))
                 .filter(|o| o.ok)
-                .map(|o| format!("Last updated {}", when(o.at * 1000)));
-            servers = servers.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x_4()
-                    .gap_y_1()
-                    .px_4()
-                    .py_3()
-                    .when(i > 0, |el| el.border_t_1().border_color(theme.border))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(px(TEXT))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(server.name.clone()),
-                            )
-                            .child(hint(
-                                [Some(distro), server.witness.then(|| "Witness".to_owned()), last]
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|t| !t.is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join(" · "),
-                                &theme,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .text_size(px(14.))
-                            .text_color(if bad { theme.destructive } else { theme.mist })
-                            .child(status),
-                    ),
+                .map(|o| format!("updated {}", moment(o.at * 1000)));
+            let about: Vec<String> = [Some(distro), last].into_iter().flatten().filter(|t| !t.is_empty()).collect();
+            let about = (!about.is_empty()).then(|| about.join(", ").into());
+            let color = match (bad, status.as_str()) {
+                (true, _) => Color::hex(RED),
+                (_, "Up to date") => Color::hex(GREEN),
+                _ => Color::hex(AMBER),
+            };
+            servers.push(
+                line()
+                    .gap_x_3()
+                    .child(dot(color))
+                    .child(named(server.name.clone(), about, &theme))
+                    .child(quiet(status, &theme).flex_shrink_1().max_w_full().when(bad, |el| el.text_color(theme.destructive)))
+                    .into_any_element(),
             );
         }
         let waiting = data.servers.iter().any(|s| {
@@ -620,36 +482,20 @@ impl Render for SystemPackages {
         });
         let working = busy(&data) || data.now;
         let mut actions = div().flex().flex_wrap().gap_2();
-        if waiting && !working && data.paused.is_none() {
-            actions = actions.child(
-                button(
-                    "update-system-now",
-                    "Update now",
-                    Variant::Primary,
-                    Size::Default,
-                    &theme,
-                )
-                .when(self.pending, |el| el.opacity(0.5))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.act(cx, async move |api| api.update_system_now().await.map(drop))
-                })),
-            );
-        }
         if !working {
             actions = actions.child(
-                button(
-                    "check-packages",
-                    "Check again",
-                    Variant::Ghost,
-                    Size::Default,
-                    &theme,
-                )
-                .border_1()
-                .border_color(theme.border)
-                .when(self.pending, |el| el.opacity(0.5))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.act(cx, async move |api| api.check_packages().await.map(drop))
-                })),
+                action("check-packages", "Check again", &theme).disabled(self.pending).on_click(cx.listener(
+                    |this, _, _, cx| this.act(cx, async move |api| api.check_packages().await.map(drop)),
+                )),
+            );
+        }
+        if waiting && !working && data.paused.is_none() {
+            actions = actions.child(
+                button("update-system-now", "Update now", Variant::Primary, Size::Small, &theme)
+                    .disabled(self.pending)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.act(cx, async move |api| api.update_system_now().await.map(drop))
+                    })),
             );
         }
         let schedule = data.schedule;
@@ -659,100 +505,58 @@ impl Render for SystemPackages {
                 .and_then(|r| r.pending.as_ref())
                 .is_some_and(|p| p.rolling)
         });
-        let restart_about = if data.cluster {
-            "Each server's services move to the others first, one server at a time, so they keep running."
-        } else {
-            "This server is away for a few minutes while it restarts."
-        };
-        let more = self.more;
-        page.child(servers)
-            .child(actions)
-            .child(self.setting(
-                "auto-updates",
-                "Install updates automatically",
-                "Servers still check for updates when this is off.",
-                schedule.enabled,
-                |s| UpdateSchedule {
-                    enabled: !s.enabled,
-                    ..s
-                },
+        let mut settings = vec![self.setting(
+            "auto-updates",
+            "Install updates automatically",
+            None,
+            schedule.enabled,
+            |s| UpdateSchedule { enabled: !s.enabled, ..s },
+            schedule,
+            &theme,
+            cx,
+        )];
+        if schedule.enabled {
+            settings.push(self.schedule_row(schedule, &theme, cx));
+            settings.push(self.setting(
+                "restart-for-updates",
+                "Restart when an update needs it",
+                data.cluster.then_some("One server at a time, services move first"),
+                schedule.reboot,
+                |s| UpdateSchedule { reboot: !s.reboot, ..s },
                 schedule,
                 &theme,
                 cx,
-            ))
-            .when(schedule.enabled, |el| {
-                el.child(self.schedule_row(schedule, &theme, cx))
-                    .child(self.setting(
-                        "restart-for-updates",
-                        "Restart when an update needs it",
-                        restart_about,
-                        schedule.reboot,
-                        |s| UpdateSchedule {
-                            reboot: !s.reboot,
-                            ..s
-                        },
-                        schedule,
-                        &theme,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("update-more")
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.mist)
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(theme.foreground))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.more = !this.more;
-                                cx.notify();
-                            }))
-                            .child("More options")
-                            .child(
-                                icon(if more {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                })
-                                .size(px(12.))
-                                .text_color(theme.mist),
-                            ),
-                    )
-            })
-            .when(schedule.enabled && more, |el| {
-                el.child(self.wait(schedule, &theme, cx))
-                    .when(rolling, |el| {
-                        el.child(self.rolling_wait(schedule, &theme, cx))
-                    })
-                    .child(self.setting(
-                        "security-only",
-                        "Only security updates",
-                        "Other updates wait for you. Not on Arch Linux or Tumbleweed.",
-                        schedule.security_only,
-                        |s| UpdateSchedule {
-                            security_only: !s.security_only,
-                            ..s
-                        },
-                        schedule,
-                        &theme,
-                        cx,
-                    ))
-                    .child(self.setting(
-                        "security-daily",
-                        "Security updates every day",
-                        "Security fixes also install on the other days.",
-                        schedule.security_daily,
-                        |s| UpdateSchedule {
-                            security_daily: !s.security_daily,
-                            ..s
-                        },
-                        schedule,
-                        &theme,
-                        cx,
-                    ))
-            })
+            ));
+            settings.push(self.setting(
+                "security-daily",
+                "Security updates every day",
+                None,
+                schedule.security_daily,
+                |s| UpdateSchedule { security_daily: !s.security_daily, ..s },
+                schedule,
+                &theme,
+                cx,
+            ));
+            settings.push(self.setting(
+                "security-only",
+                "Only security updates",
+                rolling.then_some("Not on Arch Linux or Tumbleweed"),
+                schedule.security_only,
+                |s| UpdateSchedule { security_only: !s.security_only, ..s },
+                schedule,
+                &theme,
+                cx,
+            ));
+            settings.push(self.wait(schedule, &theme, cx));
+            if rolling {
+                settings.push(self.rolling_wait(schedule, &theme, cx));
+            }
+        }
+        section(
+            "System updates",
+            Some(actions.into_any_element()),
+            page.child(card(servers, &theme)).child(card(settings, &theme)),
+        )
+        .into_any_element()
     }
 }

@@ -1,14 +1,14 @@
-use api::{ApiError, AuditLog};
+use api::{ApiError, AuditEntry, AuditLog};
 use gpui::{
-    AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use super::{kit::TEXT, people::hint};
+use super::kit::{TEXT, card, line, nothing, quiet};
 use crate::{
     errors::error_text,
-    format::local_moment,
-    parts::problem,
+    format::time,
+    parts::{problem, section, tabular},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon},
@@ -86,6 +86,38 @@ impl Audit {
         })
         .detach();
     }
+
+    fn row(entry: &AuditEntry, at: String, theme: &Theme) -> AnyElement {
+        let bad = match entry.result.as_str() {
+            "done" => None,
+            "refused" => Some("Refused"),
+            _ => Some("Failed"),
+        };
+        let mut from: Vec<String> = Vec::new();
+        from.extend((!entry.server.is_empty()).then(|| entry.server.clone()));
+        from.extend(entry.address.clone());
+        line()
+            .gap_x_3()
+            .child(
+                icon(if entry.token { "key" } else { "user" }).size_4().flex_none().text_color(theme.mist),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(TEXT))
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap_x_2()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(entry.action.clone()))
+                    .child(div().text_color(theme.mist).child(entry.target.clone())),
+            )
+            .children(bad.map(|text| quiet(text, theme).text_color(theme.destructive)))
+            .child(quiet(entry.who.clone(), theme).text_color(theme.foreground))
+            .child(quiet(from.join(", "), theme))
+            .child(quiet(at, theme).font_features(tabular()))
+            .into_any_element()
+    }
 }
 
 impl Render for Audit {
@@ -94,33 +126,8 @@ impl Render for Audit {
         let mut page = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w(px(TEXT))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Audit log"),
-                            )
-                            .child(hint(
-                                "What people and developer tokens changed, tried to change, or read passwords from in the last 90 days.",
-                                &theme,
-                            )),
-                    )
-                    .child(div().w(px(220.)).child(self.find.clone())),
-            )
+            .gap_6()
+            .child(self.find.clone())
             .children(self.problem.as_ref().map(|error| problem(error_text(error), &theme)));
         let Some(log) = &self.log else {
             return page;
@@ -132,62 +139,28 @@ impl Render for Audit {
             ));
         }
         if log.entries.is_empty() {
-            return page.child(hint("Nothing here yet.", &theme));
+            return page.child(nothing("list", "Nothing here yet", &theme));
         }
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1));
-        for (i, entry) in log.entries.iter().enumerate() {
-            let what = match entry.target.is_empty() {
-                true => entry.action.clone(),
-                false => format!("{}: {}", entry.action, entry.target),
+        let today = jiff::Zoned::now().date();
+        let mut days: Vec<(String, Vec<AnyElement>)> = Vec::new();
+        for entry in &log.entries {
+            let at = jiff::Timestamp::from_second(entry.at).unwrap_or_default().to_zoned(jiff::tz::TimeZone::system());
+            let day = match at.date() {
+                day if day == today => "Today".to_owned(),
+                day if today.yesterday().is_ok_and(|yesterday| day == yesterday) => "Yesterday".to_owned(),
+                _ => at.strftime("%A, %B %-d").to_string(),
             };
-            let mut about = vec![entry.who.clone(), local_moment(entry.at)];
-            about.extend((!entry.server.is_empty()).then(|| entry.server.clone()));
-            about.extend(entry.address.clone());
-            let kept = entry.result == "done";
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .when(i > 0, |el| {
-                        el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                    })
-                    .child(
-                        icon(if entry.token { "key" } else { "user" })
-                            .size_4()
-                            .flex_none()
-                            .text_color(theme.mist),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(what))
-                            .child(hint(about.join(" · "), &theme)),
-                    )
-                    .when(!kept, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(14.))
-                                .text_color(theme.destructive)
-                                .child(if entry.result == "refused" { "Refused" } else { "Failed" }),
-                        )
-                    }),
-            );
+            let row = Self::row(entry, at.strftime(time()).to_string(), &theme);
+            match days.last_mut().filter(|(name, _)| *name == day) {
+                Some((_, rows)) => rows.push(row),
+                None => days.push((day, vec![row])),
+            }
         }
         let last = log.entries.last().map(|entry| entry.at);
-        page.child(list).when(self.more, |el| {
+        page.children(days.into_iter().map(|(day, rows)| section(day, None, card(rows, &theme)))).when(self.more, |el| {
             el.child(
                 div().flex().child(
-                    button("audit-more", "Show older", Variant::Ghost, Size::Default, &theme)
+                    button("audit-more", "Show older", Variant::Outline, Size::Default, &theme)
                         .disabled(self.pending)
                         .when(!self.pending, |el| {
                             el.on_click(cx.listener(move |this, _, _, cx| this.load(last, cx)))

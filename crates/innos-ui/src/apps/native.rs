@@ -1,6 +1,6 @@
 use std::{collections::HashMap, rc::Rc, time::Duration};
 
-use api::{ApiError, FieldKind, NativeApp, NativeScreen, UiIcon, UiMenuItem, UiNode, UiTree};
+use api::{ApiError, FieldKind, NativeApp, NativeScreen, UiIcon, UiLayout, UiMenuItem, UiNode, UiTree};
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Pixels, Render, SharedString,
@@ -11,7 +11,10 @@ use serde_json::json;
 
 use crate::{
     DISPLAY, MONO,
-    apps::sidebar::{self, heading_button, nav_item, section_heading, sidebar_item, split},
+    apps::{
+        sidebar::{self, heading_button, nav_item, section_heading, sidebar_item, split_with},
+        vault::{self, Content, Scrolls},
+    },
     chart::{dial, sparkline},
     color::Color,
     errors::error_text,
@@ -307,7 +310,12 @@ impl Render for Tools {
         self.window.update(cx, |window, cx| {
             let mut theme = window.theme(cx);
             theme.kit.raised = lit(&theme);
-            div().flex_1().min_w_0().children(window.toolbar(&theme, cx))
+            let toolbar = window.toolbar(&theme, cx);
+            let current = window.chrome.sidebar.iter().find(|e| e.current).map(|e| e.label.clone());
+            div().flex_1().min_w_0().map(|el| match current.filter(|_| sidebar::line(cx.entity_id(), cx).is_some()) {
+                Some(title) => el.child(sidebar::heading(title, None, toolbar, &theme)),
+                None => el.children(toolbar),
+            })
         })
     }
 }
@@ -339,6 +347,7 @@ pub struct NativeWindow {
     searches: HashMap<String, (Entity<TextInput>, Option<Task<()>>)>,
     select: Option<String>,
     shown: Shown,
+    scrolls: Scrolls,
 }
 
 impl NativeWindow {
@@ -383,7 +392,12 @@ impl NativeWindow {
             searches: HashMap::new(),
             select: None,
             shown: Shown::Items,
+            scrolls: Scrolls::default(),
         }
+    }
+
+    fn fixed(&self, cx: &Context<Self>) -> bool {
+        self.chrome.layout == UiLayout::Fixed && !sidebar::stacked(cx.entity_id(), cx)
     }
 
     fn send(
@@ -470,7 +484,12 @@ impl NativeWindow {
                     this.busy = false;
                 }
                 match result {
-                    Ok(screen) => this.adopt(screen, cx),
+                    Ok(screen) => {
+                        if !quiet && screen.route.as_ref().is_some_and(|next| *next != route) {
+                            this.scrolls.to_top();
+                        }
+                        this.adopt(screen, cx)
+                    }
                     Err(error) => this.error = Some(failure(&error)),
                 }
                 cx.notify();
@@ -1094,6 +1113,7 @@ impl NativeWindow {
                 let chosen = base.primary.mix_oklch(12.0, base.panel);
                 let hover = theme.hover;
                 let border_hover = theme.foreground.alpha(0.2);
+                let (fixed, card, card_hover) = (self.fixed(cx), theme.card, theme.card_hover);
                 let id = SharedString::from(format!("native-row-{index}"));
                 let plain = match glyph {
                     Some(UiIcon::Symbol { symbol: name })
@@ -1120,9 +1140,12 @@ impl NativeWindow {
                                 .border_color(if *selected {
                                     theme.primary.alpha(0.5)
                                 } else {
-                                    theme.foreground.alpha(0.1)
+                                    theme.foreground.alpha(if fixed { 0.1 } else { 0. })
                                 })
-                                .hover(move |s| s.border_color(border_hover))
+                                .when(!fixed, |el| el.bg(card))
+                                .when(fixed || action.is_some(), |el| {
+                                    el.hover(move |s| if fixed { s.border_color(border_hover) } else { s.bg(card_hover) })
+                                })
                         })
                         .when(current, |el| el.bg(chosen))
                         .when(dense && !current, |el| el.hover(move |s| s.bg(hover)));
@@ -1472,8 +1495,18 @@ impl Render for NativeWindow {
         } else if title.is_some() || self.chrome.sidebar.is_empty() {
             sidebar::retitle(cx.entity_id(), title, cx);
         }
-        let content: AnyElement = if self.chrome.sidebar.is_empty() && panes.is_none() {
+        let fixed = self.fixed(cx);
+        let body = if fixed {
+            vault::page(cx.entity_id(), None, None, Content::Page(body.into_any_element()), &self.scrolls, &theme, cx)
+        } else {
             body.into_any_element()
+        };
+        let content: AnyElement = if self.chrome.sidebar.is_empty() && panes.is_none() {
+            if fixed {
+                div().flex().flex_col().flex_grow(1.).mx(px(-8.)).p_4().rounded(px(14.)).bg(theme.sheet).child(body).into_any_element()
+            } else {
+                body
+            }
         } else {
             let base = *cx.global::<Theme>();
             let mut nav = Vec::new();
@@ -1518,7 +1551,7 @@ impl Render for NativeWindow {
                         .into_any_element(),
                 );
             }
-            split(cx.entity_id(), &self.app.id, nav, body.into_any_element(), &theme, cx)
+            split_with(cx.entity_id(), &self.app.id, nav, body, fixed, &theme, cx)
         };
         div()
             .flex()

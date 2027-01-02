@@ -7,7 +7,7 @@ use gpui::{
 
 use crate::{DISPLAY, color::Color, theme::Theme, wallpaper::raster_width, widgets::backdrop_blur};
 
-const SLOPE: &str = "M-30 685 L132.9 145.8 C141.2 118.9 160.5 95.7 186 83.7 L900 -247";
+pub(crate) const SLOPE: &str = "M-30 685 L132.9 145.8 C141.2 118.9 160.5 95.7 186 83.7 L900 -247";
 const W: f32 = 1600.0;
 const H: f32 = 1000.0;
 fn lines_svg(background: Color, accent: Color, width: f32) -> Arc<Image> {

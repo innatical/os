@@ -11,7 +11,7 @@ use crate::{
             appearance::{ACCENTS, chip, swatch},
             kit::{notice, setting, slider},
         },
-        sidebar::{self, nav_item, sidebar_heading, sidebar_item, split},
+        sidebar::{self, nav_item, sidebar_heading, sidebar_item, split_with},
     },
     chart::{Chart, Series, dial, sparkline},
     color::Color,
@@ -761,7 +761,7 @@ impl Render for Gallery {
             Page::Colors => self.colors(&theme),
             Page::Icons => self.icons(&theme, cx),
         };
-        div().flex().flex_col().flex_grow(1.).child(split(cx.entity_id(), "gallery", nav, body, &theme, cx))
+        div().flex().flex_col().flex_grow(1.).child(split_with(cx.entity_id(), "gallery", nav, body, false, &theme, cx))
     }
 }
 

@@ -2,15 +2,14 @@ use std::time::Duration;
 
 use api::{Alert, Alerts as List, ApiError};
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use super::kit::{AMBER, action, card, item, line, moment, named, nothing, once, quiet};
 use crate::{
-    MONO,
+    color::Color,
     errors::error_text,
-    format::when,
     parts::{pending, problem, section},
     session::Session,
     theme::Theme,
@@ -26,7 +25,6 @@ pub struct Alerts {
     webhook: Entity<TextInput>,
     signed: bool,
     secret: Option<String>,
-    copied: bool,
 }
 
 #[derive(Default)]
@@ -57,7 +55,6 @@ impl Alerts {
             webhook: cx.new(|cx| TextInput::new(cx).placeholder("https://…")),
             signed: false,
             secret: None,
-            copied: false,
         };
         this.refresh(cx);
         let api = cx.global::<Session>().api.clone();
@@ -121,7 +118,6 @@ impl Alerts {
                         if let Some(secret) = done.secret {
                             this.signed = true;
                             this.secret = Some(secret);
-                            this.copied = false;
                         }
                     }
                     Err(error) => this.problem = Some(error_text(&error).into()),
@@ -187,179 +183,68 @@ impl Alerts {
         let save = button("alerts-save", "Save", Variant::Primary, Size::Default, theme)
             .disabled(self.pending || !changed)
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
-        let test = button("alerts-test", "Send a test", Variant::Ghost, Size::Default, theme)
-            .border_1()
-            .border_color(theme.border)
-            .disabled(self.pending || typed.is_empty())
-            .on_click(cx.listener(|this, _, _, cx| this.test(cx)));
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .max_w(px(560.))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("When something needs attention, innaticalOS posts it to this address. Slack and Discord webhooks work, and anything else gets JSON."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w(px(240.)).child(self.webhook.clone()))
-                    .child(test)
-                    .child(save),
-            )
-            .when(self.tested, |el| {
-                el.child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(theme.primary)
-                        .child("The test went through."),
-                )
-            })
-            .child(self.signing(theme, cx))
-            .into_any_element()
-    }
-
-    fn signing(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(secret) = self.secret.clone() {
-            let copy = secret.clone();
-            return div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_2xl()
-                .border_1()
-                .border_color(theme.primary.alpha(0.4))
-                .bg(theme.primary.alpha(0.05))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Copy this signing secret now. It won't be shown again."),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .px_3()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(theme.background.alpha(0.6))
-                                .font_family(MONO)
-                                .text_size(px(14.))
-                                .child(secret),
-                        )
-                        .child(
-                            button("alerts-copy-secret", "", Variant::Outline, Size::Default, theme)
-                                .child(icon("copy").size(px(14.)).text_color(theme.foreground))
-                                .child(if self.copied { "Copied" } else { "Copy" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    this.copied = true;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(theme.mist)
-                        .child("Each request carries an X-Innos-Signature header, an HMAC-SHA256 of the X-Innos-Timestamp header, a dot and the body, so the receiver can check it came from this server."),
-                )
-                .into_any_element();
+        let test = button(
+            "alerts-test",
+            if self.tested { "Sent" } else { "Send a test" },
+            Variant::Outline,
+            Size::Default,
+            theme,
+        )
+        .disabled(self.pending || typed.is_empty())
+        .on_click(cx.listener(|this, _, _, cx| this.test(cx)));
+        let mut rows = vec![
+            line()
+                .gap_x_2()
+                .child(div().flex_1().min_w(px(240.)).child(self.webhook.clone()))
+                .child(test)
+                .when(changed, |el| el.child(save))
+                .into_any_element(),
+        ];
+        if self.signed && self.saved.as_deref().is_some_and(|saved| !saved.is_empty()) {
+            let rotate = action("alerts-rotate", "New secret", theme)
+                .disabled(self.pending)
+                .on_click(cx.listener(|this, _, _, cx| this.rotate(cx)));
+            rows.push(item("Signing secret", None, rotate, theme));
         }
-        if !self.signed || self.saved.as_deref().is_none_or(str::is_empty) {
-            return div().into_any_element();
-        }
-        let rotate = button("alerts-rotate", "Rotate secret", Variant::Ghost, Size::Default, theme)
-            .border_1()
-            .border_color(theme.border)
-            .disabled(self.pending)
-            .on_click(cx.listener(|this, _, _, cx| this.rotate(cx)));
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(240.))
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("Requests are signed with a secret that was shown once. Rotate it to get a new one; the old one stops working right away."),
-            )
-            .child(rotate)
-            .into_any_element()
+        let secret = self.secret.clone().map(|secret| {
+            once("alerts-copy-secret", "Copy this signing secret now. It won't be shown again.", secret, theme, cx)
+        });
+        div().flex().flex_col().gap_3().children(secret).child(card(rows, theme)).into_any_element()
     }
 
     fn row(&self, alert: &Alert, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let active = alert.active() && !alert.event();
         let color = match alert.severity.as_str() {
             "bad" if active => theme.destructive,
+            _ if active => Color::hex(AMBER),
             _ => theme.mist,
         };
-        let mut detail = vec![when(alert.raised_at * 1000)];
+        let mut detail = Vec::new();
         if !alert.server_name.is_empty() {
             detail.push(alert.server_name.clone());
         }
-        if let Some(resolved) = alert.resolved_at.filter(|_| !alert.event()) {
-            detail.push(format!("fixed {}", when(resolved * 1000).to_lowercase()));
-        }
+        detail.push(match alert.resolved_at.filter(|_| !alert.event()) {
+            Some(resolved) => format!("fixed {}", moment(resolved * 1000)),
+            None => moment(alert.raised_at * 1000),
+        });
+        let text = Some(alert.text.clone()).filter(|text| active && !text.is_empty());
         let dismiss = alert.clone();
-        div()
-            .flex()
-            .items_start()
-            .gap_3()
-            .when(!active, |el| el.opacity(0.7))
+        let glyph = match (active, alert.event()) {
+            (true, _) => "triangle-exclamation",
+            (false, true) => "circle-exclamation",
+            (false, false) => "circle-check",
+        };
+        line()
+            .gap_x_3()
+            .child(icon(glyph).size_4().flex_none().text_color(color))
             .child(
-                icon(if active { "triangle-exclamation" } else { "circle-exclamation" })
-                    .size(px(14.))
-                    .mt(px(3.))
-                    .flex_none()
-                    .text_color(color),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(alert.title.clone()))
-                    .when(!alert.text.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(14.))
-                                .text_color(theme.mist)
-                                .child(alert.text.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(theme.mist)
-                            .child(detail.join(" · ")),
-                    ),
+                named(alert.title.clone(), text.map(SharedString::from), theme)
+                    .child(quiet(detail.join(", "), theme)),
             )
             .when(alert.dismissed_at.is_none(), |el| {
                 el.child(
-                    button(
-                        SharedString::from(format!("alert-{}", alert.id)),
-                        "Dismiss",
-                        Variant::Ghost,
-                        Size::Default,
-                        theme,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.dismiss(&dismiss, cx))),
+                    action(SharedString::from(format!("alert-{}", alert.id)), "Dismiss", theme)
+                        .on_click(cx.listener(move |this, _, _, cx| this.dismiss(&dismiss, cx))),
                 )
             })
             .into_any_element()
@@ -371,14 +256,12 @@ impl Alerts {
             Some(Err(error)) => return problem(error_text(error), theme).into_any_element(),
             Some(Ok(list)) => list.clone(),
         };
-        let mut body = div().flex().flex_col().gap_4();
+        let mut body = div().flex().flex_col().gap_3();
         if !list.unreachable.is_empty() {
-            body = body.child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child(format!("Couldn't reach {}, so its alerts aren't shown.", list.unreachable.join(", "))),
-            );
+            body = body.child(problem(
+                format!("Couldn't reach {}, so its alerts aren't shown.", list.unreachable.join(", ")),
+                theme,
+            ));
         }
         let shown: Vec<&Alert> = list
             .alerts
@@ -387,17 +270,10 @@ impl Alerts {
             .take(50)
             .collect();
         if shown.is_empty() {
-            body = body.child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("Nothing needs attention."),
-            );
+            return body.child(nothing("circle-check", "Nothing needs attention", theme)).into_any_element();
         }
-        for alert in shown {
-            body = body.child(self.row(alert, theme, cx));
-        }
-        body.into_any_element()
+        let rows = shown.into_iter().map(|alert| self.row(alert, theme, cx)).collect();
+        body.child(card(rows, theme)).into_any_element()
     }
 }
 
@@ -409,7 +285,7 @@ impl Render for Alerts {
             .flex_col()
             .gap_8()
             .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .child(section("Webhook", None, self.webhook(&theme, cx)))
-            .child(section("Recent", None, self.list(&theme, cx)))
+            .child(self.list(&theme, cx))
+            .child(section("Send alerts to a webhook", None, self.webhook(&theme, cx)))
     }
 }

@@ -2,7 +2,7 @@ use std::{cmp::Ordering, collections::{HashMap, HashSet}, rc::Rc, time::Duration
 
 use api::{ApiError, ProcessInfo, Processes, Server, Stats as Reading, StatsRange, StatsSample};
 use gpui::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    AnyElement, AnyView, App, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window,
     div, prelude::FluentBuilder, px,
 };
@@ -364,18 +364,53 @@ impl Stats {
         chart.render(self.hovers.get(id).copied(), on, theme)
     }
 
-    fn header(
-        &self,
-        title: impl Into<SharedString>,
-        detail: Option<String>,
-        range: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn headline_text(&self, cx: &App) -> (SharedString, Option<String>) {
+        let together = self.together(cx);
+        let title = PAGES.iter().find(|p| p.0 == self.page).map_or("", |p| p.1);
+        match self.page {
+            Page::Overview if together => {
+                let down = self.machines.iter().filter(|m| !m.up()).count();
+                ("All servers".into(), (down > 0).then(|| format!("{down} offline")))
+            }
+            Page::Overview => {
+                let stats = self.reading();
+                let name = stats
+                    .and_then(|s| s.hostname.clone())
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| cx.global::<Session>().host.clone());
+                let facts = stats.map(|s| {
+                    [Some(s.cpu.brand.clone()), s.os.clone(), Some(format!("up {}", uptime(s.uptime)))]
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                });
+                (name, facts)
+            }
+            Page::Processes => {
+                let data = self.processes.as_ref().and_then(|p| p.as_ref().ok());
+                let detail = data.map(|d| format!("{} running", d.total)).or_else(|| {
+                    let count: usize = self.machines.iter().map(|m| m.processes.len()).sum();
+                    let up = self.machines.iter().filter(|m| m.up()).count();
+                    (count > 0).then(|| format!("{count} running on {up} servers"))
+                });
+                (title.into(), detail)
+            }
+            _ => (title.into(), None),
+        }
+    }
+
+    /// The server and time range pickers, when the page has any.
+    fn tools(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let this = cx.entity().downgrade();
         let servers = servers_now(cx);
         let several = servers.len() > 1;
-        let narrow = self.panel() < 672.0;
+        let range = match self.page {
+            Page::Processes => false,
+            Page::Overview => !self.together(cx),
+            _ => !self.together(cx) || !self.machines.is_empty(),
+        };
         let chooser = several.then(|| {
             let mut options: Vec<(SharedString, SharedString)> = vec![("".into(), "All servers".into())];
             options.extend(servers.into_iter().map(|s| (s.id.into(), s.name.into())));
@@ -397,50 +432,81 @@ impl Stats {
                 },
             )
         });
-        div()
-            .flex()
-            .when(narrow && several, |el| el.flex_wrap())
-            .items_start()
-            .justify_between()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .when(narrow && several, |el| el.w_full())
-                    .gap_1()
-                    .child(display(30., 37.5).truncate().child(title.into()))
-                    .children(detail.map(|d| {
-                        div()
-                            .text_color(theme.mist)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(d)
-                    })),
-            )
-            .child(div().flex().flex_none().items_center().gap_2().children(chooser).when(range, |el| {
-                el.child(pills(
-                    "range",
-                    self.range,
-                    &[(StatsRange::Hour, "Hour"), (StatsRange::Day, "24 hours")],
-                    theme,
-                    move |range, _, cx| {
-                        let _ = this.update(cx, |this, cx| {
-                            this.range = range;
-                            this._poll = Self::poll(cx);
-                            cx.notify();
-                        });
-                    },
-                ))
-            }))
+        (several || range).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .children(chooser)
+                .when(range, |el| {
+                    el.child(pills(
+                        "range",
+                        self.range,
+                        &[(StatsRange::Hour, "Hour"), (StatsRange::Day, "24 hours")],
+                        theme,
+                        move |range, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.range = range;
+                                this._poll = Self::poll(cx);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
+                .into_any_element()
+        })
+    }
+
+    /// Whether the window's bar has room for [`Self::tools`] beside the page's title.
+    fn roomy(&self, cx: &Context<Self>) -> bool {
+        sidebar::line(cx.entity_id(), cx).is_some_and(|line| self.panel() - line >= 600.)
+    }
+
+    fn bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        sidebar::line(cx.entity_id(), cx)?;
+        let (title, detail) = self.headline_text(cx);
+        let tools = self.roomy(cx).then(|| self.tools(theme, cx)).flatten();
+        Some(sidebar::heading(title, detail.map(Into::into), tools, theme))
+    }
+
+    /// What the window's bar doesn't have: the title in a narrow window, and the pickers when they don't fit.
+    fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lined = sidebar::line(cx.entity_id(), cx).is_some();
+        if lined && self.roomy(cx) {
+            return None;
+        }
+        let tools = self.tools(theme, cx);
+        if lined {
+            return tools.map(|tools| div().flex().justify_end().child(tools).into_any_element());
+        }
+        let (title, detail) = self.headline_text(cx);
+        let several = servers_now(cx).len() > 1 && self.panel() < 672.0;
+        Some(
+            div()
+                .flex()
+                .when(several, |el| el.flex_wrap())
+                .items_start()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .when(several, |el| el.w_full())
+                        .gap_1()
+                        .child(display(30., 37.5).truncate().child(title))
+                        .children(detail.map(|d| div().text_color(theme.mist).truncate().child(d))),
+                )
+                .children(tools)
+                .into_any_element(),
+        )
     }
 
     /// Every server's own numbers for one page, one card each.
     fn compare(
         &self,
-        title: &'static str,
         about: fn(&Reading) -> (String, String),
         chart: fn(&Self, &Reading, &Theme, &mut Context<Self>) -> AnyElement,
         theme: &Theme,
@@ -494,15 +560,12 @@ impl Stats {
             .flex()
             .flex_col()
             .gap_6()
-            .child(self.header(title, None, true, theme, cx))
+            .children(self.header(theme, cx))
             .child(grid)
             .into_any_element()
     }
 
     fn servers(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let down = self.machines.iter().filter(|m| !m.up()).count();
-        let count = self.machines.len();
-        let detail = if down > 0 { format!("{count} servers · {down} offline") } else { format!("{count} servers") };
         let panel = self.panel();
         let mut grid = div()
             .grid()
@@ -600,7 +663,7 @@ impl Stats {
             .flex()
             .flex_col()
             .gap_6()
-            .child(self.header("All servers", Some(detail), false, theme, cx))
+            .children(self.header(theme, cx))
             .child(
                 div().flex().flex_col().gap_3().child(grid).child(
                     div()
@@ -620,13 +683,12 @@ impl Stats {
             return None;
         }
         if self.machines.is_empty() {
-            let name = PAGES.iter().find(|p| p.0 == self.page && p.0 != Page::Overview).map_or("All servers", |p| p.1);
             return Some(
                 div()
                     .flex()
                     .flex_col()
                     .gap_6()
-                    .child(self.header(name, None, false, theme, cx))
+                    .children(self.header(theme, cx))
                     .child(crate::parts::pending("loading", "Loading…", theme))
                     .into_any_element(),
             );
@@ -635,7 +697,6 @@ impl Stats {
             Page::Overview => self.servers(theme, cx),
             Page::Processes => return None,
             Page::Cpu => self.compare(
-                "CPU",
                 |r| {
                     let now = last(Some(r)).map(|n| pct(n.cpu as f64)).unwrap_or("–".into());
                     (now, format!("{} cores · load {:.2}", r.cpu.cores.len(), r.cpu.load[0]))
@@ -645,7 +706,6 @@ impl Stats {
                 cx,
             ),
             Page::Memory => self.compare(
-                "Memory",
                 |r| {
                     let (used, total) = (r.memory.used, r.memory.total);
                     (pct(percent(used, total)), format!("{} of {}", bytes(used as f64), bytes(total as f64)))
@@ -658,7 +718,6 @@ impl Stats {
                 cx,
             ),
             Page::Disk => self.compare(
-                "Storage",
                 |r| match main_disk(r) {
                     Some(d) => (
                         pct(percent(d.used, d.total)),
@@ -674,7 +733,6 @@ impl Stats {
                 cx,
             ),
             Page::Network => self.compare(
-                "Network",
                 |r| match last(Some(r)) {
                     Some(n) => (rate(n.rx + n.tx), format!("In {} · Out {}", rate(n.rx), rate(n.tx))),
                     None => ("–".into(), String::new()),
@@ -691,7 +749,6 @@ impl Stats {
 
     fn page(
         &self,
-        title: &'static str,
         body: Vec<AnyElement>,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -706,7 +763,7 @@ impl Stats {
             .flex()
             .flex_col()
             .gap_6()
-            .child(self.header(title, None, true, theme, cx))
+            .children(self.header(theme, cx))
             .children(trouble)
             .child(div().flex().flex_col().gap_3().children(body))
             .into_any_element()
@@ -824,19 +881,6 @@ impl Stats {
     }
 
     fn overview(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let stats = self.reading();
-        let name = stats
-            .and_then(|s| s.hostname.clone())
-            .map(SharedString::from)
-            .unwrap_or_else(|| cx.global::<Session>().host.clone());
-        let facts = stats.map(|s| {
-            [Some(s.cpu.brand.clone()), s.os.clone(), Some(format!("up {}", uptime(s.uptime)))]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ")
-        });
         let body = match &self.reading {
             None => crate::parts::pending("loading", "Loading…", theme),
             Some(Err(error)) if error.code == "stats_warming_up" => div()
@@ -877,7 +921,7 @@ impl Stats {
             .flex()
             .flex_col()
             .gap_6()
-            .child(self.header(name, facts, true, theme, cx))
+            .children(self.header(theme, cx))
             .child(body)
             .into_any_element()
     }
@@ -1164,7 +1208,7 @@ impl Stats {
         )];
         let Some(stats) = stats else {
             body.push(self.top(true, 6, theme, cx));
-            return self.page("CPU", body, theme, cx);
+            return self.page(body, theme, cx);
         };
         if !stats.cpu.cores.is_empty() {
             let columns = if self.panel() >= 1024.0 {
@@ -1251,7 +1295,7 @@ impl Stats {
                 .child(card(processor, theme))
                 .into_any_element(),
         );
-        self.page("CPU", body, theme, cx)
+        self.page(body, theme, cx)
     }
 
     fn memory(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1336,7 +1380,7 @@ impl Stats {
             ));
         }
         body.push(self.top(false, 6, theme, cx));
-        self.page("Memory", body, theme, cx)
+        self.page(body, theme, cx)
     }
 
     fn legend(&self, items: [(&'static str, String, Color); 2], theme: &Theme) -> impl IntoElement {
@@ -1486,7 +1530,7 @@ impl Stats {
             }
             body.push(card(section("Drives", None, grid), theme));
         }
-        self.page("Storage", body, theme, cx)
+        self.page(body, theme, cx)
     }
 
     fn network(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1566,7 +1610,7 @@ impl Stats {
             }
             body.push(card(section("Connections", None, table), theme));
         }
-        self.page("Network", body, theme, cx)
+        self.page(body, theme, cx)
     }
 
     fn rows(&self, cx: &mut Context<Self>) -> (Vec<Row>, usize) {
@@ -1633,10 +1677,6 @@ impl Stats {
 
     fn processes_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let data = self.processes.as_ref().and_then(|p| p.as_ref().ok());
-        let detail = data.map(|d| format!("{} running", d.total)).or_else(|| {
-            let count: usize = self.machines.iter().map(|m| m.processes.len()).sum();
-            (count > 0).then(|| format!("{count} running on {} servers", self.machines.iter().filter(|m| m.up()).count()))
-        });
         let empty = self.everyone().is_empty() && (data.is_some() || !self.machines.is_empty());
         let this = cx.entity().downgrade();
         let wide = self.panel() >= 672.0;
@@ -1819,7 +1859,7 @@ impl Stats {
             .flex()
             .flex_col()
             .gap_6()
-            .child(self.header("Processes", detail, false, theme, cx))
+            .children(self.header(theme, cx))
             .children(trouble)
             .child(controls)
             .child(if empty {
@@ -1841,6 +1881,26 @@ impl Stats {
                 )
             })
             .into_any_element()
+    }
+}
+
+/// Stats, and its page's title and pickers for the window's bar.
+pub fn open(cx: &mut App) -> (AnyView, AnyView) {
+    let stats = cx.new(Stats::new);
+    let bar = cx.new(|cx| {
+        cx.observe(&stats, |_, _, cx| cx.notify()).detach();
+        Bar(stats.clone())
+    });
+    (stats.into(), bar.into())
+}
+
+struct Bar(Entity<Stats>);
+
+impl Render for Bar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let bar = self.0.update(cx, |stats, cx| stats.bar(&theme, cx));
+        div().flex_1().min_w_0().children(bar)
     }
 }
 

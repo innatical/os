@@ -1,12 +1,12 @@
 use anyhow::Result;
-use innterm::{accent, bold, dim, next, warn};
+use innterm::{Table, accent, bold, dim, next, warn};
 use serde_json::json;
 
 use crate::{
     cluster::health,
     server::Server,
     services::status,
-    show::{self, Facts, size, span},
+    show::{self, Facts, ago, size, span},
 };
 
 fn part(used: u64, total: u64) -> String {
@@ -20,6 +20,54 @@ fn part(used: u64, total: u64) -> String {
         size(total),
         dim(format!("{percent}%"))
     )
+}
+
+/// When each server's processor was busy, newest first.
+pub async fn spikes(server: &Server, json: bool) -> Result<()> {
+    let members = server.cluster().await?.cluster.map(|cluster| cluster.servers).unwrap_or_default();
+    let mut places: Vec<(String, Option<String>)> =
+        members.into_iter().map(|member| (member.name, Some(member.id))).collect();
+    if places.is_empty() {
+        places.push((server.name.clone(), None));
+    }
+    let mut found = Vec::new();
+    for (name, id) in places {
+        match server.spikes(id.as_deref()).await {
+            Ok(spikes) => found.extend(spikes.into_iter().map(|spike| (name.clone(), spike))),
+            Err(error) => warn(format!("{name}: {error}")),
+        }
+    }
+    found.sort_by_key(|(_, spike)| std::cmp::Reverse(spike.at));
+    if json {
+        let all: Vec<_> = found.iter().map(|(name, spike)| json!({ "server": name, "spike": spike })).collect();
+        return show::json(&all);
+    }
+    if found.is_empty() {
+        println!("No processor has been busy since innos started.");
+        return Ok(());
+    }
+    let mut table = Table::new(["Server", "When", "For", "Average", "Peak", "With"]);
+    for (name, spike) in found.iter().take(30) {
+        let causes: Vec<String> = spike
+            .causes
+            .iter()
+            .take(4)
+            .map(|cause| match &cause.app {
+                Some(app) => format!("{} ({app}) {:.0}%", cause.name, cause.cpu),
+                None => format!("{} {:.0}%", cause.name, cause.cpu),
+            })
+            .collect();
+        table.row([
+            name,
+            &ago(spike.at),
+            &format!("{}s", spike.seconds),
+            &format!("{:.0}%", spike.average),
+            &format!("{:.0}%", spike.peak),
+            &causes.join(", "),
+        ]);
+    }
+    table.print();
+    Ok(())
 }
 
 /// How the server and what runs on it are doing.

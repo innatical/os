@@ -15,27 +15,9 @@ mod terminal;
 pub(crate) mod store;
 mod vault;
 
-use gpui::{
-    AnyView, App, AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div,
-};
+use gpui::{AnyView, App, AppContext, Window};
 
-use crate::{dock::DockIcon, icon::Builtin, theme::Theme, wm::Opened};
-
-pub use stats::Stats;
-
-struct Pending {
-    name: &'static str,
-}
-
-impl Render for Pending {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
-        div().text_color(theme.mist).child(format!(
-            "{} is moving over from the old desktop.",
-            self.name
-        ))
-    }
-}
+use crate::{dock::DockIcon, icon::Builtin, wm::Opened};
 
 pub fn receive_files(view: &AnyView, picked: crate::session::Picked, cx: &mut App) -> bool {
     files::receive(view, picked, cx)
@@ -114,32 +96,20 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
             tools: None,
         });
     }
-    if matches!(app, Builtin::Store | Builtin::Manual | Builtin::Secrets | Builtin::Deploy) {
-        let (view, search) = match app {
-            Builtin::Store => store::open(cx),
-            Builtin::Deploy => deploy::open(cx),
-            Builtin::Secrets => secrets::open(cx),
-            _ => manual::open(route, cx),
-        };
-        return Some(Opened {
-            title: app.name().into(),
-            icon: DockIcon::Builtin(app),
-            view,
-            chrome: None,
-            tools: Some(search),
-        });
-    }
-    let view: AnyView = match app {
-        Builtin::System => cx.new(Stats::new).into(),
-        Builtin::Settings => cx.new(settings::Settings::new).into(),
-        Builtin::Store | Builtin::Terminal | Builtin::Manual | Builtin::Secrets | Builtin::Deploy => return None,
-        other => cx.new(|_| Pending { name: other.name() }).into(),
+    let (view, tools) = match app {
+        Builtin::System => stats::open(cx),
+        Builtin::Settings => settings::open(route, cx),
+        Builtin::Store => store::open(cx),
+        Builtin::Deploy => deploy::open(cx),
+        Builtin::Secrets => secrets::open(cx),
+        Builtin::Manual => manual::open(route, cx),
+        Builtin::Files | Builtin::Terminal => return None,
     };
     Some(Opened {
         title: app.name().into(),
         icon: DockIcon::Builtin(app),
         view,
         chrome: None,
-        tools: None,
+        tools: Some(tools),
     })
 }

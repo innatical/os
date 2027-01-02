@@ -4,22 +4,23 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::kit::{ask, setting};
+use super::kit::{ask, card, line, named};
 use crate::{
     parts::{pending, problem},
     select::Select,
     theme::Theme,
+    widgets::icon,
 };
 
-const KINDS: [(&str, &str); 8] = [
-    ("browser", "Web browser"),
-    ("mail", "Email"),
-    ("files", "Files"),
-    ("text", "Text"),
-    ("image", "Images"),
-    ("video", "Videos"),
-    ("music", "Music"),
-    ("pdf", "PDFs"),
+const KINDS: [(&str, &str, &str); 8] = [
+    ("browser", "Web browser", "browser"),
+    ("mail", "Email", "envelope"),
+    ("files", "Files", "folder"),
+    ("text", "Text", "file-lines"),
+    ("image", "Images", "image"),
+    ("video", "Videos", "film"),
+    ("music", "Music", "music"),
+    ("pdf", "PDFs", "file-pdf"),
 ];
 
 #[derive(Deserialize, Clone)]
@@ -142,12 +143,18 @@ impl Render for Defaults {
             Some(Err(error)) => return problem(error.clone(), &theme).into_any_element(),
             Some(Ok(kinds)) => kinds.clone(),
         };
-        let mut list = div().flex().flex_col().gap_4().max_w(px(560.));
-        for (key, title) in KINDS {
+        let mut rows = Vec::new();
+        for (key, title, glyph) in KINDS {
             if let Some(kind) = kinds.iter().find(|k| k.kind == key) {
-                list = list.child(setting(title, None, self.picker(kind, &theme, cx), &theme));
+                rows.push(
+                    line()
+                        .child(icon(glyph).size_4().flex_none().text_color(theme.mist))
+                        .child(named(title, None, &theme))
+                        .child(self.picker(kind, &theme, cx))
+                        .into_any_element(),
+                );
             }
         }
-        list.into_any_element()
+        card(rows, &theme).into_any_element()
     }
 }

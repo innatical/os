@@ -30,6 +30,7 @@ Your sign-ins are encrypted with a key in your computer's keychain. Without a ke
 
 ```sh
 inn os status
+inn os spikes
 inn os services restart web
 inn os logs web -f
 inn os deploy apply deploy.toml

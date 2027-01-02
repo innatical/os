@@ -26,8 +26,11 @@ pub fn snapshot(data_dir: &Path) -> Info {
     let mut system = System::new();
     system.refresh_memory();
     system.refresh_cpu_usage();
-    thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
-    system.refresh_cpu_usage();
+    let cpu_percent = crate::stats::start(data_dir).cpu().unwrap_or_else(|| {
+        thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
+        system.refresh_cpu_usage();
+        system.global_cpu_usage()
+    });
 
     let disks = Disks::new_with_refreshed_list();
     let disk = disks
@@ -45,7 +48,7 @@ pub fn snapshot(data_dir: &Path) -> Info {
         arch: std::env::consts::ARCH,
         uptime: System::uptime(),
         cpu_cores: system.cpus().len(),
-        cpu_percent: system.global_cpu_usage(),
+        cpu_percent,
         memory: Usage {
             used: system.used_memory(),
             total: system.total_memory(),

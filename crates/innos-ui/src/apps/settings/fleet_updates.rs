@@ -2,16 +2,16 @@ use std::time::Duration;
 
 use api::{ApiError, FleetServer, FleetUpdate};
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
-use super::kit::TEXT;
+use super::kit::{AMBER, GREEN, RED, badge, card, dot, hero, line, moment, named, quiet};
 use crate::{
+    color::Color,
     dialog,
     errors::error_text,
-    format::when,
-    parts::{display, problem, tabular},
+    parts::{meter, problem, tabular},
     select::Select,
     session::Session,
     theme::Theme,
@@ -57,50 +57,45 @@ fn summary(data: &FleetUpdate, away: bool) -> String {
     let total = data.servers.len();
     if let Some(update) = data.update.as_ref().filter(|_| running(data)) {
         if away {
-            return format!("Updating to {}. Waiting for this server to answer again.", update.version);
+            return format!("Updating to {}, this server is restarting", update.version);
         }
-        let done = data.servers.iter().filter(|s| s.status == "current").count();
-        return format!(
-            "Updating to {}, one server at a time. {done} of {total} are done.",
-            update.version
-        );
+        return format!("Updating to {}, {} of {total} done", update.version, done(data));
     }
     if stopped(data).is_some() {
-        return "The update stopped, and the other servers keep running as they are.".into();
+        return "Stopped, the other servers keep running".into();
     }
     if data.revoked {
         return match &data.available {
-            Some(available) => format!(
-                "Version {} was withdrawn because of a problem. Update to {available} now.",
-                data.version
-            ),
-            None => format!(
-                "Version {} was withdrawn because of a problem. A fix is on the way.",
-                data.version
-            ),
-        };
+            Some(_) => "Withdrawn because of a problem. Update now",
+            None => "Withdrawn because of a problem. A fix is on the way",
+        }
+        .into();
     }
     if let Some(available) = &data.available {
         let behind = data.servers.iter().filter(|s| s.status == "available").count();
         return match behind {
-            n if n == total => format!("Version {available} is available."),
-            1 => format!("Version {available} is available for 1 server."),
-            n => format!("Version {available} is available for {n} servers."),
+            n if n == total => format!("{available} is available"),
+            1 => format!("{available} is available for 1 server"),
+            n => format!("{available} is available for {n} servers"),
         };
     }
     if !data.supported {
-        return "These servers can't update themselves. Run the installer on each one again.".into();
+        return "Run the installer on each server to update".into();
     }
     if data.unreachable {
-        return "Couldn't check for updates.".into();
+        return "Couldn't check for updates".into();
     }
     if data.channel.as_deref() == Some("dev") {
-        return "Dev builds arrive when they're deployed.".into();
+        return "Dev builds arrive when they're deployed".into();
     }
     match data.servers.iter().all(|s| s.status == "current") {
-        true => "Every server is up to date.".into(),
-        false => "There's nothing newer to install.".into(),
+        true => "Every server is up to date".into(),
+        false => "Nothing newer to install".into(),
     }
+}
+
+fn done(data: &FleetUpdate) -> usize {
+    data.servers.iter().filter(|s| s.status == "current").count()
 }
 
 impl FleetUpdates {
@@ -178,68 +173,39 @@ impl FleetUpdates {
     }
 
     fn servers(data: &FleetUpdate, theme: &Theme) -> impl IntoElement {
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .rounded(px(16.))
-            .border_1()
-            .border_color(theme.border);
-        for (i, server) in data.servers.iter().enumerate() {
+        let rows = data.servers.iter().map(|server| {
             let (status, bad) = server_status(server);
-            let about = [
+            let about: Vec<String> = [
                 server.version.clone(),
-                server.witness.then(|| "Witness".to_owned()),
-                server.updated_at.map(|at| format!("Updated {}", when(at * 1000))),
-            ];
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x_4()
-                    .gap_y_1()
-                    .px_4()
-                    .py_3()
-                    .when(i > 0, |el| el.border_t_1().border_color(theme.border))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(px(TEXT))
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(server.name.clone()))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .text_color(theme.mist)
-                                    .font_features(tabular())
-                                    .child(about.into_iter().flatten().collect::<Vec<_>>().join(" · ")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .text_size(px(14.))
-                            .text_color(match (bad, server.status.as_str()) {
-                                (true, _) => theme.destructive,
-                                (_, "updating" | "restarting" | "available") => theme.primary,
-                                _ => theme.mist,
-                            })
-                            .child(status),
-                    ),
-            );
-        }
-        list
+                server.updated_at.map(|at| format!("updated {}", moment(at * 1000))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let color = match (bad, server.status.as_str()) {
+                (true, _) => Color::hex(RED),
+                (_, "updating" | "restarting" | "available" | "waiting") => Color::hex(AMBER),
+                (_, "manual") => theme.foreground.alpha(0.25),
+                _ => Color::hex(GREEN),
+            };
+            line()
+                .gap_x_3()
+                .child(dot(color))
+                .child(
+                    named(server.name.clone(), (!about.is_empty()).then(|| about.join(", ").into()), theme)
+                        .font_features(tabular()),
+                )
+                .child(quiet(status, theme).when(bad, |el| el.text_color(theme.destructive)))
+                .into_any_element()
+        });
+        card(rows.collect(), theme)
     }
 
     fn actions(&self, data: &FleetUpdate, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let ghost = |id: &'static str, label: &'static str| {
-            button(id, label, Variant::Ghost, Size::Large, theme)
-                .border_1()
-                .border_color(theme.border)
-                .when(self.pending, |el| el.opacity(0.5))
+            button(id, label, Variant::Outline, Size::Default, theme).when(self.pending, |el| el.opacity(0.5))
         };
-        let mut actions = div().flex().flex_wrap().gap_2().pt_2();
+        let mut actions = div().flex().flex_wrap().gap_2();
         if running(data) {
             return actions.child(ghost("stop-update", "Stop").on_click(cx.listener(|_, _, _, cx| {
                 let this = cx.entity().downgrade();
@@ -259,7 +225,7 @@ impl FleetUpdates {
         if stopped(data).is_some() {
             return actions
                 .child(
-                    button("resume-update", "Carry on", Variant::Primary, Size::Large, theme)
+                    button("resume-update", "Carry on", Variant::Primary, Size::Default, theme)
                         .when(self.pending, |el| el.opacity(0.5))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.act(cx, async move |api| api.resume_fleet_update().await)
@@ -269,27 +235,19 @@ impl FleetUpdates {
                     this.act(cx, async move |api| api.cancel_fleet_update().await)
                 })));
         }
-        if let Some(available) = data.available.clone() {
-            actions = actions.child(
-                button(
-                    "update-all",
-                    format!("Update all servers to {available}"),
-                    Variant::Primary,
-                    Size::Large,
-                    theme,
-                )
+        if data.channel.as_deref() != Some("dev") {
+            actions = actions.child(ghost("check-update", "Check again").on_click(cx.listener(|this, _, _, cx| {
+                this.act(cx, async move |api| api.fleet_update(true).await)
+            })));
+        }
+        actions.children(data.available.clone().map(|available| {
+            button("update-all", "Update all", Variant::Primary, Size::Default, theme)
                 .when(self.pending, |el| el.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let version = available.clone();
                     this.act(cx, async move |api| api.start_fleet_update(&version).await)
-                })),
-            );
-        }
-        actions.when(data.channel.as_deref() != Some("dev"), |el| {
-            el.child(ghost("check-update", "Check again").on_click(cx.listener(|this, _, _, cx| {
-                this.act(cx, async move |api| api.fleet_update(true).await)
-            })))
-        })
+                }))
+        }))
     }
 
     fn channel(&self, data: &FleetUpdate, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -324,25 +282,7 @@ impl FleetUpdates {
                 });
             },
         );
-        div()
-            .flex()
-            .flex_wrap()
-            .items_start()
-            .gap_x_6()
-            .gap_y_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(TEXT))
-                    .gap_1()
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Update channel"))
-                    .child(div().text_size(px(14.)).text_color(theme.mist).child(
-                        "Every server uses the same channel. Beta gets new versions before they're finished, and a server that has run a beta may not start on an older version.",
-                    )),
-            )
-            .child(picker)
+        super::updates::channel(picker, theme)
     }
 }
 
@@ -352,28 +292,25 @@ impl Render for FleetUpdates {
         let page = div()
             .flex()
             .flex_col()
-            .gap_10()
+            .gap(px(20.))
             .children(self.problem.clone().or(self.error.clone()).map(|p| problem(p, &theme)));
         let Some(data) = self.data.clone() else {
             return page;
         };
         page.children(stopped(&data).map(|why| problem(why.to_owned(), &theme)))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.mist)
-                            .child("innaticalOS"),
-                    )
-                    .child(display(60., 60.).font_features(tabular()).child(data.version.clone()))
-                    .child(div().text_color(theme.mist).child(summary(&data, self.away)))
-                    .when(data.supported, |el| el.child(self.actions(&data, &theme, cx))),
+                hero(
+                    badge("arrows-rotate", 64., &theme),
+                    data.version.clone(),
+                    summary(&data, self.away),
+                    &theme,
+                )
+                .when(data.supported, |el| el.child(self.actions(&data, &theme, cx))),
             )
+            .when(running(&data) && !data.servers.is_empty(), |el| {
+                let percent = done(&data) as f64 * 100. / data.servers.len() as f64;
+                el.child(meter("fleet-progress", percent, 8., &theme))
+            })
             .child(Self::servers(&data, &theme))
             .when(data.supported, |el| el.child(self.channel(&data, &theme, cx)))
     }
@@ -398,14 +335,14 @@ mod tests {
 
     #[test]
     fn the_summary_counts_the_servers() {
-        assert_eq!(summary(&fleet(&["current", "current"]), false), "Every server is up to date.");
+        assert_eq!(summary(&fleet(&["current", "current"]), false), "Every server is up to date");
         let mut data = fleet(&["current", "available", "available"]);
         data.available = Some("1.1.0".into());
-        assert_eq!(summary(&data, false), "Version 1.1.0 is available for 2 servers.");
+        assert_eq!(summary(&data, false), "1.1.0 is available for 2 servers");
         let mut data = fleet(&["current", "updating", "waiting"]);
         data.update = serde_json::from_value(serde_json::json!({ "version": "1.1.0", "started": 1 })).unwrap();
         assert!(running(&data));
-        assert_eq!(summary(&data, false), "Updating to 1.1.0, one server at a time. 1 of 3 are done.");
+        assert_eq!(summary(&data, false), "Updating to 1.1.0, 1 of 3 done");
         data.update.as_mut().unwrap().problem = Some("server-1 couldn't update.".into());
         assert!(!running(&data));
         assert_eq!(stopped(&data), Some("server-1 couldn't update."));

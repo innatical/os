@@ -32,8 +32,10 @@ impl SearchBar {
 
 impl Render for SearchBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = self.manual.update(cx, |manual, cx| manual.search_bar(window, cx));
-        div().flex_1().min_w_0().child(bar)
+        let search = self.manual.update(cx, |manual, cx| manual.search_bar(window, cx));
+        let title = self.manual.read(cx).shown.as_ref().map(|(.., d)| d.title.clone()).unwrap_or_default();
+        let heading = || sidebar::heading(title, None, None, cx.global::<Theme>());
+        sidebar::search_bar(self.manual.entity_id(), heading, search, cx)
     }
 }
 
@@ -210,7 +212,7 @@ impl Manual {
         div()
             .flex()
             .w_full()
-            .map(|el| if narrow { el.justify_end() } else { el.justify_center().pl(px(30.)) })
+            .when(narrow, |el| el.justify_end())
             .child(
                 div()
                     .relative()

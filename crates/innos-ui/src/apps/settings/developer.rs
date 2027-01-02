@@ -1,52 +1,25 @@
 use api::{ApiError, DevToken, NativeApp};
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
-use super::roles::{Choice, Chooses, describe};
+use super::{
+    kit::{action, card, copy, line, mono, named, nothing, once, quiet},
+    roles::{Choice, Chooses, describe},
+};
 use crate::{
     MONO,
     data::{self, Query},
     dialog,
     errors::error_text,
     format::day,
-    parts::problem,
+    parts::{problem, section},
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
+    widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon_button},
 };
-
-fn hint(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
-    div()
-        .text_size(px(14.))
-        .text_color(theme.mist)
-        .child(text.into())
-}
-
-fn heading(title: &'static str, note: Option<&'static str>, theme: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
-        .flex_1()
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .children(note.map(|n| hint(n, theme)))
-}
-
-fn code(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
-    div()
-        .font_family(MONO)
-        .text_color(theme.foreground)
-        .child(text.into())
-}
 
 fn failure(error: &ApiError) -> SharedString {
     match (&*error.code, &error.detail) {
@@ -119,8 +92,8 @@ pub struct Developer {
     remote: Entity<Query<data::Remote>>,
     name: Entity<TextInput>,
     choice: Choice,
+    adding: bool,
     secret: Option<SharedString>,
-    copied: bool,
     installing: bool,
     native_problem: Option<SharedString>,
     pending: bool,
@@ -152,8 +125,8 @@ impl Developer {
             tokens: data::watch::<data::DevTokens, _>(cx),
             remote: data::watch::<data::Remote, _>(cx),
             name,
+            adding: false,
             secret: None,
-            copied: false,
             installing: false,
             native_problem: None,
             pending: false,
@@ -188,7 +161,7 @@ impl Developer {
                 match result {
                     Ok(made) => {
                         this.secret = Some(made.secret.into());
-                        this.copied = false;
+                        this.adding = false;
                         this.name.update(cx, |input, cx| input.clear(cx));
                     }
                     Err(error) => this.problem = Some(error_text(&error).into()),
@@ -254,301 +227,188 @@ impl Developer {
         });
     }
 
+    fn ask_remove(&self, app: NativeApp, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let view = cx.new(|_| RemoveNative {
+            app,
+            delete: false,
+            on_remove: std::rc::Rc::new(move |app, delete, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.native_work(cx, async move |api| api.remove_native(&app.id, delete).await.map(|_| true))
+                });
+            }),
+        });
+        dialog::show(view, cx);
+    }
+
     fn native_section(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let data = self.native.read(cx).data.clone();
-        let can_pick = cx.global::<Session>().pick_file.is_some();
-        let mut section = div()
+        let install = cx.global::<Session>().pick_file.is_some().then(|| {
+            let label = if self.installing { "Installing…" } else { "Install from file" };
+            action("install-native", label, theme)
+                .disabled(self.installing)
+                .when(!self.installing, |el| el.on_click(cx.listener(|this, _, _, cx| this.install(cx))))
+                .into_any_element()
+        });
+        let mut rows = Vec::new();
+        for app in data.iter().flatten() {
+            let glyph = crate::dock::icon_element(&crate::dock::native_icon(app), 36., theme, cx);
+            let gone = app.clone();
+            let remove = (!app.builtin).then(|| {
+                icon_button(SharedString::from(format!("remove-native-{}", app.id)), "trash", theme)
+                    .disabled(self.installing)
+                    .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(gone.clone(), cx)))
+            });
+            let about = if app.builtin { "Built in".to_owned() } else { app.version.clone() };
+            rows.push(
+                line()
+                    .gap_x_3()
+                    .child(glyph)
+                    .child(named(app.name.clone(), None, theme))
+                    .child(quiet(about, theme))
+                    .children(remove)
+                    .into_any_element(),
+            );
+        }
+        let body = div()
             .flex()
             .flex_col()
             .gap_3()
+            .children(self.native_problem.clone().map(|p| problem(p, theme)))
+            .children(data.map(|_| {
+                if rows.is_empty() {
+                    nothing("code", "No native apps yet", theme)
+                } else {
+                    card(rows, theme)
+                }
+            }));
+        section("Native apps", install, body).into_any_element()
+    }
+
+    fn made(&self, secret: SharedString, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let login = format!("inn os sdk login https://{}", self.address(cx));
+        let done = button("token-done", "Done", Variant::Outline, Size::Default, theme).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.secret = None;
+                cx.notify();
+            },
+        ));
+        once("copy-token", "Copy this token now. It won't be shown again", secret, theme, cx)
+            .child(quiet("Paste it when this command asks for it", theme))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_4()
-                    .child(heading(
-                        "Native apps",
-                        Some("Apps built for innaticalOS, installed from an .inapp file."),
-                        theme,
-                    ))
-                    .when(can_pick, |el| {
-                        el.child(
-                            button(
-                                "install-native",
-                                if self.installing {
-                                    "Installing…"
-                                } else {
-                                    "Install from file"
-                                },
-                                Variant::Outline,
-                                Size::Default,
-                                theme,
-                            )
-                            .disabled(self.installing)
-                            .when(!self.installing, |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| this.install(cx)))
-                            }),
-                        )
-                    }),
+                    .gap_2()
+                    .child(mono(login.clone(), theme))
+                    .child(copy("copy-login", "Copy", login, theme, cx)),
             )
-            .children(self.native_problem.clone().map(|p| problem(p, theme)));
-        match data {
-            Some(apps) if !apps.is_empty() => {
-                let mut list = div()
-                    .flex()
-                    .flex_col()
-                    .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.foreground.alpha(0.1));
-                for (i, app) in apps.into_iter().enumerate() {
-                    let glyph = crate::dock::icon_element(&crate::dock::native_icon(&app), 36., theme, cx);
-                    let gone = app.clone();
-                    let this = cx.entity().downgrade();
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .py_3()
-                            .when(i > 0, |el| {
-                                el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                            })
-                            .child(glyph)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(app.name.clone()),
-                                    )
-                                    .child(hint(format!("Version {}", app.version), theme)),
-                            )
-                            .child(if app.builtin {
-                                hint("Built in", theme).into_any_element()
-                            } else {
-                                icon_button(
-                                    SharedString::from(format!("remove-native-{}", app.id)),
-                                    "trash",
-                                    theme,
-                                )
-                                .disabled(self.installing)
-                                .on_click(move |_, _, cx| {
-                                    let this = this.clone();
-                                    let app = gone.clone();
-                                    let view = cx.new(|_| RemoveNative {
-                                        app,
-                                        delete: false,
-                                        on_remove: std::rc::Rc::new(move |app, delete, cx| {
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.native_work(cx, async move |api| {
-                                                    api.remove_native(&app.id, delete)
-                                                        .await
-                                                        .map(|_| true)
-                                                })
-                                            });
-                                        }),
-                                    });
-                                    dialog::show(view, cx);
-                                })
-                                .into_any_element()
-                            }),
-                    );
-                }
-                section = section.child(list);
-            }
-            Some(_) => {
-                section = section.child(div().text_color(theme.mist).child("No native apps yet."))
-            }
-            None => {}
-        }
-        section.into_any_element()
+            .child(div().flex().child(done))
+    }
+
+    fn form(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let ready = !self.name.read(cx).value().trim().is_empty() && !self.pending;
+        let selects = self.selects(Some(("", "Deploys, no role")), theme, cx);
+        let create = button("create-token", "Create", Variant::Primary, Size::Default, theme)
+            .disabled(!ready)
+            .when(ready, |el| el.on_click(cx.listener(|this, _, _, cx| this.create(cx))));
+        line()
+            .gap_x_2()
+            .child(div().flex_1().min_w(px(200.)).child(self.name.clone()))
+            .child(selects)
+            .child(create)
+            .into_any_element()
     }
 
     fn tokens_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let address = self.address(cx);
-        let tokens = self.tokens.read(cx).data.clone().unwrap_or_default();
-        let mut section = div().flex().flex_col().gap_3().child(heading(
-            "Developer tokens",
-            Some("Tokens let the inn command-line tool, CI and scripts use this server. Without a role, a token can deploy and set secrets, and one for the whole cluster can also read logs and install native apps. Tokens can never manage people."),
-            theme,
-        ));
-        if let Some(secret) = self.secret.clone() {
-            let copy = secret.clone();
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.primary.alpha(0.4))
-                    .bg(theme.primary.alpha(0.05))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Copy this token now. It won't be shown again."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .bg(theme.background.alpha(0.6))
-                                    .font_family(MONO)
-                                    .text_size(px(14.))
-                                    .child(secret),
-                            )
-                            .child(
-                                button("copy-token", "", Variant::Outline, Size::Default, theme)
-                                    .child(icon("copy").size(px(14.)).text_color(theme.foreground))
-                                    .child(if self.copied { "Copied" } else { "Copy" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.to_string(),
-                                        ));
-                                        this.copied = true;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_x_1()
-                            .text_size(px(14.))
-                            .text_color(theme.mist)
-                            .child("Then run")
-                            .child(code(format!("inn os sdk login https://{address}"), theme))
-                            .child("and paste it when asked."),
-                    )
-                    .child(
-                        div().flex().child(
-                            button("token-done", "Done", Variant::Ghost, Size::Default, theme)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.secret = None;
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            );
-        } else {
-            let ready = !self.name.read(cx).value().trim().is_empty() && !self.pending;
-            let selects = self.selects(Some(("", "Deploys, no role")), theme, cx);
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.))
-                            .max_w(px(320.))
-                            .child(self.name.clone()),
-                    )
-                    .child(selects)
-                    .child(
-                        button(
-                            "create-token",
-                            "Create token",
-                            Variant::Primary,
-                            Size::Large,
-                            theme,
-                        )
-                        .disabled(!ready)
-                        .when(ready, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| this.create(cx)))
-                        }),
-                    ),
+        let tokens = self.tokens.read(cx).data.clone();
+        let add = self.secret.is_none().then(|| {
+            action("new-token", if self.adding { "Cancel" } else { "New token" }, theme)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adding = !this.adding;
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let mut rows = Vec::new();
+        if self.adding && self.secret.is_none() {
+            rows.push(self.form(theme, cx));
+        }
+        for token in tokens.iter().flatten() {
+            let used = match token.last_used_at {
+                Some(at) => format!("Used {}", day(at)),
+                None => "Never used".to_owned(),
+            };
+            let reach = match (token.roles.is_empty(), &token.project) {
+                (false, _) => describe(&token.roles),
+                (true, Some(project)) => format!("Deploys {project}"),
+                (true, None) => "Deploys everything".to_owned(),
+            };
+            let gone = token.clone();
+            let revoke = action(SharedString::from(format!("revoke-{}", token.id)), "Revoke", theme)
+                .disabled(self.pending)
+                .when(!self.pending, |el| {
+                    el.on_click(cx.listener(move |_, _, _, cx| {
+                        let (this, token) = (cx.entity().downgrade(), gone.clone());
+                        dialog::confirm(
+                            format!("Revoke {}?", token.name),
+                            "Anything using this token stops working right away.",
+                            "Revoke",
+                            move |_, cx| {
+                                let _ = this.update(cx, |this, cx| this.revoke(token.clone(), cx));
+                            },
+                            cx,
+                        );
+                    }))
+                });
+            rows.push(
+                line()
+                    .child(named(token.name.clone(), Some(reach.into()), theme))
+                    .child(quiet(used, theme))
+                    .child(revoke)
+                    .into_any_element(),
             );
         }
-        section = section.children(self.problem.clone().map(|p| problem(p, theme)));
-        if !tokens.is_empty() {
-            let mut list = div()
-                .flex()
-                .flex_col()
-                .rounded_2xl()
-                .border_1()
-                .border_color(theme.foreground.alpha(0.1));
-            for (i, token) in tokens.into_iter().enumerate() {
-                let used = token
-                    .last_used_at
-                    .map(|t| format!("Last used {}", day(t)))
-                    .unwrap_or_else(|| "Never used".into());
-                let revoke = token.clone();
-                let reach = match (token.roles.is_empty(), &token.project) {
-                    (false, _) => describe(&token.roles),
-                    (true, Some(project)) => format!("Deploys {project}"),
-                    (true, None) => "Whole cluster".to_owned(),
-                };
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .when(i > 0, |el| {
-                            el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(token.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_x_3()
-                                        .text_size(px(14.))
-                                        .text_color(theme.mist)
-                                        .child(reach)
-                                        .child(format!("Made {}", day(token.created_at)))
-                                        .child(used),
-                                ),
-                        )
-                        .child(
-                            button(
-                                SharedString::from(format!("revoke-{}", token.id)),
-                                "Revoke",
-                                Variant::Outline,
-                                Size::Small,
-                                theme,
-                            )
-                            .disabled(self.pending)
-                            .when(!self.pending, |el| {
-                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.revoke(revoke.clone(), cx)
-                                }))
-                            }),
-                        ),
-                );
-            }
-            section = section.child(list);
-        }
-        section.into_any_element()
+        let secret = self.secret.clone();
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .children(secret.map(|secret| self.made(secret, theme, cx)))
+            .children(tokens.map(|_| {
+                if rows.is_empty() {
+                    nothing("key", "No tokens yet", theme)
+                } else {
+                    card(rows, theme)
+                }
+            }));
+        section("Developer tokens", add, body).into_any_element()
+    }
+
+    fn build_section(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let steps = [
+            "curl -fsSL https://innatical.cloud/install | sh -s -- --client".to_owned(),
+            "inn os sdk setup".into(),
+            "inn os sdk new my-app".into(),
+            "cd my-app".into(),
+            format!("inn os sdk login https://{}", self.address(cx)),
+            "inn os sdk push".into(),
+        ];
+        let all = copy("copy-steps", "Copy", steps.join("\n"), theme, cx).into_any_element();
+        let block = div()
+            .flex()
+            .flex_col()
+            .p_4()
+            .rounded(px(16.))
+            .bg(theme.card)
+            .font_family(MONO)
+            .text_size(px(14.))
+            .line_height(px(23.))
+            .overflow_hidden()
+            .children(steps.into_iter().map(|line| div().whitespace_nowrap().child(line)));
+        section("Build an app", Some(all), block).into_any_element()
     }
 }
 
@@ -561,54 +421,13 @@ impl Chooses for Developer {
 impl Render for Developer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let address = self.address(cx);
-        let steps = [
-            "curl -fsSL https://innatical.cloud/install | sh -s -- --client".to_owned(),
-            "inn os sdk setup".into(),
-            "inn os sdk new my-app".into(),
-            "cd my-app".into(),
-            format!("inn os sdk login https://{address}"),
-            "inn os sdk push".into(),
-        ];
+        let tokens = (!crate::place::desktop()).then(|| self.tokens_section(&theme, cx));
         div()
             .flex()
             .flex_col()
-            .gap_10()
+            .gap_8()
+            .children(tokens)
             .child(self.native_section(&theme, cx))
-            .when(!crate::place::desktop(), |el| el.child(self.tokens_section(&theme, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Build an app"))
-                    .child(hint("Install the inn command-line tool, then create and install your first app:", &theme))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .p_4()
-                            .rounded_2xl()
-                            .bg(theme.foreground.alpha(0.05))
-                            .font_family(MONO)
-                            .text_size(px(14.))
-                            .line_height(px(23.))
-                            .overflow_hidden()
-                            .children(steps.into_iter().map(|line| div().whitespace_nowrap().child(line))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_x_1()
-                            .text_size(px(14.))
-                            .text_color(theme.mist)
-                            .child("Your app's name, version, icon and widgets go in")
-                            .child(code("innapp.toml", &theme))
-                            .child("in its folder.")
-                            .child(code("inn os sdk push", &theme))
-                            .child("builds the app into an .inapp file and installs it here."),
-                    ),
-            )
+            .child(self.build_section(&theme, cx))
     }
 }

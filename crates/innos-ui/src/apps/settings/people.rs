@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use super::{
-    kit::TEXT,
+    kit::{action, avatar, card, line, more, named, quiet},
     roles::{GiveRoles, Receiver, RoleList},
 };
 use crate::{
@@ -14,11 +14,12 @@ use crate::{
     data::{self, Query},
     dialog,
     errors::error_text,
-    parts::problem,
+    menu,
+    parts::{problem, section},
     select::Select,
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
+    widgets::{Disable, Size, TextInput, Variant, button, checkbox},
 };
 
 fn roles() -> Vec<(&'static str, &'static str, &'static str)> {
@@ -26,7 +27,7 @@ fn roles() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "standard",
             "Standard",
-            "Their own desktop and files, and the apps you've installed.",
+            "Their own files and your apps.",
         ),
         ("admin", "Admin", full_control()),
     ];
@@ -36,7 +37,7 @@ fn roles() -> Vec<(&'static str, &'static str, &'static str)> {
             (
                 "limited",
                 "Limited",
-                "No desktop or files. They only see and do what their roles allow, so give them one next.",
+                "Only what their roles allow. Give them one next.",
             ),
         );
     }
@@ -106,8 +107,8 @@ fn admin_warning(
         .child(checkbox("sure", sure, theme.destructive, theme).mt(px(2.)))
         .child(div().min_w_0().child(
             pick(
-                "I understand admins can do anything on this server, including deleting services, files and other people, and running commands as root.",
-                "I understand admins can do anything on this computer, including deleting apps, files and other people, and running commands as root.",
+                "I understand admins can delete anything on this server and run commands as root.",
+                "I understand admins can delete anything on this computer and run commands as root.",
             ),
         ))
         .into_any_element()
@@ -361,7 +362,7 @@ impl Render for AddPerson {
         if self.cloud {
             form = form.child(field(&self.email, None, &theme)).child(field(
                 &self.account,
-                Some("Their account on the server, where their files live. If they already have an innaticalID, their username is used instead."),
+                Some("Their account on the server."),
                 &theme,
             ));
         } else {
@@ -408,12 +409,9 @@ impl Render for AddPerson {
             .child(dialog::header(
                 if self.cloud { "Invite a person" } else { "Add a person" },
                 if self.cloud {
-                    "We'll email them an invite. They sign in with innaticalID using this email, or make one with it."
+                    "They sign in with the innaticalID for this email."
                 } else {
-                    pick(
-                        "They sign in with this username and password. Their account on the server gets the same ones.",
-                        "They sign in to this computer with this username and password.",
-                    )
+                    "They sign in with this username and password."
                 },
                 &theme,
             ))
@@ -560,18 +558,10 @@ impl Render for RemovePerson {
 }
 
 fn describe(person: &Person, grants: &[Grant], through: &[&OrganizationRole]) -> String {
-    let mut parts = vec![
-        if person.owner {
-            "Owner"
-        } else {
-            match person.role.as_str() {
-                "admin" => "Admin",
-                "limited" => "Limited",
-                _ => "Standard",
-            }
-        }
-        .to_owned(),
-    ];
+    let mut parts = Vec::new();
+    if let Some(account) = person.account.as_ref().filter(|a| **a != person.name) {
+        parts.push(account.clone());
+    }
     if !person.owner && person.role != "admin" {
         match (grants, person.role.as_str()) {
             ([], "limited") if through.is_empty() => parts.push("No roles yet".into()),
@@ -582,13 +572,16 @@ fn describe(person: &Person, grants: &[Grant], through: &[&OrganizationRole]) ->
             format!("{} through {}", super::roles::describe(&role.grants), role.name)
         }));
     }
-    if person.pending {
-        parts.push("Invited, hasn't signed in yet".into());
+    parts.join(", ")
+}
+
+fn role_name(person: &Person) -> &'static str {
+    match person.role.as_str() {
+        _ if person.owner => "Owner",
+        "admin" => "Admin",
+        "limited" => "Limited",
+        _ => "Standard",
     }
-    if let Some(account) = person.account.as_ref().filter(|a| **a != person.name) {
-        parts.push(format!("Account {account}"));
-    }
-    parts.join(" · ")
 }
 
 pub struct People {
@@ -666,66 +659,19 @@ impl Render for People {
             .clone()
             .or_else(|| query.error.as_ref().map(|e| error_text(e).into()));
         let cloud = data.as_ref().is_some_and(|d| d.cloud);
-        let add = button(
-            "add-person",
-            if cloud { "Invite person" } else { "Add person" },
-            Variant::Outline,
-            Size::Default,
-            &theme,
-        )
-        .disabled(data.is_none())
-        .when(data.is_some(), |el| {
-            el.on_click(move |_, _, cx| {
-                let view = cx.new(|cx| AddPerson::new(cloud, cx));
-                dialog::show(view, cx);
+        let add = action("add-person", if cloud { "Invite person" } else { "Add person" }, &theme)
+            .disabled(data.is_none())
+            .when(data.is_some(), |el| {
+                el.on_click(move |_, _, cx| {
+                    let view = cx.new(|cx| AddPerson::new(cloud, cx));
+                    dialog::show(view, cx);
+                })
             })
-        });
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("People"),
-                            )
-                            .child(hint(
-                                if cloud {
-                                    "Everyone who can open this server through innaticalCloud."
-                                } else {
-                                    pick(
-                                        "Everyone who can sign in to this server.",
-                                        "Everyone who can sign in to this computer.",
-                                    )
-                                },
-                                &theme,
-                            )),
-                    )
-                    .child(add),
-            )
-            .children(trouble.map(|p| problem(p, &theme)));
+            .into_any_element();
+        let mut page = div().flex().flex_col().gap_3().children(trouble.map(|p| problem(p, &theme)));
         if let Some(data) = data {
-            let mut list = div()
-                .flex()
-                .flex_col()
-                .rounded_2xl()
-                .border_1()
-                .border_color(theme.foreground.alpha(0.1));
-            for (i, person) in data.people.into_iter().enumerate() {
+            let mut rows = Vec::new();
+            for person in data.people {
                 let fixed = person.me || person.owner;
                 let grants = given
                     .as_ref()
@@ -735,47 +681,16 @@ impl Render for People {
                     .as_ref()
                     .map(|given| given.through(&person.name))
                     .unwrap_or_default();
-                let mut row = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .when(i > 0, |el| {
-                        el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                    })
-                    .child(icon("user").size_4().flex_none().text_color(theme.mist))
-                    .child(
-                        div()
-                            .min_w(px(TEXT))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(div().truncate().child(person.name.clone()))
-                                    .when(person.me, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(theme.mist)
-                                                .font_weight(FontWeight::NORMAL)
-                                                .child("(you)"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(14.))
-                                    .text_color(theme.mist)
-                                    .child(describe(&person, &grants, &through)),
-                            ),
-                    );
-                if !fixed {
+                let about = describe(&person, &grants, &through);
+                let name = if person.me { format!("{} (you)", person.name) } else { person.name.clone() };
+                let mut row = line()
+                    .gap_x_3()
+                    .child(avatar(&person.name, 36., &theme).when(person.pending, |el| el.opacity(0.5)))
+                    .child(named(name, (!about.is_empty()).then(|| about.into()), &theme).truncate())
+                    .when(person.pending, |el| el.child(quiet("Invited", &theme)));
+                if fixed {
+                    row = row.child(quiet(role_name(&person), &theme));
+                } else {
                     let id = person.id.clone();
                     let mut select = Select::new(
                         SharedString::from(format!("role-{}", person.id)),
@@ -793,26 +708,34 @@ impl Render for People {
                     let pick_this = this.clone();
                     let picked = person.clone();
                     let gone = person.clone();
-                    let mut controls = div().flex().items_center().gap_3();
-                    if given.is_some() && person.role != "admin" {
-                        let person = person.clone();
-                        controls = controls.child(
-                            button(
-                                SharedString::from(format!("roles-{}", person.id)),
-                                "Roles",
-                                Variant::Outline,
-                                Size::Small,
-                                &theme,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let (person, grants) = (person.clone(), grants.clone());
-                                let to = Receiver::Person(person);
+                    let ruled = given.is_some() && person.role != "admin";
+                    let choices = more(format!("more-{}", person.id), &theme, move |_| {
+                        let mut items = Vec::new();
+                        if ruled {
+                            let (person, grants) = (gone.clone(), grants.clone());
+                            items.push(menu::item("Roles…", move |_, cx| {
+                                let to = Receiver::Person(person.clone());
+                                let grants = grants.clone();
                                 let view = cx.new(|cx| GiveRoles::new(to, grants, cx));
                                 dialog::show(view, cx);
-                            }),
+                            }));
+                            items.push(menu::Item::Separator);
+                        }
+                        let person = gone.clone();
+                        items.push(
+                            menu::item("Remove…", move |_, cx| {
+                                let person = person.clone();
+                                let view = cx.new(|_| RemovePerson { person, cloud, pending: false, problem: None });
+                                dialog::show(view, cx);
+                            })
+                            .destructive(),
                         );
-                    }
-                    controls = controls
+                        items
+                    });
+                    let controls = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
                         .child(select.render(
                             &theme,
                             move |open, _, cx| {
@@ -828,35 +751,24 @@ impl Render for People {
                                     .update(cx, |this, cx| this.set_role(person, role, cloud, cx));
                             },
                         ))
-                        .child(
-                            icon_button(
-                                SharedString::from(format!("remove-{}", person.id)),
-                                "trash",
-                                &theme,
-                            )
-                            .disabled(self.pending)
-                            .on_click(move |_, _, cx| {
-                                let person = gone.clone();
-                                let view = cx.new(|_| RemovePerson {
-                                    person,
-                                    cloud,
-                                    pending: false,
-                                    problem: None,
-                                });
-                                dialog::show(view, cx);
-                            }),
-                        );
+                        .child(choices);
                     row = row.child(controls);
                 }
-                list = list.child(row);
+                rows.push(row.into_any_element());
             }
-            page = page.child(list);
+            page = page.child(card(rows, &theme));
         }
         let roles = self.roles.clone().filter(|_| crate::launch::admin(cx));
         let organization = given
             .as_ref()
             .and_then(|given| given.organization.as_ref())
             .map(|known| super::roles::organization(known, &theme));
-        div().flex().flex_col().gap_10().child(page).children(organization).children(roles)
+        div()
+            .flex()
+            .flex_col()
+            .gap_8()
+            .child(section("People", Some(add), page))
+            .children(organization)
+            .children(roles)
     }
 }

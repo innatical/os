@@ -62,6 +62,10 @@ fn describe(method: &str, path: &str) -> Option<(String, String)> {
     let found = |action: &str, target: &str| Some((action.to_owned(), target.to_owned()));
     match (method, parts.as_slice()) {
         ("POST", ["login"]) => found("Signed in", ""),
+        ("PUT", ["account", "password"]) => found("Changed their password", ""),
+        ("DELETE", ["account", "sessions"]) => found("Signed out their other devices", ""),
+        ("DELETE", ["account", "sessions", _]) => found("Signed out one of their devices", ""),
+        ("DELETE", ["account", "innatical-id"]) => found("Unlinked their innaticalID", ""),
         ("GET", ["deploy", "databases", name, "connection"]) => found("Read a database password", name),
         ("GET", ["deploy", "databases", name, "logins", login]) => {
             found("Read a login's password", &format!("{login} in {name}"))

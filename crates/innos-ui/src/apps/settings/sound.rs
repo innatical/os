@@ -1,14 +1,13 @@
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::kit::{ask, notice, slider};
+use super::kit::{ask, card, fitted, line, nothing, slider};
 use crate::{
-    parts::{pending, problem, section},
-    select::Select,
+    parts::{pending, problem, section, tabular},
     theme::Theme,
     widgets::{icon, icon_button},
 };
@@ -48,7 +47,6 @@ enum Side {
 
 pub struct Sound {
     state: Option<Result<State, String>>,
-    open: Option<Side>,
     sent: (f32, f32),
 }
 
@@ -56,7 +54,6 @@ impl Sound {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             state: None,
-            open: None,
             sent: (-1.0, -1.0),
         };
         this.refresh(cx);
@@ -137,67 +134,38 @@ impl Sound {
         cx.notify();
     }
 
-    fn device_picker(
-        &self,
-        side: Side,
-        devices: &[Device],
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if devices.len() < 2 {
-            let name = devices
-                .first()
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "None found".into());
-            return div().text_color(theme.mist).child(name).into_any_element();
-        }
-        let current = devices
+    fn devices(&self, side: Side, devices: &[Device], theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let current = devices.iter().find(|d| d.default).or(devices.first()).map(|d| d.id);
+        let (key, glyph) = match side {
+            Side::Output => ("output", "speaker"),
+            Side::Input => ("input", "microphone"),
+        };
+        let hover = theme.hover;
+        devices
             .iter()
-            .find(|d| d.default)
-            .or(devices.first())
-            .map(|d| d.id.to_string())
-            .unwrap_or_default();
-        let mut select = Select::new(
-            if side == Side::Output {
-                "sound-output"
-            } else {
-                "sound-input"
-            },
-            devices
-                .iter()
-                .map(|d| {
-                    (
-                        SharedString::from(d.id.to_string()),
-                        SharedString::from(d.name.clone()),
+            .enumerate()
+            .map(|(i, device)| {
+                let (id, chosen) = (device.id, current == Some(device.id));
+                fitted(line().id((key, id as usize)), false, i + 1 == devices.len())
+                    .flex_nowrap()
+                    .when(!chosen, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set(json!({ key: id }), true, cx)))
+                    })
+                    .child(
+                        icon(picture(&device.name).unwrap_or(glyph))
+                            .size_4()
+                            .flex_none()
+                            .text_color(if chosen { theme.primary } else { theme.mist }),
                     )
-                })
-                .collect(),
-            current,
-        );
-        select.open = self.open == Some(side);
-        select.width = 320.;
-        let (toggle, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
-        select.render(
-            theme,
-            move |open, _, cx| {
-                let _ = toggle.update(cx, |this, cx| {
-                    this.open = open.then_some(side);
-                    cx.notify();
-                });
-            },
-            move |id, _, cx| {
-                let Ok(id) = id.parse::<u32>() else { return };
-                let _ = pick.update(cx, |this, cx| {
-                    this.open = None;
-                    let key = if side == Side::Output {
-                        "output"
-                    } else {
-                        "input"
-                    };
-                    this.set(json!({ key: id }), true, cx);
-                });
-            },
-        )
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(device.name.clone()))
+                    .when(chosen, |el| {
+                        el.child(icon("check").size(px(14.)).flex_none().text_color(theme.primary))
+                    })
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn level(
@@ -240,21 +208,22 @@ impl Sound {
                 let _ = this.update(cx, |this, cx| this.volume(side, value, done, cx));
             },
         );
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .max_w(px(480.))
+        line()
+            .flex_nowrap()
+            .gap_x_3()
             .child(
                 icon_button(id, glyph, theme)
+                    .ml(px(-10.))
                     .on_click(cx.listener(move |this, _, _, cx| this.mute(side, cx))),
             )
             .child(div().flex_1().child(track))
             .child(
                 div()
                     .w(px(44.))
+                    .text_right()
                     .text_size(px(14.))
                     .text_color(theme.mist)
+                    .font_features(tabular())
                     .child(if level.muted {
                         "Off".to_owned()
                     } else {
@@ -274,54 +243,37 @@ impl Render for Sound {
             Some(Ok(state)) => state.clone(),
         };
         if !state.available {
-            return notice(
-                "volume-xmark",
-                "Sound isn't available. No speakers or headphones were found.",
-                &theme,
-            )
-            .into_any_element();
+            return nothing("volume-xmark", "No speakers or headphones found", &theme).into_any_element();
         }
-        let output = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(self.device_picker(Side::Output, &state.outputs, &theme, cx))
-            .child(self.level(
-                Side::Output,
-                Level {
-                    volume: state.volume,
-                    muted: state.muted,
-                },
-                &theme,
-                window,
-                cx,
-            ));
-        let mut page = div()
+        let level = Level { volume: state.volume, muted: state.muted };
+        let mut output = vec![self.level(Side::Output, level, &theme, window, cx)];
+        output.extend(self.devices(Side::Output, &state.outputs, &theme, cx));
+        let input = match state.input {
+            Some(level) => {
+                let mut rows = vec![self.level(Side::Input, level, &theme, window, cx)];
+                rows.extend(self.devices(Side::Input, &state.inputs, &theme, cx));
+                card(rows, &theme)
+            }
+            None => nothing("microphone-slash", "No microphone found", &theme),
+        };
+        div()
             .flex()
             .flex_col()
             .gap_8()
-            .child(section("Output", None, output));
-        match state.input {
-            Some(level) => {
-                let input = div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(self.device_picker(Side::Input, &state.inputs, &theme, cx))
-                    .child(self.level(Side::Input, level, &theme, window, cx));
-                page = page.child(section("Input", None, input));
-            }
-            None => {
-                let none = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_color(theme.mist)
-                    .child(icon("microphone-slash").size_4().text_color(theme.mist))
-                    .child("No microphone found");
-                page = page.child(section("Input", None, none));
-            }
-        }
-        page.into_any_element()
+            .child(section("Output", None, card(output, &theme)))
+            .child(section("Input", None, input))
+            .into_any_element()
+    }
+}
+
+fn picture(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if has(&["headphone", "headset", "airpods", "earbuds", "buds"]) {
+        Some("headphones")
+    } else if has(&["hdmi", "displayport", "display", "monitor"]) {
+        Some("display")
+    } else {
+        None
     }
 }

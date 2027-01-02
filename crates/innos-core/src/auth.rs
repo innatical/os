@@ -19,7 +19,7 @@ use tokio::{sync::Semaphore, task::spawn_blocking};
 use crate::{
     accounts::Accounts,
     error::{AppError, Result},
-    store::{Mode, Store, User},
+    store::{Mode, SignedInDevice, Store, User},
 };
 
 pub const ADMIN: &str = "admin";
@@ -211,6 +211,27 @@ impl Auth {
         self.store.set_password(&user.id, &hash).await
     }
 
+    /// Changes someone's password and signs them out everywhere but the session with the token `keep`.
+    pub async fn change_password(&self, user: &User, password: &str, keep: Option<&str>) -> Result<()> {
+        let hash = hash(password.to_owned()).await?;
+        let keep = keep.map(sha256);
+        self.store.change_password(&user.id, &hash, keep.as_ref().map(AsRef::as_ref)).await
+    }
+
+    pub async fn sessions(&self, user: &User, current: Option<&str>) -> Result<Vec<SignedInDevice>> {
+        let current = current.map(sha256);
+        self.store.sessions(&user.id, current.as_ref().map(AsRef::as_ref)).await
+    }
+
+    pub async fn end_session(&self, user: &User, id: &str) -> Result<bool> {
+        self.store.end_session(&user.id, id).await
+    }
+
+    pub async fn end_other_sessions(&self, user: &User, keep: Option<&str>) -> Result<()> {
+        let keep = keep.map(sha256);
+        self.store.end_other_sessions(&user.id, keep.as_ref().map(AsRef::as_ref)).await
+    }
+
     pub async fn mode(&self) -> Result<Mode> {
         self.store.mode().await
     }
@@ -245,16 +266,16 @@ impl Auth {
         self.store.set_mode(Mode::Local).await
     }
 
-    pub async fn setup(&self, code: &str, username: &str, password: &str) -> Result<String> {
+    pub async fn setup(&self, code: &str, username: &str, password: &str, device: Option<&str>) -> Result<String> {
         self.check_code(code).await?;
-        self.create_owner(username, password).await
+        self.create_owner(username, password, device).await
     }
 
     pub async fn setup_at_screen(&self, username: &str, password: &str) -> Result<String> {
-        self.create_owner(username, password).await
+        self.create_owner(username, password, None).await
     }
 
-    async fn create_owner(&self, username: &str, password: &str) -> Result<String> {
+    async fn create_owner(&self, username: &str, password: &str, device: Option<&str>) -> Result<String> {
         if self.store.has_users().await? {
             return Err(AppError::Api(StatusCode::CONFLICT, "already_set_up"));
         }
@@ -272,16 +293,16 @@ impl Auth {
             .ok_or(AppError::Api(StatusCode::CONFLICT, "already_set_up"))?;
         self.store.set_linux_user(username).await?;
         self.remove_code()?;
-        self.start_session(&user.id).await
+        self.start_session(&user.id, device).await
     }
 
-    pub async fn login(&self, username: &str, password: String) -> Result<String> {
+    pub async fn login(&self, username: &str, password: String, device: Option<&str>) -> Result<String> {
         let user = self.store.password(username).await?;
         let (id, hash) = user.map_or((None, None), |(id, hash)| (Some(id), hash));
         let hash = hash.filter(|hash| !hash.is_empty());
         let valid = verify(password, hash).await?;
         match id {
-            Some(id) if valid => self.start_session(&id).await,
+            Some(id) if valid => self.start_session(&id, device).await,
             _ => Err(AppError::Api(
                 StatusCode::UNAUTHORIZED,
                 "invalid_credentials",
@@ -289,8 +310,8 @@ impl Auth {
         }
     }
 
-    pub async fn session_for(&self, user_id: &str) -> Result<String> {
-        self.start_session(user_id).await
+    pub async fn session_for(&self, user_id: &str, device: Option<&str>) -> Result<String> {
+        self.start_session(user_id, device).await
     }
 
     pub async fn user_for_linux(&self, linux: &str) -> Result<Option<User>> {
@@ -302,7 +323,7 @@ impl Auth {
 
     pub async fn live_session(&self) -> Result<String> {
         let user = self.live_user().await?;
-        self.start_session(&user.id).await
+        self.start_session(&user.id, None).await
     }
 
     /// A live USB's account, made the first time it's needed.
@@ -330,16 +351,17 @@ impl Auth {
     }
 
     pub async fn seat_session(&self, user: &User) -> Result<String> {
-        self.start_session(&user.id).await
+        self.start_session(&user.id, None).await
     }
 
-    async fn start_session(&self, user_id: &str) -> Result<String> {
+    async fn start_session(&self, user_id: &str, device: Option<&str>) -> Result<String> {
         let token = URL_SAFE_NO_PAD.encode(random::<32>()?);
         self.store
             .create_session(
                 sha256(&token).as_ref(),
                 sha256(&media_key(&token)).as_ref(),
                 user_id,
+                device,
                 SESSION_TTL,
             )
             .await?;

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use api::{ApiError, DiskEncryption, Machine, MachineChange, System};
 use gpui::{
@@ -9,17 +9,18 @@ use gpui::{
 
 use serde::Deserialize;
 
-use super::kit::{ask, setting};
+use super::kit::{action, ask, badge, card, fact, hero, item, line, named, nothing, pills, quiet, tile, tiles};
 use crate::{
     dialog,
     errors::error_text,
     format,
-    parts::{display, facts, meter, pending, problem, section, tabular},
+    parts::{display, pending, problem, section, tabular},
     select::Select,
     session::Session,
     theme::Theme,
     welcome::{KEYBOARDS, hostname, recovery_words},
-    widgets::{Size, TextInput, Variant, button, icon, switch},
+    widgets::{Disable, Size, TextInput, Variant, button, icon, switch},
+    zonemap::{self, MapView, ZoneMap},
 };
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,8 @@ pub struct Computer {
     cleared: bool,
     encryption: Option<DiskEncryption>,
     replacing: bool,
+    zone_map: Option<Rc<ZoneMap>>,
+    zone_hover: Option<usize>,
 }
 
 impl Computer {
@@ -92,20 +95,27 @@ impl Computer {
             });
         })
         .detach();
+        let live = cx.global::<Session>().api.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(10))
+                    .timer(Duration::from_secs(5))
                     .await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.page == Page::Time {
-                            cx.notify()
-                        }
-                    })
-                    .is_err()
-                {
+                let Ok(page) = this.update(cx, |this, cx| {
+                    if this.page == Page::Time {
+                        cx.notify()
+                    }
+                    this.page
+                }) else {
                     break;
+                };
+                if page == Page::About
+                    && let Ok(system) = live.system().await
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.system = Some(Ok(system));
+                        cx.notify();
+                    });
                 }
             }
         })
@@ -138,6 +148,8 @@ impl Computer {
             cleared: false,
             encryption: None,
             replacing: false,
+            zone_map: None,
+            zone_hover: None,
         }
     }
 
@@ -242,65 +254,6 @@ impl Computer {
         });
     }
 
-    fn primary_choice(
-        &self,
-        primary: Primary,
-        current: Primary,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let selected = primary == current;
-        let (id, cap, title, held) = match primary {
-            Primary::Super => ("primary-super", crate::super_key(), "Super/Win key", super_held()),
-            Primary::Ctrl => ("primary-ctrl", "Ctrl", "Ctrl", "Ctrl+".to_owned()),
-        };
-        let like = if primary == Primary::Super { "Like a Mac" } else { "Like Windows" };
-        let detail = format!("{like}: {held}C copies, {held}V pastes, {held}X cuts and {held}A selects all.");
-        let hover = theme.foreground.alpha(0.3);
-        let value = if primary == Primary::Super { "super" } else { "ctrl" };
-        div()
-            .id(id)
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(px(16.))
-            .border_1()
-            .bg(theme.raised)
-            .border_color(if selected { theme.primary } else { theme.raised })
-            .when(!selected, |el| el.cursor_pointer().hover(move |s| s.border_color(hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_keys(serde_json::json!({ "primary": value }), cx)
-            }))
-            .child(
-                div()
-                    .flex()
-                    .h(px(44.))
-                    .min_w(px(44.))
-                    .px_3()
-                    .items_center()
-                    .justify_center()
-                    .self_start()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_b_4()
-                    .border_color(theme.foreground.alpha(0.12))
-                    .bg(theme.background)
-                    .text_size(px(if cap == "⌘" { 20. } else { 15. }))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(cap),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(14.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().text_color(theme.mist).child(detail)),
-            )
-    }
-
     fn shortcuts(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let keys = match self.keys.as_ref()? {
             Ok(keys) => *keys,
@@ -313,79 +266,48 @@ impl Computer {
                 this.set_keys(serde_json::json!({ "clipboard_history": on }), cx)
             },
         ));
-        let clear = button(
-            "clipboard-clear",
-            if self.cleared { "Cleared" } else { "Clear history" },
-            Variant::Secondary,
-            Size::Small,
-            theme,
-        )
-        .when(!self.cleared, |el| {
+        let clear = action("clipboard-clear", if self.cleared { "Cleared" } else { "Clear" }, theme).when(!self.cleared, |el| {
             el.on_click(cx.listener(|this, _, _, cx| {
                 this.cleared = true;
                 crate::compositor::send(serde_json::json!({ "type": "clipboard_clear" }), cx);
                 cx.notify();
             }))
         });
-        let open = crate::shortcut("Alt V");
-        let detail: SharedString = format!(
-            "Press {open} to see what you've copied and copy it again. Passwords copied from password managers are never kept."
-        )
-        .into();
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .max_w(px(560.))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_start()
-                    .gap_6()
-                    .text_size(px(14.))
+        let this = cx.entity().downgrade();
+        let primary = pills(
+            "primary-key",
+            keys.primary,
+            &[(Primary::Super, crate::super_key()), (Primary::Ctrl, "Ctrl")],
+            theme,
+            move |primary, _, cx| {
+                let value = if primary == Primary::Super { "super" } else { "ctrl" };
+                let _ = this.update(cx, |this, cx| this.set_keys(serde_json::json!({ "primary": value }), cx));
+            },
+        );
+        let mut rows = vec![
+            item("Copy and paste with", None, primary, theme),
+            item("Clipboard history", None, history, theme),
+        ];
+        if keys.clipboard_history {
+            rows.push(
+                line()
+                    .child(named("Open it with", None, theme))
                     .child(
                         div()
-                            .min_w_0()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("Keep clipboard history"))
-                            .child(div().text_color(theme.mist).child(detail)),
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_md()
+                            .bg(theme.foreground.alpha(0.05))
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .child(crate::shortcut("Alt V")),
                     )
-                    .child(history),
-            )
-            .child(div().flex().child(clear));
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_8()
-                .child(section(
-                    "Copy, paste and select all with",
-                    None,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .max_w(px(560.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_3()
-                                .child(self.primary_choice(Primary::Super, keys.primary, theme, cx))
-                                .child(self.primary_choice(Primary::Ctrl, keys.primary, theme, cx)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(theme.mist)
-                                .child(format!(
-                                    "Every other shortcut keeps using Ctrl. In terminals, {held}C and {held}V still copy and paste, and Ctrl+C still stops what's running.",
-                                    held = super_held(),
-                                )),
-                        ),
-                ))
-                .child(section("Clipboard", None, body))
-                .into_any_element(),
-        )
+                    .child(clear)
+                    .into_any_element(),
+            );
+        }
+        Some(section("Clipboard", None, card(rows, theme)).into_any_element())
     }
 
     fn pick_keyboard(&mut self, layout: String, cx: &mut Context<Self>) {
@@ -440,38 +362,18 @@ impl Computer {
 
     fn encryption(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let encryption = self.encryption.filter(|e| e.encrypted)?;
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child(if encryption.password {
-                        "The disk is encrypted and unlocks when someone types their sign-in password as the computer starts. The 8-word recovery key unlocks it too. Make a new one if you lost it or someone else has seen it."
-                    } else if encryption.replaceable {
-                        "The disk is encrypted and unlocks itself on this computer. If it ever can't, it asks for the 8-word recovery key. Make a new one if you lost it or someone else has seen it."
-                    } else {
-                        "The disk is encrypted and unlocks itself on this computer. It was installed before recovery keys could be replaced, so reinstall innaticalOS to get a new one."
-                    }),
-            )
-            .when(encryption.replaceable, |el| {
-                el.child(
-                    div().flex().child(
-                        button(
-                            "new-recovery-key",
-                            if self.replacing { "Making a new key…" } else { "New recovery key" },
-                            Variant::Secondary,
-                            Size::Default,
-                            theme,
-                        )
-                        .when(self.replacing, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|this, _, _, cx| this.ask_new_recovery_key(cx))),
-                    ),
-                )
-            });
-        Some(section("Encryption", None, body).into_any_element())
+        let detail = if encryption.password {
+            "On, unlocks with your sign-in password"
+        } else {
+            "On, unlocks itself on this computer"
+        };
+        let renew = encryption.replaceable.then(|| {
+            action("new-recovery-key", if self.replacing { "Making a new key…" } else { "New recovery key" }, theme)
+                .disabled(self.replacing)
+                .on_click(cx.listener(|this, _, _, cx| this.ask_new_recovery_key(cx)))
+        });
+        let control = div().children(renew);
+        Some(item("Disk encryption", Some(detail.into()), control, theme))
     }
 
     fn current(&self) -> Option<&Machine> {
@@ -479,23 +381,7 @@ impl Computer {
     }
 
     fn unmanaged(theme: &Theme) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px_4()
-            .py_3()
-            .rounded_2xl()
-            .bg(theme.foreground.alpha(0.05))
-            .text_size(px(14.))
-            .text_color(theme.mist)
-            .child(
-                icon("lock")
-                    .size(px(13.))
-                    .flex_none()
-                    .text_color(theme.mist),
-            )
-            .child("These settings can only be changed on an installed innaticalOS.")
+        nothing("lock", "Install innaticalOS to change these", theme)
     }
 
     fn about(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -507,110 +393,64 @@ impl Computer {
             .filter(|h| !h.is_empty())
             .or_else(|| system.and_then(|s| s.hostname.clone()))
             .unwrap_or_else(|| "This computer".into());
-        let version = system.map(|s| s.version.clone()).unwrap_or_default();
-        let hero = div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(64.))
-                    .rounded(px(18.))
-                    .bg(theme.primary.alpha(0.15))
-                    .child(icon("laptop").size(px(28.)).text_color(theme.primary)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .child(display(28., 34.).truncate().child(shown_name))
-                    .child(div().text_color(theme.mist).child(if version.is_empty() {
-                        "innaticalOS".to_owned()
-                    } else {
-                        format!("innaticalOS {version}")
-                    })),
-            );
+        let version = match system {
+            Some(system) => format!("innaticalOS {}", system.version),
+            None => "innaticalOS".to_owned(),
+        };
 
         let typed = hostname(self.name.read(cx).value());
         let changed = machine.is_some_and(|m| m.hostname != typed);
         let rename = div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(280.)).child(self.name.clone()))
-                    .child(
-                        button("rename", "Rename", Variant::Primary, Size::Default, theme)
-                            .when(!changed || self.pending || !managed, |el| el.opacity(0.5))
-                            .on_click(cx.listener(|this, _, _, cx| this.rename(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("Other devices on your network see this computer by this name."),
-            );
+            .when(changed && managed, |el| {
+                el.child(
+                    button("rename", "Rename", Variant::Primary, Size::Default, theme)
+                        .disabled(self.pending)
+                        .on_click(cx.listener(|this, _, _, cx| this.rename(cx))),
+                )
+            })
+            .child(div().w(px(240.)).child(self.name.clone()));
 
-        let details: AnyElement = match system {
-            None if self.system.is_none() => {
-                pending("about-loading", "Looking up this computer…", theme)
+        let usage = system.map(|system| {
+            let of = |used: u64, total: u64| {
+                (
+                    format!("{}%", format::percent(used, total).round()),
+                    format!("{} of {}", format::bytes(used as f64), format::bytes(total as f64)),
+                )
+            };
+            let memory = of(system.memory.used, system.memory.total);
+            let cores = format!("{} cores, {}", system.cpu_cores, system.arch);
+            let cpu = system.cpu_percent as f64;
+            let mut all = vec![
+                tile("about-cpu", "Processor", format!("{}%", cpu.round()), cores, Some(cpu), theme),
+                tile(
+                    "about-memory",
+                    "Memory",
+                    memory.0,
+                    memory.1,
+                    Some(format::percent(system.memory.used, system.memory.total)),
+                    theme,
+                ),
+            ];
+            if let Some(disk) = system.disk {
+                let storage = of(disk.used, disk.total);
+                let percent = format::percent(disk.used, disk.total);
+                all.push(tile("about-storage", "Storage", storage.0, storage.1, Some(percent), theme));
             }
-            None => div().into_any_element(),
-            Some(system) => {
-                let mut rows = vec![
-                    ("Version", system.version.clone()),
-                    (
-                        "Processor",
-                        format!("{} cores, {}", system.cpu_cores, system.arch),
-                    ),
-                    ("Memory", format::bytes(system.memory.total as f64)),
-                ];
-                if let Some(os) = &system.os {
-                    rows.insert(1, ("System", os.clone()));
-                }
-                rows.push(("Up for", format::uptime(system.uptime)));
-                facts(rows, theme).into_any_element()
-            }
-        };
-
-        let storage = system.and_then(|s| s.disk).map(|disk| {
-            let free = disk.total.saturating_sub(disk.used);
-            section(
-                "Storage",
-                None,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .font_features(tabular())
-                            .child(format!("{} used", format::bytes(disk.used as f64)))
-                            .child(div().text_color(theme.mist).child(format!(
-                                "{} free of {}",
-                                format::bytes(free as f64),
-                                format::bytes(disk.total as f64)
-                            ))),
-                    )
-                    .child(meter(
-                        "storage",
-                        format::percent(disk.used, disk.total),
-                        8.,
-                        theme,
-                    )),
-            )
+            tiles(all)
         });
+
+        let mut rows = Vec::new();
+        if machine.is_some() {
+            rows.push(item("Name", None, rename, theme));
+        }
+        rows.extend(self.encryption(theme, cx));
+        if let Some(system) = system {
+            rows.extend(system.os.clone().map(|os| fact("System", os, theme)));
+            rows.push(fact("Up for", format::uptime(system.uptime), theme));
+        }
 
         let trouble = self
             .problem
@@ -624,30 +464,65 @@ impl Computer {
             .flex()
             .flex_col()
             .gap_8()
-            .child(hero)
+            .child(hero(badge("laptop", 64., theme), shown_name, version, theme))
             .children(trouble.map(|p| problem(p, theme)))
             .when(machine.is_some() && !managed, |el| {
                 el.child(Self::unmanaged(theme))
             })
-            .when(machine.is_some(), |el| {
-                el.child(section("Name", None, rename))
+            .when(self.system.is_none(), |el| {
+                el.child(pending("about-loading", "Looking up this computer…", theme))
             })
-            .child(section("Details", None, details))
-            .children(storage)
-            .children(self.encryption(theme, cx))
+            .children(usage)
+            .when(!rows.is_empty(), |el| el.child(card(rows, theme)))
             .into_any_element()
     }
 
-    fn time(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn zone_picture(&self, zone: &str, matches: &[String], theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let map = self.zone_map.clone()?;
+        let shown = self.zone_hover.and_then(|i| map.zones.get(i)).map_or(zone.to_owned(), |z| z.name.clone());
+        let (city, region) = zonemap::city(&shown);
+        let marks = matches.iter().filter_map(|m| map.find(m)).collect();
+        let view = MapView { map, selected: zone.to_owned(), hover: self.zone_hover, marks };
+        let (hover, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let picture = zonemap::render(
+            view,
+            theme,
+            move |zone, cx| {
+                let _ = hover.update(cx, |this, cx| {
+                    this.zone_hover = zone;
+                    cx.notify();
+                });
+            },
+            move |zone, cx| {
+                let _ = pick.update(cx, |this, cx| {
+                    if this.current().is_some_and(|m| m.managed) {
+                        this.pick_zone(zone, cx);
+                    }
+                });
+            },
+        );
+        let caption = div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x_2()
+            .child(div().font_weight(FontWeight::MEDIUM).child(city))
+            .child(quiet(region, theme))
+            .child(div().flex_1())
+            .children(zonemap::clock(&shown).map(|time| quiet(time, theme).font_features(tabular())));
+        Some(div().flex().flex_col().gap_3().p_4().child(picture).child(caption).into_any_element())
+    }
+
+    fn time(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.zone_map.is_none()
+            && let Some(machine) = self.current()
+        {
+            self.zone_map = Some(Rc::new(ZoneMap::new(&machine.timezones)));
+        }
         let clock24 = cx.global::<crate::prefs::Prefs>().look.clock24;
         let toggle = switch("clock24", clock24, false, theme)
             .on_click(|_, _, cx| crate::prefs::set_look(|look| look.clock24 = !look.clock24, cx));
-        let format = div().max_w(px(560.)).child(setting(
-            "24-hour time",
-            Some("Show 14:00 instead of 2:00 PM."),
-            toggle,
-            theme,
-        ));
+        let format = item("24-hour time", None, toggle, theme);
         let Some(machine) = self.current() else {
             if self.machine.is_none() {
                 return self.loading(theme);
@@ -657,7 +532,7 @@ impl Computer {
                 .flex_col()
                 .gap_8()
                 .child(Self::clock(&jiff::Zoned::now(), theme))
-                .child(section("Format", None, format))
+                .child(card(vec![format], theme))
                 .into_any_element();
         };
         let managed = machine.managed;
@@ -685,8 +560,9 @@ impl Computer {
                 .cloned()
                 .collect()
         };
+        let picture = self.zone_picture(&machine.timezone, &matches, theme, cx);
         let hover = theme.hover;
-        let mut list = div().flex().flex_col().gap_1();
+        let mut list = div().flex().flex_col().gap_1().when(!matches.is_empty(), |el| el.px_1().pb_3());
         for zone in matches {
             let current = zone == machine.timezone;
             let pick = zone.clone();
@@ -709,32 +585,14 @@ impl Computer {
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_zone(pick.clone(), cx))),
             );
         }
-        let zone_name = if machine.timezone.is_empty() {
-            "Not set".to_owned()
-        } else {
-            label(&machine.timezone)
-        };
-        let zone = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon("globe").size_4().text_color(theme.mist))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(zone_name))
-                    .child(
-                        div()
-                            .text_color(theme.mist)
-                            .child(now.strftime("UTC%:z").to_string()),
-                    ),
-            )
-            .when(managed, |el| {
-                el.child(div().w_full().max_w(px(360.)).child(self.zone_search.clone()))
-                    .child(list)
-            });
+        let mut rows: Vec<AnyElement> = picture.into_iter().collect();
+        if managed {
+            let find = line()
+                .child(named("Time zone", None, theme))
+                .child(div().w(px(260.)).child(self.zone_search.clone()));
+            rows.push(div().child(find).child(list).into_any_element());
+        }
+        rows.push(format);
 
         div()
             .flex()
@@ -743,8 +601,7 @@ impl Computer {
             .child(clock)
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .when(!managed, |el| el.child(Self::unmanaged(theme)))
-            .child(section("Time zone", None, zone))
-            .child(section("Format", None, format))
+            .child(card(rows, theme))
             .into_any_element()
     }
 
@@ -782,7 +639,7 @@ impl Computer {
             },
         );
         select.open = self.keyboard_open;
-        select.width = 320.;
+        select.width = 280.;
         select.disabled = !machine.managed || self.pending;
         let (toggle, pick) = (cx.entity().downgrade(), cx.entity().downgrade());
         let select = select.render(
@@ -803,13 +660,14 @@ impl Computer {
             .gap_8()
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .when(!machine.managed, |el| el.child(Self::unmanaged(theme)))
-            .child(section("Layout", None, select))
-            .children(self.shortcuts(theme, cx))
-            .child(section(
-                "Try it",
-                None,
-                div().w_full().max_w(px(360.)).child(self.trial.clone()),
+            .child(card(
+                vec![
+                    item("Layout", None, select, theme),
+                    item("Try it", None, div().w(px(280.)).child(self.trial.clone()), theme),
+                ],
+                theme,
             ))
+            .children(self.shortcuts(theme, cx))
             .into_any_element()
     }
 
@@ -865,14 +723,6 @@ impl Render for NewRecoveryKey {
                     .on_click(|_, _, cx| dialog::close(cx))
                     .into_any_element(),
             ]))
-    }
-}
-
-/// How Super is written before a key, like ⌘ in ⌘C or Super+ in Super+C.
-fn super_held() -> String {
-    match crate::super_key() {
-        "⌘" => "⌘".to_owned(),
-        name => format!("{name}+"),
     }
 }
 

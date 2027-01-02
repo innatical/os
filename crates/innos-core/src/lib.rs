@@ -24,6 +24,8 @@ pub mod config;
 #[cfg(feature = "daemon")]
 pub mod daemon;
 #[cfg(feature = "daemon")]
+pub mod devices;
+#[cfg(feature = "daemon")]
 pub mod downloads;
 #[cfg(feature = "daemon")]
 pub mod edition;

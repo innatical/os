@@ -4,7 +4,7 @@ Control center has the quick switches. Click the logo in the top left corner to 
 
 ## Wi-Fi
 
-Pick your network in **Settings > Wi-Fi and network** and enter its password. The computer remembers it. A network cable needs no setting up.
+Pick your network in **Settings > Wi-Fi** and enter its password. The computer remembers it. A network cable needs no setting up, and **Settings > Network** shows whether it's connected.
 
 ## Bluetooth
 

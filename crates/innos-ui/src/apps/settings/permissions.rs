@@ -3,19 +3,20 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use innos_desktop_protocol::{AppPermissions, Publisher, service::ServiceStatus};
 use serde_json::{Value, json};
 
-use super::kit::{ask, notice, setting};
+use super::kit::{AMBER, GREEN, RED, action, ask, card, dot, fitted, line, named, nothing, quiet};
 use crate::{
     apps::service::{Approval, effect},
+    color::Color,
     compositor,
     data::{self, Query},
     errors::error_text,
-    parts::{pending, problem},
+    parts::{pending, problem, section},
     select::Select,
     session::Session,
     theme::Theme,
@@ -23,9 +24,16 @@ use crate::{
 };
 
 const FOLDERS: [&str; 6] = ["Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos"];
-const NETWORK: [(&str, &str); 2] = [
-    ("This computer", "Services that run on this computer"),
-    ("Local network", "Printers, TVs and other devices around you"),
+/// Everything an app can be allowed to use. The ones that aren't folders are never asked about.
+const THINGS: [(&str, &str); 8] = [
+    ("Documents", "file-lines"),
+    ("Downloads", "download"),
+    ("Desktop", "display"),
+    ("Pictures", "image"),
+    ("Music", "music"),
+    ("Videos", "film"),
+    ("This computer", "laptop"),
+    ("Local network", "wifi"),
 ];
 /// How long a running app takes to say it still has something open in a folder.
 const SETTLE: Duration = Duration::from_millis(600);
@@ -52,16 +60,10 @@ fn list(names: &[&str]) -> String {
     }
 }
 
-fn summary(app: &AppPermissions) -> String {
-    let all = FOLDERS.into_iter().chain(NETWORK.map(|(name, _)| name));
-    let allowed: Vec<&str> = all.filter(|what| app.answers.get(*what) == Some(&true)).collect();
-    if allowed.is_empty() { "Nothing allowed".into() } else { format!("Allowed: {}", list(&allowed)) }
-}
-
 fn from(app: &AppPermissions) -> String {
     match &app.publisher {
         Some(Publisher { name, vouched: true }) => format!("From {name}"),
-        Some(Publisher { name, .. }) => format!("Unverified. Says it’s from {name}"),
+        Some(Publisher { name, .. }) => format!("Unverified, says it’s from {name}"),
         None => "Unverified".into(),
     }
 }
@@ -127,40 +129,30 @@ impl Permissions {
     fn service(&self, service: &ServiceStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let approving = self.approving.as_ref().filter(|(id, _)| *id == service.id).map(|(_, a)| a.clone());
         let state = match service {
-            ServiceStatus { waiting: true, .. } => "Off until an administrator allows what this version needs",
+            ServiceStatus { waiting: true, .. } => "Needs an administrator’s approval",
             ServiceStatus { running: true, .. } => "Running",
-            ServiceStatus { on: true, .. } => "It keeps stopping",
+            ServiceStatus { on: true, .. } => "Keeps stopping",
             _ => "Off",
         };
+        let light = match service {
+            ServiceStatus { waiting: true, .. } => Color::hex(AMBER),
+            ServiceStatus { running: true, .. } => Color::hex(GREEN),
+            ServiceStatus { on: true, .. } => Color::hex(RED),
+            _ => theme.foreground.alpha(0.2),
+        };
         let (id, wanted) = (service.id.clone(), service.clone());
-        let turn_on = button("service-on", if service.waiting { "Allow" } else { "Turn on" }, Variant::Outline, Size::Default, theme)
+        let turn_on = button("service-on", if service.waiting { "Allow" } else { "Turn on" }, Variant::Outline, Size::Small, theme)
             .on_click(cx.listener(move |this, _, _, cx| this.approve(&wanted, cx)));
         let admin = crate::launch::admin(cx);
-        let turn_off = button("service-off", "Turn off", Variant::Outline, Size::Default, theme)
+        let turn_off = button("service-off", "Turn off", Variant::Outline, Size::Small, theme)
             .on_click(cx.listener(move |this, _, _, cx| this.turn_off(id.clone(), cx)));
         let restart = service.on && !service.waiting && !service.running;
         div()
             .id(SharedString::from(format!("service-{}", service.id)))
-            .p_4()
-            .rounded_2xl()
-            .bg(theme.foreground.alpha(0.04))
-            .flex()
-            .flex_col()
-            .gap_3()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(service.name.clone()))
-                            .child(div().text_size(px(14.)).text_color(theme.mist).child(format!("From {}", service.publisher)))
-                            .child(div().text_size(px(14.)).text_color(theme.mist).child(effect(&service.powers)))
-                            .child(div().text_size(px(14.)).text_color(if service.running { theme.mist } else { theme.foreground }).child(state)),
-                    )
+                line()
+                    .child(dot(light))
+                    .child(named(service.name.clone(), Some(format!("{state}, from {}", service.publisher).into()), theme))
                     .when(approving.is_none(), |el| {
                         el.child(
                             div()
@@ -175,7 +167,7 @@ impl Permissions {
             .children(approving.map(|approval| {
                 let ready = approval.read(cx).ready(cx);
                 let submit = approval.clone();
-                div().flex().flex_col().gap_3().child(approval).child(
+                div().flex().flex_col().gap_3().px_4().pb_4().child(div().text_size(px(14.)).child(effect(&service.powers))).child(approval).child(
                     div()
                         .flex()
                         .justify_end()
@@ -235,62 +227,62 @@ impl Permissions {
 
     fn details(&self, app: &AppPermissions, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let forget = app.id.clone();
+        let choices = THINGS.map(|(what, glyph)| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(icon(glyph).size_4().flex_none().text_color(theme.mist))
+                .child(named(what, None, theme))
+                .child(self.choice(app, what, FOLDERS.contains(&what), theme, cx))
+        });
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .pt_4()
-            .children(FOLDERS.map(|what| setting(what, None, self.choice(app, what, true, theme, cx), theme)))
-            .children(NETWORK.map(|(what, detail)| setting(what, Some(detail), self.choice(app, what, false, theme, cx), theme)))
-            .child(setting(
-                "Forget this app",
-                Some("Clears these answers. The app’s own files stay."),
-                button("forget-app", "Forget", Variant::Outline, Size::Default, theme).on_click(cx.listener(move |this, _, _, cx| {
+            .gap_3()
+            .px_4()
+            .pb_4()
+            .children(choices)
+            .child(div().flex().justify_end().child(action("forget-app", "Forget app", theme).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.app = None;
                     this.change(json!({ "type": "forget_app", "app": forget }), cx);
-                })),
-                theme,
-            ))
+                },
+            ))))
             .into_any_element()
     }
 
-    fn app(&self, app: &AppPermissions, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn app(&self, app: &AppPermissions, first: bool, last: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let open = self.app.as_deref() == Some(app.id.as_str());
         let id = app.id.clone();
         let kept: Vec<&str> = app.kept.iter().map(String::as_str).collect();
-        let (state, color) = match (kept.is_empty(), app.running) {
-            (false, _) => (format!("Still has something open in {} until it closes", list(&kept)), theme.foreground),
-            (_, true) => (format!("Open now. {}", summary(app)), theme.mist),
-            _ => (summary(app), theme.mist),
-        };
+        let detail = if kept.is_empty() { from(app) } else { format!("Still has something open in {}", list(&kept)) };
+        let allowed = THINGS.iter().filter(|(what, _)| app.answers.get(*what) == Some(&true));
+        let allowed = div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .children(allowed.map(|(_, glyph)| icon(glyph).size_4().text_color(theme.primary)));
+        let hover = theme.hover;
         div()
-            .p_4()
-            .rounded_2xl()
-            .bg(theme.foreground.alpha(0.04))
             .child(
-                div()
-                    .id(SharedString::from(format!("app-{}", app.id)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
+                fitted(line().id(SharedString::from(format!("app-{}", app.id))), first, last && !open)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.app = (this.app.as_ref() != Some(&id)).then(|| id.clone());
                         this.menu = None;
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(app.name.clone()))
-                            .child(div().text_size(px(14.)).text_color(theme.mist).child(from(app)))
-                            .child(div().text_size(px(14.)).text_color(color).child(state)),
-                    )
-                    .child(div().flex_1())
+                    .child(named(app.name.clone(), Some(detail.into()), theme))
+                    .when(app.running, |el| {
+                        el.child(div().flex().items_center().gap_2().child(dot(Color::hex(GREEN))).child(quiet("Open", theme)))
+                    })
+                    .child(allowed)
                     .when(!kept.is_empty(), |el| {
                         let end = app.id.clone();
-                        el.child(button("end-app", "Close app", Variant::Outline, Size::Default, theme).on_click(cx.listener(move |this, _, _, cx| {
+                        el.child(action("end-app", "Close app", theme).on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             compositor::send(json!({ "type": "end_app", "app": end }), cx);
                             this.change(json!({ "type": "permissions" }), cx);
@@ -312,19 +304,22 @@ impl Render for Permissions {
             Some(Ok(apps)) => apps.clone(),
         };
         let services = self.services.read(cx).data.clone().unwrap_or_default();
+        let most = apps.len();
+        let list = if apps.is_empty() {
+            nothing("shield-check", "Apps you open from a file show up here", &theme)
+        } else {
+            let rows = apps.iter().enumerate().map(|(i, app)| self.app(app, i == 0, i + 1 == most, &theme, cx)).collect();
+            card(rows, &theme)
+        };
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .max_w(px(560.))
+            .gap_8()
             .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .when(apps.is_empty(), |el| {
-                el.child(notice("shield-check", "Apps you open from a file, like AppImages, show up here with what they’re allowed to use.", &theme))
-            })
-            .children(apps.iter().map(|app| self.app(app, &theme, cx)))
+            .child(list)
             .when(!services.is_empty(), |el| {
-                el.child(div().pt_4().font_weight(FontWeight::SEMIBOLD).child("Runs in the background"))
-                    .children(services.iter().map(|service| self.service(service, &theme, cx)))
+                let rows = services.iter().map(|service| self.service(service, &theme, cx)).collect();
+                el.child(section("In the background", None, card(rows, &theme)))
             })
             .into_any_element()
     }

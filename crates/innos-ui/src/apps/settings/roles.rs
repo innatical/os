@@ -7,12 +7,16 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
-use super::people::{Action, field, hint};
+use super::{
+    kit::{action, card, item, line, more, named, nothing},
+    people::{Action, field, hint},
+};
 use crate::{
     data::{self, Query},
     dialog,
     errors::error_text,
-    parts::problem,
+    menu,
+    parts::{problem, section},
     select::Select,
     session::Session,
     theme::Theme,
@@ -180,40 +184,17 @@ impl Chooses for GiveRoles {
 impl Render for GiveRoles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1));
+        let mut rows = Vec::new();
         for (i, grant) in self.grants.iter().enumerate() {
             let gone = grant.clone();
             let place = grant.project.clone().unwrap_or_else(|| "Whole cluster".into());
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .when(i > 0, |el| {
-                        el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(grant.role.clone()))
-                            .child(hint(place, &theme)),
-                    )
-                    .child(
-                        icon_button(SharedString::from(format!("take-{i}")), "trash", &theme)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.grants.retain(|grant| *grant != gone);
-                                cx.notify();
-                            })),
-                    ),
-            );
+            let take = icon_button(SharedString::from(format!("take-{i}")), "trash", &theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.grants.retain(|grant| *grant != gone);
+                    cx.notify();
+                },
+            ));
+            rows.push(item(grant.role.clone(), Some(place.into()), take, &theme));
         }
         let add = button("add-role", "Add", Variant::Outline, Size::Small, &theme).on_click(
             cx.listener(|this, _, _, cx| {
@@ -225,18 +206,18 @@ impl Render for GiveRoles {
             }),
         );
         let list = match self.grants.is_empty() {
-            true => hint("No roles yet.", &theme).into_any_element(),
-            false => rows.into_any_element(),
+            true => nothing("shield-check", "No roles yet", &theme),
+            false => card(rows, &theme),
         };
         let selects = self.selects(None, &theme, cx);
         let (name, lead) = match &self.to {
             Receiver::Person(person) => (
                 &person.name,
-                "A role can count for the whole cluster or for one project.",
+                "For the whole cluster or one project.",
             ),
             Receiver::Organization(role) => (
                 &role.name,
-                "Everyone with this role on innaticalCloud gets these here, and loses them when they lose it.",
+                "Everyone with this role on innaticalCloud gets these.",
             ),
         };
         dialog::card(528., &theme)
@@ -272,78 +253,27 @@ impl Render for GiveRoles {
 
 /// The roles of the server's innaticalCloud organization, with what each one gives here.
 pub(super) fn organization(known: &api::Organization, theme: &Theme) -> AnyElement {
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .rounded_2xl()
-        .border_1()
-        .border_color(theme.foreground.alpha(0.1));
-    for (i, role) in known.roles.iter().enumerate() {
-        let gives = match role.grants.is_empty() {
-            true => "Nothing here yet".to_owned(),
-            false => describe(&role.grants),
-        };
-        let target = role.clone();
-        list = list.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .when(i > 0, |el| {
-                    el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                })
-                .child(icon("users").size_4().flex_none().text_color(theme.mist))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(div().font_weight(FontWeight::MEDIUM).child(role.name.clone()))
-                        .child(hint(gives, theme)),
-                )
-                .child(
-                    button(
-                        SharedString::from(format!("organization-{}", role.id)),
-                        "Roles",
-                        Variant::Outline,
-                        Size::Small,
-                        theme,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let role = target.clone();
-                        let grants = role.grants.clone();
-                        let view = cx.new(|cx| {
-                            GiveRoles::new(Receiver::Organization(role), grants, cx)
-                        });
-                        dialog::show(view, cx);
-                    }),
-                ),
-        );
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{} on innaticalCloud", known.name)),
-                )
-                .child(hint(
-                    "Give roles here to everyone who has a role in your organization. Who has them is managed on innaticalCloud.",
-                    theme,
-                )),
-        )
-        .child(list)
-        .into_any_element()
+    let rows = known
+        .roles
+        .iter()
+        .map(|role| {
+            let gives = match role.grants.is_empty() {
+                true => "No roles here".to_owned(),
+                false => describe(&role.grants),
+            };
+            let target = role.clone();
+            let change = action(SharedString::from(format!("organization-{}", role.id)), "Roles", theme).on_click(
+                move |_, _, cx| {
+                    let role = target.clone();
+                    let grants = role.grants.clone();
+                    let view = cx.new(|cx| GiveRoles::new(Receiver::Organization(role), grants, cx));
+                    dialog::show(view, cx);
+                },
+            );
+            item(role.name.clone(), Some(gives.into()), change, theme)
+        })
+        .collect();
+    section(format!("{} on innaticalCloud", known.name), None, card(rows, theme)).into_any_element()
 }
 
 struct SaveRole {
@@ -482,6 +412,7 @@ impl Render for SaveRole {
 /// The roles there are, with the ones an admin made open to change.
 pub(super) struct RoleList {
     query: Entity<Query<data::Roles>>,
+    open: Option<String>,
     pending: bool,
     problem: Option<SharedString>,
 }
@@ -490,6 +421,7 @@ impl RoleList {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             query: data::watch::<data::Roles, _>(cx),
+            open: None,
             pending: false,
             problem: None,
         }
@@ -524,107 +456,94 @@ impl Render for RoleList {
         let Some(known) = self.query.read(cx).data.clone() else {
             return div().into_any_element();
         };
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1));
-        for (i, role) in known.roles.into_iter().enumerate() {
-            let allows = role
-                .permissions
-                .iter()
-                .map(|permission| explain(permission).0)
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let changes = (!role.built_in).then(|| {
-                let (target, gone) = (role.clone(), role.name.clone());
-                let this = cx.entity().downgrade();
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button(
-                            SharedString::from(format!("edit-{}", role.name)),
-                            "Edit",
-                            Variant::Ghost,
-                            Size::Small,
-                            &theme,
-                        )
-                        .text_color(theme.mist)
-                        .on_click(move |_, _, cx| edit(Some(target.clone()), cx)),
-                    )
-                    .child(dialog::confirm_button(
-                        format!("delete-role-{}", role.name),
-                        "Delete",
-                        format!("Delete the {} role?", role.name),
-                        "Take it away from everyone who has it first.",
-                        self.pending,
-                        &theme,
-                        move |cx| {
-                            let name = gone.clone();
-                            let _ = this.update(cx, |this, cx| this.delete(name, cx));
-                        },
-                    ))
+        let all: Vec<String> = known.permissions.iter().map(|permission| permission.name.clone()).collect();
+        let mut rows = Vec::new();
+        for role in known.roles {
+            let changes = (!role.built_in && !self.pending).then(|| {
+                let (target, this) = (role.clone(), cx.entity().downgrade());
+                more(format!("more-role-{}", role.name), &theme, move |_| {
+                    let (changed, gone, this) = (target.clone(), target.name.clone(), this.clone());
+                    vec![
+                        menu::item("Edit…", move |_, cx| edit(Some(changed.clone()), cx)),
+                        menu::Item::Separator,
+                        menu::item("Delete…", move |_, cx| {
+                            let (name, this) = (gone.clone(), this.clone());
+                            dialog::confirm(
+                                format!("Delete the {name} role?"),
+                                "Take it away from everyone who has it first.",
+                                "Delete",
+                                move |_, cx| {
+                                    let _ = this.update(cx, |this, cx| this.delete(name.clone(), cx));
+                                },
+                                cx,
+                            );
+                        })
+                        .destructive(),
+                    ]
+                })
             });
-            list = list.child(
+            let about = (!role.note.is_empty()).then(|| role.note.clone().into());
+            let open = self.open.as_ref() == Some(&role.name);
+            let name = role.name.clone();
+            let row = line()
+                .id(SharedString::from(format!("role-{}", role.name)))
+                .gap_x_3()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open = (!open).then(|| name.clone());
+                    cx.notify();
+                }))
+                .child(named(role.name.clone(), about, &theme))
+                .child(reach(&role.permissions, &all, &theme))
+                .child(div().flex().flex_none().justify_end().w(px(32.)).children(changes))
+                .child(
+                    icon(if open { "chevron-down" } else { "chevron-right" })
+                        .size(px(13.))
+                        .flex_none()
+                        .text_color(theme.mist),
+                );
+            rows.push(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .when(i > 0, |el| {
-                        el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                    })
-                    .child(icon("shield-check").size_4().flex_none().text_color(theme.mist))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(role.name.clone()))
-                            .children((!role.note.is_empty()).then(|| hint(role.note.clone(), &theme)))
-                            .child(hint(allows, &theme)),
-                    )
-                    .children(changes),
+                    .child(row)
+                    .when(open, |el| el.child(permissions(&role.permissions, &all, &theme)))
+                    .into_any_element(),
             );
         }
-        div()
+        let add = action("new-role", "New role", &theme).on_click(|_, _, cx| edit(None, cx)).into_any_element();
+        let body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Roles"),
-                            )
-                            .child(hint(
-                                "What people and developer tokens can do, for the whole cluster or one project.",
-                                &theme,
-                            )),
-                    )
-                    .child(
-                        button("new-role", "New role", Variant::Outline, Size::Default, &theme)
-                            .on_click(|_, _, cx| edit(None, cx)),
-                    ),
-            )
             .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .child(list)
-            .into_any_element()
+            .child(card(rows, &theme));
+        section("Roles", Some(add), body).into_any_element()
     }
+}
+
+/// One mark for every permission there is, lit when a role has it.
+fn reach(has: &[String], all: &[String], theme: &Theme) -> gpui::Div {
+    div().flex().flex_none().gap(px(3.)).children(all.iter().map(|permission| {
+        let lit = has.contains(permission);
+        div()
+            .w(px(6.))
+            .h(px(16.))
+            .rounded(px(2.))
+            .bg(if lit { theme.primary } else { theme.foreground.alpha(0.12) })
+    }))
+}
+
+/// Every permission by name, with the ones a role doesn't have faded.
+fn permissions(has: &[String], all: &[String], theme: &Theme) -> gpui::Div {
+    div().flex().flex_wrap().gap_2().px_4().pb_4().children(all.iter().map(|permission| {
+        let lit = has.contains(permission);
+        div()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded_full()
+            .border_1()
+            .text_size(px(14.))
+            .when(lit, |el| el.border_color(theme.primary.alpha(0.5)))
+            .when(!lit, |el| el.border_color(theme.border).text_color(theme.mist).opacity(0.5))
+            .child(explain(permission).0.to_owned())
+    }))
 }

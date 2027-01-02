@@ -1,16 +1,16 @@
 use api::{ApiError, Bluetooth as State, BluetoothDevice};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use super::kit::{TEXT, notice, setting};
+use super::kit::{TEXT, action as outlined, card, fitted, item, line, nothing, quiet};
 use crate::{
     errors::error_text,
     parts::{pending, problem, section},
     session::Session,
     theme::Theme,
-    widgets::{Size, Variant, button, icon, icon_button, switch},
+    widgets::{icon, icon_button, switch},
 };
 
 pub struct Bluetooth {
@@ -96,55 +96,49 @@ impl Bluetooth {
         self.act(Some(address.clone()), cx, async move |api| api.bluetooth_device(action, &address).await);
     }
 
-    fn row(&self, device: &BluetoothDevice, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn list(&self, devices: &[&BluetoothDevice], theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let most = devices.len();
+        let rows = devices.iter().enumerate().map(|(i, d)| self.row(d, i == 0, i + 1 == most, theme, cx)).collect();
+        card(rows, theme)
+    }
+
+    fn row(&self, device: &BluetoothDevice, first: bool, last: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let address = device.address.clone();
         let busy = self.busy.as_deref() == Some(address.as_str());
         let status = match (busy, device.paired, device.connected) {
             (true, false, _) => Some("Pairing…"),
             (true, true, _) => Some("Working…"),
             (false, _, true) => Some("Connected"),
-            (false, true, false) => Some("Not connected"),
             _ => None,
         };
         let hover = theme.hover;
         let mut actions = div()
             .flex()
             .items_center()
-            .gap_1()
-            .children(status.map(|s| div().mr_2().text_size(px(14.)).text_color(theme.mist).child(s)));
+            .gap_2()
+            .children(status.map(|s| quiet(s, theme).mr_2()));
         if device.paired && !busy {
             let (label, action) = if device.connected { ("Disconnect", "disconnect") } else { ("Connect", "connect") };
             let (toggle, forget) = (address.clone(), address.clone());
             actions = actions
                 .child(
-                    button(SharedString::from(format!("bt-{action}-{address}")), label, Variant::Ghost, Size::Small, theme)
+                    outlined(SharedString::from(format!("bt-{action}-{address}")), label, theme)
                         .on_click(cx.listener(move |this, _, _, cx| this.device(action, toggle.clone(), cx))),
                 )
                 .child(
-                    button(SharedString::from(format!("bt-forget-{address}")), "Forget", Variant::Ghost, Size::Small, theme)
-                        .text_color(theme.mist)
+                    outlined(SharedString::from(format!("bt-forget-{address}")), "Forget", theme)
                         .on_click(cx.listener(move |this, _, _, cx| this.device("forget", forget.clone(), cx))),
                 );
         }
         let pair = address.clone();
-        div()
-            .id(SharedString::from(format!("bt-{address}")))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x_3()
-            .gap_y_1()
-            .px_3()
-            .py_2()
-            .rounded(px(12.))
-            .when(device.connected, |el| el.bg(theme.primary.alpha(0.12)))
+        fitted(line().id(SharedString::from(format!("bt-{address}"))), first, last)
             .when(!device.paired && !busy, |el| {
                 el.cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.device("pair", pair.clone(), cx)))
             })
             .child(icon(glyph(&device.kind)).size_4().flex_none().text_color(if device.connected { theme.primary } else { theme.foreground }))
-            .child(div().flex_1().min_w(px(TEXT)).truncate().child(device.name.clone()))
+            .child(div().flex_1().min_w(px(TEXT)).truncate().font_weight(FontWeight::MEDIUM).child(device.name.clone()))
             .child(actions)
             .into_any_element()
     }
@@ -159,7 +153,7 @@ impl Render for Bluetooth {
             Some(Ok(state)) => state.clone(),
         };
         if !state.available {
-            return notice("bluetooth", "This computer doesn't have Bluetooth.", &theme).into_any_element();
+            return nothing("bluetooth", "This computer doesn't have Bluetooth", &theme).into_any_element();
         }
         let on = state.powered;
         let toggle = switch("bluetooth-power", on, self.busy.is_some(), &theme).on_click(cx.listener(move |this, _, _, cx| {
@@ -177,33 +171,22 @@ impl Render for Bluetooth {
             .flex_col()
             .gap_8()
             .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .child(div().max_w(px(560.)).child(setting("Bluetooth", None, toggle, &theme)));
+            .child(card(vec![item("Bluetooth", None, toggle, &theme)], &theme));
         if !on {
             return page.into_any_element();
         }
         let (mine, nearby): (Vec<_>, Vec<_>) = state.devices.iter().partition(|d| d.paired);
         if !mine.is_empty() {
-            let mut list = div().flex().flex_col().gap_1().max_w(px(560.));
-            for device in mine {
-                list = list.child(self.row(device, &theme, cx));
+            page = page.child(section("My devices", None, self.list(&mine, &theme, cx)));
+        }
+        let list = match (nearby.is_empty(), self.scanning) {
+            (false, _) => self.list(&nearby, &theme, cx),
+            (true, true) => {
+                let row = line().child(pending("bt-scanning", "Looking for devices…", &theme));
+                card(vec![row.into_any_element()], &theme)
             }
-            page = page.child(section("My devices", None, list));
-        }
-        let mut list = div().flex().flex_col().gap_1().max_w(px(560.));
-        if nearby.is_empty() {
-            list = list.child(if self.scanning {
-                pending("bt-scanning", "Looking for devices…", &theme)
-            } else {
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("No devices nearby. Put the device in pairing mode, then look again.")
-                    .into_any_element()
-            });
-        }
-        for device in nearby {
-            list = list.child(self.row(device, &theme, cx));
-        }
+            (true, false) => nothing("bluetooth", "Nothing found. Is the device in pairing mode?", &theme),
+        };
         let rescan = (!self.scanning).then(|| {
             icon_button("bt-scan", "arrows-rotate", &theme)
                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))

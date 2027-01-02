@@ -27,7 +27,7 @@ use crate::{
     ratelimit::Limiter,
     roles::{Caller, Needs, Permission, Reach, needs},
     seats::Seat,
-    store::{Mode, User},
+    store::{Mode, SignedInDevice, User},
     system,
     update::{self, Updater},
 };
@@ -213,6 +213,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/machine", get(machine_view).put(machine_change))
         .route("/stats", get(stats))
         .route("/stats/processes", get(stats_processes))
+        .route("/stats/spikes", get(stats_spikes))
         .route(
             "/update",
             get(update_view).post(start_update).delete(dismiss_update),
@@ -252,6 +253,9 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/look", get(look).put(set_look))
         .route("/wallpaper", get(wallpaper))
         .route("/account", get(account).put(set_account))
+        .route("/account/password", put(change_password))
+        .route("/account/sessions", get(sessions).delete(end_other_sessions))
+        .route("/account/sessions/{id}", delete(end_session))
         .route("/cloud/account", get(cloud_account).delete(cloud_sign_out))
         .route(
             "/cloud/sign-in",
@@ -408,6 +412,18 @@ impl<S: Sync> FromRequestParts<S> for Token {
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|token| Self(token.to_owned()))
             .ok_or(AppError::Api(StatusCode::UNAUTHORIZED, "unauthenticated"))
+    }
+}
+
+/// The device a request came from, by a name its owner would recognize.
+pub struct Device(pub Option<String>);
+
+impl<S: Sync> FromRequestParts<S> for Device {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> std::result::Result<Self, Self::Rejection> {
+        let agent = parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+        Ok(Self(agent.and_then(crate::devices::name)))
     }
 }
 
@@ -693,6 +709,7 @@ async fn setup(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     seat: Option<Extension<Seat>>,
+    Device(device): Device,
     Json(mut body): Json<Setup>,
 ) -> Result<Json<SignedInResponse>> {
     let greeter = matches!(seat, Some(Extension(Seat::Greeter)));
@@ -716,7 +733,7 @@ async fn setup(
         state.limiter.check(format!("setup:{}", address.ip()), 10)?;
         state
             .auth
-            .setup(&body.code, &username, &body.password)
+            .setup(&body.code, &username, &body.password, device.as_deref())
             .await?
     };
     state.role.forget_disk_password();
@@ -740,6 +757,7 @@ async fn login(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     seen: Option<Extension<Seen>>,
+    Device(device): Device,
     Json(body): Json<Login>,
 ) -> Result<Json<SignedInResponse>> {
     let username = body.username.trim().to_ascii_lowercase();
@@ -753,11 +771,11 @@ async fn login(
         ));
     }
     state.limiter.check(format!("login:{}", address.ip()), 20)?;
-    sign_in(&state, &username, body.password).await
+    sign_in(&state, &username, body.password, device.as_deref()).await
 }
 
-async fn sign_in(state: &Server, username: &str, password: String) -> Result<Json<SignedInResponse>> {
-    let token = state.auth.login(username, password.clone()).await?;
+async fn sign_in(state: &Server, username: &str, password: String, device: Option<&str>) -> Result<Json<SignedInResponse>> {
+    let token = state.auth.login(username, password.clone(), device).await?;
     if state.vaults.seals_people()
         && let Some(user) = state.auth.user(&token).await?
     {
@@ -1040,7 +1058,7 @@ async fn disk_sign_in(
     let [username] = matching.as_slice() else {
         return Err(nobody());
     };
-    sign_in(&state, username, password).await
+    sign_in(&state, username, password, None).await
 }
 
 async fn desktop_token(
@@ -1503,6 +1521,18 @@ async fn stats_processes(
     Ok(Json(found))
 }
 
+async fn stats_spikes(
+    State(state): State<AppState>,
+    _: May<needs::See>,
+) -> Result<Json<Vec<crate::stats::Spike>>> {
+    let mut found = crate::stats::start(&state.data_dir).spikes();
+    let apps = state.role.containers().await;
+    for cause in found.iter_mut().flat_map(|spike| &mut spike.causes) {
+        cause.app = cause.container.as_ref().and_then(|id| apps.get(id).cloned());
+    }
+    Ok(Json(found))
+}
+
 #[derive(Deserialize)]
 struct RemoveNative {
     #[serde(default)]
@@ -1896,6 +1926,79 @@ async fn set_account(
     if let Some(linked) = linked {
         linked.set_owner_account(&name).await?;
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct NewPassword {
+    current: String,
+    password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Anyone(user): Anyone,
+    token: Result<Token>,
+    Json(body): Json<NewPassword>,
+) -> Result<StatusCode> {
+    if !state.auth.has_password(&user).await? {
+        return Err(AppError::Api(StatusCode::CONFLICT, "no_password"));
+    }
+    state.limiter.check(format!("login:{}", address.ip()), 20)?;
+    if body.current.chars().count() > 256 || !state.auth.confirm(&user, &body.current).await? {
+        return Err(AppError::Api(StatusCode::FORBIDDEN, "wrong_password"));
+    }
+    check_new_password(&body.password)?;
+    let name = &user.username;
+    let keep = token.ok().map(|Token(token)| token);
+    state.role.set_disk_password(name, Some(&body.password)).await?;
+    let changed = async {
+        state.auth.accounts().change_password(name, &body.current, &body.password).await?;
+        state.auth.change_password(&user, &body.password, keep.as_deref()).await
+    };
+    if let Err(error) = changed.await {
+        if let Err(error) = state.auth.accounts().change_password(name, &body.password, &body.current).await {
+            tracing::warn!(%error, "putting back an account's password");
+        }
+        if let Err(error) = state.role.set_disk_password(name, Some(&body.current)).await {
+            tracing::warn!(%error, "putting back the disk's password");
+        }
+        return Err(error);
+    }
+    if let Err(error) = state.vaults.change_password(&user, &body.current, &body.password).await {
+        tracing::warn!(%error, "the keyring still opens with the previous password");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sessions(
+    State(state): State<AppState>,
+    Anyone(user): Anyone,
+    token: Result<Token>,
+) -> Result<Json<Vec<SignedInDevice>>> {
+    let token = token.ok().map(|Token(token)| token);
+    state.auth.sessions(&user, token.as_deref()).await.map(Json)
+}
+
+async fn end_session(
+    State(state): State<AppState>,
+    Anyone(user): Anyone,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    match state.auth.end_session(&user, &id).await? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(AppError::Api(StatusCode::NOT_FOUND, "not_found")),
+    }
+}
+
+async fn end_other_sessions(
+    State(state): State<AppState>,
+    Anyone(user): Anyone,
+    token: Result<Token>,
+) -> Result<StatusCode> {
+    let token = token.ok().map(|Token(token)| token);
+    state.auth.end_other_sessions(&user, token.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

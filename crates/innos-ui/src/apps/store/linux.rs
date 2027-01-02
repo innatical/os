@@ -439,13 +439,37 @@ impl LinuxApps {
         div().grid().grid_cols(self.columns()).gap_3().children(cards).into_any_element()
     }
 
-    pub fn header(title: impl Into<SharedString>, detail: Option<String>, theme: &Theme) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(display(30., 37.5).child(title.into()))
-            .children(detail.map(|d| div().text_color(theme.mist).child(d)))
+    /// A page's title, unless the window's bar has it.
+    pub fn header(owner: EntityId, title: impl Into<SharedString>, detail: Option<String>, theme: &Theme, cx: &gpui::App) -> Option<AnyElement> {
+        sidebar::line(owner, cx).is_none().then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(display(30., 37.5).child(title.into()))
+                .children(detail.map(|d| div().text_color(theme.mist).child(d)))
+                .into_any_element()
+        })
+    }
+
+    pub(super) fn heading(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(self.page, Page::App(_)) {
+            let back = self.back.clone().unwrap_or(Page::Discover);
+            let title = back.title(self.discover(cx));
+            let button = sidebar::back_button(theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.go(back.clone(), cx)));
+            return super::headed(Some(button), sidebar::heading(title, None, None, theme));
+        }
+        let any = self.page == Page::Library && installed::apps(cx).iter().any(|a| a.busy.as_ref().is_none_or(|b| b.action != "install"));
+        let check = any.then(|| self.check_button(theme, cx));
+        sidebar::heading(self.title(cx), None, check, theme)
+    }
+
+    fn check_button(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let checking = self.status.read(cx).data.as_ref().is_some_and(|s| s.checking);
+        button("check-updates", if checking { "Checking…" } else { "Check for updates" }, Variant::Outline, Size::Small, theme)
+            .disabled(checking)
+            .when(!checking, |el| el.on_click(cx.listener(|this, _, _, cx| this.check(cx))))
             .into_any_element()
     }
 
@@ -673,7 +697,7 @@ impl LinuxApps {
             .flex()
             .flex_col()
             .gap_5()
-            .child(Self::header(name.to_owned(), Some(count), theme))
+            .children(Self::header(self.owner, name.to_owned(), Some(count), theme, cx))
             .child(div().flex().flex_col().gap_3().children(feature).child(self.grid(&rest, status, theme, cx)))
             .into_any_element()
     }
@@ -687,7 +711,7 @@ impl LinuxApps {
             .flex()
             .flex_col()
             .gap_5()
-            .child(Self::header(collection.title, None, theme))
+            .children(Self::header(self.owner, collection.title, None, theme, cx))
             .child(self.grid(&apps, status, theme, cx))
             .into_any_element()
     }
@@ -838,7 +862,7 @@ impl LinuxApps {
         div()
             .flex()
             .w_full()
-            .map(|el| if narrow { el.justify_end() } else { el.justify_center().pl(px(30.)) })
+            .when(narrow, |el| el.justify_end())
             .child(
                 div()
                     .relative()
@@ -873,19 +897,15 @@ impl LinuxApps {
             1 => Some("1 app".to_owned()),
             n => Some(format!("{n} apps")),
         };
-        let checking = status.checking;
-        let check = button("check-updates", if checking { "Checking…" } else { "Check for updates" }, Variant::Secondary, Size::Small, theme)
-            .disabled(checking)
-            .when(!checking, |el| el.on_click(cx.listener(|this, _, _, cx| this.check(cx))));
-        let mut page = div().flex().flex_col().gap_10().child(
+        let mut page = div().flex().flex_col().gap_10().children(Self::header(self.owner, "Library", detail, theme, cx).map(|header| {
             div()
                 .flex()
                 .items_start()
                 .justify_between()
                 .gap_4()
-                .child(Self::header("Library", detail, theme))
-                .when(!done.is_empty(), |el| el.child(check)),
-        );
+                .child(header)
+                .when(!done.is_empty(), |el| el.child(self.check_button(theme, cx)))
+        }));
         if busy.is_empty() && done.is_empty() {
             return page
                 .child(div().text_color(theme.mist).child("Apps you install show up here."))
@@ -1113,10 +1133,11 @@ impl LinuxApps {
             .flex()
             .flex_col()
             .gap_8()
-            .child(
+            .when(sidebar::line(self.owner, cx).is_some(), |el| el.pt_4())
+            .children(sidebar::line(self.owner, cx).is_none().then(|| {
                 link("back", format!("‹ {back_title}"), theme)
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(back.clone(), cx))),
-            )
+                    .on_click(cx.listener(move |this, _, _, cx| this.go(back.clone(), cx)))
+            }))
             .child(
                 div()
                     .flex()

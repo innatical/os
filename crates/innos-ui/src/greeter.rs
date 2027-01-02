@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::{
     DISPLAY,
+    apps::settings::kit::avatar,
     backdrop::{backdrop, frosted, masthead},
     errors::error_text,
     motion,
@@ -143,27 +144,6 @@ impl Greeter {
         })
         .detach();
     }
-}
-
-fn avatar(name: &str, size: f32, theme: &Theme) -> gpui::Div {
-    let initial: String = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default();
-    div()
-        .size(px(size))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(theme.accent.color)
-        .text_color(gpui::white())
-        .font_family(DISPLAY)
-        .font_weight(FontWeight::EXTRA_BOLD)
-        .text_size(px(size * 0.42))
-        .child(initial)
 }
 
 /// The arrow next to a password field, which slides in once something is typed.

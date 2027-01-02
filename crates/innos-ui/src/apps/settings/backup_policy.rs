@@ -1,10 +1,10 @@
 use api::{ApiError, BackupKeep, BackupPolicy};
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 
-use super::kit::{TEXT, pills};
+use super::kit::{card, item, pills};
 use crate::{
     data::{self, Query},
     errors::error_text,
@@ -44,53 +44,6 @@ const DAILY: [(u16, &str); 4] = [(0, "None"), (7, "7"), (14, "14"), (30, "30")];
 const WEEKLY: [(u16, &str); 4] = [(0, "None"), (4, "4"), (8, "8"), (12, "12")];
 const MONTHLY: [(u16, &str); 4] = [(0, "None"), (3, "3"), (6, "6"), (12, "12")];
 
-pub fn hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
-    div()
-        .text_size(px(14.))
-        .text_color(theme.mist)
-        .child(text.into())
-}
-
-pub fn row(
-    title: &'static str,
-    about: impl Into<SharedString>,
-    control: impl IntoElement,
-    theme: &Theme,
-) -> gpui::Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .gap_x_6()
-        .gap_y_2()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .min_w(px(TEXT))
-                .flex_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(hint(about, theme)),
-        )
-        .child(div().flex_none().mt_1().child(control))
-}
-
-pub fn stacked(
-    title: &'static str,
-    about: impl Into<SharedString>,
-    control: impl IntoElement,
-    theme: &Theme,
-) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-        .child(hint(about, theme))
-        .child(div().flex().mt_2().child(control))
-}
-
 pub fn keep_row(
     id: &'static str,
     label: &'static str,
@@ -98,19 +51,8 @@ pub fn keep_row(
     options: &'static [(u16, &'static str)],
     theme: &Theme,
     pick: impl Fn(u16, &mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_4()
-        .child(
-            div()
-                .w(px(88.))
-                .text_size(px(14.))
-                .text_color(theme.mist)
-                .child(label),
-        )
-        .child(pills(id, value, options, theme, pick))
+) -> AnyElement {
+    item(label, None, pills(id, value, options, theme, pick), theme)
 }
 
 pub fn valid(policy: &BackupPolicy) -> bool {
@@ -191,16 +133,10 @@ impl PolicyEditor {
             let days = rotate_days(picked, 7 - shift);
             let _ = entity.update(cx, |this, cx| this.set(BackupPolicy { days, ..policy }, cx));
         });
-        stacked(
-            "Days",
-            "Backups only start on the days you pick.",
-            chips,
-            theme,
-        )
-        .into_any_element()
+        item("Days", None, chips, theme)
     }
 
-    fn timing(&self, policy: BackupPolicy, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn timing(&self, policy: BackupPolicy, theme: &Theme, cx: &mut Context<Self>) -> [AnyElement; 3] {
         let mut every = Select::new(
             "backup-every",
             EVERY
@@ -248,13 +184,10 @@ impl PolicyEditor {
                 });
             },
         );
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(row(
+        [
+            item(
                 "How often",
-                "Each app pauses for a moment while its data is copied, then carries on where it left off.",
+                None,
                 every.render(
                     theme,
                     move |open, _, cx| {
@@ -273,10 +206,10 @@ impl PolicyEditor {
                     },
                 ),
                 theme,
-            ))
-            .child(row(
+            ),
+            item(
                 "Start time",
-                "Backups start in the window from this time. A quiet time is best.",
+                None,
                 start.render(
                     theme,
                     move |open, _, cx| {
@@ -300,17 +233,12 @@ impl PolicyEditor {
                     },
                 ),
                 theme,
-            ))
-            .child(stacked(
-                "Window",
-                "How long after the start time a backup may begin.",
-                window,
-                theme,
-            ))
-            .into_any_element()
+            ),
+            item("Can start for", None, window, theme),
+        ]
     }
 
-    fn keep(&self, policy: BackupPolicy, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn keep(&self, policy: BackupPolicy, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let entity = cx.entity().downgrade();
         let pick = move |change: fn(BackupKeep, u16) -> BackupKeep| {
             let entity = entity.clone();
@@ -320,55 +248,12 @@ impl PolicyEditor {
             }
         };
         let keep = policy.keep;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Keep"))
-            .child(hint(
-                "The newest backup of each hour, day, week and month is kept, up to these counts.",
-                theme,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .mt_2()
-                    .child(keep_row(
-                        "keep-hourly",
-                        "Hourly",
-                        keep.hourly,
-                        &HOURLY,
-                        theme,
-                        pick(|k, hourly| BackupKeep { hourly, ..k }),
-                    ))
-                    .child(keep_row(
-                        "keep-daily",
-                        "Daily",
-                        keep.daily,
-                        &DAILY,
-                        theme,
-                        pick(|k, daily| BackupKeep { daily, ..k }),
-                    ))
-                    .child(keep_row(
-                        "keep-weekly",
-                        "Weekly",
-                        keep.weekly,
-                        &WEEKLY,
-                        theme,
-                        pick(|k, weekly| BackupKeep { weekly, ..k }),
-                    ))
-                    .child(keep_row(
-                        "keep-monthly",
-                        "Monthly",
-                        keep.monthly,
-                        &MONTHLY,
-                        theme,
-                        pick(|k, monthly| BackupKeep { monthly, ..k }),
-                    )),
-            )
-            .into_any_element()
+        vec![
+            keep_row("keep-hourly", "Hourly", keep.hourly, &HOURLY, theme, pick(|k, hourly| BackupKeep { hourly, ..k })),
+            keep_row("keep-daily", "Daily", keep.daily, &DAILY, theme, pick(|k, daily| BackupKeep { daily, ..k })),
+            keep_row("keep-weekly", "Weekly", keep.weekly, &WEEKLY, theme, pick(|k, weekly| BackupKeep { weekly, ..k })),
+            keep_row("keep-monthly", "Monthly", keep.monthly, &MONTHLY, theme, pick(|k, monthly| BackupKeep { monthly, ..k })),
+        ]
     }
 }
 
@@ -401,44 +286,26 @@ impl Render for PolicyEditor {
                 },
             )
         };
-        let body = div()
+        let automatic = switch("backup-enabled", policy.enabled, pending, &theme).when(!pending, |el| {
+            el.on_click(cx.listener(move |this, _, _, cx| {
+                let enabled = !policy.enabled;
+                this.set(BackupPolicy { enabled, ..policy }, cx)
+            }))
+        });
+        let mut when = vec![item("Automatic backups", None, automatic, &theme)];
+        if policy.enabled {
+            when.extend(self.timing(policy, &theme, cx));
+            when.push(self.days(policy, &theme, cx));
+        }
+        let mut keep = self.keep(policy, &theme, cx);
+        keep.push(item("Rewind databases up to", None, rewind, &theme));
+        div()
             .flex()
             .flex_col()
-            .gap_6()
-            .child(row(
-                "Back up apps automatically",
-                "Every app is backed up on this schedule. Only the parts that changed are stored again.",
-                switch("backup-enabled", policy.enabled, pending, &theme).when(!pending, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.set(
-                            BackupPolicy {
-                                enabled: !policy.enabled,
-                                ..policy
-                            },
-                            cx,
-                        )
-                    }))
-                }),
-                &theme,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .when(!policy.enabled, |el| el.opacity(0.5))
-                    .child(self.timing(policy, &theme, cx))
-                    .child(self.days(policy, &theme, cx))
-                    .child(self.keep(policy, &theme, cx))
-                    .child(stacked(
-                        "Rewind window",
-                        "Databases keep every change for this long, so you can go back to any second.",
-                        rewind,
-                        &theme,
-                    )),
-            )
+            .gap_8()
             .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .children(error.map(|e| problem(e, &theme)));
-        div().child(section("Schedule", None, body))
+            .children(error.map(|e| problem(e, &theme)))
+            .child(section("Schedule", None, card(when, &theme)))
+            .child(section("How many to keep", None, card(keep, &theme)))
     }
 }

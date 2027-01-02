@@ -5,7 +5,7 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::kit::{ask, setting, slider};
+use super::kit::{ask, card, item, quiet, slider};
 use crate::{
     parts::{pending, problem, section},
     theme::Theme,
@@ -87,27 +87,20 @@ impl Render for Pointer {
                 });
             },
         );
-        let ends = |left: &'static str, right: &'static str| {
-            div()
-                .flex()
-                .justify_between()
-                .text_size(px(13.))
-                .text_color(theme.mist)
-                .child(left)
-                .child(right)
-        };
         let speed = div()
             .flex()
-            .flex_col()
-            .gap_2()
-            .max_w(px(480.))
-            .child(speed)
-            .child(ends("Slow", "Fast"));
+            .items_center()
+            .gap_3()
+            .w(px(320.))
+            .max_w_full()
+            .child(quiet("Slow", &theme))
+            .child(div().flex_1().child(speed))
+            .child(quiet("Fast", &theme));
         let mut page = div()
             .flex()
             .flex_col()
             .gap_8()
-            .child(section("Pointer speed", None, speed));
+            .child(card(vec![item("Pointer speed", None, speed, &theme)], &theme));
         if state.touchpad {
             let natural = switch("natural", state.natural, false, &theme).on_click(cx.listener(
                 |this, _, _, cx| {
@@ -133,23 +126,13 @@ impl Render for Pointer {
             page = page.child(section(
                 "Trackpad",
                 None,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_5()
-                    .max_w(px(560.))
-                    .child(setting(
-                        "Natural scrolling",
-                        Some("Content follows your fingers, like on a phone."),
-                        natural,
-                        &theme,
-                    ))
-                    .child(setting(
-                        "Tap to click",
-                        Some("Tap the trackpad instead of pressing it."),
-                        tap,
-                        &theme,
-                    )),
+                card(
+                    vec![
+                        item("Natural scrolling", None, natural, &theme),
+                        item("Tap to click", None, tap, &theme),
+                    ],
+                    &theme,
+                ),
             ));
         }
         page.into_any_element()

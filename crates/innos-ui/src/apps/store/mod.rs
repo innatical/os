@@ -171,12 +171,24 @@ const ROW: f32 = 92.;
 pub fn open(cx: &mut App) -> (AnyView, AnyView) {
     let store = cx.new(Store::new);
     let linux = store.read(cx).linux.clone();
+    sidebar::searches(store.entity_id(), cx);
     let search = cx.new(|cx| {
         cx.observe(&linux, |_, _, cx| cx.notify()).detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         SearchBar { store: store.clone(), linux }
     });
     (store.into(), search.into())
+}
+
+fn headed(back: Option<gpui::Stateful<gpui::Div>>, heading: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap(px(10.))
+        .children(back)
+        .child(div().flex_1().min_w_0().child(heading))
+        .into_any_element()
 }
 
 struct SearchBar {
@@ -186,12 +198,13 @@ struct SearchBar {
 
 impl Render for SearchBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = if self.store.read(cx).desktop(cx) {
+        let search = if self.store.read(cx).desktop(cx) {
             self.linux.update(cx, |linux, cx| linux.search_bar(window, cx))
         } else {
             self.store.update(cx, |store, cx| store.service_search(window, cx))
         };
-        div().flex_1().min_w_0().child(bar)
+        let heading = self.store.update(cx, |store, cx| store.heading(cx));
+        sidebar::search_bar(self.store.entity_id(), || heading, search, cx)
     }
 }
 
@@ -286,6 +299,24 @@ impl Store {
     /// Whether this is a desktop, which has its own apps besides the services for servers.
     fn desktop(&self, cx: &gpui::App) -> bool {
         self.linux_status.read(cx).data.as_ref().is_some_and(|s| s.available)
+    }
+
+    /// The page's title for the window's bar. An app's own page has the one it goes back to.
+    fn heading(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.global::<Theme>();
+        if self.desktop(cx) && !self.servers_tab {
+            return self.linux.update(cx, |linux, cx| linux.heading(&theme, cx));
+        }
+        let back = self.detail.is_some().then(|| {
+            sidebar::back_button(&theme).on_click(cx.listener(|this, _, _, cx| this.leave(cx)))
+        });
+        headed(back, sidebar::heading(self.list_title(cx), None, None, &theme))
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        self.detail = None;
+        sidebar::to_top(cx.entity_id(), cx);
+        cx.notify();
     }
 
     /// A page only a little taller than the window would barely scroll, so any that overflows gets an empty row.
@@ -1416,13 +1447,9 @@ impl Store {
             }
         }
         let backups = self.detail.as_ref().map(|d| d.backups.clone());
-        let back = link("back", format!("‹ {}", self.list_title(cx)), theme).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.detail = None;
-                sidebar::to_top(cx.entity_id(), cx);
-                cx.notify();
-            },
-        ));
+        let back = sidebar::line(cx.entity_id(), cx).is_none().then(|| {
+            link("back", format!("‹ {}", self.list_title(cx)), theme).on_click(cx.listener(|this, _, _, cx| this.leave(cx)))
+        });
         let header = div()
             .flex()
             .items_center()
@@ -1505,9 +1532,10 @@ impl Store {
             .flex()
             .flex_col()
             .gap_8()
+            .when(back.is_none(), |el| el.pt_4())
             .pb_10()
             .max_w(px(768.))
-            .child(div().flex().child(back))
+            .children(back.map(|back| div().flex().child(back)))
             .child(header)
             .child(versions)
             .when(app.home_network, |el| {
@@ -1572,18 +1600,13 @@ impl Render for Store {
         let title = if services { self.service_title(cx) } else { self.linux.read(cx).title(cx) };
         sidebar::retitle(owner, Some(title), cx);
         let narrow = sidebar::stacked(owner, cx);
-        let content = if narrow { width } else { width - sidebar::width(owner, "store", cx) - sidebar::GAP };
-        let (bare, listed) = if services {
-            (open.is_none(), !desktop && open.is_none() && matches!(self.page, Page::Category(_)))
+        let content = if narrow { width } else { width - sidebar::width(owner, "store", cx) - sidebar::APART };
+        let listed = if services {
+            !desktop && open.is_none() && matches!(self.page, Page::Category(_))
         } else {
-            let listed = matches!(page, linux::Page::Category(_) | linux::Page::Collection(_));
-            (listed || page == linux::Page::Discover, listed)
+            matches!(page, linux::Page::Category(_) | linux::Page::Collection(_))
         };
-        self.content = match (bare, narrow) {
-            (true, true) => content,
-            (true, false) => content + sidebar::OUTSET,
-            (false, _) => content - 32.,
-        };
+        self.content = if narrow { content } else { content + sidebar::OUTSET };
         let body = match open {
             Some(app) if services => self.detail_page(&app, &theme, cx),
             _ if !desktop => self.services_page(&theme, cx),
@@ -1603,7 +1626,7 @@ impl Render for Store {
             .flex_col()
             .flex_grow(1.)
             .child(probe)
-            .child(sidebar::split_with(owner, "store", nav, body, !bare, &theme, cx))
+            .child(sidebar::split_with(owner, "store", nav, body, false, &theme, cx))
             .when(tail, |el| el.child(div().h(px(ROW)).flex_none()))
             .into_any_element()
     }

@@ -807,6 +807,10 @@ impl Api {
         self.get(&self.on(server, "/stats/processes")).await
     }
 
+    pub async fn spikes(&self, server: Option<&str>) -> Result<Vec<Spike>> {
+        self.get(&self.on(server, "/stats/spikes")).await
+    }
+
     pub async fn stats(&self, server: Option<&str>, range: StatsRange) -> Result<Stats> {
         self.get(&self.on(server, &format!("/stats?range={}", range.as_str()))).await
     }

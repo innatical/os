@@ -13,9 +13,8 @@ use exports::innos::os::{
     widgets::{self, Size, Widget},
 };
 use innos::os::ui::{
-    Button, Chrome, Editor, Empty, Event, Field, FieldKind, Form, Icon, MenuItem, Node, NodeId,
-    Pane, Row, Search, Section, Size as Gap, Split, Stack, Text, TitleStyle, Tone,
-    Tree,
+    Button, Chrome, Editor, Empty, Event, Field, FieldKind, Form, Icon, Layout, MenuItem, Node,
+    NodeId, Pane, Row, Search, Section, Size as Gap, Split, Stack, Text, TitleStyle, Tone, Tree,
 };
 use store::{Note, UNTITLED, name_of, parent, title_of};
 
@@ -440,6 +439,7 @@ fn screen_with(mut view: View, problem: Option<&str>) -> Result<Screen, String> 
             nodes: b.root(root),
         },
         chrome: Chrome {
+            layout: Layout::Fixed,
             title_style: Some(TitleStyle::Collapsed),
             tint: None,
             accent: Some(ACCENT.into()),

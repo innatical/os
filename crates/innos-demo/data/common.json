@@ -40,7 +40,12 @@
   "/found": { "found": [] },
   "/alerts": { "alerts": [], "unreachable": [] },
   "/account": { "user": "sam", "accounts": [{ "name": "sam", "full_name": "Sam Rivera" }], "suggested": "sam", "has_password": true },
-  "/account/innatical-id": { "linked": false, "cloud": false },
+  "/account/innatical-id": { "linked": false, "cloud": false, "email": null },
+  "/account/sessions": [
+    { "id": "1", "device": "Safari on Mac", "created_at": "@-864000", "seen_at": "@0", "current": true },
+    { "id": "2", "device": "innatical app on iPhone", "created_at": "@-2592000", "seen_at": "@-5400", "current": false },
+    { "id": "3", "device": "Firefox on Linux", "created_at": "@-1036800", "seen_at": "@-262800", "current": false }
+  ],
   "/cloud/account": { "account": null, "sign_in": null },
   "/locked": [],
   "/linux/services": [],

@@ -21,7 +21,10 @@ use gpui::{
 
 use crate::{
     DISPLAY, MONO,
-    apps::sidebar::{self, nav_item, split},
+    apps::{
+        sidebar::{self, nav_item, split},
+        vault::{self, Content, Scrolls},
+    },
     dialog,
     errors::error_text,
     parts::{pending, problem, segment, segments},
@@ -405,6 +408,8 @@ pub struct Deploy {
     /// A deploy to open once its project is on screen.
     reveal: Option<i64>,
     find: Entity<TextInput>,
+    scrolls: Scrolls,
+    found: Scrolls,
 }
 
 impl Deploy {
@@ -430,10 +435,17 @@ impl Deploy {
         let this = cx.entity().downgrade();
         find.update(cx, |f, _| {
             f.on_change(move |_, cx| {
-                let _ = this.update(cx, |_, cx| cx.notify());
+                let _ = this.update(cx, |this, cx| {
+                    this.found.to_top();
+                    cx.notify();
+                });
             })
         });
+        let scrolls = Scrolls::default();
+        sidebar::scrolls_in(owner, &scrolls.page, cx);
         Self {
+            scrolls,
+            found: Scrolls::default(),
             live,
             route: Route::Overview,
             pages,
@@ -486,6 +498,7 @@ impl Deploy {
             if let Some(traffic) = &self.traffic {
                 traffic.update(cx, |page, cx| page.show(false, cx));
             }
+            sidebar::to_top(cx.entity_id(), cx);
         }
         self.route = route;
         cx.notify();
@@ -964,6 +977,7 @@ impl Render for Deploy {
         }
         let nav = self.sidebar(&view, &theme, cx);
         let needle = self.find.read(cx).value().trim().to_lowercase();
+        let scrolls = if needle.is_empty() { &self.scrolls } else { &self.found }.clone();
         let body = if !needle.is_empty() {
             self.found(&needle, &view, &theme, cx)
         } else if self.route == Route::New {
@@ -972,6 +986,7 @@ impl Render for Deploy {
             let crumb = self.crumb(&view, &theme, cx);
             div().flex().flex_col().flex_grow(1.).children(crumb).child(self.body(&view, cx)).into_any_element()
         };
+        let body = vault::page(cx.entity_id(), None, None, Content::Page(body), &scrolls, &theme, cx);
         div()
             .flex()
             .flex_col()

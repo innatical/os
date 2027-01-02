@@ -1,3 +1,4 @@
+mod account;
 pub(crate) mod appearance;
 pub(crate) mod apps;
 pub(crate) mod backups;
@@ -26,22 +27,25 @@ mod roles;
 pub mod bluetooth;
 mod updates;
 
-use api::{ApiError, InnaticalIdLink, Remote, Status};
+use api::{InnaticalIdLink, Status};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
-    apps::sidebar::{self, nav_item, sidebar_heading, split},
+    apps::sidebar::{self, nav_item, sidebar_heading, split_with},
     dialog,
     errors::{error_text, innatical_id_error},
     measure::Width,
     parts::problem,
     session::{Browser, Session, SignOut},
     theme::Theme,
-    widgets::{Size, Variant, button},
+    widgets::{Disable, Size, Variant, button, icon},
 };
+
+/// The widest a page gets, so a row's name and its control stay close together.
+const PAGE: f32 = 880.;
 
 use appearance::appearance;
 use apps::Apps;
@@ -50,6 +54,8 @@ use computer::{Computer, Page};
 use defaults::Defaults;
 use developer::Developer;
 use displays::Displays;
+use account::{SigningIn, id_card, main_button, manage, side_button};
+use kit::{avatar, hero};
 use network::Network;
 use people::People;
 use permissions::Permissions;
@@ -63,6 +69,7 @@ use updates::Updates;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     About,
+    Wifi,
     Network,
     Bluetooth,
     Sound,
@@ -87,63 +94,88 @@ enum Section {
     Developer,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Group {
-    System,
-    Input,
-    Personal,
-    Apps,
-    Advanced,
-}
+type Group = (Option<&'static str>, &'static [Section]);
 
-impl Group {
-    fn label(self) -> &'static str {
+const DESKTOP: &[Group] = &[
+    (None, &[Section::Account, Section::Appearance]),
+    (Some("Connections"), &[Section::Wifi, Section::Bluetooth, Section::Network]),
+    (Some("Device"), &[Section::Sound, Section::Displays, Section::Power, Section::Keyboard, Section::Pointer]),
+    (Some("Apps"), &[Section::Defaults, Section::Permissions]),
+    (Some("System"), &[Section::Updates, Section::People, Section::Time, Section::Developer, Section::About]),
+];
+
+const SERVER: &[Group] = &[
+    (None, &[Section::Account, Section::Appearance]),
+    (Some("Server"), &[Section::Apps, Section::Backups, Section::Servers, Section::Updates]),
+    (Some("Access"), &[Section::People, Section::Cloud, Section::Tailscale, Section::Developer]),
+    (Some("Activity"), &[Section::Alerts, Section::Audit]),
+];
+
+impl Section {
+    fn name(self) -> &'static str {
         match self {
-            Group::System => "System",
-            Group::Input => "Input and time",
-            Group::Personal => "Personal",
-            Group::Apps => "Apps and data",
-            Group::Advanced => "Advanced",
+            Section::About => "About",
+            Section::Wifi => "Wi-Fi",
+            Section::Network => "Network",
+            Section::Bluetooth => "Bluetooth",
+            Section::Sound => "Sound",
+            Section::Displays => "Displays",
+            Section::Power => "Power",
+            Section::Pointer => "Mouse and trackpad",
+            Section::Time => "Date and time",
+            Section::Keyboard => "Keyboard",
+            Section::Defaults => "Default apps",
+            Section::Permissions => "App permissions",
+            Section::Apps => "Services",
+            Section::Servers => "Servers",
+            Section::People => "People",
+            Section::Backups => "Backups",
+            Section::Updates => "Updates",
+            Section::Appearance => "Appearance",
+            Section::Cloud => "innaticalCloud",
+            Section::Tailscale => "Tailscale",
+            Section::Alerts => "Alerts",
+            Section::Audit => "Audit log",
+            Section::Account => "Account",
+            Section::Developer => "Developer",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Section::About => "laptop",
+            Section::Wifi => "wifi",
+            Section::Network => "globe",
+            Section::Bluetooth => "bluetooth",
+            Section::Sound => "volume-high",
+            Section::Displays => "display",
+            Section::Power => "battery-full",
+            Section::Pointer => "computer-mouse",
+            Section::Time => "clock",
+            Section::Keyboard => "keyboard",
+            Section::Defaults => "browser",
+            Section::Permissions => "shield-check",
+            Section::Apps => "cube",
+            Section::Servers => "server",
+            Section::People => "users",
+            Section::Backups => "clock-rotate-left",
+            Section::Updates => "arrows-rotate",
+            Section::Appearance => "palette",
+            Section::Cloud => "cloud",
+            Section::Tailscale => "link",
+            Section::Alerts => "triangle-exclamation",
+            Section::Audit => "list",
+            Section::Account => "circle-user",
+            Section::Developer => "code",
         }
     }
 }
-
-type Entry = (Section, &'static str, &'static str, Group, bool, bool);
-
-const SECTIONS: [Entry; 23] = [
-    (Section::About, "About", "laptop", Group::System, false, true),
-    (Section::Network, "Wi-Fi and network", "wifi", Group::System, false, true),
-    (Section::Bluetooth, "Bluetooth", "bluetooth", Group::System, false, true),
-    (Section::Sound, "Sound", "volume-high", Group::System, false, true),
-    (Section::Displays, "Displays", "display", Group::System, false, true),
-    (Section::Power, "Power", "battery-full", Group::System, false, true),
-    (Section::Updates, "Updates", "arrows-rotate", Group::System, true, false),
-    (Section::Pointer, "Mouse and trackpad", "computer-mouse", Group::Input, false, true),
-    (Section::Keyboard, "Keyboard", "keyboard", Group::Input, true, true),
-    (Section::Time, "Date and time", "clock", Group::Input, false, true),
-    (Section::Account, "Account", "circle-user", Group::Personal, false, false),
-    (Section::Appearance, "Appearance", "palette", Group::Personal, false, false),
-    (Section::People, "People", "users", Group::Personal, true, false),
-    (Section::Apps, "Services", "cube", Group::Apps, true, false),
-    (Section::Defaults, "Default apps", "browser", Group::Apps, false, true),
-    (Section::Permissions, "App permissions", "shield-check", Group::Apps, false, true),
-    (Section::Backups, "Backups", "clock-rotate-left", Group::Apps, true, false),
-    (Section::Servers, "Servers", "server", Group::System, true, false),
-    (Section::Alerts, "Alerts", "triangle-exclamation", Group::System, true, false),
-    (Section::Audit, "Audit log", "list", Group::System, true, false),
-    (Section::Cloud, "innaticalCloud", "cloud", Group::Advanced, true, false),
-    (Section::Tailscale, "Tailscale", "link", Group::Advanced, true, false),
-    (Section::Developer, "Developer", "code", Group::Advanced, true, false),
-];
-
-const DESKTOP_ACCOUNT: Entry = (Section::Cloud, "innaticalID", "cloud", Group::Personal, false, false);
 
 pub struct Settings {
     open: Option<Section>,
     on_desktop: bool,
     status: Option<Status>,
     pro: bool,
-    remote: Option<Result<Remote, ApiError>>,
     pending: bool,
     problem: Option<SharedString>,
     updates: Option<Entity<Updates>>,
@@ -162,6 +194,7 @@ pub struct Settings {
     defaults: Option<Entity<Defaults>>,
     permissions: Option<Entity<Permissions>>,
     account: Option<Entity<cloud::Account>>,
+    signing_in: Option<Entity<SigningIn>>,
     cloud_link: Option<Entity<cloud_link::CloudLink>>,
     innatical_id: Option<InnaticalIdLink>,
     tailscale: Option<Entity<tailscale::Tailscale>>,
@@ -180,7 +213,6 @@ impl Settings {
             on_desktop: crate::compositor::present(cx),
             status: crate::data::query_ref::<crate::data::Status>(cx),
             pro: false,
-            remote: None,
             pending: false,
             problem: match returned {
                 Some(Err(code)) => Some(innatical_id_error(&code).into()),
@@ -202,6 +234,7 @@ impl Settings {
             defaults: None,
             permissions: None,
             account: None,
+            signing_in: None,
             cloud_link: None,
             innatical_id: None,
             tailscale: None,
@@ -229,16 +262,9 @@ impl Settings {
             } else {
                 false
             };
-            let cloud = status.as_ref().is_some_and(|s| s.cloud);
-            let remote = if cloud && admin {
-                Some(api.remote().await)
-            } else {
-                None
-            };
             let _ = this.update(cx, |this, cx| {
                 this.status = status;
                 this.pro = pro;
-                this.remote = remote;
                 this.load_innatical_id(cx);
                 cx.notify();
             });
@@ -246,8 +272,13 @@ impl Settings {
         .detach();
     }
 
-    pub fn show(&mut self, name: &str) {
-        self.open = SECTIONS.iter().find(|entry| entry.1.eq_ignore_ascii_case(name)).map(|entry| entry.0);
+    pub fn show(&mut self, name: &str, cx: &mut Context<Self>) {
+        let mut all = DESKTOP.iter().chain(SERVER).flat_map(|group| group.1.iter().copied());
+        self.open = all.find(|section| section.name().eq_ignore_ascii_case(name));
+        if let Some(section) = self.open {
+            sidebar::show(cx.entity_id(), section.name(), cx);
+        }
+        cx.notify();
     }
 
     fn admin(&self) -> bool {
@@ -276,7 +307,7 @@ impl Settings {
     }
 
     fn server(&self) -> bool {
-        self.status.as_ref().is_none_or(|s| s.server)
+        self.status.as_ref().map_or(!self.on_desktop, |s| s.server)
     }
 
     fn local(&self) -> bool {
@@ -284,7 +315,7 @@ impl Settings {
     }
 
     fn load_innatical_id(&mut self, cx: &mut Context<Self>) {
-        if !self.local() || !cx.has_global::<Browser>() {
+        if !self.local() {
             return;
         }
         let api = cx.global::<Session>().api.clone();
@@ -298,35 +329,45 @@ impl Settings {
         .detach();
     }
 
-    fn shown(&self) -> Vec<&'static Entry> {
-        let server = self.server();
-        let mut shown: Vec<&'static Entry> = SECTIONS
+    fn allowed(&self, section: Section) -> bool {
+        match section {
+            Section::Account | Section::Appearance => true,
+            Section::Keyboard => self.on_desktop && self.admin(),
+            Section::About
+            | Section::Wifi
+            | Section::Network
+            | Section::Bluetooth
+            | Section::Sound
+            | Section::Displays
+            | Section::Power
+            | Section::Pointer
+            | Section::Time
+            | Section::Defaults
+            | Section::Permissions => self.on_desktop,
+            Section::Servers => self.admin() && self.pro,
+            Section::Cloud => self.admin() && (self.cloud() || self.local()),
+            section => self.admin() || self.may_open(section),
+        }
+    }
+
+    fn shown(&self) -> Vec<(Option<&'static str>, Vec<Section>)> {
+        let groups = if self.server() { SERVER } else { DESKTOP };
+        groups
             .iter()
-            .map(|entry| if entry.0 == Section::Cloud && !server { &DESKTOP_ACCOUNT } else { entry })
-            .filter(|(section, _, _, _, admin, desktop_only)| {
-                if (*admin && !self.admin() && !self.may_open(*section)) || (*desktop_only && !self.on_desktop) {
-                    return false;
-                }
-                match section {
-                    Section::Apps | Section::Backups | Section::Tailscale | Section::Alerts | Section::Audit if !server => false,
-                    Section::Servers => server && self.pro,
-                    Section::Cloud => self.cloud() || !server || self.local(),
-                    Section::Account => !self.cloud() || !self.admin() || self.local(),
-                    _ => true,
-                }
-            })
-            .collect();
-        shown.sort_by_key(|entry| match entry.3 {
-            Group::Personal if server => 0,
-            Group::Apps if server => 1,
-            group => group as u8 + 2,
-        });
-        shown
+            .map(|&(name, sections)| (name, sections.iter().copied().filter(|s| self.allowed(*s)).collect::<Vec<_>>()))
+            .filter(|(_, sections)| !sections.is_empty())
+            .collect()
+    }
+
+    fn current(&self, shown: &[(Option<&'static str>, Vec<Section>)]) -> Section {
+        self.open
+            .filter(|open| shown.iter().any(|(_, sections)| sections.contains(open)))
+            .unwrap_or(Section::Appearance)
     }
 
     fn reopen(&mut self, section: Section, cx: &mut Context<Self>) {
         match section {
-            Section::Network => refresh(&self.network, cx, Network::refresh),
+            Section::Wifi | Section::Network => refresh(&self.network, cx, Network::refresh),
             Section::Bluetooth => refresh(&self.bluetooth, cx, bluetooth::Bluetooth::refresh),
             Section::Sound => refresh(&self.sound, cx, Sound::refresh),
             Section::Displays => refresh(&self.displays, cx, Displays::refresh),
@@ -334,11 +375,12 @@ impl Settings {
             Section::Pointer => refresh(&self.pointer, cx, Pointer::refresh),
             Section::Defaults => refresh(&self.defaults, cx, Defaults::refresh),
             Section::Permissions => refresh(&self.permissions, cx, Permissions::refresh),
-            Section::Cloud => {
+            Section::Cloud => refresh(&self.cloud_link, cx, cloud_link::CloudLink::refresh),
+            Section::Account => {
                 refresh(&self.account, cx, cloud::Account::refresh);
-                refresh(&self.cloud_link, cx, cloud_link::CloudLink::refresh);
+                refresh(&self.signing_in, cx, SigningIn::refresh);
+                self.load_innatical_id(cx);
             }
-            Section::Account => self.load_innatical_id(cx),
             Section::Tailscale => refresh(&self.tailscale, cx, tailscale::Tailscale::refresh),
             Section::Alerts => refresh(&self.alerts, cx, alerts::Alerts::refresh),
             Section::Audit => refresh(&self.audit, cx, audit::Audit::refresh),
@@ -360,6 +402,24 @@ impl Settings {
         computer.into_any_element()
     }
 
+    fn network(&mut self, page: network::Page, cx: &mut Context<Self>) -> AnyElement {
+        if self.network.is_none() {
+            let network = cx.new(|cx| Network::new(page, cx));
+            cx.subscribe(&network, |this, _, _: &network::OpenWifi, cx| this.open(Section::Wifi, cx)).detach();
+            self.network = Some(network);
+        }
+        let Some(network) = self.network.clone() else {
+            return div().into_any_element();
+        };
+        network.update(cx, |n, cx| {
+            if n.page != page {
+                n.page = page;
+                cx.notify();
+            }
+        });
+        network.into_any_element()
+    }
+
     fn sign_out(&mut self, unlink: bool, window: &mut Window, cx: &mut Context<Self>) {
         let api = cx.global::<Session>().api.clone();
         let done = cx.try_global::<SignOut>().map(|s| s.0.clone());
@@ -378,59 +438,50 @@ impl Settings {
         .detach();
     }
 
-    fn row(
-        title: impl IntoElement,
-        detail: impl IntoElement,
-        actions: impl IntoElement,
-        theme: &Theme,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .min_w_0()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(theme.mist)
-                            .child(detail),
-                    ),
-            )
-            .child(actions)
+    fn username(&self) -> String {
+        self.status.as_ref().and_then(|s| s.user.as_ref()).map(|u| u.username.clone()).unwrap_or_default()
     }
 
-    fn account(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let name = self
-            .status
-            .as_ref()
-            .and_then(|s| s.user.as_ref())
-            .map(|u| u.username.clone())
-            .unwrap_or_default();
+    fn account(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let name = self.username();
+        let kind = match self.status.as_ref().and_then(|s| s.user.as_ref()).map(|u| u.role.as_str()) {
+            Some("admin") => "Admin",
+            Some("limited") => "Limited",
+            _ => "Standard",
+        };
         let host = cx.global::<Session>().host.clone();
-        let out = button("sign-out", "Sign out", Variant::Ghost, Size::Default, theme)
-            .border_1()
-            .border_color(theme.border)
-            .when(self.pending, |el| el.opacity(0.5))
+        let out = button("sign-out", "Sign out", Variant::Outline, Size::Default, theme)
+            .disabled(self.pending)
             .on_click(cx.listener(|this, _, window, cx| this.sign_out(false, window, cx)));
+        let server = self.server();
+        let detail = if server { format!("{kind} on {host}") } else { kind.to_owned() };
+        let id = if server {
+            self.innatical_id_card(theme, cx)
+        } else {
+            Some(page(&mut self.account, cx, cloud::Account::new))
+        };
+        let known = self.status.is_some();
+        let signing_in = known.then(|| self.signing_in.get_or_insert_with(|| cx.new(|cx| SigningIn::new(server, cx))).clone());
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_8()
             .children(self.problem.clone().map(|p| problem(p, theme)))
-            .child(Self::row(name, format!("Signed in on {host}"), out, theme))
-            .children(self.innatical_id_row(theme, cx))
+            .child(hero(avatar(&name, 64., theme), name, detail, theme).child(out))
+            .children(id)
+            .children(signing_in)
             .into_any_element()
     }
 
     fn cloud_link(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.cloud_link.is_none() {
-            let set_up_with_cloud = !self.local();
-            let link = cx.new(|cx| cloud_link::CloudLink::new(set_up_with_cloud, cx));
+            let leave: Option<cloud_link::Leave> = (!self.local()).then(|| {
+                let this = cx.entity().downgrade();
+                std::rc::Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
+                    let _ = this.update(cx, |this, cx| this.sign_out(true, window, cx));
+                }) as cloud_link::Leave
+            });
+            let link = cx.new(|cx| cloud_link::CloudLink::new(leave, cx));
             cx.subscribe(&link, |this, _, _: &cloud_link::Confirmed, cx| this.load_innatical_id(cx))
                 .detach();
             self.cloud_link = Some(link);
@@ -460,14 +511,15 @@ impl Settings {
         .detach();
     }
 
-    fn innatical_id_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let found = self.innatical_id.filter(|found| found.cloud)?;
+    fn innatical_id_card(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.cloud() && !self.local() {
+            return Some(id_card(self.username(), None, vec![manage(theme)]).into_any_element());
+        }
+        let found = self.innatical_id.clone()?;
         if found.linked {
             let this = cx.entity().downgrade();
-            let unlink = button("innatical-id-unlink", "Unlink", Variant::Ghost, Size::Default, theme)
-                .border_1()
-                .border_color(theme.border)
-                .when(self.pending, |el| el.opacity(0.5))
+            let unlink = side_button("innatical-id-unlink", "Unlink", theme)
+                .disabled(self.pending)
                 .on_click(move |_, _, cx| {
                     let this = this.clone();
                     dialog::confirm(
@@ -480,13 +532,19 @@ impl Settings {
                         cx,
                     );
                 });
-            return Some(
-                Self::row("innaticalID", "Linked. You can sign in here with it or with your password.", unlink, theme)
-                    .into_any_element(),
-            );
+            let email = found.email.unwrap_or_else(|| "Linked".into());
+            return Some(id_card(email, None, vec![manage(theme), unlink.into_any_element()]).into_any_element());
         }
-        let link = button("innatical-id-link", "Link innaticalID", Variant::Primary, Size::Default, theme)
-            .when(self.pending, |el| el.opacity(0.5))
+        if !found.cloud {
+            let start = main_button("innatical-id-cloud", "Set up", theme)
+                .on_click(cx.listener(|this, _, _, cx| this.open(Section::Cloud, cx)));
+            let detail = Some("Connect this server to innaticalCloud first");
+            return self
+                .admin()
+                .then(|| id_card("Not linked", detail, vec![start.into_any_element()]).into_any_element());
+        }
+        let link = main_button("innatical-id-link", "Link", theme)
+            .disabled(self.pending)
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.pending {
                     return;
@@ -512,63 +570,52 @@ impl Settings {
                 })
                 .detach();
             }));
-        Some(
-            Self::row("innaticalID", "Link your innaticalID to sign in here with it too.", link, theme)
-                .into_any_element(),
-        )
+        let detail = Some("Sign in here without a password");
+        Some(id_card("Not linked", detail, vec![link.into_any_element()]).into_any_element())
     }
 
-    fn cloud_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut page = div().flex().flex_col().gap_5();
-        let trouble = self.problem.clone().or_else(|| match &self.remote {
-            Some(Err(error)) => Some(error_text(error).into()),
-            _ => None,
-        });
-        page = page.children(trouble.map(|p| problem(p, theme)));
-        let Some(Ok(remote)) = &self.remote else {
-            return page.into_any_element();
-        };
-        let Some(link) = remote.link.clone() else {
-            return page.into_any_element();
-        };
-        let linked = jiff::Timestamp::from_second(link.linked_at)
-            .map(|t| {
-                t.to_zoned(jiff::tz::TimeZone::system())
-                    .strftime("%b %-d, %Y")
-                    .to_string()
+    fn open(&mut self, section: Section, cx: &mut Context<Self>) {
+        sidebar::show(cx.entity_id(), section.name(), cx);
+        if self.open != Some(section) {
+            self.reopen(section, cx);
+        }
+        self.open = Some(section);
+        self.problem = None;
+        cx.notify();
+    }
+
+    /// The person signed in, above the sections.
+    fn person(&self, current: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let name = self.username();
+        let listing = sidebar::listing(cx.entity_id(), cx);
+        let (current, hover) = (current && !listing, theme.foreground.alpha(0.05));
+        div()
+            .id("person")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .min_w_0()
+            .mb_1()
+            .h(px(52.))
+            .px(px(8.))
+            .rounded_full()
+            .cursor_pointer()
+            .when(current, |el| el.bg(theme.primary.mix_oklch(12.0, theme.panel)))
+            .when(!current, |el| el.hover(move |s| s.bg(hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.open(Section::Account, cx)))
+            .child(avatar(&name, 36., theme))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).child(name))
+                    .child(div().truncate().text_size(px(13.)).line_height(px(16.)).text_color(theme.mist).child("Account")),
+            )
+            .when(listing, |el| {
+                el.child(icon("chevron-right").size_3().mr(px(6.)).flex_none().text_color(theme.mist))
             })
-            .unwrap_or_default();
-        let this = cx.entity().downgrade();
-        let unlink = button("unlink", "Unlink", Variant::Ghost, Size::Small, theme).text_color(theme.mist).on_click(move |_, _, cx| {
-            let this = this.clone();
-            dialog::confirm(
-                "Unlink from innaticalCloud?",
-                "You'll lose this page and have to set up the server again on its own network. Your apps keep running.",
-                "Unlink",
-                move |window, cx| {
-                    let _ = this.update(cx, |this, cx| this.sign_out(true, window, cx));
-                },
-                cx,
-            );
-        });
-        let out = button(
-            "cloud-sign-out",
-            "Sign out",
-            Variant::Ghost,
-            Size::Default,
-            theme,
-        )
-        .border_1()
-        .border_color(theme.border)
-        .on_click(cx.listener(|this, _, window, cx| this.sign_out(false, window, cx)));
-        page.child(Self::row(
-            link.address.clone(),
-            format!("Linked to {} on {linked}", link.account_email),
-            div().flex().gap_2().child(unlink).child(out),
-            theme,
-        ))
-        .child(self.cloud_link(cx))
-        .into_any_element()
+            .into_any_element()
     }
 }
 
@@ -582,41 +629,60 @@ fn refresh<V: 'static>(slot: &Option<Entity<V>>, cx: &mut Context<Settings>, run
     }
 }
 
+/// Settings at `route`, and the name of its page for the window's bar.
+pub fn open(route: &str, cx: &mut App) -> (AnyView, AnyView) {
+    let settings = cx.new(Settings::new);
+    if !route.is_empty() {
+        settings.update(cx, |settings, cx| settings.show(route, cx));
+    }
+    let bar = cx.new(|cx| {
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        Bar(settings.clone())
+    });
+    (settings.into(), bar.into())
+}
+
+struct Bar(Entity<Settings>);
+
+impl Render for Bar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lined = sidebar::line(self.0.entity_id(), cx).is_some();
+        let settings = self.0.read(cx);
+        let name = settings.current(&settings.shown()).name();
+        div().flex_1().min_w_0().when(lined, |el| el.child(sidebar::heading(name, None, None, cx.global::<Theme>())))
+    }
+}
+
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let shown = self.shown();
-        let open = self
-            .open
-            .filter(|o| shown.iter().any(|e| e.0 == *o))
-            .or(shown.first().map(|e| e.0));
+        let open = Some(self.current(&shown));
         let mut nav = Vec::new();
-        let mut group = None;
-        for &&(section, name, glyph, in_group, ..) in &shown {
-            if group != Some(in_group) {
-                nav.push(sidebar_heading(in_group.label(), group.is_none(), &theme));
-                group = Some(in_group);
+        for (group, sections) in &shown {
+            if let Some(group) = group {
+                nav.push(sidebar_heading(group, false, &theme));
             }
-            nav.push(
-                nav_item(cx.entity_id(), name, glyph, open == Some(section), &theme, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        sidebar::show(cx.entity_id(), name, cx);
-                        if this.open != Some(section) {
-                            this.reopen(section, cx);
-                        }
-                        this.open = Some(section);
-                        this.problem = None;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
+            for &section in sections {
+                let current = open == Some(section);
+                if section == Section::Account {
+                    nav.push(self.person(current, &theme, cx));
+                    continue;
+                }
+                nav.push(
+                    nav_item(cx.entity_id(), section.name(), section.glyph(), current, &theme, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| this.open(section, cx)))
+                        .into_any_element(),
+                );
+            }
         }
         let body = match open {
             None => div().into_any_element(),
             Some(Section::About) => self.computer(Page::About, cx),
             Some(Section::Time) => self.computer(Page::Time, cx),
             Some(Section::Keyboard) => self.computer(Page::Keyboard, cx),
-            Some(Section::Network) => page(&mut self.network, cx, Network::new),
+            Some(Section::Wifi) => self.network(network::Page::Wifi, cx),
+            Some(Section::Network) => self.network(network::Page::Network, cx),
             Some(Section::Bluetooth) => page(&mut self.bluetooth, cx, bluetooth::Bluetooth::new),
             Some(Section::Sound) => page(&mut self.sound, cx, Sound::new),
             Some(Section::Displays) => page(&mut self.displays, cx, Displays::new),
@@ -626,9 +692,7 @@ impl Render for Settings {
             Some(Section::Permissions) => page(&mut self.permissions, cx, Permissions::new),
             Some(Section::Appearance) => appearance(self.width.get() + 40.0, &theme, cx),
             Some(Section::Account) => self.account(&theme, cx),
-            Some(Section::Cloud) if !self.server() => page(&mut self.account, cx, cloud::Account::new),
-            Some(Section::Cloud) if self.local() => self.cloud_link(cx),
-            Some(Section::Cloud) => self.cloud_page(&theme, cx),
+            Some(Section::Cloud) => self.cloud_link(cx),
             Some(Section::Tailscale) => page(&mut self.tailscale, cx, tailscale::Tailscale::new),
             Some(Section::Alerts) => page(&mut self.alerts, cx, alerts::Alerts::new),
             Some(Section::Audit) => page(&mut self.audit, cx, audit::Audit::new),
@@ -663,12 +727,14 @@ impl Render for Settings {
                 .clone()
                 .into_any_element(),
         };
+        let lined = sidebar::line(cx.entity_id(), cx).is_some();
+        let body = div().w_full().max_w(px(PAGE)).when(!lined, |el| el.mx_auto()).child(body).into_any_element();
         div()
             .relative()
             .flex()
             .flex_col()
             .flex_grow(1.)
             .child(self.width.probe(cx.entity_id()))
-            .child(split(cx.entity_id(), "settings", nav, body, &theme, cx))
+            .child(split_with(cx.entity_id(), "settings", nav, body, false, &theme, cx))
     }
 }

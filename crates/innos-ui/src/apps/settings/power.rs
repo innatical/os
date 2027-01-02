@@ -2,34 +2,24 @@ use std::time::Duration;
 
 use api::{ApiError, Battery, Power as State};
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::kit::notice;
+use super::kit::{card, nothing};
 use crate::{
     dialog,
     errors::error_text,
-    parts::{display, meter, pending, problem, section, tabular},
+    parts::{display, meter, pending, problem, tabular},
     session::Session,
     theme::Theme,
-    widgets::{Size, Variant, button, icon},
+    widgets::icon,
 };
 
-const ACTIONS: [(&str, &str, &str, &str); 3] = [
-    ("sleep", "Sleep", "", ""),
-    (
-        "restart",
-        "Restart",
-        "Restart this computer?",
-        "Open apps will close.",
-    ),
-    (
-        "shut_down",
-        "Shut down",
-        "Shut down this computer?",
-        "Open apps will close.",
-    ),
+const ACTIONS: [(&str, &str, &str, &str, &str); 3] = [
+    ("sleep", "Sleep", "moon", "", ""),
+    ("restart", "Restart", "rotate-right", "Restart this computer?", "Open apps will close."),
+    ("shut_down", "Shut down", "power-off", "Shut down this computer?", "Open apps will close."),
 ];
 
 pub struct Power {
@@ -120,13 +110,14 @@ impl Power {
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .max_w(px(480.))
+            .gap_4()
+            .p_4()
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_4()
+                    .gap_x_4()
                     .child(
                         icon(battery_glyph(percent, charging))
                             .size(px(28.))
@@ -161,23 +152,33 @@ impl Render for Power {
             None => page = page.child(pending("power-loading", "Checking power…", &theme)),
             Some(Err(error)) => page = page.child(problem(error_text(error), &theme)),
             Some(Ok(state)) if state.batteries.is_empty() => {
-                page = page.child(notice("plug", "This computer runs on wall power.", &theme));
+                page = page.child(nothing("plug", "Plugged in, no battery", &theme));
             }
             Some(Ok(state)) => {
-                let mut batteries = div().flex().flex_col().gap_6();
-                for battery in &state.batteries {
-                    batteries = batteries.child(Self::battery(battery, &theme));
-                }
-                page = page.child(section("Battery", None, batteries));
+                let batteries = state.batteries.iter().map(|battery| Self::battery(battery, &theme)).collect();
+                page = page.child(card(batteries, &theme));
             }
         }
-        let mut actions = div().flex().flex_wrap().gap_2();
-        for (action, label, title, description) in ACTIONS {
+        let hover = theme.card_hover;
+        let mut actions = div().flex().flex_wrap().gap_3();
+        for (action, label, glyph, title, description) in ACTIONS {
             let this = cx.entity().downgrade();
             actions = actions.child(
-                button(action, label, Variant::Ghost, Size::Default, &theme)
-                    .border_1()
-                    .border_color(theme.border)
+                div()
+                    .id(action)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .items_center()
+                    .gap_2()
+                    .py_4()
+                    .rounded(px(16.))
+                    .bg(theme.card)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(icon(glyph).size_5().text_color(theme.foreground))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
                     .on_click(move |_, _, cx| {
                         if title.is_empty() {
                             let _ = this.update(cx, |this, cx| this.act(action, cx));
@@ -196,7 +197,6 @@ impl Render for Power {
                     }),
             );
         }
-        page.child(section("Turn off or restart", None, actions))
-            .into_any_element()
+        page.child(actions).into_any_element()
     }
 }

@@ -9,12 +9,12 @@ use innos_desktop_protocol::layout::{Rect, settle, snap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::kit::{ask, pills, setting, slider};
+use super::kit::{ask, card, item, pills, quiet, slider};
 use crate::{
-    parts::{pending, problem},
+    parts::{pending, problem, section},
     select::Select,
     theme::Theme,
-    widgets::{Size, Variant, button, icon, switch},
+    widgets::{Size, Variant, button, switch},
 };
 
 const SCALES: [(u32, &str); 6] = [
@@ -283,6 +283,9 @@ impl Displays {
         let Some(display) = self.displays().iter().find(|d| d.name == name) else { return };
         let start = (display.x, display.y);
         self.highlight(&name, cx);
+        if self.displays().len() < 2 {
+            return;
+        }
         self.drag = Some(Drag { name, from, start, at: start, moved: false, fit });
         cx.notify();
     }
@@ -454,32 +457,14 @@ impl Displays {
             .into_any_element()
     }
 
-    fn hdr(&self, index: usize, display: &Display, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let on = display.hdr?;
+    fn hdr(&self, index: usize, display: &Display, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(on) = display.hdr else { return Vec::new() };
         let name = display.name.clone();
         let toggle_name = name.clone();
         let toggle = switch(gpui::ElementId::Name(format!("hdr-{name}").into()), on, false, theme).on_click(cx.listener(
             move |this, _, _, cx| this.set(toggle_name.clone(), json!({ "hdr": !on }), cx),
         ));
-        let row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_size(px(15.)).child("HDR"))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(theme.mist)
-                            .child("Games and videos made for HDR show brighter highlights and richer color."),
-                    ),
-            )
-            .child(toggle);
+        let mut rows = vec![item("HDR", None, toggle, theme)];
         let white = (on && index < WHITE_SLIDERS.len()).then(|| {
             let (low, high) = SDR_WHITES;
             let value = (display.sdr_white.clamp(low, high) - low) as f32 / (high - low) as f32;
@@ -499,23 +484,10 @@ impl Displays {
                     }
                 });
             });
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_size(px(14.)).text_color(theme.mist).child("Brightness of everything else"))
-                .child(track)
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_size(px(13.))
-                        .text_color(theme.mist)
-                        .child("Dimmer")
-                        .child("Brighter"),
-                )
+            item("Brightness of everything else", None, div().w(px(280.)).max_w_full().child(track), theme)
         });
-        Some(div().flex().flex_col().gap_4().child(row).children(white).into_any_element())
+        rows.extend(white);
+        rows
     }
 
     fn card(&self, index: usize, display: &Display, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -592,7 +564,7 @@ impl Displays {
                         .flex()
                         .gap_2()
                         .child(
-                            button("revert", "Go back", Variant::Ghost, Size::Small, theme)
+                            button("revert", "Go back", Variant::Outline, Size::Small, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
                         )
                         .child(
@@ -605,68 +577,28 @@ impl Displays {
                         ),
                 )
         });
-        let label =
-            |text: &'static str| div().text_size(px(14.)).text_color(theme.mist).child(text);
         let several = self.displays().len() > 1;
         let primary = display.primary;
         let main_name = name.clone();
         let main = several.then(|| {
-            setting(
+            item(
                 "Main display",
-                Some("The top bar and dock show here, and new windows open here."),
+                None,
                 switch(gpui::ElementId::Name(format!("main-{name}").into()), primary, primary, theme).when(!primary, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| this.make_primary(main_name.clone(), cx)))
                 }),
                 theme,
             )
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .p_5()
-            .rounded_2xl()
-            .bg(theme.card)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        icon(if display.builtin { "laptop" } else { "display" })
-                            .size_5()
-                            .text_color(theme.primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(display.title()),
-                    )
-                    .when(!display.builtin, |el| {
-                        el.child(div().text_color(theme.mist).child(display.name.clone()))
-                    }),
-            )
-            .children(trial)
-            .children(main)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label("Resolution"))
-                    .child(select),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label("Size of text and apps"))
-                    .child(div().flex().child(scales)),
-            )
-            .children(self.hdr(index, display, theme, window, cx))
-            .into_any_element()
+        let mut rows = vec![
+            item("Resolution", None, select, theme),
+            item("Size of text and apps", None, scales, theme),
+        ];
+        rows.extend(self.hdr(index, display, theme, window, cx));
+        rows.extend(main);
+        let port = (!display.builtin).then(|| quiet(display.name.clone(), theme).into_any_element());
+        let body = div().flex().flex_col().gap_3().children(trial).child(card(rows, theme));
+        section(display.title(), port, body).into_any_element()
     }
 }
 
@@ -684,27 +616,29 @@ impl Render for Displays {
             .and_then(|name| displays.iter().position(|d| d.name == *name))
             .or_else(|| displays.iter().position(|d| d.primary))
             .unwrap_or(0);
-        let arrangement = (displays.len() > 1).then(|| {
+        let arrangement = displays.get(chosen).map(|shown| {
             div()
-                .flex()
-                .flex_col()
-                .gap_3()
+                .relative()
                 .p_4()
-                .rounded_2xl()
+                .rounded(px(16.))
                 .bg(theme.card)
-                .child(self.arrangement(&displays, &displays[chosen].name, &theme, cx))
-                .child(
-                    div()
-                        .px_1()
-                        .text_size(px(13.))
-                        .text_color(theme.mist)
-                        .child("Drag displays to match how they sit on your desk. Point at one to light up its edges."),
-                )
+                .child(self.arrangement(&displays, &shown.name, &theme, cx))
+                .when(displays.len() > 1, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_4()
+                            .bottom_2()
+                            .text_size(px(13.))
+                            .text_color(theme.mist)
+                            .child("Drag to arrange"),
+                    )
+                })
         });
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_8()
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .children(arrangement)
             .children(displays.get(chosen).map(|d| self.card(chosen, d, &theme, window, cx)))

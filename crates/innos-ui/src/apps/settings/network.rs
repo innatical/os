@@ -1,20 +1,33 @@
 use api::{ApiError, NetworkStatus as State};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px,
 };
 
-use super::kit::{notice, setting};
+use super::kit::{GREEN, action, badge, card, dot, fitted, hero, item, line, named, nothing, quiet};
 use crate::{
+    color::Color,
     errors::error_text,
-    parts::{pending, problem, section},
+    parts::{pending, problem},
     session::Session,
     theme::Theme,
-    widgets::{Size, TextInput, Variant, button, icon, icon_button, switch},
+    widgets::{Disable, Size, TextInput, Variant, button, icon, icon_button, switch},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Wifi,
+    Network,
+}
+
+/// The Wi-Fi row was picked in the list of connections.
+pub struct OpenWifi;
+
+impl EventEmitter<OpenWifi> for Network {}
+
 pub struct Network {
+    pub page: Page,
     state: Option<Result<State, ApiError>>,
     chosen: Option<String>,
     joining: Option<String>,
@@ -23,7 +36,7 @@ pub struct Network {
 }
 
 impl Network {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(page: Page, cx: &mut Context<Self>) -> Self {
         crate::sync::on(&["network"], cx, |this, cx| this.refresh(cx));
         let password = cx.new(|cx| TextInput::new(cx).placeholder("Password").secret());
         cx.observe(&password, |_, _, cx| cx.notify()).detach();
@@ -34,6 +47,7 @@ impl Network {
             });
         });
         let mut this = Self {
+            page,
             state: None,
             chosen: None,
             joining: None,
@@ -131,17 +145,16 @@ impl Network {
         }
     }
 
-    fn networks(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn networks(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if state.networks.is_empty() {
-            return pending("wifi-scanning", "Looking for networks…", theme);
+            return vec![line().child(pending("wifi-scanning", "Looking for networks…", theme)).into_any_element()];
         }
         let hover = theme.hover;
-        let mut list = div().flex().flex_col().gap_1().max_w(px(560.));
-        for network in &state.networks {
+        let mut list = Vec::new();
+        for (i, network) in state.networks.iter().enumerate() {
             let ssid = network.ssid.clone();
             let chosen = self.chosen.as_deref() == Some(ssid.as_str());
             let joining = self.joining.as_deref() == Some(ssid.as_str());
-            let strength = 0.35 + 0.65 * (network.signal.min(100) as f32 / 100.0);
             let (pick_ssid, secure, known) = (ssid.clone(), network.secure, network.known);
             let status = if joining {
                 Some("Connecting…")
@@ -152,15 +165,7 @@ impl Network {
             };
             let forget = network.known.then(|| {
                 let gone = ssid.clone();
-                button(
-                    SharedString::from(format!("forget-{ssid}")),
-                    "Forget",
-                    Variant::Ghost,
-                    Size::Small,
-                    theme,
-                )
-                .text_color(theme.mist)
-                .on_click(cx.listener(move |this, _, _, cx| {
+                action(SharedString::from(format!("forget-{ssid}")), "Forget", theme).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     let ssid = gone.clone();
                     this.act(cx, async move |api| {
@@ -169,15 +174,9 @@ impl Network {
                     });
                 }))
             });
-            let row = div()
-                .id(SharedString::from(format!("wifi-{ssid}")))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .rounded(px(12.))
-                .when(network.connected, |el| el.bg(theme.primary.alpha(0.12)))
+            let last = i + 1 == state.networks.len() && (!chosen || joining);
+            let row = fitted(line().id(SharedString::from(format!("wifi-{ssid}"))), false, last)
+                .flex_nowrap()
                 .when(!network.connected, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.bg(hover))
@@ -185,41 +184,129 @@ impl Network {
                             this.pick(pick_ssid.clone(), secure, known, cx)
                         }))
                 })
+                .child(bars(network.signal as f32, network.connected, theme))
                 .child(
-                    icon("wifi")
-                        .size_4()
-                        .flex_none()
-                        .text_color(theme.foreground)
-                        .opacity(strength),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(ssid.clone()))
-                .children(
-                    network
-                        .secure
-                        .then(|| icon("lock").size(px(12.)).text_color(theme.mist)),
-                )
-                .children(status.map(|s| div().text_size(px(14.)).text_color(theme.mist).child(s)))
-                .children(forget);
-            list = list.child(row);
-            if chosen && !joining {
-                let ready = self.password.read(cx).value().len() >= 8;
-                list = list.child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px_3()
-                        .pb_2()
-                        .child(div().flex_1().child(self.password.clone()))
-                        .child(
-                            button("join", "Join", Variant::Primary, Size::Default, theme)
-                                .when(!ready, |el| el.opacity(0.5))
-                                .on_click(cx.listener(|this, _, _, cx| this.join_chosen(cx))),
+                        .child(div().truncate().font_weight(FontWeight::MEDIUM).child(ssid.clone()))
+                        .children(
+                            network
+                                .secure
+                                .then(|| icon("lock").size(px(12.)).flex_none().text_color(theme.mist)),
                         ),
-                );
-            }
+                )
+                .children(status.map(|s| quiet(s, theme)))
+                .children(forget);
+            let password = (chosen && !joining).then(|| {
+                let ready = self.password.read(cx).value().len() >= 8;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pb_3()
+                    .child(div().flex_1().child(self.password.clone()))
+                    .child(
+                        button("join", "Join", Variant::Primary, Size::Default, theme)
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.join_chosen(cx))),
+                    )
+            });
+            list.push(div().child(row).children(password).into_any_element());
         }
-        list.into_any_element()
+        list
+    }
+
+    fn wifi(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        if !state.wifi.present {
+            return nothing("wifi-slash", "This computer doesn't have Wi-Fi", theme);
+        }
+        let on = state.wifi.enabled;
+        let address = state.connection.as_ref().filter(|c| c.kind != "ethernet").and_then(|c| c.address.as_ref());
+        let top = match state.networks.iter().find(|network| on && network.connected) {
+            Some(network) => hero(badge("wifi", 64., theme), network.ssid.clone(), connected(address), theme),
+            None => {
+                let text = if on { "Not connected" } else { "Off" };
+                hero(badge(if on { "wifi" } else { "wifi-slash" }, 64., theme), "Wi-Fi", text, theme)
+            }
+        };
+        let toggle = switch("wifi-power", on, false, theme).on_click(cx.listener(move |this, _, _, cx| {
+            this.act(cx, async move |api| {
+                api.set_wifi(!on).await?;
+                Ok(())
+            });
+        }));
+        let scan = icon_button("wifi-scan", "arrows-rotate", theme)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+        let control = div().flex().items_center().gap_2().children(on.then_some(scan)).child(toggle);
+        let mut rows = vec![item("Wi-Fi", None, control, theme)];
+        if on {
+            rows.extend(self.networks(state, theme, cx));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_8()
+            .child(top)
+            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .child(card(rows, theme))
+    }
+
+    fn connections(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let top = match &state.connection {
+            Some(connection) => hero(
+                badge(if connection.kind == "ethernet" { "ethernet" } else { "wifi" }, 64., theme),
+                connection.name.clone(),
+                connected(connection.address.as_ref()),
+                theme,
+            ),
+            None => hero(badge("globe", 64., theme), "Offline", "Not connected to the internet", theme),
+        };
+        let off = theme.foreground.alpha(0.25);
+        let mut rows = Vec::new();
+        if state.wifi.present {
+            let joined = state.networks.iter().find(|network| state.wifi.enabled && network.connected);
+            let (color, text) = match joined {
+                Some(network) => (Color::hex(GREEN), network.ssid.clone()),
+                None if state.wifi.enabled => (off, "Not connected".to_owned()),
+                None => (off, "Off".to_owned()),
+            };
+            let hover = theme.hover;
+            rows.push(
+                fitted(line().id("open-wifi"), true, state.wired.is_empty())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenWifi)))
+                    .child(icon("wifi").size_4().flex_none().text_color(theme.mist))
+                    .child(named("Wi-Fi", Some(text.into()), theme))
+                    .child(dot(color))
+                    .child(icon("chevron-right").size(px(13.)).flex_none().text_color(theme.mist))
+                    .into_any_element(),
+            );
+        }
+        for device in &state.wired {
+            let name = match state.wired.len() {
+                1 => "Ethernet".to_owned(),
+                _ => format!("Ethernet ({})", device.device),
+            };
+            let (color, text) = match (device.connected, &device.address) {
+                (true, address) => (Color::hex(GREEN), connected(address.as_ref())),
+                (false, _) => (off, "Unplugged".to_owned()),
+            };
+            rows.push(
+                line()
+                    .child(icon("ethernet").size_4().flex_none().text_color(theme.mist))
+                    .child(named(name, Some(text.into()), theme))
+                    .child(dot(color))
+                    .when(state.wifi.present, |el| el.child(div().w(px(13.)).flex_none()))
+                    .into_any_element(),
+            );
+        }
+        div().flex().flex_col().gap_8().child(top).when(!rows.is_empty(), |el| el.child(card(rows, theme)))
     }
 }
 
@@ -232,115 +319,32 @@ impl Render for Network {
             Some(Ok(state)) => state.clone(),
         };
         if !state.managed {
-            return notice(
-                "wifi-slash",
-                "Network settings aren't available on this computer.",
-                &theme,
-            )
-            .into_any_element();
+            return nothing("wifi-slash", "Network settings aren't available on this computer", &theme).into_any_element();
         }
-        let connection = match &state.connection {
-            Some(connection) => div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(48.))
-                        .rounded(px(14.))
-                        .bg(theme.primary.alpha(0.15))
-                        .child(
-                            icon(if connection.kind == "ethernet" {
-                                "ethernet"
-                            } else {
-                                "wifi"
-                            })
-                            .size(px(20.))
-                            .text_color(theme.primary),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(connection.name.clone()),
-                        )
-                        .child(div().text_size(px(14.)).text_color(theme.mist).child(
-                            match &connection.address {
-                                Some(address) => format!("Connected, {address}"),
-                                None => "Connected".to_owned(),
-                            },
-                        )),
-                )
-                .into_any_element(),
-            None => {
-                notice("wifi-slash", "Not connected to the internet.", &theme).into_any_element()
-            }
+        let page = match self.page {
+            Page::Wifi => self.wifi(&state, &theme, cx),
+            Page::Network => self.connections(&state, &theme, cx),
         };
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_8()
-            .child(connection)
-            .children(self.problem.clone().map(|p| problem(p, &theme)));
-        if state.wifi.present {
-            let on = state.wifi.enabled;
-            let toggle = switch("wifi-power", on, false, &theme).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.act(cx, async move |api| {
-                        api.set_wifi(!on).await?;
-                        Ok(())
-                    });
-                },
-            ));
-            let scan = icon_button("wifi-scan", "arrows-rotate", &theme)
-                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
-            let mut wifi = div().flex().flex_col().gap_4().child(
-                div()
-                    .max_w(px(560.))
-                    .child(setting("Wi-Fi", None, toggle, &theme)),
-            );
-            if on {
-                wifi = wifi.child(self.networks(&state, &theme, cx));
-            }
-            page = page.child(section("Wi-Fi", on.then(|| scan.into_any_element()), wifi));
-        }
-        if !state.wired.is_empty() {
-            let mut wired = div().flex().flex_col().gap_3().max_w(px(560.));
-            for device in &state.wired {
-                let detail = match (device.connected, &device.address) {
-                    (true, Some(address)) => format!("Connected, {address}"),
-                    (true, None) => "Connected".to_owned(),
-                    (false, _) => "Cable unplugged".to_owned(),
-                };
-                wired = wired.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(icon("ethernet").size_4().text_color(if device.connected {
-                            theme.primary
-                        } else {
-                            theme.mist
-                        }))
-                        .child(div().flex_1().child(device.device.clone()))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .text_color(theme.mist)
-                                .child(detail),
-                        ),
-                );
-            }
-            page = page.child(section("Ethernet", None, wired));
-        }
         page.into_any_element()
     }
+}
+
+fn connected(address: Option<&String>) -> String {
+    match address {
+        Some(address) => format!("Connected, {address}"),
+        None => "Connected".to_owned(),
+    }
+}
+
+/// How strong a network's signal is, out of four bars.
+fn bars(signal: f32, connected: bool, theme: &Theme) -> impl IntoElement {
+    let lit = (signal / 25.).ceil().clamp(1., 4.) as usize;
+    let on = if connected { theme.primary } else { theme.foreground };
+    div().flex().flex_none().items_end().gap(px(2.)).children((0..4).map(|n| {
+        div()
+            .w(px(3.))
+            .h(px(5. + n as f32 * 3.5))
+            .rounded(px(1.5))
+            .bg(if n < lit { on } else { theme.foreground.alpha(0.2) })
+    }))
 }

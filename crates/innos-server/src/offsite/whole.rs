@@ -278,20 +278,25 @@ async fn bring_people(server: &Node, saved: &Saved) -> Result<Option<String>> {
     let now = server.cluster.local_rows().await?;
     let (changes, moved) = saved.changes(&now, server.vaults.wrap_copied(&saved.keys)?);
     let pool = server.vaults.pool();
-    type Session = (Vec<u8>, String, i64, Option<Vec<u8>>);
-    let sessions: Vec<Session> = sqlx::query_as("SELECT token_hash, user_id, expires_at, media_hash FROM sessions")
+    type Session = (Vec<u8>, String, i64, Option<Vec<u8>>, Option<String>, Option<i64>);
+    let sessions: Vec<Session> = sqlx::query_as("SELECT token_hash, user_id, expires_at, media_hash, device, created_at FROM sessions")
         .fetch_all(pool)
         .await?;
     server.cluster.bring_rows(changes).await?;
-    for (token, user, expires, media) in sessions {
+    for (token, user, expires, media, device, created) in sessions {
         let Some(user) = moved.get(&user) else {
             continue;
         };
-        sqlx::query("INSERT OR IGNORE INTO sessions (token_hash, user_id, expires_at, media_hash) VALUES ($1, $2, $3, $4)")
+        sqlx::query(
+            "INSERT OR IGNORE INTO sessions (token_hash, user_id, expires_at, media_hash, device, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
             .bind(token)
             .bind(user)
             .bind(expires)
             .bind(media)
+            .bind(device)
+            .bind(created)
             .execute(pool)
             .await?;
     }

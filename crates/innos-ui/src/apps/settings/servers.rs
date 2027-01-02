@@ -2,41 +2,30 @@ use std::{collections::BTreeMap, time::Duration};
 
 use api::{ApiError, Cluster, ClusterServer, ClusterState, ServerLabels, Staying};
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 
+use super::kit::{GREEN, RED, TEXT, action, badge, card, copy, dot, hero, item, line, mono, more, quiet};
 use crate::{
     MONO,
     color::Color,
     dialog,
     errors::error_text,
-    parts::problem,
+    menu,
+    parts::{meter, problem, section, tabular},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon},
 };
+
+const SETUP: &str = "sudo inn os setup";
 
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
     div()
         .text_size(px(14.))
         .text_color(theme.mist)
         .child(text.into())
-}
-
-fn heading(title: impl Into<SharedString>, note: impl IntoElement) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
-        )
-        .child(note)
 }
 
 pub(crate) fn tag(text: &'static str, theme: &Theme) -> impl IntoElement {
@@ -64,6 +53,16 @@ fn input(cx: &mut Context<Servers>, placeholder: &'static str, mono: bool) -> En
     field
 }
 
+#[derive(Clone)]
+enum Work {
+    Primary(Option<String>),
+    Witness(String, bool),
+    Empty(String, bool),
+    Remove(String),
+    Leave,
+    Recover,
+}
+
 pub struct Servers {
     state: Option<Result<ClusterState, ApiError>>,
     staying: BTreeMap<String, Vec<Staying>>,
@@ -77,7 +76,6 @@ pub struct Servers {
     zone: Entity<TextInput>,
     labels: Entity<TextInput>,
     labelling: Option<String>,
-    copied: bool,
     pending: bool,
     problem: Option<SharedString>,
     _poll: Task<()>,
@@ -91,7 +89,7 @@ fn written(labels: &BTreeMap<String, String>) -> String {
 fn left(staying: &[Staying], theme: &Theme) -> gpui::Div {
     let lines = staying.iter().map(|s| hint(format!("{}: {}", s.service, s.why), theme));
     let title = match staying.is_empty() {
-        true => "It's empty, so you can turn it off or remove it.",
+        true => "Empty, safe to turn off or remove",
         false => "Still on it:",
     };
     div().flex().flex_col().gap_1().px_4().pb_4().child(hint(title, theme)).children(lines)
@@ -147,7 +145,6 @@ impl Servers {
             zone: input(cx, "Zone, like garage", false),
             labels: input(cx, "Labels, like ssd=true, rack=2", false),
             labelling: None,
-            copied: false,
             pending: false,
             problem: None,
             _poll: poll,
@@ -186,7 +183,33 @@ impl Servers {
         .detach();
     }
 
-    fn text(&self, field: &Entity<TextInput>, cx: &gpui::App) -> String {
+    fn change(&mut self, work: Work, cx: &mut Context<Self>) {
+        let leaving = matches!(work, Work::Leave);
+        self.run(
+            cx,
+            async move |api| {
+                match work {
+                    Work::Primary(id) => api.set_primary(id.as_deref()).await,
+                    Work::Witness(id, on) => api.set_witness(&id, on).await,
+                    Work::Empty(id, on) => api.set_server_empty(&id, on).await,
+                    Work::Leave => api.leave_cluster().await,
+                    Work::Recover => api.recover_cluster().await,
+                    Work::Remove(id) => {
+                        api.remove_cluster_server(&id).await?;
+                        api.cluster().await
+                    }
+                }
+                .map(Some)
+            },
+            move |_, cx| {
+                if leaving {
+                    crate::data::reset(cx);
+                }
+            },
+        );
+    }
+
+    fn text(&self, field: &Entity<TextInput>, cx: &App) -> String {
         field.read(cx).value().trim().to_owned()
     }
 
@@ -200,7 +223,6 @@ impl Servers {
             };
             let _ = this.update(cx, |this, cx| {
                 this.token = Some(token.map(|t| t.token));
-                this.copied = false;
                 cx.notify();
             });
         })
@@ -209,82 +231,154 @@ impl Servers {
 
     fn start(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let can_join = !self.text(&self.join, cx).is_empty() && !self.pending;
+        let create = button("start-cluster", "Start a cluster", Variant::Primary, Size::Default, theme)
+            .disabled(self.pending)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let name = this.text(&this.name, cx);
+                this.run(cx, async move |api| api.create_cluster(&name).await.map(Some), |_, _| {});
+            }));
+        let label = if self.pending { "Joining…" } else { "Join" };
+        let join = button("join-cluster", label, Variant::Outline, Size::Default, theme)
+            .disabled(!can_join)
+            .when(can_join, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    let token = this.text(&this.join, cx);
+                    this.run(cx, async move |api| api.join_cluster(&token).await.map(Some), |_, _| {});
+                }))
+            });
+        let field = |input: &Entity<TextInput>| div().flex_1().min_w(px(200.)).child(input.clone());
         div()
             .flex()
             .flex_col()
-            .gap_10()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(heading("Start a cluster", hint("Link this server with others so they work as one. The cluster keeps running if one of them goes down.", theme)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(div().flex_1().min_w(px(200.)).max_w(px(320.)).child(self.name.clone()))
-                            .child(button("start-cluster", "Start a cluster", Variant::Primary, Size::Large, theme).disabled(self.pending).on_click(cx.listener(|this, _, _, cx| {
-                                let name = this.text(&this.name, cx);
-                                this.run(cx, async move |api| api.create_cluster(&name).await.map(Some), |_, _| {});
-                            }))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(heading("Join a cluster", hint("Paste the join token from Settings › Servers on a server that's already in the cluster.", theme)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(div().flex_1().min_w(px(200.)).max_w(px(448.)).child(self.join.clone()))
-                            .child(
-                                button("join-cluster", if self.pending { "Joining…" } else { "Join" }, Variant::Outline, Size::Large, theme)
-                                    .disabled(!can_join)
-                                    .when(can_join, |el| {
-                                        el.on_click(cx.listener(|this, _, _, cx| {
-                                            let token = this.text(&this.join, cx);
-                                            this.run(cx, async move |api| api.join_cluster(&token).await.map(Some), |_, _| {});
-                                        }))
-                                    }),
-                            ),
-                    ),
-            )
+            .gap_8()
+            .child(hero(badge("server", 64., theme), "One server", "Link more so they keep each other running", theme))
             .children(self.problem.clone().map(|p| problem(p, theme)))
+            .child(section(
+                "Start a cluster",
+                None,
+                card(vec![line().gap_x_2().child(field(&self.name)).child(create).into_any_element()], theme),
+            ))
+            .child(section(
+                "Join one with its token",
+                None,
+                card(vec![line().gap_x_2().child(field(&self.join)).child(join).into_any_element()], theme),
+            ))
             .into_any_element()
     }
 
-    fn row(
-        &self,
-        server: &ClusterServer,
-        alone: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let busy = self.pending;
-        let guarded = server.primary && server.health == "up" && !alone;
-        let dot = match server.health.as_str() {
-            "up" => Color::hex(0x10b981),
-            "down" => Color::hex(0xef4444),
+    fn edit_labels(&mut self, server: &ClusterServer, cx: &mut Context<Self>) {
+        self.labelling = Some(server.id.clone());
+        self.problem = None;
+        let set = server.set.clone();
+        self.zone.update(cx, |f, cx| f.set_value(set.zone.unwrap_or_default(), cx));
+        self.labels.update(cx, |f, cx| f.set_value(written(&set.labels), cx));
+        cx.notify();
+    }
+
+    fn actions(this: &WeakEntity<Self>, server: &ClusterServer, alone: bool) -> Vec<menu::Item> {
+        let (name, id) = (&server.name, &server.id);
+        let mut items = vec![menu::item("Labels and zone", {
+            let (this, server) = (this.clone(), server.clone());
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.edit_labels(&server, cx));
+            }
+        })];
+        let change = |label: &'static str, title: String, text: &'static str, work: Work| {
+            let this = this.clone();
+            menu::item(label, move |_, cx| {
+                let (this, work) = (this.clone(), work.clone());
+                let run = move |_: &mut Window, cx: &mut App| {
+                    let work = work.clone();
+                    let _ = this.update(cx, |this, cx| this.change(work, cx));
+                };
+                dialog::confirm(title.clone(), text, label, run, cx);
+            })
+        };
+        if !alone {
+            items.push(if server.primary {
+                change(
+                    "Unset primary",
+                    format!("Stop preferring {name}?"),
+                    "Every server becomes equal. Nothing moves until the leader goes offline, and this server can be removed.",
+                    Work::Primary(None),
+                )
+            } else if server.witness {
+                change(
+                    "Let it run services",
+                    format!("Let {name} run services?"),
+                    "It keeps voting and can run services, databases and backup copies again.",
+                    Work::Witness(id.clone(), false),
+                )
+            } else {
+                let (this, id) = (this.clone(), id.clone());
+                menu::item("Make primary", move |_, cx| {
+                    let work = Work::Primary(Some(id.clone()));
+                    let _ = this.update(cx, |this, cx| this.change(work, cx));
+                })
+            });
+            if !server.primary && !server.witness {
+                items.push(change(
+                    "Make witness",
+                    format!("Make {name} a witness?"),
+                    "It only votes on who takes over. Its services, databases and backup copies move to the other servers.",
+                    Work::Witness(id.clone(), true),
+                ));
+            }
+            if !server.witness {
+                items.push(if server.empty {
+                    change(
+                        "Use again",
+                        format!("Let {name} run services again?"),
+                        "New copies can start on it. What moved away stays where it is until something changes.",
+                        Work::Empty(id.clone(), false),
+                    )
+                } else {
+                    change(
+                        "Empty",
+                        format!("Move everything off {name}?"),
+                        "Its services, databases and jobs move to the other servers. What's set to run on it stays, and so does anything that doesn't fit elsewhere.",
+                        Work::Empty(id.clone(), true),
+                    )
+                });
+            }
+        }
+        if server.primary && server.health == "up" && !alone {
+            return items;
+        }
+        items.push(menu::Item::Separator);
+        let gone = if server.me {
+            let text = if alone {
+                "This is the only server, so the cluster ends. This server keeps its services, files, people and Cloud address."
+            } else {
+                "This server runs on its own again. It keeps its services and files, but stops sharing settings and no longer answers the cluster's Cloud address."
+            };
+            change("Leave", "Leave the cluster?".into(), text, Work::Leave)
+        } else {
+            let text = if server.primary {
+                "This is your primary, and it's offline. The cluster picks a new leader and stops preferring one. It runs on its own if it comes back. To add it back, run the join command on it."
+            } else {
+                "It stops sharing the cluster's settings and Cloud address, and runs on its own with its services and files. To add it back, run the join command on it."
+            };
+            change("Remove", format!("Remove {name}?"), text, Work::Remove(id.clone()))
+        };
+        items.push(gone.destructive());
+        items
+    }
+
+    fn row(&self, server: &ClusterServer, alone: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let light = match server.health.as_str() {
+            "up" => Color::hex(GREEN),
+            "down" => Color::hex(RED),
             _ => theme.foreground.alpha(0.3),
         };
-        let health = match server.health.as_str() {
-            "up" => "Online",
-            "down" => "Offline",
-            _ => "Unknown",
-        };
-        let mut name = div().flex().min_w_0().items_center().gap_2().child(
+        let mut name = div().flex().flex_wrap().min_w_0().items_center().gap_2().child(
             div()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .child(server.name.clone()),
         );
         for (on, text) in [
+            (server.health == "down", "Offline"),
             (server.primary, "Primary"),
             (server.witness, "Witness"),
             (server.me, "This server"),
@@ -297,357 +391,173 @@ impl Servers {
             }
         }
         let details = [
-            server.about.zone.clone().map(|zone| format!("Zone {zone}")),
+            server.about.zone.clone(),
             server.arch.clone(),
             Some(written(&server.about.labels)).filter(|labels| !labels.is_empty()),
-            server.disk.map(|disk| format!("Disk {}% full", disk.used_percent())),
         ];
-        let labelling = self.labelling.as_ref() == Some(&server.id);
-        let about = div()
-            .flex()
-            .flex_1()
-            .min_w(px(260.))
-            .items_center()
-            .gap_3()
-            .child(div().size(px(10.)).flex_none().rounded_full().bg(dot))
+        let disk = server.disk.map(|disk| {
+            let full = disk.used_percent();
+            let id = SharedString::from(format!("disk-{}", server.id));
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(icon("hard-drive").size(px(14.)).text_color(theme.mist))
+                .child(div().w(px(80.)).child(meter(id, full as f64, 6., theme)))
+                .child(quiet(format!("{full}%"), theme).w(px(36.)).text_right().font_features(tabular()))
+        });
+        let (this, shown) = (cx.entity().downgrade(), server.clone());
+        let staying = self.staying.get(&server.id).filter(|_| server.empty);
+        let row = line()
+            .gap_x_3()
+            .child(dot(light))
             .child(
-                div().min_w_0().flex_1().child(name).child(
+                div().flex_1().min_w(px(TEXT)).child(name).child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_x_3()
                         .text_size(px(14.))
                         .text_color(theme.mist)
-                        .child(health)
                         .child(div().font_family(MONO).child(server.address.clone()))
                         .children(details.into_iter().flatten().map(|text| div().child(text))),
                 ),
-            );
-        let this = cx.entity().downgrade();
-        let id = server.id.clone();
-        let mut row = div().flex().flex_wrap().items_center().gap_3().child(
-            button(SharedString::from(format!("labels-{id}")), "Labels", Variant::Ghost, Size::Small, theme)
-                .text_color(theme.mist)
-                .on_click(cx.listener({
-                    let (id, set) = (id.clone(), server.set.clone());
-                    move |this, _, _, cx| {
-                        if this.labelling.take().as_ref() != Some(&id) {
-                            this.labelling = Some(id.clone());
-                            this.problem = None;
-                            this.zone.update(cx, |f, cx| f.set_value(set.zone.clone().unwrap_or_default(), cx));
-                            this.labels.update(cx, |f, cx| f.set_value(written(&set.labels), cx));
-                        }
-                        cx.notify();
-                    }
-                })),
-        );
-        if !alone {
-            row = row.child(if server.primary {
-                let this = this.clone();
-                dialog::confirm_button(
-                    format!("unset-{id}"),
-                    "Unset primary",
-                    format!("Stop preferring {}?", server.name),
-                    "Every server becomes equal. Leadership and the Cloud address stay where they are until the leader goes offline, new services install on the server you pick, and this server can be removed.",
-                    busy,
-                    theme,
-                    move |cx| {
-                        let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.set_primary(None).await.map(Some), |_, _| {}));
-                    },
-                )
-            } else if server.witness {
-                let this = this.clone();
-                let id = id.clone();
-                dialog::confirm_button(
-                    format!("unwitness-{id}"),
-                    "Run services",
-                    format!("Let {} run services?", server.name),
-                    "It keeps voting and can run services, databases and backup copies again.",
-                    busy,
-                    theme,
-                    move |cx| {
-                        let id = id.clone();
-                        let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.set_witness(&id, false).await.map(Some), |_, _| {}));
-                    },
-                )
-            } else {
-                let id = id.clone();
-                button(SharedString::from(format!("primary-{id}")), "Make primary", Variant::Ghost, Size::Small, theme)
-                    .text_color(theme.mist)
-                    .disabled(busy)
-                    .when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            let id = id.clone();
-                            this.run(cx, async move |api| api.set_primary(Some(&id)).await.map(Some), |_, _| {});
-                        }))
-                    })
-                    .into_any_element()
-            });
-            if !server.primary && !server.witness {
-                let this = this.clone();
-                let id = id.clone();
-                row = row.child(dialog::confirm_button(
-                    format!("witness-{id}"),
-                    "Make witness",
-                    format!("Make {} a witness?", server.name),
-                    "It keeps voting, so the cluster can still decide who takes over when another server goes offline, but it stops running services, databases and backup copies. They move to the other servers. Use this for a small server that only breaks ties.",
-                    busy,
-                    theme,
-                    move |cx| {
-                        let id = id.clone();
-                        let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.set_witness(&id, true).await.map(Some), |_, _| {}));
-                    },
-                ));
-            }
-        }
-        if !alone && !server.witness {
-            let this = this.clone();
-            let (id, empty) = (id.clone(), !server.empty);
-            let (label, title, description) = if empty {
-                (
-                    "Empty",
-                    format!("Move everything off {}?", server.name),
-                    "Its services, databases and jobs move to the other servers, and nothing new starts on it. Services that are set to run on it stay, and so does anything that doesn't fit elsewhere. Do this before you work on the server or remove it.",
-                )
-            } else {
-                (
-                    "Use again",
-                    format!("Let {} run services again?", server.name),
-                    "New copies can start on it. What moved away stays where it is until something changes.",
-                )
-            };
-            row = row.child(dialog::confirm_button(format!("empty-{id}"), label, title, description, busy, theme, move |cx| {
-                let id = id.clone();
-                let _ = this.update(cx, |this, cx| {
-                    this.run(cx, async move |api| api.set_server_empty(&id, empty).await.map(Some), |_, _| {})
-                });
-            }));
-        }
-        if !guarded {
-            row = row.child(if server.me {
-                let description = if alone {
-                    "This is the only server, so the cluster ends. This server keeps its services, files, people and Cloud address."
-                } else {
-                    "This server runs on its own again. It keeps its services and files, but stops sharing settings and no longer answers the cluster's Cloud address."
-                };
-                dialog::confirm_button("leave", "Leave", "Leave the cluster?", description, busy, theme, move |cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.run(cx, async move |api| api.leave_cluster().await.map(Some), |_, cx| {
-                            crate::data::reset(cx);
-                        })
-                    });
-                })
-            } else {
-                let description = if server.primary {
-                    "This is your primary, and it's offline. The cluster picks a new leader and stops preferring one. It runs on its own if it comes back. To add it back, run the join command on it."
-                } else {
-                    "It stops sharing the cluster's settings and Cloud address, and runs on its own with its services and files. To add it back, run the join command on it."
-                };
-                dialog::confirm_button(format!("remove-{id}"), "Remove", format!("Remove {}?", server.name), description, busy, theme, move |cx| {
-                    let id = id.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        this.run(
-                            cx,
-                            async move |api| {
-                                api.remove_cluster_server(&id).await?;
-                                api.cluster().await.map(Some)
-                            },
-                            |_, _| {},
-                        )
-                    });
-                })
-            });
-        }
-        let staying = self.staying.get(&server.id).filter(|_| server.empty);
+            )
+            .children(disk)
+            .child(more(format!("server-{}", server.id), theme, move |_| Self::actions(&this, &shown, alone)));
         div()
-            .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1().px_4().py_3().child(about).child(row))
+            .child(row)
             .children(staying.map(|staying| left(staying, theme)))
-            .when(labelling, |el| el.child(self.label_editor(server, theme, cx)))
+            .when(self.labelling.as_ref() == Some(&server.id), |el| el.child(self.label_editor(server, theme, cx)))
             .into_any_element()
     }
 
-    fn label_editor(
-        &self,
-        server: &ClusterServer,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn label_editor(&self, server: &ClusterServer, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let id = server.id.clone();
+        let cancel = button("cancel-labels", "Cancel", Variant::Outline, Size::Default, theme).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.labelling = None;
+                cx.notify();
+            },
+        ));
+        let save = button("save-labels", "Save", Variant::Primary, Size::Default, theme)
+            .disabled(self.pending)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let zone = Some(this.text(&this.zone, cx)).filter(|zone| !zone.is_empty());
+                let labels = read_labels(&this.text(&this.labels, cx));
+                let (id, set) = (id.clone(), ServerLabels { zone, labels });
+                this.run(
+                    cx,
+                    async move |api| api.set_server_labels(&id, &set).await.map(Some),
+                    |this, _| this.labelling = None,
+                );
+            }));
         div()
             .flex()
-            .flex_col()
-            .gap_3()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
             .px_4()
             .pb_4()
-            .child(hint("Services can ask for a zone or a label to choose where they run, and copies are spread over the zones. A zone is whatever tends to fail together, like a building or a room.", theme))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(div().w(px(200.)).child(self.zone.clone()))
-                    .child(div().flex_1().min_w(px(200.)).max_w(px(448.)).child(self.labels.clone()))
-                    .child(
-                        button("save-labels", "Save", Variant::Primary, Size::Large, theme)
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let zone = Some(this.text(&this.zone, cx)).filter(|zone| !zone.is_empty());
-                                let labels = read_labels(&this.text(&this.labels, cx));
-                                let (id, set) = (id.clone(), ServerLabels { zone, labels });
-                                this.run(
-                                    cx,
-                                    async move |api| api.set_server_labels(&id, &set).await.map(Some),
-                                    |this, _| this.labelling = None,
-                                );
-                            })),
-                    ),
-            )
-            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .child(div().w(px(200.)).child(self.zone.clone()))
+            .child(div().flex_1().min_w(px(200.)).child(self.labels.clone()))
+            .child(cancel)
+            .child(save)
     }
 
     fn add_server(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let ready = !self.text(&self.address, cx).is_empty()
             && !self.text(&self.code, cx).is_empty()
             && !self.pending;
-        let mut join = div().flex().flex_col().gap_3().child(
-            div()
-                .id("show-join")
-                .text_size(px(14.))
-                .text_color(theme.mist)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_join = !this.show_join;
-                    if this.show_join && this.token.is_none() {
-                        this.load_token(false, cx);
-                    }
-                    cx.notify();
+        let label = if self.pending { "Adding…" } else { "Add" };
+        let add = button("add-server", label, Variant::Primary, Size::Default, theme)
+            .disabled(!ready)
+            .when(ready, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    let (address, code) = (this.text(&this.address, cx), this.text(&this.code, cx));
+                    let shown = address.clone();
+                    this.added = None;
+                    this.run(
+                        cx,
+                        async move |api| api.add_cluster_server(&address, &code).await.map(Some),
+                        move |this, cx| {
+                            this.added = Some(shown);
+                            this.address.update(cx, |f, cx| f.clear(cx));
+                            this.code.update(cx, |f, cx| f.clear(cx));
+                        },
+                    );
                 }))
-                .child("Can't reach it from here? Run a command on it instead"),
+            });
+        let step = |number: &'static str, text: &'static str| {
+            div()
+                .flex()
+                .flex_none()
+                .w(px(190.))
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .size(px(22.))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme.primary.alpha(0.15))
+                        .text_color(theme.primary)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(number),
+                )
+                .child(div().font_weight(FontWeight::MEDIUM).child(text))
+        };
+        let toggle = action("show-join", if self.show_join { "Hide" } else { "Use a command" }, theme).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.show_join = !this.show_join;
+                if this.show_join && this.token.is_none() {
+                    this.load_token(false, cx);
+                }
+                cx.notify();
+            }),
         );
+        let mut rows = vec![
+            line()
+                .gap_x_2()
+                .child(step("1", "Run this on it"))
+                .child(mono(SETUP, theme))
+                .child(copy("copy-setup", "Copy", SETUP, theme, cx))
+                .into_any_element(),
+            line()
+                .gap_x_2()
+                .child(step("2", "Enter what it shows"))
+                .child(div().flex_1().min_w(px(150.)).child(self.address.clone()))
+                .child(div().flex_1().min_w(px(200.)).child(self.code.clone()))
+                .child(add)
+                .into_any_element(),
+            item("Can't reach it from here?", None, toggle, theme),
+        ];
         if self.show_join {
             match &self.token {
                 Some(Ok(token)) => {
                     let command = format!("sudo innos join {token}");
-                    let copy = command.clone();
-                    join = join.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .bg(theme.foreground.alpha(0.05))
-                                    .font_family(MONO)
-                                    .text_size(px(14.))
-                                    .child(command),
-                            )
-                            .child(
-                                button("copy-join", "", Variant::Outline, Size::Default, theme)
-                                    .child(icon("copy").size(px(14.)).text_color(theme.foreground))
-                                    .child(if self.copied { "Copied" } else { "Copy" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ));
-                                        this.copied = true;
-                                        cx.notify();
-                                    })),
-                            ),
+                    let renew = action("rotate-token", "New token", theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_token(true, cx)));
+                    rows.push(
+                        line()
+                            .gap_x_2()
+                            .child(mono(command.clone(), theme))
+                            .child(copy("copy-join", "Copy", command, theme, cx))
+                            .child(renew)
+                            .into_any_element(),
                     );
                 }
-                Some(Err(error)) => join = join.child(problem(error_text(error), theme)),
+                Some(Err(error)) => rows.push(line().child(problem(error_text(error), theme)).into_any_element()),
                 None => {}
             }
-            join = join.child(
-                div().flex().child(
-                    button(
-                        "rotate-token",
-                        "Make a new token",
-                        Variant::Ghost,
-                        Size::Default,
-                        theme,
-                    )
-                    .text_color(theme.mist)
-                    .on_click(cx.listener(|this, _, _, cx| this.load_token(true, cx))),
-                ),
-            );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading(
-                "Add a server",
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_1()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child(div().max_w_full().child("Install innaticalOS on it, then run"))
-                    .child(
-                        div()
-                            .font_family(MONO)
-                            .text_color(theme.foreground)
-                            .child("sudo inn os setup"),
-                    )
-                    .child(div().max_w_full().child("there and enter its address and code here.")),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(div().w(px(224.)).child(self.address.clone()))
-                    .child(div().w(px(224.)).child(self.code.clone()))
-                    .child(
-                        button(
-                            "add-server",
-                            if self.pending {
-                                "Adding…"
-                            } else {
-                                "Add server"
-                            },
-                            Variant::Primary,
-                            Size::Large,
-                            theme,
-                        )
-                        .disabled(!ready)
-                        .when(ready, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                let (address, code) =
-                                    (this.text(&this.address, cx), this.text(&this.code, cx));
-                                let shown = address.clone();
-                                this.added = None;
-                                this.run(
-                                    cx,
-                                    async move |api| {
-                                        api.add_cluster_server(&address, &code).await.map(Some)
-                                    },
-                                    move |this, cx| {
-                                        this.added = Some(shown);
-                                        this.address.update(cx, |f, cx| f.clear(cx));
-                                        this.code.update(cx, |f, cx| f.clear(cx));
-                                    },
-                                );
-                            }))
-                        }),
-                    ),
-            )
-            .children(self.problem.clone().filter(|_| self.labelling.is_none()).map(|p| problem(p, theme)))
-            .children(self.added.clone().map(|address| {
-                div().text_size(px(14.)).child(format!(
-                    "Added {address}. It shows up in the list as it connects."
-                ))
-            }))
-            .child(join)
-            .into_any_element()
+        let added = self.added.clone().map(|address| quiet(format!("Added {address}"), theme).into_any_element());
+        section("Add a server", added, card(rows, theme)).into_any_element()
     }
 
     fn members(&self, cluster: &Cluster, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -660,88 +570,45 @@ impl Servers {
         let leaderless = !cluster.servers.iter().any(|s| s.leader);
         let tolerance = voters.saturating_sub(1) / 2;
         let stuck = leaderless || down > tolerance;
-        let mut summary = if voters == 1 {
-            "One server decides for the cluster. Add two more so it keeps running if one goes down."
-                .to_owned()
-        } else {
-            format!(
-                "{voters} servers vote on changes, so the cluster keeps running with {tolerance} of them offline."
-            )
+        let (all, up) = (cluster.servers.len(), cluster.servers.iter().filter(|s| s.health == "up").count());
+        let summary = match tolerance.saturating_sub(down) {
+            _ if all == 1 => "Add two more so it keeps running when one goes offline".to_owned(),
+            _ if stuck => format!("{up} of {all} online"),
+            0 => format!("{up} of {all} online, none can go offline"),
+            spare => format!("{up} of {all} online, {spare} can go offline"),
         };
-        if leaderless {
-            summary.push_str(" Right now there's no leader, because too few voting servers can be reached, so changes are paused.");
-        } else if stuck {
-            summary.push_str(" Too many are offline right now, so changes are paused.");
-        }
-        let alone = cluster.servers.len() == 1;
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1));
-        for (i, server) in cluster.servers.iter().enumerate() {
-            list = list.child(
-                div()
-                    .when(i > 0, |el| {
-                        el.border_t_1().border_color(theme.foreground.alpha(0.1))
-                    })
-                    .child(self.row(server, alone, theme, cx)),
-            );
-        }
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading(
-                if cluster.name.is_empty() {
-                    "Cluster".to_owned()
-                } else {
-                    cluster.name.clone()
-                },
-                hint(summary, theme),
-            ))
-            .child(list);
-        if stuck {
+        let alone = all == 1;
+        let rows = cluster.servers.iter().map(|server| self.row(server, alone, theme, cx)).collect();
+        let name = if cluster.name.is_empty() { "Cluster".to_owned() } else { cluster.name.clone() };
+        let recover = stuck.then(|| {
             let this = cx.entity().downgrade();
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .p_4()
-                    .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.foreground.alpha(0.1))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("Servers gone for good?"))
-                            .child(hint("If the offline servers won't come back, carry on with just this server. It keeps the cluster's people and settings.", theme)),
-                    )
-                    .child(dialog::confirm_button(
-                        "recover",
-                        "Recover with only this server",
-                        "Recover with only this server?",
-                        "Only do this if the offline servers are gone for good. If one comes back, it sees the cluster carried on without it and runs on its own, keeping its services and files. You can add it again with the join command.",
-                        self.pending,
-                        theme,
-                        move |cx| {
-                            let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.recover_cluster().await.map(Some), |_, _| {}));
-                        },
-                    )),
-            );
-        }
+            let only = action("recover", "Use only this server", theme).disabled(self.pending).on_click(move |_, _, cx| {
+                let this = this.clone();
+                dialog::confirm(
+                    "Recover with only this server?",
+                    "Only do this if the offline servers are gone for good. If one comes back, it sees the cluster carried on without it and runs on its own, keeping its services and files. You can add it again with the join command.",
+                    "Recover",
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| this.change(Work::Recover, cx));
+                    },
+                    cx,
+                );
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(problem("Too few servers can be reached, so changes are paused.", theme))
+                .child(card(vec![item("Are the offline servers gone for good?", None, only, theme)], theme))
+        });
         div()
             .flex()
             .flex_col()
-            .gap_10()
-            .child(section)
+            .gap_8()
+            .child(hero(badge("server", 64., theme), name, summary, theme))
+            .children(self.problem.clone().map(|p| problem(p, theme)))
+            .children(recover)
+            .child(card(rows, theme))
             .child(self.add_server(theme, cx))
             .into_any_element()
     }

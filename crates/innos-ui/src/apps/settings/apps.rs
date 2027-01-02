@@ -8,6 +8,7 @@ use gpui::{
 };
 use serde_json::json;
 
+use super::kit::{AMBER, GREEN, action, card, dot, line, more, named, nothing, quiet};
 use crate::{
     color::Color,
     data::{self, Query},
@@ -17,19 +18,20 @@ use crate::{
     launch::installed_look,
     errors::error_text,
     jobs::{job_problem, spinner, step_text},
-    parts::{problem, tabular},
+    menu,
+    parts::{problem, section, tabular},
     select::Select,
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, TextInput, Variant, button, checkbox, icon, icon_button},
+    widgets::{Disable, Size, TextInput, Variant, button, checkbox},
 };
 
 const EXAMPLE: &str = "services:\n  web:\n    image: nginx\n    ports:\n      - \"8080:80\"";
 
 fn status(status: &str) -> (&'static str, Option<Color>) {
     match status {
-        "running" => ("Running", Some(Color::hex(0x10b981))),
-        "partial" => ("Partly running", Some(Color::hex(0xf59e0b))),
+        "running" => ("Running", Some(Color::hex(GREEN))),
+        "partial" => ("Partly running", Some(Color::hex(AMBER))),
         "stopped" => ("Stopped", None),
         _ => ("Not running", None),
     }
@@ -217,7 +219,7 @@ impl Render for AccessDialog {
                     .child(label("Web port"))
                     .child(self.port_input.clone())
                     .child(hint(
-                        "It uses the server's own network. Enter the port its web page is on.",
+                        "The port its web page is on.",
                         &theme,
                     )),
             );
@@ -300,7 +302,7 @@ impl Render for AccessDialog {
             body = body.child(choice(
                 "embed",
                 "Open in a window",
-                Some("Show it on the desktop instead of a new tab. Some services don't work this way."),
+                Some("Some services only work in a new tab."),
                 self.embed,
                 &theme,
                 flip(cx, |this| &mut this.embed),
@@ -381,7 +383,7 @@ impl Render for MoveDialog {
         dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Move {}", self.app.name),
-                "It stops while its data is copied, then starts on the other server. The copy here is removed once it's running there.",
+                "It's away while its data is copied.",
                 &theme,
             ))
             .child(div().flex().flex_col().gap_2().child(label("To")).child(select.render(
@@ -548,170 +550,80 @@ impl Render for AppRow {
             .clone()
             .unwrap_or_default();
         let up = app.status == "running";
-        let (text, dot) = status(&app.status);
-
-        let mut meta = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x_3()
-            .gap_y_1()
-            .text_size(px(14.))
-            .text_color(theme.mist)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(if busy {
-                        spinner(
-                            SharedString::from(format!("ring-{}", app.name)),
-                            14.,
-                            theme.primary,
-                        )
-                        .into_any_element()
-                    } else {
-                        div()
-                            .size_2()
-                            .rounded_full()
-                            .bg(dot.unwrap_or(theme.mist))
-                            .into_any_element()
-                    })
-                    .child(div().font_features(tabular()).child(match (&job, busy) {
-                        (Some(job), true) => step_text(job),
-                        _ => text.to_owned(),
-                    })),
-            );
-        if let Some(version) = &app.version {
-            meta = meta.child(format!("Version {version}"));
-        }
-        if app.port.is_some() && app.public {
-            meta = meta.child("Open to anyone");
-        }
-        if app.local {
-            meta = meta.child("On your home network");
-        }
+        let (text, color) = status(&app.status);
+        let id = |what: &str| SharedString::from(format!("{what}-{}", app.name));
+        let state = match (&job, busy) {
+            (Some(job), true) => doing(id("ring"), step_text(job), &theme),
+            _ => state_of(text, color, &theme),
+        };
+        let mut about: Vec<String> = app.version.iter().cloned().collect();
+        about.extend(app.server_name.as_ref().map(|name| format!("on {name}")));
+        about.extend((app.port.is_some() && app.public).then(|| "open to anyone".to_owned()));
+        about.extend(app.local.then(|| "on your home network".to_owned()));
 
         let (shown, look) = installed_look(&app.name, cx);
-        let id = |what: &str| SharedString::from(format!("{what}-{}", app.name));
-        let mut actions = div()
-            .flex()
-            .gap_1()
-            .child(
-                button(id("toggle"), "", Variant::Ghost, Size::Default, &theme)
-                    .disabled(pending)
-                    .child(
-                        icon(if up { "stop" } else { "play" })
-                            .size(px(14.))
-                            .text_color(theme.foreground),
-                    )
-                    .child(if up { "Stop" } else { "Start" })
-                    .when(!pending, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.act(if up { "stop" } else { "start" }, cx)
-                        }))
-                    }),
-            )
-            .child({
-                let off = pending || app.status == "not_created";
-                button(id("restart"), "", Variant::Ghost, Size::Default, &theme)
-                    .disabled(off)
-                    .child(
-                        icon("rotate-right")
-                            .size(px(14.))
-                            .text_color(theme.foreground),
-                    )
-                    .child("Restart")
-                    .when(!off, |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| this.act("restart", cx)))
-                    })
-            })
-            .child({
-                let off = pending || address.is_none();
-                let address = address.clone().unwrap_or_default();
-                icon_button(id("access"), "globe", &theme)
-                    .disabled(off)
-                    .when(!off, |el| {
-                        el.on_click(
-                            cx.listener(move |this, _, _, cx| this.access(address.clone(), cx)),
-                        )
-                    })
+        let toggle = action(id("toggle"), if up { "Stop" } else { "Start" }, &theme)
+            .disabled(pending)
+            .when(!pending, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| this.act(if up { "stop" } else { "start" }, cx)))
             });
-        if servers.len() > 1 && app.server.is_some() {
-            actions = actions.child(
-                icon_button(id("move"), "right-left", &theme)
-                    .disabled(pending)
-                    .when(!pending, |el| {
-                        el.on_click(
-                            cx.listener(move |this, _, _, cx| this.relocate(servers.clone(), cx)),
-                        )
-                    }),
-            );
-        }
-        actions = actions.child(
-            icon_button(id("remove"), "trash", &theme)
-                .disabled(pending)
-                .when(!pending, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| this.remove(cx)))
-                }),
-        );
+        let this = cx.entity().downgrade();
+        let created = app.status != "not_created";
+        let moves = servers.len() > 1 && app.server.is_some();
+        let choices = more(id("more"), &theme, move |_| {
+            let entry = |label: &'static str, run: Rc<dyn Fn(&mut Self, &mut Context<Self>)>| {
+                let this = this.clone();
+                menu::item(label, move |_, cx| {
+                    let _ = this.update(cx, |this, cx| run(this, cx));
+                })
+            };
+            let mut items = Vec::new();
+            if created {
+                items.push(entry("Restart", Rc::new(|this, cx| this.act("restart", cx))));
+            }
+            if let Some(address) = address.clone() {
+                items.push(entry("Access…", Rc::new(move |this, cx| this.access(address.clone(), cx))));
+            }
+            if moves {
+                let servers = servers.clone();
+                items.push(entry("Move…", Rc::new(move |this, cx| this.relocate(servers.clone(), cx))));
+            }
+            items.push(menu::Item::Separator);
+            items.push(entry("Remove…", Rc::new(|this, cx| this.remove(cx))).destructive());
+            items
+        });
+        let problems = self.problem.is_some() || (failed.is_some() && !pending);
 
         div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .py_3()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
+                line()
+                    .gap_x_3()
+                    .child(icon_element(&look, 36., &theme, cx))
+                    .child(named(shown, (!about.is_empty()).then(|| about.join(", ").into()), &theme))
+                    .child(state)
                     .child(
                         div()
                             .flex()
-                            .min_w(px(240.))
-                            .flex_1()
+                            .flex_none()
                             .items_center()
-                            .gap_4()
-                            .child(icon_element(&look, 44., &theme, cx))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(shown),
-                                            )
-                                            .children(app.server_name.clone().map(|name| {
-                                                div()
-                                                    .flex_none()
-                                                    .px_2()
-                                                    .rounded_full()
-                                                    .bg(theme.foreground.alpha(0.05))
-                                                    .text_size(px(12.))
-                                                    .text_color(theme.mist)
-                                                    .child(name)
-                                            })),
-                                    )
-                                    .child(meta),
-                            ),
-                    )
-                    .child(actions),
+                            .gap_2()
+                            .child(toggle)
+                            .when(!pending, |el| el.child(choices))
+                            .when(pending, |el| el.child(div().size_8().flex_none())),
+                    ),
             )
-            .children(self.problem.clone().map(|p| problem(p, &theme)))
-            .children(
-                failed
-                    .filter(|_| !pending)
-                    .map(|job| job_problem(&job, &theme)),
-            )
+            .when(problems, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_4()
+                        .pb_3()
+                        .children(self.problem.clone().map(|p| problem(p, &theme)))
+                        .children(failed.filter(|_| !pending).map(|job| job_problem(&job, &theme))),
+                )
+            })
     }
 }
 
@@ -877,12 +789,12 @@ impl Render for BringIn {
         dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Bring in {}?", self.found.project),
-                "Its containers stop and start again under innaticalOS, usually within seconds. Its data stays where it is. If it doesn't start, the original comes back.",
+                "It restarts under innaticalOS and keeps its data. If it doesn't start, the original comes back.",
                 &theme,
             ))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .child(div().flex().flex_col().gap_2().child(label("Name")).child(self.name.clone()))
-            .child(choice("bring-embed", "Open in a window", Some("Show it on the desktop instead of a new tab. Some services don't work this way."), self.embed, &theme, move |cx| {
+            .child(choice("bring-embed", "Open in a window", Some("Some services only work in a new tab."), self.embed, &theme, move |cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.embed = !this.embed;
                     cx.notify();
@@ -909,24 +821,39 @@ impl Render for BringIn {
     }
 }
 
-fn running(found: &FoundService) -> String {
+fn state_of(text: impl Into<SharedString>, color: Option<Color>, theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(dot(color.unwrap_or(theme.foreground.alpha(0.25))))
+        .child(quiet(text, theme).font_features(tabular()))
+}
+
+fn doing(id: SharedString, text: String, theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(spinner(id, 14., theme.primary))
+        .child(quiet(text, theme).font_features(tabular()))
+}
+
+fn running(found: &FoundService) -> (String, bool) {
     let total = found.containers.len();
     let up = found
         .containers
         .iter()
         .filter(|c| c.state == "running")
         .count();
-    if up == total {
-        if total > 1 {
-            format!("All {up} running")
-        } else {
-            "Running".into()
-        }
-    } else if up == 0 {
-        "Stopped".into()
-    } else {
-        format!("{up} of {total} running")
-    }
+    let text = match up {
+        0 => "Stopped".into(),
+        up if up == total => "Running".into(),
+        up => format!("{up} of {total} running"),
+    };
+    (text, up > 0 && up == total)
 }
 
 pub struct Apps {
@@ -968,19 +895,10 @@ impl Apps {
             ),
             None => installed_look(found.name.as_deref().unwrap_or(&found.project), cx),
         };
+        let managed = found.problem.as_deref() == Some("managed");
         let blocked = match found.problem.as_deref() {
-            Some("managed") => Some(match found.role.as_deref() {
-                Some("tailscale") => "It gives this server Tailscale access, so it can't be managed here.",
-                Some("tunnel") => "It connects this server to the Cloudflare Tunnel, so it can't be managed here.",
-                Some("mesh") => "It lets apps reach apps on your other servers, so it can't be managed here.",
-                _ => "It can't be managed here.",
-            }),
-            Some("compose_file_missing") => {
-                Some("Its Compose file isn't on this server, so it can't be brought in.")
-            }
-            Some("not_compose") => {
-                Some("It wasn't started with Docker Compose, so it can't be brought in.")
-            }
+            Some("compose_file_missing") => Some("Can't be brought in, its Compose file is missing"),
+            Some("not_compose") => Some("Can't be brought in, it wasn't started with Docker Compose"),
             _ => None,
         };
         let bringing = self.bringing.get(&found.project).cloned();
@@ -999,78 +917,30 @@ impl Apps {
             .filter(|j| j.done && j.error.is_some())
             .cloned();
         let from = match found.from.as_str() {
-            "casaos" => "From CasaOS",
-            "compose" => "From Docker Compose",
-            "innos" => "Run by innaticalOS",
-            _ => "Started without Docker Compose",
+            "casaos" => Some("From CasaOS"),
+            "compose" => Some("From Docker Compose"),
+            _ => None,
         };
-        let meta = if working {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(spinner(
-                    SharedString::from(format!("bring-{}", found.project)),
-                    14.,
-                    theme.primary,
-                ))
-                .child(
-                    job.as_ref()
-                        .map(step_text)
-                        .unwrap_or_else(|| "Starting…".into()),
-                )
+        let state = if working {
+            let text = job.as_ref().map(step_text).unwrap_or_else(|| "Starting…".into());
+            doing(SharedString::from(format!("bring-{}", found.project)), text, theme)
         } else {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_x_3()
-                .child(from)
-                .child(running(found))
-                .children(blocked)
+            let (text, up) = running(found);
+            state_of(text, up.then(|| Color::hex(GREEN)), theme)
         };
         let item = found.clone();
         div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .py_3()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .min_w(px(240.))
-                            .flex_1()
-                            .items_center()
-                            .gap_4()
-                            .child(icon_element(&look, 44., theme, cx))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(shown),
-                                    )
-                                    .child(meta.text_size(px(14.)).text_color(theme.mist)),
-                            ),
-                    )
-                    .when(blocked.is_none(), |el| {
+                line()
+                    .gap_x_3()
+                    .child(icon_element(&look, 36., theme, cx))
+                    .child(named(shown, blocked.or(from).map(SharedString::from), theme))
+                    .child(state)
+                    .when(blocked.is_none() && !managed, |el| {
                         el.child(
-                            button(
+                            action(
                                 SharedString::from(format!("bring-in-{}", found.project)),
-                                if working {
-                                    "Bringing in…"
-                                } else {
-                                    "Bring in"
-                                },
-                                Variant::Outline,
-                                Size::Default,
+                                if working { "Bringing in…" } else { "Bring in" },
                                 theme,
                             )
                             .disabled(working)
@@ -1116,7 +986,7 @@ impl Apps {
                         )
                     }),
             )
-            .children(failed.map(|job| job_problem(&job, theme)))
+            .children(failed.map(|job| div().px_4().pb_3().child(job_problem(&job, theme))))
             .into_any_element()
     }
 }
@@ -1130,28 +1000,17 @@ impl Render for Apps {
             .data
             .as_ref()
             .map(|all| all.iter().filter(|a| !a.background).cloned().collect());
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div().flex().child(
-                    button("install-app", "", Variant::Primary, Size::Default, &theme)
-                        .child(icon("plus").size(px(14.)).text_color(Color::WHITE))
-                        .child("Install service")
-                        .on_click(|_, _, cx| {
-                            let view = cx.new(Install::new);
-                            dialog::show(view, cx);
-                        }),
-                ),
-            )
-            .children(error.map(|e| problem(e, &theme)));
-        if let Some(apps) = apps {
-            if apps.is_empty() {
-                page = page.child(div().text_color(theme.mist).child("No services installed yet."));
-            }
+        let install = action("install-app", "Install service", &theme)
+            .on_click(|_, _, cx| {
+                let view = cx.new(Install::new);
+                dialog::show(view, cx);
+            })
+            .into_any_element();
+        let mut services = None;
+        if let Some(mut apps) = apps {
+            apps.sort_by_key(|app| app.name.clone());
             let jobs = data::query::<data::Jobs>(cx);
-            let mut list = div().flex().flex_col();
+            let mut rows = Vec::new();
             for app in apps {
                 let row = self
                     .rows
@@ -1169,10 +1028,20 @@ impl Render for Apps {
                     })
                     .clone();
                 row.update(cx, |row, _| row.app = app);
-                list = list.child(row);
+                rows.push(row.into_any_element());
             }
-            page = page.child(list);
+            services = Some(if rows.is_empty() {
+                nothing("cube", "No services installed yet", &theme)
+            } else {
+                card(rows, &theme)
+            });
         }
+        let page = div()
+            .flex()
+            .flex_col()
+            .gap_8()
+            .children(error.map(|e| problem(e, &theme)))
+            .child(section("Installed", Some(install), div().children(services)));
         let found = self
             .found
             .read(cx)
@@ -1180,30 +1049,12 @@ impl Render for Apps {
             .as_ref()
             .map(|f| f.found.clone())
             .unwrap_or_default();
-        if !found.is_empty() {
-            let mut list = div().flex().flex_col();
-            for item in &found {
-                list = list.child(self.found_row(item, &theme, cx));
-            }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pt_6()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Found on this server"))
-                            .child(hint("Other containers on this server. Bring them in to manage them here.", &theme)),
-                    )
-                    .child(list),
-            );
-        }
-        page
+        let (ours, others): (Vec<_>, Vec<_>) = found.iter().partition(|found| found.role.is_some());
+        let others: Vec<_> = others.into_iter().map(|item| self.found_row(item, &theme, cx)).collect();
+        let ours: Vec<_> = ours.into_iter().map(|item| self.found_row(item, &theme, cx)).collect();
+        page.when(!others.is_empty(), |el| {
+            el.child(section("Found on this server", None, card(others, &theme)))
+        })
+        .when(!ours.is_empty(), |el| el.child(section("Run by innaticalOS", None, card(ours, &theme))))
     }
 }

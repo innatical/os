@@ -24,7 +24,7 @@ You can change the schedule and how many to keep in **Settings > Backups**.
 
 ## Restoring
 
-Pick a backup in **Settings > Backups** and restore it. The service goes back to how it was then. How it is now is saved first, so you can undo it.
+In **Settings > Backups**, click a service to see its backups and restore one. The service goes back to how it was then. How it is now is saved first, so you can undo it.
 
 Postgres and MySQL databases can go back to any second in the last 7 days, like just before a bad migration. Open the database in Deploy, or run:
 
@@ -36,7 +36,7 @@ Redis databases can only go back to a backup.
 
 ## Sending them somewhere else
 
-1. Under **Offsite backups**, choose your storage provider. Anything that speaks S3 works, like Amazon S3, Cloudflare R2 or Backblaze B2.
+1. Under **Offsite**, choose **Set up** and pick your storage provider. Anything that speaks S3 works, like Amazon S3, Cloudflare R2 or Backblaze B2.
 2. Enter a bucket and its access keys.
 3. Save the **recovery key** you're shown somewhere that isn't the server.
 

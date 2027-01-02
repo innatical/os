@@ -2,16 +2,17 @@ use std::time::Duration;
 
 use api::{ApiError, Update};
 use gpui::{
-    AnyElement, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathBuilder, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, point, prelude::FluentBuilder, px,
 };
 
+use super::kit::{badge, card, hero, item, quiet};
 use crate::{
     color::Color,
     dialog,
     errors::error_text,
-    parts::{display, problem, tabular},
+    parts::{display, meter, problem, section},
     session::Session,
     theme::Theme,
     select::Select,
@@ -42,40 +43,10 @@ fn sentence(text: &str) -> String {
         .unwrap_or_default()
 }
 
-const EDITIONS: [(&str, &str, &str, &str, [&str; 3]); 3] = [
-    (
-        "home",
-        "Home",
-        "Free",
-        "One server for your services, files and desktop.",
-        [
-            "Installable services",
-            "Files and backups",
-            "innaticalCloud access",
-        ],
-    ),
-    (
-        "pro",
-        "Pro",
-        "Free",
-        "Link servers into a cluster that keeps running when one goes down.",
-        [
-            "Everything in Home",
-            "Clusters of linked servers",
-            "Servers in Settings",
-        ],
-    ),
-    (
-        "enterprise",
-        "Enterprise",
-        "Coming soon",
-        "For organizations running many clusters, with company sign-in and roles.",
-        [
-            "Everything in Pro",
-            "Company sign-in",
-            "Roles and audit log",
-        ],
-    ),
+const EDITIONS: [(&str, &str, &str); 3] = [
+    ("home", "Home", "One server"),
+    ("pro", "Pro", "Servers in a cluster"),
+    ("enterprise", "Enterprise", "Coming soon"),
 ];
 
 fn shape(edition: &'static str, color: Color, fill: Color) -> impl IntoElement {
@@ -265,49 +236,38 @@ impl Updates {
             };
         }
         if data.state == "ready" {
-            return format!(
-                "Version {} is ready. Restart to finish updating.",
-                data.target.clone().unwrap_or_default()
-            );
+            return format!("Restart to finish updating to {}", data.target.clone().unwrap_or_default());
         }
         if let Some(target) = updating {
-            return format!(
-                "Updating to {target}. {}",
-                crate::place::pick(
-                    "The server restarts, so it's away for a minute.",
-                    "This takes about a minute.",
-                )
-            );
+            return format!("Updating to {target}, about a minute");
         }
         if let Some(done) = &self.done {
-            return format!("Updated to {done}.");
+            return format!("Updated to {done}");
         }
         if !data.supported {
             return crate::place::pick(
-                "This server can't update itself. Run the installer on it again to update it.",
-                "This computer can't update itself.",
+                "Run the installer on this server to update",
+                "This computer can't update itself",
             )
             .into();
         }
         if data.revoked {
             return match &data.available {
-                Some(available) => format!(
-                    "Version {} was withdrawn because of a problem. Update to {available} now.",
-                    data.version
-                ),
-                None => format!("Version {} was withdrawn because of a problem. A fix is on the way.", data.version),
-            };
+                Some(_) => "Withdrawn because of a problem. Update now",
+                None => "Withdrawn because of a problem. A fix is on the way",
+            }
+            .into();
         }
         if let Some(available) = &data.available {
-            return format!("Version {available} is available.");
+            return format!("{available} is available");
         }
         if data.channel.as_deref() == Some("dev") {
-            return "Dev builds arrive when they're deployed.".into();
+            return "Dev builds arrive when they're deployed".into();
         }
         if data.unreachable {
-            return "Couldn't check for updates.".into();
+            return "Couldn't check for updates".into();
         }
-        "Up to date.".into()
+        "Up to date".into()
     }
 
     fn editions(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -315,7 +275,7 @@ impl Updates {
             return div().into_any_element();
         };
         let mut grid = div().grid().grid_cols(3).gap_3();
-        for (id, name, price, about, adds) in EDITIONS {
+        for (id, name, about) in EDITIONS {
             let chosen = current == id;
             let disabled = self.pending || id == "enterprise" || (self.cluster && id != "pro");
             let line = if chosen {
@@ -323,29 +283,6 @@ impl Updates {
             } else {
                 theme.foreground.alpha(0.35)
             };
-            let mut list = div()
-                .mt_auto()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .text_size(px(14.))
-                .text_color(theme.foreground.alpha(0.8));
-            for add in adds {
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(div().mt(px(7.)).size(px(6.)).flex_none().rounded_full().bg(
-                            if chosen {
-                                theme.primary
-                            } else {
-                                theme.foreground.alpha(0.25)
-                            },
-                        ))
-                        .child(add),
-                );
-            }
             let hover = theme.foreground.alpha(0.25);
             grid = grid.child(
                 div()
@@ -353,14 +290,12 @@ impl Updates {
                     .relative()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .p_5()
-                    .rounded(px(24.))
+                    .gap_4()
+                    .p_4()
+                    .rounded(px(16.))
                     .border_1()
-                    .when(chosen, |el| {
-                        el.border_color(theme.primary).bg(theme.primary.alpha(0.06))
-                    })
-                    .when(!chosen, |el| el.border_color(theme.foreground.alpha(0.1)))
+                    .bg(theme.card)
+                    .border_color(theme.primary.alpha(if chosen { 1. } else { 0. }))
                     .when(!chosen && !disabled, |el| {
                         el.hover(move |s| s.border_color(hover))
                     })
@@ -379,8 +314,8 @@ impl Updates {
                         el.child(
                             icon("circle-check")
                                 .absolute()
-                                .top_5()
-                                .right_5()
+                                .top_4()
+                                .right_4()
                                 .size_5()
                                 .text_color(theme.primary),
                         )
@@ -388,57 +323,19 @@ impl Updates {
                     .child(shape(id, line, theme.panel))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(display(30., 30.).child(name))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if chosen { theme.primary } else { theme.mist })
-                                    .child(price),
-                            )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .text_size(px(14.))
-                                    .text_color(theme.mist)
-                                    .child(about),
-                            ),
-                    )
-                    .child(list),
+                            .child(display(24., 30.).child(name))
+                            .child(div().text_size(px(14.)).text_color(theme.mist).child(about)),
+                    ),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .border_t_1()
-            .border_color(theme.border)
-            .pt_8()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Edition"),
-                    )
-                    .child(div().text_size(px(14.)).text_color(theme.mist).child(
-                        if self.cluster {
-                            "This server is in a cluster, so it stays on Pro."
-                        } else {
-                            "Choose what this server does. You can switch any time."
-                        },
-                    )),
-            )
-            .child(grid)
+        section("Edition", self.cluster.then(|| quiet("Clusters use Pro", theme).into_any_element()), grid)
             .into_any_element()
     }
+}
+
+pub(super) fn channel(picker: impl IntoElement, theme: &Theme) -> gpui::Div {
+    let about = "You can't always go back after running a beta";
+    card(vec![item("Update channel", Some(about.into()), picker, theme)], theme)
 }
 
 impl Render for Updates {
@@ -448,7 +345,7 @@ impl Render for Updates {
             return div()
                 .flex()
                 .flex_col()
-                .gap_10()
+                .gap_8()
                 .children(self.problem.clone().map(|p| problem(p, &theme)))
                 .child(fleet)
                 .children(self.system.clone())
@@ -464,7 +361,7 @@ impl Render for Updates {
         let mut page = div()
             .flex()
             .flex_col()
-            .gap_10()
+            .gap_8()
             .children(self.problem.clone().or(error).map(|p| problem(p, &theme)));
         if let Some(data) = data.clone().filter(|d| d.state == "failed") {
             let mut text = format!(
@@ -484,9 +381,7 @@ impl Render for Updates {
                     .child(problem(text, &theme))
                     .child(
                         div().flex().child(
-                            button("dismiss", "Dismiss", Variant::Ghost, Size::Default, &theme)
-                                .border_1()
-                                .border_color(theme.border)
+                            button("dismiss", "Dismiss", Variant::Outline, Size::Default, &theme)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.act(cx, async move |api| {
                                         api.dismiss_update().await?;
@@ -498,16 +393,19 @@ impl Render for Updates {
             );
         }
         if let Some(data) = &data {
-            let mut actions = div().flex().flex_wrap().gap_2().pt_2();
+            let mut actions = div().flex().flex_wrap().gap_2();
+            if data.channel.as_deref() != Some("dev") {
+                actions = actions.child(
+                    button("check", "Check again", Variant::Outline, Size::Default, &theme)
+                        .when(self.pending, |el| el.opacity(0.5))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.act(cx, async move |api| Ok(Some(api.update(true).await?)))
+                        })),
+                );
+            }
             if let Some(available) = data.available.clone() {
                 actions = actions.child(
-                    button(
-                        "update",
-                        format!("Update to {available}"),
-                        Variant::Primary,
-                        Size::Large,
-                        &theme,
-                    )
+                    button("update", "Update", Variant::Primary, Size::Default, &theme)
                     .when(self.pending, |el| el.opacity(0.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let version = available.clone();
@@ -522,7 +420,7 @@ impl Render for Updates {
             }
             if data.state == "ready" {
                 actions = actions.child(
-                    button("restart", "Restart now", Variant::Primary, Size::Large, &theme).on_click(
+                    button("restart", "Restart now", Variant::Primary, Size::Default, &theme).on_click(
                         cx.listener(|_, _, _, cx| {
                             let api = cx.global::<Session>().api.clone();
                             dialog::confirm(
@@ -542,35 +440,18 @@ impl Render for Updates {
                     ),
                 );
             }
-            actions = actions.when(data.channel.as_deref() != Some("dev"), |el| el.child(
-                button("check", "Check again", Variant::Ghost, Size::Large, &theme)
-                    .border_1()
-                    .border_color(theme.border)
-                    .when(self.pending, |el| el.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.act(cx, async move |api| Ok(Some(api.update(true).await?)))
-                    })),
-            ));
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.mist)
-                            .child("innaticalOS"),
+            let progress = data.progress.filter(|_| data.state == "updating");
+            page = page
+                .child(
+                    hero(
+                        badge("arrows-rotate", 64., &theme),
+                        data.version.clone(),
+                        self.status(data),
+                        &theme,
                     )
-                    .child(
-                        display(60., 60.)
-                            .font_features(tabular())
-                            .child(data.version.clone()),
-                    )
-                    .child(div().text_color(theme.mist).child(self.status(data)))
                     .when(data.supported && !updating, |el| el.child(actions)),
-            );
+                )
+                .children(progress.map(|part| meter("update-progress", f64::from(part) * 100., 8., &theme)));
             if data.supported {
                 let channel = data
                     .channel
@@ -610,29 +491,7 @@ impl Render for Updates {
                         });
                     },
                 );
-                page = page.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap_x_6()
-                        .gap_y_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(super::kit::TEXT))
-                                .gap_1()
-                                .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Update channel"))
-                                .child(div().text_size(px(14.)).text_color(theme.mist).child(if data.dev {
-                                    "Beta gets new versions before they're finished, and Dev follows the build deployed here. A server that has run a beta may not start on an older version."
-                                } else {
-                                    "Beta gets new versions before they're finished. A server that has run a beta may not start on an older version."
-                                })),
-                        )
-                        .child(picker),
-                );
+                page = page.child(self::channel(picker, &theme));
             }
         }
         page.children(self.system.clone())

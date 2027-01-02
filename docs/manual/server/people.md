@@ -17,7 +17,7 @@ Open **Settings > People** to let someone else use the server.
 
 ## Roles
 
-Roles let someone who isn't an admin work on the whole cluster or on one [project](projects.md). Choose **Roles** next to their name. Someone can have several.
+Roles let someone who isn't an admin work on the whole cluster or on one [project](projects.md). Choose **Roles** in the **⋯** menu next to their name. Someone can have several. Click a role to see everything it allows.
 
 | Role | What it allows |
 | --- | --- |
@@ -65,6 +65,14 @@ Anyone who can give out a role on innaticalCloud also gives out what you've conn
 **Settings > Audit log** and `inn os audit` show who changed what, when and from where. They include sign-ins, refused attempts and every time someone read a password.
 
 Entries are kept for 90 days. The log can't stop an admin who wants to hide something, because they can run commands as root.
+
+## Your own account
+
+**Settings > Account** is where you look after your own account.
+
+- **Your innaticalID:** link it to sign in without a password. The server has to be connected to innaticalCloud, and you have to open it at its [Tailscale](tailscale.md) name.
+- **Your password:** changing it signs out every other device. Your account on the server gets the new password too, unless you had given it a different one.
+- **Your devices:** see where you're signed in and sign out any you don't use anymore. In a cluster, each server has its own list.
 
 ## Removing someone
 

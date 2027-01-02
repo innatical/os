@@ -112,7 +112,7 @@ mod mac {
             None => base.store.create_user(&name, "", auth::ADMIN).await?.ok_or("couldn't make the user")?,
         };
         let server = base.server(Arc::new(role::Desktop::default()));
-        let token = server.auth.session_for(&user.id).await?;
+        let token = server.auth.session_for(&user.id, None).await?;
         let extra = Extra { api: role::routes(server.clone()), ..Extra::default() };
 
         let seen = Seen::default();

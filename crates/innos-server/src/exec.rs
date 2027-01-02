@@ -400,9 +400,101 @@ pub(crate) async fn attach(socket: &Path, id: &str, terminal: bool) -> Result<At
     Ok(TokioIo::new(attached))
 }
 
+/// Runs a command without input and gives back its exit code, output and errors.
+pub(crate) async fn output(socket: &Path, container: &str, command: &[&str]) -> Result<(i64, Vec<u8>, Vec<u8>)> {
+    let wanted = json!({ "AttachStdout": true, "AttachStderr": true, "Cmd": command });
+    let made = call(socket, Method::POST, &format!("/containers/{container}/exec"), Some(wanted)).await?;
+    let id = made["Id"].as_str().ok_or_else(|| failed("no session was made"))?;
+    let (out, errors) = split(&mut attach(socket, id, false).await?).await.map_err(failed)?;
+    let started = Instant::now();
+    while started.elapsed() < HANG_UP {
+        let found = call(socket, Method::GET, &format!("/exec/{id}/json"), None).await?;
+        if found["Running"] == false
+            && let Some(code) = found["ExitCode"].as_i64()
+        {
+            return Ok((code, out, errors));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(failed("the command didn't report how it ended"))
+}
+
+/// Unlike `next_chunk`, output that's cut off is an error.
+async fn split(from: &mut (impl AsyncRead + Unpin)) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let (mut out, mut errors) = (Vec::new(), Vec::new());
+    loop {
+        let mut head = [0; 8];
+        if from.read(&mut head[..1]).await? == 0 {
+            return Ok((out, errors));
+        }
+        from.read_exact(&mut head[1..]).await?;
+        let length = u64::from(u32::from_be_bytes([head[4], head[5], head[6], head[7]]));
+        let into = if head[0] == STDERR { &mut errors } else { &mut out };
+        if (&mut *from).take(length).read_to_end(into).await? as u64 != length {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn framed(pieces: &[(u8, &str)]) -> Vec<u8> {
+        let mut framed = Vec::new();
+        for (from, text) in pieces {
+            framed.extend([*from, 0, 0, 0]);
+            framed.extend((text.len() as u32).to_be_bytes());
+            framed.extend(text.as_bytes());
+        }
+        framed
+    }
+
+    #[tokio::test]
+    async fn output_that_is_cut_off_is_an_error() {
+        let whole = framed(&[(1, "a 1\n"), (2, "oops"), (1, ""), (1, "b 2\n")]);
+        let (out, errors) = split(&mut &whole[..]).await.unwrap();
+        assert_eq!((out.as_slice(), errors.as_slice()), (&b"a 1\nb 2\n"[..], &b"oops"[..]));
+        assert!(split(&mut &whole[..whole.len() - 1]).await.is_err());
+        assert!(split(&mut &whole[..3]).await.is_err());
+        assert_eq!(split(&mut &b""[..]).await.unwrap(), (Vec::new(), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn runs_a_command_and_reports_how_it_ended() {
+        let socket = std::env::temp_dir().join(format!("innos-exec-{}.sock", uuid::Uuid::new_v4().simple()));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let docker = tokio::spawn(async move {
+            let json = |body: &str| {
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+            };
+            let mut started = b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".to_vec();
+            started.extend(framed(&[(1, "out"), (2, "err")]));
+            let replies = [
+                json(r#"{"Id":"e1"}"#),
+                started,
+                json(r#"{"Running":true,"ExitCode":null}"#),
+                json(r#"{"Running":false,"ExitCode":3}"#),
+            ];
+            let mut asked = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                asked.push(request.lines().next().unwrap_or_default().to_owned());
+                stream.write_all(&reply).await.unwrap();
+            }
+            asked
+        });
+        let (code, out, errors) = output(&socket, "c1", &["sh", "-c", "true"]).await.unwrap();
+        assert_eq!((code, out.as_slice(), errors.as_slice()), (3, &b"out"[..], &b"err"[..]));
+        let asked = docker.await.unwrap();
+        assert_eq!(asked[0], "POST /containers/c1/exec HTTP/1.1");
+        assert_eq!(asked[1], "POST /exec/e1/start HTTP/1.1");
+        assert_eq!(asked[3], "GET /exec/e1/json HTTP/1.1");
+        std::fs::remove_file(&socket).unwrap();
+    }
 
     #[tokio::test]
     async fn keeps_output_and_errors_apart() {

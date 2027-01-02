@@ -453,7 +453,7 @@ impl Services {
             if !service.is_up() || !overrides.get(&service.name).unwrap_or(&fallback).offsite {
                 continue;
             }
-            let Some(database) = self.database(&service.name).await.filter(Database::rewinds) else {
+            let Some(database) = self.running_database(&service.name).await.filter(Database::rewinds) else {
                 continue;
             };
             if database.engine == Engine::Postgres && written_elsewhere.contains(&service.name) {

@@ -1200,7 +1200,7 @@ impl Services {
     }
 
     async fn prune_logs(&self, name: &str, policy: &crate::services::policy::Policy) -> Result<()> {
-        let Some(database) = self.database(name).await else {
+        let Some(database) = self.running_database(name).await else {
             return Ok(());
         };
         if database.engine != crate::databases::Engine::Postgres {

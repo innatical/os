@@ -813,7 +813,14 @@ impl Services {
 
     async fn database_exec(&self, name: &str, script: &str) -> Result<Vec<u8>> {
         if let Some(container) = self.database_container(name).await {
-            return self.docker(&["exec", &container.id, "sh", "-c", script]).await;
+            let command = ["sh", "-c", script];
+            let (code, out, errors) = timeout(TIMEOUT, crate::exec::output(&self.docker.socket, &container.id, &command))
+                .await
+                .map_err(|_| crate::failed::compose("the database command timed out".into()))??;
+            return match code {
+                0 => Ok(out),
+                _ => Err(crate::failed::compose(String::from_utf8_lossy(&errors).trim().to_owned())),
+            };
         }
         self.compose_output(
             name,

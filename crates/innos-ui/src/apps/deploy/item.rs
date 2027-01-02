@@ -12,7 +12,8 @@ use super::{
     secrets::ServiceSecrets,
     shared::{
         Busy, Container, Done, Live, RESTING, Shown, ago, card, dot, facts, gather, heading, health, hint,
-        kind_badge, level_dot, level_text, loading, red_text, server_state, short, steps, totals,
+        kind_badge, level_dot, level_text, loading, red_text, server_state, short, short_name, steps,
+        totals,
     },
 };
 use crate::{
@@ -331,7 +332,7 @@ impl ItemPage {
                                     .font_weight(FontWeight::EXTRA_BOLD)
                                     .text_size(px(30.))
                                     .line_height(px(38.))
-                                    .child(item.label()),
+                                    .child(short_name(item)),
                             )
                             .child(kind_badge(&item.kind, theme)),
                     )

@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 
 use crate::{
     Api, Backup, CloudDisk, Connection, ContainerStats, DatabaseAnswer, DatabaseReading, DatabaseTable,
-    DeployKey, Deployment, EntryStatus, LogLine, PlanReply, Result, RewindWindow, Tried, ops::encode,
+    DeployKey, DeployedJobs, Deployment, EntryStatus, LogLine, PlanReply, Result, RewindWindow, ServiceLoad, Tried,
+    ops::encode,
 };
 
 impl Api {
@@ -174,6 +175,19 @@ impl Api {
     pub async fn service_stats(&self, name: &str, server: &str) -> Result<Vec<ContainerStats>> {
         self.get(&self.on(Some(server), &format!("/services/{}/stats", encode(name))))
             .await
+    }
+
+    pub async fn service_load(&self, name: &str, server: &str) -> Result<ServiceLoad> {
+        self.get(&self.on(Some(server), &format!("/services/{}/load", encode(name))))
+            .await
+    }
+
+    pub async fn deployed_jobs(&self) -> Result<DeployedJobs> {
+        self.get("/deploy/jobs").await
+    }
+
+    pub async fn run_job(&self, name: &str) -> Result<Value> {
+        self.post(&format!("/deploy/jobs/{}/run", encode(name)), json!({})).await
     }
 
     pub async fn restart_on(&self, name: &str, server: &str) -> Result<Value> {

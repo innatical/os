@@ -1,11 +1,12 @@
 use std::{collections::HashMap, time::Duration};
 
 use api::{
-    ApiError, ContainerStats, DeployPlan, DeployProblem, DeployedItem, DeployedServer, Deployment,
+    ApiError, ContainerStats, DeployOrigin, DeployPlan, DeployProblem, DeployRelease, DeploySource, DeployedItem,
+    DeployedServer, Deployment,
 };
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled,
-    Task, WeakEntity, div, prelude::FluentBuilder, px, relative,
+    Task, WeakEntity, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
@@ -14,7 +15,6 @@ use crate::{
     errors::error_text,
     format::when,
     parts::pending,
-    prefs::{Grouping, Prefs},
     session::Session,
     theme::Theme,
 };
@@ -150,89 +150,228 @@ pub fn took(seconds: i64) -> String {
     format!("{}h {}m", minutes / 60, minutes % 60)
 }
 
-fn kind_group(item: &DeployedItem) -> String {
-    item.group
-        .clone()
-        .unwrap_or_else(|| match item.kind.as_str() {
-            "background" => "background".into(),
-            "database" => "databases".into(),
-            _ => "services".into(),
-        })
-}
-
-const PROJECT: &str = "project:";
-const SERVER: &str = "server:";
-const EVERYTHING: &str = "all:";
-
-pub fn groups_of(item: &DeployedItem, by: Grouping) -> Vec<String> {
-    match (by, &item.project) {
-        (Grouping::Project, Some(project)) => vec![format!("{PROJECT}{project}")],
-        (Grouping::Project | Grouping::Kind, _) => vec![kind_group(item)],
-        (Grouping::Server, _) if item.servers.is_empty() => vec![SERVER.into()],
-        (Grouping::Server, _) => {
-            let mut names: Vec<String> = item.servers.iter().map(|s| format!("{SERVER}{}", s.name)).collect();
-            names.sort();
-            names.dedup();
-            names
-        }
-        (Grouping::Off, _) => vec![EVERYTHING.into()],
+/// Like `8m`, `4h` or `2d`.
+pub fn since(at: i64) -> String {
+    let passed = (web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+        - at)
+        .max(0);
+    match passed {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", passed / 60),
+        3600..86400 => format!("{}h", passed / 3600),
+        _ => format!("{}d", passed / 86400),
     }
 }
 
-/// Whether `item` is in `group`, whichever way the sidebar was grouped when it was named.
-pub fn in_group(item: &DeployedItem, group: &str) -> bool {
-    let by = match group {
-        EVERYTHING => Grouping::Off,
-        _ if group.starts_with(SERVER) => Grouping::Server,
-        _ if group.starts_with(PROJECT) => Grouping::Project,
-        _ => Grouping::Kind,
-    };
-    groups_of(item, by).iter().any(|g| g == group)
+/// A project with its environments. What's in the cluster's own file is a project without a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Family {
+    pub name: String,
+    /// What each environment is called, and the project it is. The first is production.
+    pub environments: Vec<(String, String)>,
 }
 
-pub fn group_name(group: &str) -> String {
-    if let Some(project) = group.strip_prefix(PROJECT) {
-        return project.to_owned();
-    }
-    match group {
-        "services" => "Services".into(),
-        "background" => "Background".into(),
-        "databases" => "Databases".into(),
-        SERVER => "Not running yet".into(),
-        EVERYTHING => "Everything".into(),
-        other => other.strip_prefix(SERVER).unwrap_or(other).to_owned(),
+impl Family {
+    pub fn has(&self, project: &str) -> bool {
+        self.environments.iter().any(|(_, name)| name == project)
     }
 }
 
-pub fn grouped<'a>(
-    items: impl IntoIterator<Item = &'a DeployedItem>,
-    by: Grouping,
-) -> Vec<(String, Vec<DeployedItem>)> {
-    let mut groups: Vec<(String, Vec<DeployedItem>)> = Vec::new();
-    for item in items {
-        for group in groups_of(item, by) {
-            match groups.iter_mut().find(|(g, _)| *g == group) {
-                Some((_, members)) => members.push(item.clone()),
-                None => groups.push((group, vec![item.clone()])),
-            }
-        }
-    }
-    let rank = |g: &str| match g {
-        SERVER => 3,
-        _ if g.starts_with(PROJECT) => -2,
-        "databases" => -1,
+pub fn project_of(item: &DeployedItem) -> &str {
+    item.project.as_deref().unwrap_or_default()
+}
+
+pub fn members<'a>(view: &'a Deployment, project: &str) -> Vec<&'a DeployedItem> {
+    let mut items: Vec<_> = view.items.iter().filter(|i| project_of(i) == project).collect();
+    let rank = |i: &DeployedItem| match i.kind.as_str() {
+        "database" => 2,
         "background" => 1,
-        "services" => 2,
         _ => 0,
     };
-    groups.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
-    groups
+    items.sort_by_cached_key(|i| (rank(i), short_name(i)));
+    items
 }
 
-/// How the sidebar is grouped: as chosen, or by project once anything belongs to one.
-pub fn grouping(items: &[DeployedItem], cx: &App) -> Grouping {
-    let chosen = cx.try_global::<Prefs>().and_then(|p| p.deploy.group);
-    chosen.unwrap_or(if items.iter().any(|i| i.project.is_some()) { Grouping::Project } else { Grouping::Kind })
+fn environment_name(name: &str) -> String {
+    if let Some(number) = name.strip_prefix("preview-") {
+        return format!("#{number}");
+    }
+    let mut chars = name.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+/// Every project, with `shop-staging` under `shop` when they have a service in common.
+pub fn families(view: &Deployment) -> Vec<Family> {
+    let mut names: Vec<&str> = view.items.iter().map(project_of).chain(view.projects.keys().map(String::as_str)).collect();
+    names.sort();
+    names.dedup();
+    let services = |project: &str| -> Vec<String> { members(view, project).into_iter().map(short_name).collect() };
+    let base = |name: &str| {
+        let own = services(name);
+        names.iter().copied().find(|base| {
+            let under = !base.is_empty() && name.strip_prefix(base).is_some_and(|rest| rest.starts_with('-'));
+            under && services(base).iter().any(|s| own.contains(s))
+        })
+    };
+    let mut found: Vec<Family> = Vec::new();
+    for name in &names {
+        if base(name).is_none() {
+            found.push(Family { name: name.to_string(), environments: vec![("Production".into(), name.to_string())] });
+        }
+    }
+    for name in &names {
+        if let Some(base) = base(name)
+            && let Some(family) = found.iter_mut().find(|f| f.name == base)
+        {
+            family.environments.push((environment_name(&name[base.len() + 1..]), name.to_string()));
+        }
+    }
+    found.sort_by_key(|f| (f.name.is_empty(), f.name.clone()));
+    found
+}
+
+/// What a project is called. The cluster's own file goes by its repository or file name.
+pub fn title(project: &str, view: &Deployment) -> String {
+    if !project.is_empty() {
+        return project.to_owned();
+    }
+    match &view.source {
+        Some(DeploySource::Git { url, .. }) => {
+            let url = url.trim_end_matches('/').trim_end_matches(".git");
+            url.rsplit(['/', ':']).next().unwrap_or(url).to_owned()
+        }
+        Some(DeploySource::Upload { name, .. }) => name.clone(),
+        None => "Cluster".into(),
+    }
+}
+
+pub fn releases<'a>(view: &'a Deployment, project: &str) -> Vec<&'a DeployRelease> {
+    view.history.iter().filter(|r| r.project.as_deref().unwrap_or_default() == project).collect()
+}
+
+/// Whether a deploy changed `item`.
+pub fn touches(release: &DeployRelease, item: &DeployedItem) -> bool {
+    let names = [item.name.clone(), item.label(), short_name(item)];
+    release.changes.iter().flat_map(|text| text.split_whitespace()).any(|word| {
+        let word = word.trim_matches([',', '.', ':']).trim_end_matches("'s");
+        names.iter().any(|name| name == word)
+    })
+}
+
+/// The deploy to go back to when the newest one failed.
+pub fn last_good<'a>(releases: &[&'a DeployRelease]) -> Option<&'a DeployRelease> {
+    let (newest, earlier) = releases.split_first()?;
+    (newest.status == "failed").then_some(())?;
+    earlier.iter().copied().find(|r| r.error.is_none() && matches!(r.status.as_str(), "done" | "replaced"))
+}
+
+pub fn release_mark(release: &DeployRelease) -> String {
+    match &release.origin {
+        DeployOrigin::Git { commit } => short(commit),
+        _ => String::new(),
+    }
+}
+
+/// What's wrong with a service, and what would fix it.
+pub struct Trouble {
+    pub level: Level,
+    pub text: String,
+    /// A secret it's waiting for.
+    pub secret: Option<String>,
+    /// Whether it's on a server that's offline.
+    pub lost: bool,
+}
+
+pub fn trouble(item: &DeployedItem, view: &Deployment) -> Option<Trouble> {
+    let (level, state) = health(item, view);
+    if level == Level::Ok {
+        return None;
+    }
+    let failure = view.activity.as_ref().and_then(|a| a.failures.get(&item.name));
+    let secret = view
+        .vaults
+        .services
+        .iter()
+        .find(|v| v.service == item.name)
+        .and_then(|v| v.needs.iter().find(|n| n.from.is_none()))
+        .map(|n| n.name.clone());
+    let offline: Vec<&str> = item.servers.iter().filter(|s| !s.up).map(|s| s.name.as_str()).collect();
+    let note = view.plan.notes.iter().find(|n| n.service == item.name).map(|n| n.text.clone());
+    let text = match (failure, &secret) {
+        (Some(failure), _) => failure.clone(),
+        (None, Some(secret)) => format!("{secret} isn't set"),
+        (None, None) if offline.len() == 1 => format!("{} is offline", offline[0]),
+        (None, None) if !offline.is_empty() => format!("{} are offline", offline.join(" and ")),
+        (None, None) => note.unwrap_or(state),
+    };
+    let named = [item.name.clone(), item.label(), short_name(item)];
+    let text = named.iter().find_map(|name| text.strip_prefix(name.as_str())?.strip_prefix(' ')).unwrap_or(&text).to_owned();
+    Some(Trouble { level, text, secret, lost: !offline.is_empty() && !item.moving_now })
+}
+
+/// What's wrong in a project, short enough for one line.
+pub fn summary(project: &str, view: &Deployment) -> Option<(Level, String)> {
+    let items = members(view, project);
+    let level = worst(&items, view);
+    let names: Vec<String> =
+        items.iter().filter(|i| health(i, view).0 == level).map(|i| short_name(i)).collect();
+    match (level, names.as_slice()) {
+        (Level::Ok, _) | (_, []) => None,
+        (_, [name]) => {
+            let item = items.iter().find(|i| health(i, view).0 == level)?;
+            Some((level, format!("{name}: {}", trouble(item, view)?.text)))
+        }
+        (Level::Bad, [a, b]) => Some((level, format!("{a} and {b} failing"))),
+        (Level::Bad, _) => Some((level, format!("{} failing", names.len()))),
+        (Level::Off, _) => Some((level, format!("{} stopped", names.len()))),
+        (_, [a, b]) => Some((level, format!("{a} and {b} not ready"))),
+        _ => Some((level, format!("{} not ready", names.len()))),
+    }
+}
+
+pub fn worst(items: &[&DeployedItem], view: &Deployment) -> Level {
+    let levels: Vec<Level> = items.iter().map(|i| health(i, view).0).collect();
+    [Level::Bad, Level::Warn, Level::Off].into_iter().find(|level| levels.contains(level)).unwrap_or(Level::Ok)
+}
+
+pub fn glyph(item: &DeployedItem) -> &'static str {
+    match (item.kind.as_str(), item.database.as_ref().map(|d| d.engine.as_str())) {
+        ("service", _) => "grid-2",
+        (_, Some("redis")) => "bolt",
+        ("database", _) => "database",
+        _ => "cube",
+    }
+}
+
+/// The version people know it by: the image's tag, or the database and its version.
+pub fn version(item: &DeployedItem) -> String {
+    if let Some(database) = &item.database {
+        return format!("{} {}", engine_name(&database.engine), database.version);
+    }
+    let image = item.from.split('@').next().unwrap_or_default();
+    let tag = image.rsplit('/').next().and_then(|name| name.split_once(':')).map(|(_, tag)| tag.to_owned());
+    let digest = || item.from.split_once("@sha256:").map(|(_, digest)| short(digest));
+    let installed = || item.servers.iter().find_map(|s| s.version.clone());
+    tag.filter(|_| !item.from.starts_with("store:")).or_else(digest).or_else(installed).unwrap_or_default()
+}
+
+/// A tick for each copy, lit while it's running.
+pub fn ticks(item: &DeployedItem, theme: &Theme) -> AnyElement {
+    let (up, most) = (item.copies_running(), item.copies.max(item.copies_running()));
+    if most > 8 {
+        return div().text_size(px(14.)).text_color(theme.mist).child(format!("{up}/{most}")).into_any_element();
+    }
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(3.))
+        .children((0..most).map(|n| {
+            let lit = if n < up { Color::hex(GREEN) } else { theme.foreground.alpha(0.2) };
+            div().w(px(7.)).h(px(14.)).rounded(px(2.)).bg(lit)
+        }))
+        .into_any_element()
 }
 
 /// The item's name without its project, for lists already under the project's name.
@@ -673,23 +812,6 @@ impl<T: Shown> Kept<T> {
     }
 }
 
-pub fn usage_bar(value: Option<f64>, max: f64, theme: &Theme) -> impl IntoElement {
-    let share = value.map(|v| (v / max).clamp(0., 1.)).unwrap_or(0.) as f32;
-    div()
-        .h_1()
-        .w_full()
-        .rounded_full()
-        .overflow_hidden()
-        .bg(theme.foreground.alpha(0.1))
-        .child(
-            div()
-                .h_full()
-                .rounded_full()
-                .bg(theme.primary)
-                .w(relative(share)),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use gpui::{AppContext, TestAppContext};
@@ -735,30 +857,64 @@ mod tests {
         .unwrap()
     }
 
+    fn view(items: Vec<DeployedItem>) -> Deployment {
+        let mut view: Deployment = serde_json::from_value(serde_json::json!({ "source": null, "file": null, "key": null })).unwrap();
+        view.items = items;
+        view
+    }
+
     #[test]
-    fn groups_by_project_kind_or_server() {
-        let items = [
-            item("shop-api", Some("shop"), "service", &["north", "south"]),
+    fn environments_are_listed_under_their_project() {
+        let view = view(vec![
             item("shop-data", Some("shop"), "database", &["north"]),
+            item("shop-api", Some("shop"), "service", &["north", "south"]),
+            item("shop-staging-api", Some("shop-staging"), "service", &["north"]),
+            item("shop-preview-42-api", Some("shop-preview-42"), "service", &["north"]),
+            item("shop-tools-wiki", Some("shop-tools"), "service", &["north"]),
             item("blog", None, "service", &["south"]),
-            item("jobs", None, "background", &[]),
-        ];
-        let names = |by| {
-            let groups = grouped(&items, by).into_iter();
-            groups.map(|(g, m)| (group_name(&g), m.iter().map(short_name).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>()
+        ]);
+        let found = families(&view);
+        assert_eq!(found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["shop", "shop-tools", ""]);
+        let names: Vec<&str> = found[0].environments.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Production", "#42", "Staging"]);
+        let inside: Vec<String> = members(&view, "shop").into_iter().map(short_name).collect();
+        assert_eq!(inside, ["api", "data"], "databases come last");
+    }
+
+    fn release(status: &str, changes: &[&str]) -> DeployRelease {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "at": 0, "by": "sam", "origin": { "kind": "git", "commit": "4e81d70aa" }, "title": "A change",
+            "author": null, "changes": changes, "status": status, "finished_at": 1, "error": null, "rollback_of": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn goes_back_only_after_a_failure() {
+        let (good, bad) = (release("replaced", &[]), release("failed", &[]));
+        assert!(last_good(&[&bad, &good]).is_some());
+        assert!(last_good(&[&good, &bad]).is_none() && last_good(&[&bad]).is_none());
+    }
+
+    #[test]
+    fn knows_what_a_deploy_changed() {
+        let api = item("shop-api", Some("shop"), "service", &[]);
+        assert!(touches(&release("done", &["Update shop-api"]), &api));
+        assert!(touches(&release("done", &["Move shop-api's disk to north and start it there"]), &api));
+        assert!(touches(&release("done", &["Run one copy of shop-api on north"]), &api));
+        assert!(!touches(&release("done", &["Update shop-api-docs"]), &api));
+    }
+
+    #[test]
+    fn shows_the_version_people_know() {
+        let of = |from: &str| {
+            let mut item = item("api", None, "service", &[]);
+            item.from = from.into();
+            version(&item)
         };
-        let pairs = |list: &[(&str, &str)]| list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-        assert_eq!(names(Grouping::Project), pairs(&[("shop", "api data"), ("Background", "jobs"), ("Services", "blog")]));
-        assert_eq!(names(Grouping::Kind), pairs(&[("Databases", "data"), ("Background", "jobs"), ("Services", "api blog")]));
-        assert_eq!(
-            names(Grouping::Server),
-            pairs(&[("north", "api data"), ("south", "api blog"), ("Not running yet", "jobs")])
-        );
-        assert_eq!(names(Grouping::Off), pairs(&[("Everything", "api data blog jobs")]));
-        for by in [Grouping::Project, Grouping::Kind, Grouping::Server, Grouping::Off] {
-            for (group, members) in grouped(&items, by) {
-                assert!(members.iter().all(|i| in_group(i, &group)), "{group}");
-            }
-        }
+        assert_eq!(of("ghcr.io/acme/api:1.4"), "1.4");
+        assert_eq!(of("ghcr.io/acme/api:1.4@sha256:0123456789ab"), "1.4");
+        assert_eq!(of("localhost:5000/api@sha256:0123456789ab"), "0123456");
+        assert_eq!(of("store:immich"), "");
     }
 }

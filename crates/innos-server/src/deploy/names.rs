@@ -138,6 +138,18 @@ pub(super) fn in_environment(file: &mut Table, names: &BTreeSet<String>, environ
     rename(file, &meant, &ending);
 }
 
+/// The hosts in a variable. A bare word only counts with a scheme or a port, so `LEVEL=api` isn't one.
+fn hosts(value: &str) -> impl Iterator<Item = &str> {
+    value.split(|c: char| c.is_whitespace() || c == ',').filter_map(|part| {
+        let (scheme, rest) = part.split_once("://").map_or((false, part), |(_, rest)| (true, rest));
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let (host, port) = authority.split_once(':').map_or((authority, ""), |(host, port)| (host, port));
+        let numbered = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+        (!host.is_empty() && (scheme || numbered || host.contains('.'))).then_some(host)
+    })
+}
+
 impl Spec {
     fn owner(&self, name: &str) -> Option<&str> {
         self.project_of(name).filter(|project| self.own.contains(*project))
@@ -187,6 +199,24 @@ impl Spec {
             found.insert(address(&format!("{short}.{project}")));
         }
         found
+    }
+
+    /// The services `caller` says it reaches, or has the address of in its variables.
+    pub fn uses(&self, caller: &str) -> BTreeSet<&str> {
+        let Some(service) = self.services.get(caller) else {
+            return BTreeSet::new();
+        };
+        let values = service.container().into_iter().flat_map(|container| container.env.values());
+        let hosts: BTreeSet<&str> = values.flat_map(|value| hosts(value)).collect();
+        let listed = service.reaches.as_ref().map(|reaches| &reaches.services);
+        let others = self.services.keys().filter(|name| *name != caller);
+        others
+            .filter(|name| {
+                listed.is_some_and(|listed| listed.contains(*name))
+                    || self.aliases(name, name, caller).iter().any(|alias| hosts.contains(alias.as_str()))
+            })
+            .map(String::as_str)
+            .collect()
     }
 
     /// Every other name a certificate for this database needs.
@@ -252,6 +282,23 @@ mod tests {
         assert_eq!((spec.project_of("web"), spec.short("web")), (Some("old"), "web"));
         assert_eq!(spec.short_for("shop-api", "shop-cache"), "cache");
         assert_eq!(spec.short_for("api", "shop-cache"), "shop-cache");
+    }
+
+    #[test]
+    fn finds_what_a_service_connects_to() {
+        let found = |value: &str| hosts(value).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(found("http://api.innos:3000/v1"), ["api.innos"]);
+        assert_eq!(found("redis://me:${PASSWORD}@cache:6379/0"), ["cache"]);
+        assert_eq!(found("api:3000, web.innos"), ["api", "web.innos"]);
+        assert!(found("api").is_empty() && found("info:debug").is_empty());
+
+        let shop = format!("{SHOP}[services.web.env]\nAPI = \"http://api.innos\"\nNAME = \"blog\"\n");
+        let projects = [("shop", shop.as_str()), ("blog", BLOG)];
+        let projects = projects.map(|(name, source)| (name.to_owned(), source.to_owned())).into();
+        let naming = [("shop".to_owned(), true), ("blog".to_owned(), true)].into();
+        let spec = parse_toml(&merge_as("[databases.main]\nengine = \"postgres\"\n", &projects, &naming).unwrap()).unwrap();
+        assert_eq!(spec.uses("shop-web"), ["main", "shop-api"].into());
+        assert!(spec.uses("blog-api").is_empty());
     }
 
     #[test]

@@ -38,7 +38,7 @@ inn os deploy apply deploy.toml
 
 ## Looking before you leap
 
-Turn on **Approve each commit** in Deploy's settings, and new commits wait on the Deploys page until someone lets them through. Each one lists what it would change.
+Turn on **Approve each commit** in Deploy's settings, and new commits wait on the Overview page until someone lets them through. Each one lists what it would change.
 
 ## What happens during a deploy
 
@@ -77,7 +77,7 @@ The new version starts next to the old one as `web-next` and gets 5% of visitors
 
 ## Going back
 
-Open an earlier deploy and choose **Roll back to this**. New commits then wait until you deploy one, so the bad one doesn't come straight back.
+Open the project, choose an earlier deploy and press **Roll back to this**. If the newest deploy failed, the button to go back is at the top of the project. New commits then wait until you deploy one, so the bad one doesn't come straight back.
 
 ![The list of deploys, with the newest one marked as live](../images/server-deploys.webp)
 

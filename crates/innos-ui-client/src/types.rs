@@ -1565,6 +1565,9 @@ pub struct DeployedItem {
     pub database: Option<DeployedDatabase>,
     #[serde(default)]
     pub databases: Vec<String>,
+    /// The other services it connects to.
+    #[serde(default)]
+    pub uses: Vec<String>,
     #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
@@ -1972,6 +1975,47 @@ pub struct ContainerStats {
     pub memory_bytes: Option<u64>,
     pub memory_limit: Option<u64>,
     pub restarts: Option<u64>,
+}
+
+/// Requests a second that went through one server to a service, and how many of them failed.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ServiceLoad {
+    pub requests: f64,
+    #[serde(default)]
+    pub failed: f64,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+pub struct DeployedJobs {
+    #[serde(default)]
+    pub jobs: Vec<DeployedJob>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct DeployedJob {
+    pub name: String,
+    #[serde(default)]
+    pub deployed: bool,
+    #[serde(default)]
+    pub schedule: Option<String>,
+    #[serde(default)]
+    pub next: Option<i64>,
+    #[serde(default)]
+    pub before: Option<Vec<String>>,
+    /// The latest first.
+    #[serde(default)]
+    pub runs: Vec<JobRun>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct JobRun {
+    pub id: String,
+    pub fired_at: i64,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]

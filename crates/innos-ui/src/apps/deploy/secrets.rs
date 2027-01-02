@@ -18,10 +18,17 @@ use crate::{
 };
 
 #[derive(Clone)]
-enum Target {
+pub enum Target {
     Shared,
     Service(String),
     Project(String),
+}
+
+/// Asks for a secret's value, and its name too when there's none yet.
+pub fn ask(target: Target, name: Option<String>, used_by: Vec<String>, live: &Entity<Live>, cx: &mut gpui::App) {
+    let live = live.clone();
+    let view = cx.new(|cx| SecretDialog::new(target, name, used_by, live, cx));
+    dialog::show(view, cx);
 }
 
 struct SecretDialog {
@@ -523,7 +530,7 @@ fn summary(vault: &ServiceVault, theme: &Theme) -> (String, crate::color::Color)
     (parts.join(" · "), theme.mist)
 }
 
-fn waiting_in(view: &Deployment, project: &str, name: &str) -> Vec<String> {
+pub fn waiting_in(view:&Deployment, project: &str, name: &str) -> Vec<String> {
     view.vaults
         .services
         .iter()

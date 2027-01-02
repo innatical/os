@@ -44,24 +44,12 @@ pub const WALLPAPER_KEY: &str = "innos-wallpaper";
 
 pub const DEPLOY_KEY: &str = "innos-deploy-sidebar";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Grouping {
-    Project,
-    Kind,
-    Server,
-    Off,
-}
-
-/// How Deploy's sidebar lists what's deployed.
+/// How Deploy shows a project's services.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeployList {
-    pub group: Option<Grouping>,
-    pub worst_first: bool,
-    pub only_problems: bool,
-    /// The one project shown, or an empty name for everything without a project.
-    pub project: Option<String>,
+    /// Whether they're in a list instead of on a map.
+    pub list: bool,
 }
 
 pub struct Prefs {

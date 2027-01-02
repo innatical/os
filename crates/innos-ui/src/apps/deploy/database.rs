@@ -16,7 +16,7 @@ use super::{
     shared::{
         AMBER, Busy, Container, Done, GREEN, Level, Live, RED, RESTING, Shown, ago, amber_text, card, dot,
         engine_name, facts, gather, heading, health, hint, level_dot, level_text, list, loading, red_text,
-        row, server_state, steps, totals,
+        row, server_state, short_name, steps, totals,
     },
 };
 use crate::{
@@ -2093,7 +2093,7 @@ impl Render for DatabasePage {
                                     .font_weight(FontWeight::EXTRA_BOLD)
                                     .text_size(px(30.))
                                     .line_height(px(38.))
-                                    .child(item.label()),
+                                    .child(short_name(&item)),
                             )
                             .child(super::shared::tag(
                                 format!("{} {}", engine_name(&db.engine), db.version),

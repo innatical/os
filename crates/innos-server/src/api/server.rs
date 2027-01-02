@@ -2113,6 +2113,7 @@ fn items_json(
                 "kind": kind,
                 "database": database,
                 "databases": service.databases.keys().collect::<Vec<_>>(),
+                "uses": now.spec.uses(name),
                 "group": now.spec.group(name),
                 "from": from,
                 "on": on,

@@ -66,10 +66,16 @@ Packages in the image only change when someone commits newer ones:
 | `image/base/nvidia/versions` | NVIDIA's driver, from NVIDIA's repository |
 | `image/base/mac/kernel` | The Mac kernel, from Debian's Apple silicon archive |
 
-On the first of every month, the **Image packages** workflow moves all three to the newest versions, builds every image and opens a pull request. **Security fixes only arrive when you merge it.** To do it yourself, for example before a release:
+On the first of every month, the **Image packages** workflow moves all three forward, builds every image and opens a pull request. **Security fixes only arrive when you merge it.** To do it yourself, for example before a release:
 
 ```sh
 just desktop packages
+```
+
+Debian moves to how it was a week ago, which gives people time to catch a bad upload, and it never goes back to an older snapshot than the current one. NVIDIA's driver and the Mac kernel move to the newest versions. When a security fix can't wait a week, take Debian's newest packages:
+
+```sh
+just desktop packages newest
 ```
 
 The build warns once the packages are over 45 days old. The Mac archive only keeps a kernel for a few months, so a Mac image can't be built from pins much older than that.

@@ -3168,7 +3168,7 @@ dependencies = [
 [[package]]
 name = "innui"
 version = "0.3.0"
-source = "git+https://github.com/innatical/ui?branch=main#b7d05cc689a2073a33853ef910a928a0843992dc"
+source = "git+https://github.com/innatical/ui?branch=main#2841b897b4c1bce966e3df36dfa4fad74c57a820"
 dependencies = [
  "anyhow",
  "futures",

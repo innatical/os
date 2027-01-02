@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gpui::{
     App, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled, StyledImage, Window,
@@ -7,7 +10,7 @@ use gpui::{
 
 use api::{FilesAt, WallpaperImage};
 
-use innos_look::{H, Shape, W};
+use innos_look::{H, Photo, Shape, W};
 
 use crate::{
     color::Color,
@@ -17,7 +20,7 @@ use crate::{
     prefs::{self, Prefs},
     session::Session,
     compositor,
-    theme::{Theme, Wallpaper},
+    theme::{Accent, Theme, Wallpaper},
 };
 
 pub fn wallpaper_svg(theme: &Theme, width: f32) -> String {
@@ -44,22 +47,48 @@ fn shape(window: &Window) -> Shape {
 struct Fetched {
     images: HashMap<ServedKey, Option<Arc<Image>>>,
     failed: bool,
+    /// Photos this computer doesn't have.
+    missing: HashSet<Wallpaper>,
 }
 
 impl gpui::Global for Fetched {}
 
+pub(crate) const THUMBNAIL: u32 = 480;
+
+/// The colors a wallpaper is drawn in. Photos are the same in all of them.
+fn drawn_in(theme: &Theme) -> (String, bool) {
+    match theme.wallpaper {
+        Wallpaper::Photo(_) => (crate::theme::look(&Accent::INNDIGO).param(), false),
+        _ => (crate::theme::look(&theme.accent).param(), theme.dark),
+    }
+}
+
+/// Whether a wallpaper can go, now that another one is wanted.
+fn outdated(held: &ServedKey, wanted: &ServedKey) -> bool {
+    match (held.2, wanted.2) {
+        (Wallpaper::Photo(held_photo), Wallpaper::Photo(photo)) => {
+            held.3 > THUMBNAIL && wanted.3 > THUMBNAIL && held_photo != photo
+        }
+        (Wallpaper::Photo(_), _) | (_, Wallpaper::Photo(_)) => false,
+        _ => held.0 != wanted.0 || held.1 != wanted.1,
+    }
+}
+
 pub(crate) fn served(theme: &Theme, pixels: f32, cut: Option<Shape>, cx: &mut App) -> Served {
-    if !cfg!(target_family = "wasm")
-        || theme.wallpaper == Wallpaper::Custom
-        || cx.default_global::<Fetched>().failed
-    {
+    let fetched = cx.default_global::<Fetched>();
+    let unavailable = match theme.wallpaper {
+        Wallpaper::Custom => true,
+        Wallpaper::Photo(_) => fetched.missing.contains(&theme.wallpaper),
+        _ => !cfg!(target_family = "wasm") || fetched.failed,
+    };
+    if unavailable {
         return Served::Unavailable;
     }
     let Some(api) = cx.try_global::<Session>().map(|s| s.api.clone()) else {
         return Served::Unavailable;
     };
-    let accent = crate::theme::look(&theme.accent).param();
-    let key = (accent.clone(), theme.dark, theme.wallpaper, innos_look::snap(pixels), cut);
+    let (accent, dark) = drawn_in(theme);
+    let key = (accent.clone(), dark, theme.wallpaper, innos_look::snap(pixels), cut);
     if let Some(held) = cx.global::<Fetched>().images.get(&key) {
         return held.clone().map_or(Served::Loading, Served::Ready);
     }
@@ -68,13 +97,13 @@ pub(crate) fn served(theme: &Theme, pixels: f32, cut: Option<Shape>, cx: &mut Ap
         let old: Vec<ServedKey> = fetched
             .images
             .keys()
-            .filter(|k| k.0 != key.0 || k.1 != key.1)
+            .filter(|held| outdated(held, &key))
             .cloned()
             .collect();
         old.iter().filter_map(|k| fetched.images.remove(k).flatten()).collect()
     };
     for image in stale {
-        image.remove_asset(cx);
+        drop_unshown(Some(image), cx);
     }
     cx.global_mut::<Fetched>().images.insert(key.clone(), None);
     cx.spawn(async move |cx| {
@@ -90,7 +119,11 @@ pub(crate) fn served(theme: &Theme, pixels: f32, cut: Option<Shape>, cx: &mut Ap
                 }
                 Err(_) => {
                     held.images.remove(&key);
-                    held.failed = true;
+                    if key.2.photo().is_some() {
+                        held.missing.insert(key.2);
+                    } else {
+                        held.failed = true;
+                    }
                 }
             }
             cx.refresh_windows();
@@ -98,6 +131,13 @@ pub(crate) fn served(theme: &Theme, pixels: f32, cut: Option<Shape>, cx: &mut Ap
     })
     .detach();
     Served::Loading
+}
+
+/// A photo's thumbnail if it's here already, without asking for it.
+pub(crate) fn held_thumbnail(photo: &'static Photo, cx: &App) -> Option<Arc<Image>> {
+    let images = &cx.try_global::<Fetched>()?.images;
+    let held = images.iter().find(|(key, _)| key.2 == Wallpaper::Photo(photo) && key.3 == THUMBNAIL && key.4.is_none());
+    held?.1.clone()
 }
 
 #[derive(Default)]
@@ -117,6 +157,11 @@ pub fn thumbnail(cx: &mut App) -> Arc<Image> {
     let theme = *cx.global::<Theme>();
     if theme.wallpaper == Wallpaper::Custom
         && let Some(image) = custom_image(cx)
+    {
+        return image;
+    }
+    if theme.wallpaper.photo().is_some()
+        && let Served::Ready(image) = served(&theme, THUMBNAIL as f32, None, cx)
     {
         return image;
     }
@@ -369,6 +414,31 @@ pub fn choose_image(cx: &mut App) {
     .detach();
 }
 
+#[derive(Default)]
+struct Photos(Option<Vec<&'static Photo>>);
+
+impl gpui::Global for Photos {}
+
+/// The photos that came with the computer. Servers and older versions don't have any.
+pub(crate) fn photos(cx: &mut App) -> Vec<&'static Photo> {
+    if let Some(photos) = &cx.default_global::<Photos>().0 {
+        return photos.clone();
+    }
+    let Some(api) = cx.try_global::<Session>().map(|s| s.api.clone()) else {
+        return Vec::new();
+    };
+    cx.set_global(Photos(Some(Vec::new())));
+    cx.spawn(async move |cx| {
+        let found = api.wallpapers().await.unwrap_or_default();
+        cx.update(|cx| {
+            cx.set_global(Photos(Some(found.iter().filter_map(|id| Photo::named(id)).collect())));
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    Vec::new()
+}
+
 #[derive(Clone, PartialEq)]
 enum ScreenKey {
     Custom(u64),
@@ -390,7 +460,10 @@ fn share_with_screens(theme: &Theme, cx: &mut App) {
     let key = match &custom {
         Some(image) => ScreenKey::Custom(image.id()),
         None if theme.wallpaper == Wallpaper::Custom => return,
-        None => ScreenKey::Builtin(crate::theme::look(&theme.accent).param(), theme.dark, theme.wallpaper),
+        None => {
+            let (accent, dark) = drawn_in(theme);
+            ScreenKey::Builtin(accent, dark, theme.wallpaper)
+        }
     };
     if cx.default_global::<Screens>().0.as_ref() == Some(&key) {
         return;
@@ -441,7 +514,7 @@ pub fn wallpaper(window: &mut Window, cx: &mut App) -> impl IntoElement {
         custom_image(cx)
     } else {
         let pixels = (shape.across as f32).max(shape.down as f32 * W / H);
-        let cut = (shape.across < shape.down).then_some(shape);
+        let cut = (theme.wallpaper.photo().is_some() || shape.across < shape.down).then_some(shape);
         match served(&theme, pixels, cut, cx) {
             Served::Ready(image) => Some(image),
             Served::Loading => None,

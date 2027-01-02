@@ -100,7 +100,7 @@ impl State {
             *moved = true;
         }
         let Some(grab) = &self.grab else { return };
-        let own = self.native(grab.id()).is_some_and(|n| n.natural || n.fixed());
+        let own = self.native(grab.id()).is_some_and(|n| n.natural || n.fixed() || crate::confine::is_question(n));
         let width = self.native(grab.id()).map_or(wm::Width::DEFAULT, |n| n.width());
         let on_screen = |rect: Rect| {
             let local = Rectangle::new(rect.loc - area.loc, rect.size);

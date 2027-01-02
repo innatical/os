@@ -16,6 +16,7 @@ use gpui::{
 };
 use innos_desktop_protocol::{
     Area, Backdrop, Dropped, Event, Layout, Look, Outgoing, Permission, Pick, Picked, Pin, Question, Request, Saved, Width, WindowState,
+    service::Power,
 };
 use innos_desktop_ui::layers::Layers;
 use serde_json::{Value, json};
@@ -48,6 +49,7 @@ const GRIP: f32 = 40.;
 const SLOP: f32 = 4.;
 const BAR: f32 = 40.;
 const ASK: (f32, f32) = (460., 300.);
+const QUESTION: &str = "permission/1";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
@@ -159,6 +161,9 @@ pub struct Stage {
     pub closing: Vec<Gone>,
     pub spots: HashMap<u32, Rect>,
     picks: HashMap<u64, Waiting>,
+    /// Who waits for the person's password, to pair a phone.
+    confirm: Option<Waiting>,
+    allow: Option<Waiting>,
     machine: Machine,
     installer: Installer,
     look: Option<Look>,
@@ -282,6 +287,9 @@ impl Stage {
         if scene.new_phone {
             machine.add_phone();
         }
+        if scene.phone_asks {
+            machine.ask_to_read();
+        }
         if let Some(permissions) = fake.permissions() {
             machine.set_permissions(permissions);
         }
@@ -305,6 +313,8 @@ impl Stage {
             closing: Vec::new(),
             spots: HashMap::new(),
             picks: HashMap::new(),
+            confirm: None,
+            allow: None,
             machine,
             installer: Installer::default(),
             look: None,
@@ -347,6 +357,7 @@ impl Stage {
         self.wanted.clear();
         self.spots.clear();
         self.picks.clear();
+        (self.confirm, self.allow) = (None, None);
         ui::forget_data(cx);
         self.start(cx);
     }
@@ -593,11 +604,22 @@ impl Stage {
         loop {
             let ask = self.inbox.borrow_mut().asks.pop_front();
             if let Some(Ask { view, request, reply }) = ask {
-                if let Request::PickFiles(pick) = request {
-                    self.pick(pick, view, reply, cx);
-                } else {
-                    let answer = self.handle(view, request, cx);
-                    self.reply(view, reply, answer, cx);
+                match request {
+                    Request::PickFiles(pick) => self.pick(pick, view, reply, cx),
+                    Request::PairPhone { on: true } => {
+                        let about = Question::Password { reason: "Show a code that pairs a phone?".into(), own: true };
+                        let window = self.question("Settings", about, cx);
+                        self.confirm = Some(Waiting { asker: view, reply, window });
+                    }
+                    Request::AllowService { app, more } => {
+                        let about = Question::Service { app, powers: vec![Power::Background, Power::Network], more };
+                        let window = self.question("Acme VPN", about, cx);
+                        self.allow = Some(Waiting { asker: view, reply, window });
+                    }
+                    _ => {
+                        let answer = self.handle(view, request, cx);
+                        self.reply(view, reply, answer, cx);
+                    }
                 }
                 self.animated = true;
             } else if std::mem::take(&mut self.dirty) {
@@ -766,6 +788,40 @@ impl Stage {
                 }
                 self.lock(false, cx);
             }
+            Request::Fit { height, .. } => {
+                let (height, most) = (height as f32, self.size.1 - TOP - DOCK);
+                if let Some(window) = self.windows.iter().find(|n| n.key == QUESTION).map(|n| n.id) {
+                    self.change(window, cx, |n| {
+                        if let Some(free) = &mut n.free {
+                            free.size.height = px(height);
+                            free.origin.y = px((TOP + (most - height) / 2.).round());
+                        }
+                    });
+                }
+            }
+            Request::Permit { .. } => {
+                if let Some(window) = self.windows.iter().find(|n| n.key == QUESTION).map(|n| n.id) {
+                    self.close(window, cx);
+                }
+            }
+            Request::Confirmed { password: Some(password), .. } if password == "wrong" => return Err("wrong_password".into()),
+            Request::Confirmed { password, .. } => {
+                let window = self.windows.iter().find(|n| n.key == QUESTION).map(|n| n.id);
+                if password.is_some()
+                    && let Some(waiting) = self.confirm.take()
+                {
+                    let answer = self.handle(None, Request::PairPhone { on: true }, cx);
+                    self.reply(waiting.asker, waiting.reply, answer, cx);
+                }
+                if password.is_some()
+                    && let Some(waiting) = self.allow.take()
+                {
+                    self.reply(waiting.asker, waiting.reply, Ok(json!(true)), cx);
+                }
+                if let Some(window) = window {
+                    self.close(window, cx);
+                }
+            }
             Request::Picked { id, paths, filter } => {
                 if let Some(waiting) = self.picks.remove(&id) {
                     let answer = paths.map_or(Value::Null, |paths| json!(Picked { paths, filter }));
@@ -852,6 +908,9 @@ impl Stage {
     }
 
     fn frame(&self, key: &str, layout: Layout, free: Option<Rect>) -> Rect {
+        if let Some(free) = free.filter(|_| key == QUESTION) {
+            return free;
+        }
         rect(values(place::frame_for(place_of(layout), free, Width::of(key), self.size.0, self.size.1)).map(f32::floor))
     }
 
@@ -943,9 +1002,18 @@ impl Stage {
 
     /// Opens the question of an app that wants to use a folder.
     pub fn ask(&mut self, cx: &mut Context<Self>) {
-        let asked = Permission { id: 1, app: "Acme.AppImage".into(), publisher: None, about: Question::Folder("Documents".into()) };
-        let route = serde_json::to_string(&asked).unwrap_or_default();
+        self.question("Acme.AppImage", Question::Folder("Documents".into()), cx);
+    }
+
+    /// Opens the question of an app that wants the person to give their password.
+    pub fn confirm(&mut self, cx: &mut Context<Self>) {
+        self.question("Acme", Question::Password { reason: "Show the recovery codes?".into(), own: false }, cx);
+    }
+
+    fn question(&mut self, app: &str, about: Question, cx: &mut Context<Self>) -> u32 {
         let (w, h) = ASK;
+        let asked = Permission { id: 1, app: app.into(), publisher: None, about };
+        let route = serde_json::to_string(&asked).unwrap_or_default();
         let (x, y) = ((self.size.0 - w) / 2., TOP + (self.size.1 - TOP - DOCK - h) / 2.);
         let saved = Saved {
             layout: Layout::Free,
@@ -954,8 +1022,8 @@ impl Stage {
             back: None,
             minimized: false,
         };
-        let (key, view) = ("permission/1".to_owned(), View::Window { key: "permission".into(), route });
-        self.open(key.clone(), key, view, None, Some(saved), None, cx);
+        let (key, view) = (QUESTION.to_owned(), View::Window { key: "permission".into(), route });
+        self.open(key.clone(), key, view, None, Some(saved), None, cx)
     }
 
     /// Works out where a window goes, and tells it how it's framed.
@@ -1092,6 +1160,10 @@ impl Stage {
             && let Some(waiting) = self.picks.remove(&pick)
         {
             self.reply(waiting.asker, waiting.reply, Ok(Value::Null), cx);
+        }
+        let confirm = self.confirm.take_if(|waiting| waiting.window == id);
+        for waiting in confirm.into_iter().chain(self.allow.take_if(|waiting| waiting.window == id)) {
+            self.reply(waiting.asker, waiting.reply, Ok(json!(false)), cx);
         }
         if self.grab.as_ref().is_some_and(|g| g.id() == id) {
             (self.grab, self.preview) = (None, None);

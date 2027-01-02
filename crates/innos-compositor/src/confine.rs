@@ -12,16 +12,20 @@ use std::{
 
 use innos_desktop_protocol::{AppPermissions, Argument, FromConfined, Permission, Publisher, Question as About, Request, ToConfined};
 use serde_json::json;
-use smithay::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
+use smithay::{
+    backend::input::InputTime,
+    reexports::calloop::{Interest, Mode, PostAction, generic::Generic},
+};
 
 use crate::{
+    confirm::Check,
     settings::Work,
     state::{Native, State},
 };
 
-const SIZE: (i32, i32) = (460, 300);
-/// Has room for an account name, a password and what was wrong with them.
-const SERVICE_SIZE: (i32, i32) = (500, 460);
+/// How big a question is until it says how tall it has to be.
+pub const SIZE: (i32, i32) = (460, 300);
+const MIN_HEIGHT: i32 = 160;
 const LONGEST_NAME: usize = 60;
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,9 @@ pub fn is_question(native: &Native) -> bool {
 struct Question {
     id: u64,
     window: u32,
+    /// For a question that takes a password to say yes to.
+    check: Option<Check>,
+    checking: bool,
 }
 
 struct Program {
@@ -73,9 +80,35 @@ pub struct Confined {
 }
 
 impl Confined {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.next += 1;
         self.next
+    }
+
+    fn question(&mut self, id: u64) -> Option<&mut Question> {
+        self.programs.iter_mut().find_map(|p| p.asking.as_mut().filter(|q| q.id == id))
+    }
+
+    pub fn takes_password(&mut self, id: u64) -> bool {
+        self.question(id).is_some_and(|q| q.check.is_some())
+    }
+
+    pub fn start_check(&mut self, id: u64) -> Option<Check> {
+        let question = self.question(id).filter(|q| !q.checking)?;
+        let check = question.check.clone()?;
+        question.checking = true;
+        Some(check)
+    }
+
+    pub fn end_check(&mut self, id: u64) {
+        if let Some(question) = self.question(id) {
+            question.checking = false;
+        }
+    }
+
+    /// What a running app is called, by its ID.
+    pub fn name(&self, app: &str) -> Option<String> {
+        self.programs.iter().find(|p| p.app.as_deref() == Some(app)).map(|p| p.name.clone())
     }
 }
 
@@ -267,14 +300,16 @@ impl State {
         let Some(program) = self.confined(id) else { return };
         let (app, publisher) = (program.name.clone(), program.publisher.clone());
         let question = self.confined.next();
-        let parent = self.focused_window();
         tracing::info!(id, app, ?about, "asking for permission");
-        let size = if matches!(about, About::Service { .. }) { SERVICE_SIZE } else { SIZE };
+        let check = match &about {
+            About::Service { app, powers, .. } => Some(Check::Service { app: app.clone(), powers: powers.clone() }),
+            _ => None,
+        };
         let permission = Permission { id: question, app, publisher, about };
-        let window = self.open_dialog("permission", question, &permission, size, parent);
+        let window = self.open_dialog("permission", question, &permission, SIZE, None);
         let Some(program) = self.confined(id) else { return };
         match window {
-            Some(window) => program.asking = Some(Question { id: question, window }),
+            Some(window) => program.asking = Some(Question { id: question, window, check, checking: false }),
             None => drop(say(&program.stream, &ToConfined::Answer { allow: None })),
         }
     }
@@ -311,6 +346,27 @@ impl State {
         }
     }
 
+    /// Makes a question as tall as what's in it, around the same middle.
+    pub fn fit_question(&mut self, id: u64, height: i32) {
+        let key = format!("permission/{id}");
+        let Some(native) = self.natives.iter().find(|n| n.key == key) else { return };
+        let (window, screen) = (native.id, native.screen);
+        let Some((area, bars, _)) = self.screen(screen) else { return };
+        let most = area.size.h - bars.top - bars.dock - 32;
+        let height = height.min(most).max(MIN_HEIGHT);
+        let (top, bottom) = (bars.top, area.size.h - bars.dock - height);
+        self.change(window, |native| {
+            if let Some(rect) = &mut native.free {
+                rect.loc.y = (rect.loc.y + (rect.size.h - height) / 2).min(bottom).max(top);
+                rect.size.h = height;
+            }
+        });
+        // Its buttons moved, so a pointer that stays still is over something else now.
+        if let Some(pointer) = self.seat.get_pointer().filter(|p| !p.is_grabbed()) {
+            self.pointer_to(pointer.current_location(), InputTime::now());
+        }
+    }
+
     /// An app is stopped until its question is answered, so no other window may cover it.
     pub fn questions_on_top(&mut self) {
         self.natives.sort_by_key(|n| is_question(n) && !n.minimized);
@@ -319,7 +375,7 @@ impl State {
     /// The app may have ended before its question's window appeared, which couldn't be closed until now.
     pub fn close_if_unwanted_question(&mut self, window: u32) {
         let question = self.native(window).is_some_and(is_question);
-        if question && !self.confined.programs.iter().any(|p| p.asking.as_ref().is_some_and(|q| q.window == window)) {
+        if question && !self.confirms.owns(window) && !self.confined.programs.iter().any(|p| p.asking.as_ref().is_some_and(|q| q.window == window)) {
             self.close(window);
         }
     }

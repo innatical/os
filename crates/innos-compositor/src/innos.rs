@@ -5,7 +5,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use innos_desktop_protocol::channel::Channel;
+use innos_desktop_protocol::{channel::Channel, service::Power};
 use serde_json::{Value, json};
 
 const LISTEN_FDS_START: RawFd = 3;
@@ -100,11 +100,22 @@ pub fn can_unlock() -> bool {
 }
 
 pub fn unlock(password: &str) -> Result<(), String> {
+    check("/api/desktop/unlock", &json!({ "password": password }))
+}
+
+/// Has a store app's service run, if the password is an administrator's.
+pub fn allow_service(app: &str, powers: &[Power], username: Option<&str>, password: &str) -> Result<(), String> {
+    check(&format!("/api/linux/{app}/service"), &json!({ "username": username, "password": password, "powers": powers }))
+}
+
+/// Sends innos a password, and says what was wrong with it.
+fn check(path: &str, body: &Value) -> Result<(), String> {
     let channel = CHANNEL.get().ok_or("unavailable")?;
-    let body = json!({ "password": password }).to_string();
-    match channel.request("POST", "/api/desktop/unlock", body.as_bytes()) {
+    match channel.request("POST", path, body.to_string().as_bytes()) {
         Ok((200..=299, _)) => Ok(()),
         Ok((401, _)) => Err("wrong_password".into()),
+        Ok((403, _)) => Err("not_an_administrator".into()),
+        Ok((409, _)) => Err("service_changed".into()),
         Ok((429, _)) => Err("rate_limited".into()),
         Ok((status, reply)) => {
             tracing::warn!(status, reply = %String::from_utf8_lossy(&reply), "innos couldn't check the password");
@@ -142,6 +153,16 @@ pub fn account_phones(computer: &Value) -> Result<Value, String> {
     let path = format!("{COMPANION}/account");
     match channel.request("POST", &path, computer.to_string().as_bytes()).map_err(|e| e.to_string())? {
         (200, reply) => serde_json::from_slice(&reply).map_err(|e| e.to_string()),
+        (status, _) => Err(format!("innos answered {status}")),
+    }
+}
+
+/// Ends a phone's sign-in to the person's innaticalID.
+pub fn sign_out_phone(key: &str) -> Result<(), String> {
+    let channel = CHANNEL.get().ok_or("this desktop has no innos")?;
+    let (path, body) = (format!("{COMPANION}/sign-out"), json!({ "key": key }).to_string());
+    match channel.request("POST", &path, body.as_bytes()).map_err(|e| e.to_string())? {
+        (200..=299, _) => Ok(()),
         (status, _) => Err(format!("innos answered {status}")),
     }
 }

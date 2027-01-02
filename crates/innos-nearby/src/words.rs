@@ -69,6 +69,12 @@ pub enum Refusal {
     Locked,
     TooBig,
     Failed,
+    /// The computer is asking its owner whether this phone can do that.
+    Asking,
+    /// The computer's owner doesn't let this phone do that.
+    NotAllowed,
+    /// The computer couldn't check for too long whether this phone is still on the innaticalID.
+    Unchecked,
     /// Something a newer version asked for, or a newer reason.
     #[serde(other)]
     Unknown,

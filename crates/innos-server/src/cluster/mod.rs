@@ -978,24 +978,25 @@ impl Cluster {
         if !Self::is_leader(&running) {
             return Ok(());
         }
-        let known: Vec<String> = running.shared.borrow().rows.keys().cloned().collect();
-        let mut missing: rows::Rows = rows::everything(&mirror.pool)
-            .await?
-            .into_iter()
-            .filter(|(table, _)| !known.contains(table))
-            .collect();
+        let mut missing: BTreeSet<&str> = {
+            let shared = running.shared.borrow();
+            let tables = rows::TABLES.iter().map(|(table, _)| *table);
+            tables.filter(|table| !shared.rows.contains_key(*table)).collect()
+        };
         let features: BTreeSet<&'static str> =
-            missing.keys().filter_map(|table| rows::feature_for(table)).collect();
+            missing.iter().filter_map(|table| rows::feature_for(table)).collect();
         for feature in features {
             if !self.lacking(&[feature].into()).await.is_empty() {
-                missing.retain(|table, _| rows::feature_for(table) != Some(feature));
+                missing.retain(|table| rows::feature_for(table) != Some(feature));
             }
         }
         if missing.is_empty() {
             return Ok(());
         }
+        let mut tables = rows::everything(&mirror.pool).await?;
+        tables.retain(|table, _| missing.contains(table.as_str()));
         self.write(Command::SeedFrom {
-            tables: missing,
+            tables,
             node: running.identity.node,
         })
         .await

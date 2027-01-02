@@ -26,8 +26,9 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
-use crate::{Identity, PublicKey};
+use crate::{Identity, PublicKey, is_local};
 
+const MOST_ADDRESSES: usize = 8;
 /// Both sides have to speak the same version.
 const PROTOCOL: &[u8] = b"innos-nearby/1";
 const MOST_MESSAGE: usize = 1 << 20;
@@ -205,7 +206,8 @@ impl Door {
     }
 }
 
-/// Reaches the computer with this key at the first of the addresses that it answers on.
+/// Reaches the computer with this key at the first of the addresses that it answers on. Addresses outside of
+/// the local network aren't tried, since anyone can make a code.
 pub async fn connect(
     addresses: &[SocketAddr],
     computer: PublicKey,
@@ -226,7 +228,8 @@ pub async fn connect(
     let connector = TlsConnector::from(Arc::new(config));
 
     let mut tries = tokio::task::JoinSet::new();
-    for address in addresses.iter().copied() {
+    let local = addresses.iter().copied().filter(|a| is_local(a.ip()));
+    for address in local.take(MOST_ADDRESSES) {
         let connector = connector.clone();
         tries.spawn(timeout(PATIENCE, async move {
             let stream = TcpStream::connect(address).await?;

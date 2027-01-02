@@ -8,7 +8,7 @@ stage=$work/stage-$port
 rm -rf "$stage"; mkdir -p "$stage/bin" "$stage"/layer/{etc/systemd/system,etc/systemd/user,etc/pam.d,etc/innos,usr/local/bin,usr/share}
 cd "$repo"
 docker run --rm -v "$stage/bin":/out -v innos-desktop-target:/t -v innos-native-target:/n --entrypoint sh innos-desktop-dev -c \
-    'for f in /t/debug/innos /t/debug/innos-desktop /t/debug/innos-portal /n/debug/innos-desktop-ui; do strip -o /out/$(basename $f) $f; done'
+    'for f in /t/debug/innos /t/debug/innos-desktop /t/debug/innos-portal /t/debug/innos-companion /n/debug/innos-desktop-ui; do strip -o /out/$(basename $f) $f; done'
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo zigbuild -q --locked -p innos-confine --target aarch64-unknown-linux-musl
 cp target/aarch64-unknown-linux-musl/debug/innos-confine "$stage/bin/"
 cp image/layer/etc/systemd/system/innos-desktop*.service image/bin/innos.service "$stage/layer/etc/systemd/system/"

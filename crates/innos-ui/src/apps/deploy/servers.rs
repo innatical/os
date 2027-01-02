@@ -96,7 +96,7 @@ fn card(entry: &TrafficEntry, reading: Option<&Reading>, view: &Deployment, go: 
             .text_color(theme.mist)
             .hover(move |s| s.text_color(ink))
             .on_click(move |_, _, cx| go(Route::Project(target.clone()), cx))
-            .child(div().flex_1().min_w_0().truncate().child(title(project, view)))
+            .child(div().flex_1().min_w_0().truncate().child(title(project)))
             .child(marks(up, all, theme))
     });
     let rows: Vec<_> = rows.collect();

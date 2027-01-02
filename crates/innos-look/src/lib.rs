@@ -1,7 +1,9 @@
 mod color;
+mod photos;
 mod wallpaper;
 
 pub use color::Color;
+pub use photos::{PHOTOS, Photo};
 pub use wallpaper::{H, W, svg};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +53,7 @@ pub enum Wallpaper {
     Halftone,
     Grain,
     Plain,
+    Photo(&'static Photo),
     Custom,
 }
 
@@ -66,7 +69,7 @@ impl Wallpaper {
             "grain" => Self::Grain,
             "plain" => Self::Plain,
             "custom" => Self::Custom,
-            _ => Self::Lines,
+            _ => Photo::named(name).map_or(Self::Lines, Self::Photo),
         }
     }
 
@@ -81,7 +84,15 @@ impl Wallpaper {
             Self::Halftone => "halftone",
             Self::Grain => "grain",
             Self::Plain => "plain",
+            Self::Photo(photo) => photo.id,
             Self::Custom => "custom",
+        }
+    }
+
+    pub fn photo(self) -> Option<&'static Photo> {
+        match self {
+            Self::Photo(photo) => Some(photo),
+            _ => None,
         }
     }
 }
@@ -174,6 +185,23 @@ pub fn picture(bytes: &[u8], shape: Shape) -> Result<Vec<u8>, String> {
     jpeg(&fill(image.into_rgb8(), shape), 85)
 }
 
+/// One of the photos that come with the desktop, this wide or made to fill a screen.
+#[cfg(feature = "render")]
+pub fn photo(bytes: Vec<u8>, width: u32, shape: Option<Shape>) -> Result<Vec<u8>, String> {
+    use image::{ImageFormat, ImageReader};
+
+    let (w, h) = ImageReader::with_format(std::io::Cursor::new(&bytes), ImageFormat::Jpeg)
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    let shape = match shape {
+        Some(shape) => shape,
+        None if width >= w => return Ok(bytes),
+        None => Shape { across: width, down: (h * width).div_ceil(w) },
+    };
+    let image = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    jpeg(&fill(image.into_rgb8(), shape), 90)
+}
+
 #[cfg(feature = "render")]
 pub fn render(
     accent: &Accent,
@@ -182,7 +210,7 @@ pub fn render(
     width: u32,
     shape: Option<Shape>,
 ) -> Result<Vec<u8>, String> {
-    if !WIDTHS.contains(&width) || kind == Wallpaper::Custom {
+    if !WIDTHS.contains(&width) || matches!(kind, Wallpaper::Photo(_) | Wallpaper::Custom) {
         return Err("no such wallpaper".into());
     }
     let text = svg(accent, dark, kind, width as f32);
@@ -233,6 +261,16 @@ mod tests {
             None
         );
         assert_eq!(Accent::from_param("1f9a5c,7fd9a4,03110a,nothex"), None);
+    }
+
+    #[test]
+    fn photos_go_by_their_names() {
+        for photo in PHOTOS {
+            let kind = Wallpaper::named(photo.id);
+            assert_eq!(kind, Wallpaper::Photo(photo));
+            assert_eq!(kind.name(), photo.id);
+        }
+        assert_eq!(Wallpaper::named("nope"), Wallpaper::Lines);
     }
 
     #[test]

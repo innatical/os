@@ -253,6 +253,7 @@ pub fn router(server: Arc<Server>, extra: Extra) -> Router {
         .route("/windows", get(windows).put(set_windows))
         .route("/look", get(look).put(set_look))
         .route("/wallpaper", get(wallpaper))
+        .route("/wallpapers", get(wallpapers))
         .route("/account", get(account).put(set_account))
         .route("/account/password", put(change_password))
         .route("/account/sessions", get(sessions).delete(end_other_sessions))
@@ -1399,11 +1400,21 @@ struct WallpaperQuery {
     down: Option<u32>,
 }
 
+/// The photos this computer comes with.
+async fn wallpapers(_: Anyone) -> Json<Vec<&'static str>> {
+    Json(crate::wallpaper::photos())
+}
+
+/// The sign-in screen shows people's wallpapers before anyone has signed in.
 async fn wallpaper(
     State(state): State<AppState>,
-    _: Anyone,
+    seat: Option<Extension<Seat>>,
+    person: Result<Anyone>,
     Query(query): Query<WallpaperQuery>,
 ) -> Result<Response> {
+    if !matches!(seat, Some(Extension(Seat::Greeter))) {
+        person?;
+    }
     let shape = query.across.zip(query.down).map(|(across, down)| Shape { across, down });
     let wanted = crate::wallpaper::Wanted::parse(
         &query.style,

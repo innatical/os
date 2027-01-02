@@ -3,10 +3,13 @@ use std::{
     fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use innos_nearby::Link;
+use innos_nearby::{Link, tidy};
 use tokio::io::AsyncWriteExt;
 
 const MOST_NAME: usize = 200;
@@ -16,8 +19,29 @@ const CHUNK: usize = 64 << 10;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-pub fn fits(folder: &Path, size: u64) -> bool {
-    free(folder).is_ok_and(|free| size.saturating_add(SPARE) <= free)
+/// How much of the files that are arriving now isn't on the disk yet, at most.
+static ARRIVING: Mutex<u64> = Mutex::new(0);
+
+/// Room on the disk that's held for a file while it arrives.
+pub struct Room(u64);
+
+impl Room {
+    /// Nothing if it doesn't fit beside the other files that are arriving.
+    pub fn hold(folder: &Path, size: u64) -> Option<Self> {
+        let mut arriving = ARRIVING.lock().unwrap();
+        let wanted = arriving.checked_add(size)?;
+        if wanted.checked_add(SPARE)? > free(folder).ok()? {
+            return None;
+        }
+        *arriving = wanted;
+        Some(Self(size))
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        *ARRIVING.lock().unwrap() -= self.0;
+    }
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -81,8 +105,8 @@ fn place(part: &Path, folder: &Path, name: &str) -> io::Result<String> {
 /// A phone names the file but doesn't get to say where it goes, or to hide it.
 fn clean(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let name: String = name.chars().filter(|c| !c.is_control()).collect();
-    let name = name.trim().trim_start_matches('.').trim_start();
+    let name = tidy(name);
+    let name = name.trim_start_matches('.').trim_start();
     if name.is_empty() {
         return "File".to_owned();
     }
@@ -111,6 +135,7 @@ mod tests {
             ("C:\\x\\notes.txt", "notes.txt"),
             (".hidden", "hidden"),
             ("a\nb\0.txt", "ab.txt"),
+            ("photo\u{202e}gpj.sh", "photogpj.sh"),
             ("..", "File"),
             ("folder/", "File"),
             ("", "File"),
@@ -122,6 +147,17 @@ mod tests {
             long.len() <= MOST_NAME && long.ends_with("é.heic"),
             "{long}"
         );
+    }
+
+    #[test]
+    fn files_arriving_together_have_to_fit_together() {
+        let folder = std::env::temp_dir();
+        let most = free(&folder).unwrap() - SPARE;
+        let held = Room::hold(&folder, most / 4 * 3).unwrap();
+        assert!(Room::hold(&folder, most / 4 * 3).is_none());
+        assert!(Room::hold(&folder, u64::MAX).is_none());
+        drop(held);
+        assert!(Room::hold(&folder, most / 4 * 3).is_some());
     }
 
     #[test]

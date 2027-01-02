@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use innos_nearby::{Battery, Computer};
+use innos_nearby::{Battery, Computer, is_local};
 
 const SUPPLIES: &str = "/sys/class/power_supply";
 const MOST_ADDRESSES: usize = 4;
@@ -60,14 +60,14 @@ pub fn addresses(port: u16) -> Vec<SocketAddr> {
         .filter(|i| !i.is_loopback())
         .map(|i| i.ip())
         .collect();
-    found.retain(|ip| match ip {
-        IpAddr::V4(ip) => !ip.is_link_local(),
-        IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+    found.retain(|ip| {
+        is_local(*ip)
+            && match ip {
+                IpAddr::V4(ip) => !ip.is_link_local(),
+                IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+            }
     });
-    found.sort_by_key(|ip| match ip {
-        IpAddr::V4(ip) => !ip.is_private() as u8,
-        IpAddr::V6(ip) => 2 + !ip.is_unique_local() as u8,
-    });
+    found.sort_by_key(IpAddr::is_ipv6);
     found.truncate(MOST_ADDRESSES);
     found
         .into_iter()

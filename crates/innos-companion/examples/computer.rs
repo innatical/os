@@ -47,6 +47,11 @@ async fn main() -> std::io::Result<()> {
             CompanionRequest::Save { saved } => fs::write(&kept, saved.to_string())?,
             CompanionRequest::Phones(phones) => {
                 for phone in &phones.phones {
+                    if phone.asking {
+                        println!("{} may read what's copied from now on", phone.name);
+                        let id = phone.id.clone();
+                        told.push(json!({ "event": CompanionEvent::Allow { id, reads: true } }));
+                    }
                     println!(
                         "{} is {}{}",
                         phone.name,

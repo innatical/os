@@ -159,6 +159,7 @@ The scripts in `crates/innos-confine/tests/desktop` run the real desktop in a VM
 | `store.sh` | Installing, updating and removing a store app |
 | `package.sh` | The same with a `.deb` |
 | `services.sh` | The same with an app that has a service |
+| `confirm.sh` | The password prompt, from Settings and from an app |
 
 The websites, GitHub and store in these tests only exist in the VM.
 

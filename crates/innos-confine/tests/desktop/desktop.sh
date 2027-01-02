@@ -3,7 +3,7 @@
 # target/desktop-vm. usage: desktop.sh [keep], which leaves the VM running
 . "$(dirname "$0")/start.sh"
 said() { in_vm "journalctl -b --no-pager -o json | grep -a innos.app.x- | python3 -c 'import json, sys; m = [json.loads(l) for l in sys.stdin]; print(*[x[\"MESSAGE\"] for x in m if x[\"SYSLOG_IDENTIFIER\"].startswith(\"innos.app\") and x[\"MESSAGE\"].startswith((\"Doc\", \"Down\"))], sep=\"; \")'"; }
-documents=640,315 downloads=640,361 refuse=713,490 allow=815,490
+documents=640,315 downloads=640,361 refuse=713,454 allow=815,454
 screen wait=2 click=225,308 wait=2.5 click=160,252 wait=1.5 double=450,174 wait=5 "shot=$work/1-app.png"
 is "an AppImage opens from Files" "$(running)" 1
 is "as an app of its own" "$(in_vm 'cat /proc/$(pgrep -f "[/]AppRun")/attr/current | cut -c1-12')" innos.app.x-

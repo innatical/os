@@ -475,7 +475,18 @@ pub(crate) fn claim_dialogs(
         crate::context_menu::register(&menus, cx);
     };
     let on_key = claim.clone();
-    el.capture_any_mouse_down(move |_, _, cx| claim(cx)).capture_key_down(move |_, _, cx| on_key(cx))
+    // An element's own listener isn't told about clicks on what covers it, which here is everything.
+    let on_mouse = gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    claim(cx);
+                }
+            });
+        },
+    );
+    el.child(on_mouse.absolute().size_0()).capture_key_down(move |_, _, cx| on_key(cx))
 }
 
 /// Tells the compositor the colors to frame windows in, and the look the dock should take.
@@ -948,7 +959,7 @@ impl Home {
                     id: alert.id.into(),
                     title: alert.title.into(),
                     text: alert.text.into(),
-                    phone: false,
+                    phone: None,
                 })
                 .collect();
             let attention = notices.iter().any(|n| n.active);

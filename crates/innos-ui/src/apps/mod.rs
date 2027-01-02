@@ -6,7 +6,6 @@ pub(crate) mod native;
 pub(crate) mod passwords;
 mod permission;
 mod secrets;
-mod service;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
 mod stats;
@@ -67,9 +66,14 @@ pub fn open(key: &str, window: &mut Window, cx: &mut App) -> Option<Opened> {
         });
     }
     if let Some(asked) = key.strip_prefix("permission#") {
-        let (view, chrome) = permission::open(serde_json::from_str(asked).ok()?, cx);
+        let asked: innos_desktop_protocol::Permission = serde_json::from_str(asked).ok()?;
+        let title = match asked.about {
+            innos_desktop_protocol::Question::Password { .. } => "Enter your password",
+            _ => "Allow this?",
+        };
+        let (view, chrome) = permission::open(asked, cx);
         return Some(Opened {
-            title: "Allow this?".into(),
+            title: title.into(),
             icon: DockIcon::Builtin(Builtin::Files),
             view,
             chrome: Some(chrome),

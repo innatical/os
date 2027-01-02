@@ -272,6 +272,26 @@ pub enum Request {
     PickFiles(Pick),
     /// From a permission window: what the person said.
     Permit { id: u64, allow: bool },
+    /// From a permission window: how tall it has to be for what's in it.
+    Fit { id: u64, height: i32 },
+    /// Has the person give their password in a window of the desktop's own, for the app called `app`. Answers
+    /// whether they did, and never with the password.
+    Confirm { app: String, reason: String },
+    /// Asks whether a store app's service may run, which takes an administrator's password in the same window.
+    /// Answers whether it does now. `more` is whether it was allowed fewer powers before.
+    AllowService {
+        app: String,
+        #[serde(default)]
+        more: bool,
+    },
+    /// From that window: the password, which fails if it's wrong, or nothing if they cancelled. `username` is the
+    /// administrator's account when it isn't the person's own.
+    Confirmed {
+        id: u64,
+        #[serde(default)]
+        username: Option<String>,
+        password: Option<String>,
+    },
     /// From a picker window: what was chosen, or nothing if it was cancelled.
     Picked {
         id: u64,
@@ -303,10 +323,15 @@ pub enum Request {
     OpenFile { path: String },
     /// Answers with the paired [`Phones`]. They also arrive as [`Event::Phones`] whenever they change.
     Phones,
-    /// Starts showing a code to pair a phone with, or stops.
+    /// Starts showing a code to pair a phone with, or stops. Starting asks for the person's password first, and
+    /// answers false if they didn't give it.
     PairPhone { on: bool },
     ForgetPhone { id: String },
-    /// Notes that the person knows about a phone that was [`Phone::new`].
+    /// Lets a phone read what's copied, or stops it.
+    AllowPhone { id: String, reads: bool },
+    /// Ends the sign-in of a phone with this [`Phone::key`] to the person's innaticalID.
+    SignOutPhone { key: String },
+    /// Notes that the person knows about a phone that was [`Phone::new`] or [`Phone::asking`], without deciding anything.
     SeenPhone { id: String },
 }
 
@@ -406,8 +431,11 @@ pub struct Picked {
 pub enum PortalRequest {
     /// Opens the file picker. Answers with a [`Picked`], or null if it was cancelled.
     PickFiles(Pick),
-    /// Closes the picker that the request numbered `pick` opened.
-    CancelPick { pick: u64 },
+    /// Asks for the person's password for the app with this ID, if it's known which one it is. Answers whether
+    /// they gave it.
+    Confirm { app: Option<String>, reason: String },
+    /// Closes the window that the request numbered `request` opened.
+    Cancel { request: u64 },
     /// Opens a link in a confined app, by ID.
     OpenLink { app: String, link: String },
 }
@@ -459,6 +487,7 @@ pub enum CompanionEvent {
     Pair { on: bool },
     Forget { id: String },
     Seen { id: String },
+    Allow { id: String, reads: bool },
 }
 
 /// The phones paired with this computer.
@@ -478,6 +507,20 @@ pub struct Phone {
     /// Whether it was added by the person's innaticalID, and they haven't been told yet.
     #[serde(default)]
     pub new: bool,
+    #[serde(default)]
+    pub key: String,
+    /// Whether it's signed in to the person's innaticalID, however it was paired.
+    #[serde(default)]
+    pub account: bool,
+    /// Whether it can read what's copied. Nothing until the person decided.
+    #[serde(default)]
+    pub reads: Option<bool>,
+    /// Whether it tried to read what's copied and waits for the person to decide.
+    #[serde(default)]
+    pub asking: bool,
+    /// When it last read what was copied, in seconds.
+    #[serde(default)]
+    pub read_at: Option<i64>,
 }
 
 /// One of an app's arguments. A file the person opened may be somewhere else for a confined app, so its
@@ -659,6 +702,8 @@ pub enum Question {
     Same(String),
     /// Whether a store app's service may run with these powers. `more` when it was allowed fewer before.
     Service { app: String, powers: Vec<service::Power>, more: bool },
+    /// The person's password. `own` is whether innaticalOS wrote the reason, and not an app.
+    Password { reason: String, own: bool },
 }
 
 /// What `innos-portal` tells apps about the desktop. It arrives as an event at the start and whenever it changes.

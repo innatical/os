@@ -1,9 +1,9 @@
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use innos_desktop_protocol::{
@@ -11,7 +11,7 @@ use innos_desktop_protocol::{
 };
 use innos_nearby::{
     Ask, Code, Computer, Door, HEARTBEAT, Identity, Link, MOST_TEXT, PATIENCE, PublicKey, Refusal,
-    SERVICE, Told,
+    SERVICE, Told, is_local, tidy,
 };
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,13 @@ use tokio::{
 
 use crate::{desktop::Desktop, files, machine};
 
-const MOST_CONNECTIONS: usize = 32;
+/// Connections that haven't shown a key yet, in all and from one address.
+const MOST_ARRIVING: usize = 32;
+const MOST_FROM_ONE: usize = 8;
+/// Connections of phones that aren't paired, which can't take the place of ones that are.
+const MOST_STRANGERS: usize = 4;
+/// Open connections of each paired phone.
+const MOST_PER_PHONE: usize = 8;
 const MOST_NAME: usize = 64;
 /// How long a phone can hold a connection without asking for anything.
 const IDLE: Duration = Duration::from_secs(60);
@@ -38,6 +44,10 @@ const FRESH: Duration = Duration::from_secs(10);
 /// How old it can be when one connects that the innaticalID added, which may be signed out by now.
 const STALE: Duration = Duration::from_secs(5 * 60);
 const ANSWERS: Duration = Duration::from_secs(30);
+/// How many seconds phones that the innaticalID added are let in without hearing that they're still on it.
+const TRUSTED: i64 = 7 * 24 * 60 * 60;
+/// How many seconds pass before hearing from innatical again is worth writing down.
+const CHECKED_AGAIN: i64 = 60 * 60;
 
 /// What innos keeps, where the person's other programs can't read it.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -54,6 +64,15 @@ struct Saved {
     /// Keys of the innaticalID's phones that the person doesn't want here.
     #[serde(default)]
     removed: Vec<String>,
+    /// When innatical last said which phones are on the innaticalID, in seconds.
+    #[serde(default)]
+    checked: i64,
+}
+
+impl Saved {
+    fn trusts(&self, phone: &Paired) -> bool {
+        !phone.account || now() - self.checked < TRUSTED
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -65,6 +84,11 @@ struct Paired {
     account: bool,
     #[serde(default)]
     new: bool,
+    /// Whether it can read what's copied. Nothing until the person decided.
+    #[serde(default)]
+    reads: Option<bool>,
+    #[serde(default)]
+    read_at: Option<i64>,
 }
 
 impl Paired {
@@ -103,6 +127,10 @@ struct Inner {
     open: Vec<(u64, String, oneshot::Sender<()>)>,
     next: u64,
     listening: Option<Listening>,
+    /// Keys of the phones that are on the person's innaticalID, however they were paired.
+    listed: Vec<String>,
+    /// Keys of the phones that wait to hear whether they can read what's copied.
+    asking: Vec<String>,
 }
 
 struct Hub {
@@ -146,6 +174,7 @@ pub async fn run(
                 phones: Vec::new(),
                 account: false,
                 removed: Vec::new(),
+                checked: 0,
             };
             (made, saved)
         }
@@ -162,6 +191,8 @@ pub async fn run(
             open: Vec::new(),
             next: 1,
             listening: None,
+            listed: Vec::new(),
+            asking: Vec::new(),
         }),
         asked: tokio::sync::Mutex::default(),
     });
@@ -215,6 +246,7 @@ pub async fn run(
             Some(CompanionEvent::Pair { on: false }) => hub.inner().code = None,
             Some(CompanionEvent::Forget { id }) => hub.forget(&id),
             Some(CompanionEvent::Seen { id }) => hub.seen(&id),
+            Some(CompanionEvent::Allow { id, reads }) => hub.allow(&id, reads),
             Some(CompanionEvent::Start { .. }) => continue,
             None => {}
         }
@@ -252,6 +284,11 @@ impl Hub {
                 name: phone.name.clone(),
                 connected,
                 new: phone.new,
+                key: phone.key.clone(),
+                account: inner.listed.contains(&phone.key),
+                reads: phone.reads,
+                asking: inner.asking.contains(&phone.key),
+                read_at: phone.read_at,
             })
         });
         let phones = Phones {
@@ -289,29 +326,50 @@ impl Hub {
         if within.is_some() {
             *asked = Some(Instant::now());
         }
-        let found = match answer {
-            Ok(Ok(found)) => serde_json::from_value::<Option<AccountPhones>>(found),
-            Ok(Err(error)) => {
-                return tracing::debug!(error, "couldn't ask for the innaticalID's phones");
-            }
-            Err(_) => return tracing::debug!("the innaticalID's phones took too long"),
-        };
+        let found = answer
+            .map_err(|_| "it took too long".to_owned())
+            .and_then(|answer| answer)
+            .and_then(|found| {
+                serde_json::from_value::<Option<AccountPhones>>(found).map_err(|e| e.to_string())
+            });
         match found {
             Ok(found) => self.met(found.map(|found| found.phones)),
-            Err(error) => tracing::warn!(%error, "couldn't read the innaticalID's phones"),
+            Err(error) => {
+                tracing::debug!(error, "couldn't ask for the innaticalID's phones");
+                self.expire();
+            }
         }
+    }
+
+    /// Hangs up on phones that could have been signed out for a while without this computer hearing of it.
+    fn expire(&self) {
+        let mut inner = self.inner();
+        let Inner { saved, open, .. } = &mut *inner;
+        let trusted = saved.phones.iter().filter(|phone| saved.trusts(phone));
+        let trusted: Vec<_> = trusted.filter_map(Paired::id).collect();
+        open.retain(|(_, id, _)| trusted.contains(id));
     }
 
     /// Nothing means the person isn't signed in to an innaticalID.
     fn met(&self, found: Option<Vec<AccountPhone>>) {
         {
             let mut inner = self.inner();
-            let Inner { saved, open, .. } = &mut *inner;
-            let before = saved.clone();
+            let Inner {
+                saved,
+                open,
+                listed: known,
+                asking,
+                ..
+            } = &mut *inner;
+            let before = (saved.clone(), known.clone());
             saved.account = found.is_some();
+            if now() - saved.checked > CHECKED_AGAIN {
+                saved.checked = now();
+            }
             let mut found = found.unwrap_or_default();
             found.retain(|phone| PublicKey::from_text(&phone.key).is_some());
-            let listed = |key: &String| found.iter().any(|phone| phone.key == *key);
+            *known = found.iter().map(|phone| phone.key.clone()).collect();
+            let listed = |key: &String| known.contains(key);
             saved.removed.retain(listed);
             saved
                 .phones
@@ -329,24 +387,96 @@ impl Hub {
                         name,
                         account: true,
                         new: true,
+                        reads: None,
+                        read_at: None,
                     }),
                 }
             }
-            if *saved == before {
+            if before.0 == *saved && before.1 == *known {
                 return;
             }
-            let known: Vec<_> = saved.phones.iter().filter_map(Paired::id).collect();
-            open.retain(|(_, id, _)| known.contains(id));
+            asking.retain(|key| saved.phones.iter().any(|phone| phone.key == *key));
+            let paired: Vec<_> = saved.phones.iter().filter_map(Paired::id).collect();
+            open.retain(|(_, id, _)| paired.contains(id));
         }
         self.save();
         self.changed.notify_one();
     }
 
     fn seen(&self, id: &str) {
-        for phone in &mut self.inner().saved.phones {
-            phone.new &= phone.id().as_deref() != Some(id);
+        {
+            let mut inner = self.inner();
+            let Inner { saved, asking, .. } = &mut *inner;
+            if let Some(phone) = saved
+                .phones
+                .iter_mut()
+                .find(|phone| phone.id().as_deref() == Some(id))
+            {
+                phone.new = false;
+                asking.retain(|key| *key != phone.key);
+            }
         }
         self.save();
+    }
+
+    fn allow(&self, id: &str, reads: bool) {
+        {
+            let mut inner = self.inner();
+            let Inner { saved, asking, .. } = &mut *inner;
+            let mut phones = saved.phones.iter_mut();
+            let Some(phone) = phones.find(|phone| phone.id().as_deref() == Some(id)) else {
+                return;
+            };
+            phone.reads = Some(reads);
+            asking.retain(|key| *key != phone.key);
+        }
+        self.save();
+    }
+
+    /// Asks the person the first time, which the phone doesn't wait for.
+    fn may_read(&self, phone: &PublicKey) -> Result<(), Refusal> {
+        if self.locked() {
+            return Err(Refusal::Locked);
+        }
+        let key = phone.text();
+        {
+            let mut inner = self.inner();
+            let Inner { saved, asking, .. } = &mut *inner;
+            let paired = saved.phones.iter().find(|phone| phone.key == key);
+            match paired.ok_or(Refusal::NotPaired)?.reads {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(Refusal::NotAllowed),
+                None if asking.contains(&key) => return Err(Refusal::Asking),
+                None => asking.push(key),
+            }
+        }
+        self.publish();
+        Err(Refusal::Asking)
+    }
+
+    /// Notes that a phone was given what's copied, for the person to see.
+    fn read(&self, phone: &PublicKey) {
+        let key = phone.text();
+        for phone in &mut self.inner().saved.phones {
+            if phone.key == key {
+                phone.read_at = Some(now());
+            }
+        }
+        self.save();
+        self.publish();
+    }
+
+    async fn copied(&self, phone: &PublicKey) -> Result<Told, Refusal> {
+        self.may_read(phone)?;
+        let text = self.answer(CompanionRequest::Copied).await?;
+        let text = text.as_str().map(str::to_owned);
+        if text.as_ref().is_some_and(|text| text.len() > MOST_TEXT) {
+            return Err(Refusal::TooBig);
+        }
+        if text.is_some() {
+            self.read(phone);
+        }
+        Ok(Told::Copied { text })
     }
 
     /// Listens on the network only while there's a phone to hear from, or an innaticalID that can add one.
@@ -397,36 +527,50 @@ impl Hub {
     }
 
     async fn welcome(self: Arc<Self>, listener: TcpListener, door: Door) {
-        let room = Arc::new(Semaphore::new(MOST_CONNECTIONS));
+        let strangers = Arc::new(Semaphore::new(MOST_STRANGERS));
+        let arriving = Arc::new(Mutex::new(Vec::new()));
         loop {
-            let Ok(place) = room.clone().acquire_owned().await else {
-                return;
-            };
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
+            let (stream, from) = match listener.accept().await {
+                Ok((stream, from)) => (stream, from.ip().to_canonical()),
                 Err(error) => {
                     tracing::warn!(%error, "couldn't accept a phone");
                     sleep(Duration::from_secs(1)).await;
                     continue;
                 }
             };
-            let (hub, door) = (self.clone(), door.clone());
+            if !is_local(from) {
+                continue;
+            }
+            let Some(arrival) = Arrival::new(&arriving, from) else {
+                continue;
+            };
+            let (hub, door, strangers) = (self.clone(), door.clone(), strangers.clone());
             tokio::spawn(async move {
-                let _place = place;
-                if let Err(error) = hub.serve(stream, &door).await {
+                if let Err(error) = hub.serve(stream, &door, arrival, &strangers).await {
                     tracing::debug!(%error, "a phone's connection ended");
                 }
             });
         }
     }
 
-    async fn serve(self: &Arc<Self>, stream: TcpStream, door: &Door) -> io::Result<()> {
+    async fn serve(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        door: &Door,
+        arrival: Arrival,
+        strangers: &Semaphore,
+    ) -> io::Result<()> {
         let mut link = door.accept(stream).await?;
+        drop(arrival);
         let key = link.key();
         let mut first = None;
         let opened = match self.opened(&key) {
             Some(opened) => opened,
+            None if self.trusted(&key) == Some(true) => return Ok(()),
             None => {
+                let Ok(_place) = strangers.try_acquire() else {
+                    return Ok(());
+                };
                 let Some(ask) = timeout(PATIENCE, link.hear::<Ask>()).await?? else {
                     return Ok(());
                 };
@@ -435,7 +579,11 @@ impl Hub {
                 }
                 self.meet(Some(FRESH)).await;
                 let Some(opened) = self.opened(&key) else {
-                    return link.say(&no(Refusal::NotPaired)).await;
+                    let why = match self.trusted(&key) {
+                        Some(_) => Refusal::Unchecked,
+                        None => Refusal::NotPaired,
+                    };
+                    return link.say(&no(why)).await;
                 };
                 first = Some(ask);
                 opened
@@ -463,10 +611,24 @@ impl Hub {
             .any(|phone| phone.account && phone.key == text)
     }
 
-    fn opened(self: &Arc<Self>, key: &PublicKey) -> Option<(Opened, oneshot::Receiver<()>)> {
-        let mut inner = self.inner();
+    /// Whether a phone can come in now. Nothing if it isn't paired.
+    fn trusted(&self, key: &PublicKey) -> Option<bool> {
         let text = key.text();
-        if !inner.saved.phones.iter().any(|phone| phone.key == text) {
+        let inner = self.inner();
+        let saved = &inner.saved;
+        let phone = saved.phones.iter().find(|phone| phone.key == text)?;
+        Some(saved.trusts(phone))
+    }
+
+    /// Nothing if the phone can't come in, or has too many connections already.
+    fn opened(self: &Arc<Self>, key: &PublicKey) -> Option<(Opened, oneshot::Receiver<()>)> {
+        if self.trusted(key) != Some(true) {
+            return None;
+        }
+        let mut inner = self.inner();
+        let id = key.id();
+        let open = inner.open.iter().filter(|(_, phone, _)| *phone == id);
+        if open.count() >= MOST_PER_PHONE {
             return None;
         }
         let (close, closed) = oneshot::channel();
@@ -501,6 +663,8 @@ impl Hub {
                 name: named(name),
                 account: false,
                 new: false,
+                reads: Some(true),
+                read_at: None,
             });
         }
         tracing::info!(?phone, "paired a phone");
@@ -519,6 +683,8 @@ impl Hub {
                 saved.removed.extend(keys.map(|phone| phone.key.clone()));
             }
             saved.phones.retain(|phone| !gone(phone));
+            let left: Vec<_> = saved.phones.iter().map(|phone| phone.key.clone()).collect();
+            inner.asking.retain(|key| left.contains(key));
             inner.open.retain(|(_, open, _)| open != id);
         }
         self.save();
@@ -543,15 +709,7 @@ impl Hub {
                     .answer(CompanionRequest::Copy { text })
                     .await
                     .map_or_else(no, |_| Told::Done),
-                Ask::Copied => match self.answer(CompanionRequest::Copied).await {
-                    Ok(text) => match text.as_str() {
-                        Some(text) if text.len() > MOST_TEXT => no(Refusal::TooBig),
-                        text => Told::Copied {
-                            text: text.map(str::to_owned),
-                        },
-                    },
-                    Err(why) => no(why),
-                },
+                Ask::Copied => self.copied(&link.key()).await.unwrap_or_else(no),
                 Ask::File { name, size } => self.file(link, &name, size).await?,
                 Ask::Forget => {
                     link.say(&Told::Done).await?;
@@ -588,13 +746,19 @@ impl Hub {
     }
 
     async fn file(&self, link: &mut Link, name: &str, size: u64) -> io::Result<Told> {
-        if !files::fits(&self.downloads, size) {
+        let Some(_room) = files::Room::hold(&self.downloads, size) else {
             return Ok(no(Refusal::TooBig));
-        }
+        };
         link.say(&Told::Ready).await?;
         let name = files::receive(link, &self.downloads, name, size).await?;
         Ok(Told::Saved { name })
     }
+}
+
+fn now() -> i64 {
+    SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |since| since.as_secs() as i64)
 }
 
 fn no(why: Refusal) -> Told {
@@ -602,11 +766,7 @@ fn no(why: Refusal) -> Told {
 }
 
 fn named(name: &str) -> String {
-    let name: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MOST_NAME)
-        .collect();
+    let name: String = tidy(name).chars().take(MOST_NAME).collect();
     match name.trim() {
         "" => "Phone".into(),
         name => name.to_owned(),
@@ -641,6 +801,32 @@ fn announce(key: &PublicKey, port: u16) -> Result<ServiceDaemon, mdns_sd::Error>
     .enable_addr_auto();
     daemon.register(service)?;
     Ok(daemon)
+}
+
+/// A connection that hasn't shown a key yet.
+struct Arrival(Arc<Mutex<Vec<IpAddr>>>, IpAddr);
+
+impl Arrival {
+    /// Nothing if there are too many, so one device can't keep the others out.
+    fn new(arriving: &Arc<Mutex<Vec<IpAddr>>>, from: IpAddr) -> Option<Self> {
+        let mut now = arriving.lock().unwrap();
+        let same = now.iter().filter(|ip| **ip == from).count();
+        if now.len() >= MOST_ARRIVING || same >= MOST_FROM_ONE {
+            return None;
+        }
+        now.push(from);
+        drop(now);
+        Some(Self(arriving.clone(), from))
+    }
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        let mut now = self.0.lock().unwrap();
+        if let Some(at) = now.iter().position(|ip| *ip == self.1) {
+            now.swap_remove(at);
+        }
+    }
 }
 
 struct Opened {

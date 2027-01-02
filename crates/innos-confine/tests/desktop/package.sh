@@ -32,7 +32,7 @@ in_vm 'rm /root/store/misnamed'; api DELETE $app >/dev/null; api settle >/dev/nu
 is "a package installs, and only its files are kept" "$(api settle) $(kept) $(in_vm 'cd /var/lib/innos/programs/*; ls; ls files' | xargs)" "Acme Notes 1.0 1 0 com.acme.notes.json added.json files opt usr"
 is "its install scripts don't run, and nothing is added to the system" "$(in_vm 'ls -d /root/ran /usr/lib/acme /opt/acme /etc/acme 2>/dev/null | wc -l; dpkg -l acme 2>/dev/null | grep -c ^ii' | xargs)" "0 0"
 is "nothing in it can run as root, or be changed" "$(in_vm 'cd /var/lib/innos/programs; find . -perm /7022 ! -type l | wc -l; find . ! -user root | wc -l' | xargs)" "0 0"
-screen wait=2 click=391,468 wait=5 click=640,315 wait=1.5 move=815,490 wait=1 click=815,490 wait=1 "shot=$work/16-package.png"
+screen wait=2 click=557,445 wait=5 click=640,315 wait=1.5 move=815,454 wait=1 click=815,454 wait=1 "shot=$work/16-package.png"
 is "it opens from the desktop, confined and known by its ID" "$(label) $(answers)" 'innos.app.store-com.acme.notes {"Documents":true}'
 is "it finds its own files where it expects them" "$(sees 'cat usr/share/acme/version opt/acme/version; readlink usr/bin/acme')" "1.0 1.0 ../lib/acme/acme"
 is "but the system's own come first, and it can't change either" "$(sees 'cmp usr/bin/env /usr/bin/env && echo same; touch usr/x opt/x 2>&1 | grep -c Read-only')" "same 2"
@@ -41,7 +41,7 @@ is "a link reaches the copy that's running" "$(copies) $(in_vm 'journalctl -b --
 quit
 in_vm 'echo 2.0 > /root/store/version'; api POST /api/linux/check >/dev/null; sleep 1; api POST $app/update >/dev/null
 is "it updates, and the old version goes" "$(api settle) $(kept)" "Acme Notes 2.0 1 0 com.acme.notes.json"
-screen wait=1 click=391,468 wait=5
+screen wait=1 click=557,445 wait=5
 is "the new one opens" "$(label) $(sees 'cat usr/share/acme/version')" "innos.app.store-com.acme.notes 2.0"
 quit; api DELETE $app >/dev/null; api settle >/dev/null
 is "removing it leaves nothing" "$(kept)" "0 0"

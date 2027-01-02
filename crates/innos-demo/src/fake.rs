@@ -418,6 +418,7 @@ impl Fake {
                 Some(linux)
             }
             "/native" => Some(if self.state.lock().unwrap().server { json!([]) } else { icons::all() }),
+            "/wallpapers" => Some(if self.state.lock().unwrap().server { json!([]) } else { photos() }),
             "/store/desktop" => Some(self.store.clone()),
             "/store/services" if self.online => {
                 self.services.get_or_init(|| catalog::services(&self.agent)).clone().or_else(|| self.data(path))
@@ -477,6 +478,16 @@ impl Fake {
     }
 }
 
+const PHOTOS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../image/layer/usr/share/innos/wallpapers");
+
+fn photos() -> Value {
+    let files = std::fs::read_dir(PHOTOS).into_iter().flatten().flatten();
+    let mut photos: Vec<String> =
+        files.filter_map(|file| file.file_name().to_str()?.strip_suffix(".jpg").map(str::to_owned)).collect();
+    photos.sort();
+    json!(photos)
+}
+
 fn reply(status: u16, body: &Value) -> Result<Response<AsyncBody>> {
     Ok(Response::builder().status(status).header("content-type", "application/json").body(body.to_string().into())?)
 }
@@ -515,6 +526,10 @@ impl HttpClient for Fake {
             }
             if let Some(pack) = self.icon_pack.as_ref().filter(|_| path == "/files/content" && query.ends_with(PACK)) {
                 return futures::future::ready(Ok(Response::new(pack.clone().into()))).boxed();
+            }
+            let style = query.strip_prefix("style=").and_then(|query| query.split('&').next()).filter(|_| path == "/wallpaper");
+            let size = if query.contains("&width=480") { "small/" } else { "" };
+            if let Some(photo) = style.and_then(|style| std::fs::read(format!("{PHOTOS}/{size}{style}.jpg")).ok()) {                return futures::future::ready(Ok(Response::new(photo.into()))).boxed();
             }
             let found = self.read(&path, query);
             // The interface draws its own wallpaper when it can't get one.

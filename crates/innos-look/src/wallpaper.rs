@@ -198,7 +198,7 @@ fn draw(out: &mut String, kind: Wallpaper, p: &Paint) {
                 stops[2].css()
             );
         }
-        Wallpaper::Custom => {}
+        Wallpaper::Photo(_) | Wallpaper::Custom => {}
         Wallpaper::Plain => {
             let fill = if p.dark {
                 p.color.mix_oklch(12.0, p.base)

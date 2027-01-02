@@ -6,7 +6,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::poll_read_buf;
 
 const ROOM: usize = 16 * 1024;
 
@@ -48,17 +49,11 @@ impl Flow {
                 self.closed = true;
                 continue;
             }
-            self.waiting.resize(ROOM, 0);
-            let mut room = ReadBuf::new(&mut self.waiting);
-            let read = Pin::new(&mut *from).poll_read(cx, &mut room);
-            let filled = room.filled().len();
-            self.waiting.truncate(filled);
+            self.waiting.clear();
+            self.waiting.reserve(ROOM);
             self.sent = 0;
-            match read {
-                Poll::Ready(read) => {
-                    read?;
-                    self.ended = filled == 0;
-                }
+            match poll_read_buf(Pin::new(&mut *from), cx, &mut self.waiting) {
+                Poll::Ready(read) => self.ended = read? == 0,
                 Poll::Pending => {
                     if self.unflushed {
                         ready!(Pin::new(&mut *to).poll_flush(cx))?;

@@ -564,7 +564,7 @@ impl SecretsPage {
                 (project, count, missing)
             })
             .filter(|(project, count, _)| !project.is_empty() || *count > 0 || gone(project))
-            .map(|(project, count, missing)| (title(&project, view), count, missing, Route::Vault(project)))
+            .map(|(project, count, missing)| (title(&project), count, missing, Route::Vault(project)))
             .collect();
         rows.push(("Shared".into(), vaults.shared.len(), 0, Route::Shared));
         let last = rows.len() - 1;

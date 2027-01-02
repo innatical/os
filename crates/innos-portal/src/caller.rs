@@ -1,5 +1,4 @@
 //! Works out which app is on the other end of a D-Bus call from its process, never from what it says.
-#![cfg_attr(not(test), expect(dead_code))]
 
 use std::{
     fs::OpenOptions,
@@ -23,7 +22,32 @@ pub enum Caller {
         id: String,
         vouched: bool,
     },
+    /// An app that `innos-confine` runs. The kernel keeps its label, so the ID is its own.
+    Confined {
+        id: String,
+    },
     Unknown,
+}
+
+impl Caller {
+    /// Its ID, unless another program could have claimed it.
+    pub fn id(self) -> Option<String> {
+        match self {
+            Self::Flatpak { id, vouched: true } | Self::Confined { id } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+const CONFINED: &str = "innos.app.";
+
+/// Reads an AppArmor label, like `innos.app.<id> (enforce)`. What an app starts in a sandbox of its own can
+/// have more after `//`.
+fn from_label(label: &[u8]) -> Option<Caller> {
+    let label = std::str::from_utf8(label).ok()?.trim_end_matches('\0');
+    let name = label.strip_suffix(" (enforce)").unwrap_or(label);
+    let id = name.strip_prefix(CONFINED)?.split("//").next()?;
+    (!id.is_empty()).then(|| Caller::Confined { id: id.to_owned() })
 }
 
 pub async fn identify(connection: &Connection, sender: BusName<'_>) -> zbus::Result<Caller> {
@@ -31,6 +55,10 @@ pub async fn identify(connection: &Connection, sender: BusName<'_>) -> zbus::Res
         .await?
         .get_connection_credentials(sender)
         .await?;
+    let label = credentials.linux_security_label();
+    if let Some(confined) = label.and_then(|label| from_label(label)) {
+        return Ok(confined);
+    }
     let Some(pid) = credentials.process_id() else {
         return Ok(Caller::Unknown);
     };
@@ -150,8 +178,25 @@ mod tests {
     fn vouched(info: &str, system: &Path) -> Option<bool> {
         match from_info(info, system) {
             Caller::Flatpak { vouched, .. } => Some(vouched),
-            Caller::Unknown => None,
+            _ => None,
         }
+    }
+
+    #[test]
+    fn a_confined_app_is_known_by_its_label() {
+        let id = |label: &str| from_label(label.as_bytes()).and_then(Caller::id);
+        assert_eq!(id("innos.app.x-12 (enforce)\0").as_deref(), Some("x-12"));
+        assert_eq!(
+            id("innos.app.org.example.Acme").as_deref(),
+            Some("org.example.Acme")
+        );
+        assert_eq!(id("unconfined\0"), None);
+        assert_eq!(id("innos.app."), None);
+        let claimed = Caller::Flatpak {
+            id: ID.into(),
+            vouched: false,
+        };
+        assert_eq!(claimed.id(), None);
     }
 
     #[test]

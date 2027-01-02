@@ -1,10 +1,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
-    AnyElement, App, AppContext, ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    AnyElement, App, AppContext, Bounds, ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Point, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img,
     prelude::FluentBuilder, px, relative,
 };
+use innos_look::Photo;
 
 use crate::{
     icon::{Builtin, Icons},
@@ -15,7 +16,7 @@ use crate::{
     prefs::{self, Mode, Prefs},
     session::Session,
     theme::{Accent, IconPack, Theme, Wallpaper},
-    wallpaper::{self, Served, Upload, wallpaper_svg},
+    wallpaper::{self, Served, THUMBNAIL, Upload, wallpaper_svg},
     widgets::{Size, Variant, button, icon},
 };
 
@@ -55,7 +56,7 @@ struct Thumbs {
 impl gpui::Global for Thumbs {}
 
 fn thumb(kind: Wallpaper, theme: &Theme, cx: &mut App) -> Option<Arc<Image>> {
-    match wallpaper::served(&theme.with_wallpaper(kind), THUMB_WIDTH * 2.0, None, cx) {
+    match wallpaper::served(&theme.with_wallpaper(kind), THUMBNAIL as f32, None, cx) {
         Served::Ready(image) => return Some(image),
         Served::Loading => return None,
         Served::Unavailable => {}
@@ -96,7 +97,7 @@ fn mode_picture(theme: &Theme, dark: bool, cx: &mut App) -> gpui::Div {
     let look = Theme::new(theme.accent, dark).with_wallpaper(theme.wallpaper).with_icons(theme.icons);
     let wall = look.wall;
     let bar = |width: f32, color: Color| div().h(px(5.)).w(relative(width)).rounded_full().bg(color);
-    let image = (theme.dark == dark).then(|| thumb(theme.wallpaper, &look, cx)).flatten();
+    let image = (theme.dark == dark || theme.wallpaper.photo().is_some()).then(|| thumb(theme.wallpaper, &look, cx)).flatten();
     let (ink, faint) = (look.foreground.alpha(0.5), look.foreground.alpha(0.18));
     div()
         .relative()
@@ -242,11 +243,102 @@ fn hex_field(accent: &str, cx: &mut App) -> Entity<TextInput> {
     input
 }
 
-fn pick_accent(accent: String, matching: bool, cx: &mut App) {
+fn show_hex(accent: &str, cx: &mut App) {
     if let Some(field) = cx.try_global::<HexField>().map(|f| f.0.clone()) {
-        let shown = Color::parse(&accent).unwrap_or(Accent::named(&accent).color).css();
+        let shown = Color::parse(accent).unwrap_or(Accent::named(accent).color).css();
         field.update(cx, |field, cx| field.set_value(shown, cx));
     }
+}
+
+/// The photo whose accent is offered to someone who chose their own.
+#[derive(Default)]
+struct Offer(Option<&'static Photo>);
+
+impl gpui::Global for Offer {}
+
+fn pick_photo(photo: &'static Photo, cx: &mut App) {
+    let accent = palette::photo_accent(photo).css();
+    let prefs = cx.global::<Prefs>();
+    let keep = prefs.picked_accent();
+    let offer = keep && prefs.look.accent != accent;
+    cx.set_global(Offer(offer.then_some(photo)));
+    if !keep {
+        show_hex(&accent, cx);
+    }
+    prefs::set_look(
+        |look| {
+            look.wallpaper = photo.id.into();
+            if !keep {
+                look.accent = accent;
+                look.match_wallpaper = true;
+            }
+        },
+        cx,
+    );
+}
+
+fn pick_own_image(cx: &mut App) {
+    let matching = cx.global::<Prefs>().look.match_wallpaper;
+    let accent = palette::own_colors(cx).first().map(|c| c.css()).filter(|_| matching);
+    if let Some(accent) = &accent {
+        show_hex(accent, cx);
+    }
+    prefs::set_look(
+        |look| {
+            look.wallpaper = "custom".into();
+            if let Some(accent) = accent {
+                look.accent = accent;
+            }
+        },
+        cx,
+    );
+}
+
+fn offer(photo: &'static Photo, theme: &Theme) -> gpui::Div {
+    let color = palette::photo_accent(photo);
+    let dot = |color: Color| div().size_5().flex_none().rounded_full().bg(color);
+    div()
+        .col_span_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .p_3()
+        .pl_4()
+        .rounded_2xl()
+        .bg(theme.card)
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(dot(theme.accent.color))
+                .child(icon("arrow-right").size_4().text_color(theme.mist))
+                .child(dot(color))
+                .child(div().ml_1().child("It looks better with this accent")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .child(button("keep-accent", "Keep mine", Variant::Outline, Size::Small, theme).on_click(|_, _, cx| {
+                    cx.set_global(Offer(None));
+                    cx.refresh_windows();
+                }))
+                .child(
+                    button("use-accent", "Use it", Variant::Primary, Size::Small, theme)
+                        .on_click(move |_, _, cx| pick_accent(color.css(), true, cx)),
+                ),
+        )
+}
+
+fn pick_accent(accent: String, matching: bool, cx: &mut App) {
+    cx.set_global(Offer(None));
+    show_hex(&accent, cx);
     prefs::set_look(
         |look| {
             look.accent = accent;
@@ -291,8 +383,12 @@ fn color_section(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::Di
     let accent = cx.global::<Prefs>().accent_name(look);
     let preset = ACCENTS.iter().find(|(id, ..)| accent == *id).map(|(id, ..)| *id);
     let custom = Color::parse(&look.accent).filter(|_| preset.is_none());
-    let walled = Wallpaper::named(&look.wallpaper) == Wallpaper::Custom && look.image.is_some();
-    let found: Vec<Color> = if walled { palette::wallpaper_colors(cx).to_vec() } else { Vec::new() };
+    let walled = match Wallpaper::named(&look.wallpaper) {
+        Wallpaper::Photo(_) => true,
+        Wallpaper::Custom => look.image.is_some(),
+        _ => false,
+    };
+    let found = if walled { palette::wallpaper_colors(cx) } else { Vec::new() };
     let matching = look.match_wallpaper && walled;
     let open = cx.try_global::<ColorsOpen>().is_some_and(|o| o.0);
 
@@ -442,6 +538,107 @@ fn interface_icons(look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> gpui::
         .children(icon_pack::problem(cx).map(|p| div().text_size(px(14.)).text_color(theme.destructive).child(p)))
 }
 
+fn picture(image: Arc<Image>, current: bool) -> AnyElement {
+    img(image)
+        .absolute()
+        .inset_0()
+        .size_full()
+        .rounded(px(if current { 14. } else { 15. }))
+        .object_fit(ObjectFit::Cover)
+        .into_any_element()
+}
+
+/// A photo's thumbnail, which isn't asked for until it's nearly in view.
+fn lazy_picture(photo: &'static Photo, current: bool, theme: &Theme, cx: &App) -> AnyElement {
+    const NEARLY: f32 = 200.;
+
+    if let Some(image) = wallpaper::held_thumbnail(photo, cx) {
+        return picture(image, current);
+    }
+    let theme = *theme;
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(if current { 14. } else { 15. }))
+        .bg(Color::hex(photo.edge))
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    let shown = Bounds { origin: Point::default(), size: window.viewport_size() };
+                    if shown.dilate(px(NEARLY)).intersects(&bounds) {
+                        thumb(Wallpaper::Photo(photo), &theme, cx);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// A wallpaper to choose, with its name under it.
+fn tile(
+    id: &'static str,
+    name: &'static str,
+    picture: Option<AnyElement>,
+    current: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .child(
+            div()
+                .w_full()
+                .rounded_2xl()
+                .overflow_hidden()
+                .when(current, |el| el.border_2().border_color(theme.primary))
+                .when(!current, |el| {
+                    el.border_1().border_color(theme.foreground.alpha(0.1))
+                })
+                .child(div().w_full().relative().pt(relative(0.625)).children(picture)),
+        )
+        .child(name)
+}
+
+fn photo_grid(columns: u16, look: &api::LookPrefs, theme: &Theme, cx: &mut App) -> Option<gpui::Div> {
+    let photos = wallpaper::photos(cx);
+    if photos.is_empty() {
+        return None;
+    }
+    let shown = Wallpaper::named(&look.wallpaper).photo();
+    let at = photos.iter().position(|&photo| shown == Some(photo));
+    let offered = cx.try_global::<Offer>().and_then(|offer| offer.0);
+    let offered = offered.filter(|_| offered == shown && cx.global::<Prefs>().picked_accent());
+    let row_end = at.map(|at| ((at / columns as usize + 1) * columns as usize).min(photos.len()) - 1);
+
+    let mut grid = div().grid().grid_cols(columns).gap_x_4().gap_y_5();
+    for (i, photo) in photos.into_iter().enumerate() {
+        let current = at == Some(i);
+        let picture = lazy_picture(photo, current, theme, cx);
+        let credit = div()
+            .mt(px(-6.))
+            .truncate()
+            .text_size(px(13.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(theme.mist)
+            .child(format!("by {}", photo.by));
+        grid = grid
+            .child(
+                tile(photo.id, photo.name, Some(picture), current, theme)
+                    .child(credit)
+                    .on_click(move |_, _, cx| pick_photo(photo, cx)),
+            )
+            .children(offered.filter(|_| row_end == Some(i)).map(|photo| offer(photo, theme)));
+    }
+    Some(grid)
+}
+
 pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
     let prefs = cx.global::<Prefs>();
     let look = prefs.look.clone();
@@ -473,44 +670,8 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
         let current = Wallpaper::named(&look.wallpaper) == kind;
         let image = thumb(kind, theme, cx);
         walls = walls.child(
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .text_size(px(14.))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    prefs::set_look(
-                        |look| {
-                            look.wallpaper = id.into();
-                            look.match_wallpaper = false;
-                        },
-                        cx,
-                    )
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .rounded_2xl()
-                        .overflow_hidden()
-                        .when(current, |el| el.border_2().border_color(theme.primary))
-                        .when(!current, |el| {
-                            el.border_1().border_color(theme.foreground.alpha(0.1))
-                        })
-                        .child(
-                            div().w_full().relative().pt(relative(0.625)).children(image.map(|image| {
-                                img(image)
-                                    .absolute()
-                                    .inset_0()
-                                    .size_full()
-                                    .rounded(px(if current { 14. } else { 15. }))
-                                    .object_fit(ObjectFit::Cover)
-                            })),
-                        ),
-                )
-                .child(name),
+            tile(id, name, image.map(|image| picture(image, current)), current, theme)
+                .on_click(move |_, _, cx| prefs::set_look(|look| look.wallpaper = id.into(), cx)),
         );
     }
     let can_pick = cx.try_global::<Session>().is_some_and(|s| s.pick_file.is_some());
@@ -557,7 +718,7 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                 .cursor_pointer()
                 .on_click(move |_, _, cx| match (busy, saved) {
                     (true, _) => {}
-                    (false, true) => prefs::set_look(|look| look.wallpaper = "custom".into(), cx),
+                    (false, true) => pick_own_image(cx),
                     (false, false) => wallpaper::choose_image(cx),
                 })
                 .child(
@@ -598,6 +759,8 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
         .gap_3()
         .child(walls)
         .children(problem.map(|p| div().text_size(px(14.)).text_color(theme.destructive).child(p)));
+
+    let photos = photo_grid(columns, &look, theme, cx);
 
     let icons = interface_icons(&look, theme, cx);
     let mut packs = div().flex().flex_col().gap_2();
@@ -671,6 +834,7 @@ pub fn appearance(panel: f32, theme: &Theme, cx: &mut App) -> AnyElement {
                 .child(heading("Wallpaper"))
                 .child(walls),
         )
+        .children(photos.map(|photos| div().flex().flex_col().gap_4().child(heading("Photos")).child(photos)))
         .child(
             div()
                 .flex()

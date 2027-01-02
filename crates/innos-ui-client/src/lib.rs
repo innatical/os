@@ -801,6 +801,11 @@ impl Api {
         self.bytes(&path, Some(8 * 1024 * 1024)).await
     }
 
+    /// Which photos the computer comes with.
+    pub async fn wallpapers(&self) -> Result<Vec<String>> {
+        self.get("/wallpapers").await
+    }
+
     pub async fn system(&self) -> Result<System> {
         self.get("/system").await
     }

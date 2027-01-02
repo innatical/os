@@ -20,14 +20,14 @@ api POST $app/resume >/dev/null
 is "and carries on" "$(api settle)" "Acme Notes 1.0"
 is "from where it was" "$(in_vm 'journalctl -u store-site -o cat --no-pager | awk "/sent from/ {print (\$3 > 0)}" | xargs')" "0 1"
 is "only the copy that runs is kept" "$(kept)" "1 0 com.acme.notes.json"
-screen wait=2 click=391,468 wait=5 click=640,315 wait=1.5 "shot=$work/15-store-app.png" move=815,490 wait=1 click=815,490 wait=1
+screen wait=2 click=557,445 wait=5 click=640,315 wait=1.5 "shot=$work/15-store-app.png" move=815,454 wait=1 click=815,454 wait=1
 is "it opens from the desktop, confined and known by its ID" "$(label) $(answers)" 'innos.app.store-com.acme.notes {"Documents":true}'
 quit
 in_vm 'rm /root/store/slow; echo 2.0 > /root/store/version'; api POST /api/linux/check >/dev/null; sleep 1
 is "a new version is found" "$(api GET /api/linux | python3 -c 'import json, sys; print(json.load(sys.stdin)["updates"])')" "[{'id': 'com.acme.notes', 'version': '2.0'}]"
 api POST $app/update >/dev/null
 is "it updates, and the old version goes" "$(api settle) $(kept)" "Acme Notes 2.0 1 0 com.acme.notes.json"
-asked=$(windows); screen wait=1 click=391,468 wait=5 click=640,315 wait=1.5
+asked=$(windows); screen wait=1 click=557,445 wait=5 click=640,315 wait=1.5
 is "it keeps what it was allowed, without asking" "$(label) $(($(windows) - asked)) $(answers)" 'innos.app.store-com.acme.notes 0 {"Documents":true}'
 api DELETE $app >/dev/null; api settle >/dev/null
 is "it can be removed while it runs" "$(kept) $(label)" "0 0 innos.app.store-com.acme.notes"

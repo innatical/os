@@ -126,8 +126,26 @@ impl Machine {
             permissions: vec![editor],
             clips: clips(),
             pins: Vec::new(),
-            phones: Phones { phones: vec![Phone { id: "1".into(), name: "Sam’s iPhone".into(), connected: true, new: false }], code: None },
+            phones: Phones {
+                phones: vec![Phone {
+                    id: "1".into(),
+                    name: "Sam’s iPhone".into(),
+                    connected: true,
+                    new: false,
+                    key: "phone".into(),
+                    account: true,
+                    reads: Some(true),
+                    asking: false,
+                    read_at: None,
+                }],
+                code: None,
+            },
         }
+    }
+
+    /// Has the phone want to read what's copied.
+    pub fn ask_to_read(&mut self) {
+        self.phones.phones.iter_mut().for_each(|phone| (phone.reads, phone.asking) = (None, true));
     }
 
     /// Has the person's innaticalID add their phone just now.
@@ -278,10 +296,18 @@ impl Machine {
                 Ok(Value::Null)
             }
             Request::Phones => json_of(&self.phones),
+            Request::SignOutPhone { .. } => Ok(Value::Null),
+            Request::AllowPhone { id, reads } => {
+                for phone in self.phones.phones.iter_mut().filter(|phone| phone.id == *id) {
+                    (phone.reads, phone.asking) = (Some(*reads), false);
+                }
+                event = Some(Event::Phones(self.phones.clone()));
+                Ok(Value::Null)
+            }
             Request::PairPhone { on } => {
                 self.phones.code = on.then(|| format!("innatical://pair/{}", "demo".repeat(50)));
                 event = Some(Event::Phones(self.phones.clone()));
-                Ok(Value::Null)
+                Ok(json!(on))
             }
             Request::ForgetPhone { id } => {
                 self.phones.phones.retain(|phone| phone.id != *id);
@@ -289,7 +315,9 @@ impl Machine {
                 Ok(Value::Null)
             }
             Request::SeenPhone { id } => {
-                self.phones.phones.iter_mut().for_each(|phone| phone.new &= phone.id != *id);
+                for phone in self.phones.phones.iter_mut().filter(|phone| phone.id == *id) {
+                    (phone.new, phone.asking) = (false, false);
+                }
                 event = Some(Event::Phones(self.phones.clone()));
                 Ok(Value::Null)
             }

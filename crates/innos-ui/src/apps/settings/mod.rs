@@ -168,7 +168,7 @@ impl Section {
             Section::People => &["users", "accounts", "roles"],
             Section::Backups => &["restore"],
             Section::Updates => &["upgrade", "version"],
-            Section::Appearance => &["wallpaper", "background", "theme", "dark mode", "light mode", "accent", "color", "icons"],
+            Section::Appearance => &["wallpaper", "background", "photo", "theme", "dark mode", "light mode", "accent", "color", "icons"],
             Section::Cloud => &["innaticalcloud", "remote access"],
             Section::Tailscale => &["vpn"],
             Section::Alerts => &["notifications", "webhook"],

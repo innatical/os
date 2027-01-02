@@ -9,6 +9,7 @@ Everything here is in **Settings > Appearance**. Each account has its own look.
 | **Theme** | Light, dark, or System to let the computer decide |
 | **Color** | The accent on buttons, icons and the wallpaper. More has any color you like |
 | **Wallpaper** | A pattern in your accent color, or a picture of your own |
+| **Photos** | Photos that come with innaticalOS. Your accent changes to match, unless you've picked one yourself |
 | **App icons** | Your accent color, or each app's own colors |
 | **Icon pack** | Icons that somebody else has made |
 

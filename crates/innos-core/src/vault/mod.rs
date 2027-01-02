@@ -151,11 +151,41 @@ pub struct Status {
     pub vaults: Vec<VaultView>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct VaultRow {
     pub id: String,
     pub kind: String,
     pub owner: String,
+}
+
+type Sealed = (String, Vec<u8>);
+
+/// The vaults and their secrets as they are in the database, still sealed.
+#[derive(Default)]
+struct Rows {
+    changes: i64,
+    vaults: Vec<VaultRow>,
+    secrets: HashMap<String, HashMap<Vec<u8>, Vec<Sealed>>>,
+}
+
+impl Rows {
+    fn vault(&self, kind: &str, owner: &str) -> Option<&VaultRow> {
+        self.vaults.iter().find(|row| row.kind == kind && row.owner == owner)
+    }
+
+    fn named(&self, vault: &str, key: &Key, name: &str) -> Result<&[Sealed]> {
+        let Some(secrets) = self.secrets.get(vault) else {
+            return Ok(&[]);
+        };
+        Ok(secrets.get(&key.lookup(vault, name)?).map_or(&[], Vec::as_slice))
+    }
+
+    fn find(&self, vault: &str, key: &Key, name: &str) -> Result<Option<(String, Item)>> {
+        self.named(vault, key, name)?
+            .first()
+            .map(|(id, sealed)| Ok((id.clone(), key.open_item(vault, id, sealed)?)))
+            .transpose()
+    }
 }
 
 type Relock = ([u8; 16], [u8; 32]);
@@ -275,6 +305,7 @@ pub struct Vaults {
     protector: Protector,
     me: RwLock<Option<(Arc<Keys>, Protection)>>,
     open: RwLock<HashMap<String, Arc<Key>>>,
+    rows: RwLock<Option<Arc<Rows>>>,
     recovering: Mutex<BTreeMap<String, String>>,
     unlocks: Mutex<HashMap<String, (String, String)>>,
     person_sealed: std::sync::atomic::AtomicBool,
@@ -296,6 +327,7 @@ impl Vaults {
             protector: Protector::new(data_dir),
             me: RwLock::default(),
             open: RwLock::default(),
+            rows: RwLock::default(),
             recovering: Mutex::default(),
             unlocks: Mutex::default(),
             person_sealed: std::sync::atomic::AtomicBool::new(false),
@@ -566,15 +598,33 @@ impl Vaults {
             .map(|(value, _)| value))
     }
 
+    /// Triggers count every write, so the copy in memory is used until something changed.
+    async fn sealed(&self) -> Result<Arc<Rows>> {
+        let changes: i64 = sqlx::query_scalar("SELECT count FROM vault_changes")
+            .fetch_one(&self.pool)
+            .await?;
+        let held = self.rows.read().unwrap().clone();
+        if let Some(rows) = held.filter(|rows| rows.changes == changes) {
+            return Ok(rows);
+        }
+        let vaults = sqlx::query_as("SELECT id, kind, owner FROM vaults ORDER BY created_at, id")
+            .fetch_all(&self.pool)
+            .await?;
+        let listed: Vec<(String, Vec<u8>, String, Vec<u8>)> =
+            sqlx::query_as("SELECT vault_id, lookup, id, sealed FROM secrets ORDER BY created_at, id")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut rows = Rows { changes, vaults, ..Rows::default() };
+        for (vault, lookup, id, sealed) in listed {
+            rows.secrets.entry(vault).or_default().entry(lookup).or_default().push((id, sealed));
+        }
+        let rows = Arc::new(rows);
+        *self.rows.write().unwrap() = Some(rows.clone());
+        Ok(rows)
+    }
+
     async fn row_for(&self, kind: &str, owner: &str) -> Result<Option<VaultRow>> {
-        Ok(sqlx::query_as(
-            "SELECT id, kind, owner FROM vaults WHERE kind = $1 AND owner = $2
-             ORDER BY created_at, id LIMIT 1",
-        )
-        .bind(kind)
-        .bind(owner)
-        .fetch_optional(&self.pool)
-        .await?)
+        Ok(self.sealed().await?.vault(kind, owner).cloned())
     }
 
     pub fn opened(&self, vault: &str) -> Option<Arc<Key>> {
@@ -779,15 +829,7 @@ impl Vaults {
     }
 
     async fn find(&self, vault: &str, key: &Key, name: &str) -> Result<Option<(String, Item)>> {
-        let found: Option<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT id, sealed FROM secrets WHERE vault_id = $1 AND lookup = $2")
-                .bind(vault)
-                .bind(key.lookup(vault, name)?)
-                .fetch_optional(&self.pool)
-                .await?;
-        found
-            .map(|(id, sealed)| key.open_item(vault, &id, &sealed).map(|item| (id, item)))
-            .transpose()
+        self.sealed().await?.find(vault, key, name)
     }
 
     pub async fn names_in(&self, kind: &str, owner: &str) -> Result<Option<Vec<Named>>> {
@@ -937,8 +979,9 @@ impl Vaults {
         if names.is_empty() {
             return Ok(found);
         }
+        let rows = self.sealed().await?;
         for (from, &(kind, owner)) in sources.iter().enumerate() {
-            let Some(row) = self.row_for(kind, owner).await? else {
+            let Some(row) = rows.vault(kind, owner) else {
                 continue;
             };
             let key = self.opened(&row.id).ok_or_else(locked)?;
@@ -946,7 +989,7 @@ impl Vaults {
                 if found.contains_key(name) {
                     continue;
                 }
-                if let Some((_, item)) = self.find(&row.id, &key, name).await? {
+                if let Some((_, item)) = rows.find(&row.id, &key, name)? {
                     found.insert(name.clone(), (item.value, from));
                 }
             }
@@ -955,52 +998,23 @@ impl Vaults {
     }
 
     pub async fn server_secret(&self, name: &str) -> Result<Option<String>> {
-        let vault: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM vaults WHERE kind = $1 ORDER BY created_at, id LIMIT 1",
-        )
-        .bind(SERVER)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(vault) = vault else {
+        let rows = self.sealed().await?;
+        let Some(vault) = rows.vaults.iter().find(|row| row.kind == SERVER) else {
             return Ok(None);
         };
-        let key = self.opened(&vault).ok_or_else(locked)?;
-        let found: Option<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT id, sealed FROM secrets WHERE vault_id = $1 AND lookup = $2")
-                .bind(&vault)
-                .bind(key.lookup(&vault, name)?)
-                .fetch_optional(&self.pool)
-                .await?;
-        found
-            .map(|(id, sealed)| key.open_item(&vault, &id, &sealed).map(|item| item.value))
-            .transpose()
+        let key = self.opened(&vault.id).ok_or_else(locked)?;
+        Ok(rows.find(&vault.id, &key, name)?.map(|(_, item)| item.value))
     }
 
     pub async fn server_secrets(&self, name: &str) -> Result<Vec<(String, String)>> {
-        let vault: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM vaults WHERE kind = $1 ORDER BY created_at, id LIMIT 1",
-        )
-        .bind(SERVER)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(vault) = vault else {
+        let rows = self.sealed().await?;
+        let Some(vault) = rows.vaults.iter().find(|row| row.kind == SERVER) else {
             return Ok(Vec::new());
         };
-        let key = self.opened(&vault).ok_or_else(locked)?;
-        let found: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT id, sealed FROM secrets WHERE vault_id = $1 AND lookup = $2
-             ORDER BY created_at, id",
-        )
-        .bind(&vault)
-        .bind(key.lookup(&vault, name)?)
-        .fetch_all(&self.pool)
-        .await?;
-        found
-            .into_iter()
-            .map(|(id, sealed)| {
-                let item = key.open_item(&vault, &id, &sealed)?;
-                Ok((id, item.value))
-            })
+        let key = self.opened(&vault.id).ok_or_else(locked)?;
+        rows.named(&vault.id, &key, name)?
+            .iter()
+            .map(|(id, sealed)| Ok((id.clone(), key.open_item(&vault.id, id, sealed)?.value)))
             .collect()
     }
 
@@ -1599,5 +1613,47 @@ mod tests {
             key.lookup("v1", "a").unwrap(),
             key.lookup("v2", "a").unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn secrets_written_past_the_vaults_are_noticed() {
+        let dir = std::env::temp_dir().join(format!("innos-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("innos.db")).await.unwrap();
+        let vaults = Vaults::new(store.clone(), &dir);
+        let key = Arc::new(Key::random().unwrap());
+        vaults.open.write().unwrap().insert("v1".into(), key.clone());
+        let sealed = |value: &str| {
+            let item = Item { name: "TOKEN".into(), value: value.into(), ..Item::default() };
+            key.seal_item("v1", "s1", &item).unwrap()
+        };
+        let read = async || vaults.server_secret("TOKEN").await.unwrap();
+        assert_eq!(read().await, None);
+        sqlx::query("INSERT INTO vaults (id, kind, owner, check_hash, created_at) VALUES ('v1', $1, '', x'00', 1)")
+            .bind(SERVER)
+            .execute(&store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO secrets (id, vault_id, lookup, sealed, created_at, updated_at) VALUES ('s1', 'v1', $1, $2, 1, 1)")
+            .bind(key.lookup("v1", "TOKEN").unwrap())
+            .bind(sealed("first"))
+            .execute(&store.pool())
+            .await
+            .unwrap();
+        assert_eq!(read().await.as_deref(), Some("first"));
+        assert!(Arc::ptr_eq(&vaults.sealed().await.unwrap(), &vaults.sealed().await.unwrap()));
+
+        let mut tx = store.pool().begin().await.unwrap();
+        sqlx::query("UPDATE secrets SET sealed = $1").bind(sealed("second")).execute(&mut *tx).await.unwrap();
+        assert_eq!(read().await.as_deref(), Some("first"));
+        tx.commit().await.unwrap();
+        assert_eq!(read().await.as_deref(), Some("second"));
+
+        vaults.open.write().unwrap().clear();
+        assert!(vaults.server_secret("TOKEN").await.is_err());
+        sqlx::query("DELETE FROM secrets").execute(&store.pool()).await.unwrap();
+        vaults.open.write().unwrap().insert("v1".into(), key.clone());
+        assert_eq!(read().await, None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

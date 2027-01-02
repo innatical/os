@@ -3,6 +3,7 @@
 
 mod apps;
 mod caller;
+mod confirm;
 mod display;
 mod link;
 mod settings;
@@ -17,7 +18,7 @@ use zbus::{
     connection, interface, object_server::SignalEmitter,
 };
 
-use crate::{display::Display, link::Link, settings::Settings};
+use crate::{confirm::Confirm, display::Display, link::Link, settings::Settings};
 
 const NAME: &str = "org.freedesktop.impl.portal.desktop.innos";
 const PATH: &str = "/org/freedesktop/portal/desktop";
@@ -366,6 +367,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serve_at(PATH, FileChooser { link: link.clone() })
         .serve_at(PATH, Settings::new(state.clone()))
         .serve_at(OS_PATH, Display::new(state.clone()))
+        .serve_at(OS_PATH, Confirm::new(link.clone()))
         .serve_at(apps::PATH, apps::Apps { link })
         .name(NAME)
         .name(OS_NAME)

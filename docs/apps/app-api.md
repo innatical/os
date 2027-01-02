@@ -6,6 +6,7 @@ Linux apps can use a few things that only innaticalOS has, like finding out whet
 | --- | --- |
 | The accent color, light and dark | Works |
 | `Display` | Works |
+| `Confirm` | Works |
 | `Activities` | Designed, but not built yet |
 | Signing in with innaticalID | An idea for later |
 
@@ -29,6 +30,7 @@ Where a freedesktop standard already covers something, innaticalOS implements th
 | Opening and saving files | `org.freedesktop.portal.FileChooser`, which works today |
 | Keeping the screen awake | Wayland idle inhibit, which works today |
 | Whether HDR is on | `com.innatical.os.Display` |
+| Checking that it's really the person | `com.innatical.os.Confirm` |
 | Games, exports, installs and their progress | `com.innatical.os.Activities` |
 
 The accent and the color scheme are `accent-color` and `color-scheme` in `org.freedesktop.appearance`. `innos-portal` answers those two, and the GTK backend answers the rest.
@@ -44,6 +46,14 @@ Each interface has a `Version` that goes up when something is added. A change th
   <interface name="com.innatical.os.Display">
     <property name="Version" type="u" access="read"/>
     <property name="Hdr" type="b" access="read"/>
+  </interface>
+
+  <interface name="com.innatical.os.Confirm">
+    <property name="Version" type="u" access="read"/>
+    <method name="Ask">
+      <arg name="reason" type="s" direction="in"/>
+      <arg name="confirmed" type="b" direction="out"/>
+    </method>
   </interface>
 
   <interface name="com.innatical.os.Activities">
@@ -67,6 +77,24 @@ Each interface has a `Version` that goes up when something is added. A change th
 ```
 
 `Hdr` is true while any display has HDR on, and `PropertiesChanged` says when that changes.
+
+### Confirm
+
+An app can have the person give their password before it does something sensitive, like showing recovery codes:
+
+```sh
+busctl --user --timeout=300 call com.innatical.os /com/innatical/os com.innatical.os.Confirm Ask s "Show the recovery codes?"
+```
+
+The desktop draws the question and checks the password itself. **The app never gets the password,** only true if it was right, or false if the person cancelled.
+
+- The call answers when the person does, so give it a long timeout. Most D-Bus libraries stop waiting after 25 seconds.
+- The reason is shown in quotes under the app's name. It's cut at 120 characters and loses anything that isn't ordinary text.
+- An app innaticalOS can't identify is shown as "An app".
+- The question closes if the app leaves the bus or the screen locks.
+- Only one question can be open at a time. After the person cancels one, every app has to wait a moment before asking again, and longer each time. Until then `Ask` fails with `LimitsExceeded`.
+
+The answer only tells the app that the person is there. It doesn't give the app any new rights on the computer, and a program that isn't confined could skip asking.
 
 ### Activities
 

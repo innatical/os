@@ -459,7 +459,7 @@ impl Deploy {
         })
     }
 
-    fn name_of(&self, route: &Route, cx: &App) -> String {
+    fn name_of(route: &Route) -> String {
         match route {
             Route::Overview | Route::Release(..) => "Overview".to_owned(),
             Route::New => "New project".to_owned(),
@@ -469,9 +469,8 @@ impl Deploy {
             Route::Settings => "Settings".to_owned(),
             Route::Item(name) => name.clone(),
             Route::Shared => "Shared".to_owned(),
-            Route::Project(project) => {
-                self.live.read(cx).view.as_ref().map_or_else(|| project.clone(), |view| title(project, view))
-            }
+            Route::Project(project) if project.is_empty() => "Cluster services".to_owned(),
+            Route::Project(project) => project.clone(),
         }
     }
 
@@ -483,7 +482,7 @@ impl Deploy {
             }
             route => route,
         };
-        sidebar::show(cx.entity_id(), self.name_of(&route, cx), cx);
+        sidebar::show(cx.entity_id(), Self::name_of(&route), cx);
         self.find.update(cx, |find, cx| find.set_value("", cx));
         if self.route != route {
             self.items.leave(cx);
@@ -621,7 +620,7 @@ impl Deploy {
                             .text_size(px(15.))
                             .line_height(px(20.))
                             .font_weight(if current { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .child(title(&family.name, view)),
+                            .child(family.name.clone()),
                     )
                     .children(text.map(|text| {
                         div()
@@ -645,17 +644,33 @@ impl Deploy {
             .sum();
         let (deploys, sees) = (crate::launch::may("deploy", cx), crate::launch::may("see", cx));
         let mut nav = self.places([(Route::Overview, "gauge", "Overview", usize::from(view.waiting.is_some()))], theme, cx);
-        let families = families(view);
-        if !families.is_empty() || deploys {
+        let (projects, own): (Vec<_>, Vec<_>) = families(view).into_iter().partition(|f| !f.name.is_empty());
+        if !projects.is_empty() || deploys {
             let add = deploys.then(|| {
                 sidebar::heading_button("add-project", "plus", theme)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Route::New, cx)))
                     .into_any_element()
             });
             nav.push(sidebar::section_heading("Projects", false, add, theme));
-            nav.extend(families.iter().map(|family| self.entry(family, view, theme, cx)));
+            nav.extend(projects.iter().map(|family| self.entry(family, view, theme, cx)));
         }
         nav.push(sidebar::section_heading("Cluster", false, None, theme));
+        if !own.is_empty() {
+            let current = match &self.route {
+                Route::Project(project) | Route::Vault(project) => project.is_empty(),
+                Route::Item(name) => view.items.iter().any(|i| &i.name == name && project_of(i).is_empty()),
+                _ => false,
+            };
+            let level = summary("", view).map_or(Level::Ok, |(level, _)| level);
+            nav.push(
+                nav_item(cx.entity_id(), "Services", "cube", current, theme, cx)
+                    .when(level != Level::Ok, |el| {
+                        el.child(div().flex_1()).child(shared::dot(level_dot(level, theme)))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Route::Project(String::new()), cx)))
+                    .into_any_element(),
+            );
+        }
         let cluster = [
             (Route::Traffic, "globe", "Traffic", 0),
             (Route::Secrets, "key", "Secrets", missing),
@@ -728,7 +743,7 @@ impl Deploy {
                 .on_click(cx.listener(move |this, _, _, cx| this.go(Route::Item(name.clone()), cx)))
                 .child(icon(shared::glyph(item)).size(px(14.)).flex_none().text_color(theme.mist))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(short_name(item)))
-                .child(div().flex_none().text_color(theme.mist).child(title(project_of(item), view)))
+                .child(div().flex_none().text_color(theme.mist).child(title(project_of(item))))
                 .when(level != Level::Ok, |el| el.child(shared::dot(level_dot(level, theme))))
         });
         let rows: Vec<_> = rows.collect();
@@ -836,9 +851,9 @@ impl Deploy {
                 let family = families(view).into_iter().find(|f| f.has(project));
                 let page = self.projects.get(project).filter(|page| page.read(cx).roomy(cx)).cloned();
                 let tools = page.map(|page| page.update(cx, |page, cx| page.tools(view, theme, cx)));
-                (title(family.as_ref().map_or(project, |f| &f.name), view), tools)
+                (Self::name_of(&Route::Project(family.map_or_else(|| project.clone(), |f| f.name))), tools)
             }
-            route => (self.name_of(route, cx), None),
+            route => (Self::name_of(route), None),
         };
         sidebar::heading(name, None, tools, theme)
     }
@@ -942,10 +957,7 @@ impl Deploy {
             Route::Shared => Route::Secrets,
             _ => return None,
         };
-        let name = match &back {
-            Route::Project(project) => title(project, view),
-            _ => "Secrets".into(),
-        };
+        let name = Self::name_of(&back);
         Some((back, name))
     }
 

@@ -14,7 +14,7 @@ use std::{
 };
 
 use innos_desktop_protocol::{Envelope, Pick, Picked, PortalRequest, PortalState};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -41,7 +41,7 @@ pub struct Link {
     state: watch::Sender<PortalState>,
 }
 
-/// Closes the picker if whoever asked for it stops waiting.
+/// Closes the window if whoever asked for it stops waiting.
 struct Asked<'a> {
     link: &'a Link,
     seq: u64,
@@ -52,7 +52,7 @@ impl Drop for Asked<'_> {
         if self.link.take(self.seq).is_some() {
             self.link.send(
                 self.link.seq(),
-                &PortalRequest::CancelPick { pick: self.seq },
+                &PortalRequest::Cancel { request: self.seq },
             );
         }
     }
@@ -144,16 +144,24 @@ impl Link {
         });
     }
 
-    pub async fn pick(&self, pick: Pick) -> Result<Option<Picked>, String> {
+    async fn ask<T: DeserializeOwned>(&self, request: &PortalRequest) -> Result<T, String> {
         let seq = self.seq();
         let (answer, answered) = oneshot::channel();
         self.waiting.lock().unwrap().insert(seq, answer);
         let _asked = Asked { link: self, seq };
-        self.send(seq, &PortalRequest::PickFiles(pick));
+        self.send(seq, request);
         let answer = answered
             .await
             .map_err(|_| "the desktop went away".to_owned())??;
         serde_json::from_value(answer).map_err(|e| e.to_string())
+    }
+
+    pub async fn pick(&self, pick: Pick) -> Result<Option<Picked>, String> {
+        self.ask(&PortalRequest::PickFiles(pick)).await
+    }
+
+    pub async fn confirm(&self, app: Option<String>, reason: String) -> Result<bool, String> {
+        self.ask(&PortalRequest::Confirm { app, reason }).await
     }
 
     pub async fn open(&self, app: String, link: String) -> Result<(), String> {
@@ -222,8 +230,22 @@ mod tests {
         let cancel = next(&mut requests).await;
         assert_eq!(
             cancel.body,
-            json!({ "type": "cancel_pick", "pick": opened.seq })
+            json!({ "type": "cancel", "request": opened.seq })
         );
         assert!(link.waiting.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_password_question_answers_yes_or_no() {
+        let (link, mut requests, mut write) = desktop();
+        let asked = tokio::spawn(async move { link.confirm(None, "Show it?".into()).await });
+        let request = next(&mut requests).await;
+        assert_eq!(
+            request.body,
+            json!({ "type": "confirm", "app": null, "reason": "Show it?" })
+        );
+        let reply = format!("{}\n", json!({ "seq": request.seq, "ok": true }));
+        write.write_all(reply.as_bytes()).await.unwrap();
+        assert_eq!(asked.await.unwrap(), Ok(true));
     }
 }

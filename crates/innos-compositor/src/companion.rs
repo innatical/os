@@ -30,6 +30,7 @@ enum Loaded {
     Kept(Result<Option<Value>, String>),
     /// The answer to a request of the companion with this process ID.
     Account { pid: u32, seq: u64, answer: Result<Value, String> },
+    SignedOut { native: bool, seq: u64, answer: Result<(), String> },
 }
 
 #[derive(Default)]
@@ -89,6 +90,23 @@ impl State {
         });
     }
 
+    fn answer_phones(&mut self, native: bool, seq: u64, answer: Result<(), String>) {
+        if let Some(bridge) = self.bridge_for(native) {
+            bridge.reply(seq, answer.map(|()| Value::Null));
+        }
+        self.flush();
+    }
+
+    pub fn sign_out_phone(&mut self, native: bool, seq: u64, key: String) {
+        match self.companion.loaded.clone() {
+            Some(loaded) => drop(std::thread::spawn(move || {
+                let answer = crate::innos::sign_out_phone(&key);
+                drop(loaded.send(Loaded::SignedOut { native, seq, answer }));
+            })),
+            None => self.answer_phones(native, seq, Err("phones can't be used with this desktop".into())),
+        }
+    }
+
     fn companion_loaded(&mut self, loaded: Loaded) {
         let kept = match loaded {
             Loaded::Kept(kept) => kept,
@@ -98,6 +116,7 @@ impl State {
                 }
                 return self.flush_companion();
             }
+            Loaded::SignedOut { native, seq, answer } => return self.answer_phones(native, seq, answer),
         };
         let started = kept.and_then(|saved| self.spawn_companion(saved).map_err(|e| e.to_string()));
         if let Err(error) = started {

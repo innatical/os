@@ -2,17 +2,17 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use gpui::{App, AppContext, Bounds, Entity, Pixels};
+use gpui::{App, AppContext, Bounds, Entity, Pixels, SharedString};
 use innos_desktop_protocol::{
-    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Phones, Pin, Primary, Request,
-    Sound, WindowState,
+    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Phone, Phones, Pin, Primary,
+    Request, Sound, WindowState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ui::{
     Accent, Bar, BarState, Builtin, Dock, DockEvent, DockIcon, DockState, DockWindow,
     SearchItem, Theme,
-    control::{self, ControlCenter, ControlEvent, ControlState, Notice},
+    control::{self, ControlCenter, ControlEvent, ControlState, Notice, PhoneNews},
     theme::IconPack,
 };
 
@@ -63,6 +63,7 @@ enum Waiting {
     Brightness,
     Pins,
     Phones,
+    SignOut { key: SharedString, name: SharedString },
     OpenFile { path: String, from: Option<Area> },
 }
 
@@ -95,8 +96,9 @@ struct Live {
     /// How each file or folder kept in the dock looks, by its path.
     pin_icons: HashMap<String, DockIcon>,
     locked: bool,
-    /// New phones whose notice has to show once the screen is free.
-    arriving: Vec<gpui::SharedString>,
+    phones: Vec<Phone>,
+    /// Notices that have to show once the screen is free.
+    arriving: Vec<Notice>,
 }
 
 impl Live {
@@ -172,38 +174,81 @@ impl Live {
 
     fn got_phones(&mut self, phones: Phones) {
         let before = std::mem::take(&mut self.control.notices);
-        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |at| at.as_secs() as i64);
-        for phone in phones.phones.into_iter().filter(|phone| phone.new) {
-            let id = gpui::SharedString::from(phone.id);
-            if let Some(known) = before.iter().find(|notice| notice.id == id) {
-                self.control.notices.push(known.clone());
-                continue;
+        let removed = |notice: &&Notice| matches!(notice.phone, Some(PhoneNews::Removed { .. }));
+        self.control.notices = before.iter().filter(removed).cloned().collect();
+        for phone in &phones.phones {
+            let id = SharedString::from(phone.id.clone());
+            let news = [
+                phone.new.then(|| PhoneNews::Added(id.clone())),
+                phone.asking.then(|| PhoneNews::Asks(id.clone())),
+            ];
+            for notice in news.into_iter().flatten().map(|news| about(&phone.name, news)) {
+                match before.iter().find(|known| known.id == notice.id) {
+                    Some(known) => self.control.notices.push(known.clone()),
+                    None => self.show(notice),
+                }
             }
-            self.arriving.push(id.clone());
-            self.control.notices.push(Notice {
-                id,
-                source: Default::default(),
-                title: format!("{} was added", phone.name).into(),
-                text: "It uses your innaticalID.".into(),
-                urgent: false,
-                active: false,
-                at: now,
-                place: None,
-                phone: true,
-            });
+            let known = self.phones.iter().find(|known| known.id == phone.id);
+            let read = known.is_some_and(|known| phone.read_at.is_some() && known.read_at != phone.read_at);
+            let notice = about(&phone.name, PhoneNews::Read);
+            let shown = self.control.arrived.iter().chain(&self.arriving).any(|waiting| waiting.id == notice.id);
+            if read && !shown && !self.control.open {
+                self.arriving.push(notice);
+            }
         }
+        self.phones = phones.phones;
+        self.unlist();
+    }
+
+    /// Lists a notice, and has it show for a moment.
+    fn show(&mut self, notice: Notice) {
+        if !self.control.open {
+            self.arriving.push(notice.clone());
+        }
+        self.control.notices.push(notice);
+    }
+
+    /// Stops showing notices that aren't listed anymore.
+    fn unlist(&mut self) {
         let notices = &self.control.notices;
-        let listed = |id: &gpui::SharedString| notices.iter().any(|notice| notice.id == *id);
+        let listed = |notice: &Notice| notice.phone == Some(PhoneNews::Read) || notices.iter().any(|n| n.id == notice.id);
         self.arriving.retain(listed);
-        if self.control.arrived.as_ref().is_some_and(|id| !listed(id)) {
+        if self.control.arrived.as_ref().is_some_and(|notice| !listed(notice)) {
             self.control.arrived = None;
             self.send_control_input();
         }
     }
 
-    fn seen(&mut self, id: &str) {
+    fn drop_notice(&mut self, id: &str) {
         self.control.notices.retain(|notice| notice.id != id);
-        self.bridge.send(None, Request::SeenPhone { id: id.to_owned() });
+        if self.control.arrived.as_ref().is_some_and(|notice| notice.id == id) {
+            self.control.arrived = None;
+            self.send_control_input();
+        }
+        self.unlist();
+    }
+
+    fn seen(&mut self, id: &str) {
+        let shown = self.control.notices.iter().chain(&self.control.arrived).find(|notice| notice.id == id);
+        let phone = shown.and_then(|notice| match &notice.phone {
+            Some(PhoneNews::Added(phone) | PhoneNews::Asks(phone)) => Some(phone.to_string()),
+            _ => None,
+        });
+        self.drop_notice(id);
+        if let Some(id) = phone {
+            self.bridge.send(None, Request::SeenPhone { id });
+        }
+    }
+
+    fn remove_phone(&mut self, id: &str) {
+        let phone = self.phones.iter().find(|phone| phone.id == id).cloned();
+        self.control.notices.retain(|notice| !matches!(&notice.phone, Some(PhoneNews::Added(of) | PhoneNews::Asks(of)) if *of == id));
+        self.unlist();
+        self.bridge.send(None, Request::ForgetPhone { id: id.to_owned() });
+        if let Some(phone) = phone.filter(|phone| phone.account && !phone.key.is_empty()) {
+            let (key, name) = (phone.key.into(), SharedString::from(phone.name));
+            self.show(about(&name, PhoneNews::Removed { key, name: name.clone() }));
+        }
     }
 
     fn control_state(&self) -> ControlState {
@@ -469,6 +514,37 @@ fn sound(volume: Option<f32>, muted: Option<bool>) -> Request {
     Request::SetSound { volume, muted, output: None, input_volume: None, input_muted: None, input: None }
 }
 
+fn about(name: &str, news: PhoneNews) -> Notice {
+    let (id, title, text) = match &news {
+        PhoneNews::Added(id) => (format!("added-{id}"), format!("{name} was added"), "It uses your innaticalID.".to_owned()),
+        PhoneNews::Asks(id) => {
+            (format!("asks-{id}"), "Share your clipboard?".to_owned(), format!("{name} wants to read what you copy."))
+        }
+        PhoneNews::Read => (format!("read-{name}"), format!("{name} read what you copied"), String::new()),
+        PhoneNews::Removed { key, .. } => {
+            (format!("removed-{key}"), format!("{name} was removed"), "It's still signed in to your innaticalID.".to_owned())
+        }
+    };
+    Notice {
+        id: id.into(),
+        source: Default::default(),
+        title: title.into(),
+        text: text.into(),
+        urgent: false,
+        active: false,
+        at: std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |at| at.as_secs() as i64),
+        place: None,
+        phone: Some(news),
+    }
+}
+
+fn shown_for(notice: Option<&Notice>) -> std::time::Duration {
+    match notice.and_then(|notice| notice.phone.as_ref()) {
+        Some(PhoneNews::Read) => std::time::Duration::from_secs(4),
+        _ => ARRIVED,
+    }
+}
+
 fn control_input(open: bool, arrived: bool) -> Vec<Area> {
     match (open, arrived) {
         (true, _) => vec![Area { x: 0, y: 0, w: 1 << 15, h: 1 << 15 }],
@@ -549,8 +625,21 @@ impl Views {
                 all.iter().for_each(|id| l.seen(id));
             }
             ControlEvent::RemovePhone(id) => {
-                l.control.notices.retain(|notice| notice.id != id);
-                l.bridge.send(None, Request::ForgetPhone { id: id.to_string() });
+                l.remove_phone(&id);
+                drop(l);
+                self.arrive(cx);
+                return self.refresh(cx);
+            }
+            ControlEvent::AllowPhone { id, reads } => {
+                l.drop_notice(&format!("asks-{id}"));
+                l.bridge.send(None, Request::AllowPhone { id: id.to_string(), reads });
+                drop(l);
+                self.arrive(cx);
+                return self.refresh(cx);
+            }
+            ControlEvent::SignOutPhone { key, name } => {
+                l.drop_notice(&format!("removed-{key}"));
+                l.ask(Request::SignOutPhone { key: key.to_string() }, Waiting::SignOut { key, name });
             }
             ControlEvent::Wifi(on) => {
                 if let Some((enabled, _)) = l.control.wifi.as_mut() {
@@ -761,6 +850,7 @@ impl Views {
                         Ok(phones) => return self.on_event(Event::Phones(phones), cx),
                         Err(_) => return,
                     },
+                    Some(Waiting::SignOut { .. }) => {}
                     Some(Waiting::OpenFile { path, from }) => {
                         if ok.as_bool() != Some(true) {
                             self.live.borrow_mut().open_kept(&path, from);
@@ -782,12 +872,26 @@ impl Views {
             }
             Outgoing::Error { seq, error } => {
                 let mut l = self.live.borrow_mut();
-                if let Some(Waiting::OpenFile { path, from }) = l.waiting.remove(&seq) {
-                    log::info!("couldn't open {path} with an app, so Files shows it: {error}");
-                    l.open_kept(&path, from);
-                    return;
+                match l.waiting.remove(&seq) {
+                    Some(Waiting::OpenFile { path, from }) => {
+                        log::info!("couldn't open {path} with an app, so Files shows it: {error}");
+                        l.open_kept(&path, from);
+                    }
+                    Some(Waiting::SignOut { key, name }) => {
+                        log::warn!("couldn't sign a phone out: {error}");
+                        l.show(Notice {
+                            title: format!("{name} couldn't be signed out").into(),
+                            text: "Check your internet connection, then try again.".into(),
+                            urgent: true,
+                            active: true,
+                            ..about(&name, PhoneNews::Removed { key, name: name.clone() })
+                        });
+                        drop(l);
+                        self.arrive(cx);
+                        self.refresh(cx);
+                    }
+                    _ => log::warn!("compositor said no: {error}"),
                 }
-                log::warn!("compositor said no: {error}");
                 return;
             }
             Outgoing::Command { .. } => return,
@@ -809,7 +913,7 @@ impl Views {
         let (live, control) = (self.live.clone(), self.control.clone());
         cx.spawn(async move |cx| {
             loop {
-                cx.background_executor().timer(ARRIVED).await;
+                cx.background_executor().timer(shown_for(showing.as_ref())).await;
                 showing = cx.update(|cx| {
                     let mut l = live.borrow_mut();
                     if l.control.arrived != showing {
@@ -992,6 +1096,7 @@ impl Layers {
             pins: Vec::new(),
             pin_icons: HashMap::new(),
             locked: false,
+            phones: Vec::new(),
             arriving: Vec::new(),
             control: ControlState { dark, ..Default::default() },
         }));

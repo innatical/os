@@ -37,7 +37,9 @@ can start somewhere: 'files#folder:~/Documents' or manual#backups.
   --screen NAME      home, sign-in, setup, lock, recovery-key or installer, or unlock or
                      unlock-key for the screen that asks for the disk's password or recovery key
   --ask              an app asking to use a folder
+  --confirm          an app asking for the person's password
   --new-phone        a phone that the person's innaticalID just added
+  --phone-asks       a phone that wants to read what's copied
   --data FILE        answers to use instead of the usual ones, as JSON like the files in
                      crates/innos-demo/data. A later file goes over an earlier one
   --installed APPS   the store's apps that are installed, by name or ID, like 'firefox,obs studio',

@@ -5,7 +5,7 @@ before='mkdir -p /home/sam/Pictures; touch /home/sam/Pictures/cat.png; chown -R 
 said() { in_vm 'journalctl -b --no-pager -o cat | grep -a "^Documents: \|^Held: " | tail -1'; }
 folders() { in_vm 'grep -o " /home/sam/[A-Z][a-z]* .*" /proc/$(pgrep -of "[/]AppRun")/mountinfo | grep -v autofs | cut -d" " -f2 | xargs'; }
 nearby() { in_vm 'nft list ruleset | grep -c "daddr @nearby4 reject"' || true; }
-allow=815,490 app=769,753 settings=813,753
+allow=815,454 app=769,753 settings=813,753
 screen wait=2 click=225,308 wait=2.5 click=160,252 wait=1.5 double=450,174 wait=5 click=640,315 wait=1.5 "move=$allow" wait=1 "click=$allow" wait=1 \
     click=640,407 wait=1.5 "move=$allow" wait=1 "click=$allow" wait=1 click=1186,84 wait=1.5
 is "an app uses two folders" "$(answers) $(folders)" '{"Documents":true,"Pictures":true} /home/sam/Documents /home/sam/Pictures'

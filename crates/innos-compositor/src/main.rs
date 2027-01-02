@@ -4,6 +4,7 @@ mod blur;
 mod bridge;
 mod clipboard;
 mod confine;
+mod confirm;
 mod cursor;
 mod drm;
 mod frame;

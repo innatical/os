@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use api::{
-    ApiError, ContainerStats, DeployOrigin, DeployPlan, DeployProblem, DeployRelease, DeploySource, DeployedItem,
+    ApiError, ContainerStats, DeployOrigin, DeployPlan, DeployProblem, DeployRelease, DeployedItem,
     DeployedServer, Deployment,
 };
 use gpui::{
@@ -234,19 +234,8 @@ pub fn families(view: &Deployment) -> Vec<Family> {
     found
 }
 
-/// What a project is called. The cluster's own file goes by its repository or file name.
-pub fn title(project: &str, view: &Deployment) -> String {
-    if !project.is_empty() {
-        return project.to_owned();
-    }
-    match &view.source {
-        Some(DeploySource::Git { url, .. }) => {
-            let url = url.trim_end_matches('/').trim_end_matches(".git");
-            url.rsplit(['/', ':']).next().unwrap_or(url).to_owned()
-        }
-        Some(DeploySource::Upload { name, .. }) => name.clone(),
-        None => "Cluster".into(),
-    }
+pub fn title(project: &str) -> String {
+    if project.is_empty() { "Cluster".into() } else { project.to_owned() }
 }
 
 pub fn releases<'a>(view: &'a Deployment, project: &str) -> Vec<&'a DeployRelease> {

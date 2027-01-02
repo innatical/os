@@ -53,6 +53,7 @@ async fn innatical_is_asked_once_until_something_changes() {
         .route("/oauth2/userinfo", get(userinfo))
         .route("/oauth2/revoke", post(async || ()))
         .route("/os/desktop/nearby", post(nearby))
+        .route("/os/desktop/nearby/sign-out", post(nearby))
         .with_state(asked.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -105,6 +106,12 @@ async fn innatical_is_asked_once_until_something_changes() {
     assert_eq!(
         *asked.lock().unwrap(),
         [computer("laptop"), computer("laptop"), computer("desktop")]
+    );
+
+    cloud.sign_out_nearby(&ada.id, "phone").await.unwrap();
+    assert_eq!(
+        asked.lock().unwrap().pop().unwrap(),
+        json!({ "key": "phone" })
     );
 
     cloud.sign_out(&ada.id).await.unwrap();

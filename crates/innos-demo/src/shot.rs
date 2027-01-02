@@ -155,6 +155,9 @@ fn take(scene: &Scene, size: (f32, f32), path: &Path) -> Result<()> {
         }
         shot.settle();
     }
+    if scene.confirm {
+        shot.cx.update(|cx| stage.update(cx, |stage, cx| stage.confirm(cx)));
+    }
     if scene.ask {
         shot.cx.update(|cx| stage.update(cx, |stage, cx| stage.ask(cx)));
         shot.settle();

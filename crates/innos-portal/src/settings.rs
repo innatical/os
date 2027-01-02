@@ -121,6 +121,7 @@ mod tests {
             accent: "ember".into(),
             dark: true,
             color: Some([1.0, 0.5, 0.0]),
+            icons: Default::default(),
         };
         let found = appearance(&PortalState {
             look: Some(look),

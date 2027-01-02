@@ -8,8 +8,8 @@ use std::{
 
 use serde::Serialize;
 use sysinfo::{
-    DiskKind, DiskRefreshKind, Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, Pid,
-    ProcessRefreshKind, ProcessesToUpdate, System,
+    DiskKind, DiskRefreshKind, Disks, MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind,
+    ProcessesToUpdate, System,
 };
 
 mod spikes;
@@ -207,6 +207,16 @@ fn counted(interface: &str) -> bool {
     .any(|prefix| interface.starts_with(prefix)))
 }
 
+/// What each network interface received and sent since it appeared.
+fn traffic(table: &str) -> HashMap<String, (u64, u64)> {
+    let counters = |line: &str| {
+        let (name, values) = line.split_once(':')?;
+        let values: Vec<u64> = values.split_whitespace().map_while(|value| value.parse().ok()).collect();
+        Some((name.trim().to_owned(), (*values.first()?, *values.get(8)?)))
+    };
+    table.lines().filter_map(counters).filter(|(name, _)| counted(name)).collect()
+}
+
 fn shown(fs: &str, mount: &Path) -> bool {
     !["overlay", "tmpfs", "devtmpfs", "squashfs", "nsfs", "autofs"].contains(&fs)
         && !mount.starts_with("/var/lib/docker")
@@ -244,7 +254,9 @@ impl Sampler {
     fn run(&self, data_dir: PathBuf) {
         let mut system = System::new();
         let mut disks = Disks::new_with_refreshed_list();
-        let mut networks = Networks::new_with_refreshed_list();
+        let interfaces = || traffic(&std::fs::read_to_string("/proc/net/dev").unwrap_or_default());
+        let mut networks = interfaces();
+        let physical = System::physical_core_count();
         let mut containers: HashMap<Pid, Option<String>> = HashMap::new();
         let mut watching = false;
         let mut bucket: Vec<Sample> = Vec::new();
@@ -262,7 +274,7 @@ impl Sampler {
                     .with_storage()
                     .with_io_usage(),
             );
-            networks.refresh(true);
+            let before = std::mem::replace(&mut networks, interfaces());
             let watched = self.shared.lock().unwrap().watched.elapsed() < WATCHED;
             if watched {
                 system.refresh_processes_specifics(
@@ -316,15 +328,16 @@ impl Sampler {
 
             let mut interfaces: Vec<Interface> = networks
                 .iter()
-                .filter(|(name, data)| {
-                    counted(name) && data.total_received() + data.total_transmitted() > 0
-                })
-                .map(|(name, data)| Interface {
-                    name: name.clone(),
-                    rx: rate(data.received(), elapsed),
-                    tx: rate(data.transmitted(), elapsed),
-                    total_rx: data.total_received(),
-                    total_tx: data.total_transmitted(),
+                .filter(|(_, (received, sent))| received + sent > 0)
+                .map(|(name, &(received, sent))| {
+                    let (rx, tx) = before.get(name).copied().unwrap_or((received, sent));
+                    Interface {
+                        name: name.clone(),
+                        rx: rate(received.saturating_sub(rx), elapsed),
+                        tx: rate(sent.saturating_sub(tx), elapsed),
+                        total_rx: received,
+                        total_tx: sent,
+                    }
                 })
                 .collect();
             interfaces.sort_by_key(|i| std::cmp::Reverse(i.total_rx + i.total_tx));
@@ -364,7 +377,7 @@ impl Sampler {
                     .map(|c| c.brand().trim().to_owned())
                     .unwrap_or_default(),
                 cores: system.cpus().iter().map(|c| c.cpu_usage()).collect(),
-                physical: System::physical_core_count(),
+                physical,
                 frequency: system
                     .cpus()
                     .first()
@@ -516,5 +529,23 @@ impl Sampler {
             total: processes.len(),
             processes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_is_read_for_real_interfaces_only() {
+        let table = "Inter-|   Receive                            |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:     900       9    0    0    0     0          0         0      900       9    0    0    0     0       0          0
+  eth0: 1234567    1000    0    0    0     0          0         0   765432     900    0    0    0     0       0          0
+vethab1:     50       1    0    0    0     0          0         0       60       1    0    0    0     0       0          0
+  eth1:9876543210 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0
+";
+        let expected = [("eth0", (1234567, 765432)), ("eth1", (9876543210, 5))];
+        assert_eq!(traffic(table), expected.map(|(name, counts)| (name.to_owned(), counts)).into());
     }
 }

@@ -404,7 +404,7 @@ impl Pages {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(title(&family.name, view)),
+                                    .child(title(&family.name)),
                             ),
                     )
                     .when(!narrow, |el| {
@@ -745,7 +745,7 @@ pub fn recent<'a>(
                 .w(px(110.))
                 .truncate()
                 .text_color(theme.mist)
-                .child(title(&project, view))
+                .child(title(&project))
                 .into_any_element(),
         );
         rows = rows.child(

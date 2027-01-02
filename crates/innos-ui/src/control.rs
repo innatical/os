@@ -27,7 +27,7 @@ pub const LEFT: f32 = 28.;
 /// Where a notice shows while the control center is closed, and the room it takes at most.
 pub const ARRIVED_LEFT: f32 = 12.;
 pub const ARRIVED_TOP: f32 = 44.;
-pub const ARRIVED_HEIGHT: f32 = 150.;
+pub const ARRIVED_HEIGHT: f32 = 170.;
 /// How far from the left edge the blur behind is at full strength, and where it has faded out.
 const BLUR_SOLID: f32 = 412.;
 const BLUR_GONE: f32 = 520.;
@@ -161,8 +161,20 @@ pub struct Notice {
     pub at: i64,
     /// Where it happened, when that's worth saying.
     pub place: Option<SharedString>,
-    /// A phone that was added, which can be removed from here.
-    pub phone: bool,
+    /// What a phone did, when it's about one.
+    pub phone: Option<PhoneNews>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhoneNews {
+    /// The phone with this ID was added.
+    Added(SharedString),
+    /// The phone with this ID wants to read what's copied.
+    Asks(SharedString),
+    /// A phone read what was copied.
+    Read,
+    /// The phone with this key was removed, and is still signed in to the person's innaticalID.
+    Removed { key: SharedString, name: SharedString },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -187,8 +199,8 @@ pub struct ControlState {
     /// Whether this session can sleep, restart, shut down and sign out.
     pub power: bool,
     pub notices: Vec<Notice>,
-    /// The notice that just came in, by its ID, which shows for a moment while the control center is closed.
-    pub arrived: Option<SharedString>,
+    /// The notice that just came in, which shows for a moment while the control center is closed.
+    pub arrived: Option<Notice>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,8 +218,12 @@ pub enum ControlEvent {
     Lock,
     Dismiss { source: SharedString, id: SharedString },
     ClearAll,
-    /// Removes the phone a notice is about.
+    /// Removes the phone with this ID.
     RemovePhone(SharedString),
+    /// Decides whether the phone with this ID can read what's copied.
+    AllowPhone { id: SharedString, reads: bool },
+    /// Ends the sign-in of the phone with this key.
+    SignOutPhone { key: SharedString, name: SharedString },
 }
 
 type On = Rc<dyn Fn(ControlEvent, &mut Window, &mut App)>;
@@ -571,19 +587,29 @@ impl ControlCenter {
         let tint = match (notice.urgent, notice.active) {
             (true, true) => theme.destructive,
             (false, true) => theme.primary,
-            _ if notice.phone => theme.primary,
+            _ if notice.phone.is_some() => theme.primary,
             _ => theme.mist,
         };
         let glyph = match notice.active {
-            _ if notice.phone => "mobile",
+            _ if notice.phone.is_some() => "mobile",
             true => "triangle-exclamation",
             false => "circle-check",
         };
-        let remove = notice.phone.then(|| {
-            let id = notice.id.clone();
-            let removes = action(SharedString::from(format!("cc-remove-{id}")), "Remove", theme)
-                .on_click(cx.listener(move |this, _, window, cx| this.emit(ControlEvent::RemovePhone(id.clone()), window, cx)));
-            div().flex().mt_2().child(removes)
+        let choices: Vec<(&'static str, ControlEvent)> = match notice.phone.clone() {
+            Some(PhoneNews::Added(id)) => vec![("Remove", ControlEvent::RemovePhone(id))],
+            Some(PhoneNews::Asks(id)) => vec![
+                ("Allow", ControlEvent::AllowPhone { id: id.clone(), reads: true }),
+                ("Don't allow", ControlEvent::AllowPhone { id, reads: false }),
+            ],
+            Some(PhoneNews::Removed { key, name }) => vec![("Sign it out", ControlEvent::SignOutPhone { key, name })],
+            Some(PhoneNews::Read) | None => Vec::new(),
+        };
+        let choices = (!choices.is_empty()).then(|| {
+            let buttons = choices.into_iter().map(|(label, event)| {
+                action(SharedString::from(format!("cc-{label}-{}", notice.id)), label, theme)
+                    .on_click(cx.listener(move |this, _, window, cx| this.emit(event.clone(), window, cx)))
+            });
+            div().flex().gap_2().mt_2().children(buttons)
         });
         let mut footer = vec![crate::format::when(notice.at * 1000)];
         footer.extend(notice.place.as_ref().map(|place| place.to_string()));
@@ -614,7 +640,7 @@ impl ControlCenter {
                         el.child(div().text_size(px(13.)).text_color(theme.mist).child(notice.text.clone()))
                     })
                     .child(div().mt_1().text_size(px(12.)).text_color(theme.mist).child(footer.join(" · ")))
-                    .children(remove),
+                    .children(choices),
             )
             .children(dismisses(cx).then(|| {
                 icon_button(SharedString::from(format!("cc-dismiss-{}", notice.id)), "xmark", theme)
@@ -825,8 +851,7 @@ impl Render for ControlCenter {
         self.glass.begin();
         if !open {
             self.ticking = None;
-            let arrived = self.state.arrived.as_ref().and_then(|id| self.state.notices.iter().find(|n| n.id == *id)).cloned();
-            let arrived = arrived.map(|notice| self.arrived(&notice, &theme, window, cx));
+            let arrived = self.state.arrived.clone().map(|notice| self.arrived(&notice, &theme, window, cx));
             return div().size_full().relative().children(self.glass.end()).children(arrived).into_any_element();
         }
         if self.ticking.is_none() {

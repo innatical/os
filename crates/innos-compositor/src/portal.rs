@@ -81,7 +81,15 @@ impl State {
                     let parent = self.focused_window();
                     self.start_pick(Asker::Portal { seq }, pick, parent);
                 }
-                Ok(PortalRequest::CancelPick { pick }) => self.cancel_portal_pick(pick),
+                Ok(PortalRequest::Confirm { app, reason }) => {
+                    let named = app.and_then(|app| self.confined.name(&app).or_else(|| self.app_named(&app)));
+                    let app = named.map_or_else(|| "An app".into(), |name| crate::confine::shown_name(name.as_ref()));
+                    self.confirm(crate::confirm::Asker::Portal { seq }, app, reason);
+                }
+                Ok(PortalRequest::Cancel { request }) => {
+                    self.cancel_portal_pick(request);
+                    self.cancel_portal_confirm(Some(request));
+                }
                 Ok(PortalRequest::OpenLink { app, link }) => {
                     let opened = self.open_link(&app, &link);
                     if let Some(bridge) = self.portal.bridge() {
@@ -115,6 +123,7 @@ impl State {
     fn drop_portal(&mut self) {
         let Some(mut running) = self.portal.running.take() else { return };
         self.close_portal_picks();
+        self.cancel_portal_confirm(None);
         let _ = running.child.kill();
         match running.child.wait() {
             Ok(status) => tracing::warn!(%status, "innos-portal exited"),

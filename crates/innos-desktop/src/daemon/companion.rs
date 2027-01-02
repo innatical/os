@@ -33,6 +33,7 @@ pub fn routes(server: Arc<Server>) -> Router {
     Router::new()
         .route("/desktop/companion", get(kept).put(keep))
         .route("/desktop/companion/account", post(account))
+        .route("/desktop/companion/sign-out", post(sign_out))
         .layer(Extension(Arc::new(Meetings::default())))
         .with_state(server)
 }
@@ -156,6 +157,21 @@ async fn account(
         .phones(&state.cloud, state.auth.store(), &user, computer)
         .await
         .map(Json)
+}
+
+#[derive(Deserialize)]
+struct PhoneKey {
+    key: String,
+}
+
+async fn sign_out(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+    Json(PhoneKey { key }): Json<PhoneKey>,
+) -> Result<StatusCode> {
+    let user = whose(&state, seat).await?;
+    state.cloud.sign_out_nearby(&user, &key).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

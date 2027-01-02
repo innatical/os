@@ -3,9 +3,10 @@ use std::{ops::Range, sync::Arc};
 use api::WallpaperImage;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use gpui::{App, Image, ImageFormat};
+use innos_look::Photo;
 use serde::{Deserialize, Serialize};
 
-use crate::{color::Color, prefs::{self, Prefs}};
+use crate::{color::Color, prefs::{self, Prefs}, theme::{Theme, Wallpaper}};
 
 const HUES: [f32; 12] = [20., 45., 75., 110., 145., 175., 205., 235., 260., 285., 315., 345.];
 const BINS: usize = 36;
@@ -225,16 +226,38 @@ fn known(cx: &App) -> Option<&WallpaperColors> {
     (look.wallpaper == "custom" && known.source.is_some() && known.source == look.image).then_some(known)
 }
 
+fn photo(cx: &App) -> Option<&'static Photo> {
+    cx.try_global::<Theme>()?.wallpaper.photo()
+}
+
+/// The accent that goes best with a photo.
+pub fn photo_accent(photo: &Photo) -> Color {
+    Color::hex(photo.colors[0])
+}
+
 pub fn preview(cx: &App) -> Option<Arc<Image>> {
     known(cx)?.preview.clone()
 }
 
-/// The color along the top of someone's own wallpaper.
+/// The color along the top of a photo or someone's own wallpaper.
 pub fn top_color(cx: &App) -> Option<Color> {
-    known(cx)?.edge
+    match photo(cx) {
+        Some(photo) => Some(Color::hex(photo.edge)),
+        None => known(cx)?.edge,
+    }
 }
 
-pub fn wallpaper_colors(cx: &App) -> &[Color] {
+/// Accents that go with the wallpaper, if it's a picture.
+pub fn wallpaper_colors(cx: &App) -> Vec<Color> {
+    match cx.try_global::<Theme>().map(|theme| theme.wallpaper) {
+        Some(Wallpaper::Photo(photo)) => photo.colors.iter().map(|&color| Color::hex(color)).collect(),
+        Some(Wallpaper::Custom) => own_colors(cx).to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Accents that go with someone's own picture, even while it isn't the wallpaper.
+pub fn own_colors(cx: &App) -> &[Color] {
     let wanted = cx.try_global::<Prefs>().and_then(|p| p.look.image.as_ref());
     match cx.try_global::<WallpaperColors>() {
         Some(known) if known.source.as_ref() == wanted => &known.colors,
@@ -242,9 +265,15 @@ pub fn wallpaper_colors(cx: &App) -> &[Color] {
     }
 }
 
-/// Whether someone's own wallpaper is light behind a part of the desktop. The theme suits the built-in ones already.
+/// Whether a picture is light behind a part of the desktop. The theme suits the patterns already.
 pub fn light_behind(part: Part, cx: &App) -> Option<bool> {
-    let light = known(cx)?.light?;
+    let light = match photo(cx) {
+        Some(photo) => {
+            let [bar, greeting, names] = photo.light;
+            Light { bar, greeting, names }
+        }
+        None => known(cx)?.light?,
+    };
     Some(match part {
         Part::Bar => light.bar,
         Part::Greeting => light.greeting,
@@ -293,7 +322,7 @@ fn follow(cx: &mut App) {
     if !look.match_wallpaper || look.wallpaper != "custom" {
         return;
     }
-    let Some(hex) = wallpaper_colors(cx).first().map(|c| c.css()) else {
+    let Some(hex) = own_colors(cx).first().map(|c| c.css()) else {
         return;
     };
     if look.accent != hex {
@@ -354,6 +383,33 @@ mod tests {
         let read = read(&png(|_, y| if y < 8 { [200, 100, 50] } else { [0, 0, 0] })).unwrap();
         assert_eq!(read.edge.css(), "#c86432");
         assert!(read.small.starts_with(&[0xff, 0xd8, 0xff]) && read.small.len() < 4096);
+    }
+
+    #[test]
+    fn what_is_kept_about_the_photos_is_right() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../image/layer/usr/share/innos/wallpapers");
+        let wrong: Vec<String> = std::thread::scope(|scope| {
+            let checks: Vec<_> = innos_look::PHOTOS
+                .iter()
+                .map(|photo| {
+                    scope.spawn(move || {
+                        let small = image::image_dimensions(format!("{dir}/small/{}.jpg", photo.id)).unwrap();
+                        assert_eq!(small.0, crate::wallpaper::THUMBNAIL);
+                        let read = read(&std::fs::read(format!("{dir}/{}.jpg", photo.id)).unwrap()).unwrap();
+                        let Light { bar, greeting, names } = read.light;
+                        let about = |colors: Vec<Color>, edge: Color, light: [bool; 3]| {
+                            let colors: Vec<String> = colors.iter().map(|c| c.css()).collect();
+                            format!("{}: {} {} {light:?}", photo.id, colors.join(", "), edge.css())
+                        };
+                        let right = about(read.colors, read.edge, [bar, greeting, names]);
+                        let kept = photo.colors.iter().map(|&c| Color::hex(c)).collect();
+                        (about(kept, Color::hex(photo.edge), photo.light) != right).then_some(right)
+                    })
+                })
+                .collect();
+            checks.into_iter().filter_map(|check| check.join().unwrap()).collect()
+        });
+        assert!(wrong.is_empty(), "these should be\n{}", wrong.join("\n"));
     }
 
     #[test]

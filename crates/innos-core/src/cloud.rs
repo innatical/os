@@ -644,6 +644,14 @@ impl Cloud {
         serde_json::from_slice(&reply).map_err(|e| failed(&e))
     }
 
+    /// Ends the sign-in of the person's phone with this key.
+    pub async fn sign_out_nearby(&self, user: &str, key: &str) -> Result<()> {
+        let body = serde_json::json!({ "key": key });
+        self.desktop_call(user, "nearby/sign-out", body)
+            .await
+            .map(drop)
+    }
+
     pub async fn sign_out(&self, user: &str) -> Result<()> {
         self.cancel_sign_in(user);
         self.access.lock().unwrap().remove(user);

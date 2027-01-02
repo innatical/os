@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use innos_desktop_protocol::{AppPermissions, Publisher, service::ServiceStatus};
@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 
 use super::kit::{AMBER, GREEN, RED, action, ask, card, dot, fitted, line, named, nothing, quiet};
 use crate::{
-    apps::service::{Approval, effect},
     color::Color,
     compositor,
     data::{self, Query},
@@ -49,8 +48,8 @@ pub struct Permissions {
     app: Option<String>,
     menu: Option<String>,
     services: Entity<Query<data::AppServices>>,
-    /// The service being turned on.
-    approving: Option<(String, Entity<Approval>)>,
+    /// Whether the desktop is asking about turning one on.
+    approving: bool,
 }
 
 fn list(names: &[&str]) -> String {
@@ -71,7 +70,7 @@ fn from(app: &AppPermissions) -> String {
 
 impl Permissions {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut this = Self { state: None, problem: None, app: None, menu: None, services: data::watch::<data::AppServices, _>(cx), approving: None };
+        let mut this = Self { state: None, problem: None, app: None, menu: None, services: data::watch::<data::AppServices, _>(cx), approving: false };
         this.refresh(cx);
         this
     }
@@ -96,16 +95,18 @@ impl Permissions {
     }
 
     fn approve(&mut self, service: &ServiceStatus, cx: &mut Context<Self>) {
-        let this = cx.entity().downgrade();
-        let done = move |_: &mut Window, cx: &mut gpui::App| {
-            let _ = this.update(cx, |this, cx| {
-                this.approving = None;
-                this.look_at_services(cx);
-            });
-        };
-        let approval = cx.new(|cx| Approval::new(service.id.clone(), service.powers.clone(), done, cx));
-        cx.observe(&approval, |_, _, cx| cx.notify()).detach();
-        self.approving = Some((service.id.clone(), approval));
+        if std::mem::replace(&mut self.approving, true) {
+            return;
+        }
+        self.problem = None;
+        let asked = json!({ "type": "allow_service", "app": service.id, "more": service.waiting });
+        ask(asked, cx, |this: &mut Self, allowed: Result<bool, String>, cx| {
+            this.approving = false;
+            if allowed.is_err() {
+                this.problem = Some("That couldn't be turned on. Try again.".into());
+            }
+            this.look_at_services(cx);
+        });
         cx.notify();
     }
 
@@ -128,7 +129,6 @@ impl Permissions {
     }
 
     fn service(&self, service: &ServiceStatus, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let approving = self.approving.as_ref().filter(|(id, _)| *id == service.id).map(|(_, a)| a.clone());
         let state = match service {
             ServiceStatus { waiting: true, .. } => "Needs an administrator’s approval",
             ServiceStatus { running: true, .. } => "Running",
@@ -143,6 +143,7 @@ impl Permissions {
         };
         let (id, called, wanted) = (service.id.clone(), service.name.clone(), service.clone());
         let turn_on = button("service-on", if service.waiting { "Allow" } else { "Turn on" }, Variant::Outline, Size::Small, theme)
+            .when(self.approving, |el| el.opacity(0.5))
             .on_click(cx.listener(move |this, _, _, cx| this.approve(&wanted, cx)));
         let admin = crate::launch::admin(cx);
         let turn_off = button("service-off", "Turn off", Variant::Outline, Size::Small, theme)
@@ -165,36 +166,15 @@ impl Permissions {
                 line()
                     .child(dot(light))
                     .child(named(service.name.clone(), Some(format!("{state}, from {}", service.publisher).into()), theme))
-                    .when(approving.is_none(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .gap_2()
-                                .when(service.on && admin, |el| el.child(turn_off))
-                                .when(!service.on || service.waiting || restart, |el| el.child(turn_on)),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_2()
+                            .when(service.on && admin, |el| el.child(turn_off))
+                            .when(!service.on || service.waiting || restart, |el| el.child(turn_on)),
+                    ),
             )
-            .children(approving.map(|approval| {
-                let ready = approval.read(cx).ready(cx);
-                let submit = approval.clone();
-                div().flex().flex_col().gap_3().px_4().pb_4().child(div().text_size(px(14.)).child(effect(&service.powers))).child(approval).child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(button("service-cancel", "Cancel", Variant::Outline, Size::Default, theme).on_click(cx.listener(|this, _, _, cx| {
-                            this.approving = None;
-                            cx.notify();
-                        })))
-                        .child(
-                            button("service-allow", "Allow", Variant::Primary, Size::Default, theme)
-                                .when(!ready, |el| el.opacity(0.5))
-                                .when(ready, |el| el.on_click(move |_, window, cx| submit.update(cx, |a, cx| a.submit(window, cx)))),
-                        ),
-                )
-            }))
             .into_any_element()
     }
 

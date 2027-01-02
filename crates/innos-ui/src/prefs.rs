@@ -124,6 +124,12 @@ impl Prefs {
         if look.accent.is_empty() { self.default_accent } else { &look.accent }
     }
 
+    /// Whether someone chose the accent themselves. The welcome saves the default one for everybody.
+    pub fn picked_accent(&self) -> bool {
+        let look = &self.look;
+        !look.match_wallpaper && !look.accent.is_empty() && look.accent != self.default_accent
+    }
+
     fn look_theme(&self, look: &LookPrefs, dark: bool) -> Theme {
         Theme::new(Accent::named(self.accent_name(look)), dark)
             .with_wallpaper(Wallpaper::named(&look.wallpaper))
@@ -259,6 +265,19 @@ pub fn preview_person(look: Option<&LookPrefs>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_chosen_accent_counts_as_picked() {
+        let picked = |accent: &str, match_wallpaper| {
+            let look = LookPrefs { accent: accent.into(), match_wallpaper, ..Default::default() };
+            Prefs::new(look, Mode::Dark, true, true, Rc::new(|_, _| {})).picked_accent()
+        };
+        assert!(!picked("", false));
+        assert!(!picked("inndigo", false));
+        assert!(!picked("#c86432", true));
+        assert!(picked("moss", false));
+        assert!(picked("#c86432", false));
+    }
 
     #[test]
     fn a_picked_accent_beats_the_default() {

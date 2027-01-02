@@ -3,11 +3,13 @@
 
 mod code;
 mod keys;
+mod limits;
 mod link;
 mod words;
 
 pub use code::Code;
 pub use keys::{Identity, PublicKey};
+pub use limits::{is_local, tidy};
 pub use link::{Door, Link, PATIENCE, connect};
 pub use words::{Ask, Battery, Computer, Refusal, Told};
 

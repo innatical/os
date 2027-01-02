@@ -25,7 +25,7 @@ A service affects everyone, so only an administrator can say yes, with their pas
 - **No** opens the app without it. That person isn't asked again unless a new version needs more, and Settings can turn it on later.
 - **Closing the window** isn't an answer, so it asks again next time.
 
-**Nothing in the session can say yes for the person.** The desktop sends the password straight to innos, over the connection only that person's desktop has. innos checks it, counts it towards the same limit as the lock screen, and starts the service itself. `innos-confine` only waits for the question to end.
+**Nothing in the session can say yes for the person.** The question is the desktop's own password prompt, whether it's asked when the app opens or from Settings. The compositor sends the password straight to innos, over the connection only that person's desktop has. innos checks it, counts it towards the same limit as the lock screen, and starts the service itself. `innos-confine` only waits for the question to end.
 
 **An update can't add a power quietly.** If a new version asks for more than was allowed, the service stays off until an administrator has answered again.
 
@@ -65,7 +65,7 @@ Allowing it means trusting one developer with the whole computer's network, and 
 App permissions in Settings shows which apps have a service, what it's allowed and whether it's running.
 
 - An administrator can turn it off, which stops it at once. Nobody is asked again until it's turned on there.
-- Turning it on takes a password.
+- Turning it on opens the same question, which takes a password.
 - Removing the app removes the service, its user and its data.
 
 ## Real VPNs

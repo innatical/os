@@ -1,4 +1,8 @@
-use std::{collections::HashMap, fs};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::Read,
+};
 
 use serde::Serialize;
 
@@ -89,13 +93,19 @@ fn process(stat: &str) -> Option<Proc> {
     })
 }
 
+fn first<'a>(path: &str, room: &'a mut [u8]) -> Option<&'a str> {
+    let read = File::open(path).ok()?.read(room).ok()?;
+    str::from_utf8(&room[..read]).ok()
+}
+
 fn read() -> Option<Reading> {
-    let totals = totals(&fs::read_to_string("/proc/stat").ok()?)?;
+    let mut room = [0; 1024];
+    let totals = totals(first("/proc/stat", &mut room)?)?;
     let procs = fs::read_dir("/proc")
         .ok()?
         .filter_map(|entry| {
             let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            Some((pid, process(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?))
+            Some((pid, process(first(&format!("/proc/{pid}/stat"), &mut room)?)?))
         })
         .collect();
     Some(Reading { totals, procs })

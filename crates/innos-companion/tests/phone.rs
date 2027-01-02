@@ -15,8 +15,8 @@ use innos_desktop_protocol::{
 use innos_nearby::{Ask, Code, Identity, Link, PublicKey, Refusal, Told, connect};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixStream, unix::OwnedWriteHalf},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpStream, UnixStream, unix::OwnedWriteHalf},
     sync::watch,
     time::timeout,
 };
@@ -50,6 +50,21 @@ impl Compositor {
     }
 
     async fn signed_in(test: &str, saved: Option<Value>, account: Option<AccountPhones>) -> Self {
+        Self::with(test, saved, Ok(account)).await
+    }
+
+    /// With an innaticalID, but without reaching innatical.
+    async fn offline(test: &str, saved: Value) -> Self {
+        Self::with(test, Some(saved), Err(())).await
+    }
+
+    async fn with(
+        test: &str,
+        saved: Option<Value>,
+        account: Result<Option<AccountPhones>, ()>,
+    ) -> Self {
+        let offline = account.is_err();
+        let account = account.unwrap_or_default();
         let (ours, theirs) = StdStream::pair().unwrap();
         let downloads =
             std::env::temp_dir().join(format!("innos-companion-{test}-{}", std::process::id()));
@@ -80,6 +95,10 @@ impl Compositor {
                     }
                     CompanionRequest::Copy { text } => *clip.lock().unwrap() = Some(text),
                     CompanionRequest::Copied => ok = json!(*clip.lock().unwrap()),
+                    CompanionRequest::Account { .. } if offline => {
+                        line(&answers, json!({ "seq": seq, "error": "offline" })).await;
+                        continue;
+                    }
                     CompanionRequest::Account { .. } => ok = json!(*listed.lock().unwrap()),
                 }
                 line(&answers, json!({ "seq": seq, "ok": ok })).await;
@@ -178,6 +197,39 @@ async fn a_phone_pairs_once_per_code() {
     let again = computer.code().await;
     assert_eq!(pair(&again, &phone).await, Told::Done);
     assert_eq!(computer.until(|p| p.code.is_none()).await.phones.len(), 1);
+}
+
+#[tokio::test]
+async fn strangers_cant_keep_a_paired_phone_out() {
+    let computer = Compositor::start("strangers", None).await;
+    let code = computer.code().await;
+    let phone = Identity::new().unwrap();
+    assert_eq!(pair(&code, &phone).await, Told::Done);
+
+    let mut strangers = Vec::new();
+    for _ in 0..4 {
+        strangers.push(open(&code, &Identity::new().unwrap()).await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut late = open(&code, &Identity::new().unwrap()).await;
+    let ended = timeout(Duration::from_secs(2), late.hear::<Told>()).await;
+    assert!(!matches!(ended.expect("it to be turned away"), Ok(Some(_))));
+    let mut ours = open(&code, &phone).await;
+    assert!(matches!(
+        ask(&mut ours, Ask::Copied).await,
+        Told::Copied { .. }
+    ));
+
+    let mut silent = Vec::new();
+    for _ in 0..12 {
+        silent.push(TcpStream::connect(code.addresses[0]).await.unwrap());
+    }
+    let mut closed = 0;
+    for stream in &mut silent {
+        let read = timeout(Duration::from_millis(200), stream.read(&mut [0])).await;
+        closed += read.is_ok() as u32;
+    }
+    assert_eq!(closed, 4);
 }
 
 #[tokio::test]
@@ -377,12 +429,17 @@ async fn a_phone_on_the_same_account_needs_no_code() {
 
     *computer.account.lock().unwrap() = on_account(&[&phone]);
     let mut link = open(&place, &phone).await;
-    let copied = ask(&mut link, Ask::Copied).await;
-    assert!(matches!(copied, Told::Copied { .. }), "{copied:?}");
+    let text = "hello".to_owned();
+    assert_eq!(ask(&mut link, Ask::Copy { text }).await, Told::Done);
     let phones = computer.until(|p| !p.phones.is_empty()).await.phones;
     assert_eq!(
-        (phones[0].name.as_str(), phones[0].new),
-        ("Sam’s iPhone", true)
+        (
+            phones[0].name.as_str(),
+            phones[0].new,
+            phones[0].account,
+            phones[0].reads
+        ),
+        ("Sam’s iPhone", true, true, None)
     );
     assert_eq!(
         ask(&mut open(&place, &stranger).await, Ask::Lock).await,
@@ -401,6 +458,73 @@ async fn a_phone_on_the_same_account_needs_no_code() {
     assert_eq!(pair(&computer.code().await, &phone).await, Told::Done);
     let copied = ask(&mut open(&place, &phone).await, Ask::Copied).await;
     assert!(matches!(copied, Told::Copied { .. }), "{copied:?}");
+}
+
+#[tokio::test]
+async fn reading_what_was_copied_takes_a_yes() {
+    let phone = Identity::new().unwrap();
+    let computer = Compositor::signed_in("reads", None, on_account(&[&phone])).await;
+    let place = computer.place().await;
+    let id = phone.key().id();
+    let mut link = open(&place, &phone).await;
+    for _ in 0..2 {
+        assert_eq!(ask(&mut link, Ask::Copied).await, no(Refusal::Asking));
+    }
+    computer.until(|p| p.phones[0].asking).await;
+    let allow = |reads| CompanionEvent::Allow {
+        id: id.clone(),
+        reads,
+    };
+    computer.tell(allow(false)).await;
+    computer
+        .until(|p| !p.phones[0].asking && p.phones[0].reads == Some(false))
+        .await;
+    assert_eq!(ask(&mut link, Ask::Copied).await, no(Refusal::NotAllowed));
+    assert!(computer.phones.borrow().phones[0].read_at.is_none());
+
+    computer.tell(allow(true)).await;
+    computer.until(|p| p.phones[0].reads == Some(true)).await;
+    let copied = ask(&mut link, Ask::Copied).await;
+    assert!(matches!(copied, Told::Copied { .. }), "{copied:?}");
+    computer.until(|p| p.phones[0].read_at.is_some()).await;
+
+    let forget = CompanionEvent::Forget { id: id.clone() };
+    computer.tell(forget).await;
+    computer.until(|p| p.phones.is_empty()).await;
+    assert_eq!(pair(&computer.code().await, &phone).await, Told::Done);
+    computer
+        .until(|p| {
+            p.phones
+                .first()
+                .is_some_and(|p| p.account && p.reads == Some(true))
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn phones_of_an_account_arent_trusted_forever() {
+    let (automatic, scanned) = (Identity::new().unwrap(), Identity::new().unwrap());
+    let before = Compositor::signed_in("trust", None, on_account(&[&automatic])).await;
+    before.until(|p| p.phones.len() == 1).await;
+    assert_eq!(pair(&before.code().await, &scanned).await, Told::Done);
+    before.until(|p| p.phones.len() == 2).await;
+    let mut saves = before.saved.clone();
+    let both = |s: &Value| s["phones"].as_array().is_some_and(|p| p.len() == 2);
+    let mut saved = saves.wait_for(both).await.unwrap().clone();
+    let checked = saved["checked"].as_i64().unwrap();
+
+    const DAY: i64 = 24 * 60 * 60;
+    for (days, automatically) in [(6, None), (8, Some(Refusal::Unchecked))] {
+        saved["checked"] = json!(checked - days * DAY);
+        saved["port"] = json!(0);
+        let after = Compositor::offline(&format!("trust-{days}"), saved.clone()).await;
+        let place = after.place().await;
+        let lock = ask(&mut open(&place, &automatic).await, Ask::Lock).await;
+        assert_eq!(lock, automatically.map_or(Told::Done, no), "{days}");
+        let lock = ask(&mut open(&place, &scanned).await, Ask::Lock).await;
+        assert_eq!(lock, Told::Done);
+        assert_eq!(after.phones.borrow().phones.len(), 2);
+    }
 }
 
 #[tokio::test]

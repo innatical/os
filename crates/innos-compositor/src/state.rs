@@ -434,6 +434,7 @@ pub struct State {
     pub strip: Option<smithay::backend::renderer::gles::GlesTexture>,
     pub settings: crate::settings::Settings,
     pub(crate) pickers: crate::picker::Pickers,
+    pub(crate) confirms: crate::confirm::Confirms,
     pub(crate) confined: crate::confine::Confined,
     /// The window last given the keyboard, which may be under a question.
     active: Option<u32>,
@@ -519,6 +520,13 @@ impl State {
                     bridge.reply(seq, result);
                 }
                 state.flush();
+            }
+        })?;
+
+        let (passwords, checked) = channel::<crate::confirm::Checked>();
+        handle.insert_source(checked, |event, _, state| {
+            if let ChannelEvent::Msg(checked) = event {
+                state.password_checked(checked);
             }
         })?;
 
@@ -619,6 +627,7 @@ impl State {
             settings: Default::default(),
             remapped: Default::default(),
             pickers: Default::default(),
+            confirms: crate::confirm::Confirms::new(passwords),
             confined: Default::default(),
             active: None,
             portal: Default::default(),
@@ -755,6 +764,30 @@ impl State {
                         }
                         continue;
                     }
+                    let request = match request {
+                        Ok(Request::PairPhone { on: true }) => {
+                            let (app, reason) = ("Settings".into(), "Show a code that pairs a phone?".into());
+                            self.confirm(crate::confirm::Asker::Pairing { native, seq }, app, reason);
+                            continue;
+                        }
+                        Ok(Request::Confirm { app, reason }) => {
+                            self.confirm(crate::confirm::Asker::Bridge { native, seq }, app, reason);
+                            continue;
+                        }
+                        Ok(Request::AllowService { app, more }) => {
+                            self.allow_service(crate::confirm::Asker::Bridge { native, seq }, &app, more);
+                            continue;
+                        }
+                        Ok(Request::Confirmed { id, username, password }) => {
+                            self.confirmed(native, seq, id, username, password);
+                            continue;
+                        }
+                        Ok(Request::SignOutPhone { key }) => {
+                            self.sign_out_phone(native, seq, key);
+                            continue;
+                        }
+                        other => other,
+                    };
                     if let Ok(Request::PickFiles(pick)) = request {
                         let parent = view
                             .map(|v| self.owner(v))
@@ -803,6 +836,13 @@ impl State {
                 self.signal.stop();
             }
         }
+    }
+
+    pub(crate) fn app_named(&mut self, id: &str) -> Option<String> {
+        if self.apps.is_empty() {
+            self.apps = apps::scan();
+        }
+        self.apps.iter().find(|a| a.id.trim_end_matches(".desktop") == id).map(|a| a.name.clone())
     }
 
     pub(crate) fn app_for(&mut self, file: &std::path::Path) -> Option<&App> {
@@ -1000,7 +1040,8 @@ impl State {
                 );
             }
             Request::EndApp { app } => self.end_app(&app),
-            Request::Permit { id, allow } => self.answer_question(id, Some(allow)),
+            Request::Permit { id, allow } => self.answer_permission(id, Some(allow)),
+            Request::Fit { id, height } => self.fit_question(id, height),
             Request::Pins => return serde_json::to_value(&self.pins).map_err(|e| e.to_string()),
             Request::AddPin { pin, at } => {
                 if crate::pins::add(&mut self.pins, pin, at) {
@@ -1049,8 +1090,17 @@ impl State {
                 return Ok(json!(Dropped::Dock));
             }
             Request::Phones => return serde_json::to_value(self.phones()).map_err(|e| e.to_string()),
-            Request::PairPhone { on } => self.tell_companion(&CompanionEvent::Pair { on })?,
+            Request::PairPhone { on: false } => {
+                self.cancel_pairing();
+                self.tell_companion(&CompanionEvent::Pair { on: false })?
+            }
+            Request::PairPhone { on: true }
+            | Request::SignOutPhone { .. }
+            | Request::Confirm { .. }
+            | Request::AllowService { .. }
+            | Request::Confirmed { .. } => return Err("that answers later".into()),
             Request::ForgetPhone { id } => self.tell_companion(&CompanionEvent::Forget { id })?,
+            Request::AllowPhone { id, reads } => self.tell_companion(&CompanionEvent::Allow { id, reads })?,
             Request::SeenPhone { id } => self.tell_companion(&CompanionEvent::Seen { id })?,
             Request::OpenFile { path } => {
                 let local =
@@ -1557,6 +1607,8 @@ impl State {
             native
                 .natural_size()
                 .map(|size| wm::natural(size, at, parent, area.size, bars))
+        } else if let Some(fitted) = native.free.filter(|_| crate::confine::is_question(native) && !compact) {
+            Some(wm::reach(fitted, area.size, bars))
         } else {
             Some(wm::frame_for(native.layout, native.free, native.width(), area.size, bars))
         };
@@ -1950,6 +2002,7 @@ impl State {
         self.close_header(native.id);
         self.picker_window_gone(native.id);
         self.question_window_gone(native.id);
+        self.confirm_window_gone(native.id);
         if self.grab.as_ref().is_some_and(|g| g.id() == native.id) {
             self.grab = None;
             self.preview = None;
@@ -2325,6 +2378,9 @@ impl State {
 
     fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
+        if locked {
+            self.cancel_confirm();
+        }
         let event = Event::Locked { locked };
         self.bridge.event(&event);
         if let Some(native) = self.native_bridge.as_mut() {

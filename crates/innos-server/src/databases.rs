@@ -932,13 +932,24 @@ impl Admin {
                     format!("{}\n{}\n{sql}", self.root, to.root),
                 )
             }
-            _ => (
-                format!(
-                    "[ \"$({PSQL} -c 'select pg_is_in_recovery()')\" = f ] || exit 0; \
-                     PGOPTIONS='-c default_transaction_read_only=off -c synchronous_commit=local' {PSQL} -q -v ON_ERROR_STOP=1"
-                ),
-                format!("ALTER ROLE {ADMIN} WITH PASSWORD '{}';\n", quoted(&to.password)),
-            ),
+            _ => {
+                // Escaped for the connection string, then for regexp_replace.
+                let followed = to.password.replace('\\', "\\\\").replace('\'', "\\'").replace('\\', "\\\\");
+                (
+                    format!(
+                        "PGOPTIONS='-c default_transaction_read_only=off -c synchronous_commit=local' {PSQL} -q -v ON_ERROR_STOP=1"
+                    ),
+                    format!(
+                        "select format('alter role {ADMIN} with password %L', '{}') where not pg_is_in_recovery() \\gexec\n\
+                         select format('alter system set primary_conninfo = %L', \
+                         regexp_replace(current_setting('primary_conninfo'), '\\mpassword=(''([^''\\\\]|\\\\.)*''|[^ ]*)', 'password=''{}''')) \
+                         where pg_is_in_recovery() and current_setting('primary_conninfo') <> '' \\gexec\n\
+                         select pg_reload_conf() where pg_is_in_recovery();\n",
+                        quoted(&to.password),
+                        quoted(&followed),
+                    ),
+                )
+            }
         }
     }
 
@@ -2081,7 +2092,7 @@ mod tests {
         };
         let pg = |p: &str| Admin::of(&saved("postgres:18", serde_json::json!({ "POSTGRES_PASSWORD": p }))).unwrap();
         assert_eq!(pg("a$$b"), pg("a$$b"));
-        assert!(pg("old").change(&pg("a$$'b")).1.contains("PASSWORD 'a$''b'"));
+        assert!(pg("old").change(&pg("a$$'b")).1.contains("password %L', 'a$''b')"));
         assert!(pg("old").forget_old().is_none());
 
         let my = |p: &str, root: &str| {
@@ -2096,6 +2107,92 @@ mod tests {
         assert!(!input.contains("'app'"));
         assert!(Admin::of(&saved("redis:8", serde_json::json!({}))).is_none());
         assert!(Admin::of("services: {}\n").is_none());
+    }
+
+    #[test]
+    #[ignore = "starts databases in docker"]
+    fn a_standby_keeps_following_after_the_password_changes() {
+        use std::{io::Write, process::{Command, Stdio}, time::Duration};
+        let run = |args: &[&str], input: &str| {
+            let mut child = Command::new("docker")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+            if out.status.success() { Ok(text(&out.stdout)) } else { Err(text(&out.stderr)) }
+        };
+        let (net, main, copy) = ("innos-follow", "innos-follow-main", "innos-follow-copy");
+        let clean = || {
+            let _ = run(&["rm", "--force", "--volumes", main, copy], "");
+            let _ = run(&["network", "rm", net], "");
+        };
+        let wait = |what: &str, ready: &dyn Fn() -> bool| {
+            for _ in 0..60 {
+                if ready() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            panic!("waited too long: {what}");
+        };
+        let passwords = ["plain", "b c'd\\e$f\\1&\"", "last"];
+        let admin = |password: &str| Admin {
+            engine: Engine::Postgres,
+            password: password.into(),
+            root: String::new(),
+        };
+        let signs_in = |password: &str| {
+            let given = format!("PGPASSWORD={password}");
+            run(&["exec", "-e", &given, copy, "psql", "-h", main, "-U", ADMIN, "-Atc", "select 1"], "").is_ok()
+        };
+        let streaming = || {
+            run(&["exec", main, "psql", "-U", ADMIN, "-Atc", "select pid from pg_stat_replication where state = 'streaming'"], "")
+                .unwrap_or_default()
+        };
+        clean();
+        run(&["network", "create", net], "").unwrap();
+        let first = format!("POSTGRES_PASSWORD={}", passwords[0]);
+        let image = "postgres:18-trixie";
+        run(
+            &[
+                "run", "--detach", "--name", main, "--network", net, "-e", "POSTGRES_USER=app", "-e", &first, image,
+                "sh", "-c", "echo 'echo \"host replication all all scram-sha-256\" >> $PGDATA/pg_hba.conf' > /docker-entrypoint-initdb.d/a.sh; exec docker-entrypoint.sh postgres",
+            ],
+            "",
+        )
+        .unwrap();
+        run(
+            &[
+                "run", "--detach", "--name", copy, "--network", net, "-e", "POSTGRES_USER=app", "-e", &first, image,
+                "sh", "-c",
+                "export PGPASSWORD=$POSTGRES_PASSWORD; mkdir -p $PGDATA; chown postgres $PGDATA; chmod 700 $PGDATA; \
+                 until [ -s $PGDATA/PG_VERSION ] || gosu postgres pg_basebackup -h innos-follow-main -U app -D $PGDATA -R -X stream; do sleep 1; done; \
+                 unset PGPASSWORD; exec docker-entrypoint.sh postgres",
+            ],
+            "",
+        )
+        .unwrap();
+        wait("the standby follows", &|| !streaming().is_empty());
+        for pair in passwords.windows(2) {
+            wait("the standby answers", &|| run(&["exec", copy, "psql", "-U", ADMIN, "-c", "select 1"], "").is_ok());
+            let (script, input) = admin(pair[0]).change(&admin(pair[1]));
+            for name in [main, copy] {
+                run(&["exec", "-i", name, "sh", "-c", &script], &input).unwrap();
+            }
+            assert!(signs_in(pair[1]) && !signs_in(pair[0]), "{}", pair[1]);
+            let before = streaming();
+            run(&["restart", "--time", "5", copy], "").unwrap();
+            wait("the standby signs in again", &|| {
+                let now = streaming();
+                !now.is_empty() && now != before
+            });
+        }
+        clean();
     }
 
     #[test]

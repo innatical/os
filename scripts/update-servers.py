@@ -175,8 +175,8 @@ def main():
         print(f"{server} runs {seen['version']}{'' if healthy(seen) else ', and is NOT healthy'}")
         if seen["arch"] not in ARCHES:
             stop(f"{server} is {seen['arch']}, which innos doesn't support")
-        if not healthy(seen):
-            stop("every server has to be healthy first")
+        if not healthy(seen) and not args.install:
+            stop("every server has to be healthy first, unless you go back to an earlier build with --install")
     arches = sorted({seen["arch"] for seen in now.values()})
 
     BUILDS.mkdir(parents=True, exist_ok=True)

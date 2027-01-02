@@ -268,8 +268,8 @@ install_innos() {
     [ ! -d "$tmp/server-ui" ] || put_server_ui "$tmp/server-ui"
     rm -rf "$DEV_UI" "$DEV_UNIT"
     if [ -d "$tmp/server-ui-dev" ]; then
+        mkdir -p "$(dirname "$DEV_UI")" "$(dirname "$DEV_UNIT")"
         cp -R "$tmp/server-ui-dev" "$DEV_UI"
-        mkdir -p "$(dirname "$DEV_UNIT")"
         printf '[Service]\nEnvironment=INNOS_DESKTOP_LOCAL=%s\n' "$DEV_UI" >"$DEV_UNIT"
     fi
     install -m 0755 "$tmp/innos" /usr/local/bin/innos

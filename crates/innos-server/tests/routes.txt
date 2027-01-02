@@ -354,6 +354,7 @@ DELETE /vaults/{name} person
 PUT /vaults/{name} person
 GET /visit anyone
 GET /wallpaper anyone
+GET /wallpapers anyone
 GET /welcome open
 GET /windows anyone
 PUT /windows anyone

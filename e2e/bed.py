@@ -53,8 +53,9 @@ if [ -n "${E2E_DISK:-}" ]; then
 fi
 exec sh /run/start-e2e
 """
+MIRRORS = ["http://cache:5000", "https://mirror.gcr.io"]
 SYSTEMD = {
-    "registry-mirrors": ["http://cache:5000"], "insecure-registries": ["cache:5000"],
+    "registry-mirrors": MIRRORS, "insecure-registries": ["cache:5000"],
     "bip": "10.200.0.1/24", "default-address-pools": [{"base": "10.201.0.0/16", "size": 24}],
 }
 
@@ -479,7 +480,7 @@ class Bed:
         )
         server.put({
             "etc/innos/config.json": json.dumps(self.config(name) if config is None else config),
-            "etc/docker/daemon.json": json.dumps(SYSTEMD if self.systemd else {"registry-mirrors": ["http://cache:5000"]}),
+            "etc/docker/daemon.json": json.dumps(SYSTEMD if self.systemd else {"registry-mirrors": MIRRORS}),
             **self.files,
         })
         docker("start", server.container)

@@ -379,6 +379,13 @@ mod tests {
 
         let me = cluster.me().await.unwrap();
         let running = cluster.current().await.unwrap();
+        // One of these also calls keep_details, which would undo the names below.
+        for task in &running.tasks {
+            task.abort();
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
         let fingerprint = running.identity.own_fingerprint().unwrap();
         let named = async || cluster.view().await.unwrap().unwrap().servers[0].name.clone();
         let update = |name: Option<&str>| NewDetails {

@@ -290,11 +290,22 @@ pub enum Request {
         at: Option<usize>,
     },
     RemovePin { pin: Pin },
-    /// From a window whose files were dragged and let go of: keeps them in the dock if the pointer
+    /// From a window whose files or apps were dragged and let go of: keeps them in the dock if the pointer
     /// is over it. Answers with a [`Dropped`], leaving the home screen to keep what's let go of there.
-    DropOnDock { paths: Vec<String> },
+    DropOnDock {
+        #[serde(default)]
+        paths: Vec<String>,
+        /// The keys of apps, as in [`Pin::App`].
+        #[serde(default)]
+        apps: Vec<String>,
+    },
     /// Opens a file or folder with its default app. Answers false when there isn't one.
     OpenFile { path: String },
+    /// Answers with the paired [`Phones`]. They also arrive as [`Event::Phones`] whenever they change.
+    Phones,
+    /// Starts showing a code to pair a phone with, or stops.
+    PairPhone { on: bool },
+    ForgetPhone { id: String },
 }
 
 /// Where dragged files were let go of.
@@ -397,6 +408,50 @@ pub enum PortalRequest {
     CancelPick { pick: u64 },
     /// Opens a link in a confined app, by ID.
     OpenLink { app: String, link: String },
+}
+
+/// All that `innos-companion` can ask the compositor for, on behalf of a paired phone or to keep its own list.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CompanionRequest {
+    /// Has innos keep this, to get it back in [`CompanionEvent::Start`]. It holds the computer's key.
+    Save { saved: Value },
+    /// What Settings shows.
+    Phones(Phones),
+    Lock,
+    /// Puts text on the clipboard, unless the screen is locked.
+    Copy { text: String },
+    /// Answers with the text that was copied last, or null if that wasn't text or was a password.
+    Copied,
+}
+
+/// What the compositor tells `innos-companion`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CompanionEvent {
+    Start {
+        #[serde(default)]
+        saved: Option<Value>,
+    },
+    Locked { locked: bool },
+    Pair { on: bool },
+    Forget { id: String },
+}
+
+/// The phones paired with this computer.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Phones {
+    pub phones: Vec<Phone>,
+    /// What the QR code says while a phone can be paired.
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Phone {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
 }
 
 /// One of an app's arguments. A file the person opened may be somewhere else for a confined app, so its
@@ -805,6 +860,7 @@ pub enum Event {
     Locked { locked: bool },
     Appearance { dark: bool },
     Pins { pins: Vec<Pin> },
+    Phones(Phones),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

@@ -17,6 +17,7 @@ mod links;
 mod pacing;
 mod input;
 mod diskd;
+mod companion;
 mod picker;
 mod pins;
 mod pointer;
@@ -84,6 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     state.x11 = start_x11(&state.socket);
     appearance::start(&state.socket);
     portal::start(&mut state);
+    companion::start(&mut state);
     for command in args {
         Command::new(command).env("WAYLAND_DISPLAY", &state.socket).spawn()?;
     }

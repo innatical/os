@@ -905,8 +905,11 @@ impl Files {
     }
 
     fn pin(&self, cx: &mut Context<Self>) {
-        for entry in self.picked() {
-            let pin = serde_json::json!({ "kind": "file", "path": self.wire(&entry.path) });
+        let pins: Vec<_> = self.picked().iter().map(|entry| self.keeps(entry).pin()).collect();
+        if !compositor::present(cx) {
+            return home::files::pin(pins, cx);
+        }
+        for pin in pins {
             compositor::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx);
         }
     }
@@ -1996,7 +1999,7 @@ impl Files {
                 .shortcut("F2"),
             );
         }
-        if self.dockable(cx) {
+        if self.local() && (compositor::present(cx) || home::files::present(cx)) {
             items.push(item("Pin to dock", call(|this, cx| this.pin(cx))));
         }
         items.extend(self.home_item(&picked, cx));

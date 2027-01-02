@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use innos_desktop_protocol::{Area, Event, FrameState, Info, PortalState, Request, Saved, WindowState};
+pub use innos_desktop_protocol::{Area, CompanionEvent, Event, FrameState, Info, PortalState, Request, Saved, WindowState};
 use serde_json::{Value, json};
 use smithay::utils::Rectangle;
 
@@ -99,6 +99,10 @@ impl Bridge {
 
     pub fn portal_state(&mut self, state: &PortalState) {
         self.push(&json!({ "event": state }));
+    }
+
+    pub fn companion_event(&mut self, event: &CompanionEvent) {
+        self.push(&json!({ "event": event }));
     }
 
     pub fn command(&mut self, command: Value) {

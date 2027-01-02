@@ -14,18 +14,19 @@ use super::{
     map::{self, Facts, per_second},
     secrets::{self, Target},
     shared::{
-        AMBER, Busy, Container, Done, GREEN, Level, Live, RESTING, Shown, ago, amber_text, dot, families, fitted, gather,
+        AMBER, Busy, Container, Done, GREEN, Level, Live, RESTING, Shown, ago, amber_text, ask_move, dot, families, fitted, gather,
         glyph, health, heading, hint, last_good, level_dot, level_text, list, members, red_text, release_author,
         release_mark, releases, short_name, since, tag, ticks, took, touches, totals, trouble, version, worst,
     },
 };
 use crate::{
     MONO,
-    apps::sidebar,
+    apps::{sidebar, vault},
     color::Color,
+    dialog,
     format::bytes,
     jobs::spinner,
-    launch::{admin, deployed_url, may, may_in},
+    launch::{admin, may, may_in},
     parts::{problem, segment, segments, tabular},
     prefs::{self, Prefs},
     session::Session,
@@ -104,7 +105,6 @@ fn jobs_of(project: &str, view: &Deployment, jobs: &[DeployedJob]) -> Vec<Deploy
 
 impl ProjectPage {
     pub fn new(name: String, live: Entity<Live>, go: Go, owner: EntityId, cx: &mut Context<Self>) -> Self {
-        crate::data::watch::<crate::data::Apps, _>(cx);
         cx.observe(&live, |_, _, cx| cx.notify()).detach();
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -166,8 +166,24 @@ impl ProjectPage {
         Some(self.name.as_str()).filter(|name| !name.is_empty())
     }
 
-    fn roll_back(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.act(cx, async move |api| api.rollback_deploy(id).await.map(Done::View));
+    fn roll_back(&mut self, release: &DeployRelease, cx: &mut Context<Self>) {
+        let (this, id, mark) = (cx.entity().downgrade(), release.id, release_mark(release));
+        let title = if mark.is_empty() { "Roll back?".to_owned() } else { format!("Roll back to {mark}?") };
+        let about = format!(
+            "\u{201c}{}\u{201d} goes live again, and new commits wait until you deploy one. Databases stay as they are.",
+            release.title
+        );
+        dialog::confirm(
+            title,
+            about,
+            "Roll back",
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.act(cx, async move |api| api.rollback_deploy(id).await.map(Done::View))
+                });
+            },
+            cx,
+        );
     }
 
     /// Whether the window's bar has room for [`Self::tools`] beside the project's name.
@@ -199,17 +215,12 @@ impl ProjectPage {
 
     pub fn tools(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let items = members(view, &self.name);
-        let domain = view
-            .traffic
-            .domains
-            .iter()
-            .find(|d| items.iter().any(|i| i.name == d.service))
-            .map(|d| format!("https://{}", d.domain));
-        let url = domain.or_else(|| items.iter().find_map(|i| deployed_url(&i.name, cx)));
         let restarts: Vec<(String, String)> = items
             .iter()
             .flat_map(|i| i.servers.iter().filter(|s| s.up).map(|s| (i.name.clone(), s.id.clone())))
             .collect();
+        let names: Vec<String> =
+            items.iter().filter(|i| i.servers.iter().any(|s| s.up)).map(|i| short_name(i).to_string()).collect();
         let operates = may_in("operate", self.project(), cx) && !restarts.is_empty();
         div()
             .flex()
@@ -233,21 +244,30 @@ impl ProjectPage {
                     .child("Restart all")
                     .when(!self.pending, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
-                            let restarts = restarts.clone();
-                            this.act(cx, async move |api| {
-                                for (name, server) in restarts {
-                                    api.restart_on(&name, &server).await?;
-                                }
-                                Ok(Done::Nothing)
-                            });
+                            let (weak, restarts) = (cx.entity().downgrade(), restarts.clone());
+                            let title = match this.project() {
+                                Some(project) => format!("Restart everything in {project}?"),
+                                None => "Restart everything here?".to_owned(),
+                            };
+                            dialog::confirm(
+                                title,
+                                format!("{} can be unreachable for a moment.", vault::names(&names)),
+                                "Restart all",
+                                move |_, cx| {
+                                    let restarts = restarts.clone();
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.act(cx, async move |api| {
+                                            for (name, server) in restarts {
+                                                api.restart_on(&name, &server).await?;
+                                            }
+                                            Ok(Done::Nothing)
+                                        })
+                                    });
+                                },
+                                cx,
+                            );
                         }))
                     })
-            }))
-            .children(url.map(|url| {
-                button("open-page", "", Variant::Outline, Size::Small, theme)
-                    .child(icon("arrow-up-right-from-square").size(px(12.)).text_color(theme.foreground))
-                    .child("Open")
-                    .on_click(move |_, _, cx| cx.open_url(&url))
             }))
             .into_any_element()
     }
@@ -277,13 +297,13 @@ impl ProjectPage {
                 .into_any_element()
         };
         let roll_back = |release: &DeployRelease, cx: &mut Context<Self>| {
-            let (id, mark) = (release.id, release_mark(release));
+            let (target, mark) = (release.clone(), release_mark(release));
             button("roll-back", "", Variant::Primary, Size::Small, theme)
                 .disabled(self.pending)
                 .child(icon("arrow-rotate-left").size(px(12.)).text_color(Color::WHITE))
                 .child(if mark.is_empty() { "Roll back" } else { "Roll back to" })
                 .when(!mark.is_empty(), |el| el.child(div().font_family(MONO).child(mark)))
-                .when(!self.pending, |el| el.on_click(cx.listener(move |this, _, _, cx| this.roll_back(id, cx))))
+                .when(!self.pending, |el| el.on_click(cx.listener(move |this, _, _, cx| this.roll_back(&target, cx))))
                 .into_any_element()
         };
         for item in items {
@@ -313,10 +333,7 @@ impl ProjectPage {
                     button(SharedString::from(format!("move-{name}")), "Move now", Variant::Outline, Size::Small, theme)
                         .disabled(self.pending)
                         .when(!self.pending, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                let name = name.clone();
-                                this.act(cx, async move |api| api.move_now(&name).await.map(Done::View));
-                            }))
+                            el.on_click(cx.listener(move |_, _, _, cx| ask_move(&name, cx)))
                         })
                         .into_any_element(),
                 );
@@ -620,11 +637,12 @@ impl ProjectPage {
         let id = release.id;
         let goes_back = !live && release.status != "deploying" && self.returns(release, view) && may("deploy", cx);
         let roll_back = goes_back.then(|| {
+            let target = release.clone();
             button(SharedString::from(format!("rollback-{id}")), "", Variant::Outline, Size::Small, theme)
                 .disabled(self.pending)
                 .child(icon("arrow-rotate-left").size(px(12.)).text_color(theme.foreground))
                 .child("Roll back to this")
-                .when(!self.pending, |el| el.on_click(cx.listener(move |this, _, _, cx| this.roll_back(id, cx))))
+                .when(!self.pending, |el| el.on_click(cx.listener(move |this, _, _, cx| this.roll_back(&target, cx))))
         });
         let commit = release.commit.as_ref().map(|commit| {
             let url = format!("https://github.com/{}/commit/{}", commit.repository, commit.id);

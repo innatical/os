@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     color::Color,
-    dialog,
+    confirm, dialog,
     errors::error_text,
     format::day,
     parts::{link, problem},
@@ -884,11 +884,12 @@ impl LockedPane {
                 .into_any_element(),
             {
                 let this = cx.entity().downgrade();
-                dialog::confirm_button(
+                confirm::typed_button(
                     format!("delete-{id}"),
                     "Delete",
                     format!("Delete {}?", entry.title),
                     "It's deleted for everyone who can open this vault. This can't be undone.",
+                    entry.title.clone(),
                     self.pending,
                     theme,
                     move |cx| {
@@ -1538,10 +1539,21 @@ impl Render for KeyringPage {
                             button("drop-password", "Remove password", Variant::Ghost, Size::Small, &theme)
                                 .disabled(self.pending)
                                 .when(!self.pending, |el| {
-                                    el.on_click(cx.listener(|this, _, _, cx| {
-                                        this.run("Password removed. Unlock with innaticalID from now on.", cx, move |api, _| async move {
-                                            api.remove_keyring_password().await
-                                        });
+                                    el.on_click(cx.listener(|_, _, _, cx| {
+                                        let this = cx.entity().downgrade();
+                                        dialog::confirm(
+                                            "Remove your keyring password?",
+                                            "Only innaticalID can unlock your keyring from then on.",
+                                            "Remove password",
+                                            move |_, cx| {
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.run("Password removed. Unlock with innaticalID from now on.", cx, move |api, _| async move {
+                                                        api.remove_keyring_password().await
+                                                    })
+                                                });
+                                            },
+                                            cx,
+                                        );
                                     }))
                                 }),
                         )
@@ -1581,11 +1593,12 @@ impl Render for KeyringPage {
                 .gap_2()
                 .child(label("Start over", &theme))
                 .child(hint("Deletes your keyring and your personal vault. Shared vaults stay with the people they're shared with.", &theme))
-                .child(div().ml(px(-12.)).child(dialog::confirm_button(
+                .child(confirm::typed_button(
                     "reset-keyring",
                     "Reset keyring",
                     "Reset your keyring?",
                     "Everything in your personal vault is deleted, and you lose access to shared locked vaults until someone shares them again. This can't be undone.",
+                    "keyring",
                     self.pending,
                     &theme,
                     move |cx| {
@@ -1602,7 +1615,7 @@ impl Render for KeyringPage {
                         })
                         .detach();
                     },
-                ))),
+                )),
         );
         let about = crate::place::pick(
             "It opens your vaults on this device. The server can't read what's in them, and they lock after 15 minutes without use.",

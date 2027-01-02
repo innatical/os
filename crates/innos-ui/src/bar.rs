@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::{
     clock::Clock,
+    color::Color,
     motion::{self, Change},
     palette::{self, Part},
     screen::Screen,
@@ -108,6 +109,11 @@ impl Render for Bar {
         } else {
             theme.chip_foreground
         };
+        let logo_lit = if logo_color == theme.primary {
+            theme.primary.mix_oklch(50., Color::WHITE)
+        } else {
+            theme.primary
+        };
         let host = self.state.host.clone().map(|name| {
             div()
                 .flex()
@@ -132,6 +138,7 @@ impl Render for Bar {
         let logo = match self.on_status.clone() {
             Some(open) => div()
                 .id("bar-controls")
+                .group("bar-controls")
                 .occlude()
                 .relative()
                 .flex()
@@ -140,12 +147,12 @@ impl Render for Bar {
                 .h(px(28.))
                 .px(px(8.))
                 .mx(px(-8.))
-                .rounded_full()
                 .cursor_pointer()
-                .when(self.state.control_open, |el| el.bg(theme.foreground.alpha(0.12)))
-                .hover(|s| s.bg(theme.foreground.alpha(0.12)))
                 .on_click(move |_, _, cx| open(cx))
-                .child(mark)
+                .child(
+                    mark.when(self.state.control_open, |el| el.text_color(logo_lit))
+                        .group_hover("bar-controls", move |s| s.text_color(logo_lit)),
+                )
                 .when(self.state.attention, |el| {
                     el.child(
                         div()

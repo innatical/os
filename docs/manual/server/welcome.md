@@ -18,6 +18,7 @@ You run this server from a desktop in your browser. It works like the desktop on
 | Manual | What you're reading |
 
 - Press <kbd>Ctrl</kbd> <kbd>K</kbd>, or <kbd>Command</kbd> <kbd>K</kbd> on a Mac, to search your apps, your notes, the files in your home folder, Settings and this manual.
+- Drag an app or a file into the dock along the bottom to keep it there. To take it out, right-click it and choose **Unpin from dock**.
 - Click the logo in the top left corner to open control center, which shows when something needs attention.
 - Pick another color in **Settings > Appearance**. Servers start in graphite and desktops in blue, so you can tell them apart.
 

@@ -9,8 +9,8 @@ use web_time::Instant;
 
 use gpui::{
     canvas, div, img, prelude::FluentBuilder, px, relative, AnimationExt, AnyElement, App, AppContext,
-    Bounds, Context, ElementId, Entity, FocusHandle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString,
+    Bounds, Context, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Task, TextInputAction, WeakEntity, Window,
 };
 
@@ -18,7 +18,10 @@ use innos_desktop_protocol::{Backdrop, Pin};
 
 use crate::{
     app_icon::{self, Shipped},
-    apps::files::looks::{self, Look},
+    apps::files::{
+        looks::{self, Look},
+        Dragged,
+    },
     color::Color,
     finder::{self, Hit, Target},
     glass::{Glass, Pane},
@@ -114,13 +117,82 @@ impl DockWindow {
 pub struct DockDrag {
     pub pin: Pin,
     pub icon: DockIcon,
+    /// How far into what was grabbed the pointer is.
+    pub grab: Point<Pixels>,
+}
+
+impl DockDrag {
+    fn new(pin: Pin, icon: DockIcon) -> Self {
+        Self { pin, icon, grab: Point::default() }
+    }
+
+    fn grabbed(&self, grab: Point<Pixels>, cx: &mut App) -> Entity<Self> {
+        let drag = Self { grab, ..self.clone() };
+        cx.new(|_| drag)
+    }
 }
 
 impl Render for DockDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        div().opacity(0.85).child(icon_element(&self.icon, ITEM_ICON, &theme, cx))
+        div().relative().child(lifted(&self.icon, self.grab, &theme, cx))
     }
+}
+
+/// An icon being dragged, centered on the pointer at `at`.
+pub(crate) fn lifted(icon: &DockIcon, at: Point<Pixels>, theme: &Theme, cx: &mut App) -> gpui::Div {
+    let half = px(ITEM_ICON / 2.0);
+    div().absolute().left(at.x - half).top(at.y - half).opacity(0.85).child(icon_element(icon, ITEM_ICON, theme, cx))
+}
+
+const MOST_PINS: usize = 64;
+
+/// Keeps `pin` before another, or after everything else. Answers where it went, if it can be there.
+pub fn keep_pin(pins: &mut Vec<Pin>, pin: Pin, before: Option<&Pin>) -> Option<usize> {
+    if before.is_some_and(|before| before.same(&pin)) {
+        return None;
+    }
+    match pins.iter().position(|p| p.same(&pin)) {
+        Some(at) => drop(pins.remove(at)),
+        None if pins.len() >= MOST_PINS => return None,
+        None => {}
+    }
+    let at = before.and_then(|before| pins.iter().position(|p| p.same(before))).unwrap_or(pins.len());
+    pins.insert(at, pin);
+    Some(at)
+}
+
+/// What's kept in the dock, each with its window if it has one, then the other windows.
+pub fn dock_buttons(
+    pins: &[Pin],
+    mut windows: Vec<DockWindow>,
+    items: &[SearchItem],
+    file_icon: impl Fn(&str, &str) -> Option<DockIcon>,
+) -> Vec<DockWindow> {
+    let mut buttons = Vec::new();
+    for pin in pins {
+        let kept = |key: String, name: SharedString, icon: DockIcon| DockWindow {
+            open: false,
+            pin: Some(pin.clone()),
+            pinned: true,
+            ..DockWindow::window(key.into(), name, icon, false)
+        };
+        match pin {
+            Pin::App { key } => {
+                if let Some(at) = windows.iter().position(|w| w.pin.as_ref().is_some_and(|p| p.same(pin))) {
+                    buttons.push(DockWindow { pinned: true, ..windows.remove(at) });
+                } else if let Some(item) = items.iter().find(|i| *i.key == **key) {
+                    buttons.push(kept(key.clone(), item.name.clone(), item.icon.clone()));
+                }
+            }
+            Pin::File { path, mime } => {
+                let Some(icon) = file_icon(path, mime) else { continue };
+                buttons.push(kept(format!("file:{path}"), file_name(path), icon));
+            }
+        }
+    }
+    buttons.extend(windows);
+    buttons
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,8 +260,8 @@ pub enum DockEvent {
     PinClip { id: u64, pinned: bool },
     RemoveClip { id: u64 },
     ClearClips,
-    /// Keeps something in the dock where `before` is, or at the end.
-    Pin { pin: Pin, before: Option<Pin> },
+    /// Keeps things in the dock where `before` is, or at the end.
+    Pin { pins: Vec<Pin>, before: Option<Pin> },
     Unpin { pin: Pin },
     OpenFile { path: String },
     ShowInFiles { path: String },
@@ -219,7 +291,14 @@ pub struct Dock {
     bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
     /// The menu a right-click opened, where, and whether it was on a search result.
     menu: Option<(gpui::Point<Pixels>, Vec<Item>, bool)>,
+    menu_at: gpui::Point<Pixels>,
     nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Whether things can be kept in it at this size.
+    pinning: bool,
+    /// Where each button was last drawn.
+    slots: Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    /// The button that what's being dragged over the dock would go before.
+    aim: Option<usize>,
     focus: Option<FocusHandle>,
     query: String,
     /// What's found for what's typed.
@@ -382,6 +461,9 @@ impl Dock {
             reported_spots: Rc::default(),
             bounds: Rc::default(),
             nav_bounds: Rc::default(),
+            pinning: false,
+            slots: Vec::new(),
+            aim: None,
             focus: None,
             typing: None,
             query: String::new(),
@@ -397,6 +479,7 @@ impl Dock {
             opened: Change::default(),
             search_closed: None,
             menu: None,
+            menu_at: Default::default(),
             clip: Default::default(),
             clip_opened: Change::default(),
             glass: Glass::default(),
@@ -446,6 +529,38 @@ impl Dock {
             }
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub fn result_at(&self, n: usize) -> Option<Point<Pixels>> {
+        self.results.bounds_for_item(n).map(|bounds| bounds.center())
+    }
+
+    #[cfg(test)]
+    pub fn button_at(&self, n: usize) -> Option<Point<Pixels>> {
+        self.slots.get(n)?.get().map(|bounds| bounds.center())
+    }
+
+    /// Shows where something dragged to `at` would be kept. Answers whether that's over the dock.
+    pub fn aim(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) -> bool {
+        let over = at.filter(|at| self.pinning && self.nav_bounds.get().is_some_and(|b| b.contains(at)));
+        let aim = over.map(|at| {
+            let pinned = self.state.windows.iter().filter(|w| w.pinned).count();
+            let past = |slot: &Rc<Cell<Option<Bounds<Pixels>>>>| slot.get().is_some_and(|b| at.x < b.center().x);
+            self.slots.iter().take(pinned).position(past).unwrap_or(pinned)
+        });
+        if aim != self.aim {
+            self.aim = aim;
+            cx.notify();
+        }
+        aim.is_some()
+    }
+
+    /// What goes after something let go of over the dock, or none when it goes last.
+    pub fn take_aim(&mut self, cx: &mut Context<Self>) -> Option<Pin> {
+        let aim = self.aim.take()?;
+        cx.notify();
+        self.state.windows.get(aim).filter(|w| w.pinned)?.pin.clone()
     }
 
     /// Whether every app is shown, since nothing's been typed.
@@ -802,8 +917,8 @@ impl Dock {
                         .and_then(|app| crate::linux::overlay(app, size)),
                 )
                 .child(crate::wm::track_bounds(bounds.clone()));
-            let menu = self.row_menu(item);
-            let drag = item.pin.clone().filter(|_| self.state.pinning).map(|pin| DockDrag { pin, icon: item.icon.clone() });
+            let menu = self.row_menu(item, &dock);
+            let drag = item.pin.clone().filter(|_| self.pinning).map(|pin| DockDrag::new(pin, item.icon.clone()));
             let row = div()
                 .id(ElementId::NamedInteger("result".into(), n as u64))
                 .flex()
@@ -833,14 +948,13 @@ impl Dock {
                         }
                         cx.stop_propagation();
                         let _ = dock.update(cx, |dock, cx| {
+                            dock.menu_at = event.position;
                             dock.menu = Some((event.position, items, true));
                             cx.notify();
                         });
                     }
                 })
-                .when_some(drag, |el, drag| {
-                    el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                })
+                .when_some(drag, |el, drag| el.on_drag(drag, |drag, grab, _, cx| drag.grabbed(grab, cx)))
                 .on_click({
                     let dock = dock.clone();
                     move |_, window, cx| {
@@ -1064,14 +1178,14 @@ impl Dock {
     }
 
     fn pin_item(&self, pin: &Pin) -> Option<Item> {
-        if !self.state.pinning {
+        if !self.pinning {
             return None;
         }
         let pin = pin.clone();
         Some(if self.pinned(&pin) {
             self.act("Unpin from dock", move || DockEvent::Unpin { pin: pin.clone() })
         } else {
-            self.act("Pin to dock", move || DockEvent::Pin { pin: pin.clone(), before: None })
+            self.act("Pin to dock", move || DockEvent::Pin { pins: vec![pin.clone()], before: None })
         })
     }
 
@@ -1083,7 +1197,7 @@ impl Dock {
         ]
     }
 
-    fn row_menu(&self, row: &Row) -> Vec<Item> {
+    fn row_menu(&self, row: &Row, dock: &WeakEntity<Self>) -> Vec<Item> {
         let pin_item = row.pin.as_ref().and_then(|pin| self.pin_item(pin));
         if let Some(Pin::File { path, .. }) = &row.pin {
             let mut items = self.file_menu(path);
@@ -1092,7 +1206,18 @@ impl Dock {
             }
             return items;
         }
-        let mut items = row.linux.as_ref().map(crate::linux::menu).unwrap_or_default();
+        let dock = dock.clone();
+        let uninstall = move |app: crate::linux::LinuxApp, _: &mut Window, cx: &mut App| {
+            let _ = dock.update(cx, |dock, cx| {
+                let label = format!("Uninstall {}", app.name);
+                let gone = item(label, move |_, cx| {
+                    crate::linux::act(&app, crate::linux::Act::Uninstall, cx)
+                });
+                dock.menu = Some((dock.menu_at, vec![gone.destructive(), item("Cancel", |_, _| {})], true));
+                cx.notify();
+            });
+        };
+        let mut items = row.linux.as_ref().map(|app| crate::linux::menu(app, uninstall)).unwrap_or_default();
         if let Some(pin_item) = pin_item {
             items.insert(items.len().min(1), pin_item);
         }
@@ -1162,10 +1287,7 @@ impl Dock {
         let open = win.open;
         let pin = win.pin.clone();
         let menu = self.button_menu(win);
-        let drag = (self.state.pinning)
-            .then(|| win.pin.clone().map(|pin| DockDrag { pin, icon: win.icon.clone() }))
-            .flatten();
-        let before = win.pinned.then(|| win.pin.clone()).flatten();
+        let drag = win.pin.clone().filter(|_| self.pinning).map(|pin| DockDrag::new(pin, win.icon.clone()));
         div()
             .id(ElementId::Name(win.key.clone()))
             .relative()
@@ -1207,16 +1329,7 @@ impl Dock {
                     on(DockEvent::Menu { open: true }, window, cx);
                 }
             })
-            .when_some(drag, |el, drag| {
-                el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            })
-            .when(self.state.pinning, |el| {
-                el.drag_over::<DockDrag>(|s, _, _, _| s.opacity(0.5))
-                    .on_drop(move |drag: &DockDrag, window, cx| {
-                        cx.stop_propagation();
-                        on(DockEvent::Pin { pin: drag.pin.clone(), before: before.clone() }, window, cx)
-                    })
-            })
+            .when_some(drag, |el, drag| el.on_drag(drag, |drag, grab, _, cx| drag.grabbed(grab, cx)))
             .child(icon)
             .child(crate::wm::track_bounds(bounds))
             .children(indicator)
@@ -1302,6 +1415,7 @@ impl Render for Dock {
 
         self.glass.begin();
         let screen = Screen::of(window);
+        self.pinning = self.state.pinning && !screen.compact();
         self.columns = if screen.across() < 440. { 4 } else { COLUMNS };
         let compact = self.state.front.is_some() && screen.compact();
         let hidden = (self.state.hidden || compact) && !searching && !clipboard;
@@ -1342,14 +1456,39 @@ impl Render for Dock {
                     .child(crate::icon::tile_outline(BUTTON / 2., &theme)),
             )
             .when(self.state.live, |el| el.child(self.install(&theme)))
-            .when(self.state.pinning, |el| {
-                let on = self.on.clone();
-                el.on_drop(move |drag: &DockDrag, window, cx| {
-                    on(DockEvent::Pin { pin: drag.pin.clone(), before: None }, window, cx)
+            .when(self.pinning, |el| {
+                let (dock, on) = (dock.clone(), self.on.clone());
+                let keep = Rc::new(move |pins: Vec<Pin>, window: &mut Window, cx: &mut App| {
+                    let Ok(before) = dock.update(cx, |dock, cx| {
+                        dock.aim(Some(window.mouse_position()), cx);
+                        dock.take_aim(cx)
+                    }) else {
+                        return;
+                    };
+                    if !pins.is_empty() {
+                        on(DockEvent::Pin { pins, before }, window, cx);
+                    }
+                });
+                let keep_files = keep.clone();
+                el.on_drag_move(cx.listener(|dock, event: &DragMoveEvent<DockDrag>, _, cx| {
+                    dock.aim(Some(event.event.position), cx);
+                }))
+                .on_drag_move(cx.listener(|dock, event: &DragMoveEvent<Dragged>, _, cx| {
+                    let keeps = !event.drag(cx).keep.is_empty();
+                    dock.aim(keeps.then_some(event.event.position), cx);
+                }))
+                .on_drop(move |drag: &DockDrag, window, cx| keep(vec![drag.pin.clone()], window, cx))
+                .on_drop(move |dragged: &Dragged, window, cx| {
+                    keep_files(dragged.keep.iter().map(|file| file.pin()).collect(), window, cx)
                 })
             });
         let windows: Vec<_> = self.state.windows.clone();
         let mut spots = Vec::new();
+        let mut slots = Vec::new();
+        let marker = || {
+            div().absolute().top(px(2.)).bottom(px(2.)).w(px(3.)).rounded_full().bg(theme.primary)
+        };
+        let last = windows.iter().filter(|w| w.pinned).count().checked_sub(1);
         for (index, win) in windows.iter().enumerate() {
             if index > 0 && windows[index - 1].pinned && !win.pinned {
                 nav = nav.child(div().mx_1().h_8().w(px(1.)).flex_none().bg(theme.foreground.alpha(0.2)));
@@ -1358,7 +1497,19 @@ impl Render for Dock {
             if win.open {
                 spots.push((win.key.clone(), bounds.clone()));
             }
-            nav = nav.child(self.window_button(index, win, size, bounds, dock.clone(), &theme, cx));
+            slots.push(bounds.clone());
+            let beside = px(-(GAP + 3.) / 2.);
+            let mark = match self.aim {
+                Some(aim) if aim == index => Some(marker().left(beside)),
+                Some(aim) if last == Some(index) && aim == index + 1 => Some(marker().right(beside)),
+                _ => None,
+            };
+            let button = self.window_button(index, win, size, bounds, dock.clone(), &theme, cx);
+            nav = nav.child(div().relative().flex_none().child(button).children(mark));
+        }
+        self.slots = slots;
+        if self.aim.is_some() && windows.is_empty() {
+            nav = nav.child(marker().top(px(PAD + 2.)).bottom(px(PAD + 2.)).right(px(0.)));
         }
         if let Some(report) = self.on_spots.clone() {
             let reported = self.reported_spots.clone();
@@ -1576,4 +1727,38 @@ fn art_tile(name: &str, art: Arc<Image>, lettered: bool, size: f32, theme: &Them
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(key: &str) -> Pin {
+        Pin::App { key: key.to_owned() }
+    }
+
+    #[test]
+    fn keeps_things_before_what_they_were_dropped_on() {
+        let mut pins = vec![app("a"), app("b"), app("c")];
+        assert_eq!(keep_pin(&mut pins, app("a"), Some(&app("c"))), Some(1));
+        assert_eq!(pins, [app("b"), app("a"), app("c")]);
+        assert_eq!(keep_pin(&mut pins, app("b"), None), Some(2));
+        assert_eq!(pins, [app("a"), app("c"), app("b")]);
+        assert_eq!(keep_pin(&mut pins, app("d"), Some(&app("a"))), Some(0));
+        assert_eq!(keep_pin(&mut pins, app("c"), Some(&app("c"))), None);
+        assert_eq!(pins, [app("d"), app("a"), app("c"), app("b")]);
+    }
+
+    #[test]
+    fn a_kept_app_and_its_window_share_a_button() {
+        let window = |key: &'static str| DockWindow {
+            pin: Some(app(key)),
+            ..DockWindow::window(key.into(), key.into(), DockIcon::Letter(key.into()), false)
+        };
+        let item = SearchItem { key: "files".into(), name: "Files".into(), icon: DockIcon::Letter("F".into()), linux: None };
+        let pins = [app("files"), app("settings"), app("gone")];
+        let buttons = dock_buttons(&pins, vec![window("stats"), window("settings")], &[item], |_, _| None);
+        let found: Vec<_> = buttons.iter().map(|b| (b.key.as_ref(), b.pinned, b.open)).collect();
+        assert_eq!(found, [("files", true, false), ("settings", true, true), ("stats", false, true)]);
+    }
 }

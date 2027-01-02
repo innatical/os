@@ -341,11 +341,23 @@ impl SigningIn {
                 .into_any_element();
         }
         let id = device.id.clone();
+        let called = device.device.clone().unwrap_or_else(|| "this device".into());
         row.child(
             action(("device-out", index), "Sign out", theme).disabled(self.pending).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let id = id.clone();
-                    this.act(cx, async move |api| api.sign_out_device(&id).await.map(drop), |_| ());
+                move |_, _, _, cx| {
+                    let (this, id) = (cx.entity().downgrade(), id.clone());
+                    dialog::confirm(
+                        format!("Sign out {called}?"),
+                        "Whoever uses it has to sign in again.",
+                        "Sign out",
+                        move |_, cx| {
+                            let id = id.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.act(cx, async move |api| api.sign_out_device(&id).await.map(drop), |_| ())
+                            });
+                        },
+                        cx,
+                    );
                 },
             )),
         )

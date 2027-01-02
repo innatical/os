@@ -24,7 +24,7 @@ runs:
       run: |
         made_from=$({
           git ls-files -s -- . ':!.github' ':!docs' ':!e2e' ':!image' ':!docker/desktop' ':!docker/native' ':!docker/postgres' \
-            ':!crates/innos-compositor' ':!crates/innos-demo' ':!crates/innos-desktop' ':!crates/innos-desktop-ui' ':!crates/innos-installer' \
+            ':!crates/innos-companion' ':!crates/innos-nearby' ':!crates/innos-compositor' ':!crates/innos-demo'':!crates/innos-desktop' ':!crates/innos-desktop-ui' ':!crates/innos-installer' \
             ':!crates/innos-portal' ':!crates/innos-server-ui' ':!crates/innos-ui' ':!crates/innos-unlock'
           git ls-files -s -- .github/actions/drill-image
         } | sha256sum | cut -d' ' -f1)

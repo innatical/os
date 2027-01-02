@@ -5,7 +5,7 @@ use std::{
 
 use innos_desktop_protocol::{
     AppChoice, AppPermissions, Brightness, Clip, DefaultApp, Display, DisplayMode, Event, Keys, Pin, PointerSettings, Primary,
-    Publisher, Request, Sound, SoundDevice, SoundLevel, layout::settle,
+    Phone, Phones, Publisher, Request, Sound, SoundDevice, SoundLevel, layout::settle,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ pub struct Machine {
     permissions: Vec<AppPermissions>,
     clips: Vec<Clip>,
     pins: Vec<Pin>,
+    phones: Phones,
 }
 
 pub type Answer = Result<Value, String>;
@@ -125,6 +126,7 @@ impl Machine {
             permissions: vec![editor],
             clips: clips(),
             pins: Vec::new(),
+            phones: Phones { phones: vec![Phone { id: "1".into(), name: "Sam’s iPhone".into(), connected: true }], code: None },
         }
     }
 
@@ -268,6 +270,17 @@ impl Machine {
             Request::RemovePin { pin } => {
                 self.pins.retain(|p| !p.same(pin));
                 event = Some(Event::Pins { pins: self.pins.clone() });
+                Ok(Value::Null)
+            }
+            Request::Phones => json_of(&self.phones),
+            Request::PairPhone { on } => {
+                self.phones.code = on.then(|| format!("innatical://pair/{}", "demo".repeat(50)));
+                event = Some(Event::Phones(self.phones.clone()));
+                Ok(Value::Null)
+            }
+            Request::ForgetPhone { id } => {
+                self.phones.phones.retain(|phone| phone.id != *id);
+                event = Some(Event::Phones(self.phones.clone()));
                 Ok(Value::Null)
             }
             Request::OpenFile { .. } => Ok(json!(false)),

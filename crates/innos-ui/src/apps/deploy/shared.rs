@@ -597,6 +597,44 @@ pub fn heading(title: impl Into<SharedString>, action: Option<AnyElement>) -> im
         .children(action)
 }
 
+pub fn ask_restart<T: Busy>(item: &DeployedItem, cx: &mut Context<T>) {
+    let (this, name) = (cx.entity().downgrade(), item.name.clone());
+    let up: Vec<String> = item.servers.iter().filter(|s| s.up).map(|s| s.id.clone()).collect();
+    dialog::confirm(
+        format!("Restart {}?", short_name(item)),
+        "It can be unreachable for a moment.",
+        "Restart",
+        move |_, cx| {
+            let (name, up) = (name.clone(), up.clone());
+            let _ = this.update(cx, |this, cx| {
+                this.act(cx, async move |api| {
+                    for server in up {
+                        api.restart_on(&name, &server).await?;
+                    }
+                    Ok(Done::Nothing)
+                })
+            });
+        },
+        cx,
+    );
+}
+
+pub fn ask_move<T: Busy>(name: &str, cx: &mut Context<T>) {
+    let (this, name) = (cx.entity().downgrade(), name.to_owned());
+    dialog::confirm(
+        format!("Move {name} now?"),
+        "It starts on another server instead of waiting for its own to come back.",
+        "Move now",
+        move |_, cx| {
+            let name = name.clone();
+            let _ = this.update(cx, |this, cx| {
+                this.act(cx, async move |api| api.move_now(&name).await.map(Done::View))
+            });
+        },
+        cx,
+    );
+}
+
 /// A button that asks before it does something.
 pub fn confirm(
     id: impl Into<SharedString>,

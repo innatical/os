@@ -11,7 +11,7 @@ use super::{
     logs::Logs,
     secrets::ServiceSecrets,
     shared::{
-        Busy, Container, Done, Live, RESTING, Shown, ago, card, dot, facts, gather, heading, health, hint,
+        Busy, Container, Done, Live, RESTING, Shown, ago, ask_move, ask_restart, card, dot, facts, gather, heading, health, hint,
         kind_badge, level_dot, level_text, loading, red_text, server_state, short, short_name, steps,
         totals,
     },
@@ -20,6 +20,7 @@ use crate::{
     DISPLAY, MONO,
     chart::sparkline,
     color::Color,
+    dialog,
     format::bytes,
     parts::{problem, tabular},
     session::Session,
@@ -280,23 +281,6 @@ impl ItemPage {
         cx.notify();
     }
 
-    fn restart(&mut self, item: &DeployedItem, cx: &mut Context<Self>) {
-        let (name, up): (String, Vec<String>) = (
-            item.name.clone(),
-            item.servers
-                .iter()
-                .filter(|s| s.up)
-                .map(|s| s.id.clone())
-                .collect(),
-        );
-        self.act(cx, async move |api| {
-            for server in up {
-                api.restart_on(&name, &server).await?;
-            }
-            Ok(Done::Nothing)
-        });
-    }
-
     fn header(
         &self,
         item: &DeployedItem,
@@ -382,12 +366,7 @@ impl ItemPage {
                             button("move-now", "Move now", Variant::Outline, Size::Small, theme)
                                 .disabled(self.pending)
                                 .when(!self.pending, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        let app = moving.clone();
-                                        this.act(cx, async move |api| {
-                                            api.move_now(&app).await.map(Done::View)
-                                        });
-                                    }))
+                                    el.on_click(cx.listener(move |_, _, _, cx| ask_move(&moving, cx)))
                                 }),
                         )
                     })
@@ -402,7 +381,7 @@ impl ItemPage {
                             .child("Restart")
                             .when(!self.pending && up, |el| {
                                 el.on_click(
-                                    cx.listener(move |this, _, _, cx| this.restart(&target, cx)),
+                                    cx.listener(move |_, _, _, cx| ask_restart(&target, cx)),
                                 )
                             }),
                     )
@@ -410,7 +389,11 @@ impl ItemPage {
             .into_any_element()
     }
 
-    fn rollout(&self, item: &DeployedItem, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn steer(&mut self, service: String, action: &'static str, cx: &mut Context<Self>) {
+        self.act(cx, async move |api| api.steer_rollout(&service, action).await.map(Done::View));
+    }
+
+    fn rollout(&self, item: &DeployedItem,theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(service) = &item.next_of {
             let text = format!("This is the new version of {service}, while it's being tried out. It takes {service}'s place if all goes well.");
             return Some(card(theme).child(hint(text, theme)).into_any_element());
@@ -446,15 +429,29 @@ impl ItemPage {
         };
         let allowed = crate::launch::may_in("deploy", item.project.as_deref(), cx);
         let buttons = actions.iter().filter(|_| allowed).map(|(action, label)| {
-            let (service, action) = (item.name.clone(), *action);
-            button(action, *label, Variant::Outline, Size::Small, theme)
+            let (service, action, label) = (item.name.clone(), *action, *label);
+            let question = match action {
+                "finish" => Some(("Give everyone the new version?", "It skips the steps that are left.")),
+                "stop" => Some(("Take back the new version?", "Everyone gets the version before it.")),
+                _ => None,
+            };
+            button(action, label, Variant::Outline, Size::Small, theme)
                 .disabled(self.pending)
                 .when(!self.pending, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
-                        let service = service.clone();
-                        this.act(cx, async move |api| {
-                            api.steer_rollout(&service, action).await.map(Done::View)
-                        });
+                        let Some((title, about)) = question else {
+                            return this.steer(service.clone(), action, cx);
+                        };
+                        let (weak, service) = (cx.entity().downgrade(), service.clone());
+                        dialog::confirm(
+                            title,
+                            about,
+                            label,
+                            move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| this.steer(service.clone(), action, cx));
+                            },
+                            cx,
+                        );
                     }))
                 })
         });

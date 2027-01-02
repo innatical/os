@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{
     color::Color,
+    confirm::TypedName,
     format::bytes,
     parts::problem,
     theme::Theme,
@@ -317,6 +318,7 @@ pub struct Installer {
     found: Option<Found>,
     repair_key: Option<String>,
     reset: bool,
+    erasing: Option<TypedName>,
     _poll: Option<Task<()>>,
 }
 
@@ -394,6 +396,7 @@ impl Installer {
             found: None,
             repair_key: None,
             reset: false,
+            erasing: None,
             _poll: None,
         }
     }
@@ -414,6 +417,12 @@ impl Installer {
             self.unlock_problem = None;
             self.size = None;
         }
+        self.erasing = match &step {
+            Step::Confirm(plan) if plan.choice.erases && !plan.disk.partitions.is_empty() => {
+                Some(TypedName::new(plan.disk.name(), cx))
+            }
+            _ => None,
+        };
         self.focus_password = matches!(step, Step::Password(_));
         self.keyboard_open = false;
         self._poll = matches!(step, Step::Installing).then(|| self.poll(cx));
@@ -1152,7 +1161,9 @@ impl Installer {
         )
     }
 
-    fn confirm_card(&self, plan: &Plan, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn confirm_card(&mut self, plan: &Plan, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.erasing.as_ref().is_none_or(|name| name.matches(cx));
+        let typed = self.erasing.as_mut().map(|name| name.field(theme, window, cx));
         let Plan { disk, choice, how, size } = plan;
         let size = *size;
         let itself = self.unlocks_itself();
@@ -1199,6 +1210,7 @@ impl Installer {
                     .children(backup.map(|text| line("triangle-exclamation", text))),
             )
             .children(self.problem.clone().map(|p| problem(p, theme)))
+            .children(typed)
             .child(
                 button(
                     "installer-start",
@@ -1208,7 +1220,10 @@ impl Installer {
                     theme,
                 )
                 .w_full()
-                .on_click(cx.listener(move |this, _, _, cx| this.start(path.clone(), how.clone(), cx))),
+                .disabled(!ready)
+                .when(ready, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| this.start(path.clone(), how.clone(), cx)))
+                }),
             )
             .when(self.setup, |el| {
                 el.child(
@@ -1360,7 +1375,7 @@ impl Render for Installer {
             Step::Disk => self.disk_card(&theme, cx),
             Step::How(disk) => self.how_card(disk, &theme, cx),
             Step::Password(plan) => self.password_card(plan, &theme, cx),
-            Step::Confirm(plan) => self.confirm_card(plan, &theme, cx),
+            Step::Confirm(plan) => self.confirm_card(plan, &theme, window, cx),
             Step::Repair => self.repair_list_card(&theme, cx),
             Step::RepairOf(install) => self.repair_card(install, &theme, cx),
             Step::Installing => {

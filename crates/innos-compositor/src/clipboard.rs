@@ -80,6 +80,8 @@ pub struct Clipboard {
     /// Counts what's been put on the clipboard, so a slow read of an older clip is dropped.
     generation: u64,
     reads: Sender<Read>,
+    /// The text that's on the clipboard now, if it's text and not a secret.
+    text: Option<String>,
 }
 
 impl Clipboard {
@@ -94,7 +96,7 @@ impl Clipboard {
         if let Err(error) = inserted {
             tracing::warn!(%error, "the clipboard can't keep what's copied");
         }
-        let mut clipboard = Self { clips: Vec::new(), next: 1, generation: 0, reads };
+        let mut clipboard = Self { clips: Vec::new(), next: 1, generation: 0, reads, text: None };
         clipboard.clips = load_pinned(&mut clipboard.next);
         clipboard
     }
@@ -222,6 +224,7 @@ impl State {
             return;
         }
         self.clipboard.generation += 1;
+        self.clipboard.text = None;
         let Some(source) = source else { return };
         let mut mimes = source.mime_types();
         if mimes.iter().any(|m| m == SECRET) {
@@ -268,6 +271,7 @@ impl State {
         let text = text_of(&formats);
         let image = image_of(&formats);
         let hash = hash_of(&text, image, &formats);
+        self.clipboard.text = text.clone();
         let formats: Formats = Arc::new(formats.into_iter().map(|(m, b)| (m, Arc::from(b))).collect());
         if complete {
             let mimes = formats.iter().map(|(m, _)| m.clone()).collect();
@@ -288,6 +292,17 @@ impl State {
             save_pinned(&self.clipboard.clips);
         }
         self.clips_changed();
+    }
+
+    /// Copies text that didn't come from an app.
+    pub fn copy_text(&mut self, text: String) {
+        self.clipboard.generation += 1;
+        let formats = TEXT[..5].iter().map(|mime| ((*mime).to_owned(), text.clone().into_bytes())).collect();
+        self.clip_read(Read { generation: self.clipboard.generation, formats, complete: true, app: None });
+    }
+
+    pub fn copied_text(&self) -> Option<&str> {
+        self.clipboard.text.as_deref()
     }
 
     fn trim_clips(&mut self) {
@@ -341,6 +356,7 @@ impl State {
                 clip.copied = now();
                 let mimes = clip.formats.iter().map(|(m, _)| m.clone()).collect();
                 self.clipboard.generation += 1;
+                self.clipboard.text = clip.text.clone();
                 set_data_device_selection(&self.display, &self.seat, mimes, clip.formats.clone());
                 self.clipboard.clips.insert(0, clip);
             }

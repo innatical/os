@@ -4,7 +4,7 @@ use innos::{
     api::Extra,
     daemon::{self, Base, Failure},
 };
-use innos_desktop::{bluetooth, disk, follow, network, power, role, sandbox, ui, vault::CloudLink};
+use innos_desktop::{bluetooth, companion, disk, follow, network, power, role, sandbox, ui, vault::CloudLink};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -22,6 +22,7 @@ async fn run(args: Vec<String>) -> Result<(), Failure> {
     let extra = Extra {
         api: role::routes(server.clone())
             .merge(bluetooth::routes(server.clone()))
+            .merge(companion::routes(server.clone()))
             .merge(disk::routes(server.clone()))
             .merge(network::routes(server.clone()))
             .merge(power::routes(server.clone())),

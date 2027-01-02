@@ -8,6 +8,7 @@ use gpui::{
 use super::kit::{GREEN, action, badge, card, dot, fitted, hero, item, line, named, nothing, quiet};
 use crate::{
     color::Color,
+    dialog,
     errors::error_text,
     parts::{pending, problem},
     session::Session,
@@ -165,13 +166,24 @@ impl Network {
             };
             let forget = network.known.then(|| {
                 let gone = ssid.clone();
-                action(SharedString::from(format!("forget-{ssid}")), "Forget", theme).on_click(cx.listener(move |this, _, _, cx| {
+                action(SharedString::from(format!("forget-{ssid}")), "Forget", theme).on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    let ssid = gone.clone();
-                    this.act(cx, async move |api| {
-                        api.forget_wifi(&ssid).await?;
-                        Ok(())
-                    });
+                    let (this, ssid) = (cx.entity().downgrade(), gone.clone());
+                    dialog::confirm(
+                        format!("Forget {ssid}?"),
+                        "You'll need its password to join again.",
+                        "Forget",
+                        move |_, cx| {
+                            let ssid = ssid.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.act(cx, async move |api| {
+                                    api.forget_wifi(&ssid).await?;
+                                    Ok(())
+                                })
+                            });
+                        },
+                        cx,
+                    );
                 }))
             });
             let last = i + 1 == state.networks.len() && (!chosen || joining);

@@ -45,7 +45,7 @@ use smithay::{
 use crate::{
     apps::{self, App},
     bridge::{
-        area, Area, AreaExt, Bridge, Event, FrameState, Info, Message, Request, Saved, WindowState,
+        area, Area, AreaExt, Bridge, CompanionEvent, Event, FrameState, Info, Message, Request, Saved, WindowState,
     },
     frame::{self, Chrome, Painted, Part, Shaders},
     grab::Grab,
@@ -309,8 +309,8 @@ impl Layer {
 
     fn rank(&self) -> u8 {
         match self.name.as_str() {
-            "bar" => 0,
-            "control" => 1,
+            "control" => 0,
+            "bar" => 1,
             _ => 2,
         }
     }
@@ -438,6 +438,7 @@ pub struct State {
     /// The window last given the keyboard, which may be under a question.
     active: Option<u32>,
     pub(crate) portal: crate::portal::Portal,
+    pub(crate) companion: crate::companion::Companion,
     pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) pins: Vec<innos_desktop_protocol::Pin>,
     /// Keys whose press went to the app as Ctrl+key, so their release does too.
@@ -621,6 +622,7 @@ impl State {
             confined: Default::default(),
             active: None,
             portal: Default::default(),
+            companion: Default::default(),
             clipboard: crate::clipboard::Clipboard::new(&handle),
             pins: crate::pins::load(),
         })
@@ -654,6 +656,7 @@ impl State {
             self.drop_native();
         }
         self.flush_portal();
+        self.flush_companion();
     }
 
     pub fn attach_native(
@@ -1009,8 +1012,8 @@ impl State {
                     self.pins_changed()?;
                 }
             }
-            Request::DropOnDock { paths } => {
-                use innos_desktop_protocol::Dropped;
+            Request::DropOnDock { paths, apps } => {
+                use innos_desktop_protocol::{Dropped, Pin};
                 let Some(at) = self.seat.get_pointer().map(|p| p.current_location()) else {
                     return Ok(json!(Dropped::Elsewhere));
                 };
@@ -1036,21 +1039,18 @@ impl State {
                     }));
                 }
                 let mut changed = false;
-                for path in paths {
-                    changed |= crate::pins::add(
-                        &mut self.pins,
-                        innos_desktop_protocol::Pin::File {
-                            path,
-                            mime: String::new(),
-                        },
-                        None,
-                    );
+                let files = paths.into_iter().map(|path| Pin::File { path, mime: String::new() });
+                for pin in files.chain(apps.into_iter().map(|key| Pin::App { key })) {
+                    changed |= crate::pins::add(&mut self.pins, pin, None);
                 }
                 if changed {
                     self.pins_changed()?;
                 }
                 return Ok(json!(Dropped::Dock));
             }
+            Request::Phones => return serde_json::to_value(self.phones()).map_err(|e| e.to_string()),
+            Request::PairPhone { on } => self.tell_companion(&CompanionEvent::Pair { on })?,
+            Request::ForgetPhone { id } => self.tell_companion(&CompanionEvent::Forget { id })?,
             Request::OpenFile { path } => {
                 let local =
                     crate::pins::local(&path).ok_or("that isn't a path on this computer")?;

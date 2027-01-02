@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 
 use api::LinuxBusy;
-use gpui::{AnyElement, App, Global, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{AnyElement, App, Global, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     color::Color,
-    data,
+    data, dialog,
     dock::DockIcon,
     jobs::spinner,
     menu::{Item, item},
@@ -213,8 +213,18 @@ pub fn overlay(app: &LinuxApp, size: f32) -> Option<AnyElement> {
     )
 }
 
+pub fn ask_uninstall(app: LinuxApp, _: &mut Window, cx: &mut App) {
+    dialog::confirm(
+        format!("Uninstall {}?", app.name),
+        "Your documents stay.",
+        "Uninstall",
+        move |_, cx| act(&app, Act::Uninstall, cx),
+        cx,
+    );
+}
+
 /// What right-clicking an app offers while it's installing, after it failed, or once it's installed.
-pub fn menu(app: &LinuxApp) -> Vec<Item> {
+pub fn menu(app: &LinuxApp, uninstall: impl Fn(LinuxApp, &mut Window, &mut App) + 'static) -> Vec<Item> {
     let entry = |label: &'static str, act: Act, app: &LinuxApp| {
         let app = app.clone();
         item(label, move |_, cx| self::act(&app, act, cx))
@@ -231,11 +241,8 @@ pub fn menu(app: &LinuxApp) -> Vec<Item> {
         }
         Some(_) => Vec::new(),
         None => {
-            let id = app.id.clone();
-            let mut uninstall = entry("Uninstall", Act::Uninstall, app);
-            if let Item::Action { destructive, .. } = &mut uninstall {
-                *destructive = true;
-            }
+            let (id, app) = (app.id.clone(), app.clone());
+            let uninstall = item("Uninstall…", move |window, cx| uninstall(app.clone(), window, cx)).destructive();
             vec![item("Open", move |_, cx| launch(&id, cx)), Item::Separator, uninstall]
         }
     }

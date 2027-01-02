@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     data::{self, Query},
-    dialog,
+    confirm, dialog,
     errors::error_text,
     format::{bytes, when},
     jobs::{job_problem, working},
@@ -151,12 +151,14 @@ impl AppBackups {
 
     fn ask_delete(&mut self, backup: Backup, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        dialog::confirm(
+        confirm::typed(
             "Delete this backup?",
             format!(
-                "The backup made {} is deleted for good.",
+                "The backup of {} made {} is deleted for good.",
+                self.title,
                 phrase(backup.created_at)
             ),
+            self.title.clone(),
             "Delete",
             move |_, cx| {
                 let backup = backup.clone();

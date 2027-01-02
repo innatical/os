@@ -5,6 +5,7 @@ mod backdrop;
 mod bar;
 mod clipboard;
 mod clock;
+mod confirm;
 pub mod control;
 mod data;
 mod desktop;
@@ -50,6 +51,7 @@ mod zonemap;
 
 pub mod flow {
     pub use crate::apps::settings::kit::slider;
+    pub use crate::confirm::TypedName;
     pub use crate::parts::{pills, problem};
     pub use crate::welcome::{card, page, page_below, steps, text_button};
 }
@@ -83,8 +85,8 @@ pub use bar::{Bar, BarState};
 pub use clipboard::ClipItem;
 pub use desktop::Desktop;
 pub use dock::{
-    Dock, DockDrag, DockEvent, DockIcon, DockState, DockWindow, SearchItem, file_icon, file_name, icon_element,
-    image_from_data_url, store_icon,
+    Dock, DockDrag, DockEvent, DockIcon, DockState, DockWindow, SearchItem, dock_buttons, file_icon, file_name,
+    icon_element, image_from_data_url, keep_pin, store_icon,
 };
 pub use icon::{Builtin, Icons};
 pub use launch::{builtins, keep_builtins};

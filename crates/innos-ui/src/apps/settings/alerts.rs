@@ -9,6 +9,7 @@ use gpui::{
 use super::kit::{AMBER, action, card, item, line, moment, named, nothing, once, quiet};
 use crate::{
     color::Color,
+    dialog,
     errors::error_text,
     parts::{pending, problem, section},
     session::Session,
@@ -203,7 +204,18 @@ impl Alerts {
         if self.signed && self.saved.as_deref().is_some_and(|saved| !saved.is_empty()) {
             let rotate = action("alerts-rotate", "New secret", theme)
                 .disabled(self.pending)
-                .on_click(cx.listener(|this, _, _, cx| this.rotate(cx)));
+                .on_click(cx.listener(|_, _, _, cx| {
+                    let this = cx.entity().downgrade();
+                    dialog::confirm(
+                        "Make a new signing secret?",
+                        "The current one stops working right away.",
+                        "New secret",
+                        move |_, cx| {
+                            let _ = this.update(cx, |this, cx| this.rotate(cx));
+                        },
+                        cx,
+                    );
+                }));
             rows.push(item("Signing secret", None, rotate, theme));
         }
         let secret = self.secret.clone().map(|secret| {

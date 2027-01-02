@@ -16,7 +16,7 @@ use super::{
 use crate::{
     apps::sidebar::{self, nav_item, split},
     color::Color,
-    dialog,
+    confirm, dialog,
     errors::error_text,
     format::day,
     parts::{link, problem},
@@ -1008,11 +1008,12 @@ impl Secrets {
                 .into_any_element(),
             {
                 let this = cx.entity().downgrade();
-                dialog::confirm_button(
+                confirm::typed_button(
                     format!("delete-{}", secret.id),
                     "Delete",
                     format!("Delete {}?", secret.name),
                     warning,
+                    secret.name.clone(),
                     self.pending,
                     theme,
                     move |cx| {
@@ -1478,11 +1479,12 @@ impl Render for PeoplePage {
         }
         let ready = !self.chosen.is_empty() && matches!(self.people, Some(Ok(_)));
         let secrets = self.secrets.clone();
-        let delete = dialog::confirm_button(
+        let delete = confirm::typed_button(
             "delete-vault",
             "Delete vault",
             format!("Delete {}?", self.title),
             "Its secrets are deleted for everyone it's shared with. This can't be undone.",
+            self.title.clone(),
             false,
             &theme,
             move |cx| {
@@ -1491,7 +1493,7 @@ impl Render for PeoplePage {
         );
         form(format!("Who can open {}", self.title), "People you remove lose access right away.", &theme)
             .child(list)
-            .child(div().flex().ml(px(-12.)).child(delete))
+            .child(div().flex().child(delete))
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Ghost, Size::Default, &theme)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))

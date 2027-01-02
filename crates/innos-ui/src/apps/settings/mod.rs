@@ -14,6 +14,7 @@ mod network;
 mod offsite;
 mod people;
 mod permissions;
+mod phones;
 mod pointer;
 mod power;
 mod servers;
@@ -73,6 +74,7 @@ enum Section {
     Wifi,
     Network,
     Bluetooth,
+    Phones,
     Sound,
     Displays,
     Power,
@@ -100,7 +102,7 @@ type Group = (Option<&'static str>, &'static [Section]);
 
 const DESKTOP: &[Group] = &[
     (None, &[Section::Account, Section::Appearance]),
-    (Some("Connections"), &[Section::Wifi, Section::Bluetooth, Section::Network]),
+    (Some("Connections"), &[Section::Wifi, Section::Bluetooth, Section::Network, Section::Phones]),
     (Some("Device"), &[Section::Sound, Section::Displays, Section::Power, Section::Keyboard, Section::Pointer]),
     (Some("Apps"), &[Section::Search, Section::Defaults, Section::Permissions]),
     (Some("System"), &[Section::Updates, Section::People, Section::Time, Section::Developer, Section::About]),
@@ -120,6 +122,7 @@ impl Section {
             Section::Wifi => "Wi-Fi",
             Section::Network => "Network",
             Section::Bluetooth => "Bluetooth",
+            Section::Phones => "Phones",
             Section::Sound => "Sound",
             Section::Displays => "Displays",
             Section::Power => "Power",
@@ -151,6 +154,7 @@ impl Section {
             Section::Wifi => &["wireless", "internet", "wlan"],
             Section::Network => &["internet", "ethernet", "ip address", "dns"],
             Section::Bluetooth => &["headphones", "pair"],
+            Section::Phones => &["iphone", "mobile", "pair", "companion"],
             Section::Sound => &["volume", "speakers", "microphone", "audio"],
             Section::Displays => &["screen", "monitor", "resolution", "scale", "brightness", "hdr", "refresh rate"],
             Section::Power => &["battery", "sleep"],
@@ -181,6 +185,7 @@ impl Section {
             Section::Wifi => "wifi",
             Section::Network => "globe",
             Section::Bluetooth => "bluetooth",
+            Section::Phones => "mobile",
             Section::Sound => "volume-high",
             Section::Displays => "display",
             Section::Power => "battery-full",
@@ -254,6 +259,7 @@ impl Viewer<'_> {
             | Section::Wifi
             | Section::Network
             | Section::Bluetooth
+            | Section::Phones
             | Section::Sound
             | Section::Displays
             | Section::Power
@@ -302,6 +308,7 @@ pub struct Settings {
     computer: Option<Entity<Computer>>,
     network: Option<Entity<Network>>,
     bluetooth: Option<Entity<bluetooth::Bluetooth>>,
+    phones: Option<Entity<phones::Phones>>,
     sound: Option<Entity<Sound>>,
     displays: Option<Entity<Displays>>,
     power: Option<Entity<Power>>,
@@ -344,6 +351,7 @@ impl Settings {
             computer: None,
             network: None,
             bluetooth: None,
+            phones: None,
             sound: None,
             displays: None,
             power: None,
@@ -460,6 +468,7 @@ impl Settings {
         match section {
             Section::Wifi | Section::Network => refresh(&self.network, cx, Network::refresh),
             Section::Bluetooth => refresh(&self.bluetooth, cx, bluetooth::Bluetooth::refresh),
+            Section::Phones => refresh(&self.phones, cx, phones::Phones::refresh),
             Section::Sound => refresh(&self.sound, cx, Sound::refresh),
             Section::Displays => refresh(&self.displays, cx, Displays::refresh),
             Section::Power => refresh(&self.power, cx, Power::refresh),
@@ -544,7 +553,18 @@ impl Settings {
         let host = cx.global::<Session>().host.clone();
         let out = button("sign-out", "Sign out", Variant::Outline, Size::Default, theme)
             .disabled(self.pending)
-            .on_click(cx.listener(|this, _, window, cx| this.sign_out(false, window, cx)));
+            .on_click(cx.listener(|_, _, _, cx| {
+                let this = cx.entity().downgrade();
+                dialog::confirm(
+                    "Sign out?",
+                    crate::place::pick("You'll have to sign in again.", "Open apps will close."),
+                    "Sign out",
+                    move |window, cx| {
+                        let _ = this.update(cx, |this, cx| this.sign_out(false, window, cx));
+                    },
+                    cx,
+                );
+            }));
         let server = self.server();
         let detail = if server { format!("{kind} on {host}") } else { kind.to_owned() };
         let id = if server {
@@ -669,6 +689,9 @@ impl Settings {
     fn open(&mut self, section: Section, cx: &mut Context<Self>) {
         sidebar::show(cx.entity_id(), section.name(), cx);
         if self.open != Some(section) {
+            if self.open == Some(Section::Phones) {
+                refresh(&self.phones, cx, phones::Phones::leave);
+            }
             self.reopen(section, cx);
             if self.window.is_some() {
                 let route = serde_json::json!({ "type": "route", "route": section.name() });
@@ -780,6 +803,7 @@ impl Render for Settings {
             Some(Section::Wifi) => self.network(network::Page::Wifi, cx),
             Some(Section::Network) => self.network(network::Page::Network, cx),
             Some(Section::Bluetooth) => page(&mut self.bluetooth, cx, bluetooth::Bluetooth::new),
+            Some(Section::Phones) => page(&mut self.phones, cx, phones::Phones::new),
             Some(Section::Sound) => page(&mut self.sound, cx, Sound::new),
             Some(Section::Displays) => page(&mut self.displays, cx, Displays::new),
             Some(Section::Power) => page(&mut self.power, cx, Power::new),

@@ -584,10 +584,15 @@ impl Gallery {
                 dialog::confirm("Delete this?", "Destructive confirmations look like this.", "Delete", |_, _| {}, cx)
             },
         );
+        let typed = button("open-typed", "Typed dialog", Variant::Destructive, Size::Default, theme).on_click(
+            |_, _, cx| {
+                crate::confirm::typed("Delete acme?", "What can't be undone asks for its name.", "acme", "Delete", |_, _| {}, cx)
+            },
+        );
         page(
             "Menus",
             "context_menu and dialog",
-            vec![section("Overlays", None, div().flex().flex_wrap().gap_3().child(context).child(ask).child(confirm))
+            vec![section("Overlays", None, div().flex().flex_wrap().gap_3().child(context).child(ask).child(confirm).child(typed))
                 .into_any_element()],
             theme,
         )

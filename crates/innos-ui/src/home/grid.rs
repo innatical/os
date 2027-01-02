@@ -41,6 +41,9 @@ pub struct Layout {
     pub widgets: Option<Vec<Chosen>>,
     #[serde(default)]
     pub files: Vec<super::files::Kept>,
+    /// What's kept in a server's dock. A desktop's compositor keeps its own.
+    #[serde(default)]
+    pub dock: Vec<innos_desktop_protocol::Pin>,
     #[serde(default)]
     pub spots: BTreeMap<String, Spots>,
     #[serde(default)]

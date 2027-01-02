@@ -9,6 +9,7 @@ use gpui::{
 use super::kit::{AMBER, GREEN, RED, action, card, dot, item, line, moment, named, pills, quiet};
 use crate::{
     color::Color,
+    dialog,
     errors::error_text,
     format::{day_shift, local_hour, rotate_days},
     parts::{problem, section},
@@ -481,6 +482,7 @@ impl Render for SystemPackages {
                 .is_some_and(|p| !p.packages.is_empty() || p.reboot)
         });
         let working = busy(&data) || data.now;
+        let (reboots, clustered) = (data.schedule.reboot, data.cluster);
         let mut actions = div().flex().flex_wrap().gap_2();
         if !working {
             actions = actions.child(
@@ -493,8 +495,24 @@ impl Render for SystemPackages {
             actions = actions.child(
                 button("update-system-now", "Update now", Variant::Primary, Size::Small, &theme)
                     .disabled(self.pending)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.act(cx, async move |api| api.update_system_now().await.map(drop))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let this = cx.entity().downgrade();
+                        let about = match (reboots, clustered) {
+                            (true, true) => "Servers restart if an update needs it, one at a time.",
+                            (true, false) => "The server restarts if an update needs it.",
+                            (false, _) => "Services can restart while their packages update.",
+                        };
+                        dialog::confirm(
+                            "Update system packages now?",
+                            about,
+                            "Update now",
+                            move |_, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.act(cx, async move |api| api.update_system_now().await.map(drop))
+                                });
+                            },
+                            cx,
+                        );
                     })),
             );
         }

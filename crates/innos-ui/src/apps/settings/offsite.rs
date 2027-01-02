@@ -10,12 +10,13 @@ use gpui::{
 };
 
 use super::{
-    backup_policy::{keep_row, save_policy},
+    backup_policy::{keep_row, save_checked},
     kit::{AMBER, GREEN, RED, action, card, dot, fact, item, line, moment, named, nothing, pills},
 };
 use crate::{
     MONO,
     color::Color,
+    confirm,
     data::{self, Query},
     dialog,
     errors::error_text,
@@ -485,7 +486,7 @@ impl Bucket {
 
     fn set_policy(&mut self, policy: BackupPolicy, cx: &mut Context<Self>) {
         self.problem = None;
-        save_policy(policy, cx, |this, problem| this.problem = problem);
+        save_checked(policy, cx, |_, _| {}, |this, problem| this.problem = problem);
     }
 
     fn restore(&mut self, app: &RemoteService, cx: &mut Context<Self>) {
@@ -512,7 +513,7 @@ impl Bucket {
         if app.installed {
             dialog::confirm(
                 format!("Restore {} from the bucket?", app.service),
-                "This replaces the service's current data with its newest backup in the bucket.",
+                "It goes back to its newest backup in the bucket. What's there now is backed up first.",
                 "Restore",
                 move |_, cx| run(cx),
                 cx,
@@ -771,9 +772,10 @@ impl Bucket {
     fn ask_bring(&mut self, cluster: &SavedCluster, anyway: bool, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let id = cluster.id.clone();
-        dialog::confirm(
+        confirm::typed(
             format!("Bring {} back here?", cluster.name),
             "Its people, roles, secrets, services and data come to these servers. You keep the password you have now.",
+            cluster.name.clone(),
             "Bring back",
             move |_, cx| {
                 let id = id.clone();

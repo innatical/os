@@ -438,7 +438,7 @@ impl Stage {
         panels.follow_installs(cx);
         let (bar, dock, control) = (panels.bar.clone(), panels.dock.clone(), panels.control.clone());
         self.panels = Some(panels);
-        for (name, size) in [("dock", full), ("control", full), ("bar", (full.0, BAR))] {
+        for (name, size) in [("dock", full), ("bar", (full.0, BAR)), ("control", full)] {
             let id = self.next();
             self.layers.push(Layer { name, id, surface: Surface::new(size), input: Vec::new(), backdrops: Vec::new() });
             let (bar, dock, control) = (bar.clone(), dock.clone(), control.clone());
@@ -770,7 +770,7 @@ impl Stage {
                     self.close(waiting.window, cx);
                 }
             }
-            Request::DropOnDock { paths } => {
+            Request::DropOnDock { paths, apps } => {
                 let dock = self.layers.iter().find(|l| l.name == "dock" && self.layer_shown(l));
                 if !dock.is_some_and(|dock| dock.input.iter().any(|r| r.contains(&self.pointer))) {
                     let home = !self.locked && self.under(self.pointer) == Target::Home;
@@ -780,8 +780,9 @@ impl Stage {
                         Dropped::Elsewhere
                     }));
                 }
-                for path in paths {
-                    self.machine.pin(Pin::File { path, mime: String::new() }, None);
+                let files = paths.into_iter().map(|path| Pin::File { path, mime: String::new() });
+                for pin in files.chain(apps.into_iter().map(|key| Pin::App { key })) {
+                    self.machine.pin(pin, None);
                 }
                 let pins = self.machine.pins();
                 self.tell_everyone(Event::Pins { pins }, cx);

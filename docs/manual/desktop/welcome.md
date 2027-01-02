@@ -13,7 +13,7 @@ To move things or add widgets, right-click an empty spot and choose **Edit home 
 The dock along the bottom shows your open and pinned apps.
 
 - Click an app to bring it forward, and click it again to minimize it.
-- Right-click an app and choose **Pin to dock** to keep it there. You can pin files too.
+- Drag an app from the home screen or search into the dock to keep it there, or right-click it and choose **Pin to dock**. You can pin files too.
 
 ## Search
 

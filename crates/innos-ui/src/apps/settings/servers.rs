@@ -10,7 +10,7 @@ use super::kit::{GREEN, RED, TEXT, action, badge, card, copy, dot, hero, item, l
 use crate::{
     MONO,
     color::Color,
-    dialog,
+    confirm, dialog,
     errors::error_text,
     menu,
     parts::{meter, problem, section, tabular},
@@ -284,14 +284,19 @@ impl Servers {
             }
         })];
         let change = |label: &'static str, title: String, text: &'static str, work: Work| {
-            let this = this.clone();
+            let (this, name) = (this.clone(), name.clone());
             menu::item(label, move |_, cx| {
                 let (this, work) = (this.clone(), work.clone());
+                let leaves = matches!(work, Work::Leave | Work::Remove(_));
                 let run = move |_: &mut Window, cx: &mut App| {
                     let work = work.clone();
                     let _ = this.update(cx, |this, cx| this.change(work, cx));
                 };
-                dialog::confirm(title.clone(), text, label, run, cx);
+                if leaves {
+                    confirm::typed(title.clone(), text, name.clone(), label, run, cx);
+                } else {
+                    dialog::confirm(title.clone(), text, label, run, cx);
+                }
             })
         };
         if !alone {
@@ -310,11 +315,12 @@ impl Servers {
                     Work::Witness(id.clone(), false),
                 )
             } else {
-                let (this, id) = (this.clone(), id.clone());
-                menu::item("Make primary", move |_, cx| {
-                    let work = Work::Primary(Some(id.clone()));
-                    let _ = this.update(cx, |this, cx| this.change(work, cx));
-                })
+                change(
+                    "Make primary",
+                    format!("Make {name} the primary?"),
+                    "The cluster is led from it whenever it's online, and it can't be removed until you unset it.",
+                    Work::Primary(Some(id.clone())),
+                )
             });
             if !server.primary && !server.witness {
                 items.push(change(
@@ -542,7 +548,18 @@ impl Servers {
                 Some(Ok(token)) => {
                     let command = format!("sudo innos join {token}");
                     let renew = action("rotate-token", "New token", theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.load_token(true, cx)));
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            let this = cx.entity().downgrade();
+                            dialog::confirm(
+                                "Make a new token?",
+                                "The one shown now stops working. Servers that already joined stay.",
+                                "New token",
+                                move |_, cx| {
+                                    let _ = this.update(cx, |this, cx| this.load_token(true, cx));
+                                },
+                                cx,
+                            );
+                        }));
                     rows.push(
                         line()
                             .gap_x_2()
@@ -580,13 +597,15 @@ impl Servers {
         let alone = all == 1;
         let rows = cluster.servers.iter().map(|server| self.row(server, alone, theme, cx)).collect();
         let name = if cluster.name.is_empty() { "Cluster".to_owned() } else { cluster.name.clone() };
+        let here = cluster.servers.iter().find(|s| s.me).map(|s| s.name.clone()).unwrap_or_default();
         let recover = stuck.then(|| {
             let this = cx.entity().downgrade();
             let only = action("recover", "Use only this server", theme).disabled(self.pending).on_click(move |_, _, cx| {
                 let this = this.clone();
-                dialog::confirm(
+                confirm::typed(
                     "Recover with only this server?",
                     "Only do this if the offline servers are gone for good. If one comes back, it sees the cluster carried on without it and runs on its own, keeping its services and files. You can add it again with the join command.",
+                    here.clone(),
                     "Recover",
                     move |_, cx| {
                         let _ = this.update(cx, |this, cx| this.change(Work::Recover, cx));

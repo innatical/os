@@ -9,14 +9,14 @@ use gpui::{
 use super::{
     Go, Route,
     shared::{
-        AMBER, Busy, Done, Live, amber_text, code, confirm, families, fitted, heading, hint, land, list, since, title,
+        AMBER, Busy, Done, Live, amber_text, code, families, fitted, heading, hint, land, list, since, title,
     },
 };
 use crate::{
     DISPLAY, MONO,
     apps::sidebar,
     color::Color,
-    dialog,
+    confirm, dialog,
     errors::error_text,
     launch::{admin, may_in},
     parts::{problem, tabular},
@@ -340,13 +340,13 @@ fn delete_button(
     theme: &Theme,
     delete: impl Fn(&mut gpui::App) + Clone + 'static,
 ) -> AnyElement {
-    let title = format!("Delete {name}?");
+    let name = name.to_owned();
     icon_button(SharedString::from(id), "trash", theme)
         .disabled(disabled)
         .when(!disabled, |el| {
             el.on_click(move |_, _, cx| {
                 let delete = delete.clone();
-                dialog::confirm(title.clone(), about, "Delete", move |_, cx| delete(cx), cx)
+                confirm::typed(format!("Delete {name}?"), about, name.clone(), "Delete", move |_, cx| delete(cx), cx)
             })
         })
         .into_any_element()
@@ -641,11 +641,12 @@ impl SecretsPage {
                 let rows = removed.into_iter().enumerate().map(|(index, vault)| {
                     let (this, app) = (cx.entity().downgrade(), vault.service.clone());
                     let delete = sets.then(|| {
-                        confirm(
+                        confirm::typed_button(
                             format!("forget-{app}"),
                             "Delete",
                             format!("Delete {app}'s secrets?"),
                             "They can't be brought back.",
+                            app.clone(),
                             self.pending,
                             theme,
                             move |cx| {

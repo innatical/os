@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     place::pick,
+    confirm::TypedName,
     data::{self, Query},
     dialog,
     errors::error_text,
@@ -500,6 +501,7 @@ impl Render for MakeAdmin {
 struct RemovePerson {
     person: Person,
     cloud: bool,
+    typed: TypedName,
     pending: bool,
     problem: Option<SharedString>,
 }
@@ -511,8 +513,10 @@ impl Action for RemovePerson {
 }
 
 impl Render for RemovePerson {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        let ready = self.typed.matches(cx) && !self.pending;
+        let typed = self.typed.field(&theme, window, cx);
         let lead = if self.cloud {
             "They lose access to this server right away."
         } else {
@@ -524,12 +528,13 @@ impl Render for RemovePerson {
                 format!(
                     "{lead} {}",
                     pick(
-                        "Their account and files on the server are kept.",
-                        "Their files on this computer are kept.",
+                        "Their saved passwords are deleted. Their account and files on the server are kept.",
+                        "Their saved passwords are deleted. Their files on this computer are kept.",
                     )
                 ),
                 &theme,
             ))
+            .child(typed)
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Outline, Size::Default, &theme)
@@ -542,9 +547,9 @@ impl Render for RemovePerson {
                     Size::Default,
                     &theme,
                 )
-                .disabled(self.pending)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.pending {
+                .disabled(!ready)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !ready {
                         return;
                     }
                     let id = this.person.id.clone();
@@ -630,6 +635,25 @@ impl People {
             dialog::show(view, cx);
             return;
         }
+        if person.role != "admin" {
+            return self.give_role(person, role, cx);
+        }
+        let this = cx.entity().downgrade();
+        dialog::confirm(
+            format!("Stop {} being an admin?", person.name),
+            pick(
+                "They lose control of this server right away.",
+                "They lose control of this computer right away.",
+            ),
+            "Change role",
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.give_role(person.clone(), role.clone(), cx));
+            },
+            cx,
+        );
+    }
+
+    fn give_role(&mut self, person: Person, role: SharedString, cx: &mut Context<Self>) {
         let api = cx.global::<Session>().api.clone();
         self.pending = true;
         self.problem = None;
@@ -725,7 +749,10 @@ impl Render for People {
                         items.push(
                             menu::item("Remove…", move |_, cx| {
                                 let person = person.clone();
-                                let view = cx.new(|_| RemovePerson { person, cloud, pending: false, problem: None });
+                                let view = cx.new(|cx| {
+                                    let typed = TypedName::new(person.name.clone(), cx);
+                                    RemovePerson { person, cloud, typed, pending: false, problem: None }
+                                });
                                 dialog::show(view, cx);
                             })
                             .destructive(),

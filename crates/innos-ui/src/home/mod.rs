@@ -8,11 +8,12 @@ use web_time::Instant;
 use gpui::{
     AnimationExt, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
 };
 
 use files::Kept;
+use innos_desktop_protocol::{Dropped, Pin};
 use grid::{
     Chosen, Grid, Layout, Placed, SIZES, Size, above_dock, arrange, bottom, columns, first_free, nearest, on_top,
     put, reading_order, space_below, span, spots_for, to_spots,
@@ -23,7 +24,7 @@ use crate::{
     chart::{dial, sparkline},
     color::Color,
     data,
-    dock::icon_element,
+    dock::{Dock, DockIcon, icon_element, keep_pin},
     format::{bytes, percent},
     jobs::spinner,
     launch::{self, Go, Launcher},
@@ -124,6 +125,23 @@ struct Drag {
     me: Placed,
     layout: Vec<Placed>,
     moved: bool,
+    /// What the dock would keep, and how it looks there.
+    pin: Option<(Pin, DockIcon)>,
+    over_dock: bool,
+    /// Let go of, and waiting to hear whether that was over the compositor's dock.
+    dropping: bool,
+    was_editing: bool,
+}
+
+/// What keeping a launcher in the dock keeps. The compositor's dock only knows its own apps.
+fn pin_of(launcher: &Launcher, cx: &App) -> Option<Pin> {
+    match &launcher.kind {
+        launch::Kind::File(file) => return Some(file.pin()),
+        launch::Kind::Builtin(_) | launch::Kind::Linux(_) => {}
+        _ if crate::compositor::present(cx) => return None,
+        _ => {}
+    }
+    Some(Pin::App { key: launcher.key.to_string() })
 }
 
 pub type OnGo = Rc<dyn Fn(Go, &mut Window, &mut App)>;
@@ -137,6 +155,8 @@ fn launching(go: &Go, key: &str, icons: &std::cell::RefCell<HashMap<String, gpui
 
 pub struct HomeScreen {
     on_go: OnGo,
+    /// The dock in the same window, which apps and files can be dragged into.
+    dock: Option<WeakEntity<Dock>>,
     width: Width,
     laid_out: (f32, i32),
     tuning: bool,
@@ -194,6 +214,7 @@ impl HomeScreen {
         .detach();
         Self {
             on_go: Rc::new(on_go),
+            dock: None,
             width: Width::default(),
             laid_out: (0., 0),
             tuning: false,
@@ -237,6 +258,55 @@ impl HomeScreen {
             });
         }
         all
+    }
+
+    #[cfg(test)]
+    pub fn icon_at(&self, key: &str) -> Option<Point<Pixels>> {
+        self.icons.borrow().get(key).map(|bounds| bounds.center())
+    }
+
+    pub fn set_dock(&mut self, dock: WeakEntity<Dock>) {
+        self.dock = Some(dock);
+    }
+
+    /// What's being dragged over the dock, and where the pointer is.
+    pub fn lifted(&self) -> Option<(DockIcon, Point<Pixels>)> {
+        let drag = self.drag.as_ref().filter(|d| d.over_dock)?;
+        Some((drag.pin.as_ref()?.1.clone(), drag.now))
+    }
+
+    pub fn pin(&mut self, pins: Vec<Pin>, before: Option<Pin>, cx: &mut Context<Self>) {
+        self.change(
+            |layout| {
+                for pin in pins {
+                    keep_pin(&mut layout.dock, pin, before.as_ref());
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn unpin(&mut self, pin: &Pin, cx: &mut Context<Self>) {
+        self.change(|layout| layout.dock.retain(|p| !p.same(pin)), cx);
+    }
+
+    fn dock_item(&self, launcher: &Launcher, window: &Window, cx: &mut Context<Self>) -> Option<Item> {
+        let pin = pin_of(launcher, cx)?;
+        if crate::compositor::present(cx) {
+            return Some(item("Pin to dock", move |_, cx| {
+                crate::compositor::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx)
+            }));
+        }
+        if Screen::of(window).compact() {
+            return None;
+        }
+        let pinned = self.layout(cx).dock.iter().any(|p| p.same(&pin));
+        let this = cx.entity().downgrade();
+        Some(item(if pinned { "Unpin from dock" } else { "Pin to dock" }, move |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if pinned { this.unpin(&pin, cx) } else { this.pin(vec![pin.clone()], None, cx) }
+            });
+        }))
     }
 
     pub fn set_nvidia(&mut self, nvidia: bool, cx: &mut Context<Self>) {
@@ -290,7 +360,8 @@ impl HomeScreen {
                 Some(id) => {
                     let mut items = Vec::new();
                     if let Some(launch::Kind::Linux(app)) = by_key.get(id).map(|l| &l.kind) {
-                        items.extend(crate::linux::menu(app));
+                        items.extend(crate::linux::menu(app, crate::linux::ask_uninstall));
+                        items.extend(by_key.get(id).and_then(|l| self.dock_item(l, window, cx)));
                         items.push(Item::Separator);
                     } else if let Some(launcher) = by_key.get(id).cloned() {
                         let (on_go, opened, icons) = (self.on_go.clone(), launcher.clone(), self.icons.clone());
@@ -313,13 +384,8 @@ impl HomeScreen {
                             items.push(item("Show in Files", move |window, cx| {
                                 on_go(Go::Files(format!("reveal:{path}")), window, cx)
                             }));
-                            if crate::compositor::present(cx) {
-                                let pin = serde_json::json!({ "kind": "file", "path": file.path });
-                                items.push(item("Pin to dock", move |_, cx| {
-                                    crate::compositor::send(serde_json::json!({ "type": "add_pin", "pin": pin }), cx)
-                                }));
-                            }
                         }
+                        items.extend(self.dock_item(&launcher, window, cx));
                         items.push(Item::Separator);
                     }
                     if !self.editing {
@@ -556,10 +622,19 @@ impl HomeScreen {
         settled: Vec<Placed>,
         cx: &mut Context<Self>,
     ) {
+        if self.drag.as_ref().is_some_and(|d| d.dropping) {
+            return;
+        }
         let Some(me) = settled.iter().find(|p| p.id == id).cloned() else {
             return;
         };
+        let launcher = self.launchers(cx).into_iter().find(|l| *l.key == *id);
+        let pin = launcher.and_then(|l| Some((pin_of(&l, cx)?, l.icon)));
         self.drag = Some(Drag {
+            pin,
+            over_dock: false,
+            dropping: false,
+            was_editing: self.editing,
             id,
             start: event.position,
             now: event.position,
@@ -585,6 +660,13 @@ impl HomeScreen {
         }
         drag.moved = true;
         drag.now = position;
+        let dock = self.dock.as_ref().filter(|_| drag.pin.is_some());
+        drag.over_dock = dock.is_some_and(|dock| dock.update(cx, |dock, cx| dock.aim(Some(position), cx)).unwrap_or(false));
+        if drag.over_dock {
+            drag.layout = drag.origin.clone();
+            cx.notify();
+            return;
+        }
         let rest: Vec<Placed> = drag
             .origin
             .iter()
@@ -634,7 +716,7 @@ impl HomeScreen {
                 self.press = None;
             }
         }
-        if self.drag.is_some() {
+        if self.drag.as_ref().is_some_and(|d| !d.dropping) {
             self.drag_to(at, grid, cx);
             if !self.editing && self.drag.as_ref().is_some_and(|d| d.moved) {
                 self.set_editing(true, cx);
@@ -646,14 +728,55 @@ impl HomeScreen {
         !std::mem::take(&mut self.swallow_click)
     }
 
-    fn drop(&mut self, grid: Grid, cx: &mut Context<Self>) {
+    fn drop(&mut self, grid: Grid, window: &Window, cx: &mut Context<Self>) {
         self.press = None;
-        let Some(drag) = self.drag.take() else { return };
+        let Some(drag) = self.drag.take_if(|d| !d.dropping) else { return };
         if drag.moved {
             self.swallow_click = true;
-            self.commit(drag.layout, None, grid, cx);
+            let low = drag.now.y > window.viewport_size().height - px(crate::wm::DOCK);
+            match (&drag.pin, self.dock.clone()) {
+                (Some((pin, _)), Some(dock)) if drag.over_dock => {
+                    let before = dock.update(cx, |dock, cx| dock.take_aim(cx)).ok().flatten();
+                    self.pin(vec![pin.clone()], before, cx);
+                    self.put_back(&drag, cx);
+                }
+                (Some((pin, _)), _) if low && crate::compositor::present(cx) => {
+                    let pin = pin.clone();
+                    self.drop_on_dock(drag, pin, grid, cx);
+                }
+                _ => self.commit(drag.layout, None, grid, cx),
+            }
         }
         cx.notify();
+    }
+
+    fn put_back(&mut self, drag: &Drag, cx: &mut Context<Self>) {
+        self.tiles.remove(&drag.id);
+        self.set_editing(drag.was_editing, cx);
+    }
+
+    /// Has the compositor keep what was let go of if that was over its dock, and otherwise moves it there.
+    fn drop_on_dock(&mut self, drag: Drag, pin: Pin, grid: Grid, cx: &mut Context<Self>) {
+        let (paths, apps) = match pin {
+            Pin::File { path, .. } => (vec![path], Vec::new()),
+            Pin::App { key } => (Vec::new(), vec![key]),
+        };
+        let request = serde_json::json!({ "type": "drop_on_dock", "paths": paths, "apps": apps });
+        let dropped = crate::compositor::request(request, cx);
+        self.drag = Some(Drag { dropping: true, ..drag });
+        cx.spawn(async move |this, cx| {
+            let on = dropped.await.ok().and_then(|on| serde_json::from_value(on).ok());
+            let _ = this.update(cx, |this, cx| {
+                let Some(drag) = this.drag.take_if(|d| d.dropping) else { return };
+                if on == Some(Dropped::Dock) {
+                    this.put_back(&drag, cx);
+                } else {
+                    this.commit(drag.layout, None, grid, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn resize(
@@ -1331,7 +1454,7 @@ impl Render for HomeScreen {
         let landing_rect = self
             .drag
             .as_ref()
-            .filter(|d| d.moved)
+            .filter(|d| d.moved && !d.over_dock)
             .and_then(|drag| placed.iter().find(|p| p.id == drag.id))
             .map(|landing| {
                 let (left, top, w, h) = self.rect(landing, grid);
@@ -1379,7 +1502,8 @@ impl Render for HomeScreen {
             let [left, top, w, h] = shown[&p.id];
             let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == p.id);
             let visible = if dragging { 1. } else { above_dock(top + h, h, clear) };
-            if visible <= 0. {
+            let lifted = dragging && self.drag.as_ref().is_some_and(|d| d.over_dock);
+            if visible <= 0. || lifted {
                 continue;
             }
             let id = p.id.clone();
@@ -1529,11 +1653,11 @@ impl Render for HomeScreen {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.drop(grid, cx)),
+                cx.listener(move |this, _, window, cx| this.drop(grid, window, cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.drop(grid, cx)),
+                cx.listener(move |this, _, window, cx| this.drop(grid, window, cx)),
             )
             .context_menu(context_menu::items(cx, |this, _, window, cx| this.menu_items(None, window, cx)))
             .on_drop(cx.listener(|this, dragged: &crate::apps::files::Dragged, window, cx| {
@@ -1573,7 +1697,23 @@ impl Render for HomeScreen {
                             .child(area),
                     ),
             );
-        div().size_full().relative().child(scroller).children(behind_bar)
+        // The dock covers the home screen, so what's dragged over it is followed from the whole window.
+        let follow = self.drag.is_some().then(|| {
+            let this = cx.entity().downgrade();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            let _ = this.update(cx, |this, cx| this.moved_to(event.position, grid, cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
+        div().size_full().relative().child(scroller).children(behind_bar).children(follow)
     }
 }
 

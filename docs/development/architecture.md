@@ -20,7 +20,7 @@ The compositor starts `innos-desktop-ui` twice, each time on a private connectio
 
 Nothing else is allowed to draw the desktop. If the UI crashes, it starts again in software rendering, in case the graphics driver was to blame.
 
-`innos-portal` also gets a private connection, and is started again if it crashes.
+`innos-portal` and `innos-companion` also get private connections, and are started again if they crash.
 
 ## Windows
 
@@ -37,7 +37,7 @@ The UI and the compositor talk in JSON, one message to a line, over a socket pas
 - The UI sends `{ seq, view, body }`, where `body` is like `{ "type": "focus", "id": 3 }`. `view` is the sending window, if any, and leaving out `id` means that window.
 - The compositor answers `{ seq, ok }` or `{ seq, error }`. It can also send an event or a command at any time.
 
-`innos-portal` has a connection of its own in the same format, but can only send the few requests in `PortalRequest`. **Nothing else ever gets a connection**, because the bridge can unlock the screen and read the clipboard history.
+`innos-portal` has a connection of its own in the same format, but can only send the few requests in `PortalRequest`. `innos-companion` has one too, for those in `CompanionRequest`. **Nothing else ever gets a connection**, because the bridge can unlock the screen and read the clipboard history.
 
 The compositor only runs UI builds from its own [release line](README.md#release), and otherwise falls back to an older or bundled one. Changing the protocol means a new line, so the two always speak the same version of it.
 
@@ -55,7 +55,20 @@ On a desktop, innos doesn't listen on the network. Its sockets are in `/run/inno
 - A desktop refuses a token that belongs to someone else.
 - The session ends when the person signs out or innos stops.
 
-Programs run as the same person as the desktop. To keep them out of its memory, the compositor, the UI and `innos-portal` can't be dumped, and `ptrace_scope` is 1. Nothing secret is written to disk.
+Programs run as the same person as the desktop. To keep them out of its memory, the compositor, the UI, `innos-portal` and `innos-companion` can't be dumped, and `ptrace_scope` is 1. Nothing secret is written where those programs can read it.
+
+## Phones
+
+`innos-companion` lets paired phones lock the computer, exchange copied text and send files to Downloads. The compositor starts it when someone signs in. It's the only desktop program that listens on the network, and it only does that while a phone is paired or being paired.
+
+- **Connections** are TLS 1.3 with a post-quantum key exchange, directly between the two on the local network. There are no certificates. Each side is known by its Ed25519 key, and refuses any other.
+- **Pairing** is scanning a QR code with the computer's key, its addresses and a secret that works once, for five minutes. A phone without that secret can't do anything.
+- **Finding it again** works through DNS-SD as `_innos._tcp`, under a name made from the computer's key. It doesn't say whose computer it is.
+- **While the screen is locked**, a phone can't read or change the clipboard.
+
+innos keeps the computer's key and the paired phones in `/var/lib/innos/companion`, and only gives them to that person's desktop. Otherwise any program they run could add a phone of its own.
+
+`crates/innos-nearby` has the connection and every message. `cargo run -p innos-companion --example computer` stands in for a desktop, so you can work on the phone app without one.
 
 ## Saved passwords
 

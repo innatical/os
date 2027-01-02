@@ -11,6 +11,7 @@ use serde_json::json;
 use super::kit::{AMBER, GREEN, action, card, dot, line, more, named, nothing, quiet};
 use crate::{
     color::Color,
+    confirm::TypedName,
     data::{self, Query},
     dialog,
     dock::{DockIcon, icon_element},
@@ -145,16 +146,20 @@ pub struct RemoveApp {
     name: String,
     verb: &'static str,
     volumes: bool,
+    typed: TypedName,
     on_remove: Rc<dyn Fn(bool, &mut gpui::App)>,
 }
 
 impl RemoveApp {
     pub fn new(
         name: impl Into<String>,
+        cx: &mut Context<Self>,
         on_remove: impl Fn(bool, &mut gpui::App) + 'static,
     ) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            typed: TypedName::new(name.clone(), cx),
+            name,
             verb: "Remove",
             volumes: false,
             on_remove: Rc::new(on_remove),
@@ -168,9 +173,11 @@ impl RemoveApp {
 }
 
 impl Render for RemoveApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let this = cx.entity().downgrade();
+        let ready = !self.volumes || self.typed.matches(cx);
+        let typed = self.volumes.then(|| self.typed.field(&theme, window, cx));
         dialog::card(480., &theme)
             .child(dialog::header(format!("{} {}?", self.verb, self.name), "Its containers are deleted. Its data and backups are kept unless you choose to delete them.", &theme))
             .child(choice("volumes", "Delete its data and backups too", None, self.volumes, &theme, move |cx| {
@@ -179,14 +186,18 @@ impl Render for RemoveApp {
                     cx.notify();
                 });
             }))
+            .children(typed)
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Outline, Size::Default, &theme).on_click(|_, _, cx| dialog::close(cx)).into_any_element(),
                 button("remove", self.verb, Variant::Destructive, Size::Default, &theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let (remove, volumes) = (this.on_remove.clone(), this.volumes);
-                        dialog::close(cx);
-                        remove(volumes, cx);
-                    }))
+                    .disabled(!ready)
+                    .when(ready, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            let (remove, volumes) = (this.on_remove.clone(), this.volumes);
+                            dialog::close(cx);
+                            remove(volumes, cx);
+                        }))
+                    })
                     .into_any_element(),
             ]))
     }
@@ -439,6 +450,23 @@ impl AppRow {
         );
     }
 
+    fn ask(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        let (this, (name, _)) = (cx.entity().downgrade(), installed_look(&self.app.name, cx));
+        let (title, about, label) = match action {
+            "stop" => (format!("Stop {name}?"), "Nobody can use it until you start it again.", "Stop"),
+            _ => (format!("Restart {name}?"), "It can be unreachable for a moment.", "Restart"),
+        };
+        dialog::confirm(
+            title,
+            about,
+            label,
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.act(action, cx));
+            },
+            cx,
+        );
+    }
+
     fn access(&mut self, address: String, cx: &mut Context<Self>) {
         let app = self.app.clone();
         let this = cx.entity().downgrade();
@@ -505,8 +533,9 @@ impl AppRow {
 
     fn remove(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let view = cx.new(|_| {
-            RemoveApp::new(self.app.name.clone(), move |volumes, cx| {
+        let (shown, _) = installed_look(&self.app.name, cx);
+        let view = cx.new(|cx| {
+            RemoveApp::new(shown.to_string(), cx, move |volumes, cx| {
                 let _ = this.update(cx, |this, cx| {
                     let name = this.app.name.clone();
                     this.work(
@@ -565,7 +594,7 @@ impl Render for AppRow {
         let toggle = action(id("toggle"), if up { "Stop" } else { "Start" }, &theme)
             .disabled(pending)
             .when(!pending, |el| {
-                el.on_click(cx.listener(move |this, _, _, cx| this.act(if up { "stop" } else { "start" }, cx)))
+                el.on_click(cx.listener(move |this, _, _, cx| if up { this.ask("stop", cx) } else { this.act("start", cx) }))
             });
         let this = cx.entity().downgrade();
         let created = app.status != "not_created";
@@ -579,7 +608,7 @@ impl Render for AppRow {
             };
             let mut items = Vec::new();
             if created {
-                items.push(entry("Restart", Rc::new(|this, cx| this.act("restart", cx))));
+                items.push(entry("Restart…", Rc::new(|this, cx| this.ask("restart", cx))));
             }
             if let Some(address) = address.clone() {
                 items.push(entry("Access…", Rc::new(move |this, cx| this.access(address.clone(), cx))));

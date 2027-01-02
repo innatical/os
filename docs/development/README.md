@@ -16,6 +16,8 @@ This repository has two products in it:
 | `crates/innos-compositor` | The desktop's compositor, which builds `innos-desktop` |
 | `crates/innos-desktop-protocol` | The messages between the compositor and the desktop UI |
 | `crates/innos-diskd`, `-keyring`, `-portal`, `-unlock`, `-confine` | The desktop's system programs, all Linux only |
+| `crates/innos-companion` | What [paired phones](architecture.md#phones) talk to on the desktop |
+| `crates/innos-nearby` | The connection between them, which the iPhone app uses too |
 | `crates/innos-ui` | The interface, written with GPUI |
 | `crates/innos-ui-client` | The API client the interface and `inn` use |
 | `crates/innos-desktop-ui`, `-server-ui` | The interface as a native program, and built for browsers |

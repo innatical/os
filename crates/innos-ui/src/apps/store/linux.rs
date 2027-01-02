@@ -1096,7 +1096,7 @@ impl LinuxApps {
                                 theme,
                             )
                             .disabled(removing)
-                            .when(!removing, |el| el.on_click(move |_, _, cx| installed::act(&remove, Act::Uninstall, cx))),
+                            .when(!removing, |el| el.on_click(move |_, window, cx| installed::ask_uninstall(remove.clone(), window, cx))),
                         )
                     }),
             )

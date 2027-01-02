@@ -6,6 +6,7 @@ use gpui::{
 
 use super::kit::{TEXT, action as outlined, card, fitted, item, line, nothing, quiet};
 use crate::{
+    dialog,
     errors::error_text,
     parts::{pending, problem, section},
     session::Session,
@@ -119,7 +120,7 @@ impl Bluetooth {
             .children(status.map(|s| quiet(s, theme).mr_2()));
         if device.paired && !busy {
             let (label, action) = if device.connected { ("Disconnect", "disconnect") } else { ("Connect", "connect") };
-            let (toggle, forget) = (address.clone(), address.clone());
+            let (toggle, forget, name) = (address.clone(), address.clone(), device.name.clone());
             actions = actions
                 .child(
                     outlined(SharedString::from(format!("bt-{action}-{address}")), label, theme)
@@ -127,7 +128,18 @@ impl Bluetooth {
                 )
                 .child(
                     outlined(SharedString::from(format!("bt-forget-{address}")), "Forget", theme)
-                        .on_click(cx.listener(move |this, _, _, cx| this.device("forget", forget.clone(), cx))),
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let (this, address) = (cx.entity().downgrade(), forget.clone());
+                            dialog::confirm(
+                                format!("Forget {name}?"),
+                                "You'll have to pair it again to use it.",
+                                "Forget",
+                                move |_, cx| {
+                                    let _ = this.update(cx, |this, cx| this.device("forget", address.clone(), cx));
+                                },
+                                cx,
+                            );
+                        })),
                 );
         }
         let pair = address.clone();

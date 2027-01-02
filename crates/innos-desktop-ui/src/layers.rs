@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use gpui::{App, AppContext, Bounds, Entity, Pixels, SharedString};
+use gpui::{App, AppContext, Bounds, Entity, Pixels};
 use innos_desktop_protocol::{
     Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Pin, Primary, Request, Sound,
     WindowState,
@@ -284,31 +284,8 @@ impl Live {
     fn dock_buttons(&self, items: &[SearchItem]) -> Vec<DockWindow> {
         let mut sorted: Vec<&WindowState> = self.windows.iter().filter(|w| !w.key.starts_with("picker/") && !w.key.starts_with("permission/")).collect();
         sorted.sort_by_key(|w| w.id);
-        let mut windows: Vec<DockWindow> = sorted.into_iter().map(|w| self.dock_window(w)).collect();
-        let mut buttons = Vec::new();
-        for pin in &self.pins {
-            let kept = |key: String, name: SharedString, icon: DockIcon| DockWindow {
-                open: false,
-                pin: Some(pin.clone()),
-                pinned: true,
-                ..DockWindow::window(key.into(), name, icon, false)
-            };
-            match pin {
-                Pin::App { key } => {
-                    if let Some(at) = windows.iter().position(|w| w.pin.as_ref().is_some_and(|p| p.same(pin))) {
-                        buttons.push(DockWindow { pinned: true, ..windows.remove(at) });
-                    } else if let Some(item) = items.iter().find(|i| *i.key == **key) {
-                        buttons.push(kept(key.clone(), item.name.clone(), item.icon.clone()));
-                    }
-                }
-                Pin::File { path, .. } => {
-                    let Some(icon) = self.pin_icons.get(path) else { continue };
-                    buttons.push(kept(format!("file:{path}"), ui::file_name(path), icon.clone()));
-                }
-            }
-        }
-        buttons.extend(windows);
-        buttons
+        let windows: Vec<DockWindow> = sorted.into_iter().map(|w| self.dock_window(w)).collect();
+        ui::dock_buttons(&self.pins, windows, items, |path, _| self.pin_icons.get(path).cloned())
     }
 
     fn dock_state(&self) -> DockState {
@@ -642,9 +619,13 @@ impl Views {
                         },
                     );
                 }
-                DockEvent::Pin { pin, before } => {
-                    let at = before.and_then(|before| l.pins.iter().position(|p| p.same(&before)));
-                    l.bridge.send(None, Request::AddPin { pin, at });
+                DockEvent::Pin { pins, before } => {
+                    let mut kept = l.pins.clone();
+                    for pin in pins {
+                        if let Some(at) = ui::keep_pin(&mut kept, pin.clone(), before.as_ref()) {
+                            l.bridge.send(None, Request::AddPin { pin, at: Some(at) });
+                        }
+                    }
                 }
                 DockEvent::Unpin { pin } => {
                     l.bridge.send(None, Request::RemovePin { pin });

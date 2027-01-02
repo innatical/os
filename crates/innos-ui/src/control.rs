@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
     AnimationExt, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, div, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder, px,
 };
@@ -42,6 +42,8 @@ const SMALL_GAP: f32 = 8.;
 const SLIDER: f32 = 32.;
 /// How far below the controls the blur on passing notifications clears up.
 const UNDER_FADE: f32 = 32.;
+/// How far above the end of the controls notifications are cut off, which the blur softens to a fade.
+const UNDER_CUT: f32 = 20.;
 
 fn mix(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
@@ -641,15 +643,31 @@ impl ControlCenter {
                     .into_any_element(),
             ]
         } else {
-            let shown = |index: usize| {
-                let (Some(first), Some(card)) = (first, self.scroll.bounds_for_item(index)) else { return 1. };
-                let end = top + f32::from(card.bottom() - first) - scrolled;
-                ((end - edge + 16.) / 56.).clamp(0., 1.)
+            let cut = |index: usize| {
+                let (Some(first), Some(card)) = (first, self.scroll.bounds_for_item(index)) else { return 0. };
+                let start = top + f32::from(card.top() - first) - scrolled;
+                (edge - UNDER_CUT - start).clamp(0., card.size.height.into())
             };
             notices
                 .iter()
                 .enumerate()
-                .map(|(index, notice)| div().flex_none().opacity(shown(index)).child(self.notice(notice, theme, cx)).into_any_element())
+                .map(|(index, notice)| {
+                    let cut = cut(index);
+                    let card = self.notice(notice, theme, cx);
+                    div()
+                        .flex_none()
+                        .pt(px(cut))
+                        .child(
+                            div()
+                                .mx(px(-SIDE))
+                                .mb(px(-SIDE))
+                                .px(px(SIDE))
+                                .pb(px(SIDE))
+                                .when(cut > 0., |el| el.overflow_hidden())
+                                .child(div().mt(px(-cut)).child(card)),
+                        )
+                        .into_any_element()
+                })
                 .collect()
         };
         let (scroll, below, owner) = (self.scroll.clone(), self.below.clone(), cx.entity_id());
@@ -847,6 +865,15 @@ impl Render for ControlCenter {
             .right_0()
             .h(px(edge))
             .block_mouse_except_scroll()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.position.y < px(top) {
+                        this.emit(ControlEvent::Close, window, cx);
+                    }
+                }),
+            )
             .child(
                 div()
                     .absolute()

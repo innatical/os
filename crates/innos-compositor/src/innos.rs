@@ -117,6 +117,25 @@ pub fn unlock(password: &str) -> Result<(), String> {
     }
 }
 
+const COMPANION: &str = "/api/desktop/companion";
+
+/// What `innos-companion` had kept, which is nothing the first time.
+pub fn companion() -> Result<Option<Value>, String> {
+    let channel = CHANNEL.get().ok_or("this desktop has no innos")?;
+    match channel.request("GET", COMPANION, &[]).map_err(|e| e.to_string())? {
+        (200, reply) => serde_json::from_slice(&reply).map_err(|e| e.to_string()),
+        (status, _) => Err(format!("innos answered {status}")),
+    }
+}
+
+pub fn save_companion(saved: &Value) -> Result<(), String> {
+    let channel = CHANNEL.get().ok_or("this desktop has no innos")?;
+    match channel.request("PUT", COMPANION, saved.to_string().as_bytes()).map_err(|e| e.to_string())? {
+        (200..=299, _) => Ok(()),
+        (status, _) => Err(format!("innos answered {status}")),
+    }
+}
+
 fn token_from(reply: Option<Value>) -> Option<String> {
     reply?.get("token")?.as_str().map(str::to_owned)
 }

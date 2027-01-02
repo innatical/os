@@ -1,6 +1,6 @@
 set working-directory := ".."
 
-desktop_crates := "-p innos-keyring -p innos-portal -p innos-diskd -p innos-unlock -p innos-confine"
+desktop_crates := "-p innos-keyring -p innos-portal -p innos-companion -p innos-diskd -p innos-unlock -p innos-confine"
 compositor := "--manifest-path crates/innos-compositor/Cargo.toml --target-dir target"
 desktop_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target:/os/target"
 native_mounts := "-v \"" + justfile_directory() + "\":/os -v innos-native-cargo:/cargo -v innos-native-target:/os/crates/innos-ui/target"
@@ -103,7 +103,7 @@ iso mode="": dev-image iso-files arm-bins
 arm-bins: dev-image smithay base2histogram
     mkdir -p image/bin
     docker run --rm {{desktop_mounts}} --entrypoint sh innos-desktop-dev -c \
-        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/release/innos-unlock target/release/innos-confine target/tools/bin/xwayland-satellite image/bin/'
+        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-companion target/release/innos-diskd target/release/innos-unlock target/release/innos-confine target/tools/bin/xwayland-satellite image/bin/'
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo zigbuild --quiet --release --locked -p innos-desktop --bin innos --target aarch64-unknown-linux-musl
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo zigbuild --quiet --release --locked -p innos-cli --target aarch64-unknown-linux-musl
     cp target/aarch64-unknown-linux-musl/release/innos target/aarch64-unknown-linux-musl/release/inn image/bin/
@@ -158,7 +158,7 @@ pc-bins: smithay base2histogram
     docker build -q --platform linux/amd64 -t innos-desktop-dev-amd64 docker/desktop >/dev/null
     docker run --rm --platform linux/amd64 -v "$PWD":/os -v innos-desktop-cargo:/cargo -v innos-desktop-target-amd64:/os/target \
         --entrypoint sh innos-desktop-dev-amd64 -c \
-        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-diskd target/release/innos-unlock target/release/innos-confine target/tools/bin/xwayland-satellite image/bin/amd64/'
+        'cargo build --release --locked {{desktop_crates}} && cargo build --release --locked {{compositor}} && cargo install --quiet --locked --root target/tools --git https://github.com/Supreeeme/xwayland-satellite --tag v0.8.3 xwayland-satellite && cp target/release/innos-desktop target/release/innos-keyring target/release/innos-portal target/release/innos-companion target/release/innos-diskd target/release/innos-unlock target/release/innos-confine target/tools/bin/xwayland-satellite image/bin/amd64/'
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo zigbuild --quiet --release --locked -p innos-desktop --bin innos --target x86_64-unknown-linux-musl
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo zigbuild --quiet --release --locked -p innos-cli --target x86_64-unknown-linux-musl
     cp target/x86_64-unknown-linux-musl/release/innos target/x86_64-unknown-linux-musl/release/inn image/bin/amd64/
@@ -177,7 +177,7 @@ push host="innos.local": iso-files pc-bins
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp -R image/layer/. "$stage/"
-    for bin in innos-desktop innos-desktop-ui innos-keyring innos-portal innos-diskd innos-unlock innos-confine xwayland-satellite innos inn; do
+    for bin in innos-desktop innos-desktop-ui innos-keyring innos-portal innos-companion innos-diskd innos-unlock innos-confine xwayland-satellite innos inn; do
         install -m 0755 "image/bin/amd64/$bin" "$stage/usr/local/bin/$bin"
     done
     install -m 0644 image/bin/innos.service "$stage/etc/systemd/system/innos.service"

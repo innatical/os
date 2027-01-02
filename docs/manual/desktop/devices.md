@@ -13,6 +13,18 @@ Pick your network in **Settings > Wi-Fi** and enter its password. The computer r
 
 If it doesn't appear, put it in pairing mode again.
 
+## Your phone
+
+With the innatical app on your phone, you can lock this computer, send it files, and copy text from one to the other.
+
+1. Connect the phone to the same network as the computer.
+2. Open **Settings > Phones** and click **Pair a phone**.
+3. In the app, open **Devices**, tap **+** and scan the code.
+
+- Files from the phone go to **Downloads**.
+- Copying only works while the computer is unlocked. A password copied from a password manager is never sent.
+- **Anyone who can unlock a paired phone can use it with this computer.** If you lose the phone, click **Forget** beside it in **Settings > Phones**.
+
 ## Sound
 
 Choose your speakers and microphone in **Settings > Sound**. If you can't hear anything, look there first, because a display can count as a speaker.

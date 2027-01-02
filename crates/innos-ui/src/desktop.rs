@@ -6,12 +6,14 @@ use gpui::{
     prelude::FluentBuilder,
 };
 
+use innos_desktop_protocol::Pin;
+
 use crate::{
     FONT, apps, motion,
     backdrop::backdrop,
     bar::{Bar, BarState},
     control::{ControlCenter, ControlEvent, ControlState, Notice},
-    dock::{Dock, DockEvent, DockState, DockWindow, SearchItem},
+    dock::{self, Dock, DockEvent, DockState, DockWindow, SearchItem},
     home::{HomeScreen, editing_buttons},
     launch::{self, Go},
     session::{PageColor, Session, View},
@@ -585,7 +587,8 @@ impl Home {
             crate::data::Native,
             crate::data::Status,
             crate::data::Edition,
-            crate::data::Store
+            crate::data::Store,
+            crate::data::HomeLayout
         );
         let this = cx.entity().downgrade();
         let dock = cx.new(|_| {
@@ -593,6 +596,9 @@ impl Home {
                 let _ = this.update(cx, |home, cx| home.on_dock(event, window, cx));
             })
         });
+        if !compositor::present(cx) {
+            screen.update(cx, |screen, _| screen.set_dock(dock.downgrade()));
+        }
         cx.observe(&wm, |home, _, cx| home.sync(cx)).detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -858,7 +864,10 @@ impl Home {
             }
             DockEvent::OpenFile { path } => {
                 self.leave_search(window, cx);
-                self.go(Go::File(crate::home::files::Kept::new(path, false, "")), window, cx);
+                let folder = crate::home::files::pins(cx)
+                    .iter()
+                    .any(|pin| pin.folder() && matches!(pin, Pin::File { path: kept, .. } if *kept == path));
+                self.go(Go::File(crate::home::files::Kept::new(path, folder, "")), window, cx);
             }
             DockEvent::ShowInFiles { path } => {
                 self.leave_search(window, cx);
@@ -873,15 +882,16 @@ impl Home {
                     .unwrap_or(Go::Window(key));
                 self.go(target, window, cx);
             }
+            DockEvent::Pin { pins, before } => self.screen.update(cx, |screen, cx| screen.pin(pins, before, cx)),
+            DockEvent::Unpin { pin } => self.screen.update(cx, |screen, cx| screen.unpin(&pin, cx)),
+            DockEvent::Close { key } => self.wm.update(cx, |wm, cx| wm.close(&key, cx)),
+            DockEvent::Menu { open: false } => window.focus(&self.focus, cx),
             DockEvent::Install
             | DockEvent::CloseClipboard
             | DockEvent::UseClip { .. }
             | DockEvent::PinClip { .. }
             | DockEvent::RemoveClip { .. }
             | DockEvent::ClearClips
-            | DockEvent::Pin { .. }
-            | DockEvent::Unpin { .. }
-            | DockEvent::Close { .. }
             | DockEvent::Menu { .. } => {}
         }
         self.sync(cx);
@@ -1013,12 +1023,18 @@ impl Home {
         }
         let wm = self.wm.read(cx);
         let front = wm.front();
+        let windows = wm
+            .windows
+            .iter()
+            .map(|w| DockWindow {
+                pin: items.iter().any(|i| i.key == w.key).then(|| Pin::App { key: w.key.to_string() }),
+                ..DockWindow::window(w.key.clone(), w.title.clone(), w.icon.clone(), w.minimized)
+            })
+            .collect();
+        let pins = crate::home::files::pins(cx);
         let state = DockState {
-            windows: wm
-                .windows
-                .iter()
-                .map(|w| DockWindow::window(w.key.clone(), w.title.clone(), w.icon.clone(), w.minimized))
-                .collect(),
+            windows: dock::dock_buttons(&pins, windows, &items, |path, mime| Some(dock::file_icon(path, mime))),
+            pinning: true,
             items,
             front: front.map(|w| w.key.clone()),
             hidden: front.is_some_and(|w| w.layout == Layout::Max || w.fullscreen),
@@ -1128,6 +1144,9 @@ impl Render for Home {
                         el.child(div().absolute().top_0().left_0().right_0().h(tall).child(self.bar.clone()))
                     })
                     .children(self.control.clone().map(|control| div().absolute().inset_0().child(control)))
+                    .children(
+                        self.screen.read(cx).lifted().map(|(icon, at)| dock::lifted(&icon, at, &theme, cx)),
+                    )
             })
             .when(self.screen.read(cx).editing(), |el| {
                 let compact = screen.compact();
@@ -1175,4 +1194,148 @@ pub(crate) fn listen_drops<V: 'static>(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
+    use http_client::{FakeHttpClient, Response};
+
+    use super::*;
+
+    fn open_home(cx: &mut TestAppContext) -> (Entity<Home>, &mut VisualTestContext) {
+        let http = FakeHttpClient::create(|request| {
+            let path = request.uri().path().to_owned();
+            async move {
+                let (status, body) = match path {
+                    path if path.ends_with("/home") => (200, "{}".to_owned()),
+                    path if path.ends_with("/files/places") => (200, r#"{"home":"home"}"#.to_owned()),
+                    path if path.ends_with("/files") => {
+                        let entry = |n| serde_json::json!({ "name": format!("{n}.txt"), "kind": "file", "type": "text/plain" });
+                        let entries: Vec<_> = (0..200).map(entry).collect();
+                        (200, serde_json::json!({ "path": "home", "entries": entries }).to_string())
+                    }
+                    _ => (404, r#"{"error":"not_found"}"#.to_owned()),
+                };
+                Ok(Response::builder().status(status).body(body.into())?)
+            }
+        });
+        cx.update(|cx| {
+            let prefs = crate::prefs::Prefs::new(Default::default(), crate::prefs::Mode::Light, false, false, Rc::new(|_, _| {}));
+            crate::init(cx, prefs).unwrap();
+            cx.set_global(Session {
+                api: api::Api::new("http://test.example", http),
+                host: "test.example".into(),
+                reauth: None,
+                pick_file: None,
+                reload: None,
+                compositor: None,
+                compositor_on: None,
+                drops: None,
+                view: View::Desktop,
+            });
+        });
+        let (home, cx) = cx.add_window_view(Home::new);
+        cx.run_until_parked();
+        (home, cx)
+    }
+
+    fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+        let none = Modifiers::default();
+        cx.simulate_mouse_move(from, None, none);
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        for step in 1..=4 {
+            let t = step as f32 / 4.;
+            let at = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            cx.simulate_mouse_move(at, MouseButton::Left, none);
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        cx.run_until_parked();
+    }
+
+    fn kept(home: &Entity<Home>, cx: &mut VisualTestContext) -> Vec<String> {
+        home.read_with(cx, |home, cx| {
+            let windows = &home.dock.read(cx).state().windows;
+            windows.iter().filter(|w| w.pinned).map(|w| w.key.to_string()).collect()
+        })
+    }
+
+    fn icon(home: &Entity<Home>, key: &str, cx: &mut VisualTestContext) -> Point<Pixels> {
+        home.read_with(cx, |home, cx| home.screen.read(cx).icon_at(key)).unwrap()
+    }
+
+    fn button(home: &Entity<Home>, n: usize, cx: &mut VisualTestContext) -> Point<Pixels> {
+        home.read_with(cx, |home, cx| home.dock.read(cx).button_at(n)).unwrap()
+    }
+
+    #[gpui::test]
+    fn dragging_from_the_home_screen_keeps_apps_in_the_dock(cx: &mut TestAppContext) {
+        let (home, cx) = open_home(cx);
+        let screen = cx.update(|window, _| window.viewport_size());
+        let dock = point(screen.width / 2., screen.height - px(40.));
+        let (files, settings) = (icon(&home, "files", cx), icon(&home, "settings", cx));
+
+        drag(files, dock, cx);
+        assert_eq!(kept(&home, cx), ["files"]);
+        assert_eq!(icon(&home, "files", cx), files);
+        assert!(!home.read_with(cx, |home, cx| home.screen.read(cx).editing()));
+
+        let first = button(&home, 0, cx);
+        drag(settings, point(first.x - px(10.), first.y), cx);
+        assert_eq!(kept(&home, cx), ["settings", "files"]);
+
+        let (first, last) = (button(&home, 0, cx), button(&home, 1, cx));
+        drag(first, point(last.x + px(10.), last.y), cx);
+        assert_eq!(kept(&home, cx), ["files", "settings"]);
+    }
+
+    #[gpui::test]
+    fn dragging_from_search_keeps_apps_in_the_dock(cx: &mut TestAppContext) {
+        let (home, cx) = open_home(cx);
+        home.update_in(cx, |home, window, cx| home.on_dock(DockEvent::Search, window, cx));
+        cx.run_until_parked();
+        let screen = cx.update(|window, _| window.viewport_size());
+        let result = home.read_with(cx, |home, cx| home.dock.read(cx).result_at(0)).unwrap();
+        let first = home.read_with(cx, |home, cx| home.dock.read(cx).state().items[0].key.to_string());
+        drag(result, point(screen.width / 2., screen.height - px(40.)), cx);
+        assert_eq!(kept(&home, cx), [first]);
+    }
+
+    #[gpui::test]
+    fn dragging_from_files_keeps_files_in_the_dock(cx: &mut TestAppContext) {
+        let (home, cx) = open_home(cx);
+        home.update_in(cx, |home, window, cx| home.on_dock(DockEvent::Open { key: "files".into() }, window, cx));
+        cx.run_until_parked();
+        let screen = cx.update(|window, _| {
+            window.refresh();
+            window.viewport_size()
+        });
+        cx.run_until_parked();
+        let middle = screen.width / 2.;
+        drag(point(middle, screen.height / 2.), point(middle, screen.height - px(40.)), cx);
+        let kept = kept(&home, cx);
+        assert!(matches!(&kept[..], [file] if file.starts_with("file:~/") && file.ends_with(".txt")), "{kept:?}");
+    }
+
+    #[gpui::test]
+    fn a_kept_app_opens_closes_and_leaves_the_dock(cx: &mut TestAppContext) {
+        let (home, cx) = open_home(cx);
+        let pin = Pin::App { key: "settings".into() };
+        let send = |event: DockEvent, cx: &mut VisualTestContext| {
+            home.update_in(cx, |home, window, cx| home.on_dock(event, window, cx));
+            cx.run_until_parked();
+        };
+        let open = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| home.dock.read(cx).state().windows.iter().map(|w| w.open).collect::<Vec<_>>())
+        };
+        send(DockEvent::Pin { pins: vec![pin.clone()], before: None }, cx);
+        assert_eq!(open(cx), [false]);
+        send(DockEvent::Open { key: "settings".into() }, cx);
+        assert_eq!(open(cx), [true]);
+        send(DockEvent::Close { key: "settings".into() }, cx);
+        assert_eq!(open(cx), [false]);
+        send(DockEvent::Unpin { pin }, cx);
+        assert!(open(cx).is_empty());
+    }
 }

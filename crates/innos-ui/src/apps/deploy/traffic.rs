@@ -16,6 +16,7 @@ use super::{
 use crate::{
     MONO,
     color::Color,
+    dialog,
     format::day,
     parts::problem,
     session::Session,
@@ -187,7 +188,37 @@ impl TrafficPage {
                 column().when(shown, |el| {
                     el.child(
                         switch(SharedString::from(format!("{id}-{}", entry.id)), on, pending, theme).when(!pending, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| this.set(&entry, change, cx)))
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                let name = &entry.name;
+                                let (title, about, action) = match (id, on) {
+                                    ("entry", true) => (
+                                        format!("Stop using {name} as an entry?"),
+                                        "Domains that point at it stop working.",
+                                        "Stop using it",
+                                    ),
+                                    ("ports", true) => (
+                                        format!("Close the ports on {name}?"),
+                                        "Domains that point straight at it stop working.",
+                                        "Close ports",
+                                    ),
+                                    ("only", false) => (
+                                        format!("Use {name} only as an entry?"),
+                                        "Services on it move to the other servers.",
+                                        "Entry only",
+                                    ),
+                                    _ => return this.set(&entry, change, cx),
+                                };
+                                let (this, entry) = (cx.entity().downgrade(), entry.clone());
+                                dialog::confirm(
+                                    title,
+                                    about,
+                                    action,
+                                    move |_, cx| {
+                                        let _ = this.update(cx, |this, cx| this.set(&entry, change, cx));
+                                    },
+                                    cx,
+                                );
+                            }))
                         }),
                     )
                 })

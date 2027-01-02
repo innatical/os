@@ -1,4 +1,5 @@
 pub mod bluetooth;
+pub mod companion;
 pub mod disk;
 pub mod follow;
 pub mod network;

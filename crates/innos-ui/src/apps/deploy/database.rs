@@ -56,6 +56,19 @@ fn compact(n: u64) -> String {
     }
 }
 
+fn wipes(query: &str) -> bool {
+    let written: Vec<&str> = query.lines().filter(|line| !line.trim_start().starts_with("--")).collect();
+    written.join("\n").to_uppercase().split(';').any(|statement| {
+        let words: Vec<&str> = statement.split_whitespace().collect();
+        match words.first() {
+            Some(&("DROP" | "TRUNCATE" | "FLUSHALL" | "FLUSHDB")) => true,
+            Some(&"ALTER") => words.contains(&"DROP"),
+            Some(&("DELETE" | "UPDATE")) => !words.contains(&"WHERE"),
+            _ => false,
+        }
+    })
+}
+
 fn behind(lag: Option<f64>) -> String {
     match lag {
         None => "Following every change".into(),
@@ -462,6 +475,25 @@ impl DatabasePage {
 
     fn run_query(&mut self, text: Option<String>, cx: &mut Context<Self>) {
         let Some(item) = self.item(cx) else { return };
+        let query = text.unwrap_or_else(|| self.query.read(cx).value().to_owned());
+        if !self.write || !wipes(&query) {
+            return self.run_now(query, cx);
+        }
+        let (this, name) = (cx.entity().downgrade(), short_name(&item).to_string());
+        crate::confirm::typed(
+            format!("Run this on {name}?"),
+            "It deletes or changes everything it's aimed at. This can't be undone.",
+            name,
+            "Run",
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.run_now(query.clone(), cx));
+            },
+            cx,
+        );
+    }
+
+    fn run_now(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(item) = self.item(cx) else { return };
         let redis = item.database.as_ref().is_some_and(|d| d.engine == "redis");
         let writer = self.writer(&item);
         let target = if self.write {
@@ -469,7 +501,6 @@ impl DatabasePage {
         } else {
             self.reader(&item, writer.as_deref()).or(writer.clone())
         };
-        let query = text.unwrap_or_else(|| self.query.read(cx).value().to_owned());
         let Some(target) = target.filter(|_| !query.trim().is_empty() && !self.running) else {
             return;
         };
@@ -760,7 +791,7 @@ impl DatabasePage {
                 } else {
                     detail
                 };
-                let id = server.id.clone();
+                let (id, to) = (server.id.clone(), server.name.clone());
                 let name = self.name.clone();
                 rows = rows.child(
                     row(i == 0, theme)
@@ -805,11 +836,22 @@ impl DatabasePage {
                                 )
                                 .child("Switch writes here")
                                 .when(!self.pending, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        let (name, id) = (name.clone(), id.clone());
-                                        this.act(cx, async move |api| {
-                                            api.switch_writer(&name, &id).await.map(Done::View)
-                                        });
+                                    el.on_click(cx.listener(move |_, _, _, cx| {
+                                        let (this, name, id) = (cx.entity().downgrade(), name.clone(), id.clone());
+                                        dialog::confirm(
+                                            format!("Switch writes to {to}?"),
+                                            "Writes pause for a few seconds.",
+                                            "Switch",
+                                            move |_, cx| {
+                                                let (name, id) = (name.clone(), id.clone());
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.act(cx, async move |api| {
+                                                        api.switch_writer(&name, &id).await.map(Done::View)
+                                                    })
+                                                });
+                                            },
+                                            cx,
+                                        );
                                     }))
                                 }),
                             )
@@ -2038,13 +2080,7 @@ impl Render for DatabasePage {
             .as_ref()
             .and_then(|w| item.servers.iter().find(|s| &s.id == w))
             .map(|s| s.name.clone());
-        let up: Vec<String> = item
-            .servers
-            .iter()
-            .filter(|s| s.up)
-            .map(|s| s.id.clone())
-            .collect();
-        let name = item.name.clone();
+        let up = item.servers.iter().any(|s| s.up);
         let redis = db.engine == "redis";
         let header = div()
             .flex()
@@ -2104,23 +2140,16 @@ impl Render for DatabasePage {
             )
             .children(crate::launch::may_in("operate", item.project.as_deref(), cx).then(|| {
                 button("restart-db", "", Variant::Outline, Size::Small, &theme)
-                    .disabled(self.pending || up.is_empty())
+                    .disabled(self.pending || !up)
                     .child(
                         icon("rotate-right")
                             .size(px(12.))
                             .text_color(theme.foreground),
                     )
                     .child("Restart")
-                    .when(!self.pending && !up.is_empty(), |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            let (name, up) = (name.clone(), up.clone());
-                            this.act(cx, async move |api| {
-                                for server in up {
-                                    api.restart_on(&name, &server).await?;
-                                }
-                                Ok(Done::Nothing)
-                            });
-                        }))
+                    .when(!self.pending && up, |el| {
+                        let target = item.clone();
+                        el.on_click(cx.listener(move |_, _, _, cx| super::shared::ask_restart(&target, cx)))
                     })
             }));
         let tabs = self.tabs(if redis { "Keys" } else { "Query" }, &theme, cx);
@@ -2141,5 +2170,34 @@ impl Render for DatabasePage {
             .child(tabs)
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wipes;
+
+    #[test]
+    fn what_empties_a_table_or_drops_it_asks_first() {
+        for query in [
+            "drop table orders",
+            "-- tidy up\nTRUNCATE orders;",
+            "select 1; delete from orders",
+            "update orders set paid = true",
+            "alter table orders drop column note",
+            "FLUSHALL",
+        ] {
+            assert!(wipes(query), "{query}");
+        }
+        for query in [
+            "select * from orders",
+            "delete from orders where id = 4",
+            "update orders set paid = true where id = 4",
+            "-- drop table orders\nselect 1",
+            "alter table orders add column note text",
+            "DEL cart:4",
+        ] {
+            assert!(!wipes(query), "{query}");
+        }
     }
 }

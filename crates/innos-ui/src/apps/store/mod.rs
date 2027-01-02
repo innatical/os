@@ -751,8 +751,8 @@ impl Store {
     fn uninstall(&mut self, app: &StoreService, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let id = app.id.clone();
-        let view = cx.new(|_| {
-            RemoveApp::new(app.name.clone(), move |volumes, cx| {
+        let view = cx.new(|cx| {
+            RemoveApp::new(app.name.clone(), cx, move |volumes, cx| {
                 let name = id.clone();
                 let _ = this.update(cx, |this, cx| {
                     this.run(name.clone(), cx, async move |api| {
@@ -1404,8 +1404,17 @@ impl Store {
                         .when(optional && current.is_some() && !busy, |el| {
                             el.child(
                                 button("remove-domain", "Remove", Variant::Ghost, Size::Large, theme)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_domain(&remove, None, cx);
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let (this, app) = (cx.entity().downgrade(), remove.clone());
+                                        dialog::confirm(
+                                            format!("Remove {}'s domain?", app.name),
+                                            "Nobody can reach it there anymore.",
+                                            "Remove",
+                                            move |_, cx| {
+                                                let _ = this.update(cx, |this, cx| this.set_domain(&app, None, cx));
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                         }),

@@ -9,7 +9,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px, relative,
 };
 use ui::{
-    flow::{card, page_below, pills, problem, steps, text_button},
+    flow::{TypedName, card, page_below, pills, problem, steps, text_button},
     format::bytes,
     theme::Theme,
     widgets::{Disable, Size, Variant, button, icon},
@@ -78,6 +78,7 @@ pub struct Setup {
     drives: Option<Vec<Drive>>,
     job: Option<Arc<Job>>,
     problem: Option<SharedString>,
+    erasing: Option<TypedName>,
     update: Option<Updating>,
     _update: Option<Task<()>>,
     _lookup: Option<Task<()>>,
@@ -96,6 +97,7 @@ impl Setup {
             drives: None,
             job: None,
             problem: None,
+            erasing: None,
             update: None,
             _update: None,
             _lookup: None,
@@ -216,6 +218,10 @@ impl Setup {
 
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
         self._watch = (step == Step::Drive).then(|| self.watch(cx));
+        self.erasing = match &step {
+            Step::Confirm(drive) => Some(TypedName::new(drive.name.clone(), cx)),
+            _ => None,
+        };
         self.step = step;
         cx.notify();
     }
@@ -489,7 +495,9 @@ impl Setup {
         )
     }
 
-    fn confirm_card(&self, drive: &Drive, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn confirm_card(&mut self, drive: &Drive, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.erasing.as_ref().is_none_or(|name| name.matches(cx));
+        let typed = self.erasing.as_mut().map(|name| name.field(theme, window, cx));
         let source = self.source();
         let what = source.as_ref().map_or_else(|| "innaticalOS".into(), Source::name);
         let mut intro = format!("Everything on this {} drive will be erased, then {what} is written to it.", drives::size(drive.size));
@@ -508,10 +516,12 @@ impl Setup {
                     theme,
                 ))
             })
+            .children(typed)
             .child(
                 button("setup-write", "Erase and write", Variant::Destructive, Size::Large, theme)
                     .w_full()
-                    .on_click(cx.listener(move |this, _, _, cx| this.start(picked.clone(), cx))),
+                    .disabled(!ready)
+                    .when(ready, |el| el.on_click(cx.listener(move |this, _, _, cx| this.start(picked.clone(), cx)))),
             )
             .when(!cfg!(windows), |el| {
                 el.child(div().text_size(px(14.)).text_color(theme.mist).text_center().child("You'll be asked for your password to write to the drive."))
@@ -639,7 +649,7 @@ impl Render for Setup {
             Step::Waiting(prepared) => self.waiting_card(prepared, &theme, cx),
             Step::Start => self.start_card(&theme, cx),
             Step::Drive => self.drive_card(&theme, cx),
-            Step::Confirm(drive) => self.confirm_card(drive, &theme, cx),
+            Step::Confirm(drive) => self.confirm_card(drive, &theme, window, cx),
             Step::Writing(drive) => self.writing_card(drive, &theme, cx),
             Step::Done => self.done_card(&theme, cx),
         };

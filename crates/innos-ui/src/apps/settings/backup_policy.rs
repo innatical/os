@@ -7,6 +7,7 @@ use gpui::{
 use super::kit::{card, item, pills};
 use crate::{
     data::{self, Query},
+    dialog,
     errors::error_text,
     format::{day_shift, local_hour, rotate_days},
     parts::{day_picker, problem, section},
@@ -60,7 +61,44 @@ pub fn valid(policy: &BackupPolicy) -> bool {
     policy.days & 0x7f != 0 && keep.hourly + keep.daily + keep.weekly + keep.monthly > 0
 }
 
-pub fn save_policy<T: 'static>(
+fn fewer(now: &BackupPolicy, next: &BackupPolicy) -> bool {
+    let kept = |p: &BackupPolicy| {
+        let counts = |k: BackupKeep| [k.hourly, k.daily, k.weekly, k.monthly];
+        let rewinds = [p.rewind_days, p.offsite_rewind_days].map(u16::from);
+        [counts(p.keep).as_slice(), &counts(p.offsite_keep), &rewinds].concat()
+    };
+    kept(now).iter().zip(kept(next)).any(|(now, next)| next < *now)
+}
+
+pub fn save_checked<T: 'static>(
+    policy: BackupPolicy,
+    cx: &mut Context<T>,
+    start: impl Fn(&mut T, &mut Context<T>) + 'static,
+    done: impl Fn(&mut T, Option<SharedString>) + Clone + 'static,
+) {
+    let this = cx.entity().downgrade();
+    let save = move |cx: &mut App| {
+        let done = done.clone();
+        let _ = this.update(cx, |this, cx| {
+            start(this, cx);
+            save_policy(policy, cx, done);
+        });
+    };
+    let now = data::query_ref::<data::BackupPolicies>(cx).map(|found| found.policy);
+    if now.is_some_and(|now| fewer(&now, &policy)) {
+        dialog::confirm(
+            "Keep fewer backups?",
+            "Older backups past the new limit are deleted for good.",
+            "Keep fewer",
+            move |_, cx| save(cx),
+            cx,
+        );
+    } else {
+        cx.defer(save);
+    }
+}
+
+fn save_policy<T: 'static>(
     policy: BackupPolicy,
     cx: &mut Context<T>,
     done: impl Fn(&mut T, Option<SharedString>) + 'static,
@@ -104,13 +142,17 @@ impl PolicyEditor {
             cx.notify();
             return;
         }
-        self.pending = true;
         self.problem = None;
         cx.notify();
-        save_policy(policy, cx, |this, problem| {
-            this.pending = false;
-            this.problem = problem;
-        });
+        save_checked(
+            policy,
+            cx,
+            |this, _| this.pending = true,
+            |this, problem| {
+                this.pending = false;
+                this.problem = problem;
+            },
+        );
     }
 
     fn toggle(&mut self, menu: &'static str, open: bool, cx: &mut Context<Self>) {
@@ -307,5 +349,32 @@ impl Render for PolicyEditor {
             .children(error.map(|e| problem(e, &theme)))
             .child(section("Schedule", None, card(when, &theme)))
             .child(section("How many to keep", None, card(keep, &theme)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_keeping_less_asks_first() {
+        let keep = BackupKeep { hourly: 24, daily: 7, weekly: 4, monthly: 3 };
+        let now = BackupPolicy {
+            enabled: true,
+            every_hours: 24,
+            days: 0x7f,
+            start: 3,
+            hours: 3,
+            keep,
+            rewind_days: 7,
+            offsite: true,
+            offsite_keep: keep,
+            offsite_rewind_days: 7,
+        };
+        assert!(!fewer(&now, &now));
+        assert!(!fewer(&now, &BackupPolicy { start: 1, rewind_days: 14, ..now }));
+        assert!(fewer(&now, &BackupPolicy { rewind_days: 3, ..now }));
+        assert!(fewer(&now, &BackupPolicy { keep: BackupKeep { daily: 30, weekly: 0, ..keep }, ..now }));
+        assert!(fewer(&now, &BackupPolicy { offsite_keep: BackupKeep { monthly: 0, ..keep }, ..now }));
     }
 }

@@ -14,6 +14,7 @@ use super::{HomeScreen, ICON, grid::Layout};
 use crate::{
     apps::files::{picture_shadow, preview::Thumbs},
     color::Color,
+    data,
     picker::from_wire,
     session::Session,
     theme::Theme,
@@ -39,6 +40,10 @@ impl Kept {
 
     pub fn folder(&self) -> bool {
         self.mime == Pin::FOLDER
+    }
+
+    pub fn pin(&self) -> Pin {
+        Pin::File { path: self.path.clone(), mime: self.mime.clone() }
     }
 }
 
@@ -136,11 +141,19 @@ impl HomeScreen {
 impl Layout {
     /// Keeps up with a file or folder that went from `from` to `to`, or is gone, along with what was inside it.
     pub fn follow(&mut self, from: &str, to: Option<&str>) {
+        let inside = |path: &str| {
+            path.strip_prefix(from).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(str::to_owned)
+        };
+        self.dock.retain_mut(|pin| {
+            let Pin::File { path, .. } = pin else { return true };
+            let Some(rest) = inside(path) else { return true };
+            let Some(to) = to else { return false };
+            *path = format!("{to}{rest}");
+            true
+        });
         let mut files = std::mem::take(&mut self.files);
         files.retain_mut(|file| {
-            let Some(rest) = file.path.strip_prefix(from).filter(|rest| rest.is_empty() || rest.starts_with('/')) else {
-                return true;
-            };
+            let Some(rest) = inside(&file.path) else { return true };
             let old = file.id();
             let new = to.map(|to| format!("{to}{rest}"));
             for spots in self.spots.values_mut() {
@@ -182,6 +195,19 @@ pub fn keep(files: Vec<Kept>, at: Option<Point<Pixels>>, cx: &mut App) {
     }
 }
 
+/// What's kept in the dock, when it isn't the compositor's.
+pub fn pins(cx: &App) -> Vec<Pin> {
+    data::query_ref::<data::HomeLayout>(cx)
+        .and_then(|home| serde_json::from_value(home.get("dock")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub fn pin(pins: Vec<Pin>, cx: &mut App) {
+    if let Some(home) = screen(cx) {
+        home.update(cx, |home, cx| home.pin(pins, None, cx));
+    }
+}
+
 pub fn remove(files: &[Kept], cx: &mut App) {
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     if let Some(home) = screen(cx) {
@@ -218,6 +244,17 @@ mod tests {
         let mut home = layout(&["~/Workshop", "~/Work", "~/Work/plan.txt"]);
         home.follow("~/Work", None);
         assert_eq!(home, layout(&["~/Workshop"]));
+    }
+
+    #[test]
+    fn the_dock_follows_files_too() {
+        let pin = |path: &str| Kept::new(path.into(), false, "").pin();
+        let app = Pin::App { key: "files".into() };
+        let mut home = Layout { dock: vec![pin("~/Work/plan.txt"), app.clone(), pin("~/Workshop")], ..Default::default() };
+        home.follow("~/Work", Some("~/Job"));
+        assert_eq!(home.dock, [pin("~/Job/plan.txt"), app.clone(), pin("~/Workshop")]);
+        home.follow("~/Job", None);
+        assert_eq!(home.dock, [app, pin("~/Workshop")]);
     }
 
     #[test]

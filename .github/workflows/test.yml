@@ -33,7 +33,7 @@ jobs:
       - run: apps/build.sh
       - run: scripts/base2histogram.sh
       - run: cargo test --locked
-      - run: cargo test --locked -p innos-desktop
+      - run: cargo test --locked -p innos-desktop -p innos-companion -p innos-nearby
       - run: cargo test --locked -p innos-core --no-default-features
       - run: cargo build --locked -p innos-cli
       - run: cargo test --locked

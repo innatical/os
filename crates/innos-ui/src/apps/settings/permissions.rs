@@ -15,6 +15,7 @@ use crate::{
     color::Color,
     compositor,
     data::{self, Query},
+    dialog,
     errors::error_text,
     parts::{pending, problem, section},
     select::Select,
@@ -140,12 +141,23 @@ impl Permissions {
             ServiceStatus { on: true, .. } => Color::hex(RED),
             _ => theme.foreground.alpha(0.2),
         };
-        let (id, wanted) = (service.id.clone(), service.clone());
+        let (id, called, wanted) = (service.id.clone(), service.name.clone(), service.clone());
         let turn_on = button("service-on", if service.waiting { "Allow" } else { "Turn on" }, Variant::Outline, Size::Small, theme)
             .on_click(cx.listener(move |this, _, _, cx| this.approve(&wanted, cx)));
         let admin = crate::launch::admin(cx);
         let turn_off = button("service-off", "Turn off", Variant::Outline, Size::Small, theme)
-            .on_click(cx.listener(move |this, _, _, cx| this.turn_off(id.clone(), cx)));
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let (this, id) = (cx.entity().downgrade(), id.clone());
+                dialog::confirm(
+                    format!("Turn off {called}?"),
+                    "Apps that need it stop working until an admin turns it on again.",
+                    "Turn off",
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| this.turn_off(id.clone(), cx));
+                    },
+                    cx,
+                );
+            }));
         let restart = service.on && !service.waiting && !service.running;
         div()
             .id(SharedString::from(format!("service-{}", service.id)))

@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     MONO,
+    confirm::TypedName,
     data::{self, Query},
     dialog,
     errors::error_text,
@@ -31,12 +32,15 @@ fn failure(error: &ApiError) -> SharedString {
 struct RemoveNative {
     app: NativeApp,
     delete: bool,
+    typed: TypedName,
     on_remove: std::rc::Rc<dyn Fn(NativeApp, bool, &mut gpui::App)>,
 }
 
 impl Render for RemoveNative {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        let ready = !self.delete || self.typed.matches(cx);
+        let typed = self.delete.then(|| self.typed.field(&theme, window, cx));
         dialog::card(480., &theme)
             .child(dialog::header(
                 format!("Remove {}?", self.app.name),
@@ -64,6 +68,7 @@ impl Render for RemoveNative {
                     ))
                     .child("Delete its data too"),
             )
+            .children(typed)
             .child(dialog::footer([
                 button("cancel", "Cancel", Variant::Outline, Size::Default, &theme)
                     .on_click(|_, _, cx| dialog::close(cx))
@@ -75,12 +80,15 @@ impl Render for RemoveNative {
                     Size::Default,
                     &theme,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let remove = this.on_remove.clone();
-                    let (app, delete) = (this.app.clone(), this.delete);
-                    dialog::close(cx);
-                    remove(app, delete, cx);
-                }))
+                .disabled(!ready)
+                .when(ready, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        let remove = this.on_remove.clone();
+                        let (app, delete) = (this.app.clone(), this.delete);
+                        dialog::close(cx);
+                        remove(app, delete, cx);
+                    }))
+                })
                 .into_any_element(),
             ]))
     }
@@ -229,7 +237,8 @@ impl Developer {
 
     fn ask_remove(&self, app: NativeApp, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let view = cx.new(|_| RemoveNative {
+        let view = cx.new(|cx| RemoveNative {
+            typed: TypedName::new(app.name.clone(), cx),
             app,
             delete: false,
             on_remove: std::rc::Rc::new(move |app, delete, cx| {

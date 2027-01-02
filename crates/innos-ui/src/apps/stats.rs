@@ -1,4 +1,4 @@
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{cmp::Ordering, collections::{HashMap, HashSet}, rc::Rc, time::Duration};
 
 use api::{ApiError, ProcessInfo, Processes, Server, Stats as Reading, StatsRange, StatsSample};
 use gpui::{
@@ -62,6 +62,69 @@ struct Row {
     cpu: f64,
     memory: f64,
     disk: f64,
+    members: Vec<Row>,
+}
+
+impl Row {
+    fn order(&self, other: &Row, (by, down): (Column, bool)) -> Ordering {
+        let order = match by {
+            Column::Name => self.name.to_lowercase().cmp(&other.name.to_lowercase()),
+            Column::Cpu => self.cpu.total_cmp(&other.cpu),
+            Column::Memory => self.memory.total_cmp(&other.memory),
+            Column::Disk => self.disk.total_cmp(&other.disk),
+        };
+        if down { order.reverse() } else { order }.then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+/// One row for each process, or for all those with the same name in the same app and server.
+fn combined(processes: Vec<(Option<&str>, &ProcessInfo)>, needle: &str) -> Vec<Row> {
+    let mut groups: HashMap<_, Vec<&ProcessInfo>> = HashMap::new();
+    for (server, p) in processes {
+        let found = [Some(p.name.as_str()), server, p.app.as_deref(), Some(&p.pid.to_string())]
+            .into_iter()
+            .flatten()
+            .any(|text| text.to_lowercase().contains(needle));
+        if found {
+            groups.entry((server, p.app.as_deref(), p.name.as_str())).or_default().push(p);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((server, app, name), found)| {
+            let place = server.unwrap_or_default();
+            let alone = found.len() == 1;
+            let last = if alone { found[0].pid.to_string() } else { format!("{} processes", found.len()) };
+            Row {
+                key: if alone {
+                    format!("{place}/{}", found[0].pid)
+                } else {
+                    format!("{place}/{}/{name}", app.unwrap_or_default())
+                },
+                name: name.to_owned(),
+                detail: server.into_iter().chain(app).chain([last.as_str()]).collect::<Vec<_>>().join(" · "),
+                cpu: found.iter().map(|p| p.cpu).sum(),
+                memory: found.iter().map(|p| p.memory as f64).sum(),
+                disk: found.iter().map(|p| p.read + p.write).sum(),
+                members: if alone {
+                    Vec::new()
+                } else {
+                    found
+                        .iter()
+                        .map(|p| Row {
+                            key: format!("{place}/{}", p.pid),
+                            name: p.pid.to_string(),
+                            detail: String::new(),
+                            cpu: p.cpu,
+                            memory: p.memory as f64,
+                            disk: p.read + p.write,
+                            members: Vec::new(),
+                        })
+                        .collect()
+                },
+            }
+        })
+        .collect()
 }
 
 /// One of several servers shown together.
@@ -120,6 +183,7 @@ pub struct Stats {
     hovers: HashMap<&'static str, usize>,
     group: Group,
     sort: (Column, bool),
+    open: HashSet<String>,
     search: Entity<TextInput>,
     width: Width,
 }
@@ -174,6 +238,7 @@ impl Stats {
             hovers: HashMap::new(),
             group: Group::Processes,
             sort: (Column::Cpu, true),
+            open: HashSet::new(),
             search,
             width: Width::default(),
         }
@@ -1506,6 +1571,7 @@ impl Stats {
 
     fn rows(&self, cx: &mut Context<Self>) -> (Vec<Row>, usize) {
         let processes = self.everyone();
+        let needle = self.search.read(cx).value().trim().to_lowercase();
         let mut rows: Vec<Row> = match self.group {
             Group::Apps => {
                 let mut groups: Vec<(String, Row, usize)> = Vec::new();
@@ -1524,6 +1590,7 @@ impl Stats {
                                     cpu: 0.0,
                                     memory: 0.0,
                                     disk: 0.0,
+                                    members: Vec::new(),
                                 },
                                 0,
                             ));
@@ -1548,40 +1615,17 @@ impl Stats {
                     })
                     .collect()
             }
-            Group::Processes => processes
-                .into_iter()
-                .map(|(server, p)| Row {
-                    key: format!("{}/{}", server.unwrap_or_default(), p.pid),
-                    name: p.name.clone(),
-                    detail: server
-                        .into_iter()
-                        .chain(p.app.as_deref())
-                        .map(str::to_owned)
-                        .chain([p.pid.to_string()])
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                    cpu: p.cpu,
-                    memory: p.memory as f64,
-                    disk: p.read + p.write,
-                })
-                .collect(),
+            Group::Processes => combined(processes, &needle),
         };
-        let needle = self.search.read(cx).value().trim().to_lowercase();
-        if !needle.is_empty() {
+        if self.group == Group::Apps && !needle.is_empty() {
             rows.retain(|r| {
                 r.name.to_lowercase().contains(&needle) || r.detail.to_lowercase().contains(&needle)
             });
         }
-        let (by, down) = self.sort;
-        rows.sort_by(|a, b| {
-            let order = match by {
-                Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                Column::Cpu => a.cpu.total_cmp(&b.cpu),
-                Column::Memory => a.memory.total_cmp(&b.memory),
-                Column::Disk => a.disk.total_cmp(&b.disk),
-            };
-            if down { order.reverse() } else { order }
-        });
+        rows.sort_by(|a, b| a.order(b, self.sort));
+        for row in &mut rows {
+            row.members.sort_by(|a, b| a.order(b, self.sort));
+        }
         let total = rows.len();
         rows.truncate(200);
         (rows, total)
@@ -1677,15 +1721,34 @@ impl Stats {
                 .children(headings),
         );
         let count = rows.len();
-        for (i, row) in rows.iter().enumerate() {
+        let mut shown = Vec::new();
+        for row in &rows {
+            let open = self.open.contains(&row.key);
+            shown.push((row, open, false));
+            if open {
+                shown.extend(row.members.iter().map(|member| (member, false, true)));
+            }
+        }
+        let lines = shown.len();
+        for (i, (row, open, member)) in shown.into_iter().enumerate() {
+            let key = row.key.clone();
             table =
                 table.child(
                     div()
                         .id(ElementId::Name(row.key.clone().into()))
                         .flex()
                         .items_center()
-                        .when(i + 1 < count, |el| {
+                        .when(i + 1 < lines, |el| {
                             el.border_b_1().border_color(theme.foreground.alpha(0.1))
+                        })
+                        .when(member, |el| el.text_size(px(14.)).text_color(theme.mist))
+                        .when(!row.members.is_empty(), |el| {
+                            el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.open.remove(&key) {
+                                    this.open.insert(key.clone());
+                                }
+                                cx.notify();
+                            }))
                         })
                         .child(
                             div()
@@ -1693,23 +1756,41 @@ impl Stats {
                                 .min_w_0()
                                 .py_2()
                                 .pr_4()
+                                .when(member, |el| el.pl_4())
                                 .child(
                                     div()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(row.name.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .when(!member, |el| el.font_weight(FontWeight::MEDIUM))
+                                                .child(row.name.clone()),
+                                        )
+                                        .when(!row.members.is_empty(), |el| {
+                                            el.child(
+                                                icon(if open { "chevron-down" } else { "chevron-right" })
+                                                    .size(px(12.))
+                                                    .flex_none()
+                                                    .text_color(theme.mist),
+                                            )
+                                        }),
                                 )
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.))
-                                        .text_color(theme.mist)
-                                        .child(row.detail.clone()),
-                                ),
+                                .when(!member, |el| {
+                                    el.child(
+                                        div()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.))
+                                            .text_color(theme.mist)
+                                            .child(row.detail.clone()),
+                                    )
+                                }),
                         )
                         .child(div().w(px(width)).flex().justify_end().child(pct(row.cpu)))
                         .child(
@@ -1791,5 +1872,42 @@ impl Render for Stats {
             .child(self.width.probe(cx.entity_id()))
             .child(split_with(cx.entity_id(), "system", nav, body, false, &theme, cx))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: u32, name: &str, app: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            parent: None,
+            name: name.into(),
+            cpu: 1.0,
+            memory: 100,
+            read: 2.0,
+            write: 3.0,
+            runtime: 0,
+            app: Some(app.into()),
+        }
+    }
+
+    #[test]
+    fn combines_processes_with_the_same_name_and_app() {
+        let all = [process(1, "postgres", "acme"), process(2, "postgres", "acme"), process(3, "postgres", "api")];
+        let list = || all.iter().map(|p| (None, p)).collect::<Vec<_>>();
+        let mut rows = combined(list(), "");
+        rows.sort_by(|a, b| a.order(b, (Column::Memory, true)));
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].cpu, rows[0].memory, rows[0].disk), (2.0, 200.0, 10.0));
+        assert_eq!(rows[0].detail, "acme · 2 processes");
+        assert_eq!(rows[0].members.len(), 2);
+        assert_eq!(rows[1].detail, "api · 3");
+        assert!(rows[1].members.is_empty());
+
+        let rows = combined(list(), "2");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail, "acme · 2");
     }
 }

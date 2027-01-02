@@ -637,6 +637,13 @@ impl Cloud {
         granted(&reply)
     }
 
+    /// Adds this computer's key to the person's innaticalID, and answers with the phones on it.
+    pub async fn nearby(&self, user: &str, key: &str, name: &str) -> Result<serde_json::Value> {
+        let body = serde_json::json!({ "key": key, "name": name });
+        let reply = self.desktop_call(user, "nearby", body).await?;
+        serde_json::from_slice(&reply).map_err(|e| failed(&e))
+    }
+
     pub async fn sign_out(&self, user: &str) -> Result<()> {
         self.cancel_sign_in(user);
         self.access.lock().unwrap().remove(user);

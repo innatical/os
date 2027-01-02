@@ -9,8 +9,10 @@ use std::{
 };
 
 use innos_companion::{desktop, run};
-use innos_desktop_protocol::{CompanionEvent, CompanionRequest, Envelope, Phones};
-use innos_nearby::{Ask, Code, Identity, Link, Refusal, Told, connect};
+use innos_desktop_protocol::{
+    AccountPhone, AccountPhones, CompanionEvent, CompanionRequest, Envelope, Phones,
+};
+use innos_nearby::{Ask, Code, Identity, Link, PublicKey, Refusal, Told, connect};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -24,6 +26,7 @@ struct Compositor {
     phones: watch::Receiver<Phones>,
     saved: watch::Receiver<Value>,
     clipboard: Arc<Mutex<Option<String>>>,
+    account: Arc<Mutex<Option<AccountPhones>>>,
     downloads: PathBuf,
 }
 
@@ -43,6 +46,10 @@ async fn line(write: &tokio::sync::Mutex<OwnedWriteHalf>, message: Value) {
 
 impl Compositor {
     async fn start(test: &str, saved: Option<Value>) -> Self {
+        Self::signed_in(test, saved, None).await
+    }
+
+    async fn signed_in(test: &str, saved: Option<Value>, account: Option<AccountPhones>) -> Self {
         let (ours, theirs) = StdStream::pair().unwrap();
         let downloads =
             std::env::temp_dir().join(format!("innos-companion-{test}-{}", std::process::id()));
@@ -54,7 +61,8 @@ impl Compositor {
         let (told, phones) = watch::channel(Phones::default());
         let (kept, saves) = watch::channel(Value::Null);
         let clipboard = Arc::new(Mutex::new(Some("from the computer".to_owned())));
-        let (answers, clip) = (write.clone(), clipboard.clone());
+        let account = Arc::new(Mutex::new(account));
+        let (answers, clip, listed) = (write.clone(), clipboard.clone(), account.clone());
         tokio::spawn(async move {
             let mut lines = BufReader::new(read).lines();
             while let Ok(Some(text)) = lines.next_line().await {
@@ -72,6 +80,7 @@ impl Compositor {
                     }
                     CompanionRequest::Copy { text } => *clip.lock().unwrap() = Some(text),
                     CompanionRequest::Copied => ok = json!(*clip.lock().unwrap()),
+                    CompanionRequest::Account { .. } => ok = json!(*listed.lock().unwrap()),
                 }
                 line(&answers, json!({ "seq": seq, "ok": ok })).await;
             }
@@ -81,6 +90,7 @@ impl Compositor {
             phones,
             saved: saves,
             clipboard,
+            account,
             downloads,
         };
         this.tell(CompanionEvent::Start { saved }).await;
@@ -328,6 +338,87 @@ async fn phones_are_kept_until_forgotten() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("it still listens with no phones left");
+}
+
+fn on_account(phones: &[&Identity]) -> Option<AccountPhones> {
+    let phones = phones.iter().map(|phone| AccountPhone {
+        key: phone.key().text(),
+        name: "Sam’s iPhone".into(),
+    });
+    Some(AccountPhones {
+        phones: phones.collect(),
+    })
+}
+
+impl Compositor {
+    /// Where a phone on the same account finds this computer, as innatical and the network tell it.
+    async fn place(&self) -> Code {
+        let mut saves = self.saved.clone();
+        let saved = timeout(
+            Duration::from_secs(5),
+            saves.wait_for(|s| s["port"].as_u64().is_some_and(|port| port > 0)),
+        );
+        let saved = saved.await.unwrap().unwrap().clone();
+        let key = Identity::from_secret_text(saved["key"].as_str().unwrap())
+            .unwrap()
+            .key();
+        let port = saved["port"].as_u64().unwrap() as u16;
+        let key: PublicKey = key;
+        Code::new(key, String::new(), vec![([127, 0, 0, 1], port).into()]).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_phone_on_the_same_account_needs_no_code() {
+    let (phone, stranger) = (Identity::new().unwrap(), Identity::new().unwrap());
+    let computer = Compositor::signed_in("account", None, on_account(&[])).await;
+    let place = computer.place().await;
+    assert!(computer.phones.borrow().phones.is_empty());
+
+    *computer.account.lock().unwrap() = on_account(&[&phone]);
+    let mut link = open(&place, &phone).await;
+    let copied = ask(&mut link, Ask::Copied).await;
+    assert!(matches!(copied, Told::Copied { .. }), "{copied:?}");
+    let phones = computer.until(|p| !p.phones.is_empty()).await.phones;
+    assert_eq!(
+        (phones[0].name.as_str(), phones[0].new),
+        ("Sam’s iPhone", true)
+    );
+    assert_eq!(
+        ask(&mut open(&place, &stranger).await, Ask::Lock).await,
+        no(Refusal::NotPaired)
+    );
+
+    let id = phones[0].id.clone();
+    computer.tell(CompanionEvent::Seen { id: id.clone() }).await;
+    computer.until(|p| p.phones.iter().all(|p| !p.new)).await;
+    computer.tell(CompanionEvent::Forget { id }).await;
+    computer.until(|p| p.phones.is_empty()).await;
+    assert_eq!(
+        ask(&mut open(&place, &phone).await, Ask::Copied).await,
+        no(Refusal::NotPaired)
+    );
+    assert_eq!(pair(&computer.code().await, &phone).await, Told::Done);
+    let copied = ask(&mut open(&place, &phone).await, Ask::Copied).await;
+    assert!(matches!(copied, Told::Copied { .. }), "{copied:?}");
+}
+
+#[tokio::test]
+async fn phones_leave_with_their_account() {
+    let (signed_out, scanned) = (Identity::new().unwrap(), Identity::new().unwrap());
+    let before = Compositor::signed_in("leaves", None, on_account(&[&signed_out])).await;
+    before.until(|p| p.phones.len() == 1).await;
+    assert_eq!(pair(&before.code().await, &scanned).await, Told::Done);
+    before.until(|p| p.phones.len() == 2).await;
+    let mut saves = before.saved.clone();
+    let both = |s: &Value| s["phones"].as_array().is_some_and(|p| p.len() == 2);
+    let saved = saves.wait_for(both).await.unwrap().clone();
+
+    for (name, account) in [("leaves-phone", on_account(&[])), ("leaves-computer", None)] {
+        let after = Compositor::signed_in(name, Some(saved.clone()), account).await;
+        let left = after.until(|p| p.phones.len() == 1).await.phones;
+        assert_eq!(left[0].id, scanned.key().id(), "{name}");
+    }
 }
 
 #[tokio::test]

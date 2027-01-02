@@ -59,10 +59,11 @@ Programs run as the same person as the desktop. To keep them out of its memory, 
 
 ## Phones
 
-`innos-companion` lets paired phones lock the computer, exchange copied text and send files to Downloads. The compositor starts it when someone signs in. It's the only desktop program that listens on the network, and it only does that while a phone is paired or being paired.
+`innos-companion` lets paired phones lock the computer, exchange copied text and send files to Downloads. The compositor starts it when someone signs in. It's the only desktop program that listens on the network, and it only does that while a phone is paired or being paired, or the person is signed in to an innaticalID.
 
 - **Connections** are TLS 1.3 with a post-quantum key exchange, directly between the two on the local network. There are no certificates. Each side is known by its Ed25519 key, and refuses any other.
 - **Pairing** is scanning a QR code with the computer's key, its addresses and a secret that works once, for five minutes. A phone without that secret can't do anything.
+- **Pairing by innaticalID** needs no code. The computer and the phone each give innatical their name and public key, and get those of the person's other devices. innatical never has a private key or a local address, but the computer does trust it to say which phones belong to the person. A phone that signs out is removed the next time the computer asks. If innatical can't be reached, the phones that are already paired keep working.
 - **Finding it again** works through DNS-SD as `_innos._tcp`, under a name made from the computer's key. It doesn't say whose computer it is.
 - **While the screen is locked**, a phone can't read or change the clipboard.
 

@@ -70,6 +70,8 @@ pub struct Scene {
     pub data: Vec<String>,
     /// Whether an app is asking to use a folder.
     pub ask: bool,
+    /// Whether the person's innaticalID just added a phone.
+    pub new_phone: bool,
     pub apps: Vec<(String, String)>,
     pub steps: Vec<Step>,
 }
@@ -89,6 +91,7 @@ impl Default for Scene {
             installed: None,
             data: Vec::new(),
             ask: false,
+            new_phone: false,
             apps: Vec::new(),
             steps: Vec::new(),
         }
@@ -136,6 +139,7 @@ impl Scene {
                 "--offline" => scene.online = false,
                 "--data" => scene.data.push(value()?.clone()),
                 "--ask" => scene.ask = true,
+                "--new-phone" => scene.new_phone = true,
                 "--installed" => {
                     let apps = value()?.split(',').map(|app| app.trim().to_owned()).filter(|app| !app.is_empty() && app != "none");
                     scene.installed = Some(apps.collect());
@@ -227,6 +231,9 @@ impl Scene {
         if self.ask {
             words.push("--ask".into());
         }
+        if self.new_phone {
+            words.push("--new-phone".into());
+        }
         if !self.online {
             words.push("--offline".into());
         }
@@ -310,7 +317,7 @@ mod tests {
 
     #[test]
     fn the_command_makes_the_same_scene() {
-        let text = "--size 1160x760,620x900 --light --accent moss --vivid --icon-pack pack.json --data a.json --data b.json --ask --offline --installed firefox,org.blender.Blender files@left secrets@560x700 terminal shot.png";
+        let text = "--size 1160x760,620x900 --light --accent moss --vivid --icon-pack pack.json --data a.json --data b.json --ask --new-phone --offline --installed firefox,org.blender.Blender files@left secrets@560x700 terminal shot.png";
         let (scene, out) = parse(text).unwrap();
         assert_eq!(out, Some("shot.png".into()));
         assert_eq!(scene.apps[1], ("secrets".into(), "560x700".into()));

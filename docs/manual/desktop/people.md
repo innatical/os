@@ -29,6 +29,6 @@ Open **Settings > Account** and choose **Change** next to **Password**. If your 
 
 ## Your innaticalID
 
-An innaticalID is optional. It can get you back into your saved passwords if this computer can't open them, for example after a firmware update.
+An innaticalID is optional. It can get you back into your saved passwords if this computer can't open them, for example after a firmware update. It also pairs your phone with this computer without a code.
 
 Connect one in **Settings > Account**. You approve it on your phone or another computer, so you never type that password here.

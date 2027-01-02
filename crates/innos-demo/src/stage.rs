@@ -279,6 +279,9 @@ impl Native {
 impl Stage {
     pub fn new(scene: &Scene, fake: Arc<Fake>, headless: bool, cx: &mut Context<Self>) -> Self {
         let mut machine = Machine::new(scene.sizes[0]);
+        if scene.new_phone {
+            machine.add_phone();
+        }
         if let Some(permissions) = fake.permissions() {
             machine.set_permissions(permissions);
         }

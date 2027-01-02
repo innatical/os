@@ -4,15 +4,15 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{App, AppContext, Bounds, Entity, Pixels};
 use innos_desktop_protocol::{
-    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Pin, Primary, Request, Sound,
-    WindowState,
+    Area, Backdrop, Brightness, Clip, DockSpot, Event, Keys, Layout, Look, Outgoing, Phones, Pin, Primary, Request,
+    Sound, WindowState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ui::{
     Accent, Bar, BarState, Builtin, Dock, DockEvent, DockIcon, DockState, DockWindow,
     SearchItem, Theme,
-    control::{ControlCenter, ControlEvent, ControlState},
+    control::{self, ControlCenter, ControlEvent, ControlState, Notice},
     theme::IconPack,
 };
 
@@ -29,6 +29,8 @@ impl Bridge {
 const TOP: i32 = 36;
 const LOGO: i32 = 48;
 const LINUX: &str = "linux/";
+/// How long a notice shows when it comes in.
+const ARRIVED: std::time::Duration = std::time::Duration::from_secs(12);
 
 #[derive(Deserialize)]
 struct LinuxApp {
@@ -60,6 +62,7 @@ enum Waiting {
     Sound,
     Brightness,
     Pins,
+    Phones,
     OpenFile { path: String, from: Option<Area> },
 }
 
@@ -91,6 +94,9 @@ struct Live {
     pins: Vec<Pin>,
     /// How each file or folder kept in the dock looks, by its path.
     pin_icons: HashMap<String, DockIcon>,
+    locked: bool,
+    /// New phones whose notice has to show once the screen is free.
+    arriving: Vec<gpui::SharedString>,
 }
 
 impl Live {
@@ -150,9 +156,54 @@ impl Live {
             self.ask(Request::Brightness, Waiting::Brightness);
         }
         self.control.open = open;
-        self.send_input("control", control_input(open));
+        if open {
+            self.control.arrived = None;
+            self.arriving.clear();
+        }
+        self.send_control_input();
         let view = self.layer("control");
         self.bridge.send(view, Request::Keyboard { take: open });
+    }
+
+    fn send_control_input(&mut self) {
+        let rects = control_input(self.control.open, self.control.arrived.is_some());
+        self.send_input("control", rects);
+    }
+
+    fn got_phones(&mut self, phones: Phones) {
+        let before = std::mem::take(&mut self.control.notices);
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |at| at.as_secs() as i64);
+        for phone in phones.phones.into_iter().filter(|phone| phone.new) {
+            let id = gpui::SharedString::from(phone.id);
+            if let Some(known) = before.iter().find(|notice| notice.id == id) {
+                self.control.notices.push(known.clone());
+                continue;
+            }
+            self.arriving.push(id.clone());
+            self.control.notices.push(Notice {
+                id,
+                source: Default::default(),
+                title: format!("{} was added", phone.name).into(),
+                text: "It uses your innaticalID.".into(),
+                urgent: false,
+                active: false,
+                at: now,
+                place: None,
+                phone: true,
+            });
+        }
+        let notices = &self.control.notices;
+        let listed = |id: &gpui::SharedString| notices.iter().any(|notice| notice.id == *id);
+        self.arriving.retain(listed);
+        if self.control.arrived.as_ref().is_some_and(|id| !listed(id)) {
+            self.control.arrived = None;
+            self.send_control_input();
+        }
+    }
+
+    fn seen(&mut self, id: &str) {
+        self.control.notices.retain(|notice| notice.id != id);
+        self.bridge.send(None, Request::SeenPhone { id: id.to_owned() });
     }
 
     fn control_state(&self) -> ControlState {
@@ -316,6 +367,7 @@ impl Live {
         BarState {
             under_bar,
             control_open: self.control.open,
+            attention: !self.control.notices.is_empty(),
             ..Default::default()
         }
     }
@@ -417,8 +469,17 @@ fn sound(volume: Option<f32>, muted: Option<bool>) -> Request {
     Request::SetSound { volume, muted, output: None, input_volume: None, input_muted: None, input: None }
 }
 
-fn control_input(open: bool) -> Vec<Area> {
-    if open { vec![Area { x: 0, y: 0, w: 1 << 15, h: 1 << 15 }] } else { Vec::new() }
+fn control_input(open: bool, arrived: bool) -> Vec<Area> {
+    match (open, arrived) {
+        (true, _) => vec![Area { x: 0, y: 0, w: 1 << 15, h: 1 << 15 }],
+        (false, true) => vec![Area {
+            x: control::ARRIVED_LEFT as i32,
+            y: control::ARRIVED_TOP as i32,
+            w: control::WIDTH as i32,
+            h: control::ARRIVED_HEIGHT as i32,
+        }],
+        (false, false) => Vec::new(),
+    }
 }
 
 /// Only the logo, leaving the rest to the home screen's own buttons, unless the bar is over a full screen window.
@@ -481,7 +542,16 @@ impl Views {
         let api = cx.try_global::<ui::Session>().map(|s| s.api.clone());
         let mut l = self.live.borrow_mut();
         match event {
-            ControlEvent::Close | ControlEvent::Dismiss { .. } | ControlEvent::ClearAll => {}
+            ControlEvent::Close => {}
+            ControlEvent::Dismiss { id, .. } => l.seen(&id),
+            ControlEvent::ClearAll => {
+                let all: Vec<_> = l.control.notices.iter().map(|notice| notice.id.clone()).collect();
+                all.iter().for_each(|id| l.seen(id));
+            }
+            ControlEvent::RemovePhone(id) => {
+                l.control.notices.retain(|notice| notice.id != id);
+                l.bridge.send(None, Request::ForgetPhone { id: id.to_string() });
+            }
             ControlEvent::Wifi(on) => {
                 if let Some((enabled, _)) = l.control.wifi.as_mut() {
                     *enabled = on;
@@ -687,6 +757,10 @@ impl Views {
                             self.live.borrow_mut().set_pins(pins);
                         }
                     }
+                    Some(Waiting::Phones) => match serde_json::from_value::<Phones>(ok) {
+                        Ok(phones) => return self.on_event(Event::Phones(phones), cx),
+                        Err(_) => return,
+                    },
                     Some(Waiting::OpenFile { path, from }) => {
                         if ok.as_bool() != Some(true) {
                             self.live.borrow_mut().open_kept(&path, from);
@@ -719,6 +793,41 @@ impl Views {
             Outgoing::Command { .. } => return,
         };
         self.on_event(event, cx);
+    }
+
+    /// Shows the next notice that came in for a moment. It stays in the control center after that.
+    fn arrive(&self, cx: &mut App) {
+        let mut showing = {
+            let mut l = self.live.borrow_mut();
+            if l.locked || l.control.open || l.control.arrived.is_some() || l.arriving.is_empty() {
+                return;
+            }
+            l.control.arrived = Some(l.arriving.remove(0));
+            l.send_control_input();
+            l.control.arrived.clone()
+        };
+        let (live, control) = (self.live.clone(), self.control.clone());
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(ARRIVED).await;
+                showing = cx.update(|cx| {
+                    let mut l = live.borrow_mut();
+                    if l.control.arrived != showing {
+                        return None;
+                    }
+                    l.control.arrived = (!l.locked && !l.arriving.is_empty()).then(|| l.arriving.remove(0));
+                    l.send_control_input();
+                    let (state, next) = (l.control_state(), l.control.arrived.clone());
+                    drop(l);
+                    control.update(cx, |c, cx| c.set_state(state, cx));
+                    next
+                });
+                if showing.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn got_apps(&self, value: Value, cx: &App) {
@@ -758,13 +867,25 @@ impl Views {
     }
 
     fn on_event(&self, event: Event, cx: &mut App) {
-        if let Event::Locked { locked: true } = event {
-            let mut l = self.live.borrow_mut();
-            l.set_control(false);
-            l.set_searching(false);
-            l.set_clipboard(false);
-            drop(l);
-            return self.refresh(cx);
+        match event {
+            Event::Locked { locked } => {
+                let mut l = self.live.borrow_mut();
+                l.locked = locked;
+                if locked {
+                    l.set_control(false);
+                    l.set_searching(false);
+                    l.set_clipboard(false);
+                }
+                drop(l);
+                self.arrive(cx);
+                return self.refresh(cx);
+            }
+            Event::Phones(phones) => {
+                self.live.borrow_mut().got_phones(phones);
+                self.arrive(cx);
+                return self.refresh(cx);
+            }
+            _ => {}
         }
         {
             let mut l = self.live.borrow_mut();
@@ -792,8 +913,7 @@ impl Views {
                             l.send_input("dock", rects);
                         }
                         "control" => {
-                            let open = l.control.open;
-                            l.send_input("control", control_input(open));
+                            l.send_control_input();
                         }
                         _ => {}
                     }
@@ -871,6 +991,8 @@ impl Layers {
             system: System::default(),
             pins: Vec::new(),
             pin_icons: HashMap::new(),
+            locked: false,
+            arriving: Vec::new(),
             control: ControlState { dark, ..Default::default() },
         }));
         let bar = cx.new(|cx| Bar::new(BarState::default(), cx));
@@ -937,6 +1059,7 @@ impl Layers {
             l.ask(Request::Apps, Waiting::Apps);
             l.ask(Request::Keys, Waiting::Keys);
             l.ask(Request::Pins, Waiting::Pins);
+            l.ask(Request::Phones, Waiting::Phones);
         }
         Self { bar, dock, control, views }
     }

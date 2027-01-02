@@ -9,7 +9,7 @@ use gpui::{
 use innos_desktop_protocol::Backdrop;
 
 use crate::{
-    apps::settings::kit::pill_slider,
+    apps::settings::kit::{action, pill_slider},
     color::Color,
     dialog::{self, Dialogs},
     glass::{Glass, Pane},
@@ -24,6 +24,10 @@ use crate::{
 
 pub const WIDTH: f32 = 380.;
 pub const LEFT: f32 = 28.;
+/// Where a notice shows while the control center is closed, and the room it takes at most.
+pub const ARRIVED_LEFT: f32 = 12.;
+pub const ARRIVED_TOP: f32 = 44.;
+pub const ARRIVED_HEIGHT: f32 = 150.;
 /// How far from the left edge the blur behind is at full strength, and where it has faded out.
 const BLUR_SOLID: f32 = 412.;
 const BLUR_GONE: f32 = 520.;
@@ -157,6 +161,8 @@ pub struct Notice {
     pub at: i64,
     /// Where it happened, when that's worth saying.
     pub place: Option<SharedString>,
+    /// A phone that was added, which can be removed from here.
+    pub phone: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -181,6 +187,8 @@ pub struct ControlState {
     /// Whether this session can sleep, restart, shut down and sign out.
     pub power: bool,
     pub notices: Vec<Notice>,
+    /// The notice that just came in, by its ID, which shows for a moment while the control center is closed.
+    pub arrived: Option<SharedString>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +206,8 @@ pub enum ControlEvent {
     Lock,
     Dismiss { source: SharedString, id: SharedString },
     ClearAll,
+    /// Removes the phone a notice is about.
+    RemovePhone(SharedString),
 }
 
 type On = Rc<dyn Fn(ControlEvent, &mut Window, &mut App)>;
@@ -561,9 +571,20 @@ impl ControlCenter {
         let tint = match (notice.urgent, notice.active) {
             (true, true) => theme.destructive,
             (false, true) => theme.primary,
+            _ if notice.phone => theme.primary,
             _ => theme.mist,
         };
-        let glyph = if notice.active { "triangle-exclamation" } else { "circle-check" };
+        let glyph = match notice.active {
+            _ if notice.phone => "mobile",
+            true => "triangle-exclamation",
+            false => "circle-check",
+        };
+        let remove = notice.phone.then(|| {
+            let id = notice.id.clone();
+            let removes = action(SharedString::from(format!("cc-remove-{id}")), "Remove", theme)
+                .on_click(cx.listener(move |this, _, window, cx| this.emit(ControlEvent::RemovePhone(id.clone()), window, cx)));
+            div().flex().mt_2().child(removes)
+        });
         let mut footer = vec![crate::format::when(notice.at * 1000)];
         footer.extend(notice.place.as_ref().map(|place| place.to_string()));
         let event = ControlEvent::Dismiss { source: notice.source.clone(), id: notice.id.clone() };
@@ -592,13 +613,32 @@ impl ControlCenter {
                     .when(!notice.text.is_empty(), |el| {
                         el.child(div().text_size(px(13.)).text_color(theme.mist).child(notice.text.clone()))
                     })
-                    .child(div().mt_1().text_size(px(12.)).text_color(theme.mist).child(footer.join(" · "))),
+                    .child(div().mt_1().text_size(px(12.)).text_color(theme.mist).child(footer.join(" · ")))
+                    .children(remove),
             )
             .children(dismisses(cx).then(|| {
                 icon_button(SharedString::from(format!("cc-dismiss-{}", notice.id)), "xmark", theme)
                     .flex_none()
                     .on_click(cx.listener(move |this, _, window, cx| this.emit(event.clone(), window, cx)))
             }))
+            .into_any_element()
+    }
+
+    fn arrived(&self, notice: &Notice, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let screen = Screen::of(window);
+        let card = div()
+            .id("cc-arrived")
+            .absolute()
+            .top(px(screen.top + ARRIVED_TOP))
+            .left(px(screen.left + ARRIVED_LEFT))
+            .w(px(WIDTH.min(screen.across() - ARRIVED_LEFT * 2.)))
+            .occlude()
+            .text_color(theme.foreground)
+            .font_family(crate::FONT)
+            .text_size(px(14.))
+            .child(self.notice(notice, theme, cx));
+        let slide = |el: gpui::Stateful<gpui::Div>, t: f32| el.opacity(t).mt(px(-16. * (1. - t)));
+        card.with_animation(SharedString::from(format!("cc-arrived-{}", notice.id)), motion::spring(), move |el, t| slide(el, t))
             .into_any_element()
     }
 
@@ -785,7 +825,9 @@ impl Render for ControlCenter {
         self.glass.begin();
         if !open {
             self.ticking = None;
-            return div().size_full().children(self.glass.end()).into_any_element();
+            let arrived = self.state.arrived.as_ref().and_then(|id| self.state.notices.iter().find(|n| n.id == *id)).cloned();
+            let arrived = arrived.map(|notice| self.arrived(&notice, &theme, window, cx));
+            return div().size_full().relative().children(self.glass.end()).children(arrived).into_any_element();
         }
         if self.ticking.is_none() {
             self.ticking = Some(cx.spawn(async move |this, cx| {

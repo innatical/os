@@ -136,6 +136,16 @@ pub fn save_companion(saved: &Value) -> Result<(), String> {
     }
 }
 
+/// The phones on the person's innaticalID. It can take a while, since innos may have to ask innatical.
+pub fn account_phones(computer: &Value) -> Result<Value, String> {
+    let channel = CHANNEL.get().ok_or("this desktop has no innos")?;
+    let path = format!("{COMPANION}/account");
+    match channel.request("POST", &path, computer.to_string().as_bytes()).map_err(|e| e.to_string())? {
+        (200, reply) => serde_json::from_slice(&reply).map_err(|e| e.to_string()),
+        (status, _) => Err(format!("innos answered {status}")),
+    }
+}
+
 fn token_from(reply: Option<Value>) -> Option<String> {
     reply?.get("token")?.as_str().map(str::to_owned)
 }

@@ -1051,6 +1051,7 @@ impl State {
             Request::Phones => return serde_json::to_value(self.phones()).map_err(|e| e.to_string()),
             Request::PairPhone { on } => self.tell_companion(&CompanionEvent::Pair { on })?,
             Request::ForgetPhone { id } => self.tell_companion(&CompanionEvent::Forget { id })?,
+            Request::SeenPhone { id } => self.tell_companion(&CompanionEvent::Seen { id })?,
             Request::OpenFile { path } => {
                 let local =
                     crate::pins::local(&path).ok_or("that isn't a path on this computer")?;

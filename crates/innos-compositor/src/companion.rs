@@ -10,7 +10,7 @@ use std::{
 };
 
 use innos_desktop_protocol::{CompanionEvent, CompanionRequest, Event, Phones};
-use serde_json::Value;
+use serde_json::{Value, json};
 use smithay::reexports::calloop::{
     Interest, Mode, PostAction,
     channel::{Event as ChannelEvent, Sender, channel},
@@ -26,7 +26,11 @@ use crate::{
 const TRIES: u32 = 6;
 const SETTLED: Duration = Duration::from_secs(60);
 
-type Loaded = Result<Option<Value>, String>;
+enum Loaded {
+    Kept(Result<Option<Value>, String>),
+    /// The answer to a request of the companion with this process ID.
+    Account { pid: u32, seq: u64, answer: Result<Value, String> },
+}
 
 #[derive(Default)]
 pub struct Companion {
@@ -73,11 +77,29 @@ pub fn start(state: &mut State) {
 impl State {
     fn load_companion(&self) {
         let Some(loaded) = self.companion.loaded.clone() else { return };
-        std::thread::spawn(move || drop(loaded.send(crate::innos::companion())));
+        std::thread::spawn(move || drop(loaded.send(Loaded::Kept(crate::innos::companion()))));
+    }
+
+    fn ask_account(&self, seq: u64, computer: Value) {
+        let (Some(loaded), Some(running)) = (self.companion.loaded.clone(), &self.companion.running) else { return };
+        let pid = running.child.id();
+        std::thread::spawn(move || {
+            let answer = crate::innos::account_phones(&computer);
+            drop(loaded.send(Loaded::Account { pid, seq, answer }));
+        });
     }
 
     fn companion_loaded(&mut self, loaded: Loaded) {
-        let started = loaded.and_then(|saved| self.spawn_companion(saved).map_err(|e| e.to_string()));
+        let kept = match loaded {
+            Loaded::Kept(kept) => kept,
+            Loaded::Account { pid, seq, answer } => {
+                if let Some(running) = self.companion.running.as_mut().filter(|r| r.child.id() == pid) {
+                    running.bridge.reply(seq, answer);
+                }
+                return self.flush_companion();
+            }
+        };
+        let started = kept.and_then(|saved| self.spawn_companion(saved).map_err(|e| e.to_string()));
         if let Err(error) = started {
             tracing::warn!(error, "couldn't start innos-companion");
             self.retry_companion();
@@ -112,6 +134,10 @@ impl State {
             Ok(None) | Err(_) => return self.drop_companion(),
         };
         for Message { seq, request, .. } in messages {
+            if let Ok(CompanionRequest::Account { key, name, now }) = request {
+                self.ask_account(seq, json!({ "key": key, "name": name, "now": now }));
+                continue;
+            }
             let answer = request.and_then(|request| self.companion_request(request));
             if let Some(running) = self.companion.running.as_mut() {
                 running.bridge.reply(seq, answer);
@@ -136,6 +162,7 @@ impl State {
             CompanionRequest::Copied => {
                 return serde_json::to_value(self.copied_text()).map_err(|e| e.to_string());
             }
+            CompanionRequest::Account { .. } => return Err("that's answered later".into()),
         }
         Ok(Value::Null)
     }

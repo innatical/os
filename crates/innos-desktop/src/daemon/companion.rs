@@ -2,24 +2,99 @@
 //! that person's desktop can ask for it, so their other programs can't pair a phone of their own.
 
 use std::{
+    collections::HashMap,
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-use axum::{Extension, Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Extension, Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use innos::{
     api::{AppState, Server},
+    cloud::Cloud,
     error::{AppError, Result},
     seats::Seat,
+    store::Store,
 };
+use innos_desktop_protocol::AccountPhones;
+use serde::Deserialize;
 use serde_json::Value;
+
+const LASTS: Duration = Duration::from_secs(3600);
 
 pub fn routes(server: Arc<Server>) -> Router {
     Router::new()
         .route("/desktop/companion", get(kept).put(keep))
+        .route("/desktop/companion/account", post(account))
+        .layer(Extension(Arc::new(Meetings::default())))
         .with_state(server)
+}
+
+#[derive(Deserialize)]
+pub struct Computer {
+    pub key: String,
+    pub name: String,
+    /// Whether to ask innatical again, rather than use an answer from the last hour.
+    #[serde(default)]
+    pub now: bool,
+}
+
+struct Met {
+    /// Which sign-in, key and name it's for.
+    asked: (String, i64, String, String),
+    at: Instant,
+    phones: AccountPhones,
+}
+
+/// What innatical last said about each person's phones.
+#[derive(Default)]
+pub struct Meetings(Mutex<HashMap<String, Met>>);
+
+impl Meetings {
+    /// Nothing if the person isn't signed in to an innaticalID.
+    pub async fn phones(
+        &self,
+        cloud: &Cloud,
+        store: &Store,
+        user: &str,
+        computer: Computer,
+    ) -> Result<Option<AccountPhones>> {
+        let (Some(account), Some(_)) = (
+            store.cloud_account(user).await?,
+            store.cloud_refresh_token(user).await?,
+        ) else {
+            self.0.lock().unwrap().remove(user);
+            return Ok(None);
+        };
+        let Computer { key, name, now } = computer;
+        let asked = (account.id, account.signed_in_at, key, name);
+        if !now
+            && let Some(met) = self.0.lock().unwrap().get(user)
+            && met.asked == asked
+            && met.at.elapsed() < LASTS
+        {
+            return Ok(Some(met.phones.clone()));
+        }
+        let phones: AccountPhones = match cloud.nearby(user, &asked.2, &asked.3).await {
+            Ok(phones) => serde_json::from_value(phones).map_err(AppError::internal)?,
+            Err(AppError::Api(_, "not_signed_in")) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let met = Met {
+            asked,
+            at: Instant::now(),
+            phones: phones.clone(),
+        };
+        self.0.lock().unwrap().insert(user.to_owned(), met);
+        Ok(Some(phones))
+    }
 }
 
 fn file(data: &Path, user: &str) -> PathBuf {
@@ -68,6 +143,19 @@ async fn keep(
     let user = whose(&state, seat).await?;
     write(&state.data_dir, &user, &body).map_err(AppError::internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn account(
+    State(state): State<AppState>,
+    seat: Option<Extension<Seat>>,
+    Extension(meetings): Extension<Arc<Meetings>>,
+    Json(computer): Json<Computer>,
+) -> Result<Json<Option<AccountPhones>>> {
+    let user = whose(&state, seat).await?;
+    meetings
+        .phones(&state.cloud, state.auth.store(), &user, computer)
+        .await
+        .map(Json)
 }
 
 #[cfg(test)]

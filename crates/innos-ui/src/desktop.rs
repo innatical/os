@@ -948,6 +948,7 @@ impl Home {
                     id: alert.id.into(),
                     title: alert.title.into(),
                     text: alert.text.into(),
+                    phone: false,
                 })
                 .collect();
             let attention = notices.iter().any(|n| n.active);

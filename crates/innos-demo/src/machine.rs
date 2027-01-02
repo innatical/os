@@ -126,8 +126,13 @@ impl Machine {
             permissions: vec![editor],
             clips: clips(),
             pins: Vec::new(),
-            phones: Phones { phones: vec![Phone { id: "1".into(), name: "Sam’s iPhone".into(), connected: true }], code: None },
+            phones: Phones { phones: vec![Phone { id: "1".into(), name: "Sam’s iPhone".into(), connected: true, new: false }], code: None },
         }
+    }
+
+    /// Has the person's innaticalID add their phone just now.
+    pub fn add_phone(&mut self) {
+        self.phones.phones.iter_mut().for_each(|phone| phone.new = true);
     }
 
     pub fn set_permissions(&mut self, permissions: Vec<AppPermissions>) {
@@ -280,6 +285,11 @@ impl Machine {
             }
             Request::ForgetPhone { id } => {
                 self.phones.phones.retain(|phone| phone.id != *id);
+                event = Some(Event::Phones(self.phones.clone()));
+                Ok(Value::Null)
+            }
+            Request::SeenPhone { id } => {
+                self.phones.phones.iter_mut().for_each(|phone| phone.new &= phone.id != *id);
                 event = Some(Event::Phones(self.phones.clone()));
                 Ok(Value::Null)
             }

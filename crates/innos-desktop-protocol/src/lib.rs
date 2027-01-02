@@ -306,6 +306,8 @@ pub enum Request {
     /// Starts showing a code to pair a phone with, or stops.
     PairPhone { on: bool },
     ForgetPhone { id: String },
+    /// Notes that the person knows about a phone that was [`Phone::new`].
+    SeenPhone { id: String },
 }
 
 /// Where dragged files were let go of.
@@ -423,6 +425,26 @@ pub enum CompanionRequest {
     Copy { text: String },
     /// Answers with the text that was copied last, or null if that wasn't text or was a password.
     Copied,
+    /// Adds this computer to the person's innaticalID. Answers with an [`AccountPhones`], or null if they
+    /// aren't signed in to one.
+    Account {
+        key: String,
+        name: String,
+        /// Whether to ask innatical again, rather than use an answer from the last hour.
+        now: bool,
+    },
+}
+
+/// The phones signed in to the same innaticalID as this computer.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct AccountPhones {
+    pub phones: Vec<AccountPhone>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct AccountPhone {
+    pub key: String,
+    pub name: String,
 }
 
 /// What the compositor tells `innos-companion`.
@@ -436,6 +458,7 @@ pub enum CompanionEvent {
     Locked { locked: bool },
     Pair { on: bool },
     Forget { id: String },
+    Seen { id: String },
 }
 
 /// The phones paired with this computer.
@@ -452,6 +475,9 @@ pub struct Phone {
     pub id: String,
     pub name: String,
     pub connected: bool,
+    /// Whether it was added by the person's innaticalID, and they haven't been told yet.
+    #[serde(default)]
+    pub new: bool,
 }
 
 /// One of an app's arguments. A file the person opened may be somewhere else for a confined app, so its

@@ -199,7 +199,6 @@ struct Stack {
     page: Option<SharedString>,
     shown: bool,
     scroll: gpui::ScrollHandle,
-    sheet: Option<gpui::ScrollHandle>,
     list: Point<Pixels>,
     lift: Cell<Option<(f32, Instant)>>,
     tools: Tools,
@@ -408,15 +407,9 @@ pub(crate) fn to_top(owner: EntityId, cx: &App) {
     }
 }
 
-/// Has [`scroll`] give how the app's sheet scrolls, in windows where it scrolls on its own.
-pub(crate) fn scrolls_in(owner: EntityId, sheet: &gpui::ScrollHandle, cx: &mut App) {
-    cx.default_global::<Stacks>().0.entry(owner).or_default().sheet = Some(sheet.clone());
-}
-
 /// How the window's page scrolls.
 pub(crate) fn scroll(owner: EntityId, cx: &App) -> Option<gpui::ScrollHandle> {
-    let stack = cx.try_global::<Stacks>()?.0.get(&owner)?;
-    Some(stack.sheet.as_ref().filter(|_| !stack.narrow).unwrap_or(&stack.scroll).clone())
+    Some(cx.try_global::<Stacks>()?.0.get(&owner)?.scroll.clone())
 }
 
 pub(crate) fn forget(owner: EntityId, cx: &mut App) {
@@ -462,6 +455,14 @@ fn mark(owner: EntityId, lined: Option<SharedString>) -> impl IntoElement {
     )
     .absolute()
     .size_0()
+}
+
+/// Says the window has stopped showing its sidebar.
+pub(crate) fn alone(owner: EntityId, window: &Window, cx: &mut App) {
+    let stack = cx.default_global::<Stacks>().0.entry(owner).or_default();
+    if std::mem::take(&mut stack.beside) {
+        window.on_next_frame(|window, _| window.refresh());
+    }
 }
 
 /// Whether the window is too narrow for its sidebar and page to be side by side.
@@ -635,6 +636,18 @@ pub(crate) fn back_button(theme: &Theme) -> Stateful<gpui::Div> {
                         .group_hover("back", move |s| s.text_color(ink)),
                 ),
         )
+}
+
+/// A [`heading`] with a [`back_button`] before it.
+pub(crate) fn headed(back: Option<Stateful<gpui::Div>>, heading: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap(px(10.))
+        .children(back)
+        .child(div().flex_1().min_w_0().child(heading))
+        .into_any_element()
 }
 
 /// A page's title and controls, for the part of the window's bar that's over the page.

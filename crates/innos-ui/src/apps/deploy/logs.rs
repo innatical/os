@@ -351,11 +351,65 @@ impl Logs {
         self._poll = Self::poll(cx);
     }
 
-    fn expand(&mut self, full: bool, cx: &mut Context<Self>) {
+    pub fn expand(&mut self, full: bool, cx: &mut Context<Self>) {
         self.full = full;
         self.latest(cx);
         sidebar::to_top(self.owner, cx);
         cx.notify();
+        gpui::App::notify(cx, self.owner);
+    }
+
+    pub fn title(&self) -> String {
+        format!("{} logs", self.item.label())
+    }
+
+    fn filtered(&self, cx: &gpui::App) -> bool {
+        let words = !Terms::new(self.filter.read(cx).value()).is_empty();
+        words || self.level.is_some() || !self.server.is_empty() || !self.part.is_empty()
+    }
+
+    /// How much is showing, whether it's live, and the buttons beside the title.
+    pub fn actions(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (count, total) = (self.shown.len(), self.book.lines.len());
+        let amount = if self.filtered(cx) {
+            format!("{count} of {total} lines")
+        } else if self.span != Span::Latest && total >= KEEP {
+            format!("The newest {total} lines")
+        } else {
+            String::new()
+        };
+        let up = self.item.servers.iter().any(|s| s.up);
+        let live = up && self.list.is_following_tail() && self.loaded && self.failed.is_none();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_size(px(14.)).text_color(theme.mist).child(amount))
+            .when(live, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .ml_2()
+                        .mr_1()
+                        .text_size(px(14.))
+                        .text_color(theme.mist)
+                        .child(dot(Color::hex(GREEN)))
+                        .child("Live"),
+                )
+            })
+            .child(
+                icon_button("copy-logs", if self.copied { "check" } else { "copy" }, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+            )
+            .when(!self.full, |el| {
+                el.child(
+                    icon_button("expand-logs", "expand", theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.expand(true, cx))),
+                )
+            })
+            .into_any_element()
     }
 
     fn picker(
@@ -516,7 +570,7 @@ impl Logs {
             return (self.shown.len() as f32 * ROW + PAD * 2.).clamp(160., 440.);
         }
         let page = sidebar::scroll(self.owner, cx).map_or(0., |s| f32::from(s.bounds().size.height));
-        let above = if sidebar::stacked(self.owner, cx) { crate::wm::BAR + 132. } else { 168. };
+        let above = if sidebar::stacked(self.owner, cx) { crate::wm::BAR + 132. } else { crate::wm::BAR + 72. };
         (page - above - if self.width.get() < 780. { 44. } else { 0. }).max(320.)
     }
 }
@@ -559,7 +613,7 @@ fn row(index: usize, shown: &Rc<Vec<Rc<Line>>>, columns: &Columns, terms: &Terms
         Some(Severity::Warn) => Some(Level::Warn),
         _ => None,
     };
-    let hover = theme.hover;
+    let hover = theme.card_hover;
     let (one, all) = (line.clone(), shown.clone());
     div()
         .id(index)
@@ -611,45 +665,11 @@ impl Render for Logs {
         let servers = self.servers();
         let up = self.item.servers.iter().any(|s| s.up);
         let terms = Terms::new(self.filter.read(cx).value());
-        let filtered = !terms.is_empty() || self.level.is_some() || !self.server.is_empty() || !self.part.is_empty();
+        let filtered = self.filtered(cx);
         let following = self.list.is_following_tail();
-        let (count, total) = (self.shown.len(), self.book.lines.len());
-        let amount = if filtered {
-            format!("{count} of {total} lines")
-        } else if self.span != Span::Latest && total >= KEEP {
-            format!("The newest {total} lines")
-        } else {
-            String::new()
-        };
-        let state = (up && following && self.loaded && self.failed.is_none()).then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(14.))
-                .text_color(theme.mist)
-                .child(dot(Color::hex(GREEN)))
-                .child("Live")
-        });
-        let full = self.full;
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(div().text_size(px(14.)).text_color(theme.mist).child(amount))
-            .children(state.map(|state| state.ml_2().mr_1()))
-            .child(
-                icon_button("copy-logs", if self.copied { "check" } else { "copy" }, &theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
-            )
-            .when(!full, |el| {
-                el.child(
-                    icon_button("expand-logs", "expand", &theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.expand(true, cx))),
-                )
-            })
-            .into_any_element();
-        let title = if full {
+        let count = self.shown.len();
+        let barred = self.full && sidebar::line(self.owner, cx).is_some();
+        let title = (!barred).then(|| if self.full {
             div()
                 .flex()
                 .items_center()
@@ -667,13 +687,13 @@ impl Render for Logs {
                         .font_family(DISPLAY)
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_size(px(24.))
-                        .child(format!("{} logs", self.item.label())),
+                        .child(self.title()),
                 )
-                .child(actions)
+                .child(self.actions(&theme, cx))
                 .into_any_element()
         } else {
-            heading("Logs", Some(actions)).into_any_element()
-        };
+            heading("Logs", Some(self.actions(&theme, cx))).into_any_element()
+        });
         let sent = self.live.read(cx).view.as_ref().and_then(|v| v.logs.as_ref()?.to.clone());
 
         let wide = self.width.get() >= 620.;
@@ -739,7 +759,7 @@ impl Render for Logs {
             .flex_col()
             .gap_3()
             .child(self.width.probe(cx.entity_id()))
-            .child(title)
+            .children(title)
             .child(self.controls(&servers, &theme, cx))
             .children(self.failed.as_ref().filter(|_| count > 0).map(|error| {
                 hint(format!("Some lines are missing: {}", error_text(error)), &theme)
@@ -752,8 +772,7 @@ impl Render for Logs {
                     .h(px(self.height(cx)))
                     .py(px(PAD))
                     .rounded_2xl()
-                    .border_1()
-                    .border_color(theme.foreground.alpha(0.1))
+                    .bg(theme.card)
                     .overflow_hidden()
                     .child(content)
                     .children(jump),

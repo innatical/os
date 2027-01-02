@@ -28,7 +28,7 @@ use crate::{
 
 const RECENT: usize = 8;
 /// The space around the page, besides the sidebar.
-const AROUND: f32 = 64.;
+const AROUND: f32 = sidebar::GAP * 2. + sidebar::APART;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -365,7 +365,7 @@ impl Pages {
                 .child(cell(56.).text_right().child("Copies"))
                 .when(!narrow, |el| el.child(cell(130.).pl_4().child("Environments"))),
         );
-        let hover = theme.hover;
+        let hover = theme.card_hover;
         let found = families(view);
         let count = found.len();
         for (index, family) in found.into_iter().enumerate() {
@@ -680,12 +680,9 @@ impl Pages {
         div()
             .flex()
             .flex_col()
-            .gap_8()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_4()
+            .gap_4()
+            .child(list(theme).child(
+                row(true, theme)
                     .child(about("Approve each commit", "New commits wait on Overview."))
                     .child(switch("approve-switch", approve, self.pending, theme).when(!self.pending, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
@@ -694,11 +691,7 @@ impl Pages {
                     })),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_4()
+                row(false, theme)
                     .child(about(
                         "Stop deploying",
                         "Services keep running without the cluster looking after them.",
@@ -719,7 +712,7 @@ impl Pages {
                             });
                         },
                     )),
-            )
+            ))
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .into_any_element()
     }
@@ -732,7 +725,7 @@ pub fn recent<'a>(
     go: &Go,
     theme: &Theme,
 ) -> AnyElement {
-    let hover = theme.hover;
+    let hover = theme.card_hover;
     let mut rows = list(theme).overflow_hidden().text_size(px(14.));
     let mut history = history.into_iter().enumerate().peekable();
     while let Some((index, release)) = history.next() {

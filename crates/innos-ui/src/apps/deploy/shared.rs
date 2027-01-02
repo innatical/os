@@ -606,25 +606,16 @@ pub fn confirm(
 }
 
 pub fn card(theme: &Theme) -> gpui::Div {
-    div()
-        .rounded_2xl()
-        .p_4()
-        .border_1()
-        .border_color(theme.foreground.alpha(0.1))
+    div().rounded_2xl().p_4().bg(theme.card)
 }
 
 pub fn list(theme: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .rounded_2xl()
-        .border_1()
-        .border_color(theme.foreground.alpha(0.1))
+    div().flex().flex_col().rounded_2xl().bg(theme.card)
 }
 
 /// Rounds a row that lights up to fit the ends of its [`list`], which doesn't clip its corners.
 pub fn fitted<E: Styled + FluentBuilder>(row: E, first: bool, last: bool) -> E {
-    row.when(first, |el| el.rounded_t(px(15.))).when(last, |el| el.rounded_b(px(15.)))
+    row.when(first, |el| el.rounded_t_2xl()).when(last, |el| el.rounded_b_2xl())
 }
 
 pub fn row(first: bool, theme: &Theme) -> gpui::Div {
@@ -850,6 +841,10 @@ impl<T: Shown> Kept<T> {
         }
         page.update(cx, |page, cx| page.show(true, cx));
         page
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Entity<T>> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, page)| page)
     }
 
     pub fn leave(&self, cx: &mut App) {

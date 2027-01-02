@@ -571,7 +571,7 @@ impl SecretsPage {
         list(theme)
             .text_size(px(14.))
             .children(rows.into_iter().enumerate().map(|(index, (name, count, missing, route))| {
-                let (go, hover) = (self.go.clone(), theme.hover);
+                let (go, hover) = (self.go.clone(), theme.card_hover);
                 fitted(div(), index == 0, index == last)
                     .id(("vault", index))
                     .flex()

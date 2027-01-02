@@ -180,17 +180,6 @@ pub fn open(cx: &mut App) -> (AnyView, AnyView) {
     (store.into(), search.into())
 }
 
-fn headed(back: Option<gpui::Stateful<gpui::Div>>, heading: AnyElement) -> AnyElement {
-    div()
-        .flex()
-        .w_full()
-        .items_center()
-        .gap(px(10.))
-        .children(back)
-        .child(div().flex_1().min_w_0().child(heading))
-        .into_any_element()
-}
-
 struct SearchBar {
     store: Entity<Store>,
     linux: Entity<linux::LinuxApps>,
@@ -310,7 +299,7 @@ impl Store {
         let back = self.detail.is_some().then(|| {
             sidebar::back_button(&theme).on_click(cx.listener(|this, _, _, cx| this.leave(cx)))
         });
-        headed(back, sidebar::heading(self.list_title(cx), None, None, &theme))
+        sidebar::headed(back, sidebar::heading(self.list_title(cx), None, None, &theme))
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {

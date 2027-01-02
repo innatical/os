@@ -16,11 +16,11 @@ use super::{
     shared::{
         AMBER, Busy, Container, Done, GREEN, Level, Live, RESTING, Shown, ago, amber_text, dot, families, fitted, gather,
         glyph, health, heading, hint, last_good, level_dot, level_text, list, members, red_text, release_mark,
-        releases, short_name, since, tag, ticks, title, took, touches, totals, trouble, version, worst,
+        releases, short_name, since, tag, ticks, took, touches, totals, trouble, version, worst,
     },
 };
 use crate::{
-    DISPLAY, MONO,
+    MONO,
     apps::sidebar,
     color::Color,
     format::bytes,
@@ -34,8 +34,8 @@ use crate::{
 };
 
 const DEPLOYS: usize = 6;
-/// The sheet's padding, the gap beside the sidebar and the map's own padding.
-const AROUND: f32 = 110.;
+/// The space around the sidebar and the page, and the map's own padding.
+const AROUND: f32 = sidebar::GAP * 2. + sidebar::APART + 40.;
 
 /// What one environment of a project runs, and everything to do with it.
 pub struct ProjectPage {
@@ -170,9 +170,13 @@ impl ProjectPage {
         self.act(cx, async move |api| api.rollback_deploy(id).await.map(Done::View));
     }
 
-    fn header(&self, view: &Deployment, items: &[&DeployedItem], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the window's bar has room for [`Self::tools`] beside the project's name.
+    pub fn roomy(&self, cx: &gpui::App) -> bool {
+        sidebar::line(self.owner, cx).is_some_and(|line| sidebar::window_width(self.owner, cx) - line >= 620.)
+    }
+
+    fn header(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let family = families(view).into_iter().find(|f| f.has(&self.name));
-        let name = family.as_ref().map_or(self.name.as_str(), |f| f.name.as_str());
         let environments = family.as_ref().map(|f| f.environments.as_slice()).unwrap_or_default();
         let switch = (environments.len() > 1).then(|| {
             segments(theme).children(environments.iter().map(|(label, project)| {
@@ -187,6 +191,14 @@ impl ProjectPage {
                     .on_click(move |_, _, cx| go(Route::Project(target.clone()), cx))
             }))
         });
+        let tools = (!self.roomy(cx)).then(|| self.tools(view, theme, cx));
+        (switch.is_some() || tools.is_some()).then(|| {
+            div().flex().flex_wrap().items_center().gap_3().children(switch).child(div().flex_1()).children(tools).into_any_element()
+        })
+    }
+
+    pub fn tools(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let items = members(view, &self.name);
         let domain = view
             .traffic
             .domains
@@ -203,21 +215,7 @@ impl ProjectPage {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_3()
-            .when(!sidebar::stacked(self.owner, cx), |el| {
-                el.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(DISPLAY)
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_size(px(30.))
-                        .line_height(px(38.))
-                        .child(title(name, view)),
-                )
-            })
-            .children(switch)
-            .child(div().flex_1())
+            .gap_2()
             .child({
                 let (go, project) = (self.go.clone(), self.name.clone());
                 let (count, missing) = secrets::counts(&self.name, &view.vaults);
@@ -494,7 +492,7 @@ impl ProjectPage {
                 .when(wide, |el| el.child(cell(52.).text_right().child("CPU")))
                 .when(!narrow, |el| el.child(cell(72.).text_right().child("Memory"))),
         );
-        let hover = theme.hover;
+        let hover = theme.card_hover;
         for (index, item) in items.iter().enumerate() {
             let level = health(item, view).0;
             let sum = totals(self.stats.get(&item.name).into_iter().flatten());
@@ -565,7 +563,7 @@ impl ProjectPage {
         for (index, release) in history.iter().take(shown).enumerate() {
             let id = release.id;
             let open = self.open == Some(id);
-            let hover = theme.hover;
+            let hover = theme.card_hover;
             let head = fitted(div(), index == 0, index + 1 == shown && !open)
                 .id(SharedString::from(format!("deploy-{id}")))
                 .flex()
@@ -644,7 +642,7 @@ impl ProjectPage {
     }
 
     fn domains(&self, view: &Deployment, items: &[&DeployedItem], theme: &Theme) -> Option<AnyElement> {
-        let hover = theme.hover;
+        let hover = theme.card_hover;
         let found: Vec<_> = view
             .traffic
             .domains
@@ -877,7 +875,7 @@ impl Render for ProjectPage {
             .flex()
             .flex_col()
             .gap_6()
-            .child(self.header(&view, &items, &theme, cx))
+            .children(self.header(&view, &theme, cx))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .children(self.troubles(&view, &items, &history, &theme, cx))
             .child(self.services(&view, &items, opened, &theme, cx))

@@ -458,7 +458,7 @@ impl LinuxApps {
             let title = back.title(self.discover(cx));
             let button = sidebar::back_button(theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.go(back.clone(), cx)));
-            return super::headed(Some(button), sidebar::heading(title, None, None, theme));
+            return sidebar::headed(Some(button), sidebar::heading(title, None, None, theme));
         }
         let any = self.page == Page::Library && installed::apps(cx).iter().any(|a| a.busy.as_ref().is_none_or(|b| b.action != "install"));
         let check = any.then(|| self.check_button(theme, cx));

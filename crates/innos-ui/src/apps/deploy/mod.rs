@@ -20,11 +20,8 @@ use gpui::{
 };
 
 use crate::{
-    DISPLAY, MONO,
-    apps::{
-        sidebar::{self, nav_item, split},
-        vault::{self, Content, Scrolls},
-    },
+    MONO,
+    apps::sidebar::{self, nav_item, split_with},
     dialog,
     errors::error_text,
     parts::{pending, problem, segment, segments},
@@ -35,6 +32,7 @@ use crate::{
 
 use database::DatabasePage;
 use item::ItemPage;
+use logs::Logs;
 use pages::{Page, Pages};
 use project::ProjectPage;
 use secrets::SecretsPage;
@@ -408,8 +406,6 @@ pub struct Deploy {
     /// A deploy to open once its project is on screen.
     reveal: Option<i64>,
     find: Entity<TextInput>,
-    scrolls: Scrolls,
-    found: Scrolls,
 }
 
 impl Deploy {
@@ -435,17 +431,14 @@ impl Deploy {
         let this = cx.entity().downgrade();
         find.update(cx, |f, _| {
             f.on_change(move |_, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.found.to_top();
+                let _ = this.update(cx, |_, cx| {
+                    sidebar::to_top(cx.entity_id(), cx);
                     cx.notify();
                 });
             })
         });
-        let scrolls = Scrolls::default();
-        sidebar::scrolls_in(owner, &scrolls.page, cx);
+        sidebar::searches(owner, cx);
         Self {
-            scrolls,
-            found: Scrolls::default(),
             live,
             route: Route::Overview,
             pages,
@@ -466,6 +459,22 @@ impl Deploy {
         })
     }
 
+    fn name_of(&self, route: &Route, cx: &App) -> String {
+        match route {
+            Route::Overview | Route::Release(..) => "Overview".to_owned(),
+            Route::New => "New project".to_owned(),
+            Route::Traffic => "Traffic".to_owned(),
+            Route::Source => "Source".to_owned(),
+            Route::Secrets | Route::Vault(_) => "Secrets".to_owned(),
+            Route::Settings => "Settings".to_owned(),
+            Route::Item(name) => name.clone(),
+            Route::Shared => "Shared".to_owned(),
+            Route::Project(project) => {
+                self.live.read(cx).view.as_ref().map_or_else(|| project.clone(), |view| title(project, view))
+            }
+        }
+    }
+
     fn go(&mut self, route: Route, cx: &mut Context<Self>) {
         let route = match route {
             Route::Release(project, id) => {
@@ -474,21 +483,7 @@ impl Deploy {
             }
             route => route,
         };
-        let title = match &route {
-            Route::Overview | Route::Release(..) => "Overview".to_owned(),
-            Route::New => "New project".to_owned(),
-            Route::Traffic => "Traffic".to_owned(),
-            Route::Source => "Source".to_owned(),
-            Route::Secrets => "Secrets".to_owned(),
-            Route::Settings => "Settings".to_owned(),
-            Route::Item(name) => name.clone(),
-            Route::Vault(_) => "Secrets".to_owned(),
-            Route::Shared => "Shared".to_owned(),
-            Route::Project(project) => {
-                self.live.read(cx).view.as_ref().map_or_else(|| project.clone(), |view| title(project, view))
-            }
-        };
-        sidebar::show(cx.entity_id(), title, cx);
+        sidebar::show(cx.entity_id(), self.name_of(&route, cx), cx);
         self.find.update(cx, |find, cx| find.set_value("", cx));
         if self.route != route {
             self.items.leave(cx);
@@ -799,9 +794,6 @@ impl Deploy {
             .gap_6()
             .w_full()
             .max_w(px(560.))
-            .mx_auto()
-            .py_6()
-            .child(div().font_family(DISPLAY).font_weight(FontWeight::EXTRA_BOLD).text_size(px(30.)).child("New project"))
             .when(!trusts, |el| {
                 el.child(snippet("copy-trust", "Trust your GitHub account in the cluster's file", trust))
             })
@@ -810,46 +802,78 @@ impl Deploy {
             .into_any_element()
     }
 
-    /// The search field and New project button, for the window's header.
+    /// The logs filling the open page, if they are.
+    fn full_logs(&self, cx: &App) -> Option<Entity<Logs>> {
+        let Route::Item(name) = &self.route else { return None };
+        let logs = match self.items.get(name) {
+            Some(page) => page.read(cx).logs.clone(),
+            None => self.databases.get(name)?.read(cx).logs.clone(),
+        };
+        logs.read(cx).full.then_some(logs)
+    }
+
+    /// What the page is called, with the way back and what can be done to all of it.
+    fn heading(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if !self.find.read(cx).value().trim().is_empty() {
+            return sidebar::heading("Search", None, None, theme);
+        }
+        if let Some(logs) = self.full_logs(cx) {
+            let tools = logs.update(cx, |logs, cx| logs.actions(theme, cx));
+            let name = logs.read(cx).title();
+            let back = sidebar::back_button(theme)
+                .on_click(move |_, _, cx| logs.update(cx, |logs, cx| logs.expand(false, cx)));
+            return sidebar::headed(Some(back), sidebar::heading(name, None, Some(tools), theme));
+        }
+        if let Some((back, name)) = self.back(view) {
+            let button = sidebar::back_button(theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.go(back.clone(), cx)));
+            return sidebar::headed(Some(button), sidebar::heading(name, None, None, theme));
+        }
+        let (name, tools) = match &self.route {
+            Route::Project(project) => {
+                let family = families(view).into_iter().find(|f| f.has(project));
+                let page = self.projects.get(project).filter(|page| page.read(cx).roomy(cx)).cloned();
+                let tools = page.map(|page| page.update(cx, |page, cx| page.tools(view, theme, cx)));
+                (title(family.as_ref().map_or(project, |f| &f.name), view), tools)
+            }
+            route => (self.name_of(route, cx), None),
+        };
+        sidebar::heading(name, None, tools, theme)
+    }
+
+    /// The page's heading and the search field, for the window's header.
     fn bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity_id();
-        let ready = self.live.read(cx).view.as_ref().is_some_and(|v| v.source.is_some());
-        if !ready || sidebar::listing(owner, cx) {
+        let view = self.live.read(cx).view.clone().filter(|v| v.source.is_some());
+        let Some(view) = view.filter(|_| !sidebar::listing(owner, cx)) else {
             return div().into_any_element();
-        }
+        };
         let theme = *cx.global::<Theme>();
-        let narrow = sidebar::stacked(owner, cx);
         let filtering = !self.find.read(cx).value().trim().is_empty();
         let deploys = crate::launch::may("deploy", cx);
         let field = sidebar::search_field(owner, &self.find, filtering, if deploys { 44. } else { 0. }, 0., cx);
-        let wide = if narrow { field.width } else { (sidebar::window_width(owner, cx) - 560.).clamp(120., 420.) };
         let search = div()
             .relative()
             .flex_none()
-            .w(px(wide))
+            .w(px(field.width))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if this.find.focus_handle(cx).is_focused(window) {
                     window.blur(cx);
                 }
             }))
             .child(sidebar::search_box(owner, &self.find, &field, window, cx));
-        let new = deploys.then(|| {
-            button("new-project", "", Variant::Outline, Size::Default, &theme)
-                .when(narrow, |el| el.w(px(36.)).px_0())
-                .child(icon("plus").size(px(12.)).text_color(theme.foreground))
-                .when(!narrow, |el| el.child("New project"))
-                .on_click(cx.listener(|this, _, _, cx| this.go(Route::New, cx)))
-        });
-        let row = div().relative().flex().w_full().items_center();
-        if narrow {
-            row.justify_end().gap_2().child(search).children(new).into_any_element()
-        } else {
-            row.justify_center()
-                .pl(px(12.))
-                .child(search)
-                .children(new.map(|new| div().absolute().right_0().child(new)))
-                .into_any_element()
+        if sidebar::stacked(owner, cx) {
+            let new = deploys.then(|| {
+                button("new-project", "", Variant::Outline, Size::Default, &theme)
+                    .w(px(36.))
+                    .px_0()
+                    .child(icon("plus").size(px(12.)).text_color(theme.foreground))
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Route::New, cx)))
+            });
+            return div().flex().w_full().items_center().justify_end().gap_2().child(search).children(new).into_any_element();
         }
+        let heading = self.heading(&view, &theme, cx);
+        sidebar::search_bar(owner, || heading, search.into_any_element(), cx).into_any_element()
     }
 
     fn body(&mut self, view: &Deployment, cx: &mut Context<Self>) -> AnyView {
@@ -909,7 +933,7 @@ impl Deploy {
     }
 
     /// The way back from a service or a project's secrets to the project, and from the shared ones to all of them.
-    fn crumb(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn back(&self, view: &Deployment) -> Option<(Route, String)> {
         let back = match &self.route {
             Route::Item(name) => Route::Project(project_of(view.items.iter().find(|i| &i.name == name)?).to_owned()),
             Route::Vault(project) => Route::Project(project.clone()),
@@ -920,6 +944,12 @@ impl Deploy {
             Route::Project(project) => title(project, view),
             _ => "Secrets".into(),
         };
+        Some((back, name))
+    }
+
+    /// The way back in a narrow window, whose bar has no room for it.
+    fn crumb(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (back, name) = self.back(view)?;
         Some(
             div()
                 .flex()
@@ -937,7 +967,7 @@ impl Deploy {
     }
 }
 
-/// Deploy, and the search field and New project button for its window's bar.
+/// Deploy, and its page's heading and the search field for its window's bar.
 pub fn open(cx: &mut App) -> (AnyView, AnyView) {
     let deploy = cx.new(Deploy::new);
     let bar = cx.new(|cx| {
@@ -959,8 +989,9 @@ impl Render for Bar {
 }
 
 impl Render for Deploy {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        let owner = cx.entity_id();
         let live = self.live.read(cx);
         let (view, error) = (live.view.clone(), live.error.clone());
         if error.as_ref().is_some_and(|e| e.code == "no_cluster") {
@@ -973,25 +1004,33 @@ impl Render for Deploy {
             };
         };
         if view.source.is_none() {
+            sidebar::alone(owner, window, cx);
             return self.start(&theme, cx);
         }
         let nav = self.sidebar(&view, &theme, cx);
         let needle = self.find.read(cx).value().trim().to_lowercase();
-        let scrolls = if needle.is_empty() { &self.scrolls } else { &self.found }.clone();
         let body = if !needle.is_empty() {
             self.found(&needle, &view, &theme, cx)
         } else if self.route == Route::New {
             self.adding(&view, &theme, cx)
         } else {
-            let crumb = self.crumb(&view, &theme, cx);
-            div().flex().flex_col().flex_grow(1.).children(crumb).child(self.body(&view, cx)).into_any_element()
+            let narrow = sidebar::stacked(owner, cx);
+            let crumb = narrow.then(|| self.crumb(&view, &theme, cx)).flatten();
+            let below = !narrow && self.back(&view).is_some() && self.full_logs(cx).is_none();
+            div()
+                .flex()
+                .flex_col()
+                .flex_grow(1.)
+                .when(below, |el| el.pt_4())
+                .children(crumb)
+                .child(self.body(&view, cx))
+                .into_any_element()
         };
-        let body = vault::page(cx.entity_id(), None, None, Content::Page(body), &scrolls, &theme, cx);
         div()
             .flex()
             .flex_col()
             .flex_grow(1.)
-            .child(split(cx.entity_id(), "deploy", nav, body, &theme, cx))
+            .child(split_with(owner, "deploy", nav, body, false, &theme, cx))
             .into_any_element()
     }
 }

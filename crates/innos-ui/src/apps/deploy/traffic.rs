@@ -351,7 +351,7 @@ impl TrafficPage {
 
     /// A row that opens `service`.
     fn opens(&self, id: String, first: bool, last: bool, service: &str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-        let (go, app, hover) = (self.go.clone(), service.to_owned(), theme.hover);
+        let (go, app, hover) = (self.go.clone(), service.to_owned(), theme.card_hover);
         fitted(div(), first, last)
             .id(SharedString::from(id))
             .flex()
@@ -426,8 +426,7 @@ impl TrafficPage {
                         .gap_3()
                         .p_4()
                         .rounded_2xl()
-                        .border_1()
-                        .border_color(theme.foreground.alpha(0.1))
+                        .bg(theme.card)
                         .child(
                             div()
                                 .flex()

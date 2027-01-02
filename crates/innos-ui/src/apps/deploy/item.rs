@@ -158,7 +158,7 @@ pub struct ItemPage {
     samples: HashMap<String, Vec<f64>>,
     loaded: bool,
     shown: bool,
-    logs: Entity<Logs>,
+    pub logs: Entity<Logs>,
     secrets: Entity<ServiceSecrets>,
     pending: bool,
     problem: Option<SharedString>,

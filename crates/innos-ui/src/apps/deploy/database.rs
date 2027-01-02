@@ -147,7 +147,7 @@ pub struct DatabasePage {
     last: Option<(f64, u64)>,
     loaded: bool,
     shown: bool,
-    logs: Entity<Logs>,
+    pub logs: Entity<Logs>,
     copied: bool,
     inside: Entity<TextInput>,
     table_filter: Entity<TextInput>,
@@ -650,8 +650,7 @@ impl DatabasePage {
             .grid()
             .grid_cols(4)
             .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1));
+            .bg(theme.card);
         for (i, (label, value, detail, spark)) in tiles.into_iter().enumerate() {
             grid = grid.child(
                 div()
@@ -1240,8 +1239,7 @@ impl DatabasePage {
             .flex()
             .text_size(px(14.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.mist)
-            .bg(theme.panel);
+            .text_color(theme.mist);
         for column in &answer.columns {
             header = header.child(
                 div()
@@ -1258,8 +1256,7 @@ impl DatabasePage {
             .max_h(px(448.))
             .overflow_scroll()
             .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1))
+            .bg(theme.card)
             .child(header);
         for values in &answer.rows {
             let mut line = div()
@@ -1416,8 +1413,7 @@ impl DatabasePage {
         let ready = !self.running && !self.query.read(cx).value().trim().is_empty();
         let editor = div()
             .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1))
+            .bg(theme.card)
             .overflow_hidden()
             .child(div().p_2().child(self.query.clone()))
             .child(
@@ -1484,7 +1480,7 @@ impl DatabasePage {
                 section = section.child(hint("No keys match.", theme))
             }
             Some(Ok(keys)) => {
-                let hover = theme.hover;
+                let hover = theme.card_hover;
                 let mut rows = list(theme);
                 for (i, key) in keys.iter().enumerate() {
                     let kind = key.kind.clone().unwrap_or_default();
@@ -1551,8 +1547,7 @@ impl DatabasePage {
         let ready = !self.running && !self.query.read(cx).value().trim().is_empty();
         let console = div()
             .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1))
+            .bg(theme.card)
             .overflow_hidden()
             .child(div().p_2().child(self.query.clone()))
             .child(
@@ -1721,8 +1716,7 @@ impl DatabasePage {
             .gap_4()
             .p_4()
             .rounded_2xl()
-            .border_1()
-            .border_color(theme.foreground.alpha(0.1))
+            .bg(theme.card)
             .child(
                 div()
                     .flex()

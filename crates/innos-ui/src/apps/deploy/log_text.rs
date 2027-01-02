@@ -142,10 +142,10 @@ impl Look {
             self.back.map(|back| back.color(theme)),
         );
         if self.inverse {
-            (ink, back) = (Some(back.unwrap_or(theme.sheet)), Some(ink.unwrap_or(theme.foreground)));
+            (ink, back) = (Some(back.unwrap_or(theme.card_surface)), Some(ink.unwrap_or(theme.foreground)));
         }
         if self.dim {
-            ink = Some(ink.unwrap_or(theme.foreground).mix_oklab(60., back.unwrap_or(theme.sheet)));
+            ink = Some(ink.unwrap_or(theme.foreground).mix_oklab(60., back.unwrap_or(theme.card_surface)));
         }
         HighlightStyle {
             color: ink.map(Into::into),

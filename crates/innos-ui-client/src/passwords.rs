@@ -144,7 +144,7 @@ impl Kind {
         match self {
             Kind::Login => "Login",
             Kind::Card => "Card",
-            Kind::Note => "Secure note",
+            Kind::Note => "Note",
             Kind::SshKey => "SSH key",
             Kind::ApiKey => "API key",
             Kind::Identity => "Identity",

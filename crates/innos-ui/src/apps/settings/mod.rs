@@ -429,7 +429,8 @@ impl Settings {
 
     fn cloud_link(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.cloud_link.is_none() {
-            let link = cx.new(cloud_link::CloudLink::new);
+            let set_up_with_cloud = !self.local();
+            let link = cx.new(|cx| cloud_link::CloudLink::new(set_up_with_cloud, cx));
             cx.subscribe(&link, |this, _, _: &cloud_link::Confirmed, cx| this.load_innatical_id(cx))
                 .detach();
             self.cloud_link = Some(link);
@@ -566,6 +567,7 @@ impl Settings {
             div().flex().gap_2().child(unlink).child(out),
             theme,
         ))
+        .child(self.cloud_link(cx))
         .into_any_element()
     }
 }

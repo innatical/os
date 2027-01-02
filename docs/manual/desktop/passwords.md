@@ -12,7 +12,9 @@ Choose **Personal** in the sidebar and add an item. For one-time codes, paste th
 
 ![Adding a login, with fields for its title, username, password and one-time code](../images/desktop-login.webp)
 
-When you change a password, the item keeps the old ones in case you need them.
+Click a value to copy it. When you change a password, the item keeps the old ones in case you need them.
+
+Logins with an easy or reused password have a warning next to them. Choose **to change** at the top to see only those.
 
 ## Sharing
 

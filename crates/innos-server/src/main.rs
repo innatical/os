@@ -38,15 +38,23 @@ async fn run(args: Vec<String>) -> Result<(), Failure> {
     }
     match commands::parse(args)? {
         (Command::Serve, config) => serve(config).await,
-        (Command::Run(command), config) if command == "use-cloud" => use_cloud(&config).await,
+        (Command::Cloud(true), config) => cloud_on(&config).await,
+        (Command::Cloud(false), config) => commands::cloud_off(&config).await,
         (Command::Run(command), config) => commands::run(&command, &config).await,
         (Command::Join(token), config) => join(&config, &token).await,
     }
 }
 
-async fn use_cloud(config: &Config) -> Result<(), Failure> {
+async fn cloud_on(config: &Config) -> Result<(), Failure> {
     let data_dir = config.data_dir.canonicalize()?;
     let store = innos_server::store::open(&data_dir.join("innos.db")).await?;
+    if store.mode().await? == Mode::Local {
+        commands::confirm(
+            "This changes how the server is set up. People will sign in with their innaticalID, \
+             and passwords on this server stop working.\n\
+             To only add access from innaticalCloud, use Settings > innaticalCloud.",
+        )?;
+    }
     if let Some(link) = store.link().await? {
         store.set_mode(Mode::Cloud).await?;
         store.set_access(true).await?;
@@ -299,7 +307,8 @@ async fn serve(config: Config) -> Result<(), Failure> {
                 desktop_local,
                 published.clone(),
             )?;
-            listen(config, &data_dir, &store, setup, service)
+            let tailnet = node.tailscale.snapshot.subscribe();
+            listen(config, &data_dir, &store, setup, service, tailnet)
         },
     )
     .await?;
@@ -313,6 +322,7 @@ fn listen(
     store: &Store,
     setup: axum::Router,
     service: &axum::Router,
+    tailnet: tokio::sync::watch::Receiver<innos_server::tailscale::Snapshot>,
 ) -> Result<Option<Listening>, Failure> {
     let Some(address) = config.listen else {
         return Ok(None);
@@ -326,6 +336,7 @@ fn listen(
         setup,
         dashboard: service.clone(),
         tls: port::local_tls(data_dir)?,
+        tailnet,
     });
     Ok(Some(Box::pin(port.serve(listener))))
 }
@@ -412,6 +423,7 @@ fn hosting(
         setup,
         dashboard: service.clone(),
         tls: port::local_tls(data_dir)?,
+        tailnet: node.tailscale.snapshot.subscribe(),
     });
     tokio::spawn(innos_server::local::serve_tailnet_services(
         innos_server::local::TailnetServices {

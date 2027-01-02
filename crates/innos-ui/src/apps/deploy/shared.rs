@@ -431,6 +431,20 @@ pub fn level_text(level: Level, theme: &Theme) -> Color {
     }
 }
 
+/// How many things need a look, for the right of a sidebar item.
+pub fn badge(count: usize) -> gpui::Div {
+    div()
+        .ml_auto()
+        .flex_none()
+        .px(px(6.))
+        .rounded_full()
+        .bg(Color::hex(AMBER))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(Color::WHITE)
+        .child(count.to_string())
+}
+
 pub fn amber_text(theme: &Theme) -> Color {
     level_text(Level::Warn, theme)
 }

@@ -1322,4 +1322,12 @@ async fn the_tailnet_name_reaches_only_the_dashboard() {
         .ask("adam.tail1.ts.net", "/", &[("cookie", &visit)])
         .await;
     assert_eq!(body(reply).await, "ada@example.com admin");
+
+    world.store.set_access(false).await.unwrap();
+    let reply = world
+        .ask("adam.tail1.ts.net", "/", &[("cookie", &visit)])
+        .await;
+    assert_eq!(body(reply).await, "ada@example.com admin", "turning Cloud access off keeps the tailnet signed in");
+    let reply = world.ask("adam.tail1.ts.net", "/", &html).await;
+    assert!(reply.headers().contains_key(header::LOCATION), "and lets people sign in there");
 }

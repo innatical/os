@@ -1,5 +1,6 @@
 use crate::store::Hosting as _;
 use std::{
+    io::{self, IsTerminal, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
 };
@@ -13,13 +14,14 @@ use innos::{
 
 use crate::port as front;
 
-pub const USAGE: &str = "usage: innos [--config <file>] [setup | fingerprint | use-local | use-cloud | connect-info | join <token> | version]
+pub const USAGE: &str = "usage: innos [--config <file>] [setup | fingerprint | cloud <on | off> | connect-info | join <token> | version]
 
 Without a command, innos runs the server. Use inn for everything else.";
 
 pub enum Command {
     Serve,
     Run(String),
+    Cloud(bool),
     Join(String),
 }
 
@@ -30,8 +32,13 @@ pub fn parse(args: Vec<String>) -> Result<(Command, Config), Failure> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = args.next().ok_or(USAGE)?.into(),
-            "setup" | "setup-code" | "fingerprint" | "use-local" | "use-cloud" | "connect-info" => {
-                command = Command::Run(arg)
+            "setup" | "setup-code" | "fingerprint" | "connect-info" => command = Command::Run(arg),
+            "cloud" => {
+                command = Command::Cloud(match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(USAGE.into()),
+                })
             }
             "join" => command = Command::Join(args.next().ok_or(USAGE)?),
             _ => return Err(USAGE.into()),
@@ -58,23 +65,46 @@ pub async fn run(command: &str, config: &Config) -> Result<(), Failure> {
             });
             println!("{info}");
         }
-        "use-local" => {
-            if !store.has_users().await? {
-                println!("Setup code:  {}", auth::new_setup_code(&data_dir)?);
-            }
-            store.set_mode(Mode::Local).await?;
-            println!("Fingerprint: {}", fingerprint()?);
-            if let Some(listen) = config.listen {
-                println!(
-                    "Open https://<this server>:{} on your network.",
-                    listen.port()
-                );
-            }
-        }
         _ => match auth::setup_code(&data_dir)? {
             Some(code) => println!("{code}"),
             None => return Err("this server is already set up, or has not started yet".into()),
         },
+    }
+    Ok(())
+}
+
+pub async fn cloud_off(config: &Config) -> Result<(), Failure> {
+    let data_dir = config.data_dir.canonicalize()?;
+    let store = crate::store::open(&data_dir.join("innos.db")).await?;
+    if store.mode().await? != Mode::Local {
+        confirm(
+            "This changes how the server is set up. People will sign in with accounts on this \
+             server instead of their innaticalID.\n\
+             To only stop access from innaticalCloud, use Settings > innaticalCloud.",
+        )?;
+    }
+    if !store.has_users().await? {
+        println!("Setup code:  {}", auth::new_setup_code(&data_dir)?);
+    }
+    store.set_mode(Mode::Local).await?;
+    println!("Fingerprint: {}", front::fingerprint(&front::local_certificate(&data_dir)?.0));
+    if let Some(listen) = config.listen {
+        println!("Open https://<this server>:{} on your network.", listen.port());
+    }
+    Ok(())
+}
+
+pub fn confirm(warning: &str) -> Result<(), Failure> {
+    if !io::stdin().is_terminal() {
+        return Err("this has to be confirmed in a terminal".into());
+    }
+    let name = innos::cloud::host_name("server");
+    print!("{warning}\n\nType {name} to continue: ");
+    io::stdout().flush()?;
+    let mut typed = String::new();
+    io::stdin().read_line(&mut typed)?;
+    if typed.trim() != name {
+        return Err("that didn't match, so nothing was changed".into());
     }
     Ok(())
 }

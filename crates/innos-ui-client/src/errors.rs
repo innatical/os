@@ -115,6 +115,9 @@ pub fn message(code: &str) -> Option<&'static str> {
         "yourself" => "You can't change your own access.",
         "owner" => "The owner always stays an admin.",
         "not_linked" => "This server isn't linked to innaticalCloud.",
+        "only_way_in" => {
+            "That would leave no way to sign in. Keep either Tailscale or access from innaticalCloud on."
+        }
         "needs_tailnet_name" => "Open this server at its tailnet name to link your innaticalID.",
         "no_password" => "Set a password first, so you can still sign in after unlinking.",
         "not_signed_in" => "Sign in to innaticalID in Settings first.",

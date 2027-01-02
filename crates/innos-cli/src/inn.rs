@@ -198,10 +198,6 @@ const GROUPS: [(&str, Lines); 6] = [
         &[
             ("setup", "Print the code for setting it up"),
             ("fingerprint", "Print its certificate's fingerprint"),
-            (
-                "use-local, use-cloud",
-                "Use it on your network, or through innaticalCloud",
-            ),
             ("join <token>", "Join a cluster"),
             (
                 "secrets --here",
@@ -250,11 +246,10 @@ pub fn invoked(program: Option<&str>) -> bool {
         .is_some_and(|name| name == "inn")
 }
 
-const ON_MACHINE: [&str; 7] = [
+const ON_MACHINE: [&str; 6] = [
     "setup-code",
     "fingerprint",
-    "use-local",
-    "use-cloud",
+    "cloud",
     "connect-info",
     "join",
     "--config",

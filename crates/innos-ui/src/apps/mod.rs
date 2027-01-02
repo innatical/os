@@ -13,6 +13,7 @@ mod stats;
 #[cfg(feature = "terminal")]
 mod terminal;
 pub(crate) mod store;
+mod vault;
 
 use gpui::{
     AnyView, App, AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div,

@@ -57,7 +57,21 @@ If it's gone for good, remove it in **Settings > Servers** so it no longer count
 
 ## You've locked yourself out
 
-Another admin can add you again. If there isn't one, use ssh. `sudo inn os use-local` lets you reach a server without innaticalCloud.
+Another admin can add you again. If there isn't one, use ssh.
+
+If the server was set up with innaticalCloud and you turned off access from it, this turns access back on:
+
+```sh
+sudo inn os cloud on
+```
+
+If you can't use innaticalCloud at all, this changes the server to its own accounts and passwords:
+
+```sh
+sudo inn os cloud off
+```
+
+Changing how a server was set up is only for getting back in, so it asks you to type the server's name first. Your services and data stay as they are. In a cluster, run it on every server.
 
 ## Telling us
 

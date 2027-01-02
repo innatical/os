@@ -1,6 +1,6 @@
 # Secrets and passwords
 
-The Secrets app has two kinds of vault. If a person types it, use a locked vault. If a program needs it, use a deploy vault.
+The Secrets app has two kinds of vault. If a person types it, use a locked vault, under **Vaults** in the sidebar. If a program needs it, use a deploy vault, under **For services**.
 
 | | Locked vaults | Deploy vaults |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ The keyring locks after 15 minutes without use.
 
 ## Sharing
 
-Make a vault, choose **Locked**, and pick who can open it.
+Make a vault with the + next to **Vaults**, then choose **Manage** to pick who can open it.
 
 If you remove someone, they lose access right away. They may have copied something before that, so change any password that matters.
 
@@ -46,7 +46,7 @@ Set them on the Secrets page in Deploy, or from your computer. A service with a 
 inn os secrets set API_KEY --service api
 ```
 
-To use a deploy vault you made in the Secrets app, write its name first, like `billing/STRIPE_KEY`. The service gets it as `STRIPE_KEY`. Only admins can make deploy vaults, and services can never read locked ones.
+To use a deploy vault you made in the Secrets app, write its name first, like `billing/STRIPE_KEY`. The service gets it as `STRIPE_KEY`. Each secret shows which services use it, and the ones a service still needs are at the top of the list. Only admins can make deploy vaults, and services can never read locked ones.
 
 ### As a file
 

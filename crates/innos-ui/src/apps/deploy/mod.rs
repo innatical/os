@@ -21,7 +21,6 @@ use gpui::{
 use crate::{
     DISPLAY, MONO,
     apps::sidebar::{self, nav_item, split},
-    color::Color,
     dialog,
     errors::error_text,
     parts::{pending, problem, segment, segments},
@@ -36,9 +35,10 @@ use pages::{Page, Pages};
 use project::ProjectPage;
 use secrets::SecretsPage;
 use shared::{
-    AMBER, Family, Kept, Level, Live, Shown, families, heading, health, hint, level_dot, level_text, problems,
+    Family, Kept, Level, Live, Shown, families, heading, health, hint, level_dot, level_text, problems,
     project_of, releases, short_name, since, steps, summary, title,
 };
+pub(super) use shared::{amber_text, badge};
 use traffic::TrafficPage;
 
 const FOUND: usize = 12;
@@ -420,7 +420,7 @@ impl Deploy {
         let owner = cx.entity_id();
         let pages = cx.new(|cx| Pages::new(live.clone(), go, on_git, on_upload, owner, cx));
         let find = cx.new(|cx| {
-            TextInput::new(cx).placeholder("Find a service or commit").leading("magnifying-glass").height(36.).bare()
+            TextInput::new(cx).placeholder("Find a service or commit").leading("magnifying-glass").height(36.)
         });
         let this = cx.entity().downgrade();
         find.update(cx, |f, _| {
@@ -666,19 +666,7 @@ impl Deploy {
             .map(|(route, glyph, name, badge)| {
                 let current = self.route == route;
                 nav_item(cx.entity_id(), name, glyph, current, theme, cx)
-                    .when(badge > 0, |el| {
-                        el.child(
-                            div()
-                                .ml_auto()
-                                .px(px(6.))
-                                .rounded_full()
-                                .bg(Color::hex(AMBER))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Color::WHITE)
-                                .child(badge.to_string()),
-                        )
-                    })
+                    .when(badge > 0, |el| el.child(shared::badge(badge)))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(route.clone(), cx)))
                     .into_any_element()
             })
@@ -814,7 +802,7 @@ impl Deploy {
         let filtering = !self.find.read(cx).value().trim().is_empty();
         let deploys = crate::launch::may("deploy", cx);
         let field = sidebar::search_field(owner, &self.find, filtering, if deploys { 44. } else { 0. }, 0., cx);
-        let wide = if narrow { field.width } else { (sidebar::window_width(owner, cx) - 560.).clamp(120., 300.) };
+        let wide = if narrow { field.width } else { (sidebar::window_width(owner, cx) - 560.).clamp(120., 420.) };
         let search = div()
             .relative()
             .flex_none()
@@ -832,7 +820,16 @@ impl Deploy {
                 .when(!narrow, |el| el.child("New project"))
                 .on_click(cx.listener(|this, _, _, cx| this.go(Route::New, cx)))
         });
-        div().flex().w_full().items_center().justify_end().gap_2().child(search).children(new).into_any_element()
+        let row = div().relative().flex().w_full().items_center();
+        if narrow {
+            row.justify_end().gap_2().child(search).children(new).into_any_element()
+        } else {
+            row.justify_center()
+                .pl(px(12.))
+                .child(search)
+                .children(new.map(|new| div().absolute().right_0().child(new)))
+                .into_any_element()
+        }
     }
 
     fn body(&mut self, view: &Deployment, cx: &mut Context<Self>) -> AnyView {

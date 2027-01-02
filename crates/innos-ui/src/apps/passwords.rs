@@ -1,28 +1,32 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
 
 use api::{
-    passwords::{CloudUnlock, Entry, Field, FieldKind, Kind, KeyringView, LockedVault, Opened, Unlocked},
+    passwords::{CloudUnlock, Entry, Field, FieldKind, Kind, KeyringView, LockedVault, Opened, Unlocked, host},
     seal::{Keys, generate, totp::Totp},
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FontWeight,
+    AnyElement, AppContext, Context, DismissEvent, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
     WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-use super::secrets::{Place, Secrets, Showing};
+use super::{
+    secrets::{Place, Secrets, Showing},
+    sidebar,
+    vault::{self, Clip, Header, Trouble, Value},
+};
 use crate::{
-    MONO,
     color::Color,
     dialog,
     errors::error_text,
     format::day,
-    parts::problem,
+    parts::{link, problem},
     session::Session,
     theme::Theme,
     widgets::{Disable, Size, TextInput, Variant, button, icon, icon_button},
@@ -30,7 +34,6 @@ use crate::{
 
 const IDLE_LOCK: Duration = Duration::from_secs(15 * 60);
 const DESKTOP_IDLE_LOCK: Duration = Duration::from_secs(5 * 60);
-const CLIPBOARD_CLEAR: Duration = Duration::from_secs(60);
 const MIN_PASSWORD: usize = 10;
 
 #[derive(Default)]
@@ -49,7 +52,7 @@ fn unlocked(cx: &gpui::App) -> Option<Unlocked> {
     cx.try_global::<KeyringState>().and_then(|s| s.unlocked.clone())
 }
 
-fn touch(cx: &mut gpui::App) {
+pub fn touch(cx: &mut gpui::App) {
     cx.default_global::<KeyringUse>().0 = Some(Instant::now());
 }
 
@@ -92,23 +95,6 @@ fn text(error: &api::ApiError) -> SharedString {
     }
 }
 
-fn copy_secret(value: String, cx: &mut gpui::App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(CLIPBOARD_CLEAR).await;
-        cx.update(|cx| {
-            let same = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .is_some_and(|text| text == value);
-            if same {
-                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-            }
-        });
-    })
-    .detach();
-}
-
 fn password_problem(password: &str, confirm: &str) -> Option<&'static str> {
     if password.chars().count() < MIN_PASSWORD {
         Some("Use at least 10 characters.")
@@ -128,8 +114,12 @@ pub struct LockedPane {
     search: Entity<TextInput>,
     password: Entity<TextInput>,
     confirm: Entity<TextInput>,
-    expanded: Option<String>,
+    picked: Option<String>,
     revealed: HashSet<String>,
+    /// Whether the list only has logins with a weak or reused password.
+    troubled: bool,
+    /// Whether a one-time code is showing, which changes by itself.
+    counting: Cell<bool>,
     waiting: Option<(Arc<Keys>, CloudUnlock)>,
     pending: bool,
     problem: Option<SharedString>,
@@ -187,8 +177,10 @@ impl LockedPane {
             search,
             password,
             confirm,
-            expanded: None,
+            picked: None,
             revealed: HashSet::new(),
+            troubled: false,
+            counting: Cell::new(false),
             waiting: None,
             pending: false,
             problem: None,
@@ -206,14 +198,26 @@ impl LockedPane {
     }
 
     pub fn select(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.picked = None;
+        self.revealed.clear();
+        self.troubled = false;
         if self.open != name {
             self.open = name.to_owned();
-            self.expanded = None;
-            self.revealed.clear();
             self.problem = None;
             self.open_current(cx);
-            cx.notify();
         }
+        cx.notify();
+    }
+
+    fn pick(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        touch(cx);
+        self.revealed.clear();
+        self.picked = id;
+        let owner = self.secrets.entity_id();
+        if !vault::side_by_side(owner, cx) {
+            sidebar::to_top(owner, cx);
+        }
+        cx.notify();
     }
 
     fn tick(&mut self, seconds: u64, cx: &mut Context<Self>) {
@@ -229,7 +233,7 @@ impl LockedPane {
         if self.waiting.is_some() && seconds.is_multiple_of(2) {
             self.poll_cloud(cx);
         }
-        if self.expanded.is_some() {
+        if self.counting.get() {
             cx.notify();
         }
     }
@@ -351,8 +355,9 @@ impl LockedPane {
         cx.default_global::<KeyringState>().unlocked = None;
         cx.default_global::<KeyringUse>().0 = None;
         self.opened.clear();
-        self.expanded = None;
+        self.picked = None;
         self.revealed.clear();
+        self.troubled = false;
         cx.notify();
     }
 
@@ -675,7 +680,7 @@ impl LockedPane {
             let result = api.delete_entry(&opened, &id).await;
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
-                this.expanded = None;
+                this.picked = None;
                 if let Err(error) = result {
                     this.problem = Some(text(&error));
                 }
@@ -689,14 +694,10 @@ impl LockedPane {
         let password = self.password.read(cx).value().to_owned();
         let confirm = self.confirm.read(cx).value().to_owned();
         let ready = !self.pending && password_problem(&password, &confirm).is_none();
-        let about = crate::place::pick(
-            "Your keyring opens your locked vaults. They're encrypted on this device before they're saved, so the server only ever stores them sealed and can't read them.",
-            "Your keyring opens your locked vaults. They're encrypted before they're saved, so nobody else who uses this computer can read them.",
-        );
-        let choice = if view.linked {
-            "You'll unlock it with innaticalID. You can also add a password, which you'd need if innaticalID isn't reachable."
+        let about = if view.linked {
+            "It opens your vaults with innaticalID. Add a password too, in case innaticalID isn't reachable."
         } else {
-            "Pick a password only you know. Nobody can reset it, so if you forget it, your locked vaults are gone."
+            "It opens your vaults with a password only you know. Nobody can reset it, so if you forget it, everything in them is gone."
         };
         let mut form = div()
             .w_full()
@@ -725,15 +726,13 @@ impl LockedPane {
         }
         gate("key", "Set up your keyring", theme)
             .child(hint(about, theme).text_center())
-            .child(hint(choice, theme).text_center())
             .child(form)
             .into_any_element()
     }
 
     fn unlock_gate(&self, view: &KeyringView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let keyring = view.keyring.as_ref().expect("unlock needs a keyring");
-        let mut card = gate("lock", "Your keyring is locked", theme)
-            .child(hint("Unlock it to open your locked vaults on this device.", theme).text_center());
+        let mut card = gate("lock", "Your keyring is locked", theme);
         if keyring.password.is_some() {
             let ready = !self.pending && !self.password.read(cx).value().is_empty();
             card = card.child(
@@ -790,7 +789,7 @@ impl LockedPane {
             .into_any_element()
     }
 
-    fn field_row(&self, item: &str, field: &Field, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn field_row(&self, item: &str, field: &Field, theme: &Theme, cx: &mut Context<Self>) -> Option<Value> {
         if field.value.is_empty() {
             return None;
         }
@@ -799,6 +798,7 @@ impl LockedPane {
         let (shown, copy, extra): (SharedString, String, Option<SharedString>) = match field.kind {
             FieldKind::Totp => match Totp::parse(&field.value) {
                 Some(totp) => {
+                    self.counting.set(true);
                     let unix = now().max(0) as u64;
                     let code = totp.code(unix);
                     let pretty = if code.len() == 6 {
@@ -815,231 +815,189 @@ impl LockedPane {
         };
         let hidden = field.kind == FieldKind::Hidden;
         let mono = matches!(field.kind, FieldKind::Hidden | FieldKind::Totp) || field.key == "public";
-        let mut row = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(12.)).text_color(theme.mist).child(field.label.clone()))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .when(mono, |el| el.font_family(MONO))
-                            .when(field.kind != FieldKind::Multiline || !revealed, |el| el.truncate())
-                            .child(shown),
-                    ),
-            )
-            .children(extra.map(|left| div().text_size(px(12.)).text_color(theme.mist).child(left)));
+        let mut actions = Vec::new();
         if hidden {
             let id = reveal_id.clone();
-            row = row.child(
+            actions.push(
                 icon_button(SharedString::from(format!("reveal-{reveal_id}")), if revealed { "eye-slash" } else { "eye" }, theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         touch(cx);
                         if !this.revealed.remove(&id) {
                             this.revealed.insert(id.clone());
                         }
                         cx.notify();
-                    })),
-            );
-        }
-        if !copy.is_empty() {
-            let secret = matches!(field.kind, FieldKind::Hidden | FieldKind::Totp);
-            row = row.child(
-                icon_button(SharedString::from(format!("copy-{reveal_id}")), "copy", theme).on_click(move |_, _, cx| {
-                    touch(cx);
-                    if secret {
-                        copy_secret(copy.clone(), cx);
-                    } else {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    }
-                }),
-            );
-        }
-        Some(row.into_any_element())
-    }
-
-    fn entry_row(&self, id: &str, entry: &Entry, first: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.expanded.as_deref() == Some(id);
-        let toggle = id.to_owned();
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .when(!first, |el| el.border_t_1().border_color(theme.foreground.alpha(0.1)))
-            .child(
-                div()
-                    .id(SharedString::from(format!("entry-{id}")))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(theme.hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        touch(cx);
-                        this.revealed.clear();
-                        this.expanded = if this.expanded.as_deref() == Some(toggle.as_str()) {
-                            None
-                        } else {
-                            Some(toggle.clone())
-                        };
-                        cx.notify();
                     }))
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_lg()
-                            .bg(theme.foreground.alpha(0.06))
-                            .child(icon(entry.kind.icon()).size(px(14.)).text_color(theme.mist)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(entry.title.clone()))
-                                    .when(entry.favorite, |el| el.child(icon("solid-star").size(px(11.)).text_color(theme.mist))),
-                            )
-                            .child(div().truncate().text_size(px(14.)).text_color(theme.mist).child(entry.subtitle())),
-                    )
-                    .child(icon(if open { "chevron-down" } else { "chevron-right" }).size(px(12.)).text_color(theme.mist)),
+                    .into_any_element(),
             );
-        if open {
-            let mut details = div().flex().flex_col().gap_3().px_4().pb_4().pl(px(60.));
-            for field in &entry.fields {
-                details = details.children(self.field_row(id, field, theme, cx));
-            }
-            for (n, url) in entry.urls.iter().enumerate() {
-                let target = if url.contains("://") { url.clone() } else { format!("https://{url}") };
-                details = details.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(div().text_size(px(12.)).text_color(theme.mist).child("Website"))
-                                .child(div().truncate().text_size(px(14.)).child(url.clone())),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("visit-{id}-{n}")), "arrow-up-right-from-square", theme)
-                                .on_click(move |_, _, cx| cx.open_url(&target)),
-                        ),
-                );
-            }
-            if !entry.notes.is_empty() {
-                details = details.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(div().text_size(px(12.)).text_color(theme.mist).child("Notes"))
-                        .child(div().text_size(px(14.)).child(entry.notes.clone())),
-                );
-            }
-            if !entry.history.is_empty() {
-                let mut history = div().flex().flex_col().gap_1().child(div().text_size(px(12.)).text_color(theme.mist).child("Earlier values"));
-                for (n, past) in entry.history.iter().take(5).enumerate() {
-                    let value = past.value.clone();
-                    history = history.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(13.))
-                            .text_color(theme.mist)
-                            .child(div().flex_1().min_w_0().truncate().child(format!("{} until {}", past.label, day(past.until))))
-                            .child(
-                                icon_button(SharedString::from(format!("past-{id}-{n}")), "copy", theme)
-                                    .on_click(move |_, _, cx| copy_secret(value.clone(), cx)),
-                            ),
-                    );
-                }
-                details = details.child(history);
-            }
-            let (edit, gone, title) = (id.to_owned(), id.to_owned(), entry.title.clone());
-            details = details.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        button(SharedString::from(format!("edit-{id}")), "Edit", Variant::Outline, Size::Small, theme)
-                            .on_click(cx.listener(move |this, _, _, cx| this.edit(edit.clone(), cx))),
-                    )
-                    .child({
-                        let this = cx.entity().downgrade();
-                        dialog::confirm_button(
-                            format!("delete-{id}"),
-                            "Delete",
-                            format!("Delete {title}?"),
-                            "It's deleted for everyone who can open this vault. This can't be undone.",
-                            self.pending,
-                            theme,
-                            move |cx| {
-                                let id = gone.clone();
-                                let _ = this.update(cx, |this, cx| this.delete(id, cx));
-                            },
-                        )
-                    }),
-            );
-            row = row.child(details);
         }
-        row.into_any_element()
+        Some(Value {
+            id: reveal_id.into(),
+            label: field.label.clone().into(),
+            shown,
+            mono,
+            large: field.kind == FieldKind::Totp && !copy.is_empty(),
+            whole: field.kind == FieldKind::Multiline || (hidden && revealed),
+            extra,
+            copy: (!copy.is_empty()).then(|| Clip { value: copy, secret: hidden || field.kind == FieldKind::Totp }),
+            actions,
+        })
     }
 
-    fn opened_list(&self, vault: &LockedVault, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut section = div().flex().flex_col().gap_5();
-        section = section.children(self.problem.clone().map(|p| problem(p, theme)));
-        match self.opened.get(&vault.id) {
-            None => section = section.child(hint("Opening…", theme)),
-            Some(Err(trouble)) => section = section.child(problem(trouble.clone(), theme)),
-            Some(Ok(opened)) => {
-                let query = self.search.read(cx).value().to_owned();
-                let shown: Vec<&(String, Entry)> = opened.entries.iter().filter(|(_, e)| e.matches(&query)).collect();
-                if shown.is_empty() {
-                    section = section.child(hint(
-                        if query.trim().is_empty() {
-                            "Nothing here yet. Add logins, cards, notes, keys and anything else you'd rather not write down."
-                        } else {
-                            "Nothing matches."
-                        },
-                        theme,
-                    ));
-                } else {
-                    let mut list = div().flex().flex_col().rounded_2xl().border_1().border_color(theme.foreground.alpha(0.1));
-                    for (i, (id, entry)) in shown.into_iter().enumerate() {
-                        list = list.child(self.entry_row(id, entry, i == 0, theme, cx));
-                    }
-                    section = section.child(list);
-                }
-            }
+    fn details(&self, id: &str, entry: &Entry, trouble: Option<&Trouble>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut values: Vec<Value> = entry.fields.iter().filter_map(|field| self.field_row(id, field, theme, cx)).collect();
+        for (n, url) in entry.urls.iter().enumerate() {
+            let target = if url.contains("://") { url.clone() } else { format!("https://{url}") };
+            let visit = icon_button(SharedString::from(format!("visit-{id}-{n}")), "arrow-up-right-from-square", theme)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&target);
+                })
+                .into_any_element();
+            values.push(Value {
+                id: format!("{id}:url-{n}").into(),
+                label: "Website".into(),
+                shown: host(url).into(),
+                copy: Some(Clip { value: url.clone(), secret: false }),
+                actions: vec![visit],
+                ..Value::default()
+            });
         }
-        section.into_any_element()
+        if !entry.notes.is_empty() {
+            values.push(Value {
+                id: format!("{id}:notes").into(),
+                label: if entry.kind == Kind::Note { "Note" } else { "Notes" }.into(),
+                shown: entry.notes.clone().into(),
+                whole: true,
+                copy: Some(Clip { value: entry.notes.clone(), secret: false }),
+                ..Value::default()
+            });
+        }
+        let (edit, fix, gone) = (id.to_owned(), id.to_owned(), id.to_owned());
+        let actions = vec![
+            button(SharedString::from(format!("edit-{id}")), "Edit", Variant::Outline, Size::Small, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.edit(edit.clone(), cx)))
+                .into_any_element(),
+            {
+                let this = cx.entity().downgrade();
+                dialog::confirm_button(
+                    format!("delete-{id}"),
+                    "Delete",
+                    format!("Delete {}?", entry.title),
+                    "It's deleted for everyone who can open this vault. This can't be undone.",
+                    self.pending,
+                    theme,
+                    move |cx| {
+                        let id = gone.clone();
+                        let _ = this.update(cx, |this, cx| this.delete(id, cx));
+                    },
+                )
+            },
+        ];
+        let about = match entry.updated_at {
+            0 => entry.kind.label().to_owned(),
+            at => format!("{} · Changed {}", entry.kind.label(), day(at)),
+        };
+        let mut detail = vault::detail(entry.kind.icon(), entry.title.clone(), about, false, actions, theme);
+        if let Some(trouble) = trouble {
+            let change = button(SharedString::from(format!("fix-{id}")), "Change it", Variant::Outline, Size::Small, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.edit(fix.clone(), cx)))
+                .into_any_element();
+            detail = detail.child(vault::warning(trouble.text(),Some(change), theme));
+        }
+        if !values.is_empty() {
+            detail = detail.child(vault::fields(values, theme, cx));
+        }
+        if !entry.history.is_empty() {
+            let past = entry.history.iter().take(5).enumerate().map(|(n, past)| Value {
+                id: format!("{id}:past-{n}").into(),
+                label: format!("{} until {}", past.label, day(past.until)).into(),
+                shown: "••••••••••••".into(),
+                mono: true,
+                copy: Some(Clip { value: past.value.clone(), secret: true }),
+                ..Value::default()
+            });
+            detail = detail
+                .child(div().mt_2().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Earlier values"))
+                .child(vault::fields(past.collect(), theme, cx));
+        }
+        detail.into_any_element()
+    }
+
+    /// The entries in a vault next to the one that's picked, or only one of the two when there's no space for both.
+    fn opened_list(&self, mut header: Header, vault: &LockedVault, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let owner = self.secrets.entity_id();
+        let trouble = self.problem.clone().map(|p| problem(p, theme));
+        let page = |header: Header| div().flex().flex_col().flex_grow(1.).gap_4().child(header.render(theme)).children(trouble);
+        let opened = match self.opened.get(&vault.id) {
+            None => return page(header).child(hint("Opening…", theme)).into_any_element(),
+            Some(Err(trouble)) => return page(header).child(problem(trouble.clone(), theme)).into_any_element(),
+            Some(Ok(opened)) => opened,
+        };
+        let query = self.search.read(cx).value().to_owned();
+        let troubles = vault::troubles(&opened.entries);
+        let troubled = self.troubled && !troubles.is_empty();
+        let shown: Vec<&(String, Entry)> = opened
+            .entries
+            .iter()
+            .filter(|(id, e)| e.matches(&query) && (!troubled || troubles.contains_key(id)))
+            .collect();
+        let wide = vault::side_by_side(owner, cx);
+        let picked = shown.iter().find(|(id, _)| self.picked.as_ref() == Some(id)).or(shown.first().filter(|_| wide)).copied();
+        if let Some((id, entry)) = picked.filter(|_| !wide) {
+            let name = if vault.personal { "Personal".to_owned() } else { vault.title.clone() };
+            return div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(link("back", format!("‹ {name}"), theme).on_click(cx.listener(|this, _, _, cx| this.pick(None, cx))))
+                .child(self.details(id, entry, troubles.get(id), theme, cx))
+                .into_any_element();
+        }
+        if !troubles.is_empty() {
+            let text = if troubled { "Show all".to_owned() } else { format!("{} to change", troubles.len()) };
+            let filter = button("troubled", "", Variant::Outline, Size::Small, theme)
+                .when(!troubled, |el| {
+                    let amber = super::deploy::amber_text(theme);
+                    el.text_color(amber).child(icon("triangle-exclamation").size(px(12.)).text_color(amber))
+                })
+                .child(text)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.troubled = !this.troubled;
+                    this.pick(None, cx);
+                }));
+            header.actions.insert(0, filter.into_any_element());
+        }
+        if shown.is_empty() {
+            let text = if query.trim().is_empty() { "Nothing here yet." } else { "Nothing matches." };
+            return page(header).child(centered(hint(text, theme).into_any_element())).into_any_element();
+        }
+        let current = picked.map(|(id, _)| id.clone());
+        let mut list = div();
+        for (id, entry) in &shown {
+            let item = vault::Item {
+                id: format!("entry-{id}").into(),
+                glyph: entry.kind.icon(),
+                title: entry.title.clone().into(),
+                about: entry.subtitle().into(),
+                pinned: entry.favorite,
+                mono: false,
+                flagged: troubles.contains_key(id),
+                warning: None,
+            };
+            let id = id.clone();
+            list = list.child(
+                vault::item(item, current.as_ref() == Some(&id), theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(Some(id.clone()), cx))),
+            );
+        }
+        let details = picked.map(|(id, entry)| self.details(id, entry, troubles.get(id), theme, cx));
+        page(header).child(vault::panes(owner, list, details, theme, cx)).into_any_element()
     }
 
     /// `named` vaults keep their header while locked, for its buttons.
-    pub fn body(&self, header: AnyElement, named: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn body(&self, header: Header, named: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.counting.set(false);
         let gate = match &self.keyring {
             Some(Ok(view)) if crate::place::desktop() && unlocked(cx).is_none() => {
                 Some(self.desktop_gate(view, theme, cx))
@@ -1048,26 +1006,23 @@ impl LockedPane {
             Some(Ok(view)) if unlocked(cx).is_none() => Some(self.unlock_gate(view, theme, cx)),
             _ => None,
         };
-        let mut section = div().flex().flex_col().gap_5().when(named || gate.is_none(), |el| el.child(header));
+        let section = div().flex().flex_col().gap_4();
         if let Some(gate) = gate {
-            return section.flex_grow(1.).child(centered(gate)).into_any_element();
+            return section.when(named, |el| el.child(header.render(theme))).flex_grow(1.).child(centered(gate)).into_any_element();
         }
-        match &self.keyring {
-            None => return section.child(hint("Loading…", theme)).into_any_element(),
-            Some(Err(trouble)) => return section.child(problem(trouble.clone(), theme)).into_any_element(),
-            Some(Ok(_)) => {}
+        match (&self.keyring, self.current()) {
+            (Some(Err(trouble)), _) => section.child(header.render(theme)).child(problem(trouble.clone(), theme)).into_any_element(),
+            (Some(Ok(_)), Some(vault)) => self.opened_list(header, &vault, theme, cx),
+            _ => section.child(header.render(theme)).child(hint("Loading…", theme)).into_any_element(),
         }
-        match self.current() {
-            Some(vault) => section = section.child(self.opened_list(&vault, theme, cx)),
-            None => section = section.child(hint("Loading…", theme)),
+    }
+
+    /// How many entries a vault has.
+    pub fn count(&self, vault: &LockedVault) -> usize {
+        match self.opened.get(&vault.id) {
+            Some(Ok(opened)) => opened.entries.len(),
+            _ => vault.items,
         }
-        section
-            .child(div().text_size(px(12.)).text_color(theme.mist).child(if crate::place::desktop() {
-                "Encrypted with your sign-in password and this computer's security chip. It asks for your password each time you open it, and locks when you close it, lock the screen or leave it for 5 minutes."
-            } else {
-                "Encrypted on this device. The server only stores it sealed. It locks itself after 15 minutes without use."
-            }))
-            .into_any_element()
     }
 
     pub fn is_unlocked(&self, cx: &gpui::App) -> bool {
@@ -1337,11 +1292,14 @@ impl EntryEditor {
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 match result {
-                    Ok(_) => {
+                    Ok(id) => {
                         if let Some(place) = &this.place {
                             place.saved(cx);
                         }
-                        let _ = pane.update(cx, |pane, cx| pane.reopen(cx));
+                        let _ = pane.update(cx, |pane, cx| {
+                            pane.picked = Some(id);
+                            pane.reopen(cx);
+                        });
                         cx.emit(DismissEvent);
                     }
                     Err(error) => this.problem = Some(text(&error)),
@@ -1376,9 +1334,9 @@ impl Render for EntryEditor {
                 },
             )
         });
-        let mut body = div().flex().flex_col().gap_4().children(place);
+        let mut body = div().flex().flex_col().gap_4();
         if self.old.is_none() {
-            let mut kinds = div().flex().flex_wrap().gap_2();
+            let mut kinds = div().flex().flex_wrap().gap(px(5.));
             for kind in Kind::ALL {
                 let on = self.kind == kind;
                 kinds = kinds.child(
@@ -1390,9 +1348,9 @@ impl Render for EntryEditor {
             }
             body = body.child(kinds);
         }
-        body = body.child(div().flex().flex_col().gap(px(6.)).child(label("Title", &theme)).child(self.title.clone()));
+        body = body.children(place).child(div().flex().flex_col().gap(px(6.)).child(label("Title", &theme)).child(self.title.clone()));
         for (index, field) in self.fields.iter().enumerate() {
-            let mut line = div().flex().gap_2().child(div().flex_1().min_w_0().child(field.input.clone()));
+            let mut line = div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(field.input.clone()));
             if field.field.kind == FieldKind::Hidden && matches!(field.field.key.as_str(), "password" | "passphrase" | "pin") || field.field.key.starts_with("custom-") && field.field.kind == FieldKind::Hidden {
                 line = line.child(
                     icon_button(SharedString::from(format!("generate-{index}")), "wand-magic-sparkles", &theme)
@@ -1544,12 +1502,7 @@ impl Render for KeyringPage {
         let confirm = self.confirm.read(cx).value().to_owned();
         let ready = !self.pending && password_problem(&password, &confirm).is_none();
         let mut body = div().flex().flex_col().gap_5();
-        if crate::place::desktop() {
-            body = body.child(hint(
-                "Your keyring opens with your sign-in password, and follows it when you change it.",
-                &theme,
-            ));
-        } else {
+        if !crate::place::desktop() {
         body = body.child(
             div()
                 .flex()
@@ -1620,7 +1573,7 @@ impl Render for KeyringPage {
                 .gap_2()
                 .child(label("Start over", &theme))
                 .child(hint("Deletes your keyring and your personal vault. Shared vaults stay with the people they're shared with.", &theme))
-                .child(dialog::confirm_button(
+                .child(div().ml(px(-12.)).child(dialog::confirm_button(
                     "reset-keyring",
                     "Reset keyring",
                     "Reset your keyring?",
@@ -1641,9 +1594,13 @@ impl Render for KeyringPage {
                         })
                         .detach();
                     },
-                )),
+                ))),
         );
-        form("Keyring", "Your keyring opens your locked vaults.", &theme)
+        let about = crate::place::pick(
+            "It opens your vaults on this device. The server can't read what's in them, and they lock after 15 minutes without use.",
+            "It opens your vaults with your sign-in password. They lock when you close Secrets, lock the screen or leave it for 5 minutes.",
+        );
+        form("Keyring", about, &theme)
             .child(
                 body.children(self.done.clone().map(|d| hint(d, &theme)))
                     .children(self.problem.clone().map(|p| problem(p, &theme))),

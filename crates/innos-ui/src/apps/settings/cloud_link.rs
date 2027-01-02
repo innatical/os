@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use api::{ApiError, Remote};
+use api::{ApiError, Link, Remote};
 use gpui::{
     AnyElement, Context, EventEmitter, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -23,10 +23,11 @@ pub struct CloudLink {
     remote: Option<Result<Remote, ApiError>>,
     problem: Option<SharedString>,
     pending: bool,
+    set_up_with_cloud: bool,
 }
 
 impl CloudLink {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(set_up_with_cloud: bool, cx: &mut Context<Self>) -> Self {
         crate::sync::on(&["remote"], cx, |this, cx| this.refresh(cx));
         cx.spawn(async move |this, cx| {
             loop {
@@ -44,6 +45,7 @@ impl CloudLink {
             remote: None,
             problem: None,
             pending: false,
+            set_up_with_cloud,
         };
         this.refresh(cx);
         this
@@ -146,7 +148,7 @@ impl CloudLink {
             let this = this.clone();
             dialog::confirm(
                 format!("Unlink {thing}?"),
-                "Cloud hosting stops, and people can't sign in here with innaticalID anymore. Accounts and passwords stay.",
+                "Access from innaticalCloud stops, and people can't sign in here with innaticalID anymore. Accounts and passwords stay.",
                 "Unlink",
                 move |_, cx| {
                     let _ = this.update(cx, |this, cx| this.run(cx, async move |api| api.unlink().await.map(drop)));
@@ -154,15 +156,10 @@ impl CloudLink {
                 cx,
             );
         });
-        let on = link.access;
-        let hosting = switch("cloud-hosting", on, self.pending, theme).on_click(cx.listener(
-            move |this, _, _, cx| this.run(cx, async move |api| api.set_cloud_hosting(!on).await),
-        ));
-        let detail = if on {
-            format!("Reach {thing} from anywhere at {}.", link.address)
-        } else {
-            format!("Gives {thing} an innatical.cloud address you can reach from anywhere.")
-        };
+        let access = self.access(&link, thing, theme, cx);
+        if self.set_up_with_cloud {
+            return access;
+        }
         div()
             .flex()
             .flex_col()
@@ -173,8 +170,40 @@ impl CloudLink {
                 unlink,
                 theme,
             ))
-            .child(Settings::row("Cloud hosting", detail, hosting, theme))
+            .child(access)
             .into_any_element()
+    }
+
+    fn access(&self, link: &Link, thing: &'static str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let on = link.access;
+        let instead = if self.set_up_with_cloud {
+            "You can still open it at its Tailscale name."
+        } else {
+            "You can still use your network or Tailscale."
+        };
+        let warning = format!("{} stops working, along with anything open there now. {instead}", link.address);
+        let toggle = switch("cloud-access", on, self.pending, theme).on_click(cx.listener(move |this, _, _, cx| {
+            if !on {
+                this.run(cx, async |api| api.set_cloud_access(true).await);
+                return;
+            }
+            let this = cx.entity().downgrade();
+            dialog::confirm(
+                "Turn off access from innaticalCloud?",
+                warning.clone(),
+                "Turn off",
+                move |_, cx| {
+                    let _ = this.update(cx, |this, cx| this.run(cx, async |api| api.set_cloud_access(false).await));
+                },
+                cx,
+            );
+        }));
+        let detail = if on {
+            format!("Reach {thing} from anywhere at {}.", link.address)
+        } else {
+            format!("Lets you reach {thing} from anywhere at {}.", link.address)
+        };
+        Settings::row("Access from innaticalCloud", detail, toggle, theme).into_any_element()
     }
 
     fn unlinked(&self, remote: &Remote, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -253,10 +282,10 @@ impl CloudLink {
             Some("denied") => "The code was refused. Get a new one to try again.",
             Some("expired") => "The code expired. Get a new one to try again.",
             _ if remote.cluster.is_some() => {
-                "Links the whole cluster, so people can sign in on every server with their innaticalID. Cloud hosting stays off until you turn it on."
+                "Links the whole cluster, so people can sign in on every server with their innaticalID. Access from innaticalCloud stays off until you turn it on."
             }
             _ => {
-                "Let people sign in here with their innaticalID. Cloud hosting stays off until you turn it on."
+                "Let people sign in here with their innaticalID. Access from innaticalCloud stays off until you turn it on."
             }
         };
         let start = button(

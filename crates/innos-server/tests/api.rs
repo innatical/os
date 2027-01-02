@@ -364,6 +364,7 @@ async fn harness_with(api_url: &str) -> Harness {
         setup,
         dashboard,
         tls: port::local_tls(&dir).unwrap(),
+        tailnet: handle.tailscale.snapshot.subscribe(),
     });
     Harness {
         server: handle,
@@ -1103,6 +1104,42 @@ async fn cloud_needs_no_password_and_closes_plain_http() {
         let (status, reply) = server.plain("192.168.1.20", path, &code).await;
         assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(reply["to"], "https://adam.innatical.cloud/");
+    }
+    use tower::ServiceExt;
+    let as_owner = async |method: &str, path: &str, body: Value| {
+        let owner = innos::store::User {
+            id: "u1".into(),
+            username: "ada@example.com".into(),
+            role: "admin".into(),
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(innos::api::CloudUser(owner, None))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        server.front.dashboard.clone().oneshot(request).await.unwrap().status()
+    };
+    let off = json!({ "on": false });
+    assert_eq!(as_owner("PUT", "/api/remote/access", off).await, StatusCode::CONFLICT);
+    assert!(store.link().await.unwrap().unwrap().access);
+    store.set_access(false).await.unwrap();
+    assert_eq!(as_owner("POST", "/api/tailscale/disconnect", Value::Null).await, StatusCode::CONFLICT);
+    let (status, _) = server.plain("192.168.1.20", "/", &code).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    server.server.tailscale.snapshot.send_replace(innos_server::tailscale::Snapshot {
+        phase: innos_server::tailscale::Phase::Connected,
+        ip: Some("100.101.1.2".parse().unwrap()),
+        name: Some("adam.tail1.ts.net".into()),
+        https: true,
+        ..Default::default()
+    });
+    let (_, reply) = server.plain("192.168.1.20", "/", &code).await;
+    assert_eq!(reply["to"], "https://adam.tail1.ts.net/");
+    for on in [true, false, true] {
+        let status = as_owner("PUT", "/api/remote/access", json!({ "on": on })).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{on}");
     }
     let body = json!({ "code": code, "username": "eve", "password": PASSWORD });
     let (status, _) = server.call("POST", "/api/setup", "", body).await;

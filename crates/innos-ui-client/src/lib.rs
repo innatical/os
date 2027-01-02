@@ -607,7 +607,7 @@ impl Api {
         self.post("/remote/cancel", serde_json::json!({})).await
     }
 
-    pub async fn set_cloud_hosting(&self, on: bool) -> Result<()> {
+    pub async fn set_cloud_access(&self, on: bool) -> Result<()> {
         self.put::<serde_json::Value>("/remote/access", serde_json::json!({ "on": on }))
             .await
             .map(drop)

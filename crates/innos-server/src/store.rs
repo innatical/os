@@ -312,7 +312,9 @@ impl Hosting for Store {
             .execute(&self.pool())
             .await?;
         if !on {
-            sqlx::query("DELETE FROM visits").execute(&self.pool()).await?;
+            sqlx::query("DELETE FROM visits WHERE host NOT LIKE '%.ts.net'")
+                .execute(&self.pool())
+                .await?;
             self.touched_all("visits");
         }
         self.touched("link", "id", 1);

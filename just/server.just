@@ -60,6 +60,10 @@ cluster *args:
 reset api:
     docker compose -p innos-{{api}} down --volumes
 
+# Build this checkout and install it on a cluster's servers, one at a time: root@server... or the ones in dev/servers, leader last
+update *args:
+    python3 -I scripts/update-servers.py {{args}}
+
 # Install this checkout on a server over ssh, with its UI unsigned
 deploy server:
     #!/usr/bin/env bash

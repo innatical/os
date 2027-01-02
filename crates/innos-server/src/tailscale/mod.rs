@@ -125,6 +125,10 @@ impl Snapshot {
             .and_then(|named| named.host.as_deref())
     }
 
+    pub fn panel_host(&self) -> Option<&str> {
+        self.shared_panel().or_else(|| self.magic())
+    }
+
     pub fn is_panel(&self, host: &str) -> bool {
         self.magic() == Some(host) || self.shared_panel() == Some(host)
     }

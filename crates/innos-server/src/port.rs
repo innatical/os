@@ -1,4 +1,4 @@
-use crate::store::Hosting as _;
+use crate::{store::Hosting as _, tailscale::Snapshot};
 use std::{
     fs, io,
     net::{IpAddr, SocketAddr},
@@ -22,7 +22,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -41,6 +41,7 @@ pub struct Port {
     pub setup: Router,
     pub dashboard: Router,
     pub tls: Arc<ServerConfig>,
+    pub tailnet: watch::Receiver<Snapshot>,
 }
 
 pub fn private(ip: IpAddr) -> bool {
@@ -224,7 +225,11 @@ impl Port {
             }
             (Mode::Cloud, _) => {
                 return match self.store.link().await {
-                    Ok(Some(link)) => redirect(&format!("https://{}/", link.address)),
+                    Ok(Some(link)) if link.access => redirect(&format!("https://{}/", link.address)),
+                    Ok(Some(_)) => match self.tailnet.borrow().panel_host() {
+                        Some(host) => redirect(&format!("https://{host}/")),
+                        None => StatusCode::FORBIDDEN.into_response(),
+                    },
                     _ => StatusCode::FORBIDDEN.into_response(),
                 };
             }

@@ -42,13 +42,10 @@ A server with its own accounts can link to innaticalCloud too, in **Settings > i
 
 If you have a cluster, link it from any of its servers. The whole cluster is linked at once, and shows up in innaticalCloud under its own name.
 
-Linking doesn't put the server on the internet. **Cloud hosting** does that, and it's a separate switch that starts off.
+Linking doesn't put the server on the internet. **Access from innaticalCloud** does that, and it's a separate switch that starts off.
 
-## Switching over completely
+## Turning off access from innaticalCloud
 
-These change how the whole server is reached. Your services and data stay as they are.
+Every linked server has the **Access from innaticalCloud** switch in **Settings > innaticalCloud**, however it was set up. When it's off, the `innatical.cloud` address stops working.
 
-```sh
-sudo inn os use-local
-sudo inn os use-cloud
-```
+If you set the server up with innaticalCloud, add it to [Tailscale](tailscale.md) before you turn this off. You then open it at its Tailscale name and still sign in with your innaticalID. Tailscale has to stay on until you turn access back on.

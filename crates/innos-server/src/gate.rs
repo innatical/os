@@ -382,7 +382,7 @@ impl Gate {
             uri: request.uri().clone(),
             headers: request.headers().clone(),
         };
-        let Some(link) = self.remote.accessible().await else {
+        let Some(link) = self.link(via).await? else {
             return Ok(Self::misdirected());
         };
         let Some((base, service)) = self.place(host, via, &link) else {
@@ -406,7 +406,7 @@ impl Gate {
                 return Ok(icon);
             }
             match ask.uri.path() {
-                CONFIRM => return self.sign_in(&ask, host, &link, None, via),
+                CONFIRM => return self.sign_in(&ask, host, &link, None, via).await,
                 CONFIRMED => return Ok(served("text/html; charset=utf-8", CONFIRMED_PAGE)),
                 CLOSE => return Ok(served("text/javascript", CLOSE_SCRIPT)),
                 _ => {}
@@ -415,7 +415,7 @@ impl Gate {
         if service.is_some() && ask.method == Method::GET && ask.uri.path() == SIGN_IN {
             return match self.visitor(&ask.headers, host, &link).await? {
                 Some(_) => Ok(redirect("/", &[])),
-                None => self.sign_in(&ask, host, &link, service, via),
+                None => self.sign_in(&ask, host, &link, service, via).await,
             };
         }
         let port = match service {
@@ -458,7 +458,7 @@ impl Gate {
             return Ok(self.no_video(response, via));
         }
         let Some(user) = self.visitor(&ask.headers, host, &link).await? else {
-            return self.sign_in(&ask, host, &link, service, via);
+            return self.sign_in(&ask, host, &link, service, via).await;
         };
         let strict = port.is_none() && !ask.method.is_safe();
         if !same_origin(&ask, host)
@@ -529,7 +529,7 @@ impl Gate {
         if self.visitor(&request.headers, host, link).await?.is_some() {
             return Ok(page(StatusCode::NOT_FOUND, "That service isn't running"));
         }
-        self.sign_in(request, host, link, service, via)
+        self.sign_in(request, host, link, service, via).await
     }
 
     fn place(&self, host: &str, via: Via, link: &Link) -> Option<(String, Option<String>)> {
@@ -773,7 +773,12 @@ impl Gate {
         self.store.visit(&visits::sha256(&token), host).await
     }
 
-    fn sign_in(
+    async fn link(&self, via: Via) -> Result<Option<Link>> {
+        let link = self.store.link().await?;
+        Ok(link.filter(|link| link.access || via == Via::Tailnet))
+    }
+
+    async fn sign_in(
         &self,
         request: &Ask,
         host: &str,
@@ -787,7 +792,8 @@ impl Gate {
                 .get(header::ACCEPT)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.contains("text/html"));
-        let Some(cloud_url) = self.remote.cloud_url().filter(|_| wants_page) else {
+        let cloud_url = if wants_page { self.remote.sign_in_url().await } else { None };
+        let Some(cloud_url) = cloud_url else {
             return Ok(page(StatusCode::UNAUTHORIZED, "Sign in first"));
         };
         let secret = visits::random()?;

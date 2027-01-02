@@ -85,6 +85,13 @@ Open http://localhost:8090 and enter the code.
 
 To try your checkout on a machine you already have, run `just server deploy user@server`. It installs the server and its interface over ssh. The interface isn't signed, so that server stops updating it until `inn os update` puts it back on a release.
 
+To put your checkout on every server of a cluster without making a release, run `just server update root@one root@two root@three`, with the leader last. You can also list the servers in `dev/servers`, one per line, and leave them out.
+
+- It updates one server at a time, and stops if one isn't healthy afterwards.
+- It only builds committed changes, unless you add `--dirty`.
+- The version counts up from what the servers run, so they still see the next release as an update.
+- `--build` only builds, and `--install <version>` installs one of the last five builds, such as to go back.
+
 To install a binary you've built by hand, run `sudo sh install.sh target/release/innos` there.
 
 To use a different innaticalCloud API, set `api_url` in `/etc/innos/config.json`.

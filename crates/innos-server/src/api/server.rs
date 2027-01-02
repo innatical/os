@@ -421,8 +421,18 @@ async fn set_remote_access(
     if leader.ask(&state, "PUT", "/api/remote/access", Some(json!(body))).await?.is_some() {
         return Ok(StatusCode::NO_CONTENT);
     }
+    if !body.on
+        && state.core.auth.store().mode().await? == Mode::Cloud
+        && state.tailscale.view().panel_host().is_none()
+    {
+        return Err(only_way_in());
+    }
     state.remote.set_access(body.on).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn only_way_in() -> AppError {
+    AppError::Api(StatusCode::CONFLICT, "only_way_in")
 }
 
 async fn tailscale(
@@ -446,6 +456,9 @@ async fn connect_tailscale(
 }
 
 async fn disconnect_tailscale(State(state): State<AppState>, _: Admin) -> Result<StatusCode> {
+    if state.remote.needs_tailnet().await? {
+        return Err(only_way_in());
+    }
     state.tailscale.disconnect().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -462,6 +475,9 @@ async fn remove_panel(
     State(state): State<AppState>,
     _: May<needs::Deploy>,
 ) -> Result<Json<crate::tailscale::Snapshot>> {
+    if state.tailscale.view().magic().is_none() && state.remote.needs_tailnet().await? {
+        return Err(only_way_in());
+    }
     Ok(Json(state.tailscale.remove_panel().await?))
 }
 

@@ -267,7 +267,7 @@ impl Remote {
         loop {
             sleep(TELL_EVERY).await;
             let leads = match self.cluster.get().and_then(Weak::upgrade) {
-                Some(cluster) => cluster.leading().await,
+                Some(cluster) => !cluster.in_cluster() || cluster.leading().await,
                 None => return,
             };
             let link = match self.store.link().await {
@@ -277,14 +277,14 @@ impl Remote {
                     continue;
                 }
             };
-            let about = (link.server_id.clone(), self.about().await);
+            let about = (link.server_id.clone(), self.about().await, link.access);
             if told.as_ref() == Some(&about) {
                 continue;
             }
             match self.tell(&link, &about.1).await {
                 Ok(()) => told = Some(about),
                 Err(error) => {
-                    tracing::warn!(%error, "telling innaticalCloud what the cluster is called");
+                    tracing::warn!(%error, "telling innaticalCloud about this server");
                     sleep(TELL_AGAIN).await;
                 }
             }
@@ -294,9 +294,11 @@ impl Remote {
     async fn tell(&self, link: &Link, about: &About) -> Result<()> {
         let key = Key::load(&self.key_path)?.ok_or_else(no_pairing)?;
         let id = &link.server_id;
-        let mut body = key.proof("about", &format!("{id}\n{}\n{}", about.name, about.servers))?;
+        let subject = format!("{id}\n{}\n{}\n{}", about.name, about.servers, link.access);
+        let mut body = key.proof("about", &subject)?;
         body["name"] = json!(about.name);
         body["servers"] = json!(about.servers);
+        body["access"] = json!(link.access);
         self.post(&format!("/servers/{id}/about"), &body).await.map(drop)
     }
 
@@ -794,12 +796,14 @@ impl Remote {
         if self.store.link().await?.is_none() {
             return Err(AppError::Api(StatusCode::CONFLICT, "not_linked"));
         }
-        if !on && self.store.mode().await? == Mode::Cloud {
-            return Err(AppError::Api(StatusCode::CONFLICT, "only_way_in"));
-        }
         self.store.set_access(on).await?;
         self.access.send_replace(());
         Ok(())
+    }
+
+    pub async fn needs_tailnet(&self) -> Result<bool> {
+        Ok(self.store.mode().await? == Mode::Cloud
+            && self.store.link().await?.is_some_and(|link| !link.access))
     }
 
     pub async fn ticket(&self) -> Result<Ticket> {
@@ -987,6 +991,7 @@ impl Remote {
             if let Err(error) = self.check().await {
                 tracing::warn!(%error, "checking the link to innatical");
             }
+            self.sign_in_url().await;
         }
     }
 }
